@@ -12,7 +12,7 @@
 -module(fun_call_test).
 -export([make_fun/0, make_fun_env/1, call_local_fun/1,
          compose/2, apply_local/2, apply_one/3, apply_observe/2, badfun_raises/0,
-         apply_nonfun/0, apply_badarity/0]).
+         apply_nonfun/0, apply_badarity/0, tail_retire_apply/3, tail_park/0]).
 
 %% make_fun/0
 %% Creates a fun with no captured variables and calls it.
@@ -100,3 +100,15 @@ observed_messages(Acc) ->
     receive Message -> observed_messages([Message | Acc])
     after 0 -> lists:reverse(Acc)
     end.
+
+%% Keep the cold argument in an allocated frame across a call, then retire
+%% that frame irrevocably when the dynamic target enters tail_park/0.
+tail_retire_apply(Cold, Module, Function) ->
+    hold(Module),
+    hold(Cold),
+    apply(Module, Function, []).
+
+hold(Value) -> Value.
+
+tail_park() ->
+    receive stop -> ok end.

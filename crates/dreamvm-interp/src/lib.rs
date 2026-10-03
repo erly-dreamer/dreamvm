@@ -69738,6 +69738,138 @@ mod tests {
 
     #[cfg(target_pointer_width = "64")]
     #[test]
+    fn real_apply_last_retires_physical_y_roots_before_park() {
+        let atoms = Arc::new(make_atom_table());
+        let bifs = BifTable::new();
+        let portable = lower_test_module(dreamvm_test_fixtures::fixture_bytes("fun_call_test"), &bifs);
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let mut table = ProcessTable::new_in_domain(Arc::clone(&atoms), domain.clone());
+        let lease = table.term_domain_lease();
+        let mut server = dreamvm_code_server::CodeServer::new(domain, Arc::clone(&atoms));
+        let name = portable.module_name().clone();
+        let info = dreamvm_loader::LoadedModuleInfo {
+            name: name.clone(),
+            md5: [0; 16],
+            on_load: None,
+        };
+        let mut claim = server
+            .reserve_module_activation(Arc::new(portable), info, None)
+            .expect("real fixture activation reservation");
+        claim
+            .prepare_activation(lease)
+            .expect("same owner activation");
+        let prepared = claim.into_prepared().expect("prepared fixture activation");
+        let token = server.stage_activated(prepared).expect("stage fixture");
+        server.commit_staged_module(token).expect("publish fixture");
+        let module = server
+            .acquire_current_for_dispatch(&name)
+            .expect("current fixture");
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).expect("same VM heap");
+        let mut admission = table
+            .reserve_direct_process(dreamvm_process::SpawnOpts::default())
+            .expect("actual process admission");
+        let pid = admission.pid().clone();
+        let mut process =
+            admission.with_initial_term_scope(|scope| Process::new_in_term_scope(pid, scope));
+        admission.publish(&mut table);
+        process.ip = module
+            .module()
+            .resolve_function(&erly_symbols::Atom::known("tail_retire_apply"), 3)
+            .expect("real tail apply entry");
+        let providers = ProcessBifTable::new();
+        struct RegistryRestore(Option<Arc<dreamvm_bif_erlang::VmRegistries>>);
+        impl Drop for RegistryRestore {
+            fn drop(&mut self) {
+                dreamvm_bif_erlang::restore_current_vm(self.0.take());
+            }
+        }
+        let _restore = RegistryRestore(dreamvm_bif_erlang::snapshot_current_vm());
+        let vm = Arc::new(dreamvm_bif_erlang::VmRegistries::new());
+        dreamvm_bif_erlang::set_current_vm(Arc::clone(&vm));
+        heap.with_term_scope(|mut scope| {
+            let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                let value = builder.pid(process.pid.clone())?;
+                builder.select_result(value)
+            })
+            .unwrap();
+            let commit = scope
+                .prepare_term_build(
+                    table.term_domain_lease(),
+                    plan,
+                    dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                        .unwrap(),
+                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                    |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                )
+                .unwrap_or_else(|_| panic!("prepare cold argument"))
+                .build()
+                .unwrap();
+            commit.into_parts().0.publish_into(&mut process.x_regs[0]);
+            let proof = dreamvm_term::execution_word_proof();
+            process.x_regs[1] = proof
+                .atom(atoms.intern("fun_call_test").unwrap().index())
+                .unwrap();
+            process.x_regs[2] = proof
+                .atom(atoms.intern("tail_park").unwrap().index())
+                .unwrap();
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+            ctx.term_context = Some(&terms);
+            ctx.vm_registries = Some(&vm);
+            let entry = module
+                .module()
+                .resolve_function(&erly_symbols::Atom::known("tail_park"), 0)
+                .expect("real tail destination");
+            let mut dispatcher = test_dispatcher::<LatencyPolicy>(
+                &mut process, &module, &bifs, Some(&mut ctx),
+            );
+            let mut ip = dispatcher.process.ip;
+            let mut fcalls = 10_000;
+            let mut entered = false;
+            for _ in 0..128 {
+                let image = dispatcher.cur_module.owner().dispatch_borrow();
+                dispatcher.dispatch_instr(&image.instructions[ip], &image, &mut ip, &mut fcalls)
+                    .unwrap_or_else(|_| panic!("real fixture instruction must continue"));
+                dispatcher.process.ip = ip;
+                dispatcher.process.fcalls = fcalls;
+                if ip == entry {
+                    entered = true;
+                    break;
+                }
+            }
+            dispatcher.save_dispatch_module();
+            assert!(entered, "real tail call must enter its destination");
+        });
+        assert_eq!(process.y_top, 0, "tail entry retires its logical frame");
+        assert!(
+            module.module().instructions.iter().any(|instruction| {
+                matches!(instruction, Instruction::ApplyLast { dealloc, .. } if *dealloc > 0)
+            }),
+            "real fixture must contain inline deallocation"
+        );
+        let extent = process.y_stack.len();
+        assert!(extent > 0, "the real allocated frame retains physical storage");
+        let nil = process.nil_word;
+        process.visit_execution_roots_mut(
+            InterpreterExecutionRootLifecycle::Running {
+                x_extent: 0,
+                y_extent: extent,
+            },
+            |role, slot| {
+                if role == InterpreterExecutionRootRole::YStack {
+                    assert_eq!(*slot, nil, "committed tail frame retains a physical Y root");
+                }
+            },
+            |_, _, _, _| {},
+            |_, _, _, _| {},
+            |_, _, _, _| {},
+            |_, _, _, _, _| {},
+            |_, _, _, _, _, _| {},
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
     fn retained_send_survives_unrelated_module_breakpoint_publication() {
         let atoms = Arc::new(make_atom_table());
         let bifs = BifTable::new();
