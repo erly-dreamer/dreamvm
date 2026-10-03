@@ -36742,6 +36742,77 @@ impl RegionSetOwner {
                 }
             }
 
+            // Initialize the ordinary root-pair task before its first Values
+            // step so a fitting tuple order can discharge that same task.
+            if purpose == PreparedLexicalSemanticPurpose::FlatMapKeyOrder
+                && workspace.semantic.operation.is_none()
+                && workspace.semantic.pending_pair_capacity.is_none()
+                && workspace.semantic.pair_tasks.is_empty()
+                && workspace.semantic.scalar_cursor.is_none()
+                && open_source.is_some()
+                && matches!(left, PreparedLexicalSemanticOperandRef::Resident(word)
+                    if matches!(word.decode(), Ok(DecodedExecutionWord::Direct(reference))
+                        if reference.kind() == DirectKind::Boxed))
+                && matches!(right, PreparedLexicalSemanticOperandRef::Resident(word)
+                    if matches!(word.decode(), Ok(DecodedExecutionWord::Direct(reference))
+                        if reference.kind() == DirectKind::Boxed))
+            {
+                let initialized = (|| {
+                    // Preserve the ordinary two source qualifications before
+                    // capability-bound operation admission. No source escapes.
+                    self.map_update_semantic_operand_source(
+                        roots,
+                        left,
+                        canonical_left,
+                        &workspace.resident_identities,
+                        &workspace.hybrid_schedules,
+                        &workspace.hybrid_schedule_indices,
+                        open_source.as_ref(),
+                    )
+                    .map_err(map_lexical_semantic_rejection)?;
+                    self.map_update_semantic_operand_source(
+                        roots,
+                        right,
+                        canonical_right,
+                        &workspace.resident_identities,
+                        &workspace.hybrid_schedules,
+                        &workspace.hybrid_schedule_indices,
+                        open_source.as_ref(),
+                    )
+                    .map_err(map_lexical_semantic_rejection)?;
+                    let observed = self
+                        .lexical_root_scan_identity(capability.vm())
+                        .map_err(PreparedLexicalSemanticWorkspaceRejection::TermDomain)?;
+                    if workspace.semantic.pair_tasks.capacity() == 0 {
+                        return Err(
+                            PreparedLexicalSemanticWorkspaceRejection::WorkspaceCapacityMismatch,
+                        );
+                    }
+                    workspace.semantic.clear();
+                    workspace.semantic.operation = Some(PreparedLexicalSemanticOperation {
+                        identity: observed,
+                        qualification: Arc::clone(capability.qualification()),
+                        purpose,
+                    });
+                    workspace
+                        .semantic
+                        .pair_tasks
+                        .push(PreparedLexicalSemanticPairTask::Values {
+                            left: PreparedLexicalSemanticValueLocus::Root,
+                            right: PreparedLexicalSemanticValueLocus::Root,
+                            relation: PreparedLexicalSemanticRelation::LoaderMapKeyOrder,
+                        });
+                    Ok::<_, PreparedLexicalSemanticWorkspaceRejection>(())
+                })();
+                if let Err(rejection) = initialized {
+                    workspace.clear();
+                    return Err(PreparedMapUpdateCandidateSemanticFailure {
+                        rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(rejection),
+                        work_charged,
+                    });
+                }
+            }
+
             // Flat insertion compares tuple fields in ordinary forward order.
             // Its direct-root Atom ordinal rule does not apply to descendants.
             if purpose == PreparedLexicalSemanticPurpose::FlatMapKeyOrder
@@ -88600,6 +88671,108 @@ mod tests {
             core::cmp::Ordering::Greater,
             "nested resident Flat maps compare values in their stored loader-key order"
         );
+        let long_prefix = "tuple_order_shared_prefix_".repeat(6);
+        let long_left = Atom::from_utf8(format!("{long_prefix}a").as_bytes()).unwrap();
+        let long_right = Atom::from_utf8(format!("{long_prefix}z").as_bytes()).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let one = builder.small(1)?;
+            let two = builder.small(2)?;
+            let nine = builder.small(9)?;
+            let zero = builder.small(0)?;
+            let nil = builder.nil()?;
+            let a = builder.atom(a_name.clone())?;
+            let z = builder.atom(z_name.clone())?;
+            let long_a = builder.atom(long_left.clone())?;
+            let long_z = builder.atom(long_right.clone())?;
+            let arity_left = builder.tuple(&[nine])?;
+            let arity_right = builder.tuple(&[zero, zero])?;
+            let fields_left = builder.tuple(&[one, a, nil])?;
+            let fields_right = builder.tuple(&[one, z, nil])?;
+            let fields_equal = builder.tuple(&[one, a, nil])?;
+            let long_left = builder.tuple(&[long_a])?;
+            let long_right = builder.tuple(&[long_z])?;
+            let child_left = builder.tuple(&[one])?;
+            let child_right = builder.tuple(&[two])?;
+            let nested_left = builder.tuple(&[child_left])?;
+            let nested_right = builder.tuple(&[child_right])?;
+            let output = builder.tuple(&[
+                arity_left,
+                arity_right,
+                fields_left,
+                fields_right,
+                long_left,
+                long_right,
+                nested_left,
+                nested_right,
+                fields_equal,
+            ])?;
+            builder.select_result(output)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let mut tuple_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let commit = tuple_owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        let tuple_roots = tuple_owner
+            .with_term_ref(&domain.lease, commit.exported_root, |term| {
+                (0..9)
+                    .map(|index| term.tuple_element_word(index).unwrap().unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        for budget in [64, 1, 8] {
+            for (left, right, expected, compound) in [
+                (0, 1, core::cmp::Ordering::Less, false),
+                (2, 3, core::cmp::Ordering::Less, false),
+                (2, 8, core::cmp::Ordering::Equal, false),
+                (4, 5, core::cmp::Ordering::Less, false),
+                (6, 7, core::cmp::Ordering::Less, true),
+            ] {
+                if budget == 8 && left != 4 {
+                    continue;
+                }
+                let mut roots = tuple_roots.clone();
+                let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+                let result = try_finish_map_update_semantic_pair_for_test(
+                    &tuple_owner,
+                    &domain.lease,
+                    &capability,
+                    52,
+                    &mut workspace,
+                    &mut roots,
+                    PreparedLexicalSemanticPurpose::FlatMapKeyOrder,
+                    left,
+                    right,
+                    None,
+                    budget,
+                )
+                .unwrap();
+                assert_eq!(result, PreparedLexicalSemanticResult::Ordering(expected));
+                if compound {
+                    assert!(
+                        roots.len() > tuple_roots.len(),
+                        "retained traversal admits tuple descendants: budget={budget}, pair=({left},{right})"
+                    );
+                } else {
+                    assert_eq!(
+                        roots.len(),
+                        tuple_roots.len(),
+                        "immediate tuple fields keep roots local"
+                    );
+                }
+            }
+        }
+        tuple_owner.close();
         owner.close();
     }
 
