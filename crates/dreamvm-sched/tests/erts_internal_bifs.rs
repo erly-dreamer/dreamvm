@@ -1,15 +1,9 @@
-//! End-to-end proof of the `erts_internal:purge_module/2` runtime
-//! interception.
+//! Real BEAM coverage of ordinary internal purge refusal and debugger wrappers.
 //!
-//! Drives the BIF from real interpreted Erlang (so the test exercises
-//! the full CallExt + CallExtOnly dispatch path, not the function in
-//! isolation). Skips cleanly when the `mise`-pinned OTP `erlc` is absent.
-//!
-//! The two-version code-server model returns `false` from ordinary `prepare`
-//! when there is no old generation and from `prepare_on_load` when the module
-//! is not logically registered. No purge token exists in either case, so a
-//! following `abort` or `complete` raises `badarg`, matching OTP's process-local
-//! purge protocol.
+//! OTP restricts `purge_module/2` to its privileged code-purger process before
+//! validating either argument (`beam_bif_load.c::erts_internal_purge_module_2`).
+//! These ordinary callers therefore observe `notsup`. Debugger scenarios enable
+//! the actual VM debugger flag and execute the pinned breakpoint wrapper.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -57,11 +51,12 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 
 /// Build a scheduler, lower + register `<caller>.beam`, spawn `caller:run()`,
 /// and drive to completion. Returns the entry pid's exit value.
-fn drive_caller(dir: &Path, caller: &str) -> Term {
+fn drive_caller(dir: &Path, caller: &str, debugger_enabled: bool) -> Term {
     let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
     let mut sched = Scheduler::new(AtomTable::default(), bifs);
+    sched.vm_registries().set_debugger_enabled(debugger_enabled);
     for name in ["otp/erlang", "otp/erts_internal"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("parse actual purge dependency");
@@ -116,15 +111,9 @@ fn drive_caller(dir: &Path, caller: &str) -> Term {
     panic!("entry did not reach a terminal state in 2000 slots")
 }
 
-/// `erts_internal:purge_module/2` returns the correct atom for each Op.
-///
-/// Wired to the two-version model; for a never-loaded module, both prepare
-/// modes report `false` and terminal operations have no token:
-/// - `prepare` -> `false` (no old generation)
-/// - `prepare_on_load` -> `false` (no registered module)
-/// - `abort` / `complete` -> `badarg` (no prepared token)
+/// Ordinary callers cannot enter any privileged purge operation.
 #[test]
-fn erts_internal_purge_module_returns_correct_op_shapes() {
+fn erts_internal_purge_module_refuses_ordinary_operations() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
@@ -138,22 +127,15 @@ fn erts_internal_purge_module_returns_correct_op_shapes() {
         "-module(erts_internal_purge_test).\n\
          -export([run/0]).\n\
          run() ->\n\
-             Prepare        = erts_internal:purge_module(some_module, prepare),\n\
-             PrepOnLoad     = erts_internal:purge_module(some_module, prepare_on_load),\n\
-             Abort = try erts_internal:purge_module(some_module, abort) of\n\
-                         AbortValue -> {unexpected, AbortValue}\n\
-                     catch\n\
-                         error:badarg -> caught_badarg\n\
-                     end,\n\
-             Complete = try erts_internal:purge_module(some_module, complete) of\n\
-                            CompleteValue -> {unexpected, CompleteValue}\n\
-                        catch\n\
-                            error:badarg -> caught_badarg\n\
-                        end,\n\
-             {Prepare, PrepOnLoad, Abort, Complete}.\n",
+             {refused(prepare), refused(prepare_on_load),\n\
+              refused(abort), refused(complete)}.\n\
+         refused(Op) ->\n\
+             try erts_internal:purge_module(some_module, Op) of\n\
+                 V -> {unexpected, V}\n\
+             catch error:notsup -> caught_notsup end.\n",
     );
 
-    let value = drive_caller(&dir, "erts_internal_purge_test");
+    let value = drive_caller(&dir, "erts_internal_purge_test", false);
 
     let Term::Tuple(elems) = &value else {
         panic!("expected 4-tuple, got {value:?}");
@@ -165,37 +147,20 @@ fn erts_internal_purge_module_returns_correct_op_shapes() {
         other => panic!("expected atom, got {other:?}"),
     };
 
-    // prepare -> false (no old generation)
-    assert_eq!(
-        atom_str(&elems[0]),
-        "false",
-        "purge_module(_, prepare) must return false without an old generation"
-    );
-    // prepare_on_load -> false because the module name is absent.
-    assert_eq!(
-        atom_str(&elems[1]),
-        "false",
-        "purge_module(_, prepare_on_load) must return false for an absent module"
-    );
-    // abort -> badarg because a failed prepare left no process-local token.
-    assert_eq!(
-        atom_str(&elems[2]),
-        "caught_badarg",
-        "purge_module(_, abort) must reject a missing prepared token"
-    );
-    // complete -> badarg for the same absent-token protocol violation.
-    assert_eq!(
-        atom_str(&elems[3]),
-        "caught_badarg",
-        "purge_module(_, complete) must reject a missing prepared token"
-    );
+    for value in elems {
+        assert_eq!(
+            atom_str(value),
+            "caught_notsup",
+            "ordinary purge is privileged"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `erts_internal:purge_module/2` raises `badarg` for an unknown Op atom.
+/// `erts_internal:purge_module/2` rejects an ordinary caller before checking an unknown Op atom.
 #[test]
-fn erts_internal_purge_module_unknown_op_raises_badarg() {
+fn erts_internal_purge_module_unknown_op_still_raises_notsup() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
@@ -212,22 +177,26 @@ fn erts_internal_purge_module_unknown_op_raises_badarg() {
              try erts_internal:purge_module(some_module, not_a_valid_op) of\n\
                  V -> {unexpected, V}\n\
              catch\n\
-                 error:badarg -> caught_badarg\n\
+                 error:notsup -> caught_notsup\n\
              end.\n",
     );
 
-    let value = drive_caller(&dir, "erts_internal_purge_bad_op");
+    let value = drive_caller(&dir, "erts_internal_purge_bad_op", false);
     match &value {
-        Term::Atom(a) => assert_eq!(a.as_str(), "caught_badarg", "unknown Op must raise badarg"),
-        other => panic!("expected caught_badarg atom, got {other:?}"),
+        Term::Atom(a) => assert_eq!(
+            a.as_str(),
+            "caught_notsup",
+            "ordinary caller must raise notsup before Op validation"
+        ),
+        other => panic!("expected caught_notsup atom, got {other:?}"),
     }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `erts_internal:purge_module/2` raises `badarg` for a non-atom module arg.
+/// `erts_internal:purge_module/2` rejects an ordinary caller before checking its module argument.
 #[test]
-fn erts_internal_purge_module_non_atom_module_raises_badarg() {
+fn erts_internal_purge_module_non_atom_module_still_raises_notsup() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
@@ -244,18 +213,18 @@ fn erts_internal_purge_module_non_atom_module_raises_badarg() {
              try erts_internal:purge_module(42, prepare) of\n\
                  V -> {unexpected, V}\n\
              catch\n\
-                 error:badarg -> caught_badarg\n\
+                 error:notsup -> caught_notsup\n\
              end.\n",
     );
 
-    let value = drive_caller(&dir, "erts_internal_purge_bad_mod");
+    let value = drive_caller(&dir, "erts_internal_purge_bad_mod", false);
     match &value {
         Term::Atom(a) => assert_eq!(
             a.as_str(),
-            "caught_badarg",
-            "non-atom module must raise badarg"
+            "caught_notsup",
+            "ordinary caller must raise notsup before module validation"
         ),
-        other => panic!("expected caught_badarg atom, got {other:?}"),
+        other => panic!("expected caught_notsup atom, got {other:?}"),
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -265,20 +234,11 @@ fn erts_internal_purge_module_non_atom_module_raises_badarg() {
 // erts_internal:breakpoint/4  +  erts_internal:notify_breakpoint_hit/3
 // ---------------------------------------------------------------------------
 //
-// breakpoint/4 remains a compatibility stub which returns `ok` immediately
-// and bypasses the blocking receive in its OTP pure-Erlang body. The runtime
-// notify_breakpoint_hit/3 route sends the exact debugger event and reports the
-// delivery result.
-//
-// OTP source:
-//   `erts/preloaded/src/erts_internal.erl:1183` (breakpoint/4 spec + body)
-//   `erts/preloaded/src/erts_internal.erl:1197` (notify_breakpoint_hit/3 spec)
+// OTP's breakpoint wrapper calls notify and returns ok when no debugger is
+// registered. Enable debugger support first, as the default VM rejects notify
+// with undef (`erl_debugger.c::BIF_UNDEF_IF_NO_DEBUGGER_SUPPORT`).
 
-/// `erts_internal:breakpoint/4` returns `ok` for any module/function/arity/line.
-///
-/// The 4th argument is `Line` (pos_integer), matching the OTP spec.
-/// DREAM intercepts the call before the Erlang body executes, so the
-/// blocking `receive ResumeRef -> ok end` in the OTP body is never reached.
+/// The actual breakpoint wrapper returns ok after notify reports noproc.
 #[test]
 fn erts_internal_breakpoint_returns_ok() {
     let Some(erlc) = erlc_path() else {
@@ -297,7 +257,7 @@ fn erts_internal_breakpoint_returns_ok() {
              erts_internal:breakpoint(some_mod, some_fun, 0, 42).\n",
     );
 
-    let value = drive_caller(&dir, "erts_internal_breakpoint_test");
+    let value = drive_caller(&dir, "erts_internal_breakpoint_test", true);
     match &value {
         Term::Atom(a) => assert_eq!(a.as_str(), "ok", "breakpoint/4 must return ok"),
         other => panic!("expected ok atom, got {other:?}"),
@@ -335,7 +295,7 @@ fn erts_internal_notify_breakpoint_hit_returns_noproc_without_debugger() {
              erts_internal:notify_breakpoint_hit(MFA, 1, ResumeAction).\n",
     );
 
-    let value = drive_caller(&dir, "erts_internal_notify_bp_test");
+    let value = drive_caller(&dir, "erts_internal_notify_bp_test", true);
     match &value {
         Term::Atom(a) => assert_eq!(
             a.as_str(),
