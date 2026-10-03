@@ -301,7 +301,7 @@ mod bounded_cons_process_facade_tests {
                 builder.select_result(tuple)
             })
             .unwrap();
-            let commit = scope
+            let _ = scope
                 .prepare_term_build(
                     &lease,
                     replacement,
@@ -312,7 +312,6 @@ mod bounded_cons_process_facade_tests {
                 .unwrap()
                 .build()
                 .unwrap();
-            drop(commit);
             assert!(matches!(
                 scope.prepare_rootless_pid_build_with_inventory(
                     &lease,
