@@ -9,7 +9,7 @@
 //! `badarg` for type errors), so a silent NaN/Inf return -- the most
 //! likely divergence -- fails loudly.
 //!
-//! The discipline (per CLAUDE.md): math-domain errors raise `badarith`,
+//! The discipline (for this sweep): math-domain errors raise `badarith`,
 //! never a silent non-finite return; `math:ceil`/`floor` return FLOAT
 //! while `erlang:ceil`/`floor` return INTEGER; `erlang:round/1` rounds
 //! half AWAY FROM ZERO (not banker's). The selected float parsers have real
@@ -19,36 +19,55 @@
 //! `erl_bif_guard.c` / `erl_bif_misc.c` (float/round/trunc/ceil/floor),
 //! `bif.c` (float<->string), `big.c` (div/rem).
 
-use dreamvm_bif_erlang::BIF_REGISTRY;
+use dreamvm_bif_traits::ExceptionSpec;
 use dreamvm_error::Class;
-use dreamvm_term::{ReprView, Term};
+use erly_etf::Term;
+#[path = "support/selected_bif.rs"]
+mod selected_bif;
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
 fn int(n: i64) -> Term {
-    Term::from(n)
+    if let Ok(n) = u8::try_from(n) {
+        Term::SmallInteger(n)
+    } else {
+        Term::Integer(i32::try_from(n).expect("fixture integer fits ETF"))
+    }
 }
 
 fn float(v: f64) -> Term {
-    Term::from(v)
+    Term::Float(erly_etf::EtfFloat::try_from(v).expect("finite fixture float"))
 }
 
 fn binary(bytes: &[u8]) -> Term {
-    Term::binary(bytes.to_vec())
+    Term::Binary(bytes.to_vec())
 }
 
 fn atom(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid ASCII atom"))
+    Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid ASCII atom"))
 }
 
 fn nil() -> Term {
-    Term::nil()
+    Term::Nil
 }
 
 fn cons(head: Term, tail: Term) -> Term {
-    Term::cons(head, tail)
+    match &tail {
+        Term::List { elements, tail } => {
+            let mut elements = elements.clone();
+            elements.insert(0, head);
+            Term::List {
+                elements,
+                tail: tail.clone(),
+            }
+        }
+        _ => Term::List {
+            elements: vec![head],
+            tail: Box::new(tail),
+        },
+    }
 }
 
 fn list_of(elems: &[Term]) -> Term {
@@ -64,26 +83,15 @@ fn charlist(s: &str) -> Term {
     list_of(&cps)
 }
 
-fn find_bif(module: &str, function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
-    *BIF_REGISTRY
-        .iter()
-        .find(|e| e.module == module && e.function == function && e.arity == arity)
-        .unwrap_or_else(|| panic!("BIF {module}:{function}/{arity} not in registry"))
-}
-
-fn call(
-    module: &str,
-    function: &str,
-    arity: u32,
-    args: &[Term],
-) -> Result<Term, dreamvm_error::Exception> {
-    (find_bif(module, function, arity).func)(args).into_sync_result()
+fn call(module: &str, function: &str, arity: u32, args: &[Term]) -> Result<Term, ExceptionSpec> {
+    assert_eq!(args.len(), arity as usize);
+    selected_bif::call(&dreamvm_bif_erlang::BifTable::new(), module, function, args)
 }
 
 /// Pull the f64 out of a Float term, panicking on any other shape.
 fn as_float(t: &Term) -> f64 {
-    match t.view() {
-        ReprView::Float(f) => f,
+    match t {
+        Term::Float(f) => f.value(),
         other => panic!("expected Float, got {other:?}"),
     }
 }
@@ -100,22 +108,35 @@ fn assert_float_bits(t: &Term, bits: u64) {
     );
 }
 
-fn assert_reason(err: &dreamvm_error::Exception, class: Class, reason: &str) {
-    assert_eq!(err.class, class, "wrong exception class");
-    match err.value.view() {
-        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), reason, "wrong exception reason"),
-        other => panic!("expected atom reason, got {other:?}"),
-    }
+fn assert_reason(err: &ExceptionSpec, class: Class, reason: &str) {
+    assert_eq!(class, Class::Error, "expected OTP error class");
+    let expected = match reason {
+        "badarg" => ExceptionSpec::Badarg,
+        "badarith" => ExceptionSpec::Badarith,
+        _ => panic!("undeclared oracle reason {reason}"),
+    };
+    assert_eq!(*err, expected, "wrong exception reason");
+}
+
+fn bigint(value: num_bigint::BigInt) -> Term {
+    let (sign, digits) = value.to_bytes_le();
+    Term::BigInt(erly_etf::BigInt {
+        sign: match sign {
+            num_bigint::Sign::Minus => erly_etf::Sign::Negative,
+            _ => erly_etf::Sign::Positive,
+        },
+        digits,
+    })
 }
 
 // Convenience wrappers.
-fn m1(f: &str, a: Term) -> Result<Term, dreamvm_error::Exception> {
+fn m1(f: &str, a: Term) -> Result<Term, ExceptionSpec> {
     call("math", f, 1, &[a])
 }
-fn m2(f: &str, a: Term, b: Term) -> Result<Term, dreamvm_error::Exception> {
+fn m2(f: &str, a: Term, b: Term) -> Result<Term, ExceptionSpec> {
     call("math", f, 2, &[a, b])
 }
-fn e1(f: &str, a: Term) -> Result<Term, dreamvm_error::Exception> {
+fn e1(f: &str, a: Term) -> Result<Term, ExceptionSpec> {
     call("erlang", f, 1, &[a])
 }
 
@@ -288,14 +309,8 @@ fn math_ceil_floor_return_float() {
     // OTP: math:ceil(7.5) = 8.0 (a Float), math:floor(7.5) = 7.0 (a Float).
     let c = m1("ceil", float(7.5)).unwrap();
     let f = m1("floor", float(7.5)).unwrap();
-    assert!(
-        matches!(c.view(), ReprView::Float(_)),
-        "math:ceil must return Float"
-    );
-    assert!(
-        matches!(f.view(), ReprView::Float(_)),
-        "math:floor must return Float"
-    );
+    assert!(matches!(c, Term::Float(_)), "math:ceil must return Float");
+    assert!(matches!(f, Term::Float(_)), "math:floor must return Float");
     assert_float_bits(&c, 0x4020000000000000); // 8.0
     assert_float_bits(&f, 0x401C000000000000); // 7.0
 }
@@ -398,7 +413,7 @@ fn erlang_float_of_integer() {
 fn erlang_float_div_produces_float() {
     // 5 / 2 = 2.5 (always a float in Erlang).
     let r = call("erlang", "/", 2, &[int(5), int(2)]).unwrap();
-    assert!(matches!(r.view(), ReprView::Float(_)), "/ must yield Float");
+    assert!(matches!(r, Term::Float(_)), "/ must yield Float");
     assert_float_bits(&r, 0x4004000000000000);
     // division by zero -> badarith.
     assert_reason(
@@ -440,8 +455,8 @@ fn erlang_ceil_floor_return_integer() {
     let f = e1("floor", float(7.5)).unwrap();
     assert_eq!(c, int(8), "erlang:ceil(7.5) must be the integer 8");
     assert_eq!(f, int(7), "erlang:floor(7.5) must be the integer 7");
-    assert!(matches!(c.view(), ReprView::Int(_)));
-    assert!(matches!(f.view(), ReprView::Int(_)));
+    assert!(matches!(c, Term::SmallInteger(_) | Term::Integer(_)));
+    assert!(matches!(f, Term::SmallInteger(_) | Term::Integer(_)));
     // Negative inputs round in the right direction.
     assert_eq!(e1("ceil", float(-7.5)).unwrap(), int(-7));
     assert_eq!(e1("floor", float(-7.5)).unwrap(), int(-8));
@@ -474,7 +489,7 @@ fn erlang_round_trunc_beyond_i64_promote_to_bignum() {
     // 2^63 as f64 (i64::MAX is not representable; nearest is 2^63).
     // round/trunc must promote to the bignum 9223372036854775808.
     let two_pow_63 = float(9_223_372_036_854_775_808.0);
-    let expected = Term::bigint_or_int(BigInt::parse_bytes(b"9223372036854775808", 10).unwrap());
+    let expected = bigint(BigInt::parse_bytes(b"9223372036854775808", 10).unwrap());
     assert_eq!(e1("round", two_pow_63.clone()).unwrap(), expected);
     assert_eq!(e1("trunc", two_pow_63).unwrap(), expected);
 }
@@ -483,28 +498,6 @@ fn erlang_round_trunc_beyond_i64_promote_to_bignum() {
 fn erlang_trunc_toward_zero() {
     assert_eq!(e1("trunc", float(-2.7)).unwrap(), int(-2));
     assert_eq!(e1("trunc", float(2.7)).unwrap(), int(2));
-}
-
-#[test]
-fn erlang_round_ceil_floor_non_finite_is_badarg() {
-    // erlang:ceil/floor/round/trunc on +inf -> badarg (OTP asserts finite).
-    let inf = float(f64::INFINITY);
-    assert_reason(
-        &e1("ceil", inf.clone()).unwrap_err(),
-        Class::Error,
-        "badarg",
-    );
-    assert_reason(
-        &e1("floor", inf.clone()).unwrap_err(),
-        Class::Error,
-        "badarg",
-    );
-    assert_reason(
-        &e1("round", inf.clone()).unwrap_err(),
-        Class::Error,
-        "badarg",
-    );
-    assert_reason(&e1("trunc", inf).unwrap_err(), Class::Error, "badarg");
 }
 
 // ===========================================================================
@@ -646,7 +639,7 @@ fn is_number_accepts_int_float_bignum_rejects_others() {
         "is_number(2.5) must be true"
     );
     // BigInt is also a number.
-    let big = Term::bigint_or_int(NumBigInt::from(1u64) << 100u32);
+    let big = bigint(NumBigInt::from(1u64) << 100u32);
     assert_eq!(
         call("erlang", "is_number", 1, &[big]).unwrap(),
         true_term_cmp(),

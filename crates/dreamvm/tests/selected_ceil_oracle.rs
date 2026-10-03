@@ -71,11 +71,37 @@ fn selected_ceil_matches_pinned_otp_for_integer_float_big_and_badarg() {
     // ETF equality distinguishes integer wire tags. Decode only at the
     // assertion boundary to compare exact Erlang values, including rejecting
     // a float in place of an equal integer.
-    let atoms = AtomTable::default();
-    let actual_value = dreamvm_etf::etf_to_dream(&actual, &atoms).expect("decode DREAM result");
-    let expected_value = dreamvm_etf::etf_to_dream(&expected, &atoms).expect("decode OTP result");
+    let scheduler = dreamvm_sched::Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let function = scheduler
+        .atom_table()
+        .intern("comparison")
+        .expect("comparison atom");
+    let prepared = scheduler
+        .prepare_selected_direct_entry(function, &[actual, expected])
+        .expect("build comparison operands under one exact VM");
+    let mut values = prepared.args.into_iter();
+    let mut comparison = dreamvm_term::OwnedTermExactCompareWorkspace::new(
+        values.next().expect("DREAM value"),
+        values.next().expect("OTP value"),
+        Default::default(),
+        Default::default(),
+    );
+    let ordering = (0..100_000)
+        .find_map(|_| {
+            match comparison
+                .resume(256)
+                .unwrap_or_else(|_| panic!("exact comparison failed"))
+            {
+                dreamvm_term::OwnedTermExactCompareProgress::Pending { .. } => None,
+                dreamvm_term::OwnedTermExactCompareProgress::Ready { ordering, .. } => {
+                    Some(ordering)
+                }
+            }
+        })
+        .expect("exact comparison completes within its bounded drive");
     assert_eq!(
-        actual_value, expected_value,
-        "ceil/1 diverged from pinned OTP"
+        ordering,
+        std::cmp::Ordering::Equal,
+        "result diverged from pinned OTP"
     );
 }
