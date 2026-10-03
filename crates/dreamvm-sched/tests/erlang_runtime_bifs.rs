@@ -3206,6 +3206,85 @@ fn scheduler_wall_time_re_enable_resets_accumulators() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The preloaded kernel_refc server owns repeated enable references and
+/// releases a monitored caller's references on its actual DOWN notification.
+#[test]
+fn scheduler_wall_time_public_references_and_caller_death_match_otp() {
+    let (Some(erlc), Some(erl)) = (erlc_path(), erl_path()) else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("swt-public-references");
+    compile(
+        &erlc,
+        &dir,
+        "swt_public_references",
+        r#"-module(swt_public_references).
+-export([run/0]).
+run() ->
+    case whereis(kernel_refc) of
+        undefined -> {ok, _} = kernel_refc:start_link();
+        _ -> ok
+    end,
+    false = erlang:system_flag(scheduler_wall_time, false),
+    false = erlang:system_flag(scheduler_wall_time, true),
+    true = erlang:system_flag(scheduler_wall_time, true),
+    true = erlang:system_flag(scheduler_wall_time, false),
+    true = is_list(erlang:statistics(scheduler_wall_time)),
+    true = erlang:system_flag(scheduler_wall_time, false),
+    undefined = erlang:statistics(scheduler_wall_time),
+    Parent = self(),
+    {Child, Ref} = spawn_monitor(fun() ->
+        false = erlang:system_flag(scheduler_wall_time, true),
+        Parent ! {enabled, self()},
+        receive stop -> ok end
+    end),
+    receive {enabled, Child} -> ok after 1000 -> error(child_not_enabled) end,
+    true = is_list(erlang:statistics(scheduler_wall_time)),
+    Child ! stop,
+    receive {'DOWN', Ref, process, Child, normal} -> ok
+    after 1000 -> error(child_not_down) end,
+    undefined = await_disabled(100),
+    term_to_binary({false, false, true, true, enabled, true, undefined,
+                    child_enabled, normal, undefined}).
+await_disabled(0) -> error(references_not_retired);
+await_disabled(N) ->
+    case erlang:statistics(scheduler_wall_time) of
+        undefined -> undefined;
+        Rows when is_list(Rows) ->
+            receive after 1 -> await_disabled(N - 1) end
+    end.
+"#,
+    );
+    let oracle_path = dir.join("swt-public-oracle.etf");
+    let eval = format!(
+        "spawn(fun() -> receive after 5000 -> halt(99) end end), \
+         ok = file:write_file(\"{}\", swt_public_references:run()), halt().",
+        oracle_path.display()
+    );
+    let otp = Command::new(&erl)
+        .args([
+            "+S", "1:1", "+SDcpu", "1:1", "+SDio", "1", "-noshell", "-pa",
+        ])
+        .arg(&dir)
+        .args(["-eval", &eval])
+        .output()
+        .expect("spawn pinned OTP wall-time reference oracle");
+    assert!(
+        otp.status.success(),
+        "OTP wall-time oracle failed:\n{}\n{}",
+        String::from_utf8_lossy(&otp.stdout),
+        String::from_utf8_lossy(&otp.stderr)
+    );
+    let oracle = std::fs::read(&oracle_path).expect("read wall-time oracle ETF");
+    let value = drive_caller(&dir, "swt_public_references");
+    let Term::Binary(dream) = &value else {
+        panic!("expected reference-law ETF binary, got {value:?}");
+    };
+    assert_eq!(dream, &oracle);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `erlang:system_info({wordsize, internal|external})`; tuple-form key (B3).
 ///
 /// OTP source: `erl_bif_info.c::system_info_1` handles `{wordsize, internal}`
