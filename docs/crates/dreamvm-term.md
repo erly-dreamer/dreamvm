@@ -77,6 +77,13 @@ advance. Descendant admission does not replace either canonical root; a
 required holder rebind returns first. The memo is lexical only, and the next
 invocation rechecks role receipts and publication before requalification.
 
+Resident Flat-map selection can compare tuple keys with immediate fields in
+the current immutable loan before requesting a descendant root. Exact owner,
+tuple, scalar and activated-operation qualification precedes that comparison.
+It preserves the existing reverse field order and pair-work budget, then uses
+the ordinary match or miss receipt. Compound fields and smaller budgets keep
+the general rooted continuation; no borrowed word survives the loan.
+
 A semantic pair may skip a nested object visit after both rooted sources
 qualify the same resident owner and identical live word. Equality and ordering
 pop and charge only that pair task; other pending siblings still determine the
