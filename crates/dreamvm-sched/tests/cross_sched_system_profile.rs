@@ -218,6 +218,8 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
 
     let mut worker_exited = false;
     for _ in 0..100_000 {
+        // Profile delivery is globally ordered; its owner must drain sibling events.
+        let _ = schedulers[PROFILER_SCHED].run_one();
         match schedulers[WORKER_SCHED].run_one() {
             RunResult::Exited(pid, _, _) if pid == worker => worker_exited = true,
             RunResult::Exception(pid, error) if pid == worker => {
@@ -244,16 +246,20 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
     }
 
     let messages = take_messages(&mut schedulers[PROFILER_SCHED], &profiler);
+    let observed: Vec<_> = messages
+        .iter()
+        .map(|message| dreamvm_etf::owned_to_etf(message.clone()).expect("profile ETF projection"))
+        .collect();
     assert!(
         messages
             .iter()
             .any(|message| is_worker_profile(message, &worker)),
         "runnable_procs events emitted on scheduler 2 must route to the profiler \
-         on scheduler 1; got {messages:?}"
+         on scheduler 1; got {observed:?}"
     );
     assert!(
         messages.iter().any(is_sibling_scheduler_profile),
         "scheduler events emitted on scheduler 2 must route to the profiler on \
-         scheduler 1; got {messages:?}"
+         scheduler 1; got {observed:?}"
     );
 }

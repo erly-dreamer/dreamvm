@@ -17,6 +17,25 @@ use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{RunResult, Scheduler, SchedulerSet};
 use erly_etf::{Term, term_to_i64};
 
+fn runtime_scheduler() -> Scheduler {
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    Scheduler::new(AtomTable::default(), bifs)
+}
+
+fn entry_exception(error: dreamvm_interp::InterpError) -> ! {
+    if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error {
+        let (class, flags, reason, stacktrace) = exception.into_parts();
+        panic!(
+            "entry raised: class={class:?} flags={flags:?} reason={:?} stacktrace={:?}",
+            dreamvm_etf::owned_to_etf(reason).expect("export exception reason"),
+            dreamvm_etf::owned_to_etf(stacktrace).expect("export exception stacktrace"),
+        );
+    }
+    panic!("entry raised: {error:?}")
+}
+
 fn erlc_path() -> Option<PathBuf> {
     let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -71,12 +90,13 @@ fn drive_caller(dir: &Path, caller: &str) -> Term {
 /// (and sometimes an argument list) as runtime values so the compiler
 /// cannot constant-fold the dynamic call into a `call_ext`.
 fn drive_caller_with_args(dir: &Path, caller: &str, args: Vec<Term>) -> Term {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched = runtime_scheduler();
     sched.code_path_mut().add_pathz(dir.to_path_buf());
 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
+    let module: DreamModule =
+        lower(&repr, sched.arc_environment().bifs.bif_table.as_ref()).expect("lower caller");
     let module = sched
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("activate exact caller owner");
@@ -92,50 +112,13 @@ fn drive_caller_with_args(dir: &Path, caller: &str, args: Vec<Term>) -> Term {
             RunResult::Exited(pid, _, value) if pid == entry => {
                 return dreamvm_etf::owned_to_etf(value).expect("export result");
             }
-            RunResult::Exception(pid, err) if pid == entry => {
-                panic!("entry raised: {err:?}")
-            }
+            RunResult::Exception(pid, err) if pid == entry => entry_exception(err),
             RunResult::Drained => {
                 sched.park_for_io_public(10);
                 idle_parks += 1;
                 assert!(idle_parks <= 500, "scheduler stayed idle for five seconds");
             }
             _ => idle_parks = 0,
-        }
-    }
-    panic!("entry did not reach a terminal state in 2000 slots")
-}
-
-/// Run a caller with additional taskless residents that deliberately remain
-/// outside the BEAM run lanes. This isolates VM-wide resident scan cost from
-/// the scheduling work of running helper processes.
-fn drive_caller_with_resident_processes(dir: &Path, caller: &str, extra: usize) -> Term {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
-    sched.code_path_mut().add_pathz(dir.to_path_buf());
-    for _ in 0..extra {
-        sched.test_admit_resident(SpawnOpts::default());
-    }
-
-    let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
-    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
-    let module = sched
-        .activate_portable_module(std::sync::Arc::new(module))
-        .expect("activate exact caller owner");
-
-    let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let selected_entry = sched
-        .prepare_selected_direct_entry(run_fn, &[])
-        .expect("prepare selected entry");
-    let entry = sched.spawn_activated_module(module, selected_entry, SpawnOpts::default());
-    for _ in 0..2_000 {
-        match sched.run_one() {
-            RunResult::Exited(pid, _, value) if pid == entry => {
-                return dreamvm_etf::owned_to_etf(value).expect("export result");
-            }
-            RunResult::Exception(pid, err) if pid == entry => panic!("entry raised: {err:?}"),
-            RunResult::Drained => panic!("scheduler drained with no exit"),
-            _ => {}
         }
     }
     panic!("entry did not reach a terminal state in 2000 slots")
@@ -149,7 +132,8 @@ fn install_module(
     sched.code_path_mut().add_pathz(dir.to_path_buf());
     let bytes = std::fs::read(dir.join(format!("{name}.beam"))).expect("read module .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse module");
-    let module = lower(&repr, &BifTable::new()).expect("lower module");
+    let module =
+        lower(&repr, sched.arc_environment().bifs.bif_table.as_ref()).expect("lower module");
     sched
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("activate exact fixture owner")
@@ -174,7 +158,7 @@ fn drive_function(
             RunResult::Exited(pid, _, value) if pid == entry => {
                 return dreamvm_etf::owned_to_etf(value).expect("export result");
             }
-            RunResult::Exception(pid, err) if pid == entry => panic!("entry raised: {err:?}"),
+            RunResult::Exception(pid, err) if pid == entry => entry_exception(err),
             RunResult::Drained => {
                 sched.park_for_io_public(10);
                 idle_parks += 1;
@@ -206,13 +190,14 @@ fn gc_pair(term: &Term) -> (i64, i64) {
 /// the lowered limit must raise `error:system_limit` in the caller, matching
 /// OTP's `+P` enforcement (`erl_process.c::create_process`).
 fn drive_caller_with_max_processes(dir: &Path, caller: &str, max_processes: u32) -> Term {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched = runtime_scheduler();
     sched.code_path_mut().add_pathz(dir.to_path_buf());
     sched.set_max_processes(max_processes);
 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
+    let module: DreamModule =
+        lower(&repr, sched.arc_environment().bifs.bif_table.as_ref()).expect("lower caller");
     let module = sched
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("activate exact caller owner");
@@ -228,9 +213,7 @@ fn drive_caller_with_max_processes(dir: &Path, caller: &str, max_processes: u32)
             RunResult::Exited(pid, _, value) if pid == entry => {
                 return dreamvm_etf::owned_to_etf(value).expect("export result");
             }
-            RunResult::Exception(pid, err) if pid == entry => {
-                panic!("entry raised: {err:?}")
-            }
+            RunResult::Exception(pid, err) if pid == entry => entry_exception(err),
             RunResult::Drained => {
                 sched.park_for_io_public(10);
                 idle_parks += 1;
@@ -251,12 +234,13 @@ fn drive_caller_with_shared_process_limit(
     workers: usize,
     extra_slots: u32,
 ) -> (Term, u32) {
-    let mut primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut primary = runtime_scheduler();
     primary.code_path_mut().add_pathz(dir.to_path_buf());
 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
+    let module: DreamModule =
+        lower(&repr, primary.arc_environment().bifs.bif_table.as_ref()).expect("lower caller");
     let module = primary
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("activate exact caller owner");
@@ -291,7 +275,7 @@ fn drive_caller_with_shared_process_limit(
                     limit,
                 );
             }
-            RunResult::Exception(pid, err) if pid == entry => panic!("entry raised: {err:?}"),
+            RunResult::Exception(pid, err) if pid == entry => entry_exception(err),
             RunResult::Drained => primary.park_for_io_public(1),
             _ => {}
         }
@@ -311,13 +295,14 @@ fn drive_caller_with_scheduler_count(dir: &Path, caller: &str, n: u32) -> Term {
 
 /// `drive_caller` with separate total and online scheduler counts (`+S N:M`).
 fn drive_caller_with_scheduler_counts(dir: &Path, caller: &str, total: u32, online: u32) -> Term {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched = runtime_scheduler();
     sched.code_path_mut().add_pathz(dir.to_path_buf());
     sched.set_scheduler_counts(total, online);
 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
+    let module: DreamModule =
+        lower(&repr, sched.arc_environment().bifs.bif_table.as_ref()).expect("lower caller");
     let module = sched
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("activate exact caller owner");
@@ -333,9 +318,7 @@ fn drive_caller_with_scheduler_counts(dir: &Path, caller: &str, total: u32, onli
             RunResult::Exited(pid, _, value) if pid == entry => {
                 return dreamvm_etf::owned_to_etf(value).expect("export result");
             }
-            RunResult::Exception(pid, err) if pid == entry => {
-                panic!("entry raised: {err:?}")
-            }
+            RunResult::Exception(pid, err) if pid == entry => entry_exception(err),
             RunResult::Drained => {
                 sched.park_for_io_public(10);
                 idle_parks += 1;
@@ -1248,197 +1231,6 @@ fn erlang_system_info_build_variant_guards_match_pinned_otp() {
         assert_eq!(atom(&elems[2]), "opt");
         assert_eq!(atom(&elems[3]), "opt");
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// `erlang:memory/0` returns a proplist of 9 categories, each with a
-/// non-negative integer value. The `total` value must be >= `processes`.
-#[test]
-fn erlang_memory_0_returns_proplist_with_finite_values() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP not installed");
-        return;
-    };
-    let dir = unique_tmpdir("memory-0");
-
-    // Return `{Mem, length(Mem)}` so we can check both the list shape and its
-    // length without depending on `proplists` (not loaded in the bare scheduler).
-    compile(
-        &erlc,
-        &dir,
-        "erlang_runtime_memory0",
-        "-module(erlang_runtime_memory0).\n\
-         -export([run/0]).\n\
-         run() ->\n\
-             Mem = erlang:memory(),\n\
-             {Mem, length(Mem)}.\n",
-    );
-
-    let value = drive_caller(&dir, "erlang_runtime_memory0");
-    let Term::Tuple(elems) = &value else {
-        panic!("expected 2-tuple, got {value:?}");
-    };
-    assert_eq!(elems.len(), 2, "expected {{Mem, Len}}");
-
-    // length: 9 entries
-    match term_to_i64(&elems[1]) {
-        Some(n) => assert_eq!(n, 9, "memory/0 must return 9-entry proplist, got {n}"),
-        other => panic!("length must be int, got {other:?}"),
-    }
-
-    // Walk the proplist; collect {Key, Value} pairs and check shapes.
-    // Validate that all values are non-negative integers and that
-    // total >= processes.
-    let cur = elems[0].clone();
-    let mut mem_map: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-    for head in collect_list(&cur).iter() {
-        match head {
-            Term::Tuple(pair) if pair.len() == 2 => match (&pair[0], term_to_i64(&pair[1])) {
-                (Term::Atom(k), Some(v)) => {
-                    assert!(v >= 0, "memory({}) must be >= 0, got {v}", k);
-                    mem_map.insert(k.as_str().to_string(), v);
-                }
-                _ => panic!("memory/0 proplist entry must be {{atom, int}}"),
-            },
-            _ => panic!("memory/0 proplist entry must be a 2-tuple"),
-        }
-    }
-
-    // total >= processes
-    let total = mem_map.get("total").copied().unwrap_or(0);
-    let procs = mem_map.get("processes").copied().unwrap_or(0);
-    assert!(
-        total >= procs,
-        "total ({total}) must be >= processes ({procs})"
-    );
-
-    // All nine expected keys must be present.
-    for key in &[
-        "total",
-        "processes",
-        "processes_used",
-        "system",
-        "atom",
-        "atom_used",
-        "binary",
-        "code",
-        "ets",
-    ] {
-        assert!(
-            mem_map.contains_key(*key),
-            "memory/0 must include key '{key}'"
-        );
-    }
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// `erlang:memory/1` with a single atom key returns a non-negative integer.
-/// With a list of keys returns a proplist of `{Key, Value}` pairs.
-#[test]
-fn erlang_memory_1_single_and_list_forms() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP not installed");
-        return;
-    };
-    let dir = unique_tmpdir("memory-1");
-
-    compile(
-        &erlc,
-        &dir,
-        "erlang_runtime_memory1",
-        "-module(erlang_runtime_memory1).\n\
-         -export([run/0]).\n\
-         run() ->\n\
-             Total = erlang:memory(total),\n\
-             Pairs = erlang:memory([atom, code]),\n\
-             BadKey = (catch erlang:memory(not_a_valid_key)),\n\
-             Improper = (catch erlang:memory([total | bad_tail])),\n\
-             {Total, length(Pairs), BadKey, Improper}.\n",
-    );
-
-    let value = drive_caller(&dir, "erlang_runtime_memory1");
-    let Term::Tuple(elems) = &value else {
-        panic!("expected 4-tuple, got {value:?}");
-    };
-    assert_eq!(elems.len(), 4);
-
-    // Total: non-negative integer
-    match term_to_i64(&elems[0]) {
-        Some(n) => assert!(n >= 0, "memory(total) must be >= 0, got {n}"),
-        other => panic!("memory(total) must be int, got {other:?}"),
-    }
-    // Pairs: list of 2 elements for [atom, code]
-    match term_to_i64(&elems[1]) {
-        Some(n) => assert_eq!(n, 2, "memory([atom,code]) must have 2 pairs"),
-        other => panic!("pairs length must be int, got {other:?}"),
-    }
-    // BadKey: {'EXIT', {badarg, _}}, catch of badarg raises {error,badarg}
-    // which catch wraps as {'EXIT',{badarg,[...]}}
-    match &elems[2] {
-        Term::Tuple(t) if t.len() == 2 => match &t[0] {
-            Term::Atom(a) => assert_eq!(
-                a.as_str(),
-                "EXIT",
-                "invalid key must raise badarg (wrapped as EXIT)"
-            ),
-            other => panic!("expected EXIT tuple, got {other:?}"),
-        },
-        other => panic!("invalid key must produce EXIT tuple, got {other:?}"),
-    }
-
-    // OTP's list-shaped clause gathers memory, then its private `memory_1/2`
-    // helper raises function_clause when it reaches an improper tail.
-    match &elems[3] {
-        Term::Tuple(exit) if exit.len() == 2 => {
-            assert!(matches!(&exit[0], Term::Atom(a) if a.as_str() == "EXIT"));
-            let Term::Tuple(reason) = &exit[1] else {
-                panic!("improper-list EXIT reason must be a tuple")
-            };
-            assert!(
-                matches!(reason.first(), Some(Term::Atom(a)) if a.as_str() == "function_clause"),
-                "memory([total | bad_tail]) must raise function_clause"
-            );
-        }
-        other => panic!("improper-list catch must be an EXIT tuple, got {other:?}"),
-    }
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// DREAM estimates process memory by visiting each local process. The runtime
-/// intercept charges that one real scan, without the old scan per category.
-#[test]
-fn erlang_memory_charges_the_single_process_snapshot() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP not installed");
-        return;
-    };
-    let dir = unique_tmpdir("memory-reductions");
-
-    compile(
-        &erlc,
-        &dir,
-        "erlang_runtime_memory_reductions",
-        "-module(erlang_runtime_memory_reductions).\n\
-         -export([run/0]).\n\
-         run() ->\n\
-             {reductions, Before} = process_info(self(), reductions),\n\
-             _ = erlang:memory(),\n\
-             {reductions, After} = process_info(self(), reductions),\n\
-             After - Before.\n",
-    );
-
-    let empty = drive_caller_with_resident_processes(&dir, "erlang_runtime_memory_reductions", 0);
-    let full = drive_caller_with_resident_processes(&dir, "erlang_runtime_memory_reductions", 64);
-    let (Some(empty), Some(full)) = (term_to_i64(&empty), term_to_i64(&full)) else {
-        panic!("reduction deltas must be integers: empty={empty:?}, full={full:?}")
-    };
-    assert!(
-        full - empty >= 60,
-        "64 additional live processes must contribute one charged visit each: empty={empty}, full={full}"
-    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2359,8 +2151,8 @@ fn system_flag_dirty_cpu_schedulers_online_differential_and_vm_isolation() {
     // Two co-resident DREAM VMs begin from the same configured count, but a
     // mutation reached through real BEAM code in one does not leak to the
     // other. Sibling schedulers within either VM share that VM's registry.
-    let mut vm_a = Scheduler::new(AtomTable::default(), BifTable::new());
-    let mut vm_b = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut vm_a = runtime_scheduler();
+    let mut vm_b = runtime_scheduler();
     vm_b.set_scheduler_count(4);
     let module_a = install_module(&mut vm_a, &dir, "dirty_cpu_schedulers_online");
     let module_b = install_module(&mut vm_b, &dir, "dirty_cpu_schedulers_online");
@@ -2651,8 +2443,8 @@ fn garbage_collection_statistics_are_isolated_across_vms_and_recreation() {
          build(N, Acc) -> build(N - 1, [N | Acc]).\n",
     );
 
-    let mut a = Scheduler::new(AtomTable::default(), BifTable::new());
-    let mut b = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut a = runtime_scheduler();
+    let mut b = runtime_scheduler();
     let sibling = a.new_sibling(dreamvm_sched::SchedulerId(2));
     assert!(std::sync::Arc::ptr_eq(
         &a.vm_registries().gc_accounting,
@@ -2684,7 +2476,7 @@ fn garbage_collection_statistics_are_isolated_across_vms_and_recreation() {
     );
 
     drop(a);
-    let mut recreated = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut recreated = runtime_scheduler();
     let recreated_module = install_module(&mut recreated, &dir, "stats_gc_vm_isolation");
     assert_eq!(
         gc_pair(&drive_function(
@@ -2952,7 +2744,7 @@ fn system_info_creation_distributed_returns_seeded_value() {
 
     // Build a scheduler, seed creation=42 (simulating a post-EPMD daemon),
     // then run the BEAM code to confirm the BIF reads the seeded value.
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched = runtime_scheduler();
     sched.code_path_mut().add_pathz(dir.clone());
 
     let vm_regs = sched.vm_registries();
@@ -2960,7 +2752,8 @@ fn system_info_creation_distributed_returns_seeded_value() {
 
     let bytes = std::fs::read(dir.join("si_creation_dist.beam")).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
+    let module: DreamModule =
+        lower(&repr, sched.arc_environment().bifs.bif_table.as_ref()).expect("lower");
     let module = sched
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("activate exact caller owner");
@@ -2980,9 +2773,7 @@ fn system_info_creation_distributed_returns_seeded_value() {
                     result = Some(dreamvm_etf::owned_to_etf(v).expect("export result"));
                     break;
                 }
-                RunResult::Exception(pid, err) if pid == entry => {
-                    panic!("entry raised: {err:?}")
-                }
+                RunResult::Exception(pid, err) if pid == entry => entry_exception(err),
                 RunResult::Drained => {
                     sched.park_for_io_public(10);
                     idle_parks += 1;

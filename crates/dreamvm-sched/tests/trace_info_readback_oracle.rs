@@ -59,7 +59,8 @@ fn run_fixture() -> EtfTerm {
     let bytes = dreamvm_test_fixtures::fixture_bytes("trace_info_readback");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
     let atom_table = AtomTable::default();
-    let bif_table = BifTable::new();
+    let mut bif_table = BifTable::new();
+    bif_table.extend_process_bif_resolver();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
     let mut sched = Scheduler::new(atom_table, bif_table);
     let module = sched
@@ -85,9 +86,16 @@ fn run_fixture() -> EtfTerm {
                 panic!("trace_info_readback:run/0 exited abnormally: {reason:?}");
             }
             RunResult::Exception(pid, err) if pid == entry => {
+                if let dreamvm_interp::InterpError::OwnedUncaughtException(error) = err {
+                    panic!(
+                        "trace_info_readback raised: reason={:?} stack={:?}",
+                        dreamvm_etf::owned_to_etf(error.reason().clone()),
+                        dreamvm_etf::owned_to_etf(error.stacktrace().clone())
+                    );
+                }
                 panic!("trace_info_readback:run/0 raised: {err:?}");
             }
-            RunResult::Drained => break,
+            RunResult::Drained => sched.park_for_io_public(1),
             _ => {}
         }
     }
@@ -102,6 +110,7 @@ fn render(t: &EtfTerm) -> String {
     match t {
         EtfTerm::Atom(a) => a.as_str().to_owned(),
         EtfTerm::Integer(n) => n.to_string(),
+        EtfTerm::SmallInteger(n) => n.to_string(),
         EtfTerm::Nil => "[]".to_owned(),
         EtfTerm::Tuple(elements) => {
             let inner = elements.iter().map(render).collect::<Vec<_>>().join(",");

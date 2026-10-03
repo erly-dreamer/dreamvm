@@ -76,6 +76,8 @@ fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
 }
 
 fn fixture_bif_table() -> BifTable {
+    let _lists = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+    let _maps = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
     let mut table = BifTable::new();
     table.extend_process_bif_resolver();
     table

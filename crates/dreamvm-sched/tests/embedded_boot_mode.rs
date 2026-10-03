@@ -258,13 +258,11 @@ fn interactive_missing_module_lazy_loads() {
     );
 
     match outcome {
-        Outcome::Exited(v) => match &v {
-            EtfTerm::Integer(n) => assert_eq!(
-                *n, 42,
-                "interactive mode: callee must have loaded and returned 42"
-            ),
-            other => panic!("expected integer 42, got {other:?}"),
-        },
+        Outcome::Exited(v) => assert_eq!(
+            erly_etf::term_to_i64(&v),
+            Some(42),
+            "interactive mode: callee must have loaded and returned 42",
+        ),
         Outcome::Raised => panic!("process raised; callee should have loaded and run"),
     }
 

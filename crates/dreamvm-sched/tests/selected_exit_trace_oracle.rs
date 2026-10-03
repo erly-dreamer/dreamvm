@@ -142,6 +142,17 @@ fn run_fixture_exit(
     let reason = (0..50_000)
         .find_map(|_| match scheduler.run_one() {
             RunResult::Exited(pid, reason, _) if pid == tracee => Some(reason),
+            RunResult::Exception(
+                pid,
+                dreamvm_interp::InterpError::OwnedUncaughtException(error),
+            ) if pid == tracee => {
+                assert_eq!(error.class(), dreamvm_error::Class::Exit);
+                assert!(
+                    !scheduler.test_contains_resident(&tracee),
+                    "uncaught exit closes its owner"
+                );
+                Some(SchedulerExitReason::Abnormal(error.reason().clone()))
+            }
             RunResult::Exception(pid, error) if pid == tracee => {
                 panic!("selected tracee escaped owner-exit closure: {error:?}")
             }

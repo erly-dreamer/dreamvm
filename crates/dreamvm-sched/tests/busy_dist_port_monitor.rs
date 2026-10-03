@@ -30,9 +30,11 @@ use dreamvm_ir::lower;
 use dreamvm_process::SpawnOpts;
 use dreamvm_resources::DistEvent;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{OwnedTerm, Pid as DreamPid, Port as DreamPort};
+use dreamvm_term::{
+    OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Pid as DreamPid, Port as DreamPort,
+};
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom, Pid as ErlPid, Port as ErlPort};
+use erly_symbols::Atom;
 use std::sync::Arc;
 
 fn make_scheduler() -> Scheduler {
@@ -147,14 +149,21 @@ fn spawn_and_arm_monitor(sched: &mut Scheduler, flag: &str) -> DreamPid {
     ));
     pid
 }
-fn sus_pid() -> DreamPid {
-    let node = "a@host".parse::<Atom>().unwrap();
-    DreamPid::external(ErlPid::new(node, 42, 0, 0))
+#[derive(Default)]
+struct MonitorIdentities {
+    pid: Option<DreamPid>,
+    port: Option<DreamPort>,
 }
-
-fn dist_port() -> DreamPort {
-    let node = "a@host".parse::<Atom>().unwrap();
-    DreamPort::external(ErlPort::new(node, 7, 0))
+impl OwnedTermVisitor for MonitorIdentities {
+    type Error = core::convert::Infallible;
+    fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
+        match event {
+            OwnedTermVisitEvent::Pid(pid) => self.pid = Some(pid),
+            OwnedTermVisitEvent::Port(port) => self.port = Some(port),
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 /// With `busy_dist_port` armed, a `BusyDistPort` event delivers
@@ -165,11 +174,12 @@ fn busy_dist_port_event_delivers_otp_shaped_monitor_message() {
     let mut sched = make_scheduler();
     dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
     let mon_pid = spawn_and_arm_monitor(&mut sched, "busy_dist_port");
-    let sender = sus_pid();
+    let sender = mon_pid.clone();
+    let controller = sched.vm_identity_domain().mint_port(7).unwrap();
 
     sched.dist_inbox_sender().push(DistEvent::BusyDistPort {
         sus_pid: sender.clone(),
-        dist_port: dist_port(),
+        dist_port: controller.clone(),
     });
     for _ in 0..8 {
         let _ = sched.run_one();
@@ -177,19 +187,23 @@ fn busy_dist_port_event_delivers_otp_shaped_monitor_message() {
 
     let messages = take_messages(&mut sched, &mon_pid);
     assert_eq!(messages.len(), 1, "one armed monitor event");
-    let msg = dreamvm_etf::owned_to_etf(messages.into_iter().next().unwrap()).unwrap();
+    let message = messages.into_iter().next().unwrap();
+    let mut identities = MonitorIdentities::default();
+    message
+        .clone()
+        .visit_consuming(&mut identities)
+        .unwrap_or_else(|_| panic!("monitor identities project exactly"));
+    assert_eq!(identities.pid, Some(sender));
+    assert_eq!(identities.port, Some(controller));
+    let msg = dreamvm_etf::owned_to_etf(message).unwrap();
     let EtfTerm::Tuple(elems) = &msg else {
         panic!("monitor message must be a tuple: {msg:?}")
     };
     assert_eq!(elems.len(), 4);
     assert!(matches!(&elems[0],EtfTerm::Atom(a) if a.as_str()=="monitor"));
-    assert!(
-        matches!(&elems[1],EtfTerm::Pid(p) if p==&ErlPid::new("a@host".parse().unwrap(),42,0,0))
-    );
-    assert!(matches!(&elems[2],EtfTerm::Atom(a) if a.as_str()=="busy_dist_port"));
-    assert!(
-        matches!(&elems[3],EtfTerm::Port(p) if p==&ErlPort::new("a@host".parse().unwrap(),7,0))
-    );
+    assert!(matches!(&elems[1], EtfTerm::Pid(_)));
+    assert!(matches!(&elems[2], EtfTerm::Atom(a) if a.as_str()=="busy_dist_port"));
+    assert!(matches!(&elems[3], EtfTerm::Port(_)));
 
     drop(route_call(&mut sched, "clear_monitor", vec![]));
     dreamvm_bif_erlang::vm_registries::clear_current_vm();
@@ -204,11 +218,12 @@ fn busy_dist_port_without_flag_is_discarded() {
     dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
     // Arm only `busy_port` (the local-port flag), NOT `busy_dist_port`.
     let mon_pid = spawn_and_arm_monitor(&mut sched, "busy_port");
-    let sender = sus_pid();
+    let sender = mon_pid.clone();
+    let controller = sched.vm_identity_domain().mint_port(7).unwrap();
 
     sched.dist_inbox_sender().push(DistEvent::BusyDistPort {
         sus_pid: sender,
-        dist_port: dist_port(),
+        dist_port: controller.clone(),
     });
     for _ in 0..8 {
         let _ = sched.run_one();
