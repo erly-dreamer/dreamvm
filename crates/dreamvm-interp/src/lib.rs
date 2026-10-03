@@ -24613,11 +24613,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         site: ResidentStatelessBifSite,
         tail: bool,
         owner: ExecutionModuleDispatchBorrow,
-        service: CodeServiceHandle,
-        caller: Pid,
+        context: selected_atomic_load::AtomicLoadContext,
         inputs: Option<selected_atomic_load::AtomicLoadInputs>,
-        code: Arc<ActivatedExecutionModule>,
     ) -> Result<(), InterpError> {
+        let selected_atomic_load::AtomicLoadContext {
+            service,
+            caller,
+            code,
+        } = context;
         let target = ResidentBifTarget::CodeAtomicLoad;
         if let Some(holder) = self.resident_stateless_bif.as_ref() {
             if holder.resume_ip != self.ip
@@ -52258,10 +52261,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         resident_site,
                         is_tail,
                         self.cur_module.owner().dispatch_borrow(),
-                        service,
-                        caller,
+                        selected_atomic_load::AtomicLoadContext {
+                            service,
+                            caller,
+                            code,
+                        },
                         inputs,
-                        code,
                     )
                     .and_then(|()| self.finish_resident_stateless_bif_replay()),
             );

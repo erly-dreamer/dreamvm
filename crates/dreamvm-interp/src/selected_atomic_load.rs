@@ -30,9 +30,15 @@ pub(super) struct AtomicLoadInputs {
     pub(super) invalid: Option<AtomicLoadInvalid>,
 }
 
+pub(super) struct AtomicLoadContext {
+    pub(super) service: CodeServiceHandle,
+    pub(super) caller: dreamvm_term::Pid,
+    pub(super) code: std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule>,
+}
+
 pub(super) struct AtomicLoadCall {
     code: std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule>,
-    error_location: Option<Option<dreamvm_ir::ResolvedLocation>>,
+    frame_ip: Option<usize>,
     pub(super) service: CodeServiceHandle,
     pub(super) caller: dreamvm_term::Pid,
     pub(super) inputs: AtomicLoadInputs,
@@ -68,7 +74,7 @@ impl AtomicLoadCallOwner {
         }
         storage.push(AtomicLoadCall {
             code,
-            error_location: None,
+            frame_ip: None,
             service,
             caller,
             inputs,
@@ -106,7 +112,7 @@ impl std::ops::DerefMut for AtomicLoadCallOwner {
 
 impl AtomicLoadCall {
     pub(super) fn frame_scan_work(&self) -> usize {
-        if self.inputs.invalid.is_some() && self.error_location.is_none() {
+        if self.inputs.invalid.is_some() && self.frame_ip.is_none() {
             self.code.module().instructions.len().saturating_mul(128)
         } else {
             0
@@ -114,24 +120,20 @@ impl AtomicLoadCall {
     }
 
     pub(super) fn prepare_frame_location(&mut self) -> Result<usize, ResidentStatelessBifFailure> {
-        if self.inputs.invalid.is_some() && self.error_location.is_none() {
+        if self.inputs.invalid.is_some() && self.frame_ip.is_none() {
             let partition = matches!(
                 self.inputs.invalid,
                 Some(AtomicLoadInvalid::Partition { .. })
             );
-            self.error_location = Some(self.error_location(partition)?);
+            self.frame_ip = Some(self.resolve_error_ip(partition)?);
         }
         Ok(self
-            .error_location
-            .as_ref()
-            .and_then(Option::as_ref)
-            .map_or(0, |location| location.file.len().saturating_mul(128)))
+            .frame_ip
+            .and_then(|ip| self.code.module().line_map.location_at_ip_borrowed(ip))
+            .map_or(0, |(file, _)| file.len().saturating_mul(128)))
     }
 
-    fn error_location(
-        &self,
-        partition: bool,
-    ) -> Result<Option<dreamvm_ir::ResolvedLocation>, ResidentStatelessBifFailure> {
+    fn resolve_error_ip(&self, partition: bool) -> Result<usize, ResidentStatelessBifFailure> {
         let module = self.code.module();
         let name = if partition {
             "partition_load"
@@ -151,38 +153,44 @@ impl AtomicLoadCall {
             })
             .ok_or(ResidentStatelessBifFailure::Dispatch)?;
         let mut selected = None;
+        let mut in_function = false;
         for (ip, instruction) in module.instructions.iter().enumerate() {
+            if let dreamvm_ir::Instruction::FuncInfo {
+                function: candidate,
+                arity: candidate_arity,
+                ..
+            } = instruction
+            {
+                in_function = *candidate == function.name && *candidate_arity == arity;
+            }
             let matches = if partition {
                 matches!(instruction, dreamvm_ir::Instruction::FuncInfo {
                     function: candidate, arity: 3, ..
                 } if *candidate == function.name)
             } else {
-                module.function_at_ip(ip).is_some_and(|candidate| {
-                    candidate.name == function.name && candidate.arity == 1
-                }) && match instruction {
-                    dreamvm_ir::Instruction::CallExt { dest, .. }
-                    | dreamvm_ir::Instruction::CallExtOnly { dest, .. } => {
-                        dest.arity == 2
-                            && self
-                                .code
-                                .atom(dest.module)
-                                .is_some_and(|atom| atom.atom().as_str() == "erlang")
-                            && self
-                                .code
-                                .atom(dest.function)
-                                .is_some_and(|atom| atom.atom().as_str() == "error")
+                in_function
+                    && match instruction {
+                        dreamvm_ir::Instruction::CallExt { dest, .. }
+                        | dreamvm_ir::Instruction::CallExtOnly { dest, .. } => {
+                            dest.arity == 2
+                                && self
+                                    .code
+                                    .atom(dest.module)
+                                    .is_some_and(|atom| atom.atom().as_str() == "erlang")
+                                && self
+                                    .code
+                                    .atom(dest.function)
+                                    .is_some_and(|atom| atom.atom().as_str() == "error")
+                        }
+                        _ => false,
                     }
-                    _ => false,
-                }
             };
-            if matches {
-                if selected.replace(ip).is_some() {
-                    return Err(ResidentStatelessBifFailure::Dispatch);
-                }
+            if matches && selected.replace(ip).is_some() {
+                return Err(ResidentStatelessBifFailure::Dispatch);
             }
         }
         let ip = selected.ok_or(ResidentStatelessBifFailure::Dispatch)?;
-        Ok(module.location_at_ip(ip))
+        Ok(ip)
     }
 
     pub(super) fn root_count(&self) -> usize {
@@ -315,7 +323,7 @@ impl AtomicLoadCall {
             .source
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        if self.inputs.invalid.is_some() {
+        if let Some(invalid) = self.inputs.invalid.as_ref() {
             if self.error_build.is_some() {
                 return Ok(None);
             }
@@ -336,12 +344,7 @@ impl AtomicLoadCall {
             paths
                 .try_reserve_exact(count)
                 .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-            match self
-                .inputs
-                .invalid
-                .as_ref()
-                .expect("an invalid call retains its frame purpose")
-            {
+            match invalid {
                 AtomicLoadInvalid::Element => paths.push(OwnedTermRolePath::root()),
                 AtomicLoadInvalid::Partition { tail } => {
                     paths.push(
@@ -382,11 +385,21 @@ impl AtomicLoadCall {
                     .iter()
                     .map(|part| matches!(part, AtomicLoadPart::Binary { .. })),
             );
-            let location = self
-                .error_location
-                .as_ref()
-                .ok_or(ResidentStatelessBifFailure::StaleRequest)?
-                .clone();
+            let ip = self
+                .frame_ip
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            let location = if let Some((file, line)) =
+                self.code.module().line_map.location_at_ip_borrowed(ip)
+            {
+                let mut copied = String::new();
+                copied
+                    .try_reserve_exact(file.len())
+                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                copied.push_str(file);
+                Some(dreamvm_ir::ResolvedLocation { file: copied, line })
+            } else {
+                None
+            };
             let plan =
                 PreparedTermBuildPlan::build(count, move |builder, roots| {
                     let first =

@@ -4864,6 +4864,18 @@ impl LineMap {
     /// `ip`. `None` when no `line` marker precedes `ip` (or the map is empty),
     /// in which case the caller falls back to the no-location behaviour.
     pub fn location_at_ip(&self, ip: usize) -> Option<ResolvedLocation> {
+        let (file, line) = self.location_at_ip_borrowed(ip)?;
+        Some(ResolvedLocation {
+            file: file.to_owned(),
+            line,
+        })
+    }
+
+    /// Borrow the source file and line active at an instruction offset.
+    ///
+    /// This uses the same preceding-marker rule as [`Self::location_at_ip`]
+    /// without allocating. The borrow remains tied to this immutable map.
+    pub fn location_at_ip_borrowed(&self, ip: usize) -> Option<(&str, u32)> {
         // partition_point gives the count of entries with offset <= ip; the
         // last such entry is the active location. (entries is sorted by ip.)
         let idx = self.entries.partition_point(|&(off, _, _)| off <= ip);
@@ -4871,10 +4883,7 @@ impl LineMap {
             return None;
         }
         let (_, file_idx, line) = self.entries[idx - 1];
-        Some(ResolvedLocation {
-            file: self.files[file_idx as usize].clone(),
-            line,
-        })
+        Some((&self.files[file_idx as usize], line))
     }
 
     /// Whether any recorded location names source line `line`.
