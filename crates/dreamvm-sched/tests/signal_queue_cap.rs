@@ -186,6 +186,10 @@ fn signal_queue_cap_off_is_byte_for_byte_c_beam() {
         "with the cap off the flooded process must drain and re-park, not die; got {slot:?}"
     );
 
+    // The first selected signal boundary nominates owner Service. The next
+    // scheduler entry folds that service before any BEAM receive resumes.
+    let _ = sched.run_one();
+
     let (signal_len, links) = sched
         .test_with_resident(&pid, |process| {
             (
@@ -228,6 +232,10 @@ fn signal_queue_cap_below_threshold_drains_normally() {
         matches!(slot, RunResult::Waiting(ref p) if p == &pid),
         "an under-cap signal burst must drain and re-park; got {slot:?}"
     );
+
+    // The first selected signal boundary nominates owner Service. The next
+    // scheduler entry folds that service before any BEAM receive resumes.
+    let _ = sched.run_one();
 
     let (signal_len, links) = sched
         .test_with_resident(&pid, |process| {

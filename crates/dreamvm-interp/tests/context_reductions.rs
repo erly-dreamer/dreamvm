@@ -14,7 +14,6 @@ use std::process::Command;
 use dreamvm::Vm;
 use dreamvm_interp::{LatencyPolicy, SchedulingPolicy};
 use dreamvm_test_toolchain::OtpInstallation;
-use erly_etf::Term;
 
 const FIXTURE: &str = "context_reductions";
 

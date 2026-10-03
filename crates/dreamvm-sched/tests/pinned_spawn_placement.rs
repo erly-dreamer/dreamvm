@@ -10,8 +10,8 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::{ExitReason, SpawnOpts};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet, home_index};
-use dreamvm_term::Term;
+use dreamvm_sched::{RunResult, Scheduler, SchedulerSet, home_index};
+use erly_etf::Term;
 
 fn spawn_burst_module(scheduler: &Scheduler) -> (DreamModule, dreamvm_term::AtomIndex) {
     let bytes = dreamvm_test_fixtures::fixture_bytes("fairness_spawn_burst");
@@ -40,14 +40,10 @@ fn spawn_burst_children_stay_local_with_coherent_routing() {
     let module = schedulers[0]
         .activate_portable_module(Arc::new(module))
         .expect("activate spawn-burst module");
-    let parent = schedulers[0].spawn_activated_module(
-        module,
-        EntryPoint {
-            function: run,
-            args: vec![Term::int(K)],
-        },
-        SpawnOpts::default(),
-    );
+    let entry = schedulers[0]
+        .prepare_selected_direct_entry(run, &[Term::Integer(K as i32)])
+        .expect("admit exact burst argument");
+    let parent = schedulers[0].spawn_activated_module(module, entry, SpawnOpts::default());
 
     let mut owner = schedulers.remove(0);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -117,14 +113,10 @@ fn one_scheduler_admission_needs_no_placement_override() {
     let module = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate one-scheduler burst module");
-    scheduler.spawn_activated_module(
-        module,
-        EntryPoint {
-            function: run,
-            args: vec![Term::int(0)],
-        },
-        SpawnOpts::default(),
-    );
+    let entry = scheduler
+        .prepare_selected_direct_entry(run, &[Term::SmallInteger(0)])
+        .expect("admit exact empty burst argument");
+    scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
     let _ = scheduler.run_one();
     assert!(scheduler.migration_override().is_empty());
 }
