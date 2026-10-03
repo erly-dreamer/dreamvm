@@ -80,6 +80,10 @@ share the same immutable reader while preserving exact slot and payload checks.
 The immutable owner and role slices remain borrowed while tasks advance. Descendant admission does not replace either canonical root; a
 required holder rebind returns first. The memo is lexical only, and the next
 invocation rechecks role receipts and publication before requalification.
+Fresh or sole scalar root pairs use the remaining invocation quantum for
+equality and ordering in the same engine. Compound values, pending admission,
+and failed scalar probes retain preflight between engine units and the
+original refusal ordering.
 
 Resident Flat-map selection and point membership compare tuple keys with
 immediate fields through the same immutable reader before requesting a

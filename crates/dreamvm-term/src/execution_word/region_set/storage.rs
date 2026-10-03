@@ -37233,6 +37233,65 @@ impl RegionSetOwner {
                     });
                 continue;
             }
+            // Scalar roots cannot request descendant admission. Let the
+            // existing engine spend this invocation's remaining quantum while
+            // keeping every compound or uncertain probe on its one-step path.
+            let scalar_relation = match purpose {
+                PreparedLexicalSemanticPurpose::ExactEquality => {
+                    Some(PreparedLexicalSemanticRelation::ExactEquality)
+                }
+                PreparedLexicalSemanticPurpose::EquivalentEquality => {
+                    Some(PreparedLexicalSemanticRelation::EquivalentEquality)
+                }
+                PreparedLexicalSemanticPurpose::TotalOrder => {
+                    Some(PreparedLexicalSemanticRelation::TotalOrder)
+                }
+                PreparedLexicalSemanticPurpose::ArithmeticOrder => {
+                    Some(PreparedLexicalSemanticRelation::ArithmeticOrder)
+                }
+                _ => None,
+            };
+            let sole_root_values = matches!(workspace.semantic.pair_tasks.as_slice(),
+                [PreparedLexicalSemanticPairTask::Values {
+                    left: PreparedLexicalSemanticValueLocus::Root,
+                    right: PreparedLexicalSemanticValueLocus::Root,
+                    relation,
+                }] if Some(*relation) == scalar_relation);
+            let root_cursor = match workspace.semantic.scalar_cursor {
+                None => true,
+                Some(PreparedLexicalSemanticScalarCursor::Pair {
+                    left: PreparedLexicalSemanticValueLocus::Root,
+                    right: PreparedLexicalSemanticValueLocus::Root,
+                    relation,
+                    ..
+                }) => Some(relation) == scalar_relation,
+                _ => false,
+            };
+            let scalar_quantum = scalar_relation.is_some()
+                && workspace.semantic.pending_pair_capacity.is_none()
+                && workspace.semantic.pending_hash_capacity.is_none()
+                && workspace
+                    .semantic
+                    .pending_hybrid_base_child(PreparedMapUpdateResidentSemanticTaskSide::PairLeft)
+                    .is_none()
+                && workspace
+                    .semantic
+                    .pending_hybrid_base_child(PreparedMapUpdateResidentSemanticTaskSide::PairRight)
+                    .is_none()
+                && (workspace.semantic.is_clear() || sole_root_values && root_cursor)
+                && matches!(
+                    left_source.value(PreparedLexicalSemanticValueLocus::Root),
+                    Ok(SemanticValue::Scalar(_))
+                )
+                && matches!(
+                    right_source.value(PreparedLexicalSemanticValueLocus::Root),
+                    Ok(SemanticValue::Scalar(_))
+                );
+            let slice_budget = if scalar_quantum {
+                work_budget - work_charged
+            } else {
+                1
+            };
             let mut slice_failure_work = 0_usize;
             let progress = self
                 .start_or_resume_lexical_semantic_sources_inner(
@@ -37241,7 +37300,7 @@ impl RegionSetOwner {
                     purpose,
                     left_source,
                     right_source,
-                    1,
+                    slice_budget,
                     &mut slice_failure_work,
                 )
                 .map_err(|rejection| {
@@ -89004,6 +89063,35 @@ mod tests {
             .unwrap(),
             PreparedLexicalSemanticResult::Ordering(core::cmp::Ordering::Less)
         );
+        let scalar_roots = vec![
+            ExecutionWord::atom(atom_registry::intern_atom(&long_left).index()).unwrap(),
+            ExecutionWord::atom(atom_registry::intern_atom(&long_right).index()).unwrap(),
+        ];
+        for budget in [64, 1] {
+            let mut roots = scalar_roots.clone();
+            let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+            assert_eq!(
+                try_finish_map_update_semantic_pair_for_test(
+                    &tuple_owner,
+                    &domain.lease,
+                    &capability,
+                    54,
+                    &mut workspace,
+                    &mut roots,
+                    PreparedLexicalSemanticPurpose::TotalOrder,
+                    0,
+                    1,
+                    None,
+                    budget,
+                )
+                .unwrap(),
+                PreparedLexicalSemanticResult::Ordering(core::cmp::Ordering::Less)
+            );
+            assert_eq!(
+                roots, scalar_roots,
+                "scalar ordering admits no descendant roots"
+            );
+        }
         tuple_owner.close();
         owner.close();
     }
