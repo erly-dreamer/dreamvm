@@ -376,19 +376,43 @@ use std::num::NonZeroU64;
 
 struct UnsignedDestination {
     resident: Resident,
-    roots: Vec<usize>,
+    roots: Vec<(NonZeroU64, Option<usize>)>,
+    free: Vec<(usize, usize)>,
     result: Option<Result<Term, ExceptionSpec>>,
 }
 impl UnsignedDestination {
     fn root_index(&self, root: YieldingRootId) -> Result<usize, YieldingResumeFailure> {
         let (wrapper, slot, generation) = root.resident_parts();
-        if wrapper != NonZeroU64::MIN || generation != NonZeroU64::MIN {
+        if wrapper != NonZeroU64::MIN {
             return Err(YieldingResumeFailure::InvalidRoot);
         }
         self.roots
             .get(slot)
-            .copied()
+            .filter(|(expected, _)| *expected == generation)
+            .and_then(|(_, index)| *index)
             .ok_or(YieldingResumeFailure::InvalidRoot)
+    }
+    fn retain(&mut self, word: ExecutionWord) -> YieldingRootId {
+        let slot = if let Some((slot, index)) = self.free.pop() {
+            self.resident.words[index] = word;
+            let generation = NonZeroU64::new(
+                self.roots[slot]
+                    .0
+                    .get()
+                    .checked_add(1)
+                    .expect("root generation"),
+            )
+            .unwrap();
+            self.roots[slot] = (generation, Some(index));
+            slot
+        } else {
+            let index = self.resident.words.len();
+            self.resident.words.push(word);
+            let slot = self.roots.len();
+            self.roots.push((NonZeroU64::MIN, Some(index)));
+            slot
+        };
+        YieldingRootId::from_resident_parts(NonZeroU64::MIN, slot, self.roots[slot].0)
     }
     fn with_root<R>(
         &self,
@@ -466,9 +490,26 @@ impl YieldingResumeDestination for UnsignedDestination {
     }
     fn pop_list_root(
         &mut self,
-        _source: YieldingRootId,
+        source: YieldingRootId,
     ) -> Result<YieldingListCell, YieldingResumeFailure> {
-        Err(YieldingResumeFailure::BackendInvariant)
+        let index = self.root_index(source)?;
+        let mut cursor = self.resident.words[index];
+        let mut head = cursor;
+        let kind = self
+            .resident
+            .owner
+            .project_owner_list_cell_into(&mut cursor, &mut head)
+            .map_err(|_| YieldingResumeFailure::Projection)?;
+        match kind {
+            dreamvm_term::RegionSetResidentListCell::Nil => Ok(YieldingListCell::Nil),
+            dreamvm_term::RegionSetResidentListCell::Improper => Ok(YieldingListCell::Improper),
+            dreamvm_term::RegionSetResidentListCell::Cons => {
+                self.resident.words[index] = cursor;
+                Ok(YieldingListCell::Cons {
+                    head: self.retain(head),
+                })
+            }
+        }
     }
     fn tuple_arity(
         &mut self,
@@ -485,12 +526,17 @@ impl YieldingResumeDestination for UnsignedDestination {
     }
     fn retain_root(
         &mut self,
-        _source: YieldingRootId,
+        source: YieldingRootId,
     ) -> Result<YieldingRootId, YieldingResumeFailure> {
-        Err(YieldingResumeFailure::BackendInvariant)
+        let index = self.root_index(source)?;
+        Ok(self.retain(self.resident.words[index]))
     }
-    fn release_root(&mut self, _root: YieldingRootId) -> Result<(), YieldingResumeFailure> {
-        Err(YieldingResumeFailure::BackendInvariant)
+    fn release_root(&mut self, root: YieldingRootId) -> Result<(), YieldingResumeFailure> {
+        let index = self.root_index(root)?;
+        let (_, slot, _) = root.resident_parts();
+        self.roots[slot].1 = None;
+        self.free.push((slot, index));
+        Ok(())
     }
     fn roots_equal(
         &mut self,
@@ -505,9 +551,9 @@ impl YieldingResumeDestination for UnsignedDestination {
     }
     fn small_integer(
         &mut self,
-        _root: YieldingRootId,
+        root: YieldingRootId,
     ) -> Result<Option<i64>, YieldingResumeFailure> {
-        Err(YieldingResumeFailure::BackendInvariant)
+        self.with_root(root, |value| value.as_small())
     }
     fn install_map_snapshot_step(
         &mut self,
@@ -530,6 +576,26 @@ fn drive_unsigned(
     resident: Resident,
     start: dreamvm_error::YieldingBifStart,
 ) -> Result<Term, ExceptionSpec> {
+    drive_with_reductions(resident, start).0
+}
+
+pub fn call_with_reductions(
+    table: &dreamvm_bif_erlang::BifTable,
+    module: &str,
+    function: &str,
+    args: &[Term],
+) -> (Result<Term, ExceptionSpec>, u64) {
+    let (resident, dispatch) = dispatch(table, module, function, args);
+    match dispatch {
+        Dispatch::Complete(result) => (result, 0),
+        Dispatch::Yielding(start) => drive_with_reductions(resident, start),
+    }
+}
+
+fn drive_with_reductions(
+    resident: Resident,
+    start: dreamvm_error::YieldingBifStart,
+) -> (Result<Term, ExceptionSpec>, u64) {
     assert_eq!(start.map_snapshot_seed_count(), 0);
     let count = start.root_seed_count();
     let roots = (0..count)
@@ -540,7 +606,7 @@ fn drive_unsigned(
                 panic!("unsigned codecs retain only actual arguments");
             };
             assert!(argument < resident.words.len());
-            argument
+            (NonZeroU64::MIN, Some(argument))
         })
         .collect();
     let ids = (0..count)
@@ -550,16 +616,29 @@ fn drive_unsigned(
     let mut destination = UnsignedDestination {
         resident,
         roots,
+        free: Vec::new(),
         result: None,
     };
+    let mut reductions = 0u64;
     for _ in 0..256 {
         match continuation
             .resume(&mut YieldingResumeContext::new(&mut destination))
             .expect("current resident codec sources")
         {
-            YieldingBifStep::Yielded { .. } => assert!(destination.result.is_none()),
-            YieldingBifStep::Complete { .. } => {
-                return destination.result.expect("installed codec terminal");
+            YieldingBifStep::Yielded {
+                reductions: charged,
+            } => {
+                reductions += u64::from(charged);
+                assert!(destination.result.is_none());
+            }
+            YieldingBifStep::Complete {
+                reductions: charged,
+            } => {
+                reductions += u64::from(charged);
+                return (
+                    destination.result.expect("installed codec terminal"),
+                    reductions,
+                );
             }
             _ => panic!("unsigned codecs do not install asynchronous traps"),
         }

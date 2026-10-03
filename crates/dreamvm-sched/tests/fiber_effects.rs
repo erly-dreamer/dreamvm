@@ -13,11 +13,11 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::ActivatedExecutionModule;
+use dreamvm_error::TrapCompletion;
 use dreamvm_fiber::{
     CallError, DEFAULT_STACK_BYTES, EvalError as FiberEvalError, Fiber, FiberBuild, FiberFuture,
     Timeout,
 };
-use dreamvm_error::TrapCompletion;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_messaging::{Delivery, Dest, KernelMask, ProcessEffectError, Request, Sig, classify};
 use dreamvm_nif::{Decode, Encode, OwnedTerm};
@@ -64,7 +64,9 @@ fn build_fiber_sched() -> (Scheduler, Arc<ActivatedExecutionModule>) {
 }
 
 fn build_fiber_sched_on(node: Option<&str>) -> (Scheduler, Arc<ActivatedExecutionModule>) {
-    let bif_table = BifTable::new();
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let mut bif_table = BifTable::new();
+    bif_table.extend_process_bif_resolver();
     let atom_table = AtomTable::default();
     let bytes = dreamvm_test_fixtures::fixture_bytes("fairness_balanced");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
@@ -160,6 +162,33 @@ fn normal_completion() -> TrapCompletion {
     ))
 }
 
+fn start_exit(sched: &mut Scheduler, target: &DreamPid, reason: &str) {
+    let module_name = sched.atom_table().intern("signal_drain_sites").unwrap();
+    let module = if let Some(module) = sched.acquire_current_dispatch_module(&module_name) {
+        module
+    } else {
+        let repr =
+            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("signal_drain_sites"))
+                .expect("parse exit producer");
+        let module = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower exit producer");
+        sched
+            .activate_portable_module(Arc::new(module))
+            .expect("activate exit producer")
+    };
+    let function = sched.atom_table().intern("exit_port").unwrap();
+    let entry = sched
+        .prepare_selected_direct_entry(
+            function,
+            &[
+                erly_etf::Term::Pid(target.to_erly()),
+                erly_etf::Term::Atom(erly_symbols::Atom::known(reason)),
+            ],
+        )
+        .expect("admit exit producer arguments");
+    sched.spawn_activated_module(module, entry, SpawnOpts::default());
+}
+
 fn take_message(sched: &mut Scheduler, pid: &DreamPid) -> Option<dreamvm_term::OwnedTerm> {
     match sched.test_take_mailbox_message(pid) {
         Ok(message) => message,
@@ -175,8 +204,14 @@ fn classify_owned<T: Decode>(source: dreamvm_term::OwnedTerm) -> Delivery<T> {
     let mut session = classify::<T>(source, KernelMask::EMPTY);
     for _ in 0..20_000 {
         match session.resume(256) {
-            SelectedDeliveryProgress::Pending { session: pending, .. } => session = pending,
-            SelectedDeliveryProgress::NeedCapacity { session: pending, request, .. } => {
+            SelectedDeliveryProgress::Pending {
+                session: pending, ..
+            } => session = pending,
+            SelectedDeliveryProgress::NeedCapacity {
+                session: pending,
+                request,
+                ..
+            } => {
                 session = match request {
                     dreamvm_nif::OwnedDecodeCapacityRequest::CursorWork(required) => {
                         pending.reserve_cursor_capacity(required)
@@ -184,7 +219,11 @@ fn classify_owned<T: Decode>(source: dreamvm_term::OwnedTerm) -> Delivery<T> {
                     _ => panic!("selected delivery requested unsupported capacity"),
                 };
             }
-            SelectedDeliveryProgress::Ready { delivery, retired_source, .. } => {
+            SelectedDeliveryProgress::Ready {
+                delivery,
+                retired_source,
+                ..
+            } => {
                 drop(retired_source);
                 return delivery;
             }
@@ -497,8 +536,10 @@ fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
 
     let (reason, _val) =
         drive_until_exit(&mut sched, &client, 200_000).expect("the fiber must resume on its reply");
-    assert!(matches!(reason, SchedulerExitReason::Normal),
-        "the fiber decoded Pong and returned normally");
+    assert!(
+        matches!(reason, SchedulerExitReason::Normal),
+        "the fiber decoded Pong and returned normally"
+    );
 
     // The post-reply demonitor ran: no monitor lingers on the server.
     assert!(
@@ -590,7 +631,10 @@ fn fiber_call_routes_to_a_registered_server_on_a_sibling_scheduler() {
     let (target, source) = from
         .into_unscoped_node_reply_source(Pong { seq: 11 })
         .unwrap_or_else(|_| panic!("the selected server reply is unscoped"));
-    assert_eq!(target.as_pid().map(DreamPid::to_erly), Some(fiber.to_erly()));
+    assert_eq!(
+        target.as_pid().map(DreamPid::to_erly),
+        Some(fiber.to_erly())
+    );
     scheds[SERVER_SCHED]
         .host_op_sender()
         .send_selected_reply_source(server.clone(), target, source)
@@ -655,7 +699,10 @@ fn fiber_send_and_self_pid_effect_verbs() {
 
     let (reason, _val) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the fiber must complete after its effects");
-    assert!(matches!(reason, SchedulerExitReason::Normal), "self_pid + send both succeeded");
+    assert!(
+        matches!(reason, SchedulerExitReason::Normal),
+        "self_pid + send both succeeded"
+    );
 
     // The collector received the fiber's send.
     let got = sched
@@ -811,7 +858,10 @@ fn fiber_global_call_runs_the_real_resolver_then_monitored_gen_call() {
     let (target, source) = from
         .into_unscoped_node_reply_source(Pong { seq: 19 })
         .unwrap_or_else(|_| panic!("the selected server reply is unscoped"));
-    assert_eq!(target.as_pid().map(DreamPid::to_erly), Some(fiber.to_erly()));
+    assert_eq!(
+        target.as_pid().map(DreamPid::to_erly),
+        Some(fiber.to_erly())
+    );
     sched
         .host_op_sender()
         .send_selected_reply_source(server.clone(), target, source)
@@ -2275,7 +2325,8 @@ fn answer_envelope<T: Encode + Send + 'static>(
         .into_unscoped_node_reply_source(reply)
         .unwrap_or_else(|_| panic!("the selected scattered reply is unscoped"));
     assert_eq!(target.as_pid(), Some(client));
-    sched.host_op_sender()
+    sched
+        .host_op_sender()
         .send_selected_reply_source(server.clone(), target, source)
         .unwrap_or_else(|_| panic!("the exact server generation admits its reply"));
 }
@@ -2337,7 +2388,11 @@ fn fiber_multi_call_scatters_and_gathers_typed_replies() {
             break;
         }
     }
-    assert_eq!(first_server.len(), 2, "the scatter reaches both repeated input slots");
+    assert_eq!(
+        first_server.len(),
+        2,
+        "the scatter reaches both repeated input slots"
+    );
     let second = second_server.expect("the scatter reaches the second server");
     let later = first_server.pop().expect("second repeated input");
     let earlier = first_server.pop().expect("first repeated input");
@@ -2349,8 +2404,10 @@ fn fiber_multi_call_scatters_and_gathers_typed_replies() {
 
     let (reason, _val) = drive_until_exit(&mut sched, &client, 200_000)
         .expect("the fiber must complete once both replies arrive");
-    assert!(matches!(reason, SchedulerExitReason::Normal),
-        "multi_call gathered every typed reply in input order");
+    assert!(
+        matches!(reason, SchedulerExitReason::Normal),
+        "multi_call gathered every typed reply in input order"
+    );
 }
 
 #[test]
@@ -2360,6 +2417,16 @@ fn fiber_multi_call_preserves_server_down_reasons_and_decode_errors() {
 
     let missing = sched.test_admit_resident(SpawnOpts::default());
     sched.terminate_process(&missing, ExitReason::Normal);
+    for _ in 0..1_000 {
+        if !sched.test_contains_resident(&missing) {
+            break;
+        }
+        let _ = sched.run_one();
+    }
+    assert!(
+        !sched.test_contains_resident(&missing),
+        "the missing input physically retires"
+    );
     let doomed = sched.test_admit_resident(SpawnOpts::default());
     let bad_reply = sched.test_admit_resident(SpawnOpts::default());
     let servers = [
@@ -2379,20 +2446,20 @@ fn fiber_multi_call_preserves_server_down_reasons_and_decode_errors() {
         let Err(CallError::ServerDown(reason)) = result else {
             panic!("a dead local pid must return ServerDown(noproc): {result:?}");
         };
-        assert!(matches!(
-            reason.borrow().raw().view(),
-            ReprView::Atom(atom) if atom.atom().as_str() == "noproc"
-        ));
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(reason).unwrap(),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("noproc"))
+        );
 
         let (server, result) = outcomes.next().expect("doomed slot").into_parts();
         assert_eq!(server, expected_servers[1]);
         let Err(CallError::ServerDown(reason)) = result else {
             panic!("the exiting server must return its exact reason: {result:?}");
         };
-        assert!(matches!(
-            reason.borrow().raw().view(),
-            ReprView::Atom(atom) if atom.atom().as_str() == "shutdown"
-        ));
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(reason).unwrap(),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("shutdown"))
+        );
 
         let (server, result) = outcomes.next().expect("decode slot").into_parts();
         assert_eq!(server, expected_servers[2]);
@@ -2408,10 +2475,10 @@ fn fiber_multi_call_preserves_server_down_reasons_and_decode_errors() {
     for _ in 0..40_000 {
         let _ = sched.run_one();
         let doomed_received = sched
-            .test_with_resident(&doomed, |p| !p.inbox.peek_all().is_empty())
+            .test_with_resident(&doomed, |p| p.inbox.message_len() != 0)
             .unwrap_or(false);
         let bad_received = sched
-            .test_with_resident(&bad_reply, |p| !p.inbox.peek_all().is_empty())
+            .test_with_resident(&bad_reply, |p| p.inbox.message_len() != 0)
             .unwrap_or(false);
         if doomed_received && bad_received {
             break;
@@ -2427,7 +2494,7 @@ fn fiber_multi_call_preserves_server_down_reasons_and_decode_errors() {
             .unwrap_or(false),
         "multi-call must monitor a live server before sending"
     );
-    sched.terminate_process(&doomed, ExitReason::Abnormal(atom_b(b"shutdown")));
+    start_exit(&mut sched, &doomed, "shutdown");
     for _ in 0..1_000 {
         let _ = sched.run_one();
         if sched
@@ -2700,8 +2767,10 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
 
     let (reason, _val) =
         drive_until_exit(&mut sched, &fiber, 200_000).expect("the fiber must complete");
-    assert!(matches!(reason, SchedulerExitReason::Normal),
-        "pg_monitor snapshot + PgJoin classify both held");
+    assert!(
+        matches!(reason, SchedulerExitReason::Normal),
+        "pg_monitor snapshot + PgJoin classify both held"
+    );
 }
 
 /// `start_timer_at` / `send_after_at` take an ABSOLUTE deadline on the same

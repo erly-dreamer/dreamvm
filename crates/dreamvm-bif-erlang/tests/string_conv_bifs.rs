@@ -407,31 +407,42 @@ fn iolist_size_deep_nesting_does_not_use_the_native_stack() {
 
 #[test]
 fn iolist_walk_charges_one_reduction_per_eight_cells() {
-    use dreamvm_error::extra_reductions::take_extra_reductions;
-
     // A bare binary visits one element whatever its size, so it charges the
     // floor -- not `byte_size/8`, which a `len(arg1)` descriptor would give.
-    let _ = take_extra_reductions();
-    call("iolist_size", 1, &[Term::Binary(vec![0u8; 64 * 1024])]).expect("binary iodata");
-    assert_eq!(take_extra_reductions(), 1);
+    let (result, reductions) = selected_bif::call_with_reductions(
+        &dreamvm_bif_erlang::BifTable::new(),
+        "erlang",
+        "iolist_size",
+        &[Term::Binary(vec![0u8; 64 * 1024])],
+    );
+    result.expect("binary iodata");
+    assert_eq!(reductions, 1);
 
     // A flat list of 800 bytes visits 800 cons cells plus the terminating
     // `[]`: (801 - 1) / 8 + 1.
     let flat = (0..800).rev().fold(nil(), |t, i| cons(int(i % 256), t));
-    let _ = take_extra_reductions();
-    call("iolist_size", 1, std::slice::from_ref(&flat)).expect("flat iodata");
-    assert_eq!(take_extra_reductions(), 101);
+    let (result, reductions) = selected_bif::call_with_reductions(
+        &dreamvm_bif_erlang::BifTable::new(),
+        "erlang",
+        "iolist_size",
+        std::slice::from_ref(&flat),
+    );
+    result.expect("flat iodata");
+    assert_eq!(reductions, 101);
 }
 
 #[test]
 fn iolist_walk_charges_the_work_that_found_a_bad_element() {
-    use dreamvm_error::extra_reductions::take_extra_reductions;
-
     // OTP's `L_return` bumps reductions on the type-error exit too.
     let bad = (0..800)
         .rev()
         .fold(cons(atom_term("nope"), nil()), |t, i| cons(int(i % 256), t));
-    let _ = take_extra_reductions();
-    call("iolist_size", 1, &[bad]).expect_err("atom is not iodata");
-    assert_eq!(take_extra_reductions(), 101);
+    let (result, reductions) = selected_bif::call_with_reductions(
+        &dreamvm_bif_erlang::BifTable::new(),
+        "erlang",
+        "iolist_size",
+        &[bad],
+    );
+    assert_eq!(result.unwrap_err(), ExceptionSpec::Badarg);
+    assert_eq!(reductions, 101);
 }
