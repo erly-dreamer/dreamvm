@@ -51,9 +51,9 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::{ExitReason, SpawnOpts};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
+use erly_etf::Term;
 
 // ---------------------------------------------------------------------------
 // Harness (same shape as dbg_trace_smoke_oracle.rs)
@@ -91,8 +91,9 @@ fn run_entry(entry_fn: &str) -> Term {
     let mut result: Option<Term> = None;
     for _ in 0..1_000_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if pid == entry => {
-                result = Some(value);
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
+                result =
+                    Some(dreamvm_etf::owned_to_etf(value).expect("portable trace-session result"));
                 break;
             }
             RunResult::Exited(pid, reason, _) if pid == entry => {
@@ -112,13 +113,13 @@ fn run_entry(entry_fn: &str) -> Term {
 /// Materialise a proper Erlang list term into a `Vec<Term>`.
 fn term_list_to_vec(t: &Term) -> Vec<Term> {
     let mut out = Vec::new();
-    let mut cur = t.clone();
+    let mut cur = t;
     loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(h, tl) => {
-                out.push(h.clone());
-                cur = tl.clone();
+        match cur {
+            Term::Nil => break,
+            Term::List { elements, tail } => {
+                out.extend(elements.iter().cloned());
+                cur = tail;
             }
             other => panic!("expected a proper list, got {other:?}"),
         }
@@ -131,21 +132,18 @@ fn term_list_to_vec(t: &Term) -> Vec<Term> {
 // ---------------------------------------------------------------------------
 
 fn assert_atom(t: &Term, expected: &str) {
-    match t.view() {
-        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), expected, "atom mismatch"),
+    match t {
+        Term::Atom(a) => assert_eq!(a.as_str(), expected, "atom mismatch"),
         other => panic!("expected atom {expected}, got {other:?}"),
     }
 }
 
 fn assert_is_pid(t: &Term) {
-    assert!(
-        matches!(t.view(), ReprView::Pid(_)),
-        "expected a pid, got {t:?}"
-    );
+    assert!(matches!(t, Term::Pid(_)), "expected a pid, got {t:?}");
 }
 
 fn tuple_elems(t: &Term) -> Vec<Term> {
-    let ReprView::Tuple(elems) = t.view() else {
+    let Term::Tuple(elems) = t else {
         panic!("expected a tuple, got {t:?}");
     };
     elems.to_vec()
@@ -156,8 +154,9 @@ fn assert_int_list_123(t: &Term) {
     let elems = term_list_to_vec(t);
     let got: Vec<i64> = elems
         .iter()
-        .map(|e| match e.view() {
-            ReprView::Int(n) => n,
+        .map(|e| match e {
+            Term::SmallInteger(n) => i64::from(*n),
+            Term::Integer(n) => i64::from(*n),
             other => panic!("expected int in list, got {other:?}"),
         })
         .collect();
@@ -175,7 +174,7 @@ fn assert_receive_event(t: &Term) {
     assert_eq!(payload.len(), 3, "{{do, N, From}} payload arity");
     assert_atom(&payload[0], "do");
     assert!(
-        matches!(payload[1].view(), ReprView::Int(3)),
+        matches!(payload[1], Term::SmallInteger(3) | Term::Integer(3)),
         "N must be 3, got {:?}",
         payload[1]
     );
@@ -196,7 +195,7 @@ fn assert_call_event(t: &Term) {
     let args = term_list_to_vec(&mfa[2]);
     assert_eq!(args.len(), 1, "compute/1 takes one arg");
     assert!(
-        matches!(args[0].view(), ReprView::Int(3)),
+        matches!(args[0], Term::SmallInteger(3) | Term::Integer(3)),
         "call arg must be 3, got {:?}",
         args[0]
     );
@@ -249,8 +248,8 @@ fn trace_session_smoke_matches_otp_29() {
     assert_atom(&flags[0], "flags");
     let flag_atoms: Vec<String> = term_list_to_vec(&flags[1])
         .iter()
-        .map(|t| match t.view() {
-            ReprView::Atom(a) => a.atom().as_str().to_string(),
+        .map(|t| match t {
+            Term::Atom(a) => a.as_str().to_string(),
             other => panic!("expected flag atom, got {other:?}"),
         })
         .collect();
@@ -291,7 +290,8 @@ fn assert_session_pair(t: &Term, name: &str, index: i64) {
     );
     assert_atom(&elems[0], name);
     assert!(
-        matches!(elems[1].view(), ReprView::Int(n) if n == index),
+        matches!(&elems[1], Term::SmallInteger(n) if i64::from(*n) == index)
+            || matches!(&elems[1], Term::Integer(n) if i64::from(*n) == index),
         "session index for {name} must be {index}, got {:?}",
         elems[1]
     );
@@ -342,7 +342,7 @@ fn trace_session_info_matches_otp_29() {
 
     // Untraced = [] (a process no session traces).
     assert!(
-        matches!(top[3].view(), ReprView::Nil),
+        matches!(top[3], Term::Nil),
         "an untraced target must list no sessions; got {:?}",
         top[3]
     );
@@ -359,7 +359,7 @@ fn trace_session_handle_validation_matches_otp_29() {
 
     for (index, outcome) in outcomes[..13].iter().enumerate() {
         assert!(
-            matches!(outcome.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
+            matches!(outcome, Term::Atom(a) if a.as_str() == "badarg"),
             "session handle probe {index} diverged from OTP 29.0.5: {outcome:?}"
         );
     }
@@ -387,7 +387,7 @@ fn trace_pattern_option_validation_matches_otp_29() {
         assert_eq!(outcomes.len(), expected_len, "{name} fixture result shape");
         for (index, outcome) in outcomes.iter().enumerate() {
             assert!(
-                matches!(outcome.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
+                matches!(outcome, Term::Atom(a) if a.as_str() == "badarg"),
                 "{name} option probe {index} diverged from OTP 29.0.5: {outcome:?}"
             );
         }
