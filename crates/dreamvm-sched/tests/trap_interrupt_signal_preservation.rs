@@ -13,13 +13,13 @@
 //!    a queued `MONITOR` and `LINK` with `noproc` and acknowledging a queued
 //!    `UNLINK`. Destroying the prefix skipped BOTH halves, so a process that
 //!    monitored or linked the parked target while it was dying was never
-//!    answered at all -- the supervisor-shaped failure: an observer waiting on
+//!    answered at all, the supervisor-shaped failure: an observer waiting on
 //!    a `DOWN` that can no longer arrive parks forever.
 //!
 //! 2. **`Signal::PortExit` entirely.** `pending_fatal_exit_over` classifies an
 //!    abnormal port exit to a non-trapping owner as fatal (OTP
 //!    `handle_exit_signal` makes the same receiver-owned decision for a port
-//!    source), so it is what routed the process into this path -- but the pop
+//!    source), so it is what routed the process into this path, but the pop
 //!    loop matched only `Signal::Exit`, destroyed it, found nothing fatal, and
 //!    fell through to the abandon-and-resume arm. The owner SURVIVED a signal
 //!    OTP makes fatal, with its parked operation silently abandoned, and ran
@@ -40,7 +40,7 @@ use dreamvm_bif_traits::{
 };
 use dreamvm_process::{ExitReason, ProcessStatus, ResidentSignalExitOrigin, Signal, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, OwnedTerm, Pid, Ref};
+use dreamvm_term::{AtomIndex, Pid, Ref};
 use erly_symbols::Atom;
 
 fn never_resolving_bif<'call>(
@@ -75,6 +75,16 @@ fn fixture_entry(
     std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule>,
     AtomIndex,
 ) {
+    let name = scheduler
+        .atom_table()
+        .intern("signal_drain_sites")
+        .expect("fixture atom");
+    if let Some(owner) = scheduler.acquire_current_dispatch_module(&name) {
+        return (
+            owner,
+            scheduler.atom_table().intern(function).expect("entry atom"),
+        );
+    }
     let repr =
         dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("signal_drain_sites"))
             .expect("parse signal fixture");
@@ -102,9 +112,11 @@ fn watcher_module(
 ) {
     fixture_entry(scheduler, "receive_any")
 }
-fn sender_pid(n: u32) -> Pid {
-    let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
-    Pid::external(erly_symbols::Pid::new(node, n, 0, 0))
+fn sender_pid(scheduler: &Scheduler, id: u32) -> Pid {
+    scheduler
+        .vm_identity_domain()
+        .mint_pid(id, 0)
+        .expect("valid same-VM source identity")
 }
 
 /// Spawn watcher + victim and drive until the victim is trap-parked.
@@ -186,10 +198,6 @@ fn quiet_peer(sched: &mut Scheduler) -> Pid {
     sched.test_admit_resident(SpawnOpts::default())
 }
 
-fn atom_term(_sched: &Scheduler, name: &str) -> OwnedTerm {
-    OwnedTerm::portable_atom(Atom::from_utf8(name.as_bytes()).expect("atom"))
-}
-
 fn queue_fatal_exit(sched: &Scheduler, from: &Pid, target: &Pid, reason: &str) {
     sched
         .host_op_sender()
@@ -202,6 +210,40 @@ fn queue_fatal_exit(sched: &Scheduler, from: &Pid, target: &Pid, reason: &str) {
             None,
         )
         .unwrap_or_else(|_| panic!("the live caller admits its selected exit source"));
+}
+
+/// Raise the port exit through the ordinary selected erlang:exit/2 body.
+fn exit_owned_port(scheduler: &mut Scheduler, owner: &Pid) {
+    let port = scheduler
+        .port_table_mut()
+        .register_ram_file(true, owner.clone())
+        .expect("admit an actual VM-owned ram-file port");
+    let (module, function) = fixture_entry(scheduler, "exit_port");
+    let entry = scheduler
+        .prepare_selected_direct_entry(
+            function,
+            &[
+                erly_etf::EtfTerm::Port(port.to_erly()),
+                erly_etf::EtfTerm::Atom(Atom::known("badsig").into()),
+            ],
+        )
+        .expect("admit exact port and reason arguments");
+    let caller = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
+    for _ in 0..200 {
+        match scheduler.run_one() {
+            RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, _)
+                if pid == caller =>
+            {
+                return;
+            }
+            RunResult::Exception(pid, error) if pid == caller => {
+                panic!("port-exit caller raised: {error:?}")
+            }
+            RunResult::Drained => scheduler.park_for_io_public(1),
+            _ => {}
+        }
+    }
+    panic!("the selected port-exit caller did not complete within the existing drive bound");
 }
 
 fn mint_ref(sched: &Scheduler, id: u32) -> Ref {
@@ -424,23 +466,11 @@ fn an_unlink_queued_ahead_of_a_fatal_exit_is_still_acknowledged() {
 /// THE PORT ARM: an abnormal `Signal::PortExit` to a NON-trapping owner is
 /// fatal (OTP `handle_exit_signal` makes the same decision for a port source as
 /// for a process source). A trap-parked owner must die where it stands, with no
-/// continuation -- not survive with its parked operation quietly abandoned.
+/// continuation, not survive with its parked operation quietly abandoned.
 #[test]
 fn a_port_exit_to_a_parked_non_trapping_owner_is_fatal() {
     let (mut sched, victim, watcher) = park_a_victim(false);
-    let port = sched
-        .vm_identity_domain()
-        .mint_port(77)
-        .expect("valid local port");
-    let badsig = atom_term(&sched, "badsig");
-
-    sched.test_with_resident_mut_preserving_membership(&victim, |process| {
-        process.push_signal(Signal::PortExit {
-            from: port,
-            reason: ExitReason::Abnormal(badsig),
-        });
-    });
-    sched.wake_for_signal(victim.clone());
+    exit_owned_port(&mut sched, &victim);
 
     // Read the disposition AT THE SIGNAL, before anything is driven: the port
     // exit must have ended the owner here. A resumed owner would run to the end
@@ -460,7 +490,7 @@ fn a_port_exit_to_a_parked_non_trapping_owner_is_fatal() {
     );
     assert!(
         !drive_and_watch(&mut sched, &watcher),
-        "BEAM-COMPAT: the owner ran its continuation after a signal OTP makes fatal -- the \
+        "BEAM-COMPAT: the owner ran its continuation after a signal OTP makes fatal, the \
          trap-interrupt drain popped the port exit, matched only `Signal::Exit`, and \
          resumed a process it was required to kill"
     );
@@ -473,24 +503,14 @@ fn a_port_exit_reports_its_own_reason_to_the_owners_monitor() {
     let (mut sched, victim, _watcher) = park_a_victim(false);
     let observer = quiet_peer(&mut sched);
     let mref = mint_ref(&sched, 43);
-    let port = sched
-        .vm_identity_domain()
-        .mint_port(79)
-        .expect("valid local port");
-    let badsig = atom_term(&sched, "badsig");
-
     sched.test_with_resident_mut_preserving_membership(&victim, |process| {
         process.push_signal(Signal::Monitor {
             ref_id: mref.clone(),
             by: observer.clone(),
             registered_name: None,
         });
-        process.push_signal(Signal::PortExit {
-            from: port,
-            reason: ExitReason::Abnormal(badsig),
-        });
     });
-    sched.wake_for_signal(victim.clone());
+    exit_owned_port(&mut sched, &victim);
 
     let reason = queued_down_reason(&mut sched, &observer, &mref)
         .expect("the owner's observer must be told the owner died");
@@ -508,19 +528,7 @@ fn a_port_exit_reports_its_own_reason_to_the_owners_monitor() {
 #[test]
 fn a_port_exit_to_a_parked_trapping_owner_leaves_it_parked() {
     let (mut sched, victim, watcher) = park_a_victim(true);
-    let port = sched
-        .vm_identity_domain()
-        .mint_port(78)
-        .expect("valid local port");
-    let badsig = atom_term(&sched, "badsig");
-
-    sched.test_with_resident_mut_preserving_membership(&victim, |process| {
-        process.push_signal(Signal::PortExit {
-            from: port,
-            reason: ExitReason::Abnormal(badsig),
-        });
-    });
-    sched.wake_for_signal(victim.clone());
+    exit_owned_port(&mut sched, &victim);
 
     assert!(
         !drive_and_watch(&mut sched, &watcher),
@@ -551,10 +559,11 @@ fn a_port_exit_to_a_parked_trapping_owner_leaves_it_parked() {
 #[test]
 fn a_fatal_exit_still_kills_the_parked_victim_without_a_continuation() {
     let (mut sched, victim, watcher) = park_a_victim(false);
+    let from = sender_pid(&sched, 905);
     sched.test_with_resident_mut_preserving_membership(&victim, |process| {
         process.push_signal(Signal::Exit {
             origin: ResidentSignalExitOrigin::LocalSource,
-            from: sender_pid(905),
+            from,
             reason: ExitReason::Kill,
             link_exit: false,
             normal_kills: false,
@@ -586,7 +595,7 @@ fn a_fatal_exit_still_kills_the_parked_victim_without_a_continuation() {
 /// the process itself, so a request popped and destroyed before that walk runs
 /// is out of its reach: an async `erlang:garbage_collect/2` caller is left
 /// waiting for a reply that can no longer come. OTP holds the same obligation
-/// from the other side -- `erts_proc_sig_handle_exit` runs `handle_rpc` for a
+/// from the other side, `erts_proc_sig_handle_exit` runs `handle_rpc` for a
 /// queued RPC signal rather than releasing it.
 #[test]
 fn a_system_task_queued_ahead_of_a_fatal_exit_still_answers_its_requester() {

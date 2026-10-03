@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-03T10:59:44Z"
-git_commit       = "32d4e6878625d1f4a0120dc5cd0e6d155ae5f521"
+generated_at     = "2026-10-03T11:06:16Z"
+git_commit       = "c088130a0a1260f544347201516472b4195d6e32"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -364,7 +364,7 @@ selected_yield_settlement = "408de95c9e1a7410f03b7e96287239fd528e81eb0fbce9f9b60
 self_node_routing = "97e1cc35ac5665636f907d65c966d6bd1599f8dd8b90329fe48c1f0f5c1b7646"
 seq_trace_events = "3ccfaf798085e854188038396aadf8886e941daaee5ef1c513f7b61f84a31d0b"
 sieve = "01c794eaed276c8d5ed5e6b2c1c0167ad80aeaf049a2d3210e6c163ed9f1fc95"
-signal_drain_sites = "242d6fc07a734c777d255035fd950b25767648280ed1e89b8e0e4f3a6e696fbe"
+signal_drain_sites = "c083d5b974686cbafa02da53ae66749363750455602731eeace868dd357fdfc0"
 skip_split_SUITE = "88375ffb2bec99b2978c3a8185ca5329f327214239441cbfe60c3da1d67a4fec"
 soak_closure_churn = "4af66cf3d1dddb91fee39b4a413fb732ac4a08a43283048f9633f4a4643158ff"
 soak_ets_churn = "3d61a343981636da6cd90459ace6add74fdf8cc13628aaaabcfc1e71bec64ddb"

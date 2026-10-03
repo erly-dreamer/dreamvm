@@ -31,10 +31,10 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_process::{
-    ExitReason, GcRequest, ProcessStatus, Signal, SpawnIntent, SpawnOpts, SystemTaskKind,
+    ExitReason, ProcessStatus, ResidentSignalExitOrigin, Signal, SpawnIntent, SpawnOpts,
 };
-use dreamvm_sched::{EntryPoint, InterpError, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, OwnedTerm, Pid};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+use dreamvm_term::{AtomIndex, Pid};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -45,6 +45,16 @@ fn fixture_entry(
     scheduler: &mut Scheduler,
     function: &str,
 ) -> (std::sync::Arc<ActivatedExecutionModule>, AtomIndex) {
+    let name = scheduler
+        .atom_table()
+        .intern("signal_drain_sites")
+        .expect("fixture atom");
+    if let Some(owner) = scheduler.acquire_current_dispatch_module(&name) {
+        return (
+            owner,
+            scheduler.atom_table().intern(function).expect("entry atom"),
+        );
+    }
     let repr =
         dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("signal_drain_sites"))
             .expect("parse signal fixture");
@@ -69,10 +79,11 @@ fn spin_forever_module(
     fixture_entry(scheduler, "spin")
 }
 
-fn dummy_sender_pid(n: u32) -> dreamvm_term::Pid {
-    let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
-    let erl_pid = erly_symbols::Pid::new(node, n, 0, 0);
-    dreamvm_term::Pid::external(erl_pid)
+fn dummy_sender_pid(scheduler: &Scheduler, id: u32) -> Pid {
+    scheduler
+        .vm_identity_domain()
+        .mint_pid(id, 0)
+        .expect("valid same-VM source identity")
 }
 
 /// Build a scheduler with default atom table and BIF table.
@@ -139,6 +150,64 @@ fn system_task_entry(
             ],
         )
         .expect("admit exact selected system-task arguments")
+}
+
+fn submit_system_task(
+    scheduler: &mut Scheduler,
+    requester: &Pid,
+    target: &Pid,
+    request: (i64, &str, &str),
+    exit_first: bool,
+) {
+    let (id, tag, payload) = request;
+    let (module, function) = fixture_entry(
+        scheduler,
+        if exit_first {
+            "exit_then_request"
+        } else {
+            "submit_system_task"
+        },
+    );
+    let atom = |name: &str| {
+        erly_etf::EtfTerm::Atom(
+            Atom::from_utf8(name.as_bytes())
+                .expect("request atom")
+                .into(),
+        )
+    };
+    let entry = scheduler
+        .prepare_selected_direct_entry(
+            function,
+            &[
+                erly_etf::EtfTerm::Pid(requester.to_erly()),
+                erly_etf::EtfTerm::Pid(target.to_erly()),
+                atom("normal"),
+                erly_etf::EtfTerm::Tuple(erly_etf::Tuple {
+                    elements: vec![
+                        atom(tag),
+                        erly_etf::EtfTerm::Integer(id.try_into().expect("request id")),
+                        atom(payload),
+                    ],
+                }),
+            ],
+        )
+        .expect("admit real forwarding requester");
+    let caller = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
+    for _ in 0..200 {
+        match scheduler.run_one() {
+            RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, _)
+                if pid == caller =>
+            {
+                return;
+            }
+            RunResult::Exception(pid, error) if pid == caller => {
+                panic!("system task producer raised: {error:?}")
+            }
+            RunResult::Drained => scheduler.park_for_io_public(1),
+            _ => {}
+        }
+    }
+    panic!("real system-task producer did not finish within the existing drive bound");
 }
 
 /// Detach messages through the receiver's selected mailbox transaction.
@@ -230,7 +299,7 @@ fn signal_drain_exit_kills_non_trapping_waiting_process() {
 
     // Slot 2: process resumes at LoopRec, drains the Exit signal, dies.
     // The exception must carry the SIGNAL's reason (`die`), not a hardcoded
-    // `killed` -- otherwise abnormal exits would mislabel link/monitor
+    // `killed`, otherwise abnormal exits would mislabel link/monitor
     // propagation. (`erl_proc_sig_queue.c:4768-4779` preserves the reason;
     // only `kill` maps to `killed`.)
     let slot2 = sched.run_one();
@@ -291,7 +360,7 @@ fn signal_drain_exit_converts_to_message_when_trap_exit_true() {
         })
         .expect("target must be resident");
 
-    // Slot 1: process parks -- trap_exit does not prevent parking (mailbox
+    // Slot 1: process parks, trap_exit does not prevent parking (mailbox
     // is empty; the receive still blocks).
     let slot1 = sched.run_one();
     assert!(
@@ -325,12 +394,12 @@ fn signal_drain_exit_converts_to_message_when_trap_exit_true() {
 
 // ---------------------------------------------------------------------------
 // Test 3 (A.15): a non-trap process in a NON-RECEIVING loop dies on an Exit
-// signal handled at the reduction boundary -- not only at a receive.
+// signal handled at the reduction boundary, not only at a receive.
 //
 // Scenario:
 //   1. Spawn a process running `loop -> loop end` (never reaches a receive).
 //   2. Run one slot: the process burns its reduction budget and yields
-//      (RunResult::Yielded) -- it never parks and never exits on its own.
+//      (RunResult::Yielded), it never parks and never exits on its own.
 //   3. Push Signal::Exit { reason: Abnormal("die"), link_exit: false }.
 //   4. Run more slots: at the next reduction boundary the dispatch loop drains
 //      the signal queue (A.15) and, since trap_exit is false and the reason is
@@ -358,7 +427,7 @@ fn signal_drain_at_reduction_boundary_kills_non_receiving_loop() {
         SpawnOpts::default(),
     );
 
-    // Slot 1: the tight loop exhausts its budget and yields -- it never parks.
+    // Slot 1: the tight loop exhausts its budget and yields, it never parks.
     let slot1 = sched.run_one();
     assert!(
         matches!(slot1, RunResult::Yielded(ref p) if p == &pid),
@@ -398,7 +467,7 @@ fn signal_drain_at_reduction_boundary_kills_non_receiving_loop() {
 
 // ---------------------------------------------------------------------------
 // Test 4 (A.15): a NORMAL-reason exit to a non-trap process in a loop is a
-// no-op -- the loop keeps yielding, it does NOT die.
+// no-op, the loop keeps yielding, it does NOT die.
 //
 // This pins the semantics boundary: only abnormal exits kill a non-trap
 // process. A `normal`-reason exit signal is silently consumed (OTP
@@ -427,11 +496,12 @@ fn signal_drain_at_reduction_boundary_normal_exit_is_noop() {
         slot1
     );
 
-    // Push a NORMAL-reason exit signal -- a no-op for a non-trap process.
-    let from = dummy_sender_pid(996);
+    // Push a NORMAL-reason exit signal, a no-op for a non-trap process.
+    let from = dummy_sender_pid(&sched, 996);
     sched
         .test_with_resident_mut_preserving_membership(&pid, |process| {
             process.push_signal(Signal::Exit {
+                origin: ResidentSignalExitOrigin::LocalSource,
                 from,
                 reason: ExitReason::Normal,
                 link_exit: false,
@@ -531,29 +601,15 @@ fn system_task_signal_drain_delivers_reply_to_requester() {
         "target must be parked (Waiting) before signal injection"
     );
 
-    // Inject a SystemTask signal into the target's queue.
-    // RequestId = the integer 42 (easy to verify in the reply).
-    let request_id = Term::int(42);
     let collections_before = sched.vm_registries().gc_accounting.totals().0;
-    let requester_term_pid = requester_pid.clone();
-    sched
-        .test_with_resident_mut_preserving_membership(&target_pid, |process| {
-            process.push_signal(Signal::SystemTask {
-                request_id: request_id.clone(),
-                requester: requester_term_pid,
-                kind: SystemTaskKind::GarbageCollect {
-                    mode: GcRequest::Major,
-                },
-            });
-        })
-        .expect("target must be resident");
+    assert!(sched.test_request_major_gc(&target_pid, &requester_pid, 42));
 
     // Wake the target so it picks up the signal at its next LoopRec.
     sched.wake_for_signal(target_pid.clone());
 
     // Drive until the target finishes (its receive gets no message; the signal
     // drain delivers the reply to the requester but the target stays parked).
-    // We just need the drain to run -- one slot is enough.
+    // We just need the drain to run, one slot is enough.
     // The target stays Waiting (no message for it); that is fine.
     sched.run_one();
 
@@ -564,37 +620,16 @@ fn system_task_signal_drain_delivers_reply_to_requester() {
         "the target must be collected before success is observable"
     );
 
-    // The requester must now have the OTP-shaped success notification.
-    let (msg_count, all_msgs) = sched
-        .test_with_resident(&requester_pid, |process| {
-            (process.inbox.message_len(), process.inbox.peek_all())
-        })
-        .expect("requester must still be alive");
-    assert_eq!(
-        msg_count, 1,
-        "requester must have exactly one pending GC result, got {msg_count}"
-    );
-
-    // Verify `{garbage_collect, 42, true}`.
-    let reply = all_msgs.into_iter().next().unwrap();
-    if let ReprView::Tuple(elems) = reply.view() {
-        assert_eq!(elems.len(), 3, "reply tuple must have 3 elements");
-        assert!(
-            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "garbage_collect"),
-            "reply[0] must be the operation tag"
-        );
-        assert_eq!(
-            elems[1],
-            Term::int(42),
-            "reply[1] must be the RequestId (42)"
-        );
-        assert!(
-            matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
-            "reply[2] must be true"
-        );
-    } else {
-        panic!("reply must be a GC result tuple, got {reply:?}");
-    }
+    let all_msgs = take_messages(&mut sched, &requester_pid);
+    assert_eq!(all_msgs.len(), 1, "exactly one GC reply is published");
+    assert_system_task_reply(&all_msgs[0], "garbage_collect", 42, "true");
+    let entry = sched
+        .prepare_selected_direct_entry(func_idx, &[all_msgs[0].clone()])
+        .expect("restore observed reply for the real receive");
+    assert!(sched.test_deliver_owned_message(
+        &requester_pid,
+        entry.args.into_iter().next().expect("one restored message")
+    ));
 
     // Now wake the requester (it has a message) and run it to completion.
     sched.wake_for_signal(requester_pid.clone());
@@ -637,22 +672,13 @@ fn check_process_code_system_task_uses_target_owned_scan_and_tagged_reply() {
     sched.run_one();
     sched.run_one();
 
-    let checked_module = sched
-        .atom_table()
-        .intern("module_without_old_generation")
-        .unwrap();
-    sched
-        .test_with_resident_mut_preserving_membership(&target_pid, |process| {
-            process.push_signal(Signal::SystemTask {
-                request_id: Term::int(77),
-                requester: requester_pid.clone(),
-                kind: SystemTaskKind::CheckProcessCode {
-                    module: checked_module,
-                },
-            });
-        })
-        .unwrap();
-    sched.wake_for_signal(target_pid.clone());
+    submit_system_task(
+        &mut sched,
+        &requester_pid,
+        &target_pid,
+        (77, "check_process_code", "module_without_old_generation"),
+        false,
+    );
 
     // First slot drains and yields; second owns the live frame scan and reply.
     sched.run_one();
@@ -680,34 +706,40 @@ fn taskless_process_serves_system_tasks_on_its_owner_scheduler() {
     let target = sched.test_admit_resident(SpawnOpts::default());
 
     let collections_before = sched.vm_registries().gc_accounting.totals().0;
-    let checked_module = sched
-        .atom_table()
-        .intern("taskless_checked_module")
-        .unwrap();
-    let retained_message = Term::cons(
-        Term::tuple2(Term::int(7), Term::int(8)),
-        Term::cons(Term::int(9), Term::nil()),
+    let retained_message = erly_etf::EtfTerm::List {
+        elements: vec![
+            erly_etf::EtfTerm::Tuple(erly_etf::Tuple {
+                elements: vec![erly_etf::EtfTerm::Integer(7), erly_etf::EtfTerm::Integer(8)],
+            }),
+            erly_etf::EtfTerm::Integer(9),
+        ],
+        tail: None,
+    };
+    let entry = sched
+        .prepare_selected_direct_entry(
+            sched
+                .atom_table()
+                .intern("receive_any")
+                .expect("entry atom"),
+            std::slice::from_ref(&retained_message),
+        )
+        .expect("build retained mailbox graph");
+    let message = entry.args.into_iter().next().expect("one message");
+    assert!(sched.test_deliver_owned_message(&target, message));
+    submit_system_task(
+        &mut sched,
+        &requester,
+        &target,
+        (101, "garbage_collect", "major"),
+        false,
     );
-    sched
-        .test_with_resident_mut_preserving_membership(&target, |process| {
-            process.push_with_token(retained_message.clone(), None);
-            process.push_signal(Signal::SystemTask {
-                request_id: Term::int(101),
-                requester: requester.clone(),
-                kind: SystemTaskKind::GarbageCollect {
-                    mode: GcRequest::Major,
-                },
-            });
-            process.push_signal(Signal::SystemTask {
-                request_id: Term::int(102),
-                requester: requester.clone(),
-                kind: SystemTaskKind::CheckProcessCode {
-                    module: checked_module,
-                },
-            });
-        })
-        .unwrap();
-    sched.wake_for_signal(target.clone());
+    submit_system_task(
+        &mut sched,
+        &requester,
+        &target,
+        (102, "check_process_code", "taskless_checked_module"),
+        false,
+    );
 
     let _ = sched.run_one();
 
@@ -723,11 +755,9 @@ fn taskless_process_serves_system_tasks_on_its_owner_scheduler() {
         "taskless GC must not be labeled as running-process collection"
     );
     assert_eq!(
-        sched
-            .test_with_resident(&target, |process| process.inbox.peek_all())
-            .unwrap(),
+        take_messages(&mut sched, &target),
         vec![retained_message],
-        "task-less GC must retain and rewrite process-owned inbox roots"
+        "taskless GC preserves the exact compound mailbox graph"
     );
     let messages = take_messages(&mut sched, &requester);
     assert_eq!(messages.len(), 2);
@@ -794,28 +824,8 @@ fn slot_local_signal_wake_keeps_pending_spawn_work_parked() {
         )
         .expect("pending BEAM child admission");
     let (module, function) = request_system_task_module(&mut sched);
-    let priority = sched.atom_table().intern("normal").expect("priority atom");
-    let request_tag = sched
-        .atom_table()
-        .intern("garbage_collect")
-        .expect("request tag");
-    let mode = sched.atom_table().intern("major").expect("GC mode");
-    let requester = sched.spawn_activated_module(
-        module,
-        EntryPoint {
-            function,
-            args: vec![
-                Term::pid(child.clone()),
-                Term::atom_indexed(priority),
-                Term::tuple(vec![
-                    Term::atom_indexed(request_tag),
-                    Term::int(203),
-                    Term::atom_indexed(mode),
-                ]),
-            ],
-        },
-        SpawnOpts::default(),
-    );
+    let entry = system_task_entry(&sched, function, &child, 203, "garbage_collect", "major");
+    let requester = sched.spawn_activated_module(module, entry, SpawnOpts::default());
 
     let first = sched.run_one();
     assert!(
@@ -864,29 +874,13 @@ fn taskless_exit_ahead_of_system_gc_fails_without_collecting() {
     let requester = sched.test_admit_resident(SpawnOpts::default());
     let target = sched.test_admit_resident(SpawnOpts::default());
     let collections_before = sched.vm_registries().gc_accounting.totals().0;
-    let shutdown = ExitReason::Abnormal(Term::atom(
-        erly_symbols::Atom::from_utf8(b"shutdown").expect("static atom"),
-    ));
-    sched
-        .test_with_resident_mut_preserving_membership(&target, |process| {
-            process.push_signal(Signal::Exit {
-                from: requester.clone(),
-                reason: shutdown,
-                link_exit: false,
-                normal_kills: false,
-                trace_token: None,
-                priority: false,
-            });
-            process.push_signal(Signal::SystemTask {
-                request_id: Term::int(103),
-                requester: requester.clone(),
-                kind: SystemTaskKind::GarbageCollect {
-                    mode: GcRequest::Major,
-                },
-            });
-        })
-        .unwrap();
-    sched.wake_for_signal(target.clone());
+    submit_system_task(
+        &mut sched,
+        &requester,
+        &target,
+        (103, "garbage_collect", "major"),
+        true,
+    );
 
     let _ = sched.run_one();
 
@@ -940,30 +934,17 @@ fn system_task_reply_to_dead_requester_is_dropped() {
     // Park the requester.
     sched.run_one();
 
-    // Manually push a SystemTask onto the target's queue with a requester pid
-    // that no longer exists.
-    let dead_node: Atom = "nonode@nohost".parse().expect("valid node atom");
-    let dead_erl = erly_symbols::Pid::new(dead_node, 9999, 0, 0);
-    let dead_requester = Pid::external(dead_erl);
-
-    sched
-        .test_with_resident_mut_preserving_membership(&requester_pid, |process| {
-            process.push_signal(Signal::SystemTask {
-                request_id: Term::int(99),
-                requester: dead_requester,
-                kind: SystemTaskKind::GarbageCollect {
-                    mode: GcRequest::Major,
-                },
-            });
-        })
-        .expect("requester must be resident");
-
-    // Wake the requester so it drains the signal at LoopRec.
-    sched.wake_for_signal(requester_pid.clone());
-
-    // Run the target. It drains the request, collects, and drops the reply when
-    // delivery finds that the requester is gone. The target then parks again.
-    sched.run_one();
+    let dead_requester = sched
+        .vm_identity_domain()
+        .mint_pid(9999, 0)
+        .expect("valid absent local requester");
+    submit_system_task(
+        &mut sched,
+        &dead_requester,
+        &requester_pid,
+        (99, "garbage_collect", "major"),
+        false,
+    );
 
     // The requester's mailbox must remain empty (no self-delivery).
     assert_eq!(
@@ -989,7 +970,7 @@ fn system_task_reply_to_dead_requester_is_dropped() {
 //      the process dies with reason `killed` (OTP maps Kill -> killed at the
 //      exception-raise site).
 //
-// OTP: `handle_exit_signal` in `erl_proc_sig_queue.c:4633` -- the Kill branch
+// OTP: `handle_exit_signal` in `erl_proc_sig_queue.c:4633`, the Kill branch
 // at line 4741 is taken BEFORE the `trap_exit` check at line 4741 so that
 // `kill` is untrappable.  The exit reason in the resulting exception is `killed`
 // (the atom), not `kill`.
@@ -1010,14 +991,14 @@ fn signal_drain_kill_bypasses_trap_exit() {
         SpawnOpts::default(),
     );
 
-    // Enable trap_exit -- the Kill signal must bypass it.
+    // Enable trap_exit, the Kill signal must bypass it.
     sched
         .test_with_resident_mut_preserving_membership(&pid, |process| {
             process.flags.trap_exit = true;
         })
         .expect("target must be resident");
 
-    // Slot 1: process parks -- trap_exit does not prevent parking.
+    // Slot 1: process parks, trap_exit does not prevent parking.
     let slot1 = sched.run_one();
     assert!(
         matches!(slot1, RunResult::Waiting(ref p) if p == &pid),
@@ -1026,10 +1007,11 @@ fn signal_drain_kill_bypasses_trap_exit() {
     );
 
     // Push a Kill exit signal: reason `kill` atom -> ExitReason::Kill.
-    let from = dummy_sender_pid(994);
+    let from = dummy_sender_pid(&sched, 994);
     sched
         .test_with_resident_mut_preserving_membership(&pid, |process| {
             process.push_signal(Signal::Exit {
+                origin: ResidentSignalExitOrigin::LocalSource,
                 from,
                 reason: ExitReason::Kill,
                 link_exit: false,
