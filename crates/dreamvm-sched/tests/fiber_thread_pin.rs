@@ -12,16 +12,11 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_fiber::{Desire, FiberFuture, FiberOutcome, Resume, TestCoroutine, channel};
+use dreamvm_fiber::{Desire, FiberFuture, Resume, TestCoroutine, channel};
 use dreamvm_sched::fiber::spawn_fiber;
 use dreamvm_sched::{RunResult, Scheduler};
-use dreamvm_term::Term;
 
 type ThreadLog = Arc<Mutex<Vec<ThreadId>>>;
-
-fn ok_atom() -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("ascii atom"))
-}
 
 fn test_fiber(coroutine: TestCoroutine, label: &str) -> FiberFuture {
     FiberFuture::new(coroutine, label.to_owned())
@@ -49,7 +44,7 @@ fn unclaimed_scheduler_move_pins_every_fiber_poll_to_the_owner_thread() {
         let owner = std::thread::current().id();
         assert_ne!(owner, construction_thread, "the fixture must move threads");
         let body_log = Arc::clone(&owner_log);
-        let coroutine = TestCoroutine::new(move |yielder, ()| -> FiberOutcome {
+        let coroutine = TestCoroutine::new(move |yielder, ()| -> dreamvm_error::TrapCompletion {
             body_log
                 .lock()
                 .expect("thread log remains available")
@@ -62,7 +57,7 @@ fn unclaimed_scheduler_move_pins_every_fiber_poll_to_the_owner_thread() {
                 .expect("thread log remains available")
                 .push(std::thread::current().id());
             assert!(matches!(channel::take_resume(), Resume::TimerFired));
-            Ok(ok_atom())
+            dreamvm_fiber::future::selected_normal_completion()
         });
         // The fiber registry is thread-local, so the final owner deposits and
         // admits the body after the complete unclaimed Scheduler has moved.

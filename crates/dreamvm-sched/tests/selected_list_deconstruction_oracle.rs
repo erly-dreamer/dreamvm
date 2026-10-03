@@ -7,8 +7,8 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
-use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Term};
+use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
 
 const FIXTURE: &str = "cons_ops_test";
 const DRIVE_BUDGET: usize = 100_000;
@@ -42,7 +42,7 @@ fn decode(value: OwnedTerm) -> Vec<Token> {
     let mut visitor = TokenVisitor::default();
     value
         .visit_consuming(&mut visitor)
-        .expect("selected cons result has a portable scalar or tuple shape");
+        .unwrap_or_else(|_| panic!("selected cons result has a portable scalar or tuple shape"));
     visitor.0
 }
 
@@ -69,13 +69,17 @@ impl Scenario {
             .atom_table()
             .intern(function)
             .expect("intern cons fixture function");
-        let improper = Term::cons(Term::int(7), Term::int(9));
+        let argument = erly_etf::Term::List {
+            elements: vec![erly_etf::Term::SmallInteger(7)],
+            tail: Box::new(erly_etf::Term::SmallInteger(9)),
+        };
+        let entry_point = self
+            .scheduler
+            .prepare_selected_direct_entry(function, &[argument])
+            .expect("prepare exact improper-list argument");
         let entry = self.scheduler.spawn_activated_module(
             Arc::clone(&self.owner),
-            EntryPoint {
-                function,
-                args: vec![improper],
-            },
+            entry_point,
             SpawnOpts::default(),
         );
 

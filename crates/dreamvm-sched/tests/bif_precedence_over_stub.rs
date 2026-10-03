@@ -217,22 +217,21 @@ fn setup(
                 .seal_in(sched.vm_identity_domain())
                 .expect("seal argument for scheduler VM");
             let (owned, plan) = recipe.into_parts();
-            let (argument, retirement_incident) = sched
-                .test_with_resident_ops(|residents| {
-                    residents.with_term_domain_lease(|lease| {
-                        dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
-                            lease,
-                            owned,
-                            plan,
-                            |atom: Atom| {
-                                Ok::<_, core::convert::Infallible>(
-                                    dreamvm_term::atom_registry::intern_atom(&atom),
-                                )
-                            },
-                        )
-                    })
+            let (argument, retirement_incident) = sched.test_with_resident_ops(|residents| {
+                residents.with_term_domain_lease(|lease| {
+                    dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                        lease,
+                        owned,
+                        plan,
+                        |atom: Atom| {
+                            Ok::<_, core::convert::Infallible>(
+                                dreamvm_term::atom_registry::intern_atom(&atom),
+                            )
+                        },
+                    )
+                    .unwrap_or_else(|_| panic!("build exact owned spawn argument"))
                 })
-                .unwrap_or_else(|_| panic!("build exact owned spawn argument"));
+            });
             assert!(!retirement_incident);
             argument
         })
