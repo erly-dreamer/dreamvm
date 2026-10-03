@@ -87,7 +87,10 @@ descendant root. Exact owner, tuple, scalar and activated-operation
 qualification precedes that comparison.
 It preserves the existing reverse field order and pair-work budget, then uses
 the ordinary match or miss receipt. Compound fields and smaller budgets keep
-the general rooted continuation; no borrowed word survives the loan.
+the general rooted continuation; no borrowed word survives the loan. Flat point
+insertion also compares immediate tuple fields in the same loan, using arity
+first, forward field order, and the existing bounded atom-name comparator.
+Unsupported fields or exhausted attempt budgets leave a generic progress unit.
 
 A semantic pair may skip a nested object visit after both rooted sources
 qualify the same resident owner and identical live word. Equality and ordering

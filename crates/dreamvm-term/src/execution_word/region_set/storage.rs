@@ -11083,6 +11083,108 @@ fn compare_flat_lookup_immediate_tuple(
     Ok(Some(true))
 }
 
+// Tuple descendants use ordinary exact order, including lexical atom names.
+// Reserve the caller's generic progress unit when an unsupported field or a
+// longer name cannot finish in this immutable loan.
+fn compare_flat_point_immediate_tuple_order(
+    owner: &RegionSetOwner,
+    source: &LiveB5Source<'_>,
+    left_word: ExecutionWord,
+    right_word: ExecutionWord,
+    remaining: usize,
+    work: &mut usize,
+) -> Result<Option<Ordering>, PersistentMapRejection> {
+    if ![left_word, right_word].into_iter().all(|word| {
+        matches!(word.decode(), Ok(DecodedExecutionWord::Direct(reference))
+            if reference.kind() == DirectKind::Boxed)
+    }) || remaining < 2
+    {
+        return Ok(None);
+    }
+    let initial_work = *work;
+    // Values and the tuple HeaderPair cursor.
+    *work += 2;
+    let live = LiveRegionSemanticSource::from_open_source(owner, source, left_word)?;
+    let SemanticValue::Object(LiveSemanticObject::Resident(left)) = live.root_value()? else {
+        return Ok(None);
+    };
+    let SemanticValue::Object(LiveSemanticObject::Resident(right)) = live.word_value(right_word)?
+    else {
+        return Ok(None);
+    };
+    let SemanticObjectHeader::Tuple { arity: left_len } =
+        live.object_header(LiveSemanticObject::Resident(left))?
+    else {
+        return Ok(None);
+    };
+    let SemanticObjectHeader::Tuple { arity: right_len } =
+        live.object_header(LiveSemanticObject::Resident(right))?
+    else {
+        return Ok(None);
+    };
+    let arity_order = left_len.cmp(&right_len);
+    if arity_order != Ordering::Equal {
+        return Ok(Some(arity_order));
+    }
+    if remaining.saturating_sub(*work - initial_work) < 3 {
+        return Ok(None);
+    }
+    // Install precedes the forward expansion; final Expand and Finish need
+    // two units if every field compares equal.
+    *work += 1;
+    for field in 0..left_len {
+        if remaining.saturating_sub(*work - initial_work) < 3 {
+            return Ok(None);
+        }
+        // Expand and Values; equal scalar ranks additionally use a cursor.
+        *work += 2;
+        let left_word = live.resident_field_word(left, field)?;
+        let right_word = live.resident_field_word(right, field)?;
+        if !map_update_is_immediate_word(left_word) || !map_update_is_immediate_word(right_word) {
+            return Ok(None);
+        }
+        let SemanticValue::Scalar(left_scalar) = live.word_value(left_word)? else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        let SemanticValue::Scalar(right_scalar) = live.word_value(right_word)? else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        let rank_order = scalar_rank(&left_scalar).cmp(&scalar_rank(&right_scalar));
+        if rank_order != Ordering::Equal {
+            return Ok(Some(rank_order));
+        }
+        let order = match (&left_scalar, &right_scalar) {
+            (SemanticScalar::Atom(left), SemanticScalar::Atom(right)) => {
+                let mut offset = 0;
+                loop {
+                    if *work - initial_work == remaining {
+                        return Ok(None);
+                    }
+                    *work += 1;
+                    match resume_lexical_name_order(left, right, offset)? {
+                        PreparedLexicalNameOrderStep::Pending { next_offset } => {
+                            offset = next_offset
+                        }
+                        PreparedLexicalNameOrderStep::Done(order) => break order,
+                    }
+                }
+            }
+            _ => {
+                *work += 1;
+                compare_scalars(&left_scalar, &right_scalar)
+            }
+        };
+        if order != Ordering::Equal {
+            return Ok(Some(order));
+        }
+    }
+    if remaining.saturating_sub(*work - initial_work) < 2 {
+        return Ok(None);
+    }
+    *work += 2;
+    Ok(Some(Ordering::Equal))
+}
+
 /// One lexical item lent by a bounded resident-list walk.
 #[doc(hidden)]
 pub enum RegionSetListItem<'owner> {
@@ -36636,6 +36738,99 @@ impl RegionSetOwner {
                 if work_charged == work_budget {
                     return Ok(PreparedMapUpdateCandidateSemanticProgress::Pending {
                         work_charged,
+                    });
+                }
+            }
+
+            // Flat insertion compares tuple fields in ordinary forward order.
+            // Its direct-root Atom ordinal rule does not apply to descendants.
+            if purpose == PreparedLexicalSemanticPurpose::FlatMapKeyOrder
+                && workspace.semantic.scalar_cursor.is_none()
+                && workspace.semantic.pair_tasks.len() == 1
+                && matches!(
+                    workspace.semantic.pair_tasks.last(),
+                    Some(PreparedLexicalSemanticPairTask::Values {
+                        left: PreparedLexicalSemanticValueLocus::Root,
+                        right: PreparedLexicalSemanticValueLocus::Root,
+                        relation: PreparedLexicalSemanticRelation::LoaderMapKeyOrder,
+                    })
+                )
+                && workspace.semantic.operation.is_some()
+                && let Some(source) = open_source.as_ref()
+                && let (
+                    PreparedLexicalSemanticOperandRef::Resident(left),
+                    PreparedLexicalSemanticOperandRef::Resident(right),
+                ) = (left, right)
+                && workspace
+                    .semantic
+                    .pending_hybrid_base_child(PreparedMapUpdateResidentSemanticTaskSide::PairLeft)
+                    .is_none()
+                && workspace
+                    .semantic
+                    .pending_hybrid_base_child(PreparedMapUpdateResidentSemanticTaskSide::PairRight)
+                    .is_none()
+            {
+                let attempt = (|| {
+                    let operation = workspace
+                        .semantic
+                        .operation
+                        .as_ref()
+                        .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?;
+                    if operation.purpose != purpose {
+                        return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+                    }
+                    let publication = workspace
+                        .resident_publication
+                        .as_ref()
+                        .ok_or(PreparedLexicalSemanticWorkspaceRejection::PublicationChanged)?;
+                    if !operation.identity.same_publication(publication) {
+                        return Err(PreparedLexicalSemanticWorkspaceRejection::PublicationChanged);
+                    }
+                    if !Arc::ptr_eq(&operation.qualification, capability.qualification()) {
+                        return Err(
+                            PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged,
+                        );
+                    }
+                    compare_flat_point_immediate_tuple_order(
+                        self,
+                        source,
+                        left,
+                        right,
+                        work_budget.saturating_sub(work_charged).saturating_sub(1),
+                        &mut work_charged,
+                    )
+                    .map_err(map_lexical_semantic_rejection)
+                })()
+                .map_err(|rejection| {
+                    workspace.clear();
+                    PreparedMapUpdateCandidateSemanticFailure {
+                        rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(rejection),
+                        work_charged,
+                    }
+                })?;
+                if let Some(order) = attempt {
+                    if order == Ordering::Equal {
+                        workspace.semantic.pair_tasks.pop();
+                        finish_lexical_semantic_pair(
+                            &mut workspace.semantic,
+                            purpose,
+                            PreparedLexicalSemanticRelation::LoaderMapKeyOrder,
+                        )
+                        .map_err(|rejection| {
+                            workspace.clear();
+                            PreparedMapUpdateCandidateSemanticFailure {
+                                rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                                    rejection,
+                                ),
+                                work_charged,
+                            }
+                        })?;
+                    } else {
+                        workspace.semantic.clear();
+                    }
+                    return Ok(PreparedMapUpdateCandidateSemanticProgress::ReadyOrder {
+                        work_charged,
+                        order,
                     });
                 }
             }
