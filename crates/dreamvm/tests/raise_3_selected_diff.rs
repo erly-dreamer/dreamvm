@@ -51,8 +51,7 @@ fn otp_result(otp: &OtpInstallation) -> EtfTerm {
         .lines()
         .find_map(|line| line.trim().strip_prefix(MARKER))
         .unwrap_or_else(|| panic!("OTP emitted no marked ETF: {stdout}"));
-    let value = dreamvm_etf::binary_to_term(&decode_hex(hex)).expect("decode OTP ETF");
-    dreamvm_etf::dream_to_etf(&value).expect("OTP result projects to ETF")
+    erly_etf::decode_with_prefix(&decode_hex(hex)).expect("decode OTP ETF")
 }
 
 #[test]
