@@ -38,10 +38,7 @@ use dreamvm_bif_traits::{
     BifArgs, BifCostMetadata, BifCostModel, BifRegistration, BifVisibility, NativeCall,
     NativeOutcome,
 };
-use dreamvm_process::{
-    ExitReason, GcRequest, ProcessStatus, ResidentSignalExitOrigin, Signal, SpawnOpts,
-    SystemTaskKind,
-};
+use dreamvm_process::{ExitReason, ProcessStatus, ResidentSignalExitOrigin, Signal, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, OwnedTerm, Pid, Ref};
 use erly_symbols::Atom;
@@ -114,6 +111,17 @@ fn sender_pid(n: u32) -> Pid {
 fn park_a_victim(trap_exit: bool) -> (Scheduler, Pid, Pid) {
     let mut sched = Scheduler::new(AtomTable::default(), bif_table_with_park());
 
+    dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    for fixture in ["otp/erlang", "otp/erts_internal"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
+            .expect("parse pinned signal wrapper");
+        let module = dreamvm_ir::lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower pinned signal wrapper");
+        sched
+            .activate_portable_module(std::sync::Arc::new(module))
+            .expect("activate pinned signal wrapper");
+    }
+
     let (w_mod, w_fun) = watcher_module(&mut sched);
     let watcher = sched.spawn_activated_module(
         w_mod,
@@ -182,16 +190,18 @@ fn atom_term(_sched: &Scheduler, name: &str) -> OwnedTerm {
     OwnedTerm::portable_atom(Atom::from_utf8(name.as_bytes()).expect("atom"))
 }
 
-fn fatal_exit(sched: &Scheduler, from: u32, reason: &str) -> Signal {
-    Signal::Exit {
-        origin: ResidentSignalExitOrigin::LocalSource,
-        from: sender_pid(from),
-        reason: ExitReason::Abnormal(atom_term(sched, reason)),
-        link_exit: false,
-        normal_kills: false,
-        trace_token: None,
-        priority: false,
-    }
+fn queue_fatal_exit(sched: &Scheduler, from: &Pid, target: &Pid, reason: &str) {
+    sched
+        .host_op_sender()
+        .send_selected_exit_source(
+            from.clone(),
+            target.clone(),
+            dreamvm_node_substrate::SelectedHostSendSource::from_typed(
+                Atom::from_utf8(reason.as_bytes()).expect("exit atom"),
+            ),
+            None,
+        )
+        .unwrap_or_else(|_| panic!("the live caller admits its selected exit source"));
 }
 
 fn mint_ref(sched: &Scheduler, id: u32) -> Ref {
@@ -268,15 +278,14 @@ fn a_monitor_queued_ahead_of_a_fatal_exit_still_answers_its_observer() {
     let observer = quiet_peer(&mut sched);
     let mref = mint_ref(&sched, 41);
 
-    let exit = fatal_exit(&sched, 901, "die");
     sched.test_with_resident_mut_preserving_membership(&victim, |process| {
         process.push_signal(Signal::Monitor {
             ref_id: mref.clone(),
             by: observer.clone(),
             registered_name: None,
         });
-        process.push_signal(exit);
     });
+    queue_fatal_exit(&sched, &_watcher, &victim, "die");
     sched.wake_for_signal(victim.clone());
 
     let reason = queued_down_reason(&mut sched, &observer, &mref).expect(
@@ -301,16 +310,17 @@ fn a_monitor_queued_behind_a_fatal_exit_reports_noproc() {
     let observer = quiet_peer(&mut sched);
     let mref = mint_ref(&sched, 42);
 
-    let exit = fatal_exit(&sched, 902, "die");
-    sched.test_with_resident_mut_preserving_membership(&victim, |process| {
-        process.push_signal(exit);
-        process.push_signal(Signal::Monitor {
-            ref_id: mref.clone(),
-            by: observer.clone(),
-            registered_name: None,
-        });
-    });
-    sched.wake_for_signal(victim.clone());
+    queue_fatal_exit(&sched, &_watcher, &victim, "die");
+    sched
+        .host_op_sender()
+        .send(dreamvm_node_substrate::HostOp::Monitor {
+            from: observer.clone(),
+            target: dreamvm_node_substrate::MonitorTarget::Pid(victim.clone()),
+            ref_: mref.clone(),
+            deferred: false,
+            ack: None,
+        })
+        .expect("admit later monitor through the same FIFO host ingress");
 
     let reason = queued_down_reason(&mut sched, &observer, &mref)
         .expect("a monitor request behind the fatal exit is answered at exit cleanup");
@@ -331,11 +341,10 @@ fn a_link_queued_ahead_of_a_fatal_exit_still_reaches_the_linker() {
         process.flags.trap_exit = true;
     });
 
-    let exit = fatal_exit(&sched, 903, "die");
     sched.test_with_resident_mut_preserving_membership(&victim, |process| {
         process.push_signal(Signal::link(linker.clone()));
-        process.push_signal(exit);
     });
+    queue_fatal_exit(&sched, &_watcher, &victim, "die");
     sched.wake_for_signal(victim.clone());
 
     let mut reason = None;
@@ -373,16 +382,31 @@ fn an_unlink_queued_ahead_of_a_fatal_exit_is_still_acknowledged() {
     let (mut sched, victim, _watcher) = park_a_victim(false);
     let unlinker = quiet_peer(&mut sched);
 
-    let exit = fatal_exit(&sched, 904, "die");
     sched.test_with_resident_mut_preserving_membership(&victim, |process| {
         process.push_signal(Signal::Unlink {
             from: unlinker.clone(),
             id: 4242,
         });
-        process.push_signal(exit);
     });
+    queue_fatal_exit(&sched, &_watcher, &victim, "die");
     sched.wake_for_signal(victim.clone());
 
+    for _ in 0..400 {
+        if matches!(sched.run_one(), RunResult::Drained) {
+            sched.park_for_io_public(1);
+        }
+        if sched
+            .test_with_resident(&unlinker, |process| {
+                process
+                    .inbox
+                    .signal_iter()
+                    .any(|signal| matches!(signal, Signal::UnlinkAck { id: 4242, .. }))
+            })
+            .unwrap_or(false)
+        {
+            break;
+        }
+    }
     assert!(
         sched
             .test_with_resident(&unlinker, |process| {
@@ -567,39 +591,57 @@ fn a_fatal_exit_still_kills_the_parked_victim_without_a_continuation() {
 #[test]
 fn a_system_task_queued_ahead_of_a_fatal_exit_still_answers_its_requester() {
     let (mut sched, victim, _watcher) = park_a_victim(false);
-    let requester = quiet_peer(&mut sched);
     let request_id = mint_ref(&sched, 44);
-
-    let exit = fatal_exit(&sched, 906, "die");
-    sched.test_with_resident_mut_preserving_membership(&victim, |process| {
-        process.push_signal(Signal::SystemTask {
-            request_id: Term::reference(request_id),
-            requester: requester.clone(),
-            kind: SystemTaskKind::GarbageCollect {
-                mode: GcRequest::Major,
-            },
-        });
-        process.push_signal(exit);
-    });
-    sched.wake_for_signal(victim.clone());
-
-    let answered = sched
-        .test_with_resident(&requester, |process| {
-            process
-                .inbox
-                .peek_all()
-                .iter()
-                .any(|message| match message.view() {
-                    ReprView::Tuple(fields) if fields.len() == 3 => {
-                        atom_name(&fields[0]) == "garbage_collect"
-                            && atom_name(&fields[2]) == "false"
-                    }
-                    _ => false,
-                })
-        })
-        .expect("the requester is still alive");
-    assert!(
-        answered,
-        "the requester must be told its system task will not run"
+    let (module, function) = fixture_entry(&mut sched, "request_then_exit");
+    let atom = |name: &str| {
+        erly_etf::EtfTerm::Atom(
+            Atom::from_utf8(name.as_bytes())
+                .expect("request atom")
+                .into(),
+        )
+    };
+    let entry = sched
+        .prepare_selected_direct_entry(
+            function,
+            &[
+                erly_etf::EtfTerm::Pid(victim.to_erly()),
+                atom("normal"),
+                erly_etf::EtfTerm::Tuple(erly_etf::Tuple {
+                    elements: vec![
+                        atom("garbage_collect"),
+                        erly_etf::EtfTerm::Reference(request_id.to_erly()),
+                        atom("major"),
+                    ],
+                }),
+                atom("die"),
+            ],
+        )
+        .expect("admit the real ordered request and exit caller");
+    let requester = sched.spawn_activated_module(module, entry, SpawnOpts::default());
+    let mut reply = None;
+    for _ in 0..400 {
+        match sched.run_one() {
+            RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, result)
+                if pid == requester =>
+            {
+                reply = Some(
+                    dreamvm_etf::owned_to_etf(result).expect("project actual system-task reply"),
+                );
+                break;
+            }
+            RunResult::Drained => sched.park_for_io_public(1),
+            _ => {}
+        }
+    }
+    let reply = reply.expect("the requester must receive its actual failed system-task reply");
+    let erly_etf::EtfTerm::Tuple(fields) = &reply else {
+        panic!("system-task reply must be a tuple: {reply:?}");
+    };
+    assert_eq!(fields.elements.len(), 3);
+    assert_eq!(fields.elements[0], atom("garbage_collect"));
+    assert_eq!(
+        fields.elements[1],
+        erly_etf::EtfTerm::Reference(request_id.to_erly())
     );
+    assert_eq!(fields.elements[2], atom("false"));
 }

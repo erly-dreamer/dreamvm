@@ -77,9 +77,68 @@ fn dummy_sender_pid(n: u32) -> dreamvm_term::Pid {
 
 /// Build a scheduler with default atom table and BIF table.
 fn make_scheduler() -> Scheduler {
-    let atom_table = AtomTable::default();
-    let bif_table = BifTable::new();
-    Scheduler::new(atom_table, bif_table)
+    dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let mut table = BifTable::new();
+    table.extend_process_bif_resolver();
+    let mut scheduler = Scheduler::new(AtomTable::default(), table);
+    for fixture in ["otp/erlang", "otp/erts_internal"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
+            .expect("parse pinned system-task wrapper");
+        let module = dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower pinned system-task wrapper");
+        scheduler
+            .activate_portable_module(std::sync::Arc::new(module))
+            .expect("activate pinned system-task wrapper");
+    }
+    scheduler
+}
+
+fn queue_exit(scheduler: &Scheduler, from: &Pid, target: &Pid, reason: &str) {
+    scheduler
+        .host_op_sender()
+        .send_selected_exit_source(
+            from.clone(),
+            target.clone(),
+            dreamvm_node_substrate::SelectedHostSendSource::from_typed(
+                Atom::from_utf8(reason.as_bytes()).expect("exit reason atom"),
+            ),
+            None,
+        )
+        .unwrap_or_else(|_| panic!("the exact live BEAM caller admits its exit source"));
+}
+
+fn system_task_entry(
+    scheduler: &Scheduler,
+    function: AtomIndex,
+    target: &Pid,
+    id: i64,
+    tag: &str,
+    payload: &str,
+) -> EntryPoint {
+    let atom = |name: &str| {
+        erly_etf::EtfTerm::Atom(
+            Atom::from_utf8(name.as_bytes())
+                .expect("request atom")
+                .into(),
+        )
+    };
+    let request = erly_etf::EtfTerm::Tuple(erly_etf::Tuple {
+        elements: vec![
+            atom(tag),
+            erly_etf::EtfTerm::Integer(id.try_into().expect("request id")),
+            atom(payload),
+        ],
+    });
+    scheduler
+        .prepare_selected_direct_entry(
+            function,
+            &[
+                erly_etf::EtfTerm::Pid(target.to_erly()),
+                atom("normal"),
+                request,
+            ],
+        )
+        .expect("admit exact selected system-task arguments")
 }
 
 /// Detach messages through the receiver's selected mailbox transaction.
@@ -154,23 +213,7 @@ fn signal_drain_exit_kills_non_trapping_waiting_process() {
 
     // Push an abnormal Exit signal directly into the target's signal queue.
     // This simulates what an F1 BIF (erlang:exit/2) would do in production.
-    let from = dummy_sender_pid(999);
-    let die_reason = {
-        let die_idx = sched.atom_table().intern("die").expect("intern");
-        ExitReason::Abnormal(Term::atom_indexed(die_idx))
-    };
-    sched
-        .test_with_resident_mut_preserving_membership(&pid, |process| {
-            process.push_signal(Signal::Exit {
-                from,
-                reason: die_reason,
-                link_exit: false,
-                normal_kills: false,
-                trace_token: None,
-                priority: false,
-            });
-        })
-        .expect("target must be resident");
+    queue_exit(&sched, &pid, &pid, "die");
 
     // Re-enqueue the parked process as if the signal wakeup path fired.
     // In production this is driven by signal_wakeups from ProcessBifCtx;
@@ -192,17 +235,16 @@ fn signal_drain_exit_kills_non_trapping_waiting_process() {
     // only `kill` maps to `killed`.)
     let slot2 = sched.run_one();
     match slot2 {
-        RunResult::Exception(ref p, InterpError::Exception(ref exc)) if p == &pid => {
-            let die_idx = sched.atom_table().intern("die").expect("intern");
+        RunResult::Exited(p, dreamvm_sched::SchedulerExitReason::Abnormal(reason), _)
+            if p == pid =>
+        {
             assert_eq!(
-                exc.value,
-                Term::atom_indexed(die_idx),
-                "exit reason must be the signal's `die`, not a hardcoded `killed`"
+                dreamvm_etf::owned_to_etf(reason).expect("project exit reason"),
+                erly_etf::EtfTerm::Atom(Atom::known("die").into()),
+                "exit preserves its actual signal reason"
             );
         }
-        other => {
-            panic!("process must raise an exit-class exception with reason `die`; got: {other:?}")
-        }
+        other => panic!("process must terminate with reason die: {other:?}"),
     }
 
     // The process must have been removed from the table by run_one's exit path.
@@ -259,23 +301,7 @@ fn signal_drain_exit_converts_to_message_when_trap_exit_true() {
     );
 
     // Push an abnormal Exit signal.
-    let from = dummy_sender_pid(998);
-    let die_reason = {
-        let die_idx = sched.atom_table().intern("die").expect("intern");
-        ExitReason::Abnormal(Term::atom_indexed(die_idx))
-    };
-    sched
-        .test_with_resident_mut_preserving_membership(&pid, |process| {
-            process.push_signal(Signal::Exit {
-                from,
-                reason: die_reason,
-                link_exit: false,
-                normal_kills: false,
-                trace_token: None,
-                priority: false,
-            });
-        })
-        .expect("target must be resident");
+    queue_exit(&sched, &pid, &pid, "die");
 
     // Re-enqueue via the signal wakeup path.
     sched.wake_for_signal(pid.clone());
@@ -286,7 +312,7 @@ fn signal_drain_exit_converts_to_message_when_trap_exit_true() {
     // process returns `ok` normally.
     let slot2 = sched.run_one();
     assert!(
-        matches!(slot2, RunResult::Exited(ref p, ExitReason::Normal, _) if p == &pid),
+        matches!(slot2, RunResult::Exited(ref p, dreamvm_sched::SchedulerExitReason::Normal, _) if p == &pid),
         "trap_exit process must exit normally after receiving EXIT message; got: {:?}",
         slot2
     );
@@ -341,30 +367,16 @@ fn signal_drain_at_reduction_boundary_kills_non_receiving_loop() {
     );
 
     // Push an abnormal Exit signal, as a linked process's death would.
-    let from = dummy_sender_pid(997);
-    let die_reason = {
-        let die_idx = sched.atom_table().intern("die").expect("intern");
-        ExitReason::Abnormal(Term::atom_indexed(die_idx))
-    };
-    sched
-        .test_with_resident_mut_preserving_membership(&pid, |process| {
-            process.push_signal(Signal::Exit {
-                from,
-                reason: die_reason,
-                link_exit: false,
-                normal_kills: false,
-                trace_token: None,
-                priority: false,
-            });
-        })
-        .expect("target must be resident");
+    queue_exit(&sched, &pid, &pid, "die");
     // The process is already Runnable (it yielded), so no wake is needed.
 
     // Drive bounded slots: the process must die at a reduction boundary.
     let mut died = false;
     for _ in 0..4 {
         match sched.run_one() {
-            RunResult::Exception(ref p, _) if p == &pid => {
+            RunResult::Exited(ref p, dreamvm_sched::SchedulerExitReason::Abnormal(_), _)
+                if p == &pid =>
+            {
                 died = true;
                 break;
             }
@@ -737,26 +749,8 @@ fn slot_local_signal_wake_serves_a_taskless_targets_system_task() {
         let mut sched = make_scheduler();
         let target = sched.test_admit_resident(SpawnOpts::default());
         let (module, function) = request_system_task_module(&mut sched);
-        let priority = sched.atom_table().intern("normal").expect("priority atom");
-        let tag_atom = sched.atom_table().intern(tag).expect("request tag");
-        let payload_atom = sched.atom_table().intern(payload).expect("request payload");
-        let request = Term::tuple(vec![
-            Term::atom_indexed(tag_atom),
-            Term::int(request_id),
-            Term::atom_indexed(payload_atom),
-        ]);
-        let requester = sched.spawn_activated_module(
-            module,
-            EntryPoint {
-                function,
-                args: vec![
-                    Term::pid(target.clone()),
-                    Term::atom_indexed(priority),
-                    request,
-                ],
-            },
-            SpawnOpts::default(),
-        );
+        let entry = system_task_entry(&sched, function, &target, request_id, tag, payload);
+        let requester = sched.spawn_activated_module(module, entry, SpawnOpts::default());
 
         let result = sched.run_one();
         assert!(
@@ -854,7 +848,7 @@ fn slot_local_signal_wake_keeps_pending_spawn_work_parked() {
         matches!(
             second,
             RunResult::Yielded(ref pid)
-                | RunResult::Exited(ref pid, ExitReason::Normal, _)
+                | RunResult::Exited(ref pid, dreamvm_sched::SchedulerExitReason::Normal, _)
                 if pid == &child
         ),
         "the installed child task must run with its queued system task: {second:?}"
@@ -1053,19 +1047,16 @@ fn signal_drain_kill_bypasses_trap_exit() {
     // at the exception site.
     let slot2 = sched.run_one();
     match slot2 {
-        RunResult::Exception(ref p, InterpError::Exception(ref exc)) if p == &pid => {
-            // OTP maps kill -> killed at the raise site
-            // (`erl_proc_sig_queue.c` `erts_proc_exit_reason_is_kill_like`
-            // + `EXIT_REASON_KILL_DEFAULT_HANDLING` -> reason becomes `killed`).
-            let killed_idx = sched.atom_table().intern("killed").expect("intern");
+        RunResult::Exited(p, dreamvm_sched::SchedulerExitReason::Abnormal(reason), _)
+            if p == pid =>
+        {
             assert_eq!(
-                exc.value,
-                Term::atom_indexed(killed_idx),
-                "kill exit reason must become `killed` in the exception, got {:?}",
-                exc.value
+                dreamvm_etf::owned_to_etf(reason).expect("project kill reason"),
+                erly_etf::EtfTerm::Atom(Atom::known("killed").into()),
+                "kill becomes killed at the terminal"
             );
         }
-        other => panic!("trap_exit process must still die on a Kill signal; got: {other:?}"),
+        other => panic!("trap-exit process must still die on kill: {other:?}"),
     }
 
     assert!(
