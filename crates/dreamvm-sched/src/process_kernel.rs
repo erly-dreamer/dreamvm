@@ -29185,13 +29185,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ) {
                 Ok(built) => built,
                 Err(failure) => {
-                    if let (Some(sources), Some(recipe)) = (sources, recipe) {
-                        if let Err(failure) = task
+                    if let (Some(sources), Some(recipe)) = (sources, recipe)
+                        && let Err(failure) = task
                             .interp
                             .restore_code_atomic_load_error_build(target, (sources, recipe))
-                        {
-                            return RunningResidentMaterialization::Fatal(failure);
-                        }
+                    {
+                        return RunningResidentMaterialization::Fatal(failure);
                     }
                     return if matches!(
                         failure,
