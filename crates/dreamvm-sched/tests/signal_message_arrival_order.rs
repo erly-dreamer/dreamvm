@@ -51,7 +51,11 @@ fn nonparked_link_exit_before_later_message() {
     let mut receiver = schedulers.pop().expect("receiver home");
     let mut sched = schedulers.pop().expect("worker home");
     let (t_module, run_idx) = receive_return_module(receiver.atom_table());
-    let (w_module, worker_run_idx) = receive_return_module(sched.atom_table());
+    let (w_module, _) = receive_return_module(sched.atom_table());
+    let worker_run_idx = sched
+        .atom_table()
+        .intern("link_and_wait")
+        .expect("worker entry");
 
     // T: the trapping target. Spawned FIRST so it is the run-queue head, but
     // NOT run yet, it must be non-parked (Runnable) when W dies.
@@ -71,14 +75,10 @@ fn nonparked_link_exit_before_later_message() {
     let w_module = sched
         .activate_portable_module(std::sync::Arc::new(w_module))
         .expect("activate linked worker module");
-    let w = sched.spawn_activated_module(
-        w_module,
-        EntryPoint {
-            function: worker_run_idx,
-            args: vec![],
-        },
-        SpawnOpts::default(),
-    );
+    let worker_entry = sched
+        .prepare_selected_direct_entry(worker_run_idx, &[Term::Pid(t.to_erly())])
+        .expect("prepare exact receiver PID for real link call");
+    let w = sched.spawn_activated_module(w_module, worker_entry, SpawnOpts::default());
 
     placements
         .lock()
@@ -94,14 +94,15 @@ fn nonparked_link_exit_before_later_message() {
             process.flags.trap_exit = true;
         })
         .expect("T is resident");
-    assert!(receiver.test_with_resident_ops(|residents| residents.link(&t, &w)));
-    // Apply cross-home link setup without dispatching the receiver.
+    // The worker executes the real link BIF and parks on its own home.
+    // The receiver remains unexecuted while its incoming link is pending.
     for _ in 0..64 {
         if sched
             .test_with_resident(&w, |process| {
-                process
-                    .rare_opt()
-                    .is_some_and(|rare| rare.links.iter().any(|peer| *peer == t))
+                process.status == dreamvm_process::ProcessStatus::Waiting
+                    && process
+                        .rare_opt()
+                        .is_some_and(|rare| rare.links.iter().any(|peer| *peer == t))
             })
             .unwrap_or(false)
         {
@@ -112,12 +113,13 @@ fn nonparked_link_exit_before_later_message() {
     assert!(
         sched
             .test_with_resident(&w, |process| {
-                process
-                    .rare_opt()
-                    .is_some_and(|rare| rare.links.iter().any(|peer| *peer == t))
+                process.status == dreamvm_process::ProcessStatus::Waiting
+                    && process
+                        .rare_opt()
+                        .is_some_and(|rare| rare.links.iter().any(|peer| *peer == t))
             })
             .unwrap_or(false),
-        "the worker's incoming link is installed before termination"
+        "the real worker link is installed and the worker is parked before termination"
     );
 
     // Drive the worker's terminal transaction while the receiver stays Runnable.
@@ -138,11 +140,31 @@ fn nonparked_link_exit_before_later_message() {
         receiver.test_with_resident(&t, |p| p.status.clone()),
         Some(dreamvm_process::ProcessStatus::Runnable)
     );
+    // Sibling publication first reaches the scheduler ingress lane. Admit it
+    // through the production owner intake without executing the receiver.
+    assert!(
+        !receiver.cross_sched_inbox_is_empty(),
+        "linked terminal publication reaches the receiver's ingress lane"
+    );
+    for _ in 0..64 {
+        if receiver.cross_sched_inbox_is_empty() {
+            break;
+        }
+        assert!(receiver.test_drain_scheduler_inbox());
+    }
+    assert!(
+        receiver.cross_sched_inbox_is_empty(),
+        "all earlier sibling notices are admitted before late publication"
+    );
+    assert_eq!(
+        receiver.test_with_resident(&t, |p| p.status.clone()),
+        Some(dreamvm_process::ProcessStatus::Runnable)
+    );
     assert!(
         receiver
-            .test_with_resident(&t, |p| p.has_pending_signals())
+            .test_with_resident(&t, |p| p.has_staged_arrival())
             .unwrap(),
-        "the worker's linked EXIT arrives before the late message"
+        "the receiver claims earlier accepted ingress before the late message"
     );
 
     // Step 2: publish the later atom through the selected owned ingress.

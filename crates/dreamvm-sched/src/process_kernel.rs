@@ -47037,7 +47037,16 @@ impl ProcessKernel {
                                         }
                                         if introspect_boundary {
                                             let owner = transaction.commit_and_take_owner_claim();
-                                            resident.process_mut().restore_arrival_owner_claim(owner);
+                                            let mut suffix = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
+                                            let retained = suffix.claim_front().map(|front| front.restore_and_take_owner_claim());
+                                            if let Some(owner) = retained {
+                                                resident.process_mut().restore_arrival_owner_claim(owner);
+                                            } else if resident.has_current_pending_action() {
+                                                // The guarded empty probe atomically quiets ingress.
+                                                // Its Service owns the request, so no empty Action
+                                                // may wake this receive-parked interpreter later.
+                                                resident.complete_current_pending_action();
+                                            }
                                             break ResidentStagedDrainTransaction::IntrospectBoundary {
                                                 retirement_incident,
                                             };
@@ -63345,6 +63354,46 @@ impl ProcessKernel {
                 .unwrap_or(false)
             {
                 if !allow_selected_system_task_service {
+                    break;
+                }
+                if self.resident_execution_kind(pid) == Some(ResidentExecutionKind::Beam) {
+                    let key = LocalPidKey::validated(self.state.identity_domain(), &resident_pid)
+                        .expect("the parked code-check target belongs to this VM");
+                    let Some(mut lease) = self
+                        .residents
+                        .lease_pid(&resident_pid)
+                        .expect("the parked code-check target retains its exact owner")
+                    else {
+                        break;
+                    };
+                    let admission = lease.with_exact_resident(|resident, _heap| {
+                        let mut context = ResidentCallbackContext {
+                            state: &mut self.state,
+                            residents: ResidentAccess::Current(resident),
+                            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                        };
+                        ResidentOps::with_callbacks(
+                            &mut context,
+                            &ResidentCallbackContext::CALLBACKS,
+                            Some(CurrentResident::new(&resident_pid, &key)),
+                            |residents| {
+                                residents.admit_next_selected_internal_system_task(&resident_pid)
+                            },
+                        )
+                    });
+                    lease
+                        .restore_origin()
+                        .expect("parked code-check admission restores its exact membership");
+                    match admission {
+                        dreamvm_process::SelectedInternalSystemTaskAdmission::Accepted => {
+                            progressed = true;
+                        }
+                        dreamvm_process::SelectedInternalSystemTaskAdmission::NotFront => {
+                            unreachable!("the internal system-task probe retains its boxed front")
+                        }
+                        dreamvm_process::SelectedInternalSystemTaskAdmission::Retry
+                        | dreamvm_process::SelectedInternalSystemTaskAdmission::Exiting => {}
+                    }
                     break;
                 }
                 let (kind, reply) = self

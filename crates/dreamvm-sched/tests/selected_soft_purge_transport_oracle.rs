@@ -27,7 +27,9 @@ use dreamvm_process::{ProcessExecutionRootKind, ProcessStatus, RegName, SpawnOpt
 use dreamvm_sched::{
     CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerExitReason, SchedulerSet,
 };
-use dreamvm_term::{AtomIndex, OwnedTerm, Pid as DreamPid, Term, VmIdentityDomain};
+use dreamvm_term::{AtomIndex, OwnedTerm, Pid as DreamPid, VmIdentityDomain};
+
+use erly_etf::Term;
 
 const CALLER_HOME: usize = 0;
 const HOLDER_HOME: usize = 1;
@@ -41,7 +43,25 @@ fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> LocalPidKey {
         .expect("the purge placement table contains only local pids")
 }
 
-fn lower_fixture(atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
+fn selected_bifs() -> BifTable {
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    bifs
+}
+
+fn activate_cpc_wrappers(scheduler: &mut Scheduler) {
+    for name in ["otp/erlang", "otp/erts_internal"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse pinned CPC wrapper");
+        let module = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower CPC wrapper");
+        scheduler
+            .activate_portable_module(Arc::new(module))
+            .expect("activate CPC wrapper");
+    }
+}
+
+fn lower_fixture(bifs: &BifTable) -> DreamModule {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("purge_live_frame"))
         .expect("parse purge_live_frame.beam");
     lower(&repr, bifs).expect("lower purge live-frame fixture")
@@ -58,13 +78,19 @@ struct Scenario {
 impl Scenario {
     fn new() -> Self {
         let atoms = AtomTable::default();
-        let bifs = BifTable::new();
-        let module_v1 = lower_fixture(&atoms, &bifs);
-        let module_name = module_v1.name.clone();
+        let bifs = selected_bifs();
+        let module_v1 = lower_fixture(&bifs);
+        let module_name_atom = module_v1.module_name().clone();
         let mut primary = Scheduler::new(atoms, bifs);
+        activate_cpc_wrappers(&mut primary);
         let arc_v1 = primary
-            .activate_portable_module(Arc::new(module_v1.clone()))
+            .activate_portable_module(Arc::new(module_v1))
             .expect("publish fixture v1 through joined activation");
+
+        let module_name = primary
+            .atom_table()
+            .intern(module_name_atom.as_str())
+            .expect("intern module");
 
         let placement: Placement = Arc::new(Mutex::new(HashMap::new()));
         let resolver_placement = Arc::clone(&placement);
@@ -139,27 +165,29 @@ impl Scenario {
             HOLDER_HOME,
         );
 
-        let module_v2 = lower_fixture(schedulers[CALLER_HOME].atom_table(), &BifTable::new());
+        let module_v2 = lower_fixture(&selected_bifs());
         let arc_v2 = schedulers[CALLER_HOME]
             .activate_portable_module(Arc::new(module_v2))
             .expect("publish fixture v2 and demote v1");
-        let code_entry = schedulers[CALLER_HOME]
-            .code_server()
+        let code_server = schedulers[CALLER_HOME].code_server();
+        let code_entry = code_server
             .entry(module_name.atom())
             .expect("fixture code entry");
-        assert!(Arc::ptr_eq(
-            code_entry.curr.as_ref().expect("current generation"),
-            &arc_v2
+        assert!(std::ptr::eq(
+            code_entry.current_module().expect("current generation"),
+            arc_v2.as_ref()
         ));
-        assert!(Arc::ptr_eq(
-            code_entry.old.as_ref().expect("old generation"),
-            &arc_v1
+        assert!(std::ptr::eq(
+            code_entry.old_module().expect("old generation"),
+            arc_v1.as_ref()
         ));
+
+        drop(code_server);
 
         Self {
             schedulers,
             placement,
-            module_v2,
+            module_v2: arc_v2,
             module_name,
             holder,
         }
@@ -170,9 +198,12 @@ impl Scenario {
             .atom_table()
             .intern(function)
             .expect("intern fixture driver");
+        let entry = self.schedulers[CALLER_HOME]
+            .prepare_selected_direct_entry(function, &args)
+            .expect("prepare purge arguments");
         let driver = self.schedulers[CALLER_HOME].spawn_activated_module(
             Arc::clone(&self.module_v2),
-            EntryPoint { function, args },
+            entry,
             SpawnOpts::default(),
         );
         self.placement
@@ -281,7 +312,7 @@ impl Scenario {
         self.schedulers[CALLER_HOME]
             .code_server()
             .entry(self.module_name.atom())
-            .is_some_and(|entry| entry.old.is_some())
+            .is_some_and(|entry| entry.old_module().is_some())
     }
 }
 
@@ -295,8 +326,8 @@ fn assert_portable_atom(value: &OwnedTerm, expected: &str) {
 #[test]
 fn sibling_soft_purge_refuses_once_then_succeeds_with_exact_cpc_accounting() {
     let mut scenario = Scenario::new();
-    let module_term = Term::atom_indexed(scenario.module_name.clone());
-    let holder_term = Term::pid(scenario.holder.clone());
+    let module_term = Term::Atom(scenario.module_name.atom().clone());
+    let holder_term = Term::Pid(scenario.holder.to_erly());
     let before = scenario.schedulers[HOLDER_HOME]
         .test_with_resident(&scenario.holder, |process| process.reductions)
         .expect("holder remains resident");
@@ -365,7 +396,7 @@ fn sibling_soft_purge_refuses_once_then_succeeds_with_exact_cpc_accounting() {
 #[test]
 fn trapped_exit_waits_for_soft_purge_barrier_then_converts_before_resume() {
     let mut scenario = Scenario::new();
-    let module_term = Term::atom_indexed(scenario.module_name.clone());
+    let module_term = Term::Atom(scenario.module_name.atom().clone());
     let driver = scenario.start_driver("check_trap_exit", vec![module_term.clone()]);
     scenario.drive_caller_until_scan_parked(&driver);
 

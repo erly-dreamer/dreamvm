@@ -3182,6 +3182,12 @@ VM accounting is updated before a successful result is delivered. Processing
 the same unified signal stream means an older fatal exit wins and the
 unfinished task replies `false`; a taskless code check returns `false` because
 there are no BEAM frames to inspect.
+Parked BEAM owners instead reserve and accept the boxed internal code-check
+request at its arrival position into the existing pending system-task holder.
+The saved-task service scans that owner's exact current and continuation
+identities before publishing its rootless reply. Reservation refusal leaves
+the signal installed; the native/taskless default-false path cannot consume
+an internal request for a BEAM owner.
 
 Taskless service is symmetric across the table-level signal wake drain and the
 in-slot `ProcessBifCtx` signal wake drain. Both consume queued system work on
@@ -3859,3 +3865,8 @@ Its exact active-BEAM lease seeds the interpreter from the published task's
 activated entry owner through the same boundary used at slot entry. Existing
 callable and resume owners remain authoritative; no independent execution
 owner or fallback module is introduced.
+
+A BEAM introspection boundary settles an exhausted arrival Action through the
+guarded FIFO drain's atomic quiet transition. The existing Service retains the
+request without waking a receive-parked interpreter. A remaining FIFO front is
+restored with its exact owner claim and keeps the Action indexed.

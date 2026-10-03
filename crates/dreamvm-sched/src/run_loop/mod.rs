@@ -3478,6 +3478,16 @@ impl Scheduler {
         }
     }
 
+    /// Apply queued sibling ingress without dispatching a resident process.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_drain_scheduler_inbox(&mut self) -> bool {
+        self.kernel
+            .claim_resident_home()
+            .expect("test resident operations run on the scheduler home thread");
+        self.drain_scheduler_inbox()
+    }
+
     /// Picks the highest-priority runnable process, runs it for one
     /// scheduler slot, and returns the outcome. Returns `RunResult::Drained`
     /// if no runnable processes remain.

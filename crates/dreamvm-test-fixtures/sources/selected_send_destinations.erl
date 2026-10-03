@@ -8,6 +8,7 @@
     call_send3/3,
     call_send3_nontail/3,
     receive_one/0,
+    link_and_wait/1,
     receive_two/0,
     off_vm_alias_owner/2,
     bang_after_receive/2,
@@ -48,6 +49,10 @@ call_send3(Target, Message, Options) ->
 call_send3_nontail(Target, Message, Options) ->
     Result = erlang:send(Target, Message, Options),
     {returned, Result}.
+
+link_and_wait(Peer) ->
+    true = link(Peer),
+    receive stop -> ok end.
 
 receive_one() ->
     receive

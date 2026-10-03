@@ -48,12 +48,39 @@ use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use erly_etf::Term;
+
+fn send_atom(sched: &mut Scheduler, target: &dreamvm_term::Pid, atom: Term) -> bool {
+    let function = sched.atom_table().intern("stop").expect("cohort label");
+    let mut cohort = sched
+        .prepare_selected_direct_entry(function, &[atom])
+        .expect("prepare owned atom");
+    let message = cohort.args.pop().expect("one atom");
+    sched.test_deliver_owned_message(target, message)
+}
 
 /// Lower the `purge_live_frame` fixture into a fresh `DreamModule`. A fresh
 /// lowering each call yields a distinct `Arc` so the two generations are
 /// genuinely different objects. This makes the `Arc::ptr_eq` "into the OLD
 /// instance" test meaningful.
+fn selected_bifs() -> BifTable {
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    bifs
+}
+
+fn activate_cpc_wrappers(scheduler: &mut Scheduler) {
+    for name in ["otp/erlang", "otp/erts_internal"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse pinned CPC wrapper");
+        let module = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower CPC wrapper");
+        scheduler
+            .activate_portable_module(Arc::new(module))
+            .expect("activate CPC wrapper");
+    }
+}
+
 fn lower_fixture(_atom_table: &AtomTable, bif_table: &BifTable) -> DreamModule {
     let bytes = dreamvm_test_fixtures::fixture_bytes("purge_live_frame");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse purge_live_frame.beam");
@@ -95,7 +122,9 @@ fn run_until_exit(sched: &mut Scheduler, driver: &dreamvm_term::Pid) -> Term {
     let mut consecutive_drains = 0;
     for _ in 0..5_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if &pid == driver => return value,
+            RunResult::Exited(pid, _, value) if &pid == driver => {
+                return dreamvm_etf::owned_to_etf(value).expect("project purge result");
+            }
             RunResult::Exception(pid, err) if &pid == driver => {
                 panic!("soft_purge driver raised: {err:?}")
             }
@@ -121,14 +150,10 @@ fn run_soft_purge_driver(
     mod_atom: Term,
 ) -> Term {
     let check_fn = sched.atom_table().intern("check").expect("intern check");
-    let driver = sched.spawn_activated_module(
-        Arc::clone(module),
-        EntryPoint {
-            function: check_fn,
-            args: vec![mod_atom],
-        },
-        SpawnOpts::default(),
-    );
+    let entry = sched
+        .prepare_selected_direct_entry(check_fn, &[mod_atom])
+        .expect("prepare purge driver");
+    let driver = sched.spawn_activated_module(Arc::clone(module), entry, SpawnOpts::default());
     run_until_exit(sched, &driver)
 }
 
@@ -144,14 +169,10 @@ fn run_check_process_code_driver(
         .atom_table()
         .intern("check_cpc")
         .expect("intern check_cpc");
-    let driver = sched.spawn_activated_module(
-        Arc::clone(module),
-        EntryPoint {
-            function: cpc_fn,
-            args: vec![Term::pid(target.clone()), mod_atom],
-        },
-        SpawnOpts::default(),
-    );
+    let entry = sched
+        .prepare_selected_direct_entry(cpc_fn, &[Term::Pid(target.to_erly()), mod_atom])
+        .expect("prepare purge driver");
+    let driver = sched.spawn_activated_module(Arc::clone(module), entry, SpawnOpts::default());
     run_until_exit(sched, &driver)
 }
 
@@ -166,20 +187,16 @@ fn run_purge_driver(
         .atom_table()
         .intern("do_purge")
         .expect("intern do_purge");
-    let driver = sched.spawn_activated_module(
-        Arc::clone(module),
-        EntryPoint {
-            function: purge_fn,
-            args: vec![mod_atom],
-        },
-        SpawnOpts::default(),
-    );
+    let entry = sched
+        .prepare_selected_direct_entry(purge_fn, &[mod_atom])
+        .expect("prepare purge driver");
+    let driver = sched.spawn_activated_module(Arc::clone(module), entry, SpawnOpts::default());
     run_until_exit(sched, &driver)
 }
 
 fn atom_str(term: &Term) -> Option<String> {
-    match term.view() {
-        ReprView::Atom(idx) => Some(idx.atom().as_str().to_string()),
+    match term {
+        Term::Atom(atom) => Some(atom.as_str().to_string()),
         _ => None,
     }
 }
@@ -197,12 +214,13 @@ fn stage_two_version_with_parked_old_process(
     dreamvm_term::Pid,
 ) {
     let atom_table = AtomTable::default();
-    let bif_table = BifTable::new();
+    let bif_table = selected_bifs();
 
     let module_v1 = lower_fixture(&atom_table, &bif_table);
     let module_name = module_v1.module_name().clone();
 
     let mut sched = Scheduler::new(atom_table, bif_table);
+    activate_cpc_wrappers(&mut sched);
     let arc_v1 = sched
         .activate_portable_module(Arc::new(module_v1))
         .expect("v1 activation must publish callable and dispatch authority");
@@ -229,7 +247,7 @@ fn stage_two_version_with_parked_old_process(
     let module_v2 = {
         let bytes = dreamvm_test_fixtures::fixture_bytes("purge_live_frame");
         let repr = dreamvm_loader::parse_beam(bytes).expect("parse v2");
-        lower(&repr, &BifTable::new()).expect("lower v2")
+        lower(&repr, &selected_bifs()).expect("lower v2")
     };
     let arc_v2 = sched
         .activate_portable_module(Arc::new(module_v2))
@@ -268,9 +286,9 @@ fn stage_two_version_with_parked_old_worker() -> (
 /// Send `stop` to the parked worker and drive until it exits the old frames.
 fn release_and_drain_worker(sched: &mut Scheduler, worker: &dreamvm_term::Pid) {
     let stop = sched.atom_table().intern("stop").expect("intern stop");
-    let stop_term = Term::atom_indexed(stop);
+    let stop_term = Term::Atom(stop.atom().clone());
     assert!(
-        sched.test_with_resident_ops(|residents| residents.send(worker, stop_term)),
+        send_atom(sched, worker, stop_term),
         "worker must still be alive"
     );
     sched.wake_for_signal(worker.clone());
@@ -291,7 +309,7 @@ fn release_and_drain_worker(sched: &mut Scheduler, worker: &dreamvm_term::Pid) {
 #[test]
 fn soft_purge_refuses_while_a_live_old_frame_exists_then_succeeds() {
     let (mut sched, driver_module, mod_name, worker) = stage_two_version_with_parked_old_worker();
-    let mod_atom = Term::atom_indexed(mod_name.clone());
+    let mod_atom = Term::Atom(mod_name.atom().clone());
 
     // --- THE PROOF: soft_purge must REFUSE (`false`) while the worker holds a
     //         live frame in the old instance. ---
@@ -315,9 +333,9 @@ fn soft_purge_refuses_while_a_live_old_frame_exists_then_succeeds() {
 
     // --- Release the worker so it returns out of the old frames and exits. ---
     let stop = sched.atom_table().intern("stop").expect("intern stop");
-    let stop_term = Term::atom_indexed(stop);
+    let stop_term = Term::Atom(stop.atom().clone());
     assert!(
-        sched.test_with_resident_ops(|residents| residents.send(&worker, stop_term)),
+        send_atom(&mut sched, &worker, stop_term),
         "worker must still be alive"
     );
     sched.wake_for_signal(worker.clone());
@@ -366,7 +384,7 @@ fn soft_purge_refuses_while_a_live_old_frame_exists_then_succeeds() {
 #[test]
 fn check_process_code_detects_a_process_holding_a_live_old_frame() {
     let (mut sched, driver_module, mod_name, worker) = stage_two_version_with_parked_old_worker();
-    let mod_atom = Term::atom_indexed(mod_name.clone());
+    let mod_atom = Term::Atom(mod_name.atom().clone());
     let before_scan = sched
         .test_with_resident(&worker, |process| process.reductions)
         .expect("parked worker remains live");
@@ -413,7 +431,7 @@ fn check_process_code_detects_a_process_holding_a_live_old_frame() {
 #[test]
 fn purge_kills_the_process_running_old_code_and_drops_the_old_generation() {
     let (mut sched, driver_module, mod_name, worker) = stage_two_version_with_parked_old_worker();
-    let mod_atom = Term::atom_indexed(mod_name.clone());
+    let mod_atom = Term::Atom(mod_name.atom().clone());
 
     // The parked worker holds a live old-instance frame, so purge must KILL it
     // and return `true`.
@@ -464,9 +482,7 @@ fn purge_kills_the_caller_when_the_caller_is_running_old_code() {
 
     let purge = sched.atom_table().intern("purge").expect("intern purge");
     assert!(
-        sched.test_with_resident_ops(|residents| {
-            residents.send(&self_purger, Term::atom_indexed(purge))
-        }),
+        send_atom(&mut sched, &self_purger, Term::Atom(purge.atom().clone())),
         "the old-generation self-purger must still be alive"
     );
     sched.wake_for_signal(self_purger.clone());
