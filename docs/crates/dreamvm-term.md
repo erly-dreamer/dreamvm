@@ -60,6 +60,9 @@ Sibling and pinned sibling term loans share one lazy reader after admitting
 the left word before the right. Pin publication checks precede both words,
 and immediate-only pairs do not open a source. The reader remains inside
 the immutable higher-ranked callback loan.
+Equality, total ordering and exact hashing reuse each operand's loan reader
+inside their existing semantic-operation preparation, retaining fresh VM wire
+qualification, operand error order and scratch-budget checks.
 Dynamic BIF costing uses that same immutable source for its bounded list
 spine, tuple header, binary range and selected map descriptor. Structural
 length reads preserve their original limits and fallback values without

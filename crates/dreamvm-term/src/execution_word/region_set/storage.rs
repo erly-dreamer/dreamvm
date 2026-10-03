@@ -11617,6 +11617,13 @@ pub enum RegionSetBoundedMapProjection {
 }
 
 impl RegionSetTermRef<'_> {
+    fn semantic_source(&self) -> Result<LiveRegionSemanticSource<'_>, PersistentMapRejection> {
+        match self.source {
+            Some(source) => LiveRegionSemanticSource::from_open_source(self.owner, source, self.word),
+            None => LiveRegionSemanticSource::new(self.owner, self.word),
+        }
+    }
+
     /// Compare two owner-joined values by their exact BEAM execution word.
     ///
     /// This is the physical identity predicate used by
@@ -11816,11 +11823,7 @@ impl RegionSetTermRef<'_> {
         {
             return Ok(class);
         }
-        let source = match self.source {
-            Some(source) => LiveRegionSemanticSource::from_open_source(self.owner, source, self.word),
-            None => LiveRegionSemanticSource::new(self.owner, self.word),
-        }
-        .map_err(map_live_semantic_rejection)?;
+        let source = self.semantic_source().map_err(map_live_semantic_rejection)?;
         super::super::persistent_map_store::lexical_term_class(&source)
             .map_err(map_live_semantic_rejection)
     }
@@ -13166,10 +13169,7 @@ impl RegionSetTermRef<'_> {
         other: &RegionSetTermRef<'_>,
     ) -> Result<core::cmp::Ordering, RegionSetTermProjectionRejection> {
         let operation = PreparedSemanticOperation::try_prepare(|_budget| {
-            Ok((
-                LiveRegionSemanticSource::new(self.owner, self.word)?,
-                LiveRegionSemanticSource::new(other.owner, other.word)?,
-            ))
+            Ok((self.semantic_source()?, other.semantic_source()?))
         })
         .map_err(map_live_semantic_rejection)?;
         semantic_compare_prepared_operation(&operation)
@@ -13188,7 +13188,7 @@ impl RegionSetTermRef<'_> {
         other: &ActivatedModuleLiteralTermRef<'_>,
     ) -> Result<core::cmp::Ordering, RegionSetTermProjectionRejection> {
         let operation = PreparedSemanticOperation::try_prepare(|_budget| {
-            Ok((LiveRegionSemanticSource::new(self.owner, self.word)?, other))
+            Ok((self.semantic_source()?, other))
         })
         .map_err(map_live_semantic_rejection)?;
         semantic_compare_prepared_operation(&operation)
@@ -13746,7 +13746,7 @@ impl RegionSetTermRef<'_> {
         configured_known_payload_bytes: usize,
     ) -> Result<u64, RegionSetTermProjectionRejection> {
         let operation = PreparedSemanticOperation::try_prepare_with_limit(
-            |_budget| LiveRegionSemanticSource::new(self.owner, self.word),
+            |_budget| self.semantic_source(),
             configured_known_payload_bytes,
         )
         .map_err(map_live_semantic_rejection)?;
@@ -13771,10 +13771,7 @@ impl RegionSetTermRef<'_> {
     ) -> Result<bool, RegionSetTermProjectionRejection> {
         let operation = PreparedSemanticOperation::try_prepare_with_limit(
             |_budget| {
-                Ok((
-                    LiveRegionSemanticSource::new(self.owner, self.word)?,
-                    LiveRegionSemanticSource::new(other.owner, other.word)?,
-                ))
+                Ok((self.semantic_source()?, other.semantic_source()?))
             },
             configured_known_payload_bytes,
         )
@@ -13790,7 +13787,7 @@ impl RegionSetTermRef<'_> {
         relation: SemanticEquality,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
         let operation = PreparedSemanticOperation::try_prepare(|_budget| {
-            Ok((LiveRegionSemanticSource::new(self.owner, self.word)?, other))
+            Ok((self.semantic_source()?, other))
         })
         .map_err(map_live_semantic_rejection)?;
         semantic_equal_prepared_operation(&operation, relation)
