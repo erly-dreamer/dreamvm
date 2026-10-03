@@ -3859,7 +3859,6 @@ fn seed_epmd_port_init_arg(scheduler: &mut Scheduler, epmd_addr: SocketAddr) {
 /// the boot script because OTP's `file_server` and `user_sup` synchronously RPC
 /// to the master while `kernel` starts. The returned runtime is retained and
 /// reused by the normal sync/start/serve phases; no second transport is built.
-
 fn install_selected_pg_runtime(
     scheduler: &Scheduler,
     node: &mut DreamNode,
