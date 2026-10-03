@@ -111,9 +111,17 @@ fn call_os(
         .expect("prepare command arguments");
     let pid =
         scheduler.spawn_activated_module(module, entry, dreamvm_process::SpawnOpts::default());
-    let result = scheduler
-        .run_entry(&pid)
-        .expect("actual selected command completes");
+    let result = scheduler.run_entry(&pid).unwrap_or_else(|error| {
+        if let dreamvm_sched::InterpError::OwnedUncaughtException(exception) = error {
+            let (class, _, reason, stack) = exception.into_parts();
+            panic!(
+                "actual command raises {class:?}: {:?}, stack={:?}",
+                dreamvm_etf::owned_to_etf(reason),
+                dreamvm_etf::owned_to_etf(stack)
+            );
+        }
+        panic!("actual command faults: {error:?}");
+    });
     Ok(dreamvm_etf::owned_to_etf(result).expect("project actual command output"))
 }
 
