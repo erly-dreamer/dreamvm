@@ -8272,11 +8272,30 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         mode: PreparedMapUpdateHybridScheduleMode,
         requester: PreparedMapUpdateSemanticTaskTarget,
     ) -> Result<PreparedHybridScheduleStep, PreparedMapUpdateSemanticPlanRejection> {
+        self.step_hybrid_schedule_with_open_source(
+            owner,
+            roots,
+            parent_role,
+            mode,
+            requester,
+            &mut None,
+        )
+    }
+
+    fn step_hybrid_schedule_with_open_source<'owner>(
+        &mut self,
+        owner: &'owner RegionSetOwner,
+        roots: PreparedMapUpdateResidentRootSet<'_>,
+        parent_role: usize,
+        mode: PreparedMapUpdateHybridScheduleMode,
+        requester: PreparedMapUpdateSemanticTaskTarget,
+        open_source: &mut Option<LiveB5Source<'owner>>,
+    ) -> Result<PreparedHybridScheduleStep, PreparedMapUpdateSemanticPlanRejection> {
         let parent_word = roots
             .word(parent_role)
             .ok_or(PreparedMapUpdateSemanticPlanRejection::RoleMismatch)?;
-        let descriptor = owner
-            .map_update_hamt_descriptor(parent_word)
+        let (_, descriptor) = owner
+            .map_update_hamt_descriptor_with_open_source(parent_word, open_source)
             .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
         let schedule_index = if let Some(index) =
             self.hybrid_schedule_indices.get(&parent_role).copied()
@@ -35728,9 +35747,17 @@ impl RegionSetOwner {
             }
         };
         let mut work_charged = 0_usize;
+        // The owner stays immutable through this invocation. Share only its
+        // scoped reader; every role and projection retains its own checks.
+        let mut open_source = None;
         loop {
             if let Some(pending_role) = workspace.pending_resident_role {
-                match workspace.canonicalize_resident_role(self, roots, pending_role) {
+                match workspace.canonicalize_resident_role_with_open_source(
+                    self,
+                    roots,
+                    pending_role,
+                    &mut open_source,
+                ) {
                     Ok(PreparedResidentRoleCanonicalization::Canonical(canonical))
                         if canonical != pending_role =>
                     {
@@ -35771,7 +35798,12 @@ impl RegionSetOwner {
                     }
                 }
             }
-            match workspace.canonicalize_resident_role(self, roots, source_role) {
+            match workspace.canonicalize_resident_role_with_open_source(
+                self,
+                roots,
+                source_role,
+                &mut open_source,
+            ) {
                 Ok(PreparedResidentRoleCanonicalization::Scalar) => {
                     workspace.clear();
                     return Err(fail(
@@ -35809,7 +35841,9 @@ impl RegionSetOwner {
                     work_charged,
                 )
             })?;
-            if let Some((_, descriptor)) = self.map_update_flat_descriptor(source) {
+            if let Some((_, descriptor)) =
+                self.map_update_flat_descriptor_with_open_source(source, &mut open_source)
+            {
                 if descriptor.order != FlatMapPhysicalOrder::CanonicalAtBuild {
                     workspace.clear();
                     return Err(fail(
@@ -35854,12 +35888,13 @@ impl RegionSetOwner {
                 ));
             }
 
-            match workspace.step_hybrid_schedule(
+            match workspace.step_hybrid_schedule_with_open_source(
                 self,
                 roots,
                 source_role,
                 mode,
                 PreparedMapUpdateSemanticTaskTarget::Snapshot,
+                &mut open_source,
             ) {
                 Ok(PreparedHybridScheduleStep::Advanced) => {
                     work_charged = work_charged.checked_add(1).ok_or_else(|| {
