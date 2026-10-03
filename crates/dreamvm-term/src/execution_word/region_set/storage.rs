@@ -81137,9 +81137,14 @@ mod tests {
             .combine_complete_roots_and_pins(&identity, 0, core::iter::empty(), vec![nested_pin])
             .unwrap();
         assert_eq!(combined.len(), 1);
+        let descriptor = LiveB5Source::open_region_set_detach(&owner)
+            .unwrap()
+            .descriptor;
+        // Its header adds a word beyond the available tail; both aliases stay live.
+        let alias_arity = (descriptor.young_capacity - descriptor.young_len).max(2);
         let alias_plan = PreparedTermBuildPlan::build(1, |builder, roots| {
             let nested = builder.existing(roots.get(0).unwrap())?;
-            let aliases = builder.tuple(&[nested, nested])?;
+            let aliases = builder.tuple(&vec![nested; alias_arity])?;
             builder.select_result(aliases)
         })
         .unwrap()
@@ -81162,7 +81167,7 @@ mod tests {
             )
             .unwrap_or_else(|(_, rejection)| panic!("tail attempt: {rejection:?}"))
         {
-            Ok(_) => panic!("the exact initial tuple extent has no append capacity"),
+            Ok(_) => panic!("the alias tuple must exceed the remaining append capacity"),
             Err(plan) => plan,
         };
         assert_eq!(owner_projection_state(&owner), before);
