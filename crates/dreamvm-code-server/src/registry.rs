@@ -128,7 +128,7 @@ impl Drop for CodeServer {
 /// where OTP returns the atom `cover_compiled`. That broke `cover`'s
 /// `get_compiled_still_loaded`, which filters on
 /// `code:which(Module) =:= cover_compiled`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum LoadedFilename {
     /// A filesystem path (a charlist in OTP, e.g. from `ensure_loaded` or a
     /// `code:load_binary/3` call whose `Filename` argument was a charlist).
@@ -137,6 +137,12 @@ pub enum LoadedFilename {
     /// integers. OTP accepts every proper integer list, including negative
     /// and arbitrary-precision elements, and reports it unchanged.
     IntegerList(Vec<num_bigint::BigInt>),
+    /// An advisory filename list retained exactly as an immutable owned graph.
+    ///
+    /// Atomic loading accepts arbitrary list elements. Cloning this metadata
+    /// shares its canonical Fragment capability without copying the graph or
+    /// changing native process, reference, or resource identities.
+    Term(dreamvm_term::OwnedTerm),
     /// An atom filename, preserved verbatim. OTP uses `cover_compiled`
     /// (the `cover` tool) and `preloaded`; user code may pass any atom to
     /// `code:load_binary/3`.

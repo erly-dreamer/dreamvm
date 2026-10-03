@@ -247,6 +247,11 @@ elements and reports the original list through `code:which/1` and
 `rollback_to_old` reverses a committed upgrade while the prior generation is
 still available. `can_load` is the side-effect-free callable-slot and pending
 candidate check used by higher-level reload coordination.
+Atomic loading retains arbitrary advisory filename lists as canonical immutable
+`OwnedTerm` metadata. This preserves nested graphs and native identities across
+publication; integer-list filename parsing is not an acceptance restriction for
+`code:atomic_load/1`. Code queries import those exact owned roles through their
+ordinary result builder.
 
 Under the selected native execution contract, current and old generations
 receive separate VM-local `CodeBinding` objects even when their raw source

@@ -920,6 +920,15 @@ pub trait ResumeDestination {
         Err(ResumeFailure::new(ResumeFailureKind::Install, false))
     }
 
+    /// Atomically import ordered owned roles and build their enclosing result.
+    fn install_return_owned_terms_build(
+        &mut self,
+        _values: Vec<dreamvm_term::OwnedTerm>,
+        _plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), ResumeFailure> {
+        Err(ResumeFailure::new(ResumeFailureKind::Install, false))
+    }
+
     /// Atomically install one sealed destination-independent result plan.
     fn install_return_term(
         &mut self,
@@ -1549,6 +1558,31 @@ impl<'resume> ResumeContext<'resume> {
         self.begin_attempt()?;
         self.destination
             .install_return_owned_term_build(value, plan)?;
+        self.terminal = ResumeContextTerminal::Returned;
+        Ok(ResumeDisposition::committed_return())
+    }
+
+    /// Import immutable source roles while building their destination envelope.
+    ///
+    /// Plan construction precedes the single-use terminal. The destination
+    /// imports every source and its complete resident inventory atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed build or destination rejection without publishing a
+    /// partial envelope. A second terminal operation rejects.
+    pub fn return_owned_terms_build(
+        &mut self,
+        values: Vec<dreamvm_term::OwnedTerm>,
+        build: impl for<'build> FnOnce(
+            &mut dreamvm_term::TermBuilder<'build>,
+            dreamvm_term::TermBuildRootCohort<'build>,
+        ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(values.len(), build)
+            .map_err(|_| ResumeFailure::new(ResumeFailureKind::Build, false))?;
+        self.begin_attempt()?;
+        self.destination.install_return_owned_terms_build(values, plan)?;
         self.terminal = ResumeContextTerminal::Returned;
         Ok(ResumeDisposition::committed_return())
     }
