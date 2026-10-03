@@ -1343,12 +1343,27 @@ mod tests {
         }
     }
 
+    fn load_io_dependencies(sched: &mut Scheduler) {
+        for name in ["erlang", "erts_internal", "lists"] {
+            let bytes = dreamvm_test_fixtures::otp_fixture_bytes(name)
+                .expect("pinned I/O dependency fixture present");
+            let repr = dreamvm_loader::parse_beam(bytes).expect("parse pinned I/O dependency");
+            let module = lower(&repr, &BifTable::new()).expect("lower pinned I/O dependency");
+            sched
+                .activate_portable_module(Arc::new(module))
+                .expect("activate pinned I/O dependency");
+        }
+    }
+
     /// Register the embedded `user` I/O server before dispatching `-run` or
     /// `-s`. After this, `whereis(user)` resolves to a live pid.
     fn bring_up_user_io(sched: &mut Scheduler) -> dreamvm_term::Pid {
+        load_io_dependencies(sched);
         BootExecutor::new(sched)
             .run(&apply_script("dreamvm_user_io", "ensure_kernel_io"))
-            .expect("dreamvm_user_io:ensure_kernel_io must register user");
+            .unwrap_or_else(|error| {
+                panic!("dreamvm_user_io:ensure_kernel_io must register user: {error}")
+            });
         let user_idx = sched.atom_table().intern("user").expect("intern user");
         match sched.test_with_resident_ops(|residents| residents.whereis_name(&user_idx)) {
             Some(dreamvm_process::RegName::Pid(pid)) => pid,
@@ -1389,7 +1404,9 @@ mod tests {
                  ok.\n",
         );
 
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let mut sched = Scheduler::new(AtomTable::default(), bifs);
         let user_pid = bring_up_user_io(&mut sched);
         // Load `io_lib` from stdlib so the test covers a successful I/O
         // round-trip rather than an `undef` failure.
@@ -1400,7 +1417,7 @@ mod tests {
         BootExecutor::new(&mut sched)
             .with_apply_slot_budget(2_000_000)
             .run(&apply_script("gltest_child_io", "go"))
-            .expect("boot-process child io:format must reach the user I/O server and return");
+            .unwrap_or_else(|error| panic!("boot-process child io:format must reach the user I/O server and return: {error}"));
 
         // The user io server must still be alive (the child's io_request was
         // answered by it, not stranded on a dead pid).
@@ -1457,7 +1474,9 @@ mod tests {
                  end.\n",
         );
 
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let mut sched = Scheduler::new(AtomTable::default(), bifs);
         let _user_pid = bring_up_user_io(&mut sched);
         // Loading `io_lib` ensures `badarg` comes from the `~s` bound rather
         // than an unavailable formatter.
@@ -1468,11 +1487,13 @@ mod tests {
         BootExecutor::new(&mut sched)
             .with_apply_slot_budget(2_000_000)
             .run(&apply_script("tilde_s_latin1", "go"))
-            .expect(
-                "io:format(\"~s\", [Chardata with codepoint > 255]) must raise error:badarg \
-                 under the user GL (latin1 bound; OTP io.erl o_request -> conv_reason(request) \
-                 -> badarg)",
-            );
+            .unwrap_or_else(|error| {
+                panic!(
+                    "io:format(\"~s\", [Chardata with codepoint > 255]) must raise error:badarg \
+                     under the user GL (latin1 bound; OTP io.erl o_request -> conv_reason(request) \
+                     -> badarg): {error}"
+                )
+            });
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1505,7 +1526,9 @@ mod tests {
                  end.\n",
         );
 
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let mut sched = Scheduler::new(AtomTable::default(), bifs);
         let _user_pid = bring_up_user_io(&mut sched);
 
         load_beam(&mut sched, &dir, "gltest_gl_user");
@@ -1524,7 +1547,10 @@ mod tests {
     /// the neither-`user`-nor-`init` branch of `BootDriverPreparation::snapshot`.
     #[test]
     fn kernel_io_bring_up_boot_succeeds_with_no_user_yet() {
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let mut sched = Scheduler::new(AtomTable::default(), bifs);
+        load_io_dependencies(&mut sched);
         let user_idx = sched.atom_table().intern("user").expect("intern user");
         // Precondition: no `user` registered yet.
         assert!(
@@ -1536,7 +1562,9 @@ mod tests {
 
         BootExecutor::new(&mut sched)
             .run(&apply_script("dreamvm_user_io", "ensure_kernel_io"))
-            .expect("kernel-io bring-up must succeed even though user is not yet registered");
+            .unwrap_or_else(|error| {
+                panic!("kernel-io bring-up must succeed before user registration: {error}")
+            });
 
         // Postcondition: the bring-up registered `user`.
         assert!(
