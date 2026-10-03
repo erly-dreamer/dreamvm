@@ -11,15 +11,15 @@
 //! `extract_wide/0` extends that matrix through representative 65 to 1024-bit
 //! fields, certifying the packed arbitrary-precision extraction path.
 //!
-//! DREAM routes those `<=64`-bit fields through the u64-register fast path
-//! (`dreamvm-term` `match_context::get_integer_u64` /
-//! `binary_builder::push_u64_*`) instead of the arbitrary-precision BigInt
-//! accumulator. This test drives that path through the interpreter and pins
-//! the result against the deep list live OTP 29.0.5 returns for the same
+//! DREAM extracts these fields through the selected resident match source's
+//! `PreparedResidentBinaryMatchSource::get_integer`, which resolves byte order
+//! before applying signed interpretation. Construction uses the selected
+//! binary builder. This test drives both through the interpreter and compares
+//! the result with the deep list returned by live OTP 29.0.5 for the same
 //! fixture. The existing `bin_match` / `bin_construct` oracle fixtures only
-//! reach 16-bit widths; this covers the wider fields (24/32/48/56/63/64) and
-//! the unsigned-64 boundary where the field value exceeds `i64` and must box
-//! as a bignum (`17356517385562371090` below).
+//! reach 16-bit widths; this covers wider fields and the unsigned-64 boundary
+//! where the value exceeds `i64` and must be represented as a bignum
+//! (`17356517385562371090` below).
 //!
 //! The expected strings are the verbatim `~w` output of `erl` running the
 //! committed `.beam`:
