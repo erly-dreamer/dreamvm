@@ -4659,9 +4659,9 @@ impl ResidentCallbackContext<'_, '_> {
                 return Err(Outcome::Allocation);
             }
         };
-        Ok(dreamvm_process::commit_prepared_resident_signal_delivery(
-            self, delivery,
-        ))
+        let published = dreamvm_process::commit_prepared_resident_signal_delivery(self, delivery);
+
+        Ok(published)
     }
 
     #[cfg(feature = "beam")]
@@ -15732,8 +15732,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let (target, source, reply_ref, deadline_abs) = pending.into_parts();
         match &target {
             PendingResidentFiberGenCallTarget::Pid(target)
-                if target.local_parts(self.identity_domain()).is_some()
-                    && ResidentCallbackContext::is_alive(&self.context, target) => {}
+                if target.local_parts(self.identity_domain()).is_none()
+                    || ResidentCallbackContext::is_alive(&self.context, target) => {}
             PendingResidentFiberGenCallTarget::Pid(_) => {
                 if let Some(incident) = retire_selected_send_values(source) {
                     crate::host_attachment::retire_panic_contained(incident);
@@ -16168,11 +16168,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_process::{FiberCallTarget, FiberDeliver, FiberPark};
 
         let target = match target {
+            PendingResidentFiberGenCallTarget::Pid(target)
+                if target.local_parts(self.identity_domain()).is_none() =>
+            {
+                return self.commit_running_selected_fiber_remote_gen_call(
+                    PendingResidentFiberGenCallTarget::Pid(target),
+                    reply_ref,
+                    deadline_abs,
+                    envelope,
+                );
+            }
             PendingResidentFiberGenCallTarget::Pid(target) => target,
             PendingResidentFiberGenCallTarget::RemoteName { name, node } => {
-                return self.commit_running_selected_fiber_remote_name_gen_call(
-                    name,
-                    node,
+                return self.commit_running_selected_fiber_remote_gen_call(
+                    PendingResidentFiberGenCallTarget::RemoteName { name, node },
                     reply_ref,
                     deadline_abs,
                     envelope,
@@ -16324,11 +16333,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PendingNativeFiberSendContinuation::GenCall { wait, park },
         ))
     }
-
-    fn commit_running_selected_fiber_remote_name_gen_call(
+    fn commit_running_selected_fiber_remote_gen_call(
         &mut self,
-        name: erly_symbols::Atom,
-        node: erly_symbols::NodeName,
+        target: crate::task::PendingResidentFiberGenCallTarget,
         reply_ref: DreamRef,
         deadline_abs: Option<u64>,
         envelope: dreamvm_nif::SelectedEncodeRecipe,
@@ -16343,9 +16350,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
 
         let observer = self.process().pid.clone();
-        let dist_target = DistMonitorTarget::Name {
-            node: node.as_atom().clone(),
-            name: name.clone(),
+        let dist_target = match &target {
+            PendingResidentFiberGenCallTarget::Pid(pid) => DistMonitorTarget::Pid(pid.clone()),
+            PendingResidentFiberGenCallTarget::RemoteName { name, node } => {
+                DistMonitorTarget::Name {
+                    node: node.as_atom().clone(),
+                    name: name.clone(),
+                }
+            }
+            _ => unreachable!("only qualified remote gen-call targets enter admission"),
         };
         let monitor = match self
             .context
@@ -16359,7 +16372,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Err(_) => {
                 return RunningResidentFiberGenCallSettlement::Retry(
                     PendingResidentFiberGenCall::from_parts(
-                        PendingResidentFiberGenCallTarget::RemoteName { name, node },
+                        target,
                         PendingResidentFiberGenCallSource::Envelope(envelope),
                         reply_ref,
                         deadline_abs,
@@ -16381,7 +16394,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     drop(monitor);
                     return RunningResidentFiberGenCallSettlement::Retry(
                         PendingResidentFiberGenCall::from_parts(
-                            PendingResidentFiberGenCallTarget::RemoteName { name, node },
+                            target,
                             PendingResidentFiberGenCallSource::Envelope(envelope),
                             reply_ref,
                             deadline_abs,
@@ -16397,7 +16410,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             drop((monitor, demonitor));
             return RunningResidentFiberGenCallSettlement::Retry(
                 PendingResidentFiberGenCall::from_parts(
-                    PendingResidentFiberGenCallTarget::RemoteName { name, node },
+                    target,
                     PendingResidentFiberGenCallSource::Envelope(envelope),
                     reply_ref,
                     deadline_abs,
@@ -16405,13 +16418,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             );
         }
 
-        let retry_name = name.clone();
-        let retry_node = node.clone();
-        let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
-        let node = dreamvm_term::AtomIndex::pack(node.as_atom().clone(), 0, 0);
-        let server = FiberCallTarget::RemoteName {
-            name: name.clone(),
-            node: node.clone(),
+        let server = match &target {
+            PendingResidentFiberGenCallTarget::Pid(pid) => FiberCallTarget::Pid(pid.clone()),
+            PendingResidentFiberGenCallTarget::RemoteName { name, node } => {
+                FiberCallTarget::RemoteName {
+                    name: dreamvm_term::AtomIndex::pack(name.clone(), 0, 0),
+                    node: dreamvm_term::AtomIndex::pack(node.as_atom().clone(), 0, 0),
+                }
+            }
+            _ => unreachable!("the admitted remote target remains qualified"),
         };
         let monitor = PendingResidentFiberMonitorAdmission::Distributed {
             monitor: Some(monitor),
@@ -16427,10 +16442,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Err(()) => {
                 return RunningResidentFiberGenCallSettlement::Retry(
                     PendingResidentFiberGenCall::from_parts(
-                        PendingResidentFiberGenCallTarget::RemoteName {
-                            name: retry_name,
-                            node: retry_node,
-                        },
+                        target,
                         PendingResidentFiberGenCallSource::Envelope(envelope),
                         reply_ref,
                         deadline_abs,
@@ -16442,15 +16454,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             reply_ref: reply_ref.clone(),
             server,
         };
-        RunningResidentFiberGenCallSettlement::Send(
-            PendingResidentSend::native_remote_registered_with_completion(
-                name,
-                node,
-                reply_ref,
-                envelope,
-                PendingNativeFiberSendContinuation::GenCall { wait, park },
-            ),
-        )
+        let completion = PendingNativeFiberSendContinuation::GenCall { wait, park };
+        RunningResidentFiberGenCallSettlement::Send(match target {
+            PendingResidentFiberGenCallTarget::Pid(pid) => {
+                PendingResidentSend::native_remote_pid_with_completion(pid, envelope, completion)
+            }
+            PendingResidentFiberGenCallTarget::RemoteName { name, node } => {
+                PendingResidentSend::native_remote_registered_with_completion(
+                    dreamvm_term::AtomIndex::pack(name, 0, 0),
+                    dreamvm_term::AtomIndex::pack(node.as_atom().clone(), 0, 0),
+                    reply_ref,
+                    envelope,
+                    completion,
+                )
+            }
+            _ => unreachable!("the committed target remains qualified"),
+        })
     }
 
     /// Advance one allocation-complete selected multi-call scatter target.
@@ -42583,6 +42602,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 self.install_trace_session_badarg()?;
                 return Ok(YieldingTrace4Settlement::Raised);
             }
+
             self.task.interp.prepare_resident_yielding_trace_change(
                 tracee,
                 request.clone(),
@@ -63707,6 +63727,7 @@ impl ProcessKernel {
                 ) else {
                     break;
                 };
+
                 let signal = self
                     .with_resident_mut(pid, dreamvm_process::Process::next_signal)
                     .flatten()

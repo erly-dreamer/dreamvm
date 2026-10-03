@@ -2402,6 +2402,20 @@ fn dropping_flushed_remote_multi_call_queues_every_demonitor() {
     assert_eq!(sends.len(), 2);
 
     sched.terminate_process(&client, ExitReason::Kill);
+    // The retained owner-exit service publishes monitor cleanup at close.
+    for _ in 0..200_000 {
+        if !sched.test_contains_resident(&client) {
+            break;
+        }
+        match sched.run_one() {
+            RunResult::Drained => sched.park_for_io_public(1),
+            _ => {}
+        }
+    }
+    assert!(
+        !sched.test_contains_resident(&client),
+        "the exact cancelled fiber physically retires"
+    );
     let demonitors = sched.dist_outbox().take_demonitors();
     assert_eq!(demonitors.len(), 2);
     for monitor in monitors {
