@@ -30291,6 +30291,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             dreamvm_interp::ResidentBifTarget::InlineProcessBif(_)
                             | dreamvm_interp::ResidentBifTarget::ProcessDictionary { .. }
                             | dreamvm_interp::ResidentBifTarget::InitGetArgument
+                            | dreamvm_interp::ResidentBifTarget::CodeAtomicLoad
                             | dreamvm_interp::ResidentBifTarget::SystemInfoSequentialTracer
                             | dreamvm_interp::ResidentBifTarget::SystemLoggerSwap
                             | dreamvm_interp::ResidentBifTarget::NetKernelStartStopResult
