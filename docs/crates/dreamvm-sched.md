@@ -2256,6 +2256,11 @@ trap and services an accepted process-liveness reply through the FIFO signal
 prefix. Converting the earlier trapped exit does not resume bytecode or cancel
 the scan; folding its following reply releases the existing purge barrier.
 Fatal signals retain the hard-load candidate barrier above without this fold.
+The exact hard-load scan still completes its own admitted liveness reply
+fences. The same guarded arrival owner installs the accepted prefix, then the
+inbox owner selects replies by their existing wait identity. Fatal signals,
+unrelated controls and mailbox entries keep their relative order and receive
+cursor accounting until the final load result releases the barrier.
 Other retained operations keep the interrupt behavior above.
 
 OTP authority: `erl_proc_sig_queue.c` `erts_proc_sig_handle_incoming` folds

@@ -6790,6 +6790,7 @@ pub(crate) enum SelectedInboundChannelAliasPublication {
 enum ResidentStagedDrainIntent {
     Service,
     OwnerExit,
+    RetainedLoadBinaryControl,
 }
 
 /// Owner-side result of consuming one selected arrival front.
@@ -47035,6 +47036,37 @@ impl ProcessKernel {
             target,
             port_table,
             ResidentStagedDrainIntent::Service,
+        )
+    }
+
+    /// Install the accepted prefix while an exact hard-load barrier retains
+    /// its caller. This only publishes inbox entries; it does not apply fatal
+    /// signals, service unrelated requests, or resume the saved interpreter.
+    #[cfg(feature = "beam")]
+    pub(crate) fn drain_retained_load_binary_control_staging(
+        &mut self,
+        target: &DreamPid,
+        port_table: &mut dreamvm_port::PortTable,
+    ) -> ResidentStagedDrainOutcome {
+        let qualified = self
+            .with_resident(target, |process| {
+                process
+                    .rare_opt()
+                    .and_then(|rare| rare.pending_purge_scan.as_ref())
+                    .is_some_and(|scan| {
+                        scan.is_hard
+                            && scan.purpose
+                                == dreamvm_process::PendingPurgePurpose::ResumeLoadBinary
+                    })
+            })
+            .unwrap_or(false);
+        if !qualified {
+            return ResidentStagedDrainOutcome::Missing;
+        }
+        self.drain_selected_resident_staging_with_intent(
+            target,
+            Some(port_table),
+            ResidentStagedDrainIntent::RetainedLoadBinaryControl,
         )
     }
 

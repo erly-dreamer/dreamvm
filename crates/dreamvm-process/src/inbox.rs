@@ -14413,6 +14413,36 @@ impl Inbox {
             })
     }
 
+    /// Take only the ordinary reply for one retained hard-load wait.
+    /// Fatal and unrelated signals keep their exact relative arrival order.
+    pub(crate) fn take_hard_load_liveness_reply(
+        &mut self,
+        wait: &dreamvm_resources::ProcessLivenessWait,
+    ) -> Option<dreamvm_resources::ProcessLivenessReplyFence> {
+        let index = self
+            .entries
+            .iter()
+            .enumerate()
+            .find_map(|(index, entry)| match entry {
+                InboxEntry::Signal(signal) => match &**signal {
+                    Signal::ProcessLivenessReply { fence } if fence.matches_wait(wait) => {
+                        Some(index)
+                    }
+                    _ => None,
+                },
+                InboxEntry::Message { .. } => None,
+            })?;
+        let InboxEntry::Signal(signal) = self.remove_entry(index) else {
+            unreachable!("a matching liveness reply retains its signal slot");
+        };
+        self.signal_count -= 1;
+        let Signal::ProcessLivenessReply { fence } = *signal else {
+            unreachable!("the selected reply retains its exact wait identity");
+        };
+        self.debug_assert_signal_floor();
+        Some(fence)
+    }
+
     /// Remove the first `Signal::Down` whose `ref_id` matches `target_ref`
     /// (backs `demonitor(Ref, [flush])`'s in-flight-DOWN scrub). Down signals
     /// are never high-priority, so only the arrival-ordered deque is scanned.
@@ -16038,6 +16068,61 @@ mod migration_tests {
             fence: ack.into_reply_fence(),
         });
         assert!(inbox.has_pending_process_liveness_barrier());
+    }
+
+    #[test]
+    fn hard_load_reply_preserves_fatal_and_unrelated_fifo_and_receive_cursor() {
+        let mut inbox = Inbox::new();
+        let from = dreamvm_term::VmIdentityDomain::new()
+            .mint_pid(7, 0)
+            .unwrap();
+        inbox.push_signal(Signal::Exit {
+            from: from.clone(),
+            origin: ResidentSignalExitOrigin::LocalSource,
+            reason: ExitReason::Kill,
+            link_exit: false,
+            normal_kills: false,
+            trace_token: None,
+            priority: false,
+        });
+        inbox.push_signal(Signal::link(from.clone()));
+        let (other_ack, mut other_wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        inbox.push_signal(Signal::ProcessLivenessReply {
+            fence: other_ack.into_reply_fence(),
+        });
+        let (ack, mut wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        let mut fence = ack.into_reply_fence();
+        fence.mark_alive();
+        assert!(fence.matches_wait(&wait));
+        assert!(!fence.matches_wait(&other_wait));
+        inbox.push_signal(Signal::ProcessLivenessReply { fence });
+        inbox.save_ptr = inbox.entries.len();
+        let before_save = inbox.save_ptr;
+        let before_signals = inbox.signal_count;
+        let before_high = inbox.high_prio.len();
+        let selected = inbox.take_hard_load_liveness_reply(&wait).unwrap();
+        assert_eq!(inbox.save_ptr, before_save - 1);
+        assert_eq!(inbox.signal_count, before_signals - 1);
+        assert_eq!(inbox.high_prio.len(), before_high);
+        assert!(poll_liveness(&mut wait).is_pending());
+        selected.complete();
+        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(true));
+        assert!(poll_liveness(&mut other_wait).is_pending());
+        assert!(inbox.take_hard_load_liveness_reply(&wait).is_none());
+        assert!(matches!(
+            inbox.next_signal(),
+            Some(Signal::Exit {
+                reason: ExitReason::Kill,
+                ..
+            })
+        ));
+        assert!(
+            matches!(inbox.next_signal(), Some(Signal::Link { from: actual, .. }) if actual == from)
+        );
+        assert!(matches!(
+            inbox.next_signal(),
+            Some(Signal::ProcessLivenessReply { .. })
+        ));
     }
 
     #[test]

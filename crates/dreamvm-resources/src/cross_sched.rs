@@ -1971,6 +1971,15 @@ pub struct ProcessLivenessReplyFence {
 }
 
 impl ProcessLivenessReplyFence {
+    /// Whether this reply completes the exact retained caller wait.
+    ///
+    /// Matching observes the existing completion identity without retaining a
+    /// new owner or selecting a result.
+    #[must_use]
+    pub fn matches_wait(&self, wait: &ProcessLivenessWait) -> bool {
+        std::sync::Arc::ptr_eq(&self.state, &wait.state)
+    }
+
     /// Select the live-target result before stable reply publication.
     pub fn mark_alive(&mut self) {
         self.result = true;

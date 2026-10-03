@@ -9188,6 +9188,35 @@ impl Process {
         self.inbox.has_pending_process_liveness_barrier()
     }
 
+    /// Complete admitted control replies for this process's retained hard load.
+    ///
+    /// Only the exact hard `code:load_binary/3` scan may serve its own reply
+    /// fences while fatal signals remain deferred. The scheduler first installs
+    /// accepted staged ingress under its ordinary guarded owner authority.
+    /// Unrelated replies, fatal exits, and mailbox entries remain untouched.
+    /// Returns the number of exact caller waits settled by this service.
+    #[doc(hidden)]
+    pub fn complete_retained_hard_load_liveness_replies(&mut self) -> usize {
+        let Some(scan) = self
+            .rare
+            .as_ref()
+            .and_then(|rare| rare.pending_purge_scan.as_ref())
+        else {
+            return 0;
+        };
+        if !scan.is_hard || scan.purpose != PendingPurgePurpose::ResumeLoadBinary {
+            return 0;
+        }
+        let mut settled = 0;
+        for (_, wait) in &scan.replies {
+            if let Some(fence) = self.inbox.take_hard_load_liveness_reply(wait) {
+                fence.complete();
+                settled += 1;
+            }
+        }
+        settled
+    }
+
     /// Whether a queued exit signal would TERMINATE this process at its next
     /// drain (as opposed to merely being observed as an `{'EXIT', ..}` message
     /// under `trap_exit`). The narrower half of

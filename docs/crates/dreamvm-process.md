@@ -2178,3 +2178,13 @@ phase in its sole process-owned holder. Signal folding may yield without
 losing that selection. Fatal exit settlement still precedes the interruption
 recipe; a completed fold consumes the recipe once and retains its prepared
 terminal on destination refusal.
+
+### Retained hard-load control replies
+
+A hard `code:load_binary/3` scan may complete only the admitted liveness
+reply fences matching its retained candidate waits while fatal signals remain
+behind the publication barrier. The scheduler installs staged arrivals through
+its guarded owner drain first. This process service removes no unrelated
+signals or high-priority exits, preserves receive cursor and signal-floor
+accounting, and returns the exact settled count. Final load settlement still
+owes fatal signal processing before any user instruction resumes.

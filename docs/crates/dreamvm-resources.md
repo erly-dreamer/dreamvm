@@ -699,6 +699,8 @@ completion. `ProcessLivenessAck` can only become a default-false
 `ProcessLivenessReplyFence`; the target may mark that fence alive, but only the
 caller-ingress fold consumes it. Dropping either unique carrier settles false,
 which keeps target retirement and caller teardown from stranding a waiter.
+The reply fence can qualify its exact retained wait by shared completion
+identity; matching creates no new producer or result authority.
 
 Selected process introspection has the corresponding typed result channel.
 `ResidentIntrospectReplyAck` becomes an arrival-ingress

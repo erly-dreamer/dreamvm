@@ -11787,12 +11787,36 @@ impl Scheduler {
             })
             .unwrap_or(false);
         if surviving_purge_in_flight || surviving_load_binary_final {
-            if surviving_purge_in_flight
-                && self
+            let fatal = self
+                .kernel
+                .with_resident(pid, dreamvm_process::Process::has_pending_fatal_exit)
+                .unwrap_or(false);
+            if surviving_purge_in_flight && fatal {
+                // The independent load candidate must settle before this
+                // caller's fatal signal. Its exact CPC reply fences can
+                // complete without folding that signal or unrelated FIFO
+                // entries. Install the accepted prefix through the same
+                // guarded arrival owner before selecting those replies.
+                let outcome = self
                     .kernel
-                    .with_resident(pid, |process| !process.has_pending_fatal_exit())
-                    .unwrap_or(false)
-            {
+                    .drain_retained_load_binary_control_staging(pid, &mut self.io.port_table);
+                match outcome {
+                    crate::process_kernel::ResidentStagedDrainOutcome::Fatal(fatal) => {
+                        self.kernel.finish_resident_staged_fatal(pid, fatal);
+                        return;
+                    }
+                    crate::process_kernel::ResidentStagedDrainOutcome::Drained {
+                        retirement_incident: true,
+                    } => {
+                        tracing::error!(target: "dreamvm_sched::staged_delivery",
+                            "hard-load control prefix retired a contained owner panic");
+                    }
+                    _ => {}
+                }
+                self.kernel.with_resident_mut(pid, |process| {
+                    process.complete_retained_hard_load_liveness_replies();
+                });
+            } else if surviving_purge_in_flight {
                 // A trapped exit cannot strand the FIFO reply completing this purge.
                 // Fold the accepted prefix without resuming or cancelling its trap.
                 self.service_parked_process_liveness(pid);
