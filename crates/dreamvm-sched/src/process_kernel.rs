@@ -42474,278 +42474,131 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         request: &dreamvm_error::YieldingTrace4Request,
     ) -> Result<dreamvm_error::YieldingTrace4Settlement, dreamvm_error::YieldingResumeFailure> {
         use dreamvm_error::{
-            YieldingBuildTarget, YieldingResumeFailure, YieldingTrace4Purpose,
-            YieldingTrace4Settlement,
+            SelectedTraceChangeOutcome as Outcome, YieldingBuildTarget, YieldingResumeFailure,
+            YieldingTrace4Purpose, YieldingTrace4Settlement,
         };
-        use dreamvm_trace::registry::{
-            SelectedTraceDestination, SelectedTraceeAssociation, SelectedTraceePrepareRejection,
-            SelectedTraceePublicationRejection,
-        };
-
-        let tracee = match &request.target {
-            dreamvm_error::YieldingTraceTarget::Process(pid) => pid.clone(),
-            dreamvm_error::YieldingTraceTarget::Registered(name) => {
-                let name = self
-                    .resident
-                    .context
-                    .state
-                    .atom_table()
-                    .existing(name.as_str());
-                let resolved = name.as_ref().and_then(|name| {
-                    match self.resident.services().whereis_name(name) {
-                        Some(dreamvm_process::RegName::Pid(pid)) => {
-                            self.resident.services().canonical_local_pid(&pid)
+        if !self.task.interp.has_resident_yielding_trace_change() {
+            let tracee = match &request.target {
+                dreamvm_error::YieldingTraceTarget::Process(pid) => pid.clone(),
+                dreamvm_error::YieldingTraceTarget::Registered(name) => {
+                    let name = self
+                        .resident
+                        .context
+                        .state
+                        .atom_table()
+                        .existing(name.as_str());
+                    let resolved = name.as_ref().and_then(|name| {
+                        match self.resident.services().whereis_name(name) {
+                            Some(dreamvm_process::RegName::Pid(pid)) => {
+                                self.resident.services().canonical_local_pid(&pid)
+                            }
+                            Some(dreamvm_process::RegName::Port(_)) | None => None,
                         }
-                        Some(dreamvm_process::RegName::Port(_)) | None => None,
-                    }
-                });
-                let Some(pid) = resolved else {
-                    self.install_badarg()?;
-                    return Ok(YieldingTrace4Settlement::Raised);
-                };
-                pid
-            }
-        };
-        // Build and admit the scalar terminal before taking either the trace
-        // registry or target-process lock. The final publication below only
-        // writes a previously built word into an admitted destination.
-        let target = self
-            .task
-            .interp
-            .prepare_resident_yielding_build_target(YieldingBuildTarget::Return)?;
-        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
-            debug_assert!(roots.is_empty());
-            let value = match request.purpose {
-                YieldingTrace4Purpose::Ordinary => builder.small(1)?,
-                YieldingTrace4Purpose::MatchAction { .. } => {
-                    builder.atom(erly_symbols::Atom::known("true"))?
+                    });
+                    let Some(pid) = resolved else {
+                        self.install_badarg()?;
+                        return Ok(YieldingTrace4Settlement::Raised);
+                    };
+                    pid
                 }
             };
-            builder.select_result(value)
-        })
-        .map_err(|_| YieldingResumeFailure::Build)?;
-        let built = self.build_plan(plan, &[])?;
-        // Both boolean alternatives are immediate atoms and carry no movable
-        // result root. Prepare them before the registry lock; selection and
-        // terminal publication below cannot allocate or retire resources.
-        let mut built_false = if matches!(
-            request.purpose,
-            YieldingTrace4Purpose::MatchAction {
-                return_changed: true,
-                ..
-            }
-        ) {
-            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
-                let value = builder.atom(erly_symbols::Atom::known("false"))?;
+            // Build and admit the scalar terminal before taking either the trace
+            // registry or target-process lock. The final publication below only
+            // writes a previously built word into an admitted destination.
+            let target = self
+                .task
+                .interp
+                .prepare_resident_yielding_build_target(YieldingBuildTarget::Return)?;
+            let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let value = match request.purpose {
+                    YieldingTrace4Purpose::Ordinary => builder.small(1)?,
+                    YieldingTrace4Purpose::MatchAction { .. } => {
+                        builder.atom(erly_symbols::Atom::known("true"))?
+                    }
+                };
                 builder.select_result(value)
             })
             .map_err(|_| YieldingResumeFailure::Build)?;
-            Some(self.build_plan(plan, &[])?)
-        } else {
-            None
-        };
-        let vm = self
-            .resident
-            .vm_registries
-            .ok_or(YieldingResumeFailure::BackendInvariant)?;
-        let mut sessions = vm.trace.write().unwrap();
-        if let YieldingTrace4Purpose::MatchAction {
-            expected_generation,
-            ..
-        } = request.purpose
-            && dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm)
-                != expected_generation
-        {
-            drop(sessions);
-            return Err(YieldingResumeFailure::TraceProgramGeneration);
-        }
-
-        let reservation = match sessions.reserve_selected_tracee(request.session_id, 1) {
-            Ok(reservation) => reservation,
-            Err(SelectedTraceePublicationRejection::MissingSession) => {
-                drop(sessions);
-                self.install_trace_session_badarg()?;
-                return Ok(YieldingTrace4Settlement::Raised);
-            }
-            Err(SelectedTraceePublicationRejection::Allocation) => {
-                drop(sessions);
-                return Err(YieldingResumeFailure::Allocation);
-            }
-        };
-        let mut session_tracer_pin = None;
-        let proposed = if request.enable
-            || matches!(request.purpose, YieldingTrace4Purpose::MatchAction { .. })
-        {
-            match &request.destination {
-                Some(dreamvm_error::YieldingTraceDestination::Process(pid)) => {
-                    Some(SelectedTraceeAssociation::Direct(
-                        SelectedTraceDestination::Process(pid.clone()),
-                    ))
-                }
-                Some(dreamvm_error::YieldingTraceDestination::Port(port)) => Some(
-                    SelectedTraceeAssociation::Direct(SelectedTraceDestination::Port(port.clone())),
-                ),
-                Some(dreamvm_error::YieldingTraceDestination::Module { module, state }) => Some(
-                    SelectedTraceeAssociation::Direct(SelectedTraceDestination::Module {
-                        module: module.clone(),
-                        state: state.clone(),
-                    }),
-                ),
-                None if matches!(request.purpose, YieldingTrace4Purpose::MatchAction { .. }) => {
-                    // A match action's absent source denotes OTP's nil tracer.
-                    // It clears tracee flags instead of selecting a fallback.
-                    None
-                }
-                None => {
-                    let Some(handle) = sessions.selected_session_handle(request.session_id) else {
-                        drop(sessions);
-                        drop(reservation);
-                        self.install_trace_session_badarg()?;
-                        return Ok(YieldingTrace4Settlement::Raised);
-                    };
-                    let association =
-                        SelectedTraceeAssociation::Session(std::sync::Arc::downgrade(&handle));
-                    session_tracer_pin = Some(handle);
-                    Some(association)
-                }
-            }
-        } else {
-            None
-        };
-        let port_table = self.port_table;
-        let prepared = self.resident.with_resident_ops(self.heap_scope, |ops| {
-            let tracer_enabled = |old: &SelectedTraceeAssociation, _tracee: &DreamPid| match old
-                .destination()
-            {
-                None => Ok(false),
-                Some(SelectedTraceDestination::Process(pid)) => Ok(ops.is_alive_observed(&pid)),
-                Some(SelectedTraceDestination::Port(port)) => {
-                    Ok(port_table.is_port_open(&port).unwrap_or(false))
-                }
-                Some(SelectedTraceDestination::Module { module, state }) => {
-                    if module.as_str() != "erl_tracer" {
-                        return Err(());
-                    }
-                    let (pid, port) = state.trace_state_endpoint().map_err(|_| ())?;
-                    match (pid, port) {
-                        (Some(pid), None) => Ok(ops.is_alive_observed(&pid)),
-                        (None, Some(port)) => Ok(port_table.is_port_open(&port).unwrap_or(false)),
-                        (None, None) => Ok(false),
-                        (Some(_), Some(_)) => Err(()),
-                    }
-                }
-            };
-            match request.purpose {
-                YieldingTrace4Purpose::Ordinary => sessions.prepare_selected_tracee_change(
-                    request.session_id,
-                    &tracee,
-                    request.enable,
-                    request.flags,
-                    proposed.as_ref(),
-                    selected_trace4_associations_match,
-                    tracer_enabled,
-                ),
+            let built = self.build_plan(plan, &[])?;
+            // Both boolean alternatives are immediate atoms and carry no movable
+            // result root. Prepare them before the registry lock; selection and
+            // terminal publication below cannot allocate or retire resources.
+            let built_false = if matches!(
+                request.purpose,
                 YieldingTrace4Purpose::MatchAction {
-                    disable,
-                    return_changed,
+                    return_changed: true,
                     ..
-                } => sessions.prepare_selected_tracee_delta(
-                    request.session_id,
-                    &tracee,
-                    disable,
-                    request.flags,
-                    return_changed,
-                    proposed.as_ref(),
-                    selected_trace4_associations_match,
-                    tracer_enabled,
-                ),
-            }
-        });
-        let prepared = match prepared {
-            Ok(prepared) => prepared,
-            Err(SelectedTraceePrepareRejection::MissingSession) => {
-                drop(sessions);
-                drop(reservation);
-                drop(session_tracer_pin);
-                drop(proposed);
+                }
+            ) {
+                let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                    let value = builder.atom(erly_symbols::Atom::known("false"))?;
+                    builder.select_result(value)
+                })
+                .map_err(|_| YieldingResumeFailure::Build)?;
+                Some(self.build_plan(plan, &[])?)
+            } else {
+                None
+            };
+            let vm = self
+                .resident
+                .vm_registries
+                .ok_or(YieldingResumeFailure::BackendInvariant)?;
+            let session = {
+                let sessions = vm
+                    .trace
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                sessions.selected_session_handle(request.session_id)
+            };
+            if session.is_none() && request.session_id != dreamvm_trace::registry::SESSION_DEFAULT {
                 self.install_trace_session_badarg()?;
                 return Ok(YieldingTrace4Settlement::Raised);
             }
-            Err(SelectedTraceePrepareRejection::AlreadyTraced) => {
-                drop(sessions);
-                drop(reservation);
-                drop(session_tracer_pin);
-                drop(proposed);
+            self.task.interp.prepare_resident_yielding_trace_change(
+                tracee,
+                request.clone(),
+                session,
+                target,
+                (built, built_false),
+            )?;
+        }
+        let outcome = self
+            .resident
+            .with_resident_ops(self.heap_scope, |residents| {
+                self.task
+                    .interp
+                    .step_resident_yielding_trace_change(residents)
+            });
+        let outcome = match outcome {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => return Ok(YieldingTrace4Settlement::Pending),
+            Err(incident) => {
+                crate::host_attachment::retire_panic_contained(incident);
+                return Err(YieldingResumeFailure::BackendInvariant);
+            }
+        };
+        match outcome {
+            Outcome::Applied { changed } => {
+                self.task
+                    .interp
+                    .finish_resident_yielding_trace_change(changed);
+                let flags = self.resident.process().flags.trace_flags;
+                self.task.interp.refresh_selected_current_trace_flags(flags);
+                Ok(YieldingTrace4Settlement::Returned)
+            }
+            Outcome::TargetGone | Outcome::Badarg => {
                 self.install_badarg()?;
-                return Ok(YieldingTrace4Settlement::Raised);
+                Ok(YieldingTrace4Settlement::Raised)
             }
-            Err(SelectedTraceePrepareRejection::MissingTracer) => {
-                drop(sessions);
-                drop(reservation);
-                drop(session_tracer_pin);
-                drop(proposed);
-                if matches!(request.purpose, YieldingTrace4Purpose::MatchAction { .. }) {
-                    self.install_badarg()?;
-                    return Ok(YieldingTrace4Settlement::Raised);
-                }
-                return Err(YieldingResumeFailure::BackendInvariant);
+            Outcome::MissingSession => {
+                self.install_trace_session_badarg()?;
+                Ok(YieldingTrace4Settlement::Raised)
             }
-            Err(SelectedTraceePrepareRejection::Probe(())) => {
-                drop(sessions);
-                drop(reservation);
-                drop(session_tracer_pin);
-                drop(proposed);
-                return Err(YieldingResumeFailure::BackendInvariant);
-            }
-        };
-        let built = if matches!(
-            request.purpose,
-            YieldingTrace4Purpose::MatchAction {
-                return_changed: true,
-                ..
-            }
-        ) && !prepared.changed
-        {
-            built_false
-                .take()
-                .expect("changed-result admission prepares both boolean terminals")
-        } else {
-            built
-        };
-        let publication_target = tracee.clone();
-        let aggregate_flags = prepared.aggregate_process_flags;
-        let (resident, task, heap_scope) =
-            (&mut self.resident, &mut self.task, &mut self.heap_scope);
-        let applied = resident.with_resident_ops(heap_scope, |ops| {
-            ops.with_selected_tracee_aggregate(&tracee, aggregate_flags, || {
-                task.interp
-                    .resident_yielding_build_result_partition(target)
-                    .publish(built);
-            })
-        });
-        if applied.is_none() {
-            drop(sessions);
-            drop(reservation);
-            drop(session_tracer_pin);
-            drop(proposed);
-            drop(prepared);
-            self.install_badarg()?;
-            return Ok(YieldingTrace4Settlement::Raised);
+            Outcome::StaleGeneration => Err(YieldingResumeFailure::TraceProgramGeneration),
+            Outcome::Allocation => Err(YieldingResumeFailure::Allocation),
+            Outcome::Retired => Err(YieldingResumeFailure::BackendInvariant),
         }
-        let displaced = sessions
-            .publish_selected_tracee(&reservation, publication_target, prepared.publication)
-            .expect("the trace guard and reservation retain the exact session row");
-        drop(sessions);
-        drop(reservation);
-        drop(session_tracer_pin);
-        drop(proposed);
-        drop(displaced);
-        if tracee == self.task.interp.pid {
-            self.task
-                .interp
-                .refresh_selected_current_trace_flags(aggregate_flags);
-        }
-        Ok(YieldingTrace4Settlement::Returned)
     }
 
     fn pop_list_root(

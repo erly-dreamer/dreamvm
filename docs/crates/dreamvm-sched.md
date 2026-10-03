@@ -2730,8 +2730,11 @@ row while the exact request remains at the signal frontier. Storage refusal
 retains that request for retry. Registry publication and the target aggregate
 flag gate commit under the same registry guard and resident visit. Owned tracer
 handles retire after both guards end, before the unique acknowledgement wakes
-its caller. The caller-side trace continuations must use this consumer before
-cross-home mutation is enabled.
+its caller. Public trace/3 and yielding trace/4, including match actions, submit
+the same request once and await that acknowledgement. The yielding holder
+retains its preadmitted scalar return alternatives in its ordinary root slab,
+so completion publishes without fallible post-effect preparation. Public
+trace/3 replay also retains and checks its exact activated dispatch owner.
 
 The selected slot drives pending sends in a separate call frame from other
 resident materialization. A local alias can publish a structured message and

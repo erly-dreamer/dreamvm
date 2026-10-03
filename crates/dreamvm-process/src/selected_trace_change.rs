@@ -133,3 +133,122 @@ impl Future for SelectedTraceChangeWait {
         Poll::Pending
     }
 }
+
+/// One caller continuation for an admitted target-owner trace change.
+///
+/// The source remains owned here through preparation refusal. Once accepted,
+/// the target owns that exact source and this continuation retains only its
+/// acknowledgement and canonical target identity. Repeated polls never replay
+/// an accepted publication.
+#[doc(hidden)]
+pub struct SelectedTraceChangeContinuation {
+    target: dreamvm_term::Pid,
+    source: Option<SelectedTraceChangeRequest>,
+    wait: SelectedTraceChangeWait,
+    refused: Option<SelectedTraceChangeOutcome>,
+}
+
+impl SelectedTraceChangeContinuation {
+    /// Retain one parsed request and its existing session owner before admission.
+    #[must_use]
+    pub fn new(
+        target: dreamvm_term::Pid,
+        request: YieldingTrace4Request,
+        session: Option<Arc<SelectedTraceSessionHandle>>,
+    ) -> Self {
+        let (ack, wait) = SelectedTraceChangeAck::channel();
+        Self {
+            target,
+            source: Some(SelectedTraceChangeRequest {
+                request,
+                session,
+                ack,
+            }),
+            wait,
+            refused: None,
+        }
+    }
+
+    /// Advance admission or observe its already accepted target completion.
+    ///
+    /// `None` retains the exact continuation for another scheduler slice.
+    /// Storage refusal retries the same source; a semantic refusal is retained
+    /// without withdrawing it. No accepted publication is submitted again.
+    ///
+    /// # Errors
+    ///
+    /// A publication cleanup panic is returned intact for retirement outside
+    /// the resident visit. The continuation selects `Retired` for subsequent
+    /// polls and cannot repeat the accepted effect.
+    pub fn step(
+        &mut self,
+        residents: &mut crate::ResidentOps<'_>,
+    ) -> std::thread::Result<Option<SelectedTraceChangeOutcome>> {
+        if let Some(outcome) = self.refused {
+            return Ok(Some(outcome));
+        }
+        if self.source.is_some() {
+            match residents.publish_selected_trace_change(&self.target, &mut self.source) {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
+                    self.refused = Some(SelectedTraceChangeOutcome::TargetGone);
+                    return Ok(self.refused);
+                }
+                Ok(Err(incident)) => {
+                    self.refused = Some(SelectedTraceChangeOutcome::Retired);
+                    return Err(incident);
+                }
+                Err(SelectedTraceChangeOutcome::Allocation) => return Ok(None),
+                Err(outcome) => {
+                    self.refused = Some(outcome);
+                    return Ok(Some(outcome));
+                }
+            }
+        }
+        let mut context = Context::from_waker(Waker::noop());
+        match Pin::new(&mut self.wait).poll(&mut context) {
+            Poll::Ready(outcome) => Ok(Some(outcome)),
+            Poll::Pending => Ok(None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unserved_trace_change_producer_retires_its_waiter() {
+        let (ack, mut wait) = SelectedTraceChangeAck::channel();
+        let mut context = Context::from_waker(Waker::noop());
+        assert_eq!(Pin::new(&mut wait).poll(&mut context), Poll::Pending);
+
+        drop(ack);
+
+        assert_eq!(
+            Pin::new(&mut wait).poll(&mut context),
+            Poll::Ready(SelectedTraceChangeOutcome::Retired)
+        );
+    }
+
+    #[test]
+    fn canceled_trace_change_caller_allows_target_completion() {
+        let (ack, wait) = SelectedTraceChangeAck::channel();
+        drop(wait);
+
+        // The target still owns the unique producer after caller cancellation.
+        // Completing it must not require a live receiver or publish retirement.
+        ack.complete(SelectedTraceChangeOutcome::Applied { changed: true });
+    }
+
+    #[test]
+    fn completed_trace_change_retains_its_exact_ready_answer() {
+        let (ack, mut wait) = SelectedTraceChangeAck::channel();
+        let answer = SelectedTraceChangeOutcome::Applied { changed: false };
+        ack.complete(answer);
+
+        let mut context = Context::from_waker(Waker::noop());
+        assert_eq!(Pin::new(&mut wait).poll(&mut context), Poll::Ready(answer));
+        assert_eq!(Pin::new(&mut wait).poll(&mut context), Poll::Ready(answer));
+    }
+}

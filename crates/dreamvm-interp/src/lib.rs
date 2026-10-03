@@ -11312,6 +11312,7 @@ mod selected_resident_yielding_root_tests {
                 semantic_root_admission: false,
             },
             trace_origin: None,
+            trace_change: None,
             parked_purpose: None,
             _thread_bound: core::marker::PhantomData,
         };
@@ -11640,6 +11641,7 @@ mod selected_resident_yielding_snapshot_tests {
             },
             semantic_pair: ResidentYieldingSemanticPair::new(),
             portable_hash: ResidentYieldingPortableHash::new(),
+            trace_change: None,
             parked_purpose: None,
             _thread_bound: core::marker::PhantomData,
         };
@@ -12463,6 +12465,20 @@ enum ResidentYieldingParkedPurpose {
     RegexReady,
 }
 
+struct ResidentYieldingTraceChange {
+    target: PreparedYieldingBuildTarget,
+    returned: dreamvm_error::YieldingRootId,
+    unchanged: Option<dreamvm_error::YieldingRootId>,
+    continuation: dreamvm_process::SelectedTraceChangeContinuation,
+}
+
+struct SelectedProcessTraceChange {
+    owner: ExecutionModuleDispatchBorrow,
+    resume_ip: usize,
+    dispatch: SelectedTracePatternDispatch,
+    continuation: dreamvm_process::SelectedTraceChangeContinuation,
+}
+
 /// Canonical process-resident owner of one selected yielding continuation and
 /// every value it retains across slices.
 struct ResidentYieldingBif {
@@ -12473,6 +12489,7 @@ struct ResidentYieldingBif {
     map_snapshots: ResidentYieldingMapSnapshotSlab,
     semantic_pair: ResidentYieldingSemanticPair,
     portable_hash: ResidentYieldingPortableHash,
+    trace_change: Option<ResidentYieldingTraceChange>,
     // Scalar publication coordinates; all values remain in the same root slab.
     parked_purpose: Option<ResidentYieldingParkedPurpose>,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
@@ -12506,6 +12523,7 @@ impl ResidentYieldingBif {
             map_snapshots,
             semantic_pair: ResidentYieldingSemanticPair::new(),
             portable_hash: ResidentYieldingPortableHash::new(),
+            trace_change: None,
             trace_origin: None,
             parked_purpose: None,
             _thread_bound: core::marker::PhantomData,
@@ -13242,6 +13260,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
 
     /// Selected trace-pattern source detach and compiler continuation.
     selected_trace_pattern_compile: Option<SelectedTracePatternCompileHolder>,
+    selected_process_trace_change: Option<SelectedProcessTraceChange>,
 
     /// Root-free selected call matcher and its destination-build baton.
     selected_call_trace: Option<SelectedCallTraceEvaluationHolder>,
@@ -17292,6 +17311,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             next_resident_module_info_generation: _next_resident_module_info_generation,
 
             selected_trace_pattern_compile: _selected_trace_pattern_compile,
+            selected_process_trace_change: _selected_process_trace_change,
 
             selected_call_trace: _selected_call_trace,
 
@@ -17637,6 +17657,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             next_resident_module_info_generation: Some(core::num::NonZeroU64::MIN),
 
             selected_trace_pattern_compile: None,
+            selected_process_trace_change: None,
 
             selected_call_trace: None,
 
@@ -41692,6 +41713,120 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
     }
 
+    /// Whether the current yielding holder already retains its trace request.
+    #[doc(hidden)]
+    pub fn has_resident_yielding_trace_change(&self) -> bool {
+        self.yielding_bif
+            .as_ref()
+            .is_some_and(|holder| holder.trace_change.is_some())
+    }
+
+    /// Retain preadmitted trace return alternatives in the ordinary root slab.
+    ///
+    /// The request is not submitted until both scalar results and their return
+    /// destination are retained. Collection visits these slots with every other
+    /// yielding root; the completion holder retains only their qualified IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an existing yielding admission failure before any target effect.
+    #[doc(hidden)]
+    pub fn prepare_resident_yielding_trace_change(
+        &mut self,
+        target_pid: dreamvm_term::Pid,
+        request: dreamvm_error::YieldingTrace4Request,
+        session: Option<std::sync::Arc<dreamvm_trace::registry::SelectedTraceSessionHandle>>,
+        target: PreparedYieldingBuildTarget,
+        built: (
+            dreamvm_gc::ProcessBuiltTerm,
+            Option<dreamvm_gc::ProcessBuiltTerm>,
+        ),
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::YieldingResumeFailure as Failure;
+        let holder = self.yielding_bif.as_ref().ok_or(Failure::InvalidRoot)?;
+        if holder.continuation.is_some() || holder.trace_change.is_some() {
+            return Err(Failure::InvalidRoot);
+        }
+        let returned = self.retain_resident_yielding_nil_root()?;
+        let unchanged = if built.1.is_some() {
+            match self.retain_resident_yielding_nil_root() {
+                Ok(root) => Some(root),
+                Err(failure) => {
+                    self.release_resident_yielding_root(returned)?;
+                    return Err(failure);
+                }
+            }
+        } else {
+            None
+        };
+        let return_slot = self.prepare_resident_yielding_build_target(
+            dreamvm_error::YieldingBuildTarget::Retained(returned),
+        )?;
+        let false_slot = unchanged
+            .map(|root| {
+                self.prepare_resident_yielding_build_target(
+                    dreamvm_error::YieldingBuildTarget::Retained(root),
+                )
+            })
+            .transpose()?;
+        self.resident_yielding_build_result_partition(return_slot)
+            .publish(built.0);
+        if let (Some(slot), Some(value)) = (false_slot, built.1) {
+            self.resident_yielding_build_result_partition(slot)
+                .publish(value);
+        }
+        self.yielding_bif
+            .as_mut()
+            .expect("trace preparation retains its yielding holder")
+            .trace_change = Some(ResidentYieldingTraceChange {
+            target,
+            returned,
+            unchanged,
+            continuation: dreamvm_process::SelectedTraceChangeContinuation::new(
+                target_pid, request, session,
+            ),
+        });
+        Ok(())
+    }
+
+    /// Advance the sole retained yielding trace request without resubmission.
+    ///
+    /// # Errors
+    ///
+    /// Returns a publication cleanup incident intact, outside the backend visit.
+    #[doc(hidden)]
+    pub fn step_resident_yielding_trace_change(
+        &mut self,
+        residents: &mut dreamvm_process::ResidentOps<'_>,
+    ) -> std::thread::Result<Option<dreamvm_error::SelectedTraceChangeOutcome>> {
+        self.yielding_bif
+            .as_mut()
+            .expect("trace polling retains its yielding holder")
+            .trace_change
+            .as_mut()
+            .expect("trace polling retains its request")
+            .continuation
+            .step(residents)
+    }
+
+    /// Publish an acknowledged change through its preadmitted scalar terminal.
+    #[doc(hidden)]
+    pub fn finish_resident_yielding_trace_change(&mut self, changed: bool) {
+        let holder = self
+            .yielding_bif
+            .as_mut()
+            .expect("trace completion retains its yielding holder")
+            .trace_change
+            .take()
+            .expect("one trace completion consumes its terminal");
+        let source = if !changed {
+            holder.unchanged.unwrap_or(holder.returned)
+        } else {
+            holder.returned
+        };
+        self.publish_resident_yielding_return_root(holder.target, source);
+    }
+
     /// Retain an inert nil root for ETF snapshot and traversal state.
     #[doc(hidden)]
     pub fn retain_resident_yielding_nil_root(
@@ -44765,6 +44900,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         contain_inline_owned_drop(self.resident_port_source.take());
         contain_inline_owned_drop(self.parked_port_request.take());
         self.parked_resident_ets_folds.clear();
+        contain_inline_owned_drop(self.selected_process_trace_change.take());
         self.selected_trace_pattern_compile = None;
         self.exception = Some(exception);
     }
@@ -56405,6 +56541,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             site: site.into(),
             destination_arity,
         };
+        if self.process.selected_process_trace_change.is_some() {
+            return self.resume_selected_process_trace_change(dispatch);
+        }
         let Some(ctx) = self.proc_ctx.as_deref() else {
             return Err(self.selected_trace_badarg());
         };
@@ -56452,131 +56591,89 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if selected_events == 0 {
             return Err(self.selected_trace_badarg());
         }
-        let current = self.process.pid.clone();
-        let vm = self
-            .proc_ctx
-            .as_deref()
-            .and_then(|ctx| ctx.vm_registries)
-            .expect("selected trace retains its checked VM registry");
-        let mut sessions = vm
-            .trace
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let reservation =
-            match sessions.reserve_selected_tracee(dreamvm_trace::registry::SESSION_DEFAULT, 1) {
-                Ok(reservation) => reservation,
-                Err(rejection) => {
-                    drop(sessions);
-                    return Err(InterpError::SelectedTraceSemanticService {
-                        resume_ip: self.process.ip,
-                        allocation_retry: matches!(
-                            rejection,
-                            dreamvm_trace::registry::SelectedTraceePublicationRejection::Allocation
-                        ),
-                    });
-                }
-            };
-        let proposed = dreamvm_trace::registry::SelectedTraceeAssociation::Direct(parsed.tracer);
-        let context = self
-            .proc_ctx
-            .as_deref()
-            .expect("selected trace retains its checked context");
-        let prepared = sessions.prepare_selected_tracee_change(
-            dreamvm_trace::registry::SESSION_DEFAULT,
-            &target,
-            enable,
-            parsed.flags,
-            Some(&proposed),
-            |old, proposed| {
-                use dreamvm_trace::registry::SelectedTraceDestination as Destination;
-                Ok::<_, ()>(match (old.destination(), proposed.destination()) {
-                    (Some(Destination::Process(left)), Some(Destination::Process(right))) => {
-                        left == right
-                    }
-                    (Some(Destination::Port(left)), Some(Destination::Port(right))) => {
-                        left == right
-                    }
-                    _ => false,
-                })
-            },
-            |old, _| {
-                use dreamvm_trace::registry::SelectedTraceDestination as Destination;
-                match old.destination() {
-                    None => Ok(false),
-                    Some(Destination::Process(pid)) => {
-                        Ok(context.resident_ops.is_alive_observed(&pid))
-                    }
-                    Some(Destination::Port(port)) => context
-                        .port_table
-                        .as_deref()
-                        .ok_or(())?
-                        .is_port_open(&port)
-                        .map_err(|_| ()),
-                    Some(Destination::Module { module, state }) => {
-                        if module.as_str() != "erl_tracer" {
-                            return Err(());
-                        }
-                        let (pid, port) = state.trace_state_endpoint().map_err(|_| ())?;
-                        match (pid, port) {
-                            (Some(pid), None) => Ok(context.resident_ops.is_alive_observed(&pid)),
-                            (None, Some(port)) => context
-                                .port_table
-                                .as_deref()
-                                .ok_or(())?
-                                .is_port_open(&port)
-                                .map_err(|_| ()),
-                            (None, None) => Ok(false),
-                            (Some(_), Some(_)) => Err(()),
-                        }
-                    }
-                }
-            },
-        );
-        let prepared = match prepared {
-            Ok(prepared) => prepared,
-            Err(rejection) => {
-                drop(sessions);
-                drop(reservation);
-                drop(proposed);
-                return Err(match rejection {
-                    dreamvm_trace::registry::SelectedTraceePrepareRejection::AlreadyTraced => {
-                        self.selected_trace_badarg()
-                    }
-                    _ => InterpError::SelectedTraceSemanticService {
-                        resume_ip: self.process.ip,
-                        allocation_retry: false,
-                    },
-                });
+        let destination = match parsed.tracer {
+            dreamvm_trace::registry::SelectedTraceDestination::Process(pid) => {
+                dreamvm_error::YieldingTraceDestination::Process(pid)
+            }
+            dreamvm_trace::registry::SelectedTraceDestination::Port(port) => {
+                dreamvm_error::YieldingTraceDestination::Port(port)
+            }
+            dreamvm_trace::registry::SelectedTraceDestination::Module { module, state } => {
+                dreamvm_error::YieldingTraceDestination::Module { module, state }
             }
         };
-        let effective_flags = prepared.aggregate_process_flags;
-        let mutation = self
-            .proc_ctx
-            .as_deref_mut()
-            .expect("selected trace retains its checked context")
-            .resident_ops
-            .with_selected_tracee_aggregate(&target, effective_flags, || ());
-        if mutation.is_none() {
-            drop(sessions);
-            drop(reservation);
-            drop(proposed);
-            drop(prepared);
-            return Err(self.selected_trace_badarg());
+        self.process.selected_process_trace_change = Some(SelectedProcessTraceChange {
+            owner: self.cur_module.owner().dispatch_borrow(),
+            resume_ip: self.process.ip,
+            dispatch,
+            continuation: dreamvm_process::SelectedTraceChangeContinuation::new(
+                target.clone(),
+                dreamvm_error::YieldingTrace4Request {
+                    purpose: dreamvm_error::YieldingTrace4Purpose::Ordinary,
+                    session_id: dreamvm_trace::registry::SESSION_DEFAULT,
+                    target: dreamvm_error::YieldingTraceTarget::Process(target),
+                    enable,
+                    flags: parsed.flags,
+                    destination: Some(destination),
+                },
+                None,
+            ),
+        });
+        self.resume_selected_process_trace_change(dispatch)
+    }
+
+    fn resume_selected_process_trace_change(
+        &mut self,
+        dispatch: SelectedTracePatternDispatch,
+    ) -> Result<DispatchStep, InterpError> {
+        use dreamvm_error::SelectedTraceChangeOutcome as Outcome;
+        let holder = self
+            .process
+            .selected_process_trace_change
+            .as_mut()
+            .expect("trace replay retains its exact request");
+        if holder.resume_ip != self.process.ip
+            || holder.dispatch != dispatch
+            || !holder.owner.same_owner(self.cur_module.owner())
+        {
+            return Err(InterpError::SelectedTracePatternSourceFailed(
+                SelectedTracePatternSourceFailure::SourceUnavailable,
+            ));
         }
-        let publication = prepared.publication;
-        let publication =
-            sessions.publish_selected_tracee(&reservation, target.clone(), publication);
-        drop(sessions);
-        drop(reservation);
-        drop(proposed);
-        let displaced = publication.expect(
-            "the retained trace write guard and default-session reservation preserve publication",
-        );
-        drop(displaced);
-        if target == current {
-            self.process.trace_flags = effective_flags;
+        let context =
+            self.proc_ctx
+                .as_deref_mut()
+                .ok_or(InterpError::SelectedTracePatternSourceFailed(
+                    SelectedTracePatternSourceFailure::SourceUnavailable,
+                ))?;
+        let outcome = match holder.continuation.step(&mut context.resident_ops) {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => {
+                return Err(InterpError::SelectedTraceSemanticService {
+                    resume_ip: self.process.ip,
+                    allocation_retry: false,
+                });
+            }
+            Err(incident) => {
+                contain_inline_owned_drop(incident);
+                Outcome::Retired
+            }
+        };
+        if matches!(outcome, Outcome::Applied { .. }) {
+            if let Some(flags) = context.resident_ops.process_trace_flags(&self.process.pid) {
+                self.process.trace_flags = flags;
+            }
+            contain_inline_owned_drop(self.process.selected_process_trace_change.take());
+            return self.finish_selected_trace_count(dispatch, 1);
         }
-        self.finish_selected_trace_count(dispatch, 1)
+        contain_inline_owned_drop(self.process.selected_process_trace_change.take());
+        Err(match outcome {
+            Outcome::TargetGone | Outcome::Badarg => self.selected_trace_badarg(),
+            _ => self
+                .process
+                .request_system_limit_materialization()
+                .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed),
+        })
     }
 
     fn finish_selected_trace_pattern(

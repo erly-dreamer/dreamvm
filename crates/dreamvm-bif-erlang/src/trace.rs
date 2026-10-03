@@ -1872,6 +1872,9 @@ impl YieldingBifContinuation for SelectedTrace4Continuation {
         // scheduler checks its live registry row under the trace write guard
         // immediately before installing the result and publishing membership.
         match context.settle_trace4(request) {
+            Ok(YieldingTrace4Settlement::Pending) => Ok(YieldingBifStep::Yielded {
+                reductions: reductions.max(1),
+            }),
             Ok(YieldingTrace4Settlement::Returned | YieldingTrace4Settlement::Raised) => {
                 Ok(YieldingBifStep::Complete {
                     reductions: reductions.max(1),
@@ -2156,6 +2159,7 @@ impl YieldingBifContinuation for SelectedMatchTraceContinuation {
             .as_ref()
             .ok_or(YieldingResumeFailure::BackendInvariant)?;
         match context.settle_trace4(request) {
+            Ok(YieldingTrace4Settlement::Pending) => Ok(YieldingBifStep::Yielded { reductions: 1 }),
             Ok(YieldingTrace4Settlement::Returned | YieldingTrace4Settlement::Raised) => {
                 Ok(YieldingBifStep::Complete { reductions: 1 })
             }

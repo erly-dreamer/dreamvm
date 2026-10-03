@@ -2071,3 +2071,11 @@ Ordered keys use arithmetic routing while the entire object compares exactly;
 all equal bag copies are removed. Missing or unequal objects return `true`
 without changing the table. Result preparation precedes publication, and stale
 versions requery without exposing a partial mutation.
+
+Selected process trace mutation retains one target-owner acknowledgement for
+both public trace/3 and yielding trace/4. Public trace replay checks the exact
+activated dispatch owner, instruction position, and dispatch form. Yielding
+trace keeps its preadmitted return alternatives in the existing root slab and
+retains only their qualified IDs with the request. A pending target completion
+is nonterminal and cannot resubmit an accepted effect. Exception retirement
+releases these caller holders through the existing contained cleanup path.

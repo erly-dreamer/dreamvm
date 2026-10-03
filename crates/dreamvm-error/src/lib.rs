@@ -2884,6 +2884,8 @@ pub enum SelectedTraceChangeOutcome {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YieldingTrace4Settlement {
+    /// The same retained request awaits target-owner completion.
+    Pending,
     Returned,
     Raised,
 }
@@ -3450,6 +3452,7 @@ impl<'resume> YieldingResumeContext<'resume> {
     ) -> Result<YieldingTrace4Settlement, YieldingResumeFailure> {
         self.require_active()?;
         match self.destination.settle_trace4(request) {
+            Ok(YieldingTrace4Settlement::Pending) => Ok(YieldingTrace4Settlement::Pending),
             Ok(YieldingTrace4Settlement::Returned) => {
                 self.terminal = YieldingResumeTerminal::Returned;
                 Ok(YieldingTrace4Settlement::Returned)
