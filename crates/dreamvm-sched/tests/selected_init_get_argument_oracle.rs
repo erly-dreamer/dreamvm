@@ -9,7 +9,7 @@ use dreamvm_interp::InitArgs;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
-use dreamvm_term::Term;
+use erly_etf::Term;
 
 use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
 use erly_symbols::Atom;
@@ -18,23 +18,21 @@ const FIXTURE: &str = "init_get_argument_probe";
 const DRIVE_BUDGET: usize = 100_000;
 
 fn atom(name: &str) -> Term {
-    Term::atom(Atom::known(name))
+    Term::Atom(Atom::known(name))
 }
 
 fn list(values: impl IntoIterator<Item = Term>) -> Term {
-    let mut values = values.into_iter().collect::<Vec<_>>();
-    let mut result = Term::nil();
-    while let Some(value) = values.pop() {
-        result = Term::cons(value, result);
+    Term::List {
+        elements: values.into_iter().collect(),
+        tail: Box::new(Term::Nil),
     }
-    result
 }
 
 fn charlist(value: &str) -> Term {
     list(
         value
             .chars()
-            .map(|character| Term::int(i64::from(u32::from(character)))),
+            .map(|character| Term::Integer(i32::try_from(u32::from(character)).unwrap())),
     )
 }
 
@@ -43,8 +41,8 @@ fn expected_term() -> Term {
         list([charlist("alpha"), charlist("beta")]),
         list([charlist("gamma")]),
     ]);
-    let answer = Term::tuple(vec![atom("ok"), occurrences]);
-    Term::tuple(vec![answer, atom("error")])
+    let answer = Term::Tuple(vec![atom("ok"), occurrences]);
+    Term::Tuple(vec![answer, atom("error")])
 }
 
 fn configured_scheduler() -> (
@@ -132,31 +130,33 @@ impl OwnedTermVisitor for TokenVisitor {
 }
 
 fn expected_tokens(term: Term) -> Vec<Token> {
-    fn push(term: Term, output: &mut Vec<Token>) {
-        match term.into_repr_owned() {
-            dreamvm_term::ReprOwned::Atom(value) => {
-                output.push(Token::Atom(value.atom().as_str().to_owned()));
-            }
-            dreamvm_term::ReprOwned::Int(value) => output.push(Token::Small(value)),
-            dreamvm_term::ReprOwned::Nil => output.push(Token::Nil),
-            dreamvm_term::ReprOwned::Tuple(fields) => {
+    fn push(term: &Term, output: &mut Vec<Token>) {
+        match term {
+            Term::Atom(value) => output.push(Token::Atom(value.as_str().to_owned())),
+            Term::SmallInteger(value) => output.push(Token::Small(i64::from(*value))),
+            Term::Integer(value) => output.push(Token::Small(i64::from(*value))),
+            Term::Nil => output.push(Token::Nil),
+            Term::Tuple(fields) => {
                 output.push(Token::BeginTuple(fields.len()));
                 for field in fields {
                     push(field, output);
                 }
                 output.push(Token::End);
             }
-            dreamvm_term::ReprOwned::Cons(head, tail) => {
-                output.push(Token::BeginCons);
-                push(head, output);
+            Term::List { elements, tail } => {
+                for element in elements {
+                    output.push(Token::BeginCons);
+                    push(element, output);
+                }
                 push(tail, output);
-                output.push(Token::End);
+                output.extend((0..elements.len()).map(|_| Token::End));
             }
             _ => panic!("expected init argument term uses only scalar/list/tuple values"),
         }
     }
+
     let mut output = Vec::new();
-    push(term, &mut output);
+    push(&term, &mut output);
     output
 }
 
@@ -179,9 +179,9 @@ fn selected_init_get_argument_matches_pinned_otp() {
         match scheduler.run_one() {
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
                 let mut visitor = TokenVisitor::default();
-                value
-                    .visit_consuming(&mut visitor)
-                    .expect("selected init argument result has the exact OTP shape");
+                value.visit_consuming(&mut visitor).unwrap_or_else(|_| {
+                    panic!("selected init argument result has the exact OTP shape")
+                });
                 assert_eq!(visitor.0, expected_tokens(expected_term()));
                 let Some(otp) = run_pinned_otp() else {
                     eprintln!("pinned OTP unavailable; init argument oracle excluded precisely");

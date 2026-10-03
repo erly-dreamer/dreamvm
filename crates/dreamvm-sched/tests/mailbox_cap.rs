@@ -86,11 +86,11 @@ fn expect_tagged_int(result: &EtfTerm) -> (String, i64) {
     let EtfTerm::Tuple(tuple) = result else {
         panic!("expected 2-tuple result, got {result:?}");
     };
-    assert_eq!(tuple.elements.len(), 2);
-    let EtfTerm::Atom(tag) = &tuple.elements[0] else {
-        panic!("expected atom tag, got {:?}", tuple.elements[0]);
+    assert_eq!(tuple.len(), 2);
+    let EtfTerm::Atom(tag) = &tuple[0] else {
+        panic!("expected atom tag, got {:?}", tuple[0]);
     };
-    let n = match &tuple.elements[1] {
+    let n = match &tuple[1] {
         EtfTerm::SmallInteger(n) => i64::from(*n),
         EtfTerm::Integer(n) => i64::from(*n),
         other => panic!("expected int, got {other:?}"),

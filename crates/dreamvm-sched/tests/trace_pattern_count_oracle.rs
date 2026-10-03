@@ -89,7 +89,7 @@ fn run_counts() -> Vec<EtfTerm> {
 
     let value = result.unwrap_or_else(|| panic!("trace_pattern_count:run/0 never returned"));
     match &value {
-        EtfTerm::Tuple(tuple) => tuple.elements.clone(),
+        EtfTerm::Tuple(tuple) => tuple.clone(),
         other => panic!("run/0 must return a tuple of counts; got {other:?}"),
     }
 }

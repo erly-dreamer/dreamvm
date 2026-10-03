@@ -38,12 +38,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{
-    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage,
-};
 use dreamvm_process::ExitReason;
+use dreamvm_resources::{OwnedMessageEnvelope, SelectedMessageFrom};
 use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
-use dreamvm_term::{Pid as DreamPid, Term};
+use dreamvm_term::{OwnedTerm, Pid as DreamPid};
 
 type LocalPidKey = (u32, u32);
 
@@ -52,84 +50,44 @@ fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> Loc
         .expect("the placement directory only tracks pids owned by this VM")
 }
 
-/// A module whose single 0-arity function blocks forever in `receive` -- a
-/// genuine parked receiver with a real mailbox. We never need it to *run* the
-/// receive clause; we only need a live resident that cross-scheduler `Send`
-/// signals deliver into. The `Wait` opcode parks the process.
-fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
-    use dreamvm_ir::Register;
-
-    let module_atom: erly_symbols::Atom =
-        format!("recv_loop_{suffix}").parse().expect("module atom");
-    let function_atom: erly_symbols::Atom = "loop".parse().expect("function atom");
-    let atom_image =
-        PortableModuleAtomImage::deduplicated([module_atom.clone(), function_atom.clone()])
-            .expect("portable atom image");
-    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
-    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
-    let func_name = atoms.intern("loop").expect("intern function name");
-    // A receive that never removes a message: LoopRec with no match path that
-    // returns -> Wait -> back to LoopRec. The process parks Waiting on first
-    // entry (empty mailbox) and stays a live resident with a mailbox that
-    // cross-scheduler `Send` signals accumulate into. We never assert it runs
-    // the receive clause; the test reads the mailbox directly.
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::LoopRec {
-            fail: Label(2),
-            dst: Register::X(0),
-        },
-        // If a message ever matched we would remove + loop; for this fixture we
-        // just loop back to Wait without removing (the receiver never consumes).
-        Instruction::Wait { start: Label(2) },
-        Instruction::Label { n: 2 },
-        Instruction::Wait { start: Label(1) },
-    ];
-    let mut label_offsets = LabelOffsets::new();
-    for (i, instr) in instructions.iter().enumerate() {
-        if let Instruction::Label { n } = instr {
-            label_offsets.insert(Label(*n), i);
-        }
-    }
-    let module = DreamModule::with_defaults(
-        atom_image,
-        mod_name,
-        vec![FunctionIr {
-            name: function_locus,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-    (module, func_name)
-}
-
-/// Spawn `count` receiver processes on `sched` and drive each until it parks
-/// (status Waiting). Returns the spawned pids.
-fn spawn_parked_receivers(sched: &mut Scheduler, suffix: &str, count: usize) -> Vec<DreamPid> {
+/// Park committed BEAM receivers which match only `stop`. Integer stress
+/// messages remain in their mailbox until the owning test scope removes them.
+fn spawn_parked_receivers(sched: &mut Scheduler, count: usize) -> Vec<DreamPid> {
+    let portable = dreamvm_ir::lower(
+        &dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("waiting_suspend"))
+            .expect("parse committed receiver"),
+        &BifTable::new(),
+    )
+    .expect("lower committed receiver");
+    let module = sched
+        .activate_portable_module(Arc::new(portable))
+        .expect("activate receiver");
+    let function = sched
+        .atom_table()
+        .intern("watched")
+        .expect("receiver function");
     let mut pids = Vec::with_capacity(count);
-    for i in 0..count {
-        let (module, func) = recv_loop_module(sched.atom_table(), &format!("{suffix}_{i}"));
-        let module = sched
-            .activate_portable_module(std::sync::Arc::new(module))
-            .expect("activate stress receiver module");
-        let pid = sched.spawn_activated_module(
-            module,
+    for _ in 0..count {
+        pids.push(sched.spawn_activated_module(
+            Arc::clone(&module),
             EntryPoint {
-                function: func,
-                args: vec![],
+                function: function.clone(),
+                args: Vec::new(),
             },
             SpawnOpts::default(),
-        );
-        pids.push(pid);
+        ));
     }
-    // Drive until the run queue drains (every receiver has parked in Wait).
+    let mut drained = false;
     for _ in 0..(count * 8 + 16) {
         if let RunResult::Drained = sched.run_one() {
+            drained = true;
             break;
         }
     }
+    assert!(
+        drained,
+        "all committed receivers must park within the slot bound"
+    );
     pids
 }
 
@@ -211,8 +169,7 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
             .name(format!("stress-sched-{home}"))
             .spawn(move || {
                 let resident_baseline = sched.test_resident_count();
-                let local_receivers =
-                    spawn_parked_receivers(&mut sched, &format!("s{home}"), RECEIVERS_PER_SCHED);
+                let local_receivers = spawn_parked_receivers(&mut sched, RECEIVERS_PER_SCHED);
                 {
                     let mut map = placement.lock().expect("placement map poisoned");
                     for pid in &local_receivers {
@@ -244,9 +201,12 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
                         let payload = (home as i64) * 1_000_000 + seq as i64;
                         let routed = sched.test_try_route_cross_sched(CrossSchedSignal::Send {
                             target: target.clone(),
-                            msg: dreamvm_term::OffHeapTerm::detach(&Term::from(payload)),
-                            token: dreamvm_sched::StagedToken::Preserve,
-                            priority: false,
+                            message: OwnedMessageEnvelope::new(
+                                OwnedTerm::portable_small(payload).expect("small stress payload"),
+                                dreamvm_sched::StagedToken::Preserve,
+                                false,
+                                SelectedMessageFrom::Process(local_receivers[0].clone()),
+                            ),
                         });
                         assert!(routed, "a sibling-owned send must route through the inbox");
                     }
@@ -262,7 +222,12 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
                 // are done AND a stable run of empty inbox checks confirms
                 // everything routed to us has been drained.
                 let mut empty_streak = 0;
+                let settle_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
                 loop {
+                    assert!(
+                        std::time::Instant::now() < settle_deadline,
+                        "cross-scheduler inbox did not settle"
+                    );
                     let before = inbox_backlog(&sched);
                     let _ = sched.run_one();
                     let after = inbox_backlog(&sched);
@@ -280,23 +245,34 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
                 let snapshots = local_receivers
                     .iter()
                     .map(|pid| {
-                        let messages = sched
-                            .test_with_resident(pid, |process| process.inbox.peek_all())
-                            .expect("receiver still lives on its scheduler");
-                        let payloads = messages
-                            .into_iter()
-                            .map(|message| match message.view() {
-                                dreamvm_term::ReprView::Int(value) => value,
-                                other => {
-                                    panic!("mailbox payload must be an integer, got {other:?}")
-                                }
-                            })
-                            .collect();
+                        let mut payloads = Vec::new();
+                        while let Some(message) = sched
+                            .test_take_mailbox_message(pid)
+                            .expect("detach exact owned receiver message")
+                        {
+                            payloads.push(
+                                message
+                                    .as_portable_small()
+                                    .expect("mailbox payload must be a small integer"),
+                            );
+                        }
                         (pid.clone(), payloads)
                     })
                     .collect::<Vec<_>>();
                 for pid in &local_receivers {
                     sched.terminate_process(pid, ExitReason::Kill);
+                }
+                for _ in 0..10_000 {
+                    if local_receivers
+                        .iter()
+                        .all(|pid| !sched.test_contains_resident(pid))
+                    {
+                        break;
+                    }
+                    let _ = sched.run_one();
+                    sched.park_for_io_public(1);
+                }
+                for pid in &local_receivers {
                     assert!(!sched.test_contains_resident(pid));
                     assert_eq!(sched.migration_override().get(pid), None);
                 }

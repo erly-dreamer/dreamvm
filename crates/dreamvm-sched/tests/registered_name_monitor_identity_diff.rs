@@ -39,7 +39,6 @@ fn tuple_atoms(term: &EtfTerm) -> Vec<String> {
         panic!("fixture result must be a tuple, got {term:?}");
     };
     tuple
-        .elements
         .iter()
         .map(|element| match element {
             EtfTerm::Atom(atom) => atom.as_str().to_owned(),

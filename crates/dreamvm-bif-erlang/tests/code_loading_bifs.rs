@@ -1,66 +1,23 @@
-//! Tests for `erlang:prepare_loading/2` and
-//! `erlang:has_prepared_code_on_load/1`.
-//!
-//! The suite covers:
-//! - Happy path: a valid BEAM binary returns a sentinel-tagged tuple handle.
-//! - `has_prepared_code_on_load/1`: returns false for a module without an
-//!   on_load attribute, and true for one that has one (when erlc is present).
-//! - badarg paths: wrong argument types, malformed sentinel tuple.
-//! - Registration: each BIF is in its canonical dispatch pole.
-//!
-//! Tests that compile a small module use the OTP installation selected by
-//! `DREAM_OTP_ROOT` or `erl` on `PATH`, and skip when `erlc` is unavailable.
+//! Code-loading calls through the selected scheduler and pinned OTP wrappers.
 
-#[path = "support/env_bif.rs"]
-mod env_bif;
-
+use dreamvm_bif_erlang::{BifTable, ProcessBifKind, ProcessBifTable};
+use dreamvm_test_harness::Harness;
+use erly_etf::Term;
+use erly_symbols::Atom;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use dreamvm_bif_erlang::{BIF_REGISTRY, BifTable, ProcessBifKind, ProcessBifTable};
-use dreamvm_error::NativeOutcome;
-use dreamvm_term::{ReprView, Term};
-use erly_symbols::Atom;
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-fn expect_term(br: NativeOutcome) -> Term {
-    match br {
-        NativeOutcome::Return(t) => t,
-        NativeOutcome::Except(_) => {
-            unreachable!("Except is surfaced via the outer Err, not this arm")
-        }
-        NativeOutcome::Trap(_) => unreachable!(
-            "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
-        ),
-        NativeOutcome::Yielding(_) => {
-            unreachable!("code-loading BIFs do not yield CPU continuations")
-        }
-        NativeOutcome::AwaitMailbox(_) => {
-            unreachable!("AwaitMailbox unexpected in this test helper")
-        }
-        NativeOutcome::ApplyFunCall { .. } => {
-            unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
-        }
-    }
-}
-
 fn atom_term(name: &str) -> Term {
-    let a = Atom::from_utf8(name.as_bytes()).expect("valid atom");
-    Term::atom(a)
+    Term::Atom(Atom::from_utf8(name.as_bytes()).expect("valid atom"))
 }
-
-fn binary(bytes: Vec<u8>) -> Term {
-    Term::binary(bytes)
-}
-
-fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
-    *BIF_REGISTRY
-        .iter()
-        .find(|e| e.module == "erlang" && e.function == function && e.arity == arity)
-        .unwrap_or_else(|| panic!("erlang:{function}/{arity} not in BIF_REGISTRY"))
+fn assert_badarg(harness: &Harness, function: &str, args: &[Term]) {
+    let exception = harness.call("erlang", function, args).expect_exception();
+    let (class, _, reason, _) = exception.into_parts();
+    assert_eq!(class, dreamvm_error::Class::Error);
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(reason).expect("project reason"),
+        atom_term("badarg")
+    );
 }
 
 fn erlc_path() -> Option<PathBuf> {
@@ -97,279 +54,152 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
     p
 }
 
-// ---------------------------------------------------------------------------
-// Registration tests (no erlc needed)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn prepare_loading_2_is_in_registry() {
     let table = ProcessBifTable::new();
-    let idx = table
+    let index = table
         .lookup("erlang", "prepare_loading", 2)
-        .expect("prepare_loading/2 must be in ProcessBifTable");
-    assert_eq!(table.kind(idx), Some(ProcessBifKind::Env));
+        .expect("selected provider");
+    assert_eq!(table.kind(index), Some(ProcessBifKind::SelectedTable));
 }
-
 #[test]
 fn has_prepared_code_on_load_1_is_in_registry() {
-    let e = find_bif("has_prepared_code_on_load", 1);
-    assert_eq!(e.module, "erlang");
-    assert_eq!(e.function, "has_prepared_code_on_load");
-    assert_eq!(e.arity, 1);
-}
-
-#[test]
-fn prepare_loading_and_has_on_load_are_in_bif_table() {
-    let process_table = ProcessBifTable::new();
-    let prepare = process_table
-        .lookup("erlang", "prepare_loading", 2)
-        .expect("prepare_loading/2 must be in ProcessBifTable");
-    assert_eq!(process_table.kind(prepare), Some(ProcessBifKind::Env));
-
     let table = BifTable::new();
     assert!(
         table
             .lookup("erlang", "has_prepared_code_on_load", 1)
-            .is_some(),
-        "has_prepared_code_on_load/1 must be in the BifTable"
+            .is_some()
     );
 }
-
-// ---------------------------------------------------------------------------
-// prepare_loading/2 -- badarg paths (no erlc needed)
-// ---------------------------------------------------------------------------
-
+#[test]
+fn prepare_loading_and_has_on_load_are_in_bif_table() {
+    let mut table = BifTable::new();
+    table.extend_process_bif_resolver();
+    for (function, arity) in [("prepare_loading", 2), ("has_prepared_code_on_load", 1)] {
+        assert!(table.lookup("erlang", function, arity).is_some());
+    }
+}
 #[test]
 fn prepare_loading_badarg_on_non_atom_module() {
-    // First arg must be an atom.
-    let result = env_bif::call(
-        "erlang",
+    assert_badarg(
+        &Harness::new(),
         "prepare_loading",
-        2,
-        &[Term::from(42_i64), binary(vec![0x46, 0x4F, 0x52, 0x31])],
-    );
-    assert!(
-        matches!(result, dreamvm_error::NativeOutcome::Except(_)),
-        "prepare_loading with non-atom module must badarg"
-    );
-    // Just verify it was a badarg-style error (error class, badarg reason).
-    let exc = match result {
-        dreamvm_error::NativeOutcome::Except(e) => e,
-        other => panic!("expected an exception, got {other:?}"),
-    };
-    assert_eq!(
-        exc.class,
-        dreamvm_error::Class::Error,
-        "must be error class"
+        &[
+            Term::SmallInteger(42),
+            Term::Binary(vec![0x46, 0x4f, 0x52, 0x31]),
+        ],
     );
 }
-
 #[test]
 fn prepare_loading_badarg_on_non_binary_beam() {
-    // Second arg must be a binary.
-    let result = env_bif::call(
-        "erlang",
+    assert_badarg(
+        &Harness::new(),
         "prepare_loading",
-        2,
-        &[atom_term("foo"), Term::from(42_i64)],
-    );
-    assert!(
-        result.into_sync_result().is_err(),
-        "prepare_loading with non-binary beam must badarg"
+        &[atom_term("foo"), Term::SmallInteger(42)],
     );
 }
-
 #[test]
 fn prepare_loading_returns_error_badfile_on_garbage_binary() {
-    // Valid atom + invalid bytes -> {error, badfile}, not a raise.
-    let result = env_bif::call(
-        "erlang",
-        "prepare_loading",
-        2,
-        &[atom_term("foo"), binary(vec![0xDE, 0xAD, 0xBE, 0xEF])],
-    );
-    let term = expect_term(result);
-    match term.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => match (elems[0].view(), elems[1].view()) {
-            (ReprView::Atom(e), ReprView::Atom(r)) => {
-                assert_eq!(e.atom().as_str(), "error");
-                assert_eq!(r.atom().as_str(), "badfile");
-            }
-            _ => panic!("expected {{error, badfile}}, got {term:?}"),
-        },
-        _ => panic!("expected 2-tuple {{error, badfile}}, got {term:?}"),
-    }
+    Harness::new()
+        .call(
+            "erlang",
+            "prepare_loading",
+            &[atom_term("foo"), Term::Binary(vec![0xde, 0xad, 0xbe, 0xef])],
+        )
+        .expect_value(Term::Tuple(vec![atom_term("error"), atom_term("badfile")]));
 }
-
-// ---------------------------------------------------------------------------
-// has_prepared_code_on_load/1 -- badarg paths (no erlc needed)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn has_prepared_code_on_load_badarg_on_non_tuple() {
-    let entry = find_bif("has_prepared_code_on_load", 1);
-    let result = (entry.func)(&[atom_term("not_a_handle")]);
-    assert!(
-        result.into_sync_result().is_err(),
-        "has_prepared_code_on_load on non-tuple must badarg"
+    assert_badarg(
+        &Harness::new(),
+        "has_prepared_code_on_load",
+        &[atom_term("not_a_handle")],
     );
 }
-
 #[test]
 fn has_prepared_code_on_load_badarg_on_a_non_reference() {
-    let entry = find_bif("has_prepared_code_on_load", 1);
-    // Anything that is not a prepared-code reference must badarg -- including
-    // the tuple shape DREAM's handle used to be.
-    let handle = Term::tuple(vec![
-        atom_term("$dream_prepared_code"),
-        atom_term("foo"),
-        binary(vec![]),
-    ]);
-    let result = (entry.func)(&[handle]);
-    assert!(
-        result.into_sync_result().is_err(),
-        "has_prepared_code_on_load on a non-reference must badarg"
+    assert_badarg(
+        &Harness::new(),
+        "has_prepared_code_on_load",
+        &[Term::Tuple(vec![
+            atom_term("$dream_prepared_code"),
+            atom_term("foo"),
+            Term::Binary(vec![]),
+        ])],
     );
 }
-
-/// A reference that names no live prepared-code entry (never prepared, or
-/// already spent by `finish_loading/1`) is `badarg`, not a silent success.
 #[test]
 fn has_prepared_code_on_load_badarg_on_an_unknown_reference() {
-    let stale = expect_term(env_bif::call("erlang", "make_ref", 0, &[]));
-    assert!(stale.is_reference());
-
-    let entry = find_bif("has_prepared_code_on_load", 1);
-    let result = (entry.func)(&[stale]);
-    assert!(
-        result.into_sync_result().is_err(),
-        "has_prepared_code_on_load on an unknown reference must badarg"
+    let harness = Harness::new();
+    let reference = harness.call("erlang", "make_ref", &[]).expect_ok();
+    let exception = harness
+        .run_scheduled("erlang", "has_prepared_code_on_load", &[reference])
+        .expect_exception();
+    let (class, _, reason, _) = exception.into_parts();
+    assert_eq!(class, dreamvm_error::Class::Error);
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(reason).expect("project reason"),
+        atom_term("badarg")
     );
 }
 
-// ---------------------------------------------------------------------------
-// Happy paths -- require erlc
-// ---------------------------------------------------------------------------
+struct ReferenceVisitor;
+impl dreamvm_term::OwnedTermVisitor for ReferenceVisitor {
+    type Error = core::convert::Infallible;
+    fn visit(&mut self, event: dreamvm_term::OwnedTermVisitEvent) -> Result<(), Self::Error> {
+        assert!(
+            matches!(event, dreamvm_term::OwnedTermVisitEvent::Reference(_)),
+            "prepared code must be a reference"
+        );
+        Ok(())
+    }
+}
 
-/// `prepare_loading/2` hands back a REFERENCE -- OTP's `prepared_code()` type.
-///
-/// OTP: `-opaque prepared_code() :: reference()` (`erlang.erl:394`), and
-/// `erlang.erl`'s own `load_module/2` GUARDS on it (`Prep when
-/// erlang:is_reference(Prep)`, `erlang.erl:7513`). DREAM used to return a
-/// `{'$dream_prepared_code', Mod, Beam}` tuple, so `erlang:load_module/2` --
-/// running real OTP bytecode -- raised `case_clause` where C BEAM returns
-/// `{module, Mod}`.
+fn prepare_and_check(name: &str, source: &str, expected_on_load: bool) {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: reference OTP erlc is unavailable");
+        return;
+    };
+    let dir = unique_tmpdir(name);
+    let bytes = compile_to_beam(&erlc, &dir, name, source);
+    let harness = Harness::new();
+    let handle = harness
+        .call(
+            "erlang",
+            "prepare_loading",
+            &[atom_term(name), Term::Binary(bytes)],
+        )
+        .expect_ok();
+    handle
+        .clone()
+        .visit_consuming(&mut ReferenceVisitor)
+        .unwrap_or_else(|_| panic!("visit prepared reference"));
+    harness
+        .run_scheduled("erlang", "has_prepared_code_on_load", &[handle])
+        .expect_value(atom_term(if expected_on_load { "true" } else { "false" }));
+    let _ = std::fs::remove_dir_all(dir);
+}
 #[test]
 fn prepare_loading_on_valid_beam_returns_a_reference() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: reference OTP erlc is unavailable");
-        return;
-    };
-    let dir = unique_tmpdir("prepare-loading");
-    let bytes = compile_to_beam(
-        &erlc,
-        &dir,
+    prepare_and_check(
         "pl_test_mod",
-        "-module(pl_test_mod).\n-export([run/0]).\nrun() -> ok.\n",
+        "-module(pl_test_mod).\n-export([run/0]).\nrun()->ok.\n",
+        false,
     );
-
-    let result = env_bif::call(
-        "erlang",
-        "prepare_loading",
-        2,
-        &[atom_term("pl_test_mod"), binary(bytes)],
-    );
-    let handle = expect_term(result);
-
-    assert!(
-        handle.is_reference(),
-        "prepare_loading must return a reference (OTP's prepared_code()), got {handle:?}"
-    );
-
-    // The handle names the stashed image: has_prepared_code_on_load/1 reads it.
-    let on_load = find_bif("has_prepared_code_on_load", 1);
-    let answer = expect_term((on_load.func)(&[handle]));
-    assert_eq!(
-        answer,
-        atom_term("false"),
-        "pl_test_mod declares no on_load hook"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
-
 #[test]
 fn has_prepared_code_on_load_false_for_plain_module() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: reference OTP erlc is unavailable");
-        return;
-    };
-    let dir = unique_tmpdir("has-on-load-false");
-    let bytes = compile_to_beam(
-        &erlc,
-        &dir,
+    prepare_and_check(
         "no_on_load_mod",
-        "-module(no_on_load_mod).\n-export([run/0]).\nrun() -> ok.\n",
+        "-module(no_on_load_mod).\n-export([run/0]).\nrun()->ok.\n",
+        false,
     );
-
-    let handle = expect_term(env_bif::call(
-        "erlang",
-        "prepare_loading",
-        2,
-        &[atom_term("no_on_load_mod"), binary(bytes)],
-    ));
-
-    let check = find_bif("has_prepared_code_on_load", 1);
-    let result = expect_term((check.func)(&[handle]));
-    match result.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
-            "false",
-            "module without on_load must return false"
-        ),
-        _ => panic!("expected false atom, got {result:?}"),
-    }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
-
 #[test]
 fn has_prepared_code_on_load_true_for_on_load_module() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: reference OTP erlc is unavailable");
-        return;
-    };
-    let dir = unique_tmpdir("has-on-load-true");
-    // Compile a module that declares -on_load. `erlc` emits the `on_load`
-    // instruction into the body of the designated function.
-    let bytes = compile_to_beam(
-        &erlc,
-        &dir,
+    prepare_and_check(
         "with_on_load_mod",
-        "-module(with_on_load_mod).\n\
-         -export([run/0]).\n\
-         -on_load(my_on_load/0).\n\
-         my_on_load() -> ok.\n\
-         run() -> ok.\n",
+        "-module(with_on_load_mod).\n-export([run/0]).\n-on_load(my_on_load/0).\nmy_on_load()->ok.\nrun()->ok.\n",
+        true,
     );
-
-    let handle = expect_term(env_bif::call(
-        "erlang",
-        "prepare_loading",
-        2,
-        &[atom_term("with_on_load_mod"), binary(bytes)],
-    ));
-
-    let check = find_bif("has_prepared_code_on_load", 1);
-    let result = expect_term((check.func)(&[handle]));
-    match result.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
-            "true",
-            "module with on_load must return true"
-        ),
-        _ => panic!("expected true atom, got {result:?}"),
-    }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
