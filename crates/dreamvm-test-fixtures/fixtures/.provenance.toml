@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-03T02:51:40Z"
-git_commit       = "d407211af923ff6f521f803973b104909a3e82fe"
+generated_at     = "2026-10-03T02:58:33Z"
+git_commit       = "973ed5b7acd46e987a3c42b0faa932979030ebc4"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -294,7 +294,7 @@ proc_info_self_my_info = "1c37b576a37e67d5554721c9bde5e82e630307530245e1d3f5f7ce
 proc_lib_adv_driver = "abdd5359926e82a8882453e3b7af93ab57e036e783ddd86d5db8bc379fb7d29c"
 proc_lib_ext_driver = "35f9552b54109b2ab61101141e8581463f2f077bab2b4b71c746577f76126ab3"
 proc_lib_ext_gs = "5871ce480c415e36e37ce89753826607840ed1b2fdbfafd8b914caa111ab1ba6"
-process_bifs_selected = "bb10615d8cd9c45d27e2cb274e8fd28d71bd69feef30c7bd7795fcdc48e87a28"
+process_bifs_selected = "744147d03a8ca70f4a4c32dcac77f50dfb5f1fe48213d25064e87daac64377d5"
 process_flag_heap_policy = "55dd9ece821100c8bc682fa94f611a942b24f671e6a1981a776f7618a1181992"
 process_flag_selected = "1458b6f820b2168fea7f385d5d673ec4fa425590ef8004be50cd6e0422ac0d36"
 process_info_blocked_states = "c0d2cb2b43509496e5856c30835f7a0216eccc3d5dc05e65b9bcfbe4367d2eb7"

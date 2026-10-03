@@ -1,6 +1,6 @@
 %% Selected process BIF evidence keeps VM-local identities inside real BEAM.
 -module(process_bifs_selected).
--export([group/1, external_group/1, timer/1, display/1, info/1, gc/1]).
+-export([group/1, external_group/1, timer/1, display/1, info/1, gc/1, flush/1]).
 
 group(unset) -> group_leader() =:= self();
 group(set) ->
@@ -111,3 +111,24 @@ gc(collection) ->
     true = erlang:garbage_collect(),
     {After, _, _} = erlang:statistics(garbage_collection),
     After > Before.
+
+%% Match the pinned erts_internal receive protocol using VM-local references.
+flush(single) ->
+    Ref = make_ref(),
+    self() ! {'DOWN', Ref, process, self(), normal},
+    Reply = erts_internal:flush_monitor_messages(Ref, false, ok),
+    {Reply, receive _ -> false after 0 -> true end};
+flush(empty) ->
+    Reply = erts_internal:flush_monitor_messages(make_ref(), false, ok),
+    {Reply, receive _ -> false after 0 -> true end};
+flush(multi) ->
+    Ref = make_ref(),
+    OtherRef = make_ref(),
+    Other = {'DOWN', OtherRef, process, self(), normal},
+    self() ! {'DOWN', Ref, process, self(), normal},
+    self() ! {'DOWN', Ref, process, self(), normal},
+    self() ! Other,
+    Reply = erts_internal:flush_monitor_messages(Ref, true, ok),
+    Remaining = receive Message -> Message =:= Other after 0 -> false end,
+    Empty = receive _ -> false after 0 -> true end,
+    {Reply, Remaining andalso Empty}.

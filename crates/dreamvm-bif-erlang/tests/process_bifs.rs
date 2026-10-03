@@ -308,136 +308,29 @@ fn down_msg(ref_term: &Term, sender_pid: &Pid) -> Term {
 /// and drains the message.
 #[test]
 fn flush_monitor_messages_drains_matching_down_and_returns_reply() {
-    let bif_table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let sender = spawn_in(&mut pt);
-
-    let ref_term = make_ref_term(&pt, 1, 2);
-    let msg = down_msg(&ref_term, &sender);
-
-    // Push the DOWN message into the caller's mailbox via ProcessTable::send.
-    pt.send(&caller, msg);
-
-    assert_eq!(
-        pt.get(&caller).unwrap().inbox.message_len(),
-        1,
-        "mailbox must have 1 message before flush"
-    );
-
-    let reply = atom_ok();
-    let multi_false = {
-        let a = erly_symbols::Atom::from_utf8(b"false").expect("false atom");
-        Term::atom_indexed(dreamvm_term::AtomIndex::pack(a, 0, 0))
-    };
-
-    let result = dispatch(
-        &bif_table,
-        "erts_internal",
-        "flush_monitor_messages",
-        3,
-        &caller,
-        &[ref_term, multi_false, reply.clone()],
-        &mut pt,
-    )
-    .expect("flush_monitor_messages must not raise");
-
-    assert_eq!(
-        result, reply,
-        "flush_monitor_messages must return Reply when a DOWN was found"
-    );
-    assert_eq!(
-        pt.get(&caller).unwrap().inbox.message_len(),
-        0,
-        "matching DOWN must be removed from mailbox"
-    );
+    selected_case("flush", "single").expect_value(erly_etf::Term::Tuple(vec![
+        erly_etf::Term::Atom(erly_symbols::Atom::known("ok")),
+        erly_etf::Term::Atom(erly_symbols::Atom::known("true")),
+    ]));
 }
 
 /// flush_monitor_messages on an empty mailbox returns Reply.
 #[test]
 fn flush_monitor_messages_on_empty_mailbox_returns_reply() {
-    let bif_table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-
-    let ref_term = make_ref_term(&pt, 3, 4);
-    let reply = atom_ok();
-    let multi_false = {
-        let a = erly_symbols::Atom::from_utf8(b"false").expect("false atom");
-        Term::atom_indexed(dreamvm_term::AtomIndex::pack(a, 0, 0))
-    };
-
-    let result = dispatch(
-        &bif_table,
-        "erts_internal",
-        "flush_monitor_messages",
-        3,
-        &caller,
-        &[ref_term, multi_false, reply.clone()],
-        &mut pt,
-    )
-    .expect("flush_monitor_messages must not raise on empty mailbox");
-
-    assert_eq!(
-        result, reply,
-        "flush_monitor_messages must return Reply even when mailbox is empty"
-    );
-    assert_eq!(
-        pt.get(&caller).unwrap().inbox.message_len(),
-        0,
-        "empty mailbox must remain empty"
-    );
+    selected_case("flush", "empty").expect_value(erly_etf::Term::Tuple(vec![
+        erly_etf::Term::Atom(erly_symbols::Atom::known("ok")),
+        erly_etf::Term::Atom(erly_symbols::Atom::known("true")),
+    ]));
 }
 
 /// flush_monitor_messages with Multi=true drains all matching messages,
 /// leaving unrelated messages intact.
 #[test]
 fn flush_monitor_messages_multi_true_drains_all_matching() {
-    let bif_table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let sender = spawn_in(&mut pt);
-
-    let ref_term = make_ref_term(&pt, 5, 6);
-    // Push two matching DOWN messages.
-    pt.send(&caller, down_msg(&ref_term, &sender));
-    pt.send(&caller, down_msg(&ref_term, &sender));
-    // Push one unrelated message (different ref).
-    let other_ref = make_ref_term(&pt, 7, 8);
-    pt.send(&caller, down_msg(&other_ref, &sender));
-
-    assert_eq!(
-        pt.get(&caller).unwrap().inbox.message_len(),
-        3,
-        "mailbox must have 3 messages before flush"
-    );
-
-    let reply = atom_ok();
-    let multi_true = {
-        let a = erly_symbols::Atom::from_utf8(b"true").expect("true atom");
-        Term::atom_indexed(dreamvm_term::AtomIndex::pack(a, 0, 0))
-    };
-
-    let result = dispatch(
-        &bif_table,
-        "erts_internal",
-        "flush_monitor_messages",
-        3,
-        &caller,
-        &[ref_term, multi_true, reply.clone()],
-        &mut pt,
-    )
-    .expect("flush_monitor_messages must not raise");
-
-    assert_eq!(
-        result, reply,
-        "must return Reply when messages were drained"
-    );
-    assert_eq!(
-        pt.get(&caller).unwrap().inbox.message_len(),
-        1,
-        "only the unrelated message must remain after Multi=true flush"
-    );
+    selected_case("flush", "multi").expect_value(erly_etf::Term::Tuple(vec![
+        erly_etf::Term::Atom(erly_symbols::Atom::known("ok")),
+        erly_etf::Term::Atom(erly_symbols::Atom::known("true")),
+    ]));
 }
 
 // ---------------------------------------------------------------------------
