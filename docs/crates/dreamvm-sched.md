@@ -3897,6 +3897,12 @@ reply admission. After lease restoration it writes them once before committing
 the prepared reply; retries before completion cannot repeat output. Taskless
 records do not fabricate execution frames.
 
+PID trace-info admits its yielding reply waiter and complete root cohort before
+publishing the prepared ordered introspection request. Preparation or holder
+admission failure cancels the unpublished request through the typed terminal
+path. Successful publication consumes its receipt once; a publication incident
+uses containment rather than replaying the request or provider.
+
 ### Scheduler profile waiting edges
 
 Scheduler profile inactivity is captured at actual I/O, future-timer, and

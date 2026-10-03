@@ -4044,6 +4044,7 @@ impl ResidentCallbackContext<'_, '_> {
                 publish_group_leader_reply: Self::publish_group_leader_reply,
                 publish_native_info_reply: Self::publish_native_info_reply,
 
+                publish_selected_trace_change: Self::publish_selected_trace_change,
                 request_internal_system_code_check: Self::request_internal_system_code_check,
 
                 publish_hard_purge_kills: Self::publish_hard_purge_kills,
@@ -4635,6 +4636,32 @@ impl ResidentCallbackContext<'_, '_> {
     ) -> std::thread::Result<bool> {
         reply.select_native_info_snapshot(snapshot);
         dreamvm_process::commit_prepared_resident_signal_delivery(self, reply)
+    }
+
+    fn publish_selected_trace_change(
+        &mut self,
+        target: &DreamPid,
+        request: &mut Option<dreamvm_process::SelectedTraceChangeRequest>,
+    ) -> Result<std::thread::Result<bool>, dreamvm_error::SelectedTraceChangeOutcome> {
+        use dreamvm_error::SelectedTraceChangeOutcome as Outcome;
+        let route = self
+            .state
+            .prepare_resident_delivery_route(target)
+            .map_err(|_| Outcome::Allocation)?
+            .ok_or(Outcome::TargetGone)?;
+        let source = request
+            .take()
+            .expect("one trace admission retains its transfer source");
+        let delivery = match route.prepare_selected_trace_change(source) {
+            Ok(delivery) => delivery,
+            Err(source) => {
+                *request = Some(source);
+                return Err(Outcome::Allocation);
+            }
+        };
+        Ok(dreamvm_process::commit_prepared_resident_signal_delivery(
+            self, delivery,
+        ))
     }
 
     #[cfg(feature = "beam")]
@@ -35684,6 +35711,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             _ => None,
         };
 
+        // PID trace-info carries its ordered owner request alongside the
+        // yielding reply waiter. Other yielding effects require their own
+        // producer-specific settlement rather than this publication join.
+        let yielding_introspection = matches!(
+            effect.as_ref(),
+            Some(dreamvm_process::SelectedProcessBifEffect::Introspection {
+                request: dreamvm_process::SelectedIntrospectRequest::TraceInfo { .. },
+                ..
+            })
+        );
+        if yielding_introspection {
+            let entry = process_table
+                .entry_view(call.bif().slot())
+                .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+            if !matches!(
+                (entry.module, entry.function, entry.arity),
+                ("erlang", "trace_info", 2) | ("erts_internal", "trace_info", 2 | 3)
+            ) {
+                return Err(ResidentStatelessBifFailure::Dispatch);
+            }
+        }
         let prepared_publication = match effect {
             Some(effect) => {
                 let effect = self
@@ -35709,12 +35757,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 })
             }
             ResidentStatelessBifInvocation::Yielding(start) => {
-                if prepared_publication.is_some() {
+                if prepared_publication.is_some() && !yielding_introspection {
                     return Err(ResidentStatelessBifFailure::Dispatch);
                 }
+                // Admit the exact call and complete root cohort before the
+                // request becomes visible. Refusal retires the unpublished
+                // receipt and waiter through the existing typed failure path.
                 task.interp
                     .finish_direct_process_bif_yielding(call, start)?;
-                Ok(RunningSelectedProcessBifSettlement::Yield)
+                match self.commit_running_selected_process_bif_effect(prepared_publication) {
+                    RunningSelectedProcessBifEffectCommit::Committed => {
+                        Ok(RunningSelectedProcessBifSettlement::Yield)
+                    }
+                    RunningSelectedProcessBifEffectCommit::PostpublicationIncident(containment) => {
+                        Ok(RunningSelectedProcessBifSettlement::PostpublicationIncident(containment))
+                    }
+                    RunningSelectedProcessBifEffectCommit::TraceDelivered(start) => {
+                        Ok(RunningSelectedProcessBifSettlement::TraceDelivered(start))
+                    }
+                }
             }
             ResidentStatelessBifInvocation::MailboxAwait(start) => {
                 if prepared_publication.is_some() {

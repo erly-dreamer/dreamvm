@@ -30,6 +30,11 @@ retirement. Module tracer state remains an immutable owned role. Completion
 holds no resident word and wakes only after releasing its plain container lock;
 target settlement must release the registry guard and owner lease before
 retiring the transfer holder.
+The call-scoped ingress capability prepares the canonical target route before
+withdrawing the caller's transfer holder. Route or carrier refusal conserves
+that exact holder, while accepted publication transfers its unique completion
+producer once. Publication cleanup incidents remain typed owned payloads for
+out-of-visit retirement by the caller.
 Queued target death withdraws the exact trace-change requests into preallocated
 retirement storage during the resident visit. After that visit ends, contained
 source and session retirement precedes the `TargetGone` acknowledgement. A

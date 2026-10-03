@@ -272,6 +272,10 @@ declare_resident_semantic_callbacks! {
             reply: crate::PreparedResidentSignalDelivery,
             snapshot: Option<NativeResidentSnapshot>
         ) -> std::thread::Result<bool>;
+        fn publish_selected_trace_change(
+            target: &Pid,
+            request: &mut Option<crate::SelectedTraceChangeRequest>
+        ) -> Result<std::thread::Result<bool>, dreamvm_error::SelectedTraceChangeOutcome>;
         // The caller interprets this opaque admission refusal at its selected boundary.
         #[allow(clippy::result_unit_err)]
         fn request_internal_system_code_check(
@@ -1030,6 +1034,31 @@ impl ResidentSemanticBackend for ProcessTable {
     ) -> std::thread::Result<bool> {
         reply.select_native_info_snapshot(snapshot);
         crate::commit_prepared_resident_signal_delivery(self, reply)
+    }
+
+    fn publish_selected_trace_change(
+        &mut self,
+        target: &Pid,
+        request: &mut Option<crate::SelectedTraceChangeRequest>,
+    ) -> Result<std::thread::Result<bool>, dreamvm_error::SelectedTraceChangeOutcome> {
+        use dreamvm_error::SelectedTraceChangeOutcome as Outcome;
+        let route = self
+            .prepare_resident_delivery_route(target)
+            .map_err(|_| Outcome::Allocation)?
+            .ok_or(Outcome::TargetGone)?;
+        let source = request
+            .take()
+            .expect("one trace admission retains its transfer source");
+        let delivery = match route.prepare_selected_trace_change(source) {
+            Ok(delivery) => delivery,
+            Err(source) => {
+                *request = Some(source);
+                return Err(Outcome::Allocation);
+            }
+        };
+        Ok(crate::commit_prepared_resident_signal_delivery(
+            self, delivery,
+        ))
     }
 
     fn request_internal_system_code_check(
@@ -7141,6 +7170,27 @@ impl<'a> ResidentOps<'a> {
         changed: bool,
     ) -> std::thread::Result<bool> {
         self.backend.publish_group_leader_reply(reply, changed)
+    }
+
+    /// Publish one trace-change request to its canonical target owner.
+    ///
+    /// Preparation refusal leaves the exact request in `source`. Accepted
+    /// publication consumes it once; the acknowledgement remains its unique
+    /// completion producer. The nested result preserves a contained publication
+    /// incident for the caller to retire outside its current owner visit.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Allocation` or `TargetGone` before consuming the request when
+    /// route or carrier preparation refuses admission. The inner result retains
+    /// a publication cleanup panic rather than dropping its payload here.
+    #[doc(hidden)]
+    pub fn publish_selected_trace_change(
+        &mut self,
+        target: &Pid,
+        source: &mut Option<crate::SelectedTraceChangeRequest>,
+    ) -> Result<std::thread::Result<bool>, dreamvm_error::SelectedTraceChangeOutcome> {
+        self.backend.publish_selected_trace_change(target, source)
     }
 
     /// Publish one canonical internal code check and retain its caller wait.
