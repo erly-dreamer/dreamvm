@@ -7,13 +7,11 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{
-    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage, Register,
-};
+use dreamvm_ir::lower;
 use dreamvm_node_substrate::DreamSubstrateTx;
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView};
+use dreamvm_term::{OwnedTermVisitEvent, OwnedTermVisitor, Pid as DreamPid};
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::NodeSubstrate;
 use erly_symbols::Atom;
@@ -21,57 +19,15 @@ use erly_symbols::Atom;
 const OWNER_HOME: usize = 0;
 const DEST_HOME: usize = 1;
 
-fn receive_loop(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
-    let module_atom: Atom = format!("substrate_timer_{suffix}")
-        .parse()
-        .expect("portable module atom");
-    let function_atom = Atom::known("loop");
-    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
-        .expect("portable atom image");
-    let module_name = atom_image
-        .locus_of(&module_atom)
-        .expect("module atom belongs to its image");
-    let function_locus = atom_image
-        .locus_of(&function_atom)
-        .expect("function atom belongs to its image");
-    let function = atoms.intern("loop").expect("intern function name");
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::LoopRec {
-            fail: Label(2),
-            dst: Register::X(0),
-        },
-        Instruction::Wait { start: Label(2) },
-        Instruction::Label { n: 2 },
-        Instruction::Wait { start: Label(1) },
-    ];
-    let mut offsets = LabelOffsets::new();
-    for (index, instruction) in instructions.iter().enumerate() {
-        if let Instruction::Label { n } = instruction {
-            offsets.insert(Label(*n), index);
-        }
-    }
-    (
-        DreamModule::with_defaults(
-            atom_image,
-            module_name,
-            vec![FunctionIr {
-                name: function_locus,
-                arity: 0,
-                entry: Label(1),
-            }],
-            instructions,
-            offsets,
-        ),
-        function,
-    )
-}
-
-fn spawn_waiting(scheduler: &mut Scheduler, suffix: &str) -> DreamPid {
-    let (module, function) = receive_loop(scheduler.atom_table(), suffix);
+fn spawn_waiting(scheduler: &mut Scheduler) -> DreamPid {
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("waiting_suspend"))
+        .expect("committed receive fixture");
+    let module = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower real receive fixture");
     let module = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate exact receive-loop owner");
+    let function = scheduler.atom_table().intern("watched").unwrap();
     let pid = scheduler.spawn_activated_module(
         module,
         EntryPoint {
@@ -86,6 +42,16 @@ fn spawn_waiting(scheduler: &mut Scheduler, suffix: &str) -> DreamPid {
         }
     }
     pid
+}
+
+#[derive(Default)]
+struct TimerMessageVisitor(Vec<OwnedTermVisitEvent>);
+impl OwnedTermVisitor for TimerMessageVisitor {
+    type Error = core::convert::Infallible;
+    fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
+        self.0.push(event);
+        Ok(())
+    }
 }
 
 fn two_schedulers() -> (Vec<Scheduler>, DreamPid, DreamPid) {
@@ -104,8 +70,8 @@ fn two_schedulers() -> (Vec<Scheduler>, DreamPid, DreamPid) {
         }),
     );
     let mut schedulers = set.into_schedulers();
-    let owner = spawn_waiting(&mut schedulers[OWNER_HOME], "owner");
-    let dest = spawn_waiting(&mut schedulers[DEST_HOME], "dest");
+    let owner = spawn_waiting(&mut schedulers[OWNER_HOME]);
+    let dest = spawn_waiting(&mut schedulers[DEST_HOME]);
     {
         let mut placement = placement.lock().expect("placement mutex poisoned");
         placement.insert(owner.clone(), OWNER_HOME);
@@ -321,21 +287,34 @@ fn owner_routes_wheel_access_while_distinct_destination_receives_the_fire() {
     for _ in 0..8 {
         let _ = schedulers[DEST_HOME].run_one();
     }
-    assert!(
-        schedulers[DEST_HOME]
-            .test_with_resident(&dest, |process| {
-                process.inbox.message_iter().any(|message| {
-                    let ReprView::Tuple(elements) = message.view() else {
-                        return false;
-                    };
-                    elements.len() == 3
-                        && matches!(elements[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "timeout")
-                        && matches!(elements[1].view(), ReprView::Ref(ref_ ) if ref_.to_erly() == fired_ref)
-                        && matches!(elements[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "delivered")
-                })
-            })
-            .expect("destination remains alive")
-    );
+    assert!(schedulers[DEST_HOME].test_with_resident_ops(|ops| ops.reset_receive_save(&dest)));
+    let mut received = None;
+    for _ in 0..10_000 {
+        match schedulers[DEST_HOME].test_take_mailbox_message(&dest) {
+            Ok(Some(message)) => {
+                received = Some(message);
+                break;
+            }
+            Ok(None) => panic!("destination has no fired timer message"),
+            Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            )) => {}
+            Err(failure) => panic!("timer message detach failed: {failure:?}"),
+        }
+    }
+    let mut visitor = TimerMessageVisitor::default();
+    received
+        .expect("timer message detach completes within 10000 steps")
+        .visit_consuming(&mut visitor)
+        .unwrap_or_else(|_| panic!("timer message projection failed"));
+    assert!(matches!(visitor.0.as_slice(), [
+        OwnedTermVisitEvent::BeginTuple { arity: 3 },
+        OwnedTermVisitEvent::Atom(tag),
+        OwnedTermVisitEvent::Reference(reference),
+        OwnedTermVisitEvent::Atom(payload),
+        OwnedTermVisitEvent::End,
+    ] if tag.as_str() == "timeout" && reference.to_erly() == fired_ref
+        && payload.as_str() == "delivered"));
 
     let (spent_tx, spent_rx) = std::sync::mpsc::channel();
     let spent_call = std::thread::spawn(move || {

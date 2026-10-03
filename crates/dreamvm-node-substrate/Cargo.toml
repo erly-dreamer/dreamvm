@@ -32,7 +32,7 @@ erly-node-substrate-conformance = { workspace = true }
 # The scheduler owns ProcessState + ResidentStore and runs `drain_host_ops`.
 # This dev-dependency is exempt from check-layers per ADR 0001; the scheduler is
 # the HostOp channel's consumer and never enters this crate's production graph.
-dreamvm-sched      = { path = "../dreamvm-sched" }
+dreamvm-sched      = { path = "../dreamvm-sched", features = ["test-observability"] }
 # The Scheduler::with_node constructor needs a BifTable input.
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 # Reading delivered messages out of a process mailbox (RecvResult) when
