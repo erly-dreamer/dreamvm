@@ -1303,8 +1303,13 @@ generated vertical supplies its compact spill contract.
 `select_val` never projects a portable case into a legacy owning term. The
 interpreter qualifies the optional literal source and every case through the
 exact `ActivatedExecutionModule`, snapshots a register or unwritten-X source
-into one private root cohort, and yields before branching. The scheduler batch
-installs the activated roles under the complete running root inventory and
+into one private root cohort when compound comparison is required. Small,
+atom, and nil sources with inline scalar cases instead use one scoped lexical
+read, qualifying every case against the exact activation before branching in
+bytecode order. This path does not bypass an installed cohort, and preserves
+the first duplicate and failure label. Image or compound cases retain the
+cohort protocol. The scheduler batch installs those activated roles under the
+complete running root inventory and
 compares owner-joined `RegionSetTermRef` values in bytecode order. A dense
 integer index is consulted only after the lexical source projects to a small
 `i64`; an ineligible source or absent index retains the ordered linear path and

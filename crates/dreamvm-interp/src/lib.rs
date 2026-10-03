@@ -62139,6 +62139,75 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return Ok(DispatchStep::Continue);
                 }
             }
+            if self.process.resident_select_val.is_none()
+                && !cases.is_empty()
+                && cases
+                    .iter()
+                    .all(|(value, _)| !matches!(value, ModuleValue::Image(_)))
+            {
+                let terms = self
+                    .proc_ctx
+                    .as_ref()
+                    .and_then(|context| context.term_context)
+                    .ok_or(InterpError::MissingLexicalTermLender)?;
+                let selected = with_lexical_operand(
+                    src,
+                    self.process,
+                    module.activated_module(),
+                    terms,
+                    |source| {
+                        let class = source
+                            .class()
+                            .map_err(|_| InterpError::MalformedLexicalOperand)?;
+                        let small = if matches!(class, LexicalTermClass::Integer) {
+                            source
+                                .as_small()
+                                .map_err(|_| InterpError::MalformedLexicalOperand)?
+                        } else {
+                            None
+                        };
+                        if !matches!(class, LexicalTermClass::Atom | LexicalTermClass::Nil)
+                            && small.is_none()
+                        {
+                            return Ok(None);
+                        }
+                        let mut selected = None;
+                        for (value, label) in cases {
+                            // Qualify even inline cases under the instruction's
+                            // exact activation before any branch is published.
+                            let case = module
+                                .activated_module()
+                                .operand(value)
+                                .map_err(|_| InterpError::ForeignActivatedOperand)?;
+                            case.with_term_ref(|term| term.class())
+                                .map_err(|_| InterpError::MalformedLexicalOperand)?
+                                .map_err(|_| InterpError::MalformedLexicalOperand)?;
+                            let equal = match value {
+                                ModuleValue::Small(value) => small == Some(*value),
+                                ModuleValue::Nil => matches!(class, LexicalTermClass::Nil),
+                                ModuleValue::Atom(index) => {
+                                    let atom = module
+                                        .activated_module()
+                                        .atom(*index)
+                                        .ok_or(InterpError::ForeignActivatedOperand)?;
+                                    source
+                                        .atom_name_is(atom.as_str())
+                                        .map_err(|_| InterpError::MalformedLexicalOperand)?
+                                }
+                                ModuleValue::Image(_) => return Ok(None),
+                            };
+                            if equal && selected.is_none() {
+                                selected = Some(*label);
+                            }
+                        }
+                        Ok(Some(selected.unwrap_or(*fail)))
+                    },
+                )?;
+                if let Some(target) = selected {
+                    self.process.ip = resolve_label(&self.cur_module, target)?;
+                    return Ok(DispatchStep::Continue);
+                }
+            }
             let target = self.process.prepare_select_val(
                 src,
                 *fail,
