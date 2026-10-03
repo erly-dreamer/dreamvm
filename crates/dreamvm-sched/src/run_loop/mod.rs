@@ -2318,11 +2318,17 @@ impl Scheduler {
                 SelectedSystemProfileTarget::Process(pid) => {
                     let plan = match event.destination_plan() {
                         Ok(plan) => plan,
-                        Err(dreamvm_term::RegionSetTermBuildRejection::Allocation
-                            | dreamvm_term::RegionSetTermBuildRejection::Capacity) => return false,
+                        Err(
+                            dreamvm_term::RegionSetTermBuildRejection::Allocation
+                            | dreamvm_term::RegionSetTermBuildRejection::Capacity,
+                        ) => return false,
                         Err(error) => panic!("valid profile event build failed: {error:?}"),
                     };
-                    if self.kernel.publish_selected_profile_message(&pid, plan).is_err() {
+                    if self
+                        .kernel
+                        .publish_selected_profile_message(&pid, plan)
+                        .is_err()
+                    {
                         return false;
                     }
                 }
@@ -3572,22 +3578,6 @@ impl Scheduler {
         };
 
         {
-            if self.sched_profile_active {
-                let no_scheds = self
-                    .env
-                    .active_scheduler_count
-                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
-                    .saturating_sub(1);
-                if let Some(event) = dreamvm_bif_erlang::system_profile::selected_scheduler_event(
-                    &self.env.vm_registries,
-                    self.id.get(),
-                    false,
-                    no_scheds,
-                ) {
-                    self.pending_profile_events.push(event);
-                }
-                self.sched_profile_active = false;
-            }
             if !self.drain_selected_profile_events() {
                 return Some(RunResult::ProfileDeliveryWait);
             }
@@ -8962,7 +8952,9 @@ impl Scheduler {
             self.id.get(),
             dreamvm_bif_erlang::msacc::MsaccState::Sleep,
         );
-        self.do_park_until_next_timer(deadline)
+        let parked = self.do_park_until_next_timer(deadline);
+        let _ = self.drain_selected_profile_events();
+        parked
     }
 
     /// Arm a Tokio task that fires the scheduler's idle-wake `Notify` after
@@ -9006,6 +8998,7 @@ impl Scheduler {
         }
         let now = dreamvm_timer::now_ms();
         if deadline > now {
+            self.capture_scheduler_profile_waiting();
             // Bounded sleep until the nearest deadline. Cap the per-iteration
             // sleep so a pathologically large deadline cannot wedge the thread
             // for an unbounded span; the loop re-checks after each nap.
@@ -9129,12 +9122,15 @@ impl Scheduler {
             dreamvm_bif_erlang::msacc::MsaccState::Sleep,
         );
 
+        self.capture_scheduler_profile_waiting();
+
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
                 tokio::task::block_in_place(|| handle.block_on(notified));
             } else {
                 handle.block_on(notified);
             }
+            let _ = self.drain_selected_profile_events();
             return;
         }
 
@@ -9142,6 +9138,7 @@ impl Scheduler {
             .build()
             .expect("process-capacity wait runtime")
             .block_on(notified);
+        let _ = self.drain_selected_profile_events();
     }
 
     /// Park the scheduler for up to `max_wait_ms` milliseconds, waking early if
@@ -9171,6 +9168,30 @@ impl Scheduler {
             dreamvm_bif_erlang::msacc::MsaccState::Sleep,
         );
         self.do_park_for_io(max_wait_ms);
+        // Delivery follows the completed wait, never an empty-lane probe.
+        // Refusal retains the same event for the ordinary next-drive retry.
+        let _ = self.drain_selected_profile_events();
+    }
+
+    /// Retain one inactive edge immediately before an actual scheduler wait.
+    /// Delivery follows the wait, so its recipient cannot prevent that wait.
+    fn capture_scheduler_profile_waiting(&mut self) {
+        if self.sched_profile_active {
+            let no_scheds = self
+                .env
+                .active_scheduler_count
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
+                .saturating_sub(1);
+            if let Some(event) = dreamvm_bif_erlang::system_profile::selected_scheduler_event(
+                &self.env.vm_registries,
+                self.id.get(),
+                false,
+                no_scheds,
+            ) {
+                self.pending_profile_events.push(event);
+            }
+            self.sched_profile_active = false;
+        }
     }
 
     /// The actual park body for [`park_for_io`]: block up to `max_wait_ms`,
@@ -9186,6 +9207,8 @@ impl Scheduler {
         if self.compress_idle_virtual_clock() {
             return;
         }
+
+        self.capture_scheduler_profile_waiting();
 
         // An idle worker can park here while waiting for a cross-scheduler
         // signal (a send/link/monitor/exit from a process on
@@ -9684,7 +9707,10 @@ mod vm_global_tests {
                 ));
                 assert_eq!(async_bif::owning_pid_attribution(), Some(outer_pid.clone()));
                 assert!(scheduler.async_bif_vm_state.is_executing());
-                assert_eq!(resource_registry::ResourceOwner::current().unwrap().pid(), outer_pid);
+                assert_eq!(
+                    resource_registry::ResourceOwner::current().unwrap().pid(),
+                    outer_pid
+                );
                 assert!(Arc::ptr_eq(
                     &dreamvm_timer::snapshot_virtual_clock().unwrap(),
                     &outer_clock,
@@ -9705,7 +9731,10 @@ mod vm_global_tests {
                 assert!(dreamvm_timer::snapshot_virtual_clock().is_none());
                 async_bif::set_slot_pid_only(&inner.async_bif_vm_state, inner_pid.clone());
                 resource_registry::set_current_process(inner_pid.clone());
-                assert_eq!(resource_registry::ResourceOwner::current().unwrap().pid(), inner_pid);
+                assert_eq!(
+                    resource_registry::ResourceOwner::current().unwrap().pid(),
+                    inner_pid
+                );
             }
             assert_outer();
             assert!(!inner.async_bif_vm_state.is_executing());

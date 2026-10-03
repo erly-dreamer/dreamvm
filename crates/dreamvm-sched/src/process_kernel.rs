@@ -64677,6 +64677,11 @@ impl ProcessKernel {
                             &observed_status,
                         );
                     let mut pins = std::mem::take(&mut parsed.pins);
+                    // A published direct-entry task can be inspected before its
+                    // first dispatch. Use the same exact Task owner seeding as
+                    // slot entry; an existing callable/resume owner wins.
+                    task.interp
+                        .seed_activated_dispatch_module(Arc::clone(&task.module));
                     let mut execution = task
                         .interp
                         .selected_introspect_execution_snapshot(

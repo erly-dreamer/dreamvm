@@ -3839,3 +3839,23 @@ completion owns the diagnostic bytes after all fallible result building and
 reply admission. After lease restoration it writes them once before committing
 the prepared reply; retries before completion cannot repeat output. Taskless
 records do not fabricate execution frames.
+
+### Scheduler profile waiting edges
+
+Scheduler profile inactivity is captured at actual I/O, future-timer, and
+process-capacity wait boundaries, rather than an empty run-lane observation.
+Virtual-clock compression, already-due timers, and changed capacity epochs
+return before this transition. The event stays source-free across the wait
+and publishes through the existing selected profile transaction afterward.
+Refusal retains it for
+the next drive. Its own recipient wake cannot turn a service-only empty-lane
+probe into another idle edge. Process dispatch retains the existing active
+edge and shared active-scheduler counter. This follows OTP
+`erl_process.c::sched_waiting` and `sched_active`; scheduler profile events
+have no process source to justify a profiler-recipient exclusion.
+
+Parked process introspection can precede a direct-entry task's first dispatch.
+Its exact active-BEAM lease seeds the interpreter from the published task's
+activated entry owner through the same boundary used at slot entry. Existing
+callable and resume owners remain authoritative; no independent execution
+owner or fallback module is introduced.

@@ -52,14 +52,14 @@ fn build_sched() -> (Scheduler, Arc<ActivatedExecutionModule>) {
     (sched, module)
 }
 
-/// Spawn a process that parks immediately (an infinite `receive`), so its
-/// mailbox accumulates the profile messages without being consumed.
+/// Spawn the real selective receiver, which rejects profile messages and
+/// advances its save cursor before parking without consuming them.
 fn spawn_parked(sched: &mut Scheduler) -> dreamvm_term::Pid {
-    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("node_eval_probe"))
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("waiting_suspend"))
         .expect("parse real parked receiver");
     let module = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref()).unwrap();
     let module = sched.activate_portable_module(Arc::new(module)).unwrap();
-    let function = sched.atom_table().intern("stuck").unwrap();
+    let function = sched.atom_table().intern("watched").unwrap();
     sched.spawn_activated_module(
         module,
         EntryPoint {
@@ -174,6 +174,7 @@ fn system_profile_scheduler_emits_on_sleep_wake_edge_not_per_slot() {
             break;
         }
     }
+    sched.park_for_io_public(1);
     let _ = take_profiles(&mut sched, &profiler);
 
     // A CPU-bound countdown that spans many scheduler slots (20_000 recursions
@@ -191,11 +192,19 @@ fn system_profile_scheduler_emits_on_sleep_wake_edge_not_per_slot() {
     // Drive until the worker exits, then a few extra slots so the drained run
     // queue triggers the idle (park) edge.
     let mut worker_exited = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     for _ in 0..100_000 {
+        if std::time::Instant::now() >= deadline {
+            panic!(
+                "profile worker drive exceeded its deadline, worker_exited={worker_exited}: {}",
+                sched.render_process_snapshot()
+            );
+        }
         match sched.run_one() {
             RunResult::Exited(pid, _, _) if pid == worker => worker_exited = true,
             RunResult::Exception(pid, err) if pid == worker => panic!("worker raised: {err:?}"),
             RunResult::Drained if worker_exited => {
+                sched.park_for_io_public(1);
                 break;
             }
             _ => {}
