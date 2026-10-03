@@ -1,7 +1,5 @@
 //! Direct selected-terminal evidence for `erlang:list_to_tuple/1`.
 
-#![cfg(feature = "term-heap-kernel-migration")]
-
 use core::convert::Infallible;
 
 use dreamvm_bif_traits::{

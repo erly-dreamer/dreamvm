@@ -160,6 +160,33 @@ fn normal_completion() -> TrapCompletion {
     ))
 }
 
+fn classify_owned<T: Decode>(source: dreamvm_term::OwnedTerm) -> Delivery<T> {
+    use dreamvm_messaging::SelectedDeliveryProgress;
+    let mut session = classify::<T>(source, KernelMask::EMPTY);
+    for _ in 0..20_000 {
+        match session.resume(256) {
+            SelectedDeliveryProgress::Pending { session: pending, .. } => session = pending,
+            SelectedDeliveryProgress::NeedCapacity { session: pending, request, .. } => {
+                session = match request {
+                    dreamvm_nif::OwnedDecodeCapacityRequest::CursorWork(required) => {
+                        pending.reserve_cursor_capacity(required)
+                    }
+                    _ => panic!("selected delivery requested unsupported capacity"),
+                };
+            }
+            SelectedDeliveryProgress::Ready { delivery, retired_source, .. } => {
+                drop(retired_source);
+                return delivery;
+            }
+            SelectedDeliveryProgress::RoleSelectionFailed { .. } => {
+                panic!("selected delivery role admission failed")
+            }
+            SelectedDeliveryProgress::Failed { .. } => panic!("selected delivery decode failed"),
+        }
+    }
+    panic!("selected delivery exceeded the existing call drive bound")
+}
+
 fn spawn_fiber(sched: &mut Scheduler, fiber: FiberFuture) -> DreamPid {
     spawn_dream_fiber(sched, fiber)
 }
@@ -422,37 +449,41 @@ fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
     let mut envelope = None;
     for _ in 0..20_000 {
         let _ = sched.run_one();
-        if let Some(term) = sched
-            .test_with_resident(&server, |p| p.inbox.peek_all().first().cloned())
-            .flatten()
-        {
-            envelope = Some(term);
-            break;
+        match sched.test_take_mailbox_message(&server) {
+            Ok(Some(term)) => {
+                envelope = Some(term);
+                break;
+            }
+            Ok(None)
+            | Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            )) => {}
+            Err(error) => panic!("selected gen_call mailbox take failed: {error:?}"),
         }
     }
     let envelope = envelope.expect("the fiber's call never reached the server mailbox");
 
     // The server unwraps the request with the REAL classify and answers through
     // the REAL ReplyTo wire (plain form -> the caller pid).
-    let from = match classify::<Ping>(OwnedTerm::from_raw(&envelope), KernelMask::EMPTY) {
+    let from = match classify_owned::<Ping>(envelope) {
         Delivery::Call { msg, from } => {
             assert_eq!(msg, Ping { seq: 7 }, "classify decodes the typed request");
             from
         }
         _ => panic!("the $gen_call must classify as Delivery::Call"),
     };
-    let (target, reply_msg) = from
-        .into_unscoped_reply_message(&Pong { seq: 7 })
-        .expect("the raw test envelope produces an unbound reply");
+    let (target, source) = from
+        .into_unscoped_node_reply_source(Pong { seq: 7 })
+        .unwrap_or_else(|_| panic!("the selected envelope produces an unbound reply"));
     assert_eq!(
         target.as_pid().map(DreamPid::to_erly),
         Some(client.to_erly()),
         "the envelope From carries the fiber's own pid (the poller's self)"
     );
-    assert!(
-        sched.test_with_resident_ops(|residents| residents.deliver_routed(&client, reply_msg)),
-        "the reply must reach the parked fiber"
-    );
+    sched
+        .host_op_sender()
+        .send_selected_reply_source(server.clone(), target, source)
+        .unwrap_or_else(|_| panic!("the exact server generation admits its reply"));
 
     let (reason, _val) =
         drive_until_exit(&mut sched, &client, 200_000).expect("the fiber must resume on its reply");

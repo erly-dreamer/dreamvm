@@ -23,7 +23,17 @@ fn int(n: i64) -> Term {
     } else if let Ok(n) = i32::try_from(n) {
         Term::Integer(n)
     } else {
-        Term::BigInt(n.into())
+        {
+            let (sign, digits) = num_bigint::BigInt::from(n).to_bytes_le();
+            Term::BigInt(erly_etf::BigInt {
+                sign: if sign == num_bigint::Sign::Minus {
+                    erly_etf::Sign::Negative
+                } else {
+                    erly_etf::Sign::Positive
+                },
+                digits,
+            })
+        }
     }
 }
 fn call(harness: &Harness, func: &str, args: &[Term]) -> Result<Term, ()> {
@@ -56,7 +66,15 @@ fn as_int(term: &Term) -> i64 {
     match term {
         Term::SmallInteger(n) => i64::from(*n),
         Term::Integer(n) => i64::from(*n),
-        Term::BigInt(n) => num_traits::ToPrimitive::to_i64(n).expect("timestamp fits i64"),
+        Term::BigInt(n) => num_traits::ToPrimitive::to_i64(&num_bigint::BigInt::from_bytes_le(
+            if n.sign == erly_etf::Sign::Negative {
+                num_bigint::Sign::Minus
+            } else {
+                num_bigint::Sign::Plus
+            },
+            &n.digits,
+        ))
+        .expect("timestamp fits i64"),
         other => panic!("expected integer, got {other:?}"),
     }
 }
