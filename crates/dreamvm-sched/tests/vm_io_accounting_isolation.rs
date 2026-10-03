@@ -57,9 +57,14 @@ fn alternating_vm_port_io_and_recreation_are_isolated() {
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                let messages = a.port_table_mut().drain_port_messages();
+                let messages = a
+                    .port_table_mut()
+                    .get_mut(&a_port)
+                    .expect("exact VM A port identity")
+                    .expect("VM A port remains open")
+                    .drain_messages();
                 if messages.iter().any(
-                    |(_, _, message)| matches!(message, PortMessage::Data(bytes) if bytes == b"alpha"),
+                    |message| matches!(message, PortMessage::Data(bytes) if bytes == b"alpha"),
                 ) {
                     break;
                 }
@@ -79,16 +84,21 @@ fn alternating_vm_port_io_and_recreation_are_isolated() {
         ..Default::default()
     };
     let b_owner = owner(&b, 2);
-    b.port_table_mut()
+    let b_port = b.port_table_mut()
         .open_port(&output_only, b_owner, &handle)
         .expect("open output port for VM B");
     runtime.block_on(async {
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                let messages = b.port_table_mut().drain_port_messages();
+                let messages = b
+                    .port_table_mut()
+                    .get_mut(&b_port)
+                    .expect("exact VM B port identity")
+                    .expect("VM B port remains open")
+                    .drain_messages();
                 if messages.iter().any(
-                    |(_, _, message)| matches!(message, PortMessage::Data(bytes) if bytes == b"beta"),
+                    |message| matches!(message, PortMessage::Data(bytes) if bytes == b"beta"),
                 ) {
                     break;
                 }
