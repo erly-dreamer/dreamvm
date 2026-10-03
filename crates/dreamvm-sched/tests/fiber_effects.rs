@@ -294,6 +294,31 @@ fn drive_until_exit(
     None
 }
 
+fn inject_remote_pong(sched: &mut Scheduler, target: &DreamPid, reference: &DreamRef, seq: u32) {
+    let reference = reference.clone();
+    let producer = spawn_fiber(sched, FiberFuture::from_body(build("remote-reply-input"), move |_| {
+        TrapCompletion::Resume(dreamvm_error::resume::return_build(move |builder| {
+            let tag = builder.reference(reference)?;
+            let seq = builder.small(i64::from(seq))?;
+            let pong = builder.tuple(&[seq])?;
+            let reply = builder.tuple(&[tag, pong])?;
+            builder.select_result(reply)
+        }))
+    }).expect("allocate real reply producer"));
+    let (reason, payload) = drive_until_exit(sched, &producer, 20_000)
+        .expect("the selected reply producer completes");
+    assert!(matches!(reason, SchedulerExitReason::Normal));
+    sched.dist_inbox_sender().push(dreamvm_resources::DistEvent::Send {
+        to: target.clone(),
+        message: dreamvm_resources::OwnedMessageEnvelope::new(
+            payload,
+            dreamvm_resources::StagedToken::Reset,
+            false,
+            dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("undefined")),
+        ),
+    });
+}
+
 fn claim_remote_calls(
     sched: &mut Scheduler,
     expected: usize,
@@ -1593,7 +1618,20 @@ fn fiber_remote_send_uses_the_distribution_queue() {
             DistSendTarget::Pid { pid, priority: false } if pid == &remote),
         "the distribution target must preserve the remote pid"
     );
-    assert!(matches!(pending[0].msg.view(), ReprView::Int(42)));
+    let (_, _, payload) = pending
+        .into_iter()
+        .next()
+        .expect("the exact send")
+        .into_parts();
+    let (message, token) = payload.into_owned_parts();
+    assert!(
+        token.is_none(),
+        "the ordinary send has no sequence trace token"
+    );
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(message).unwrap(),
+        erly_etf::Term::SmallInteger(42)
+    );
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the fiber resumes after queueing the send");
@@ -1637,7 +1675,20 @@ fn fiber_remote_registered_send_uses_the_distribution_queue() {
                 if name.atom() == &service && node.atom().as_str() == remote_node.as_str()),
         "the distribution target must preserve the registered name and node"
     );
-    assert!(matches!(pending[0].msg.view(), ReprView::Int(42)));
+    let (_, _, payload) = pending
+        .into_iter()
+        .next()
+        .expect("the exact send")
+        .into_parts();
+    let (message, token) = payload.into_owned_parts();
+    assert!(
+        token.is_none(),
+        "the ordinary send has no sequence trace token"
+    );
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(message).unwrap(),
+        erly_etf::Term::SmallInteger(42)
+    );
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the fiber resumes after queueing the registered send");
@@ -1684,11 +1735,7 @@ fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
             if name.atom() == &service && node.atom().as_str() == remote_node.as_str()
     ));
 
-    let reply = Term::tuple2(
-        Term::reference(local_ref(&sched, &monitor.ref_)),
-        dreamvm_nif::encode_owned_to_term(Pong { seq: 7 }),
-    );
-    assert!(sched.test_with_resident_ops(|residents| residents.deliver_routed(&fiber_pid, reply)));
+    inject_remote_pong(&mut sched, &fiber_pid, &monitor.ref_, 7);
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the registered-name call resumes on its reply");
@@ -1894,14 +1941,7 @@ fn fiber_remote_call_uses_distribution_monitor_and_send_queues() {
         "the request must target the monitored remote pid"
     );
 
-    let reply = Term::tuple2(
-        Term::reference(local_ref(&sched, &monitors[0].ref_)),
-        dreamvm_nif::encode_owned_to_term(Pong { seq: 7 }),
-    );
-    assert!(
-        sched.test_with_resident_ops(|residents| residents.deliver_routed(&fiber_pid, reply)),
-        "the correlated remote reply must reach the parked fiber"
-    );
+    inject_remote_pong(&mut sched, &fiber_pid, &monitors[0].ref_, 7);
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the remote call must resume on its reply");
