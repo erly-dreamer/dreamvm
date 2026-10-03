@@ -15589,7 +15589,7 @@ fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arity: u32) -> 
         "dreamvm_on_load_coordinator" => matches!((func_name, arity), ("finish", 2)),
         "erts_internal" => matches!(
             (func_name, arity),
-            ("trace_pattern", 3)
+            ("trace_pattern", 3 | 4)
                 | ("erase_persistent_terms", 0)
                 | ("scheduler_wall_time", 1)
                 | ("purge_module", 2)
@@ -69048,6 +69048,11 @@ mod tests {
             "scheduler_wall_time",
             1
         ));
+
+        assert!(runtime_bif_may_intercept("erts_internal", "trace_pattern", 3));
+        assert!(runtime_bif_may_intercept("erts_internal", "trace_pattern", 4));
+        assert!(!runtime_bif_may_intercept("erts_internal", "trace_pattern", 2));
+        assert!(!runtime_bif_may_intercept("erts_internal", "trace_pattern", 5));
 
         assert!(!runtime_bif_may_intercept("erlang", "self", 0));
         assert!(!runtime_bif_may_intercept("erlang", "monitor", 2));

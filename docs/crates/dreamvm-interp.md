@@ -235,6 +235,10 @@ The default-session `trace_pattern('receive', Source, [])` selects the receive
 match-spec target and publishes its immutable program to the receive event
 slot at one trace generation. The receive route snapshots that program at
 enqueue. Evaluation and destination-owned event publication remain separate.
+Runtime interception admits both `erts_internal:trace_pattern/3` and `/4`
+before the loaded OTP NIF stubs. Both enter the existing retained source and
+publication protocol.
+
 The session-scoped private `erts_internal:trace_pattern/4` uses the same source
 holder after validating and retaining its exact live session handle. Publication
 checks that session again under the trace registry lock; a destroyed session
