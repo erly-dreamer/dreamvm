@@ -553,7 +553,7 @@ impl YieldingResumeDestination for UnsignedDestination {
         &mut self,
         root: YieldingRootId,
     ) -> Result<Option<i64>, YieldingResumeFailure> {
-        self.with_root(root, |value| value.as_small())
+        self.with_root(root, |value| Ok(value.as_small()))
     }
     fn install_map_snapshot_step(
         &mut self,
