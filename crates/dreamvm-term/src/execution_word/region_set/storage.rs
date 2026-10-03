@@ -23673,7 +23673,9 @@ impl RegionSetOwner {
         }
 
         let tail_bits = tail.bit_len;
-        let source = match LiveB5Source::open(self) {
+        // The published owner already establishes the cold directory. Qualify
+        // the selected window here; moving fallback validates the full source.
+        let source = match LiveB5Source::open_region_set_detach(self) {
             Ok(source) => source,
             Err(rejection) => {
                 return Err(reject(
@@ -36492,8 +36494,11 @@ impl RegionSetOwner {
 
             // A Flat candidate with immediate tuple fields needs no extra
             // descendant root. Keep the normal selection receipt and miss path.
-            if purpose == PreparedLexicalSemanticPurpose::GetMapElements
-                && workspace.semantic.scalar_cursor.is_none()
+            if matches!(
+                purpose,
+                PreparedLexicalSemanticPurpose::MapMembership
+                    | PreparedLexicalSemanticPurpose::GetMapElements
+            ) && workspace.semantic.scalar_cursor.is_none()
                 && workspace.semantic.pair_tasks.len() == 1
                 && let Some(source) = open_source.as_ref()
                 && let PreparedLexicalSemanticOperandRef::Resident(query) = right
@@ -36524,13 +36529,15 @@ impl RegionSetOwner {
                     }
                 })?;
                 let attempt = (|| {
-                    workspace.semantic.revalidate_get_map_elements_selection(
-                        workspace
-                            .resident_publication
-                            .as_ref()
-                            .ok_or(PreparedLexicalSemanticWorkspaceRejection::PublicationChanged)?,
-                        capability.qualification(),
-                    )?;
+                    if purpose == PreparedLexicalSemanticPurpose::GetMapElements {
+                        workspace.semantic.revalidate_get_map_elements_selection(
+                            workspace
+                                .resident_publication
+                                .as_ref()
+                                .ok_or(PreparedLexicalSemanticWorkspaceRejection::PublicationChanged)?,
+                            capability.qualification(),
+                        )?;
+                    }
                     let operation = workspace
                         .semantic
                         .operation

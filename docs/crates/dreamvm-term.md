@@ -81,9 +81,10 @@ The immutable owner and role slices remain borrowed while tasks advance. Descend
 required holder rebind returns first. The memo is lexical only, and the next
 invocation rechecks role receipts and publication before requalification.
 
-Resident Flat-map selection can compare tuple keys with immediate fields in
-the current immutable loan before requesting a descendant root. Exact owner,
-tuple, scalar and activated-operation qualification precedes that comparison.
+Resident Flat-map selection and point membership compare tuple keys with
+immediate fields through the same immutable reader before requesting a
+descendant root. Exact owner, tuple, scalar and activated-operation
+qualification precedes that comparison.
 It preserves the existing reverse field order and pair-work budget, then uses
 the ordinary match or miss receipt. Compound fields and smaller budgets keep
 the general rooted continuation; no borrowed word survives the loan.
