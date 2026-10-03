@@ -668,23 +668,6 @@ fn render_definition(definition: &NativeDefinitionDiagnostic, disassembly: &Disa
     output
 }
 
-#[cfg(test)]
-pub(crate) fn render_definition_for_capture_test(
-    record: &NativeDiagnosticRecord,
-) -> Result<String, String> {
-    let NativeDiagnosticRecord::Definition(definition) = record else {
-        return Err("capture produced a rejection record".to_owned());
-    };
-    Ok(render_definition(
-        definition,
-        &Disassembly {
-            tool: PathBuf::from("test-renderer"),
-            version: "test-renderer (no external disassembler)\n".to_owned(),
-            output: "disassembly intentionally omitted by capture integration test\n".to_owned(),
-        },
-    ))
-}
-
 fn backend_name(backend: NativeDiagnosticBackend) -> &'static str {
     match backend {
         NativeDiagnosticBackend::Cranelift => "cranelift",

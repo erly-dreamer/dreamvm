@@ -8296,12 +8296,11 @@ mod tests {
             assert!(server.is_preloaded(&name));
             assert!(server.is_sticky(&name));
             assert!(server.is_curr_loaded(&name));
-            assert_eq!(
+            assert!(matches!(
                 server.source_path(&name),
-                Some(&dreamvm_code_server::LoadedFilename::Atom(
-                    "preloaded".to_owned()
-                ))
-            );
+                Some(dreamvm_code_server::LoadedFilename::Atom(filename))
+                    if filename == "preloaded"
+            ));
             let callable = server
                 .acquire_current_for_dispatch(&name)
                 .expect("every preloaded module is callable current");
