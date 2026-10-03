@@ -94,11 +94,10 @@ impl YieldingBifSeed for Seed {
             path_digits: [0; 2],
             rows: Vec::new(),
             hashes: Vec::new(),
-            sorted: 0,
-            low: 0,
-            high: 0,
-            shift: 0,
-            moving: None,
+            heap_build: 0,
+            heap_end: 0,
+            sift: 0,
+            child: 0,
             path_scan: None,
             emit: 0,
             emit_end: 0,
@@ -118,7 +117,8 @@ enum Phase {
     Build,
     Collect,
     Sort,
-    Shift,
+    SiftChild,
+    SiftRoot,
     Path,
     Emit,
 }
@@ -151,11 +151,10 @@ struct Next {
     path_digits: [u64; 2],
     rows: Vec<Row>,
     hashes: Vec<u64>,
-    sorted: usize,
-    low: usize,
-    high: usize,
-    shift: usize,
-    moving: Option<Row>,
+    heap_build: usize,
+    heap_end: usize,
+    sift: usize,
+    child: usize,
     path_scan: Option<dreamvm_term::SelectedMapIterationPath>,
     emit: usize,
     emit_end: usize,
@@ -170,6 +169,45 @@ impl Next {
         context.raise_badarg()?;
         Ok(YieldingBifStep::Complete { reductions })
     }
+    fn compare_rows(
+        &self,
+        left: usize,
+        right: usize,
+        context: &mut YieldingResumeContext<'_>,
+        reductions: &mut u32,
+    ) -> Result<Option<core::cmp::Ordering>, YieldingResumeFailure> {
+        let left = self.rows[left];
+        let right = self.rows[right];
+        let order = dreamvm_term::selected_map_iteration_route_order(left.hash).cmp(
+            &dreamvm_term::selected_map_iteration_route_order(right.hash),
+        );
+        if order != core::cmp::Ordering::Equal {
+            return Ok(Some(order));
+        }
+        match context.advance_semantic_pair(
+            left.key,
+            right.key,
+            YieldingSemanticPurpose::TotalOrder,
+            64,
+        )? {
+            YieldingSemanticStep::Pending { reductions: work } => {
+                *reductions = reductions.saturating_add(work);
+                Ok(None)
+            }
+            YieldingSemanticStep::Ready {
+                result: YieldingSemanticResult::Ordering(order),
+                reductions: work,
+            } => {
+                *reductions = reductions.saturating_add(work);
+                if order == core::cmp::Ordering::Equal {
+                    return Err(YieldingResumeFailure::BackendInvariant);
+                }
+                Ok(Some(order))
+            }
+            _ => Err(YieldingResumeFailure::BackendInvariant),
+        }
+    }
+
     fn clear_pair(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
@@ -370,9 +408,8 @@ impl YieldingBifContinuation for Next {
                                 if self.rows.len() != self.pair_count {
                                     return Err(YieldingResumeFailure::BackendInvariant);
                                 }
-                                self.sorted = 1;
-                                self.low = 0;
-                                self.high = 1;
+                                self.heap_build = self.rows.len() / 2;
+                                self.heap_end = self.rows.len();
                                 self.phase = Phase::Sort;
                                 continue;
                             }
@@ -416,7 +453,15 @@ impl YieldingBifContinuation for Next {
                     }
                 }
                 Phase::Sort => {
-                    if self.sorted >= self.rows.len() {
+                    if self.heap_build > 0 {
+                        self.heap_build -= 1;
+                        self.sift = self.heap_build;
+                    } else if self.heap_end > 1 {
+                        self.heap_end -= 1;
+                        self.rows.swap(0, self.heap_end);
+                        self.hashes.swap(0, self.heap_end);
+                        self.sift = 0;
+                    } else {
                         self.path_scan = Some(dreamvm_term::SelectedMapIterationPath::new(
                             self.path_digits,
                             self.list,
@@ -425,63 +470,45 @@ impl YieldingBifContinuation for Next {
                         self.phase = Phase::Path;
                         continue;
                     }
-                    if self.low == self.high {
-                        self.moving = Some(self.rows[self.sorted]);
-                        self.shift = self.sorted;
-                        self.phase = Phase::Shift;
+                    self.phase = Phase::SiftChild;
+                }
+                Phase::SiftChild => {
+                    // Heap construction and extraction move only source-free
+                    // IDs. Each comparison and swap occupies a charged step.
+                    let Some(left) = self.sift.checked_mul(2).and_then(|n| n.checked_add(1)) else {
+                        self.phase = Phase::Sort;
+                        continue;
+                    };
+                    if left >= self.heap_end {
+                        self.phase = Phase::Sort;
                         continue;
                     }
-                    let midpoint = self.low + (self.high - self.low) / 2;
-                    let left = self.rows[self.sorted];
-                    let right = self.rows[midpoint];
-                    let mut order = dreamvm_term::selected_map_iteration_route_order(left.hash)
-                        .cmp(&dreamvm_term::selected_map_iteration_route_order(
-                            right.hash,
-                        ));
-                    if order == core::cmp::Ordering::Equal {
-                        match context.advance_semantic_pair(
-                            left.key,
-                            right.key,
-                            YieldingSemanticPurpose::TotalOrder,
-                            64,
-                        )? {
-                            YieldingSemanticStep::Pending { reductions: work } => {
-                                return Ok(YieldingBifStep::Yielded {
-                                    reductions: reductions.saturating_add(work),
-                                });
-                            }
-                            YieldingSemanticStep::Ready {
-                                result: YieldingSemanticResult::Ordering(compared),
-                                reductions: work,
-                            } => {
-                                reductions = reductions.saturating_add(work);
-                                order = compared;
-                            }
-                            _ => return Err(YieldingResumeFailure::BackendInvariant),
+                    let right = left + 1;
+                    self.child = left;
+                    if right < self.heap_end {
+                        let Some(order) =
+                            self.compare_rows(left, right, context, &mut reductions)?
+                        else {
+                            return Ok(YieldingBifStep::Yielded { reductions });
+                        };
+                        if order == core::cmp::Ordering::Less {
+                            self.child = right;
                         }
                     }
-                    match order {
-                        core::cmp::Ordering::Less => self.high = midpoint,
-                        core::cmp::Ordering::Greater => self.low = midpoint + 1,
-                        core::cmp::Ordering::Equal => {
-                            return Err(YieldingResumeFailure::BackendInvariant);
-                        }
-                    }
+                    self.phase = Phase::SiftRoot;
                 }
-                Phase::Shift => {
-                    // Move one source-free row per charged step. Actual terms
-                    // stay in their existing inventoried primary slab seats.
-                    if self.shift > self.low {
-                        self.rows[self.shift] = self.rows[self.shift - 1];
-                        self.hashes[self.shift] = self.hashes[self.shift - 1];
-                        self.shift -= 1;
+                Phase::SiftRoot => {
+                    let Some(order) =
+                        self.compare_rows(self.sift, self.child, context, &mut reductions)?
+                    else {
+                        return Ok(YieldingBifStep::Yielded { reductions });
+                    };
+                    if order == core::cmp::Ordering::Less {
+                        self.rows.swap(self.sift, self.child);
+                        self.hashes.swap(self.sift, self.child);
+                        self.sift = self.child;
+                        self.phase = Phase::SiftChild;
                     } else {
-                        let row = self.moving.take().unwrap();
-                        self.rows[self.low] = row;
-                        self.hashes[self.low] = row.hash;
-                        self.sorted += 1;
-                        self.low = 0;
-                        self.high = self.sorted;
                         self.phase = Phase::Sort;
                     }
                 }
