@@ -12357,6 +12357,106 @@ mod selected_apply_route_fail_close_tests {
     }
 
     #[test]
+    fn deferred_host_link_retains_fifo_behind_a_yielded_http_front() {
+        let mut scheduler = scheduler();
+        scheduler.kernel.claim_resident_home().unwrap();
+        let source = scheduler.test_admit_resident(Default::default());
+        let target = scheduler.test_admit_resident(Default::default());
+        scheduler.kernel.with_resident_mut(&source, |process| {
+            process.flags.trap_exit = true;
+        });
+        assert!(matches!(
+            scheduler.kernel.install_selected_http_delivery(
+                &target,
+                dreamvm_resources::http_delivery::HttpParsed::Error(vec![b'x'; 300]),
+                dreamvm_term::ResourceRef::from_erased(Arc::new(()), "http_link_fifo_probe"),
+                dreamvm_resources::socket_delivery::SocketKind::Tcp,
+                true,
+            ),
+            crate::process_kernel::SelectedSocketDataAdmission::Installed
+        ));
+        assert!(matches!(
+            scheduler.kernel.publish_selected_cross_sched_exit(
+                &target,
+                &source,
+                OwnedTerm::portable_atom(Atom::known("boom")),
+                false,
+                false,
+            ),
+            crate::process_kernel::SelectedInboundExitPublication::Settled { incident: None, .. }
+        ));
+        scheduler.apply_host_op(HostOp::CommitLink {
+            from: source.clone(),
+            to: target.clone(),
+        });
+        assert!(scheduler.kernel.selected_host_op_cutoff_active());
+        assert!(
+            scheduler
+                .kernel
+                .with_resident(&target, |process| {
+                    process.has_deferred_message_builders()
+                })
+                .unwrap()
+        );
+        assert!(
+            scheduler
+                .kernel
+                .with_resident(&source, |process| {
+                    process
+                        .rare_opt()
+                        .is_none_or(|rare| !rare.links.contains(&target))
+                })
+                .unwrap(),
+            "an unfinished older front cannot publish a link half"
+        );
+
+        let fence = dreamvm_node_substrate::QuiescenceAck::new();
+        scheduler
+            .host_op_sender()
+            .send(HostOp::QuiescenceFence { ack: fence.clone() })
+            .unwrap_or_else(|_| panic!("live FIFO ingress"));
+        assert!(!fence.is_acknowledged());
+        for _ in 0..64 {
+            scheduler.run_one();
+            if fence.is_acknowledged() {
+                break;
+            }
+        }
+        assert!(
+            fence.is_acknowledged(),
+            "later FIFO fence waits for the retained link"
+        );
+        assert!(!scheduler.kernel.contains_resident(&target));
+        assert!(!scheduler.kernel.selected_host_op_cutoff_active());
+        scheduler.kernel.drain_selected_process_signals_with_ports(
+            &source,
+            None,
+            &mut scheduler.io.port_table,
+        );
+        let messages = take_mailbox_messages(&mut scheduler, &source);
+        assert!(
+            messages.iter().any(|message| matches!(message,
+                erly_etf::Term::Tuple(fields) if fields.len() == 3
+                    && fields[0] == erly_etf::Term::Atom(Atom::known("EXIT"))
+                    && fields[1] == erly_etf::Term::Pid(target.to_erly())
+                    && fields[2] == erly_etf::Term::Atom(Atom::known("noproc"))
+            )),
+            "the original commit reports the exact linked noproc: {messages:?}"
+        );
+        assert!(
+            scheduler
+                .kernel
+                .with_resident(&source, |process| {
+                    process
+                        .rare_opt()
+                        .is_none_or(|rare| !rare.links.contains(&target))
+                })
+                .unwrap(),
+            "the settled noproc leaves no stale source half"
+        );
+    }
+
+    #[test]
     fn selected_mfa_capacity_retry_preserves_order_without_replay() {
         let mut scheduler = scheduler();
         let source = dreamvm_node_substrate::SelectedApplyMfaSource::from_etf(

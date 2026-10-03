@@ -8166,7 +8166,13 @@ enum SelectedDeviceApplyInstallFailure {
 }
 
 #[cfg(feature = "beam")]
-#[cfg_attr(test, allow(clippy::too_many_arguments, reason = "fault injection adds one argument to the complete production install boundary"))]
+#[cfg_attr(
+    test,
+    allow(
+        clippy::too_many_arguments,
+        reason = "fault injection adds one argument to the complete production install boundary"
+    )
+)]
 fn install_selected_device_apply_mailbox_message<'roots>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
@@ -27341,8 +27347,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Ok(valid) => valid,
                     Err(_) => return abort(task, request, Failure::Projection),
                 };
-                match task.interp.finish_ets_delete_object_projection(&request, valid) {
-                    Ok(()) => RunningResidentMaterialization::Installed
+                match task
+                    .interp
+                    .finish_ets_delete_object_projection(&request, valid)
+                {
+                    Ok(()) => RunningResidentMaterialization::Installed,
                     Err(failure) => abort(task, request, failure),
                 }
             }
@@ -45942,6 +45951,7 @@ impl ProcessKernel {
                 pending_selected_off_vm_call: _pending_selected_off_vm_call,
             #[cfg(feature = "beam")]
                 pending_selected_off_vm_send: _pending_selected_off_vm_send,
+            pending_selected_host_relationship: _,
             #[cfg(feature = "beam")]
                 prepared_selected_native_timers: _prepared_selected_native_timers,
             #[cfg(feature = "beam")]
@@ -60138,9 +60148,11 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn retain_pending_host_link(&mut self, from: DreamPid, to: DreamPid) {
         assert!(self.pending_selected_host_relationship.is_none());
-        self.pending_selected_host_relationship = Some(PendingSelectedHostRelationship(
-            Some(HostOp::CommitLink { from, to }),
-        ));
+        self.pending_selected_host_relationship =
+            Some(PendingSelectedHostRelationship(Some(HostOp::CommitLink {
+                from,
+                to,
+            })));
     }
 
     #[cfg(feature = "beam")]
