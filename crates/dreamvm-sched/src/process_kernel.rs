@@ -33829,6 +33829,39 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             None
         };
+        let runtime_in_flight = if matches!(query, Query::Runtime) {
+            task.slot_user_cpu_start_us
+                .zip(crate::run_loop::thread_user_cpu_us())
+                .filter(|_| vm.runtime_metrics.user_cpu_available())
+                .map(|(start, end)| end.saturating_sub(start))
+        } else {
+            None
+        };
+        if matches!(query, Query::Runtime) && runtime_in_flight.is_none() {
+            // Unsupported host thread accounting is an explicit capability
+            // refusal, not a fabricated zero or another kind of clock.
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let reason = builder.atom(erly_symbols::Atom::known("notsup"))?;
+                let roles = builder.tuple(&[reason])?;
+                builder.select_result(roles)
+            })
+            .map_err(|_| Failure::HolderAllocation)?;
+            let built =
+                self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+            let nil = heap_scope.nil();
+            let mut roles = [nil; dreamvm_error::RESIDENT_EXCEPTION_TERM_CAPACITY];
+            let unpacked = heap_scope.unpack_built_tuple_into_slice(built.built, &mut roles[..1]);
+            report_running_resident_stateless_build_retirement(
+                built.retirement_incident,
+                "statistics-runtime-unavailable",
+            );
+            unpacked.map_err(|_| Failure::TerminalInstall)?;
+            let exception = dreamvm_error::ResidentExceptionInstallMetadata::yielding_error()
+                .finish_installed(roles, nil);
+            task.interp
+                .finish_direct_process_bif_exception(call, exception)?;
+            return Ok(RunningSelectedProcessBifSettlement::Continue);
+        }
         // Heap replacement can retire resources, so prepare outside the
         // metrics lock. A concurrent baseline change rebuilds this fixed
         // scalar result, without replaying the native call or its effect.
@@ -33840,12 +33873,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                 }
                 let result = match query {
-                    Query::WallClock | Query::Reductions | Query::ExactReductions => {
+                    Query::WallClock
+                    | Query::Reductions
+                    | Query::ExactReductions
+                    | Query::Runtime => {
                         let (total, delta) =
                             observation.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                         let total = builder.unsigned_integer(total)?;
                         let delta = builder.unsigned_integer(delta)?;
                         builder.tuple(&[total, delta])?
+                    }
+                    Query::ContextSwitches => {
+                        let count =
+                            builder.unsigned_integer(vm.runtime_metrics.context_switches())?;
+                        let zero = builder.small(0)?;
+                        builder.tuple(&[count, zero])?
                     }
                     Query::RunQueue => builder.unsigned_integer(
                         queued.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
@@ -33906,7 +33948,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 |value| prepare(Some(value)),
                 install,
             ),
-            Query::RunQueue | Query::GarbageCollection | Query::Io => install(prepare(None)?),
+            Query::Runtime => vm.runtime_metrics.observe_runtime(
+                runtime_in_flight.ok_or(Failure::Dispatch)?,
+                |value| prepare(Some(value)),
+                install,
+            ),
+            Query::RunQueue | Query::ContextSwitches | Query::GarbageCollection | Query::Io => {
+                install(prepare(None)?)
+            }
         }?;
         Ok(RunningSelectedProcessBifSettlement::Continue)
     }

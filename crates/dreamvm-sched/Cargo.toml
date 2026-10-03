@@ -162,6 +162,10 @@ dreamvm-nif = { path = "../dreamvm-nif", optional = true }
 core_affinity = { version = "0.8.3", optional = true }
 rustix = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# Safe user-mode thread CPU sampling for VM slot accounting.
+nix = { version = "=0.31.3", default-features = false, features = ["resource"] }
+
 [dev-dependencies]
 inventory = { workspace = true }
 rustler = { path = "../dreamvm-rustler-shim" }

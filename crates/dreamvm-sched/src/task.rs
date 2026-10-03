@@ -2965,6 +2965,9 @@ pub struct Task<P: SchedulingPolicy> {
     /// counter. Mutated exclusively by `Dispatcher::run()` during a slot.
     pub interp: ProcessImpl<P>,
 
+    /// User CPU sampled on this exact scheduler thread when its slot opens.
+    pub(crate) slot_user_cpu_start_us: Option<u64>,
+
     /// The loaded module this task executes against.
     ///
     /// Tasks from the same code generation share this immutable value. Loading
@@ -3069,6 +3072,7 @@ impl<P: SchedulingPolicy> Task<P> {
         Self {
             pid,
             interp,
+            slot_user_cpu_start_us: None,
             module,
             profile_runnable: false,
             pending_schedule_in: None,
@@ -3099,6 +3103,7 @@ impl<P: SchedulingPolicy> Task<P> {
             interp,
             module,
             profile_runnable,
+            slot_user_cpu_start_us,
             pending_schedule_in,
             pending_post_dispatch_gc,
             on_load_destination,
@@ -3118,6 +3123,7 @@ impl<P: SchedulingPolicy> Task<P> {
         let _: &Pid = pid;
         let _: &Arc<ActivatedExecutionModule> = module;
         let _: &bool = profile_runnable;
+        let _: &Option<u64> = slot_user_cpu_start_us;
         let _: &Option<dreamvm_process::DirectoryGeneration> = pending_schedule_in;
         // The GC continuation retains only owned values and scalar phase metadata.
         let _: &Option<crate::run_loop::GcRetrySeat> = pending_post_dispatch_gc;

@@ -660,6 +660,10 @@ pub enum SelectedStatisticsQuery {
     Reductions,
     /// Completed reductions plus the exact caller's current slot work.
     ExactReductions,
+    /// Actual user CPU milliseconds, including current caller slot work.
+    Runtime,
+    /// Actual scheduling context switches, followed by zero as OTP specifies.
+    ContextSwitches,
     /// Queued processes in the normal scheduler lanes, excluding executing work.
     RunQueue,
     /// Completed collections and reclaimed process-heap words.

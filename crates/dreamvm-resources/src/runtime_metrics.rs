@@ -4,7 +4,7 @@
 //! VMs do not share totals, epochs, or destructive since-last-call baselines.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 #[derive(Debug, Default)]
@@ -12,6 +12,7 @@ struct LastCalls {
     wall_clock_ms: u64,
     reductions: u64,
     exact_reductions: u64,
+    runtime_ms: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -19,6 +20,7 @@ enum Observation {
     WallClock,
     Reductions,
     ExactReductions(u64),
+    Runtime(u64),
 }
 
 /// VM-lifetime runtime statistics.
@@ -26,6 +28,9 @@ enum Observation {
 pub struct RuntimeMetrics {
     started_at: Instant,
     reductions: AtomicU64,
+    user_cpu_us: AtomicU64,
+    user_cpu_available: AtomicBool,
+    context_switches: AtomicU64,
     last: Mutex<LastCalls>,
 }
 
@@ -35,6 +40,9 @@ impl RuntimeMetrics {
         Self {
             started_at: Instant::now(),
             reductions: AtomicU64::new(0),
+            user_cpu_us: AtomicU64::new(0),
+            user_cpu_available: AtomicBool::new(true),
+            context_switches: AtomicU64::new(0),
             last: Mutex::new(LastCalls::default()),
         }
     }
@@ -45,6 +53,47 @@ impl RuntimeMetrics {
         if reductions != 0 {
             self.reductions.fetch_add(reductions, Ordering::Relaxed);
         }
+    }
+
+    /// Fold actual user-mode CPU spent by one completed VM scheduling slot.
+    pub fn add_user_cpu_us(&self, elapsed_us: u64) {
+        self.user_cpu_us.fetch_add(elapsed_us, Ordering::Relaxed);
+    }
+
+    /// Mark user CPU unavailable when the host cannot supply a thread sample.
+    pub fn mark_user_cpu_unavailable(&self) {
+        self.user_cpu_available.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether all completed slots have supplied user CPU samples.
+    #[must_use]
+    pub fn user_cpu_available(&self) -> bool {
+        self.user_cpu_available.load(Ordering::Relaxed)
+    }
+
+    /// Count one actual opened scheduling slot.
+    pub fn add_context_switch(&self) {
+        self.context_switches.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Actual opened scheduling slots across this VM's scheduler homes.
+    #[must_use]
+    pub fn context_switches(&self) -> u64 {
+        self.context_switches.load(Ordering::Relaxed)
+    }
+
+    /// Prepare CPU milliseconds including current caller work, then commit its baseline.
+    ///
+    /// # Errors
+    ///
+    /// Returns either callback's error without committing the runtime baseline.
+    pub fn observe_runtime<C, T, E>(
+        &self,
+        in_flight_us: u64,
+        prepare: impl FnMut((u64, u64)) -> Result<C, E>,
+        install: impl FnOnce(C) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.observe(Observation::Runtime(in_flight_us), prepare, install)
     }
 
     /// Reductions folded into the VM total at completed accounting boundaries.
@@ -141,6 +190,13 @@ impl RuntimeMetrics {
                         self.started_at.elapsed().as_millis() as u64,
                     ),
                     Observation::Reductions => (last.reductions, self.reductions_total()),
+                    Observation::Runtime(in_flight) => (
+                        last.runtime_ms,
+                        self.user_cpu_us
+                            .load(Ordering::Relaxed)
+                            .saturating_add(in_flight)
+                            / 1_000,
+                    ),
                     Observation::ExactReductions(in_flight) => (
                         last.exact_reductions,
                         self.reductions_total().saturating_add(in_flight),
@@ -153,6 +209,7 @@ impl RuntimeMetrics {
                 Observation::WallClock => &mut last.wall_clock_ms,
                 Observation::Reductions => &mut last.reductions,
                 Observation::ExactReductions(_) => &mut last.exact_reductions,
+                Observation::Runtime(_) => &mut last.runtime_ms,
             };
             if *current != baseline {
                 // Destroy the abandoned preparation outside the owner lock.

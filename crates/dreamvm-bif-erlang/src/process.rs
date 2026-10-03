@@ -384,7 +384,11 @@ fn bif_system_info_selected<'call>(
 /// include work folded at completed scheduling boundaries. Exact reductions
 /// also include the caller's current slot work, with an independent baseline.
 /// `statistics(run_queue)` observes queued normal-scheduler work.
-/// The current VM's existing accounting owners supply both observations.
+/// `statistics(context_switches)` returns `{OpenedProcessSlots, 0}`.
+/// `statistics(runtime)` reports user CPU milliseconds attributed to BEAM
+/// execution slots. Dirty workers and work outside those slots are currently
+/// omitted. Hosts without user-mode thread sampling raise `notsup`.
+/// The current VM's accounting owners supply these observations.
 /// Terminal, file, and modern socket NIF traffic bypasses port accounting,
 /// matching OTP 29's `io.c` and `erl_bif_info.c::statistics_1`.
 #[bif(
@@ -412,10 +416,10 @@ fn bif_statistics_selected<'call>(
             "reductions" => Query::Reductions,
             "exact_reductions" => Query::ExactReductions,
             "run_queue" => Query::RunQueue,
+            "runtime" => Query::Runtime,
+            "context_switches" => Query::ContextSwitches,
             // These valid queries still require their selected owner joins.
-            "runtime"
-            | "context_switches"
-            | "run_queue_lengths"
+            "run_queue_lengths"
             | "run_queue_lengths_all"
             | "active_tasks"
             | "active_tasks_all"

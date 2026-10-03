@@ -71,6 +71,21 @@ const HALT_DRAIN_SLOT_BUDGET: u32 = 100_000;
 
 const SELECTED_NATIVE_APPLY_RETRY_DELAY_MS: u64 = 1;
 
+/// Return user-mode CPU for the current scheduler thread, never wall/system time.
+pub(crate) fn thread_user_cpu_us() -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+    {
+        use nix::sys::time::TimeValLike;
+        let usage =
+            nix::sys::resource::getrusage(nix::sys::resource::UsageWho::RUSAGE_THREAD).ok()?;
+        u64::try_from(usage.user_time().num_microseconds()).ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
+    {
+        None
+    }
+}
+
 /// One scheduler drive's exact reduction-accounting phase.
 ///
 /// A resident may finish before dispatch starts, or a selected service may
@@ -3947,7 +3962,12 @@ impl Scheduler {
                         if let Some(spent) =
                             reduction_accounting.take_spent(task.interp.fcalls)
                         {
-                            slot.env.vm_registries.runtime_metrics.add_reductions(spent);
+                            let metrics = &slot.env.vm_registries.runtime_metrics;
+                            metrics.add_reductions(spent);
+                            match (task.slot_user_cpu_start_us.take(), thread_user_cpu_us()) {
+                                (Some(start), Some(end)) => metrics.add_user_cpu_us(end.saturating_sub(start)),
+                                _ => metrics.mark_user_cpu_unavailable(),
+                            }
                             let process = active_kernel.process_mut();
                             process.reductions = process.reductions.saturating_add(spent);
                         }
@@ -4277,6 +4297,11 @@ impl Scheduler {
             // Reset reduction budget for this slot.
             task.interp.fcalls = LatencyPolicy::SLOT_BUDGET;
             reduction_accounting.open();
+            task.slot_user_cpu_start_us = thread_user_cpu_us();
+            if task.slot_user_cpu_start_us.is_none() {
+                slot.env.vm_registries.runtime_metrics.mark_user_cpu_unavailable();
+            }
+            slot.env.vm_registries.runtime_metrics.add_context_switch();
 
             // Admission of the in edge gates the body, even when the tracer
             // destination needs a later capacity retry. A published exact

@@ -513,8 +513,8 @@ Independent or recreated VMs receive independent instances:
 - `os_monitor`: CPU baseline generations, service start flags, and
   memsup/disksup configuration;
 - `io_accounting`: monotone host-I/O byte counts;
-- `runtime_metrics`: reductions, VM epoch, and destructive statistics
-  baselines;
+- `runtime_metrics`: reductions, VM epoch, attributed user CPU, opened process
+  slots, and independent destructive statistics baselines;
 - `blocking_pool`: configured DREAM blocking-pool ceiling, active offload
   count, bounded per-VM Tokio admission, and the bounded standard-worker
   fallback for drives without Tokio;
