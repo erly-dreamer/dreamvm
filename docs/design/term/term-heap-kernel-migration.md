@@ -1456,9 +1456,9 @@ does not resend or reinvoke, and cancellation or owner exit publishes nothing.
 The selected BEAM send boundary follows the same ownership rule for `Send` and
 `erlang:send/2,3`: authored targets, payload and return roles, ordinary trace,
 and sequential trace are admitted once and retained through destination
-settlement. The default mailbox callback, owning result event, and legacy send
-staging remain outside this selected cut and keep the all-profile deletion gate
-open.
+settlement. The ordinary runtime uses these same selected protocols. The old
+mailbox callback, owning result event, and legacy send-staging authority are
+deleted; integrated terminal validation remains required before acceptance.
 
 `YieldingBifContinuation` and `DeferredMessageBuilder` remain process-owned,
 non-`Send` resident state, but their root contracts differ. A selected yielding
