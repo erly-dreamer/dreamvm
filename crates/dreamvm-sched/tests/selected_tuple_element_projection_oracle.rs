@@ -7,8 +7,9 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
-use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Term};
+use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
+use erly_etf::Term;
 
 const FIXTURE: &str = "jit_ytuple";
 const DRIVE_BUDGET: usize = 100_000;
@@ -31,17 +32,15 @@ fn decode_small(value: OwnedTerm) -> i64 {
     let mut visitor = SmallVisitor::default();
     value
         .visit_consuming(&mut visitor)
-        .expect("selected tuple fixture returns one small integer");
+        .unwrap_or_else(|_| panic!("selected tuple fixture returns one small integer"));
     visitor.0.expect("selected tuple fixture visited one value")
 }
 
 fn list(values: impl IntoIterator<Item = Term>) -> Term {
-    let mut values = values.into_iter().collect::<Vec<_>>();
-    let mut tail = Term::nil();
-    while let Some(value) = values.pop() {
-        tail = Term::cons(value, tail);
+    Term::List {
+        elements: values.into_iter().collect(),
+        tail: Box::new(Term::Nil),
     }
-    tail
 }
 
 struct Scenario {
@@ -67,12 +66,13 @@ impl Scenario {
             .atom_table()
             .intern(function)
             .expect("intern tuple fixture function");
+        let prepared = self
+            .scheduler
+            .prepare_selected_direct_entry(function, &[argument])
+            .expect("prepare tuple operand under this VM");
         let entry = self.scheduler.spawn_activated_module(
             Arc::clone(&self.owner),
-            EntryPoint {
-                function,
-                args: vec![argument],
-            },
+            prepared,
             SpawnOpts::default(),
         );
 
@@ -98,7 +98,10 @@ impl Scenario {
 }
 
 fn tuple(value: i64) -> Term {
-    Term::tuple2(Term::int(value), Term::int(0))
+    Term::Tuple(vec![
+        Term::Integer(i32::try_from(value).expect("fixture small value")),
+        Term::SmallInteger(0),
+    ])
 }
 
 fn firstsum_input() -> Term {
@@ -106,7 +109,7 @@ fn firstsum_input() -> Term {
 }
 
 fn keywalk_input() -> Term {
-    list([tuple(2), Term::int(7), tuple(3)])
+    list([tuple(2), Term::SmallInteger(7), tuple(3)])
 }
 
 fn run_pinned_otp() -> Option<String> {

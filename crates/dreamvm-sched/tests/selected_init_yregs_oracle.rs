@@ -31,7 +31,7 @@ fn decode_small(value: OwnedTerm) -> i64 {
     let mut visitor = SmallVisitor::default();
     value
         .visit_consuming(&mut visitor)
-        .expect("selected init_yregs fixture returns one small integer");
+        .unwrap_or_else(|_| panic!("selected init_yregs fixture returns one small integer"));
     visitor
         .0
         .expect("selected init_yregs fixture visited one value")
