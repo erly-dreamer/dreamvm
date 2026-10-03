@@ -53,7 +53,8 @@ use dreamvm_ir::{
 };
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term, VmIdentityDomain};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, VmIdentityDomain};
+use erly_etf::Term;
 use erly_symbols::Atom;
 
 const SCHED_P: usize = 0;
@@ -240,7 +241,7 @@ fn run_probe(
         module,
         EntryPoint {
             function: func,
-            args: vec![Term::pid(target), key],
+            args: vec![Term::Pid(target.to_erly()), key],
         },
         SpawnOpts::default(),
     );
@@ -257,7 +258,7 @@ fn run_probe(
         if let RunResult::Exited(pid, _, value) = scheds[SCHED_P].run_one()
             && pid == p
         {
-            return value;
+            return dreamvm_etf::owned_to_etf(value).expect("project process-info reply");
         }
         for sched in scheds.iter_mut().skip(1) {
             let _ = sched.run_one();
@@ -267,11 +268,11 @@ fn run_probe(
 }
 
 fn atom_term(s: &str) -> Term {
-    Term::atom(Atom::from_utf8(s.as_bytes()).expect("ascii atom"))
+    Term::Atom(Atom::from_utf8(s.as_bytes()).expect("ascii atom"))
 }
 
 fn is_atom_named(t: &Term, name: &str) -> bool {
-    matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == name)
+    matches!(t, Term::Atom(a) if a.as_str() == name)
 }
 
 /// A reply drained from the scheduler inbox must be polled in that same
@@ -289,7 +290,7 @@ fn sibling_reply_resumes_the_requester_in_the_same_slot() {
         module,
         EntryPoint {
             function,
-            args: vec![Term::pid(q), atom_term("registered_name")],
+            args: vec![Term::Pid(q.to_erly()), atom_term("registered_name")],
         },
         SpawnOpts::default(),
     );
@@ -312,7 +313,10 @@ fn sibling_reply_resumes_the_requester_in_the_same_slot() {
 
     match scheds[SCHED_P].run_one() {
         RunResult::Exited(pid, _, value) if pid == p => {
-            assert!(matches!(value.view(), ReprView::Nil));
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(value).expect("project same-slot reply"),
+                Term::Nil
+            );
         }
         other => panic!(
             "the first requester slot after the reply must drain and resume the trap, got {other:?}"
@@ -333,8 +337,8 @@ fn process_info_status_of_sibling_returns_waiting() {
 
     // `{status, waiting}` -- the parked receiver's scheduling state, NOT a
     // transient `running` (the request-for-other correction) and NOT `undefined`.
-    match result.view() {
-        ReprView::Tuple(t) if t.len() == 2 => {
+    match &result {
+        Term::Tuple(t) if t.len() == 2 => {
             assert!(
                 is_atom_named(&t[0], "status"),
                 "key must be `status`, got {:?}",
@@ -366,18 +370,21 @@ fn process_info_current_function_of_sibling_resolves() {
         atom_term("current_function"),
     );
 
-    match result.view() {
-        ReprView::Tuple(t) if t.len() == 2 => {
+    match &result {
+        Term::Tuple(t) if t.len() == 2 => {
             assert!(is_atom_named(&t[0], "current_function"));
-            match t[1].view() {
+            match &t[1] {
                 // {Mod, loop, 0} -- the receiver's running function.
-                ReprView::Tuple(mfa) if mfa.len() == 3 => {
+                Term::Tuple(mfa) if mfa.len() == 3 => {
                     assert!(
                         is_atom_named(&mfa[1], "loop"),
                         "fn must be `loop`, got {:?}",
                         mfa[1]
                     );
-                    assert!(matches!(mfa[2].view(), ReprView::Int(0)), "arity 0");
+                    assert!(
+                        matches!(&mfa[2], Term::SmallInteger(0) | Term::Integer(0)),
+                        "arity 0"
+                    );
                 }
                 other => panic!("expected {{Mod, loop, 0}}, got {other:?} (pre-5f: undefined)"),
             }
@@ -401,11 +408,11 @@ fn process_info_message_queue_len_of_sibling_resolves() {
         atom_term("message_queue_len"),
     );
 
-    match result.view() {
-        ReprView::Tuple(t) if t.len() == 2 => {
+    match &result {
+        Term::Tuple(t) if t.len() == 2 => {
             assert!(is_atom_named(&t[0], "message_queue_len"));
             assert!(
-                matches!(t[1].view(), ReprView::Int(0)),
+                matches!(&t[1], Term::SmallInteger(0) | Term::Integer(0)),
                 "empty mailbox -> 0, got {:?} (pre-5f: undefined)",
                 t[1]
             );
@@ -422,28 +429,20 @@ fn process_info_list_form_of_sibling_resolves() {
     let (mut scheds, placement) = two_scheds();
     let q = spawn_target_q(&mut scheds, &placement);
 
-    let key_list = Term::cons(
-        atom_term("status"),
-        Term::cons(
+    let key_list = Term::List {
+        elements: vec![
+            atom_term("status"),
             atom_term("current_function"),
-            Term::cons(atom_term("message_queue_len"), Term::nil()),
-        ),
-    );
+            atom_term("message_queue_len"),
+        ],
+        tail: Box::new(Term::Nil),
+    };
     let result = run_probe(&mut scheds, &placement, "list", &q, key_list);
 
-    // Decompose the proper list.
-    let mut entries = Vec::new();
-    let mut cur = result.clone();
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(h, t) => {
-                entries.push(h.clone());
-                cur = t.clone();
-            }
-            other => panic!("expected proper list, got {other:?}"),
-        }
-    }
+    let entries = match &result {
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements,
+        other => panic!("expected proper list, got {other:?}"),
+    };
     assert_eq!(
         entries.len(),
         3,
@@ -451,26 +450,26 @@ fn process_info_list_form_of_sibling_resolves() {
     );
 
     // entry 0: {status, waiting}
-    match entries[0].view() {
-        ReprView::Tuple(t) if t.len() == 2 => {
+    match &entries[0] {
+        Term::Tuple(t) if t.len() == 2 => {
             assert!(is_atom_named(&t[0], "status"));
             assert!(is_atom_named(&t[1], "waiting"), "status: {:?}", t[1]);
         }
         other => panic!("entry 0 must be {{status, waiting}}, got {other:?}"),
     }
     // entry 1: {current_function, {Mod, loop, 0}}
-    match entries[1].view() {
-        ReprView::Tuple(t) if t.len() == 2 => {
+    match &entries[1] {
+        Term::Tuple(t) if t.len() == 2 => {
             assert!(is_atom_named(&t[0], "current_function"));
-            assert!(matches!(t[1].view(), ReprView::Tuple(m) if m.len() == 3));
+            assert!(matches!(&t[1], Term::Tuple(m) if m.len() == 3));
         }
         other => panic!("entry 1 must be {{current_function, MFA}}, got {other:?}"),
     }
     // entry 2: {message_queue_len, 0}
-    match entries[2].view() {
-        ReprView::Tuple(t) if t.len() == 2 => {
+    match &entries[2] {
+        Term::Tuple(t) if t.len() == 2 => {
             assert!(is_atom_named(&t[0], "message_queue_len"));
-            assert!(matches!(t[1].view(), ReprView::Int(0)));
+            assert!(matches!(&t[1], Term::SmallInteger(0) | Term::Integer(0)));
         }
         other => panic!("entry 2 must be {{message_queue_len, 0}}, got {other:?}"),
     }
@@ -484,14 +483,10 @@ fn process_info_links_of_sibling_resolves() {
     let q = spawn_target_q(&mut scheds, &placement);
 
     let result = run_probe(&mut scheds, &placement, "links", &q, atom_term("links"));
-    match result.view() {
-        ReprView::Tuple(t) if t.len() == 2 => {
+    match &result {
+        Term::Tuple(t) if t.len() == 2 => {
             assert!(is_atom_named(&t[0], "links"));
-            assert!(
-                matches!(t[1].view(), ReprView::Nil),
-                "no links -> [], got {:?}",
-                t[1]
-            );
+            assert!(matches!(&t[1], Term::Nil), "no links -> [], got {:?}", t[1]);
         }
         other => panic!("expected {{links, []}}, got {other:?} (pre-5f: undefined)"),
     }
@@ -514,7 +509,7 @@ fn process_info_registered_name_of_unregistered_sibling_is_bare_nil() {
         atom_term("registered_name"),
     );
     assert!(
-        matches!(result.view(), ReprView::Nil),
+        matches!(&result, Term::Nil),
         "unregistered registered_name is bare [], got {result:?} (pre-5f: undefined)"
     );
 }
@@ -557,8 +552,8 @@ fn process_info_of_sibling_resolves_at_n4() {
 
     // status (layer-6, owner-resolved while parked).
     let status = run_probe(&mut scheds, &placement, "n4status", &q, atom_term("status"));
-    match status.view() {
-        ReprView::Tuple(t) if t.len() == 2 => {
+    match &status {
+        Term::Tuple(t) if t.len() == 2 => {
             assert!(is_atom_named(&t[0], "status"));
             assert!(is_atom_named(&t[1], "waiting"), "status: {:?}", t[1]);
         }
@@ -573,10 +568,10 @@ fn process_info_of_sibling_resolves_at_n4() {
         &q,
         atom_term("current_function"),
     );
-    match curfun.view() {
-        ReprView::Tuple(t) if t.len() == 2 => {
+    match &curfun {
+        Term::Tuple(t) if t.len() == 2 => {
             assert!(is_atom_named(&t[0], "current_function"));
-            assert!(matches!(t[1].view(), ReprView::Tuple(m) if m.len() == 3));
+            assert!(matches!(&t[1], Term::Tuple(m) if m.len() == 3));
         }
         other => panic!("N=4 expected {{current_function, MFA}}, got {other:?}"),
     }

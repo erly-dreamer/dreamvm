@@ -52,7 +52,7 @@ fn decode_atom(value: OwnedTerm) -> String {
     let mut visitor = AtomVisitor::default();
     value
         .visit_consuming(&mut visitor)
-        .expect("selected removed-MFA result is one atom");
+        .unwrap_or_else(|_| panic!("selected removed-MFA result is one atom"));
     visitor.0.expect("selected result atom")
 }
 
