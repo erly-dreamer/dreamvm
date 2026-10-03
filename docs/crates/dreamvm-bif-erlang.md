@@ -42,6 +42,14 @@ result root. Tuple and flat-map chunks reuse the complete destination term
 builder, with no owning-Term callback or second node inventory. OTP
 `erts/emulator/beam/dist.c::nodes` owns the selection and option semantics.
 
+The pinned `erlang.beam` and `erts_internal.beam` wrappers own
+`check_process_code/{2,3}` option parsing and peer request/reply orchestration.
+The selected `request_system_task` provider publishes the code-check request;
+the scheduler scans the target's saved execution owners and retires reply roots.
+There is no native `erts_internal:check_process_code/3` constant-result provider
+shadowing the wrapper. OTP `erts/preloaded/src/erts_internal.erl` defines this
+peer protocol; its native self-check `/1` remains a separate boundary.
+
 The selected `processes/0` producer reads a fallible identity-only snapshot from
 its exact VM's canonical live set and builds the result directly in the caller
 heap. The list includes sibling-owned processes and has unspecified order.

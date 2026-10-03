@@ -1280,46 +1280,9 @@ pub fn bif_erts_internal_get_creation_selected<'call>(
 // Pinned erlang.beam owns prepare_loading/2's public wrapper. The lexical
 // loader capability producer is registered in stdlib.rs.
 
-// ---------------------------------------------------------------------------
-// erts_internal:check_process_code/3
-// ---------------------------------------------------------------------------
-
-/// `erts_internal:check_process_code(Pid, Module, OptionList) -> boolean() | aborted`.
-///
-/// Returns `true` if `Pid` has any stack frame in `Module` that belongs to
-/// "old code" (a previous version of the module that was reloaded and not yet
-/// purged), `false` otherwise.
-///
-/// The scheduler-aware answer (does `Pid` hold a live frame in the old instance of
-/// `Module`?) is computed by the interpreter-layer intercept
-/// `try_intercept_check_process_code` over the two-version code model and
-/// `scan_process_code`, because the scan needs the target's
-/// layer-7 `call_stack` -- unreachable from a pure `#[bif]` body, which has no
-/// process handle. The intercept fires for `erlang:check_process_code/{2,3}`
-/// (the surface `release_handler` and user code call) before this BIF is
-/// reached.
-///
-/// This BIF body is the fallback for a direct `erts_internal:check_process_code`
-/// call that bypasses the intercept (no process handle in hand): it returns
-/// `false` (the no-reference answer). It is NOT the relup path. OTP source:
-/// `erts/preloaded/src/erts_internal.erl:311` (`check_process_code/3`);
-/// `erts/emulator/beam/beam_bif_load.c::erts_check_process_code`.
-
-#[dreamvm_bif_macro::bif(
-    module = "erts_internal",
-    name = "check_process_code",
-    arity = 3,
-    cost = 1
-)]
-pub fn bif_erts_internal_check_process_code_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    match call.return_atom(args, Atom::known("false")) {
-        Ok(outcome) => outcome,
-        Err(rejection) => selected_scalar_install_failure(call, rejection),
-    }
-}
+// The pinned erts_internal.beam owns check_process_code/3 option parsing and
+// peer request_system_task/3 orchestration. Registering a native /3 provider
+// would shadow that wrapper before its selected system task is published.
 
 /// `erts_internal:check_process_code/1(Module)` -- the self-check form
 /// used by `erlang.erl::check_process_code/2` after a same-pid optimisation.

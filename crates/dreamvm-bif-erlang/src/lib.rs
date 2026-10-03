@@ -344,7 +344,6 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         erts_internal::bif_erts_internal_cmp_term_selected_shim as *const (),
         erts_internal::bif_erts_internal_erase_persistent_terms_selected_shim as *const (),
         erts_internal::bif_erts_internal_no_aux_work_threads_selected_shim as *const (),
-        erts_internal::bif_erts_internal_check_process_code_selected_shim as *const (),
         erts_internal::bif_erts_internal_check_process_code_self_selected_shim as *const (),
         erts_internal::bif_erts_internal_gather_alloc_histograms_selected_shim as *const (),
         erts_internal::bif_erts_internal_gather_carrier_info_selected_shim as *const (),
