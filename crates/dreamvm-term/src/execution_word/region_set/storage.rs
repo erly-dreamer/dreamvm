@@ -12140,8 +12140,18 @@ impl RegionSetTermRef<'_> {
     pub fn prepare_binary_match_source(
         &self,
     ) -> Result<Option<PreparedResidentBinaryMatchSource>, RegionSetTermProjectionRejection> {
-        let source = LiveB5Source::open(self.owner)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if self.source.is_none() {
+            let source = LiveB5Source::open(self.owner)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            return self.prepare_binary_match_source_in_source(&source);
+        }
+        self.with_published_source(|source| self.prepare_binary_match_source_in_source(source))
+    }
+
+    fn prepare_binary_match_source_in_source(
+        &self,
+        source: &LiveB5Source<'_>,
+    ) -> Result<Option<PreparedResidentBinaryMatchSource>, RegionSetTermProjectionRejection> {
         let mut source_word = self.word;
         let mut cursor = None;
         if let DecodedExecutionWord::External(reference) = source_word
@@ -12155,11 +12165,11 @@ impl RegionSetTermRef<'_> {
                 .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             let qualified = self
                 .owner
-                .descriptor_reference(one_based_slot)
+                .descriptor_reference_in_source(one_based_slot, Some(source))
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             let ResidentDescriptorView::MatchContext(context) = self
                 .owner
-                .project_descriptor(qualified)
+                .project_descriptor_in_source(qualified, Some(source))
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
             else {
                 return Ok(None);
@@ -12213,7 +12223,7 @@ impl RegionSetTermRef<'_> {
                     .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                 let qualified = self
                     .owner
-                    .descriptor_reference(one_based_slot)
+                    .descriptor_reference_in_source(one_based_slot, Some(source))
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                 if qualified.generation != lease.slot_generation
                     || qualified.kind != DescriptorRecordKind::ResidentBinaryLease
@@ -12222,7 +12232,7 @@ impl RegionSetTermRef<'_> {
                 }
                 let ResidentDescriptorView::BinaryLease(descriptor) = self
                     .owner
-                    .project_descriptor(qualified)
+                    .project_descriptor_in_source(qualified, Some(source))
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
                 else {
                     return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
