@@ -3952,6 +3952,34 @@ impl PreparedResidentDeliveryRoute {
         })
     }
 
+    /// Bind one parsed selected trace change to this exact stable target route.
+    ///
+    /// The request retains its session and immutable tracer state through
+    /// queued ingress. No flag or registry effect is published by preparation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact request when signal storage refuses admission. Its
+    /// unique acknowledgement remains armed for caller retry or retirement.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err, reason = "refusal returns the complete move-only request")]
+    pub fn prepare_selected_trace_change(
+        self,
+        request: crate::SelectedTraceChangeRequest,
+    ) -> Result<PreparedResidentSignalDelivery, crate::SelectedTraceChangeRequest> {
+        let batch = match crate::inbox::PreparedResidentSignalBatch::try_identity_recover(
+            crate::Signal::SelectedTraceChange { request },
+        ) {
+            Ok(batch) => batch,
+            Err((_, crate::Signal::SelectedTraceChange { request })) => return Err(request),
+            Err(_) => unreachable!("trace preparation preserves its exact signal purpose"),
+        };
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
     /// Bind one ordered introspection request to this stable target route.
     #[doc(hidden)]
     #[allow(

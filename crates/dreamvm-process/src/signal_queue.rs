@@ -402,6 +402,13 @@ pub enum Signal {
         reply: crate::PreparedResidentSignalDelivery,
     },
 
+    /// Retain a parsed trace mutation for the exact target-owner service.
+    /// No resident word enters ingress; module tracer state remains owned.
+    SelectedTraceChange {
+        /// Move-only request and unique caller completion producer.
+        request: crate::SelectedTraceChangeRequest,
+    },
+
     /// A cross-process system task request from `erts_internal:request_system_task/3,4`.
     ///
     /// OTP uses this mechanism for GC, code-purge checks, and similar VM-level
@@ -706,6 +713,9 @@ impl Signal {
                 let _: &SystemTaskKind = kind;
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
+            Self::SelectedTraceChange { request } => {
+                let _: &crate::SelectedTraceChangeRequest = request;
+            }
             Self::GroupLeaderRequest { reply, .. }
             | Self::ProcessBooleanQuery { reply, query: _ }
             | Self::ResetSeqTrace { reply }
@@ -825,6 +835,7 @@ impl Signal {
             | Self::SetGroupLeader { .. }
             | Self::InternalSystemTask { .. }
             | Self::GroupLeaderRequest { .. }
+            | Self::SelectedTraceChange { .. }
             | Self::ProcessBooleanQuery { .. }
             | Self::ResetSeqTrace { .. }
             | Self::NativeInfoRequest { .. }
@@ -895,6 +906,7 @@ impl Signal {
             | Self::SetGroupLeader { .. }
             | Self::InternalSystemTask { .. }
             | Self::GroupLeaderRequest { .. }
+            | Self::SelectedTraceChange { .. }
             | Self::ProcessBooleanQuery { .. }
             | Self::ResetSeqTrace { .. }
             | Self::NativeInfoRequest { .. }

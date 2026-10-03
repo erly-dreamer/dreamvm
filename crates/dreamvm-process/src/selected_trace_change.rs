@@ -21,6 +21,7 @@ struct CompletionState {
 /// heap. The service must release the registry guard before retiring this
 /// holder or completing its acknowledgement.
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct SelectedTraceChangeRequest {
     /// Parsed operation and retained immutable module-tracer state.
     pub request: YieldingTrace4Request,
@@ -38,6 +39,15 @@ pub struct SelectedTraceChangeRequest {
 pub struct SelectedTraceChangeAck {
     state: Arc<Mutex<CompletionState>>,
     armed: bool,
+}
+
+impl std::fmt::Debug for SelectedTraceChangeAck {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SelectedTraceChangeAck")
+            .field("armed", &self.armed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SelectedTraceChangeAck {

@@ -7994,6 +7994,10 @@ enum StagedSignalKind {
         new_leader: dreamvm_term::Pid,
     },
 
+    SelectedTraceChange {
+        request: crate::SelectedTraceChangeRequest,
+    },
+
     GroupLeaderRequest {
         new_leader: dreamvm_term::Pid,
         reply: crate::PreparedResidentSignalDelivery,
@@ -8097,6 +8101,9 @@ impl StagedSignalKind {
                 let _: &ResidentSignalPublicationRecipe = recipe;
             }
 
+            Self::SelectedTraceChange { request } => {
+                let _: &crate::SelectedTraceChangeRequest = request;
+            }
             Self::GroupLeaderRequest { reply, .. }
             | Self::ProcessBooleanQuery { reply, query: _ }
             | Self::ResetSeqTrace { reply }
@@ -8199,6 +8206,9 @@ impl StagedSignal {
             StagedSignalKind::Resident(recipe) => ResidentStagedSignal::Recipe(recipe),
             StagedSignalKind::ResetSeqTrace { reply } => {
                 ResidentStagedSignal::Identity(Signal::ResetSeqTrace { reply })
+            }
+            StagedSignalKind::SelectedTraceChange { request } => {
+                ResidentStagedSignal::Identity(Signal::SelectedTraceChange { request })
             }
             StagedSignalKind::GroupLeaderRequest { new_leader, reply } => {
                 ResidentStagedSignal::Identity(Signal::GroupLeaderRequest { new_leader, reply })
@@ -8326,6 +8336,7 @@ impl StagedSignal {
                 StagedSignalKind::SetGroupLeader { new_leader }
             }
             Signal::ResetSeqTrace { reply } => StagedSignalKind::ResetSeqTrace { reply },
+            Signal::SelectedTraceChange { request } => StagedSignalKind::SelectedTraceChange { request },
             Signal::GroupLeaderRequest { new_leader, reply } => {
                 StagedSignalKind::GroupLeaderRequest { new_leader, reply }
             }
