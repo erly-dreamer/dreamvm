@@ -125,7 +125,9 @@ fn n_scheds(n: usize) -> (Vec<Scheduler>, Placement) {
     let placement: Placement = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
 
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let primary = Scheduler::new(AtomTable::default(), bifs);
     let resolver_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
@@ -139,6 +141,63 @@ fn n_scheds(n: usize) -> (Vec<Scheduler>, Placement) {
         }),
     );
     (set.into_schedulers(), placement)
+}
+
+fn enable_receive_trace(
+    scheds: &mut [Scheduler],
+    placement: &Placement,
+    target: &DreamPid,
+    tracer: &DreamPid,
+) -> erly_etf::Term {
+    let scheduler = &mut scheds[SCHED_0];
+    for name in ["otp/erlang", "otp/erts_internal"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse trace fixture");
+        let module = dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower trace fixture");
+        scheduler
+            .activate_portable_module(Arc::new(module))
+            .expect("activate trace fixture");
+    }
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("trace_events"))
+        .expect("parse trace caller");
+    let module = dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower trace caller");
+    let module = scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("activate trace caller");
+    let function = scheduler
+        .atom_table()
+        .intern("enable_receive_trace")
+        .expect("entry atom");
+    let entry = scheduler
+        .prepare_selected_direct_entry(
+            function,
+            &[
+                erly_etf::Term::Pid(target.to_erly()),
+                erly_etf::Term::Pid(tracer.to_erly()),
+            ],
+        )
+        .expect("qualify trace arguments");
+    let caller = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
+    placement.lock().unwrap().insert(
+        local_pid_key(&caller, scheduler.vm_identity_domain()),
+        SCHED_0,
+    );
+    for _ in 0..400 {
+        for scheduler in scheds.iter_mut() {
+            match scheduler.run_one() {
+                RunResult::Exited(pid, _, value) if pid == caller => {
+                    return dreamvm_etf::owned_to_etf(value).expect("project trace count");
+                }
+                RunResult::Exception(pid, error) => {
+                    panic!("trace caller or peer {pid:?} raised {error:?}")
+                }
+                _ => {}
+            }
+        }
+    }
+    panic!("trace caller did not return within 400 slots");
 }
 
 /// The core repro: tracing a process homed on a sibling must report one match.
@@ -167,23 +226,11 @@ fn tracing_a_sibling_owned_process_reports_one_match() {
     );
 
     let caller = spawn_parked_receiver(&mut scheds[SCHED_0], "caller");
-    let matched = scheds[SCHED_0].test_with_resident_ops(|resident_ops| {
-        dreamvm_bif_erlang::trace::bif_erlang_trace_3_inner(
-            &caller,
-            dreamvm_term::Term::pid(p.clone()),
-            dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("atom")),
-            dreamvm_term::Term::cons(
-                dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"receive").expect("atom")),
-                dreamvm_term::Term::nil(),
-            ),
-            resident_ops,
-        )
-        .expect("trace/3 must not raise for a live local pid")
-    });
+    let matched = enable_receive_trace(&mut scheds, &placement, &p, &caller);
 
     assert_eq!(
         matched,
-        dreamvm_term::Term::int(1),
+        erly_etf::Term::SmallInteger(1),
         "erlang:trace/3 must count a live sibling-owned process as one match, \
          the way OTP does; returning 0 claims the process does not exist"
     );
@@ -193,7 +240,7 @@ fn tracing_a_sibling_owned_process_reports_one_match() {
 /// match, so the fix cannot regress the single-scheduler answer.
 #[test]
 fn tracing_a_self_owned_process_still_reports_one_match() {
-    let (mut scheds, _placement) = n_scheds(1);
+    let (mut scheds, placement) = n_scheds(1);
 
     let p = spawn_parked_receiver(&mut scheds[SCHED_0], "self");
     assert!(
@@ -202,23 +249,11 @@ fn tracing_a_self_owned_process_still_reports_one_match() {
     );
 
     let caller = spawn_parked_receiver(&mut scheds[SCHED_0], "self_caller");
-    let matched = scheds[SCHED_0].test_with_resident_ops(|resident_ops| {
-        dreamvm_bif_erlang::trace::bif_erlang_trace_3_inner(
-            &caller,
-            dreamvm_term::Term::pid(p.clone()),
-            dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("atom")),
-            dreamvm_term::Term::cons(
-                dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"receive").expect("atom")),
-                dreamvm_term::Term::nil(),
-            ),
-            resident_ops,
-        )
-        .expect("trace/3 must not raise for a live local pid")
-    });
+    let matched = enable_receive_trace(&mut scheds, &placement, &p, &caller);
 
     assert_eq!(
         matched,
-        dreamvm_term::Term::int(1),
+        erly_etf::Term::SmallInteger(1),
         "the resident path must keep answering 1 at N=1"
     );
 
@@ -228,6 +263,6 @@ fn tracing_a_self_owned_process_still_reports_one_match() {
         .expect("P is resident");
     assert_ne!(
         flags, 0,
-        "the resident write must set the target's PCB trace flags immediately"
+        "the completed trace call must set the target's PCB trace flags"
     );
 }

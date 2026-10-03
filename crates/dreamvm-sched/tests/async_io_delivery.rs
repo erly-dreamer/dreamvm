@@ -16,6 +16,7 @@
 //! `PortTable` and asserts the previously-uncalled `drain_port_messages` now
 //! delivers `{Port, {data, _}}` into the owner mailbox.
 
+use erly_etf::Term;
 use std::sync::mpsc::channel;
 
 use dreamvm_atom_table::AtomTable;
@@ -28,7 +29,7 @@ use dreamvm_ir::{
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 use dreamvm_resources::socket_delivery::{ActiveMode, SocketKind, SocketMessage};
 use dreamvm_sched::{EntryPoint, Scheduler};
-use dreamvm_term::{AtomIndex, Pid, ReprOwned, ReprView, Term};
+use dreamvm_term::{AtomIndex, Pid};
 
 /// Build a "return a constant" module so the scheduler has a runnable process
 /// to slot (driving the per-slot async-IO drain).
@@ -166,26 +167,93 @@ fn admit_waiting_owner(sched: &mut Scheduler, trap_exit: bool) -> Pid {
     owner
 }
 
-fn byte_list_to_vec(term: &Term) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut cur = term.clone();
+// Socket handles are native resources, so project only the public payload
+// roles through ETF after validating the exact resource-shaped socket role.
+fn project_delivery(message: dreamvm_term::OwnedTerm) -> Term {
+    if let Ok(value) = dreamvm_etf::owned_to_etf(message.clone()) {
+        return value;
+    }
+    let root = dreamvm_term::OwnedTermRolePath::root();
+    let field = |index| root.tuple_field(index).expect("socket tuple field path");
+    let selected = message
+        .clone()
+        .select_same_backing_roles(vec![field(0), field(1)].into_boxed_slice())
+        .unwrap_or_else(|_| panic!("socket delivery must have tag and resource roles"));
+    let mut roles = selected.into_roles().into_iter();
+    let tag = dreamvm_etf::owned_to_etf(roles.next().expect("tag role")).expect("socket tag");
+    assert!(
+        roles
+            .next()
+            .expect("socket role")
+            .as_resource_ref()
+            .expect("qualified socket resource")
+            .is_some()
+    );
+    let has_payload = match &tag {
+        Term::Atom(atom) if matches!(atom.as_str(), "tcp" | "ssl") => true,
+        Term::Atom(atom)
+            if matches!(
+                atom.as_str(),
+                "tcp_closed" | "ssl_closed" | "tcp_passive" | "ssl_passive"
+            ) =>
+        {
+            false
+        }
+        other => panic!("unexpected socket delivery tag: {other:?}"),
+    };
+    let mut fields = vec![tag, Term::Nil];
+    match message.select_same_backing_roles(vec![field(2)].into_boxed_slice()) {
+        Ok(payload) => {
+            assert!(
+                has_payload,
+                "closed or passive notice must have exactly two fields"
+            );
+            let payload = payload.into_roles().pop().expect("payload role");
+            fields.push(dreamvm_etf::owned_to_etf(payload).expect("socket payload"));
+        }
+        Err(failure)
+            if !has_payload
+                && failure.rejection
+                    == dreamvm_term::OwnedTermRoleSelectionRejection::InvalidPath => {}
+        Err(failure) => panic!("socket payload projection failed: {:?}", failure.rejection),
+    }
+    Term::Tuple(fields)
+}
+
+fn take_messages(sched: &mut Scheduler, owner: &Pid) -> Vec<Term> {
+    let mut messages = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => return out,
-            ReprOwned::Cons(head, tail) => {
-                let ReprOwned::Int(byte) = head.into_repr_owned() else {
-                    panic!("payload element must be an integer byte");
-                };
+        match sched.test_take_mailbox_message(owner) {
+            Ok(Some(message)) => messages.push(project_delivery(message)),
+            Ok(None) => return messages,
+            Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            )) => {
                 assert!(
-                    (0..=255).contains(&byte),
-                    "payload byte out of range: {byte}"
+                    std::time::Instant::now() < deadline,
+                    "selected mailbox detach exceeded the delivery budget"
                 );
-                out.push(byte as u8);
-                cur = tail;
+                let _ = sched.run_one();
             }
-            other => panic!("payload must be a proper byte list, got {other:?}"),
+            Err(error) => panic!("selected mailbox detach failed: {error:?}"),
         }
     }
+}
+
+fn byte_list_to_vec(term: &Term) -> Vec<u8> {
+    let Term::List { elements, tail } = term else {
+        panic!("payload must be a byte list");
+    };
+    assert!(matches!(tail.as_ref(), Term::Nil));
+    elements
+        .iter()
+        .map(|item| match item {
+            Term::SmallInteger(byte) => *byte,
+            Term::Integer(byte) => u8::try_from(*byte).expect("payload byte range"),
+            other => panic!("payload element must be a byte: {other:?}"),
+        })
+        .collect()
 }
 
 #[test]
@@ -196,7 +264,7 @@ fn active_socket_data_delivered_as_tcp_tuple_and_wakes_owner() {
     let owner = admit_waiting_owner(&mut sched, false);
 
     // Register + arm an active:once socket owned by `owner`.
-    let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_a").expect("atom"));
+    let socket_term = dreamvm_resources::Resource::new_unregistered(()).as_resource_ref();
     let (tx, rx) = channel();
     let reg = sched.socket_delivery_registry();
     let id = reg
@@ -217,26 +285,21 @@ fn active_socket_data_delivered_as_tcp_tuple_and_wakes_owner() {
     );
     let _ = sched.run();
 
-    let (msg, status) = sched
-        .test_with_resident(&owner, |proc| {
-            (
-                proc.inbox
-                    .peek_all()
-                    .into_iter()
-                    .next()
-                    .expect("owner must receive {tcp, Socket, Data}"),
-                proc.status.clone(),
-            )
-        })
+    let status = sched
+        .test_with_resident(&owner, |process| process.status.clone())
         .expect("owner live");
-    match msg.view() {
-        ReprView::Tuple(elems) if elems.len() == 3 => {
+    let msg = take_messages(&mut sched, &owner)
+        .into_iter()
+        .next()
+        .expect("owner must receive TCP data");
+    match &msg {
+        Term::Tuple(elems) if elems.len() == 3 => {
             assert!(
-                matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "tcp"),
+                matches!(&elems[0], Term::Atom(a) if a.as_str() == "tcp"),
                 "element 0 must be the atom `tcp`"
             );
             assert!(
-                matches!(elems[2].view(), ReprView::Binary(b) if b == b"ping"),
+                matches!(&elems[2], Term::Binary(b) if b == b"ping"),
                 "element 2 must be the payload binary"
             );
         }
@@ -257,7 +320,7 @@ fn active_once_delivers_exactly_one_then_reverts_to_passive() {
 
     let owner = admit_waiting_owner(&mut sched, false);
 
-    let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_b").expect("atom"));
+    let socket_term = dreamvm_resources::Resource::new_unregistered(()).as_resource_ref();
     let (tx, rx) = channel();
     let reg = sched.socket_delivery_registry();
     let id = reg
@@ -295,7 +358,7 @@ fn active_multi_emits_passive_after_n_messages() {
 
     let owner = admit_waiting_owner(&mut sched, false);
 
-    let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_c").expect("atom"));
+    let socket_term = dreamvm_resources::Resource::new_unregistered(()).as_resource_ref();
     let (tx, rx) = channel();
     let reg = sched.socket_delivery_registry();
     let id = reg
@@ -317,9 +380,7 @@ fn active_multi_emits_passive_after_n_messages() {
     );
     let _ = sched.run();
 
-    let msgs = sched
-        .test_with_resident(&owner, |proc| proc.inbox.peek_all())
-        .expect("owner live");
+    let msgs = take_messages(&mut sched, &owner);
     // Two {tcp, S, Data} then one {tcp_passive, S}; the third data stays buffered.
     assert_eq!(
         msgs.len(),
@@ -327,8 +388,8 @@ fn active_multi_emits_passive_after_n_messages() {
         "active:2 delivers 2 data + 1 passive notice, got {msgs:?}"
     );
     assert!(
-        matches!(msgs[2].view(), ReprView::Tuple(e) if e.len() == 2
-            && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "tcp_passive")),
+        matches!(&msgs[2], Term::Tuple(e) if e.len() == 2
+            && matches!(&e[0], Term::Atom(a) if a.as_str() == "tcp_passive")),
         "third message must be {{tcp_passive, Socket}}, got {:?}",
         msgs[2]
     );
@@ -342,7 +403,7 @@ fn closed_delivered_as_tcp_closed_tuple() {
 
     let owner = admit_waiting_owner(&mut sched, false);
 
-    let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_d").expect("atom"));
+    let socket_term = dreamvm_resources::Resource::new_unregistered(()).as_resource_ref();
     let (tx, rx) = channel();
     let reg = sched.socket_delivery_registry();
     let id = reg
@@ -362,18 +423,13 @@ fn closed_delivered_as_tcp_closed_tuple() {
     );
     let _ = sched.run();
 
-    let msg = sched
-        .test_with_resident(&owner, |proc| {
-            proc.inbox
-                .peek_all()
-                .into_iter()
-                .next()
-                .expect("owner must receive {tcp_closed, Socket}")
-        })
-        .expect("owner live");
+    let msg = take_messages(&mut sched, &owner)
+        .into_iter()
+        .next()
+        .expect("owner must receive socket message");
     assert!(
-        matches!(msg.view(), ReprView::Tuple(e) if e.len() == 2
-            && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "tcp_closed")),
+        matches!(&msg, Term::Tuple(e) if e.len() == 2
+            && matches!(&e[0], Term::Atom(a) if a.as_str() == "tcp_closed")),
         "expected {{tcp_closed, Socket}}, got {msg:?}"
     );
 
@@ -386,7 +442,7 @@ fn ssl_socket_data_delivered_as_ssl_tuple() {
 
     let owner = admit_waiting_owner(&mut sched, false);
 
-    let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_e").expect("atom"));
+    let socket_term = dreamvm_resources::Resource::new_unregistered(()).as_resource_ref();
     let (tx, rx) = channel();
     let reg = sched.socket_delivery_registry();
     let id = reg
@@ -406,19 +462,14 @@ fn ssl_socket_data_delivered_as_ssl_tuple() {
     );
     let _ = sched.run();
 
-    let msg = sched
-        .test_with_resident(&owner, |proc| {
-            proc.inbox
-                .peek_all()
-                .into_iter()
-                .next()
-                .expect("owner must receive {ssl, Socket, Data}")
-        })
-        .expect("owner live");
+    let msg = take_messages(&mut sched, &owner)
+        .into_iter()
+        .next()
+        .expect("owner must receive socket message");
     assert!(
-        matches!(msg.view(), ReprView::Tuple(e) if e.len() == 3
-            && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ssl")
-            && matches!(e[2].view(), ReprView::Binary(b) if b == b"tls")),
+        matches!(&msg, Term::Tuple(e) if e.len() == 3
+            && matches!(&e[0], Term::Atom(a) if a.as_str() == "ssl")
+            && matches!(&e[2], Term::Binary(b) if b == b"tls")),
         "expected {{ssl, Socket, <<\"tls\">>}}, got {msg:?}"
     );
 
@@ -464,24 +515,17 @@ fn port_stdout_delivered_to_owner_mailbox() {
 
     pump_until_owner_mail(&mut sched, &owner);
 
-    let data_msg = sched
-        .test_with_resident(&owner, |proc| {
-            proc.inbox.peek_all().into_iter().find(|m| {
-                matches!(m.view(), ReprView::Tuple(e) if e.len() == 2
-                    && matches!(e[1].view(), ReprView::Tuple(inner) if inner.len() == 2
-                        && matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "data")))
-            })
-        })
-        .expect("owner live");
+    let data_msg = take_messages(&mut sched, &owner).into_iter().find(|m| {
+        matches!(&m, Term::Tuple(e) if e.len() == 2
+                    && matches!(&e[1], Term::Tuple(inner) if inner.len() == 2
+                        && matches!(&inner[0], Term::Atom(a) if a.as_str() == "data")))
+    });
     let data_msg = data_msg.expect("owner must receive a {Port, {data, _}} message");
-    if let ReprView::Tuple(e) = data_msg.view() {
-        assert!(
-            matches!(e[0].view(), ReprView::Port(_)),
-            "element 0 must be the Port"
-        );
-        if let ReprView::Tuple(inner) = e[1].view() {
+    if let Term::Tuple(e) = &data_msg {
+        assert!(matches!(&e[0], Term::Port(_)), "element 0 must be the Port");
+        if let Term::Tuple(inner) = &e[1] {
             assert!(
-                matches!(inner[1].view(), ReprView::Binary(b) if b == b"pong\n"),
+                matches!(&inner[1], Term::Binary(b) if b == b"pong\n"),
                 "data payload must be `pong\\n`"
             );
         }
@@ -534,37 +578,30 @@ fn port_line_mode_delivers_eol_wrapped_data() {
 
     pump_until_owner_mail(&mut sched, &owner);
 
-    let data_msg = sched
-        .test_with_resident(&owner, |proc| {
-            proc.inbox.peek_all().into_iter().find(|m| {
-                matches!(m.view(), ReprView::Tuple(e) if e.len() == 2
-                    && matches!(e[1].view(), ReprView::Tuple(inner) if inner.len() == 2
-                        && matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "data")))
-            })
-        })
-        .expect("owner live");
+    let data_msg = take_messages(&mut sched, &owner).into_iter().find(|m| {
+        matches!(&m, Term::Tuple(e) if e.len() == 2
+                    && matches!(&e[1], Term::Tuple(inner) if inner.len() == 2
+                        && matches!(&inner[0], Term::Atom(a) if a.as_str() == "data")))
+    });
     let data_msg = data_msg.expect("owner must receive a {Port, {data, _}} message");
     // Full shape must be {Port, {data, {eol, <<"hi">>}}}.
-    let ReprView::Tuple(e) = data_msg.view() else {
+    let Term::Tuple(e) = &data_msg else {
         panic!("outer must be a 2-tuple");
     };
-    assert!(
-        matches!(e[0].view(), ReprView::Port(_)),
-        "element 0 is the Port"
-    );
-    let ReprView::Tuple(inner) = e[1].view() else {
+    assert!(matches!(&e[0], Term::Port(_)), "element 0 is the Port");
+    let Term::Tuple(inner) = &e[1] else {
         panic!("inner must be {{data, _}}");
     };
-    let ReprView::Tuple(line) = inner[1].view() else {
+    let Term::Tuple(line) = &inner[1] else {
         panic!("line-mode payload must be a {{eol|noeol, Line}} 2-tuple, not bare data");
     };
     assert_eq!(line.len(), 2, "line payload must be a 2-tuple");
     assert!(
-        matches!(line[0].view(), ReprView::Atom(a) if a.atom().as_str() == "eol"),
+        matches!(&line[0], Term::Atom(a) if a.as_str() == "eol"),
         "complete line must be tagged `eol`"
     );
     assert!(
-        matches!(line[1].view(), ReprView::Binary(b) if b == b"hi"),
+        matches!(&line[1], Term::Binary(b) if b == b"hi"),
         "line payload must be the newline-stripped bytes `hi`"
     );
 
@@ -607,22 +644,15 @@ fn port_stdout_default_mode_delivered_as_byte_list() {
 
     pump_until_owner_mail(&mut sched, &owner);
 
-    let data_msg = sched
-        .test_with_resident(&owner, |proc| {
-            proc.inbox.peek_all().into_iter().find(|m| {
-                matches!(m.view(), ReprView::Tuple(e) if e.len() == 2
-                    && matches!(e[1].view(), ReprView::Tuple(inner) if inner.len() == 2
-                        && matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "data")))
-            })
-        })
-        .expect("owner live");
+    let data_msg = take_messages(&mut sched, &owner).into_iter().find(|m| {
+        matches!(&m, Term::Tuple(e) if e.len() == 2
+                    && matches!(&e[1], Term::Tuple(inner) if inner.len() == 2
+                        && matches!(&inner[0], Term::Atom(a) if a.as_str() == "data")))
+    });
     let data_msg = data_msg.expect("owner must receive a {Port, {data, _}} message");
-    if let ReprView::Tuple(e) = data_msg.view() {
-        assert!(
-            matches!(e[0].view(), ReprView::Port(_)),
-            "element 0 must be the Port"
-        );
-        if let ReprView::Tuple(inner) = e[1].view() {
+    if let Term::Tuple(e) = &data_msg {
+        assert!(matches!(&e[0], Term::Port(_)), "element 0 must be the Port");
+        if let Term::Tuple(inner) = &e[1] {
             assert_eq!(byte_list_to_vec(&inner[1]), b"pong\n");
         }
     }
@@ -685,23 +715,19 @@ fn natural_child_eof_delivers_exit_signal_to_trapping_owner() {
 
     pump_until_owner_mail(&mut sched, &owner);
 
-    let exit_msg = sched
-        .test_with_resident(&owner, |proc| {
-            proc.inbox.peek_all().into_iter().find(|m| {
-                matches!(m.view(), ReprView::Tuple(e) if e.len() == 3
-                    && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "EXIT"))
-            })
-        })
-        .expect("owner live");
+    let exit_msg = take_messages(&mut sched, &owner).into_iter().find(|m| {
+        matches!(&m, Term::Tuple(e) if e.len() == 3
+                    && matches!(&e[0], Term::Atom(a) if a.as_str() == "EXIT"))
+    });
     let exit_msg = exit_msg.expect("trapping owner must receive {'EXIT', Port, normal}");
-    if let ReprView::Tuple(e) = exit_msg.view() {
+    if let Term::Tuple(e) = &exit_msg {
         assert!(
-            matches!(e[1].view(), ReprView::Port(p) if p == &port),
+            matches!(&e[1], Term::Port(p) if p == &port.to_erly()),
             "element 1 must be the dying Port, got {:?}",
             e[1]
         );
         assert!(
-            matches!(e[2].view(), ReprView::Atom(a) if a.atom().as_str() == "normal"),
+            matches!(&e[2], Term::Atom(a) if a.as_str() == "normal"),
             "natural EOF exit reason must be `normal`, got {:?}",
             e[2]
         );
