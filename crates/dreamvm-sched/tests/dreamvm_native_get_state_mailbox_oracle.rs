@@ -14,12 +14,12 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 
 use dreamvm_bif_traits::{
-    BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall, NifCallTermDocument,
+    BifArgs, BifCostMetadata, BifCostModel, BifRegistration, BifVisibility, ExceptionSpec,
+    NativeCall, NifCallTermDocument,
 };
 use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_error::Class as ExceptionClass;
 
-use dreamvm_error::{BifCostMetadata, BifVisibility};
 use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 
@@ -182,7 +182,8 @@ fn assert_get_state_call_shape(
                     .atom(dest.function)
                     .is_some_and(|value| value.as_str() == "get_state")
                 && dest.arity == get_state_arity
-                && { { dest.bif_ref().is_none() && dest.process_bif_index().is_some() } }
+                && dest.bif_ref().is_none()
+                && dest.process_bif_index().is_some()
         })
         .count();
     assert_eq!(

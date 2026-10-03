@@ -18,7 +18,7 @@
 //! the process survives, exactly like C BEAM.
 //!
 //! These tests drive the real resident-store and scheduler signal path: a
-//! process is spawned, parked in a receive, then flooded through a scoped
+//! real BEAM process is spawned, parked in a receive, then flooded through a scoped
 //! process projection via `Process::push_signal` (the same process-local
 //! funnel every signal-producing BIF uses) and run through
 //! `Scheduler::run_one`. No mock.
@@ -33,75 +33,15 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{
-    DreamModule, FunctionIr, Instruction, Label, ModuleValue, Operand, PortableModuleAtomImage,
-    Register,
-};
 use dreamvm_process::{ProcessStatus, Signal, SpawnOpts};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
+use dreamvm_term::{OwnedTerm, Pid as DreamPid};
+use erly_etf::Term;
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
-
-/// Build a `DreamModule` that enters a receive, accepts any message, returns
-/// `ok`, and otherwise parks. Identical shape to the `signal_drain` harness.
-///
-/// ```text
-/// Label(1)  LoopRec { fail: Label(2), dst: X(0) }
-///           RemoveMessage
-///           Move { src: Atom(ok), dst: X(0) }
-///           Return
-/// Label(2)  Wait { start: Label(1) }
-/// ```
-fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
-    let canonical =
-        ["sigcap_recv", "run", "ok"].map(|name| name.parse::<Atom>().expect("canonical atom"));
-    let atom_image = PortableModuleAtomImage::new(canonical.to_vec()).expect("portable atom image");
-    let [module_atom, function_atom, ok_atom] = &canonical;
-    let mod_name = atom_image.locus_of(module_atom).expect("module locus");
-    let func_locus = atom_image.locus_of(function_atom).expect("function locus");
-    let ok_idx = atom_image.locus_of(ok_atom).expect("ok locus");
-
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::LoopRec {
-            fail: Label(2),
-            dst: Register::X(0),
-        },
-        Instruction::RemoveMessage,
-        Instruction::Move {
-            src: Operand::Literal(Box::new(ModuleValue::Atom(ok_idx))),
-            dst: Register::X(0),
-        },
-        Instruction::Return,
-        Instruction::Label { n: 2 },
-        Instruction::Wait { start: Label(1) },
-    ];
-
-    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
-    for (i, instr) in instructions.iter().enumerate() {
-        if let Instruction::Label { n } = instr {
-            label_offsets.insert(Label(*n), i);
-        }
-    }
-
-    let module = DreamModule::with_defaults(
-        atom_image,
-        mod_name,
-        vec![FunctionIr {
-            name: func_locus,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-
-    (module, atom_table.intern("run").expect("entry atom"))
-}
 
 /// A distinct `Pid` from the nonode@nohost node, for use as a signal sender.
 fn sender_pid(n: u32) -> dreamvm_term::Pid {
@@ -118,7 +58,15 @@ fn make_scheduler() -> Scheduler {
 /// Spawn a parked receive-any process and return its pid. After this call the
 /// process status is `Waiting` (it ran one slot, found no message, parked).
 fn spawn_parked(sched: &mut Scheduler) -> DreamPid {
-    let (module, func_idx) = receive_any_module(sched.atom_table());
+    let repr =
+        dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("signal_drain_sites"))
+            .expect("parse real parked receiver");
+    let module = dreamvm_ir::lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower real parked receiver");
+    let func_idx = sched
+        .atom_table()
+        .intern("receive_any")
+        .expect("entry atom");
     let module = sched
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("activate parked receiver module");
@@ -153,21 +101,21 @@ fn flood_link_signals(sched: &mut Scheduler, pid: &DreamPid, count: u32) {
 }
 
 /// Assert the result is a 2-tuple `{Atom, Int}` and return `(atom_name, int)`.
-fn expect_tagged_int(result: &Term) -> (String, i64) {
-    match result.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => {
-            let tag = match elems[0].view() {
-                ReprView::Atom(a) => a.atom().as_str().to_string(),
-                other => panic!("expected atom tag, got {other:?}"),
-            };
-            let n = match elems[1].view() {
-                ReprView::Int(n) => n,
-                other => panic!("expected int, got {other:?}"),
-            };
-            (tag, n)
-        }
-        other => panic!("expected 2-tuple result, got {other:?}"),
-    }
+fn expect_tagged_int(result: OwnedTerm) -> (String, i64) {
+    let result = dreamvm_etf::owned_to_etf(result).expect("project exact exit reason");
+    let Term::Tuple(elems) = &result else {
+        panic!("expected reason tuple: {result:?}")
+    };
+    assert_eq!(elems.len(), 2);
+    let Term::Atom(tag) = &elems[0] else {
+        panic!("expected atom tag")
+    };
+    let n = match &elems[1] {
+        Term::SmallInteger(n) => i64::from(*n),
+        Term::Integer(n) => i64::from(*n),
+        other => panic!("expected integer cap: {other:?}"),
+    };
+    (tag.as_str().to_owned(), n)
 }
 
 // ---------------------------------------------------------------------------
@@ -196,9 +144,7 @@ fn signal_queue_cap_breach_kills_with_typed_reason() {
 
     let slot = sched.run_one();
     match slot {
-        RunResult::Exited(ref p, dreamvm_process::ExitReason::Abnormal(ref reason), _)
-            if p == &pid =>
-        {
+        RunResult::Exited(ref p, SchedulerExitReason::Abnormal(reason), _) if p == &pid => {
             let (tag, n) = expect_tagged_int(reason);
             assert_eq!(
                 tag, "signal_queue_overflow",
@@ -313,9 +259,7 @@ fn signal_queue_cap_fires_exactly_at_boundary() {
 
     let slot = sched.run_one();
     match slot {
-        RunResult::Exited(ref p, dreamvm_process::ExitReason::Abnormal(ref reason), _)
-            if p == &pid =>
-        {
+        RunResult::Exited(ref p, SchedulerExitReason::Abnormal(reason), _) if p == &pid => {
             let (tag, n) = expect_tagged_int(reason);
             assert_eq!(tag, "signal_queue_overflow");
             assert_eq!(n, 16, "cap N carried in the reason");

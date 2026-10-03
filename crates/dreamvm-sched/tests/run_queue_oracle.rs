@@ -52,39 +52,45 @@
 //! and DREAM must satisfy -- exact queue lengths are not asserted (timing
 //! dependent), but the invariants RQ == TRQL and RQ == sum(RQL) are exact.
 
-use dreamvm_term::{ReprView, Term};
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 fn run_probe() -> Term {
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let mut harness = Harness::new();
+    for name in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
+        harness
+            .load_fixture(name)
+            .expect("load actual OTP provider");
+    }
     harness
         .load_fixture("run_queue_probe")
         .expect("run_queue_probe fixture must load cleanly");
-    harness
-        .run_scheduled("run_queue_probe", "shapes", &[])
-        .expect_ok()
+    dreamvm_etf::owned_to_etf(
+        harness
+            .run_scheduled_etf("run_queue_probe", "shapes", &[])
+            .expect_ok(),
+    )
+    .expect("project run queue result")
 }
 
 /// Extract a bool from a `{Key, Bool}` 2-tuple inside a proplist.
 fn find_bool(proplist: &Term, key: &str) -> bool {
-    let mut cur = proplist.clone();
-    loop {
-        match cur.view() {
-            ReprView::Nil => panic!("key {key} not found in proplist"),
-            ReprView::Cons(h, t) => {
-                if let ReprView::Tuple(pair) = h.view()
-                    && pair.len() == 2
-                    && let ReprView::Atom(k) = pair[0].view()
-                    && k.atom().as_str() == key
-                {
-                    return matches!(pair[1].view(), ReprView::Atom(a)
-                        if a.atom().as_str() == "true");
-                }
-                cur = t.clone();
-            }
-            other => panic!("malformed proplist at {key}: {other:?}"),
+    let Term::List { elements, tail } = proplist else {
+        panic!("malformed proplist: {proplist:?}");
+    };
+    assert!(matches!(tail.as_ref(), Term::Nil), "improper proplist");
+    for item in elements {
+        if let Term::Tuple(pair) = item
+            && pair.len() == 2
+            && let Term::Atom(atom) = &pair[0]
+            && atom.as_str() == key
+        {
+            return matches!(&pair[1], Term::Atom(atom) if atom.as_str() == "true");
         }
     }
+    panic!("key {key} not found in proplist");
 }
 
 /// `statistics(run_queue)` returns a non-negative integer that is strictly
