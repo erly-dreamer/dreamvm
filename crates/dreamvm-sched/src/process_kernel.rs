@@ -64557,14 +64557,7 @@ impl ProcessKernel {
         let local_node = state.local_node().clone();
         let transaction = lease
             .with_active_beam(
-                |scope| -> Result<
-                    Option<(
-                        dreamvm_process::PreparedResidentSignalDelivery,
-                        dreamvm_process::SelectedIntrospectSourceRetirement,
-                        Option<Vec<u8>>,
-                    )>,
-                    SelectedIntrospectTargetBuildFailure,
-                > {
+                |scope| -> Result<_, SelectedIntrospectTargetBuildFailure> {
                     let (task, mut heap_scope, mut store_roots, mut resident) = scope.into_parts();
                     let Some((items, observed_status)) = resident
                         .process()

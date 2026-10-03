@@ -6145,7 +6145,7 @@ impl Scheduler {
                             operand_materialization_elapsed += elapsed;
                         }
                         let pending = crate::task::PendingResidentSend::BeamUnprepared { request };
-                        match {
+                        let settlement = {
                             let _attribution = ProcessSlotAttributionGuard::install(
                                 slot.async_bif_vm_state,
                                 erl_pid.clone(),
@@ -6156,7 +6156,8 @@ impl Scheduler {
                                 &mut slot.io.port_table,
                                 pending,
                             )
-                        } {
+                        };
+                        match settlement {
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::BeamContinue,
                             ) => continue,
@@ -6242,7 +6243,7 @@ impl Scheduler {
                         }
                         let pending =
                             crate::task::PendingResidentSend::RuntimeDebuggerUnprepared { request };
-                        match {
+                        let settlement = {
                             let _attribution = ProcessSlotAttributionGuard::install(
                                 slot.async_bif_vm_state,
                                 erl_pid.clone(),
@@ -6253,7 +6254,8 @@ impl Scheduler {
                                 &mut slot.io.port_table,
                                 pending,
                             )
-                        } {
+                        };
+                        match settlement {
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::RuntimeDebuggerContinue,
                             ) => continue,
@@ -8960,8 +8962,7 @@ impl Scheduler {
             self.id.get(),
             dreamvm_bif_erlang::msacc::MsaccState::Sleep,
         );
-        let parked = self.do_park_until_next_timer(deadline);
-        parked
+        self.do_park_until_next_timer(deadline)
     }
 
     /// Arm a Tokio task that fires the scheduler's idle-wake `Notify` after
