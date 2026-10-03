@@ -89,8 +89,6 @@ pub mod ez_archive;
 pub mod nif_interception;
 #[doc(hidden)]
 pub use inventory;
-#[cfg(test)]
-mod purger;
 pub mod registry;
 pub mod runtime_bundle;
 
