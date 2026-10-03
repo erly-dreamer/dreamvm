@@ -50513,6 +50513,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
         if let Some(holder) = self.process.resident_stateless_bif.as_ref()
             && holder.resume_ip == self.process.ip
+            && holder.target == ResidentBifTarget::RuntimeDebuggerNotify
+        {
+            let owner = self.cur_module.owner().dispatch_borrow();
+            if !holder.owner.same_dispatch_owner(&owner) {
+                return Err(ResidentStatelessBifFailure::StaleRequest.into());
+            }
+            let function = owner
+                .function_at_ip(self.process.ip)
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            let entry = function.entry;
+            let arity = function.arity;
+            return self
+                .try_intercept_local_runtime_debugger(arity, entry, self.process.ip)
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        }
+        if let Some(holder) = self.process.resident_stateless_bif.as_ref()
+            && holder.resume_ip == self.process.ip
             && holder.site == ResidentStatelessBifSite::NifStartBifIntercept
         {
             let ResidentBifTarget::Stateless(bif) = holder.target else {
@@ -52269,10 +52286,42 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             resident_ets_fold: None,
         });
         self.process.ip = target_ip;
+        if let Some(result) = self.try_intercept_local_runtime_debugger(*arity, *label, target_ip) {
+            return result;
+        }
         if let Some(bif) = self.local_public_bif(*arity, *label, target_ip) {
             return self.op_nif_start_bif_intercept(bif, *arity);
         }
         Ok(DispatchStep::Continue)
+    }
+
+    // The pinned breakpoint wrapper calls its runtime-only notify primitive
+    // locally. Enter the exact activated callee before using the existing
+    // consumer; its tail return then restores the ordinary local call frame.
+    fn try_intercept_local_runtime_debugger(
+        &mut self,
+        arity: u32,
+        label: Label,
+        target_ip: usize,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        let owner = self.cur_module.owner().dispatch_borrow();
+        let function = owner.function_at_ip(target_ip)?;
+        if function.entry != label
+            || function.arity != arity
+            || resolve_label(&self.cur_module, label).ok()? != target_ip
+            || owner.module().module_name().as_str() != "erts_internal"
+            || owner.atom(function.name).atom().as_str() != "notify_breakpoint_hit"
+            || arity != 3
+        {
+            return None;
+        }
+        self.try_intercept_runtime_bif(
+            "erts_internal",
+            "notify_breakpoint_hit",
+            arity,
+            arity,
+            DispatchSite::CallExtOnly,
+        )
     }
 
     /// Local entry calls reach the same registered public provider as
@@ -52373,6 +52422,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         self.push_tail_trace_return_frame(mark);
         self.process.ip = target_ip;
+        if let Some(result) = self.try_intercept_local_runtime_debugger(*arity, *label, target_ip) {
+            return result;
+        }
         if let Some(bif) = self.local_public_bif(*arity, *label, target_ip) {
             return self.op_nif_start_bif_intercept(bif, *arity);
         }
@@ -55986,13 +56038,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let terms = ctx
                         .term_context
                         .expect("selected runtime debugger dispatch retains term context");
-                    let atom = ctx
-                        .atom_table
-                        .existing(atom_name)
-                        .expect("the VM atom table retains runtime debugger result atoms");
-                    self.process.x_regs[0] = terms
-                        .atom_word(&atom)
-                        .expect("the exact term context retains admitted debugger atoms");
+                    let atom = match ctx.atom_table.intern(atom_name) {
+                        Ok(atom) => atom,
+                        Err(_) => {
+                            return Some(Err(ResidentStatelessBifFailure::TerminalInstall.into()));
+                        }
+                    };
+                    let value = match terms.atom_word(&atom) {
+                        Ok(value) => value,
+                        Err(_) => {
+                            return Some(Err(ResidentStatelessBifFailure::TerminalInstall.into()));
+                        }
+                    };
+                    self.process.x_regs[0] = value;
                     if is_tail {
                         self.tail_return_step()
                     } else {

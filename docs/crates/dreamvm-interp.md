@@ -1715,6 +1715,12 @@ static native attempts and completions. Focused tests cover the complete
 predicate and mid-flight takeover; the generated cases are representative
 semantic proofs rather than an exhaustive authority cross-product.
 
+The pinned breakpoint wrapper retains its local call to
+`erts_internal:notify_breakpoint_hit/3`. That exact activated callee enters the
+same selected debugger consumer as an external call, with ordinary call-frame
+restoration and owner-qualified retained replay. Rootless refusal results admit
+their canonical atoms fallibly before writing the return register.
+
 The selected debugger capability follows the VM's exact `+D` boot flag.
 `erl_debugger:supported/0` reports that value. Without `+D`, selected
 breakpoint and enumeration intercepts fall
