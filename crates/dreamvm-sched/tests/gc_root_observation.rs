@@ -9,7 +9,7 @@ use dreamvm_ir::{
 };
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::Term;
+use dreamvm_term::PreparedTermBuildPlan;
 
 /// Build a process with a one-slot X live hint, one heap-bearing value beyond
 /// that hint, and two heap-bearing Y slots at an explicit ordinary
@@ -17,12 +17,13 @@ use dreamvm_term::Term;
 /// X bank and must retain X1, while the snapshot collector uses the hint. The
 /// only other root is the always-present caught-stacktrace slot.
 fn observed_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let mod_name = atom_table.intern("observed_gc").expect("intern module");
-    let func_name = atom_table.intern("run").expect("intern function");
-    let erlang = atom_table.intern("erlang").expect("intern erlang");
-    let garbage_collect = atom_table
-        .intern("garbage_collect")
-        .expect("intern garbage_collect");
+    let atoms = ["observed_gc", "run", "erlang", "garbage_collect"].map(erly_symbols::Atom::known);
+    let image = dreamvm_ir::PortableModuleAtomImage::new(atoms.to_vec()).expect("portable atoms");
+    let mod_name = image.locus_of(&atoms[0]).expect("module locus");
+    let func_locus = image.locus_of(&atoms[1]).expect("function locus");
+    let func_name = atom_table.intern("run").expect("entry atom");
+    let erlang = image.locus_of(&atoms[2]).expect("erlang locus");
+    let garbage_collect = image.locus_of(&atoms[3]).expect("GC locus");
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Allocate {
@@ -62,9 +63,10 @@ fn observed_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::Ato
     label_offsets.insert(Label(1), 0);
     (
         DreamModule::with_defaults(
+            image,
             mod_name,
             vec![FunctionIr {
-                name: func_name.clone(),
+                name: func_locus,
                 arity: 1,
                 entry: Label(1),
             }],
@@ -82,11 +84,32 @@ fn explicit_running_process_gc_records_exact_x_y_and_other_slots() {
     let module = scheduler
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("activate GC observation module");
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let head = builder.small(42)?;
+        let tail = builder.nil()?;
+        let list = builder.cons(head, tail)?;
+        builder.select_result(list)
+    })
+    .expect("prepare list argument");
+    let (argument, incident) = scheduler
+        .test_with_resident_ops(|residents| {
+            residents.with_term_domain_lease(|lease| {
+                dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                    lease,
+                    plan,
+                    |_| -> Result<dreamvm_term::AtomIndex, core::convert::Infallible> {
+                        unreachable!("integer list has no atoms")
+                    },
+                )
+            })
+        })
+        .expect("build exact VM list argument");
+    assert!(!incident);
     let pid = scheduler.spawn_activated_module(
         module,
         EntryPoint {
             function,
-            args: vec![Term::cons(Term::int(42), Term::nil())],
+            args: vec![argument],
         },
         SpawnOpts::default(),
     );
@@ -95,7 +118,10 @@ fn explicit_running_process_gc_records_exact_x_y_and_other_slots() {
         if let RunResult::Exited(exited, _, value) = scheduler.run_one()
             && exited == pid
         {
-            assert!(matches!(value.view(), dreamvm_term::ReprView::Cons(_, _)));
+            assert!(
+                matches!(dreamvm_etf::owned_to_etf(value).expect("project returned list"),
+                dreamvm_etf::Term::List { elements, tail } if elements == vec![dreamvm_etf::Term::SmallInteger(42)] && matches!(*tail, dreamvm_etf::Term::Nil))
+            );
             break;
         }
     }

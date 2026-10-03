@@ -52697,7 +52697,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .ok()?;
                 CodeServiceOperation::ReplacePath {
                     application,
-                    path: path.into(),
+                    // code_server:check_pars normalizes both atom and list dirs.
+                    path: normalize_directory(path)?,
                 }
             } else if matches!(func_name, "add_paths" | "add_pathsa" | "add_pathsz") {
                 // Invalid directory elements are handled by code.beam's

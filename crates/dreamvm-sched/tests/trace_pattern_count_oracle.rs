@@ -89,9 +89,18 @@ fn run_counts() -> Vec<EtfTerm> {
             RunResult::Exited(pid, reason, _) if pid == entry => {
                 panic!("trace_pattern_count:run/0 exited abnormally: {reason:?}");
             }
-            RunResult::Exception(pid, err) if pid == entry => {
-                panic!("trace_pattern_count:run/0 raised: {err:?}");
-            }
+            RunResult::Exception(pid, err) if pid == entry => match err {
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                    let (class, _, reason, stack) = exception.into_parts();
+                    let stack = format!("{:?}", dreamvm_etf::owned_to_etf(stack));
+                    panic!(
+                        "trace_pattern_count:run/0 raised {class:?}: {:?}; stack={}",
+                        dreamvm_etf::owned_to_etf(reason),
+                        stack.chars().take(1200).collect::<String>()
+                    );
+                }
+                other => panic!("trace_pattern_count:run/0 fault: {other:?}"),
+            },
             RunResult::Drained => break,
             _ => {}
         }

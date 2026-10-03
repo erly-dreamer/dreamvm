@@ -55,6 +55,7 @@ fn run_fixture_function(fixture_name: &str, function: &str) -> Term {
 
     let atom_table = AtomTable::default();
     let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let mut bif_table = BifTable::new();
     bif_table.extend_process_bif_resolver();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");

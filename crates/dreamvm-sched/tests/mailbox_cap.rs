@@ -70,9 +70,18 @@ fn run_fixture_with_cap(fixture_name: &str, cap: u64) -> EtfTerm {
             RunResult::Exited(pid, _, value) if pid == entry_pid => {
                 return dreamvm_etf::owned_to_etf(value).expect("project owned fixture result");
             }
-            RunResult::Exception(pid, err) if pid == entry_pid => {
-                panic!("fixture {fixture_name}: entry pid raised: {err:?}")
-            }
+            RunResult::Exception(pid, err) if pid == entry_pid => match err {
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                    let (class, _, reason, stack) = exception.into_parts();
+                    let stack = format!("{:?}", dreamvm_etf::owned_to_etf(stack));
+                    panic!(
+                        "fixture {fixture_name}: entry pid raised {class:?}: {:?}; stack={}",
+                        dreamvm_etf::owned_to_etf(reason),
+                        stack.chars().take(1200).collect::<String>()
+                    );
+                }
+                other => panic!("fixture {fixture_name}: entry pid fault: {other:?}"),
+            },
             RunResult::Drained => {
                 consecutive_drains += 1;
                 if consecutive_drains >= 50 {

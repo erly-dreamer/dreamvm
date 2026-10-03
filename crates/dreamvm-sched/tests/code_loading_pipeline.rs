@@ -773,7 +773,12 @@ fn load_binary_external_fatal_during_local_hard_scan_drains_before_post_call_cod
             _ => None,
         }
     });
-    let value = value.expect("external-fatal supervisor did not terminate in 10,000 slots");
+    let value = value.unwrap_or_else(|| {
+        panic!(
+            "external-fatal supervisor did not terminate in 10,000 slots; {}",
+            sched.render_process_snapshot()
+        )
+    });
     assert!(
         injected,
         "fixture must kill the requester during its hard scan"

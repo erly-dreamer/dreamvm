@@ -53,15 +53,13 @@ fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> Loc
 /// Park committed BEAM receivers which match only `stop`. Integer stress
 /// messages remain in their mailbox until the owning test scope removes them.
 fn spawn_parked_receivers(sched: &mut Scheduler, count: usize) -> Vec<DreamPid> {
-    let portable = dreamvm_ir::lower(
-        &dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("waiting_suspend"))
-            .expect("parse committed receiver"),
-        &BifTable::new(),
-    )
-    .expect("lower committed receiver");
+    let name = sched
+        .atom_table()
+        .intern("waiting_suspend")
+        .expect("receiver module");
     let module = sched
-        .activate_portable_module(Arc::new(portable))
-        .expect("activate receiver");
+        .acquire_current_dispatch_module(&name)
+        .expect("shared receiver owner");
     let function = sched
         .atom_table()
         .intern("watched")
@@ -122,7 +120,16 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
     // it is correct as long as the map is populated before any send is routed
     // (it is: we seed receivers fully before spawning the producer threads).
     let placement_for_resolver = Arc::clone(&placement);
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let portable = dreamvm_ir::lower(
+        &dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("waiting_suspend"))
+            .expect("parse committed receiver"),
+        &BifTable::new(),
+    )
+    .expect("lower committed receiver");
+    primary
+        .activate_portable_module(Arc::new(portable))
+        .expect("activate shared receiver once");
     let identity_domain = primary.vm_identity_domain().clone();
     // Fixed admission placement isolates the cross-scheduler transport: a
     // receiver spawned on scheduler k stays there, so a sibling's send always

@@ -110,6 +110,7 @@ fn stdlib_ebin() -> PathBuf {
 
 fn fixture_bif_table() -> BifTable {
     let mut table = BifTable::new();
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     table.extend_process_bif_resolver();
     table
 }
