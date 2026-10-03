@@ -1949,16 +1949,16 @@ impl Scheduler {
     /// Fold every signal queued for the off-slot resident `pid` through the
     /// interpreter's own reduction-boundary signal fold.
     ///
-    /// One fold serves both ways a resident can be parked -- held by an
-    /// explicit `suspend`, or waiting on an asynchronous operation -- so a
-    /// signal means the same thing in both. Every variant keeps its arrival
+    /// One fold serves residents held by an explicit `suspend` and residents
+    /// waiting on an asynchronous operation, so a signal means the same thing
+    /// in both. Every variant keeps its arrival
     /// slot and its documented conversion: trappable exits and monitor DOWNs
     /// become mailbox messages, relationship operations apply to the resident,
-    /// and the first fatal exit or port exit surfaces as an uncatchable exit
-    /// exception rather than terminating the process inside the fold. The
-    /// caller terminates, which keeps the complete auxiliary teardown (owned
-    /// ports, ETS tables, resource owners, exit trace) that an off-slot death
-    /// needs.
+    /// and the first fatal exit or port exit selects the canonical owner-exit
+    /// terminal. A retained resident awaiting terminal preparation cannot
+    /// resume bytecode. The owner-exit service keeps the complete auxiliary
+    /// teardown (owned ports, ETS tables, resource owners, exit trace) that an
+    /// off-slot death needs.
     ///
     /// The fold never enters the dispatch loop: no bytecode runs between a
     /// fatal signal and the death.
@@ -1976,7 +1976,12 @@ impl Scheduler {
                 Some(true),
                 &mut self.io.port_table,
             );
-            if !self.kernel.resident_is_alive(pid) {
+            // A selected owner exit can retain the resident while terminal
+            // preparation retries. Terminal selection prevents bytecode
+            // resumption; physical presence must not publish an ordinary wake.
+            if self.kernel.resident_has_pending_owner_exit(pid)
+                || !self.kernel.resident_is_alive(pid)
+            {
                 return ParkedFoldOutcome::Terminated;
             }
             if self

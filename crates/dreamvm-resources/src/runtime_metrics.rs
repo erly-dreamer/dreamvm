@@ -52,7 +52,8 @@ thread_local! {
 /// Both scheduler drives and blocking callbacks use this scope. Nested entry
 /// folds and suspends the outer interval; returning or unwinding resumes it
 /// after the inner suffix is folded. Sampling is supplied by the runtime and
-/// must report current-thread user CPU microseconds, without changing context.
+/// must report current-thread user CPU microseconds, without changing context
+/// or panicking, including during unwind settlement.
 #[doc(hidden)]
 pub struct UserCpuScope {
     id: u64,
