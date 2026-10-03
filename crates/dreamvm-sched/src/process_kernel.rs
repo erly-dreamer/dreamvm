@@ -33882,7 +33882,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             None
         };
         let runtime_available = !matches!(query, Query::Runtime)
-            || task.charge_slot_user_cpu_prefix(&vm.runtime_metrics);
+            || crate::run_loop::charge_scheduler_cpu_prefix(&vm.runtime_metrics);
         if !runtime_available {
             // Unsupported host thread accounting is an explicit capability
             // refusal, not a fabricated zero or another kind of clock.
@@ -44916,29 +44916,6 @@ impl ProcessKernel {
             .test_selected_owner_exit_monitor_tag_reservation_failure_pending()
     }
 
-    // Keep the cold lease-scope projection out of the ordinary drive frame.
-    #[cfg(feature = "beam")]
-    #[inline(never)]
-    fn finish_panicking_slot_user_cpu(
-        lease: &mut RunLease<'_>,
-        metrics: &dreamvm_resources::runtime_metrics::RuntimeMetrics,
-    ) {
-        let accounting = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            lease.with_active_beam(|scope| {
-                let (task, _, _, _) = scope.into_parts();
-                task.finish_slot_user_cpu(metrics);
-            })
-        }));
-        match accounting {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => metrics.mark_user_cpu_unavailable(),
-            Err(incident) => {
-                metrics.mark_user_cpu_unavailable();
-                crate::host_attachment::retire_panic_contained(incident);
-            }
-        }
-    }
-
     /// Dequeue and drive one exact production BEAM resident lease.
     ///
     /// The Store owns both task selection and queue membership. The fresh
@@ -45052,9 +45029,6 @@ impl ProcessKernel {
                 )
             }
             Err(first_panic) => {
-                if let Some(vm) = vm_registries.as_deref() {
-                    Self::finish_panicking_slot_user_cpu(&mut lease, &vm.runtime_metrics);
-                }
                 match terminal {
                     Some(PreparedBeamTerminal::Selected(selected)) => {
                         park_selected_owner_exit_on_lease(lease, selected, false, None, 0, 0);

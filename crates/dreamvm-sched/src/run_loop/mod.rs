@@ -86,6 +86,97 @@ pub(crate) fn thread_user_cpu_us() -> Option<u64> {
     }
 }
 
+struct SchedulerCpuSeat {
+    metrics: Arc<dreamvm_resources::runtime_metrics::RuntimeMetrics>,
+    start_us: Option<u64>,
+}
+
+impl SchedulerCpuSeat {
+    fn fold_to(&mut self, end_us: Option<u64>) {
+        match (self.start_us, end_us) {
+            (Some(start), Some(end)) => self.metrics.add_user_cpu_us(end.saturating_sub(start)),
+            _ => self.metrics.mark_user_cpu_unavailable(),
+        }
+        self.start_us = end_us;
+    }
+}
+
+thread_local! {
+    // Invocation-local attribution, never a process/root authority. Nested
+    // guards move the suspended outer seat to their own calling stack.
+    static CURRENT_SCHEDULER_CPU: std::cell::RefCell<Option<SchedulerCpuSeat>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct SchedulerCpuGuard {
+    previous: Option<SchedulerCpuSeat>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl SchedulerCpuGuard {
+    fn enter(metrics: Arc<dreamvm_resources::runtime_metrics::RuntimeMetrics>) -> Self {
+        let sampled = thread_user_cpu_us();
+        let previous = CURRENT_SCHEDULER_CPU.with(|current| {
+            let mut previous = current.borrow_mut().take();
+            if let Some(outer) = previous.as_mut() {
+                outer.fold_to(sampled);
+                outer.start_us = None;
+            }
+            if sampled.is_none() {
+                metrics.mark_user_cpu_unavailable();
+            }
+            *current.borrow_mut() = Some(SchedulerCpuSeat {
+                metrics,
+                start_us: sampled,
+            });
+            previous
+        });
+        Self {
+            previous,
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for SchedulerCpuGuard {
+    fn drop(&mut self) {
+        let sampled = thread_user_cpu_us();
+        CURRENT_SCHEDULER_CPU.with(|current| {
+            let mut slot = current.borrow_mut();
+            let mut finished = slot
+                .take()
+                .expect("a scheduler CPU guard retains its current seat");
+            finished.fold_to(sampled);
+            if let Some(outer) = self.previous.as_mut() {
+                outer.start_us = sampled;
+                if sampled.is_none() {
+                    outer.metrics.mark_user_cpu_unavailable();
+                }
+            }
+            *slot = self.previous.take();
+        });
+    }
+}
+
+/// Publish this invocation's sampled prefix before the transactional query.
+pub(crate) fn charge_scheduler_cpu_prefix(
+    metrics: &Arc<dreamvm_resources::runtime_metrics::RuntimeMetrics>,
+) -> bool {
+    let sampled = thread_user_cpu_us();
+    CURRENT_SCHEDULER_CPU.with(|current| {
+        let mut slot = current.borrow_mut();
+        let seat = slot
+            .as_mut()
+            .expect("runtime statistics runs inside its scheduler CPU scope");
+        assert!(
+            Arc::ptr_eq(&seat.metrics, metrics),
+            "runtime statistics keeps the current VM metrics owner",
+        );
+        seat.fold_to(sampled);
+        seat.metrics.user_cpu_available()
+    })
+}
+
 /// One scheduler drive's exact reduction-accounting phase.
 ///
 /// A resident may finish before dispatch starts, or a selected service may
@@ -3621,6 +3712,8 @@ impl Scheduler {
     }
 
     fn run_one_slot(&mut self, outer_drive_loop: bool) -> RunResult {
+        let _cpu_guard =
+            SchedulerCpuGuard::enter(Arc::clone(&self.env.vm_registries.runtime_metrics));
         let _capacity_release_wake_guard = self.process_capacity_release_wake_guard();
         let _vm_global_guard = if !outer_drive_loop {
             Some(self.install_vm_globals())
@@ -4037,7 +4130,6 @@ impl Scheduler {
                         {
                             let metrics = &slot.env.vm_registries.runtime_metrics;
                             metrics.add_reductions(spent);
-                            task.finish_slot_user_cpu(metrics);
                             let process = active_kernel.process_mut();
                             process.reductions = process.reductions.saturating_add(spent);
                         }
@@ -4371,10 +4463,6 @@ impl Scheduler {
             // Reset reduction budget for this slot.
             task.interp.fcalls = LatencyPolicy::SLOT_BUDGET;
             reduction_accounting.open();
-            task.slot_user_cpu_start_us = thread_user_cpu_us();
-            if task.slot_user_cpu_start_us.is_none() {
-                slot.env.vm_registries.runtime_metrics.mark_user_cpu_unavailable();
-            }
             slot.env.vm_registries.runtime_metrics.add_context_switch();
 
             // Admission of the in edge gates the body, even when the tracer

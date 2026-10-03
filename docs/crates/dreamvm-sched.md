@@ -3511,7 +3511,7 @@ Current accounting limitations must stay visible:
 
 - A reduction snapshot can include the caller's in-flight slot but does not
   stop sibling schedulers for one simultaneous VM-wide instant.
-- Runtime statistics sample thread user CPU for BEAM execution slots and
+- Runtime statistics sample thread user CPU for scheduler steps and
   VM-attributed blocking callbacks. Queries publish the caller's sampled prefix into the
   shared total; normal and panic settlement fold only the remaining suffix.
   Dirty callbacks charge their exact VM even if the caller has died. Other
@@ -3808,3 +3808,9 @@ on return and unwind. The private thread-bound guard snapshots existing
 registry handles and process attribution before its first installation. A
 nonvirtual inner VM clears the outer virtual clock while active. The guard
 retains no process execution word, root loan, or resident lease.
+
+Scheduler CPU attribution now spans each complete `run_one_slot`, including
+auxiliary services and unwind cleanup. Nested scheduler steps pause the outer
+sample and resume it after inner settlement. A scheduler nested inside a
+blocking callback still overlaps that callback span; the two producer guards
+need one shared scalar scope before this boundary is complete.

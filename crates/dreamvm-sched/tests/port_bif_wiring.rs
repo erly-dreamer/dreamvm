@@ -472,7 +472,7 @@ fn send_2_to_port_command_reaches_port_like_bang() {
              %% send/2 returns the message; reaching here at all proves the\n\
              %% port branch ran (the pre-fix path raised badarg before return).\n\
              true = is_port(P),\n\
-             Ret =:= Msg.\n",
+             case Ret =:= Msg of true -> true; false -> {wrong_return, Ret, Msg} end.\n",
     );
 
     let value = drive_with_tokio(&dir, "send2_port_cmd_test");

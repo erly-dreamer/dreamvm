@@ -2584,7 +2584,7 @@ elapsed milliseconds and folded reductions for the corresponding queries;
 `exact_reductions` includes the caller's current slot through its independent
 baseline. `context_switches` counts opened process slots and returns zero in
 the tuple's second element, as in OTP. CPU runtime samples actual thread user
-CPU on supported hosts. A runtime query folds its caller's sampled prefix
+CPU on supported hosts across each complete scheduler step. A runtime query folds its caller's sampled prefix
 into the sole total before observing the baseline, and normal or panic
 settlement folds only the suffix. Completed VM-attributed blocking callbacks
 charge that same VM independently of caller survival through the common
