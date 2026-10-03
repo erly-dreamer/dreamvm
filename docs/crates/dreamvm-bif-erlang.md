@@ -2,6 +2,12 @@
 
 Layer: 6 (`crates/xtask/src/main.rs::layer_map`)
 
+Message trace routes and their provider generation are snapshotted under
+one registry read lock. A selected send retains its owned route policy
+through retry; unrelated call-pattern or module publication does not make
+the send fail. Trace-pattern publication and call or receive validation
+retain their separate generation contracts.
+
 ## Purpose
 
 `dreamvm-bif-erlang` implements BEAM built-in functions for `erlang` and the

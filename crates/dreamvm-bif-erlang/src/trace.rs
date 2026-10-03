@@ -1181,12 +1181,12 @@ pub fn snapshot_selected_message_routes(
     tracee: &DreamPid,
     class: SelectedMessageTraceClass,
 ) -> Result<Vec<SelectedMessageTraceRoute>, std::collections::TryReserveError> {
-    let generation = selected_trace_pattern_generation(vm);
-    let mut routes = vm
+    let sessions = vm
         .trace
         .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .selected_message_routes(tracee, class)?;
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let generation = selected_trace_pattern_generation(vm);
+    let mut routes = sessions.selected_message_routes(tracee, class)?;
     for route in &mut routes {
         route.generation = generation;
     }

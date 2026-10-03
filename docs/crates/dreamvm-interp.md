@@ -7,6 +7,11 @@ destination before lending register inputs as local pins. The same request
 and allocation-free destination credit settle both fitting append and moving
 fallback; no literal intermediate becomes an execution root.
 
+Selected sends retain one admitted trace-route snapshot with the exact
+request and resume IP. Later trace or module publication does not invalidate
+that send. Completion still validates register and continuation mutations
+before any event or payload becomes visible.
+
 ## Purpose
 
 `dreamvm-interp` executes lowered `DreamModule` instructions for one BEAM

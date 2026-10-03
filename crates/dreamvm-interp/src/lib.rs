@@ -5579,7 +5579,6 @@ struct SelectedSendHolder {
     generation: core::num::NonZeroU64,
     resume_ip: usize,
     site: SelectedSendSite,
-    provider_generation: u64,
     target: SelectedSendTarget,
     routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
     detach: Option<dreamvm_process::ResidentSendSourceDetachSession>,
@@ -35053,7 +35052,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub fn selected_send_snapshot(
         &self,
         request: &SelectedSendRequest,
-        current_provider_generation: u64,
     ) -> Result<
         (
             SelectedSendTarget,
@@ -35063,26 +35061,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         SelectedSendFailure,
     > {
         let holder = self.validate_selected_send_request(request)?;
-        if holder.provider_generation != current_provider_generation {
-            return Err(SelectedSendFailure::ProgramGeneration);
-        }
         if holder.routes.iter().any(|route| route.program.is_some()) {
             return Err(SelectedSendFailure::UnsupportedPattern);
         }
         Ok((holder.target.clone(), holder.routes.clone(), holder.policy))
     }
 
-    /// Revalidate one prepared send against the exact provider generation.
+    /// Revalidate the exact retained send request before publication.
     #[doc(hidden)]
-    pub fn validate_selected_send_provider(
+    pub fn validate_selected_send(
         &self,
         request: &SelectedSendRequest,
-        current_provider_generation: u64,
     ) -> Result<(), SelectedSendFailure> {
-        let holder = self.validate_selected_send_request(request)?;
-        if holder.provider_generation != current_provider_generation {
-            return Err(SelectedSendFailure::ProgramGeneration);
-        }
+        self.validate_selected_send_request(request)?;
         Ok(())
     }
 
@@ -35091,9 +35082,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub fn validate_selected_send_completion(
         &self,
         request: &SelectedSendRequest,
-        current_provider_generation: u64,
     ) -> Result<(), SelectedSendFailure> {
-        self.validate_selected_send_provider(request, current_provider_generation)?;
         let holder = self.validate_selected_send_request(request)?;
         self.x_regs
             .get(1)
@@ -35387,7 +35376,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Infallibly acknowledge a prevalidated send after every publication.
     ///
-    /// [`Self::validate_selected_send_completion`] checks the holder, provider,
+    /// [`Self::validate_selected_send_completion`] checks the holder,
     /// message register, and next instruction before any trace or payload can
     /// become visible. No interpreter mutation occurs between that check and
     /// this commit.
@@ -64399,13 +64388,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if routes.iter().any(|route| route.program.is_some()) {
             return Err(SelectedSendFailure::UnsupportedPattern.into());
         }
-        let provider_generation = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
-        if routes
-            .iter()
-            .any(|route| route.generation != provider_generation)
-        {
-            return Err(SelectedSendFailure::ProgramGeneration.into());
-        }
         let generation = self
             .process
             .next_selected_send_generation
@@ -64418,7 +64400,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             generation,
             resume_ip: self.process.ip,
             site,
-            provider_generation,
             target,
             routes,
             detach: None,
@@ -69768,17 +69749,23 @@ mod tests {
         let mut server = dreamvm_code_server::CodeServer::new(domain, Arc::clone(&atoms));
         let name = portable.module_name().clone();
         let info = dreamvm_loader::LoadedModuleInfo {
-            name: name.clone(), md5: [0; 16], on_load: None,
+            name: name.clone(),
+            md5: [0; 16],
+            on_load: None,
         };
-        let mut claim = server.reserve_module_activation(Arc::new(portable), info, None)
+        let mut claim = server
+            .reserve_module_activation(Arc::new(portable), info, None)
             .expect("real fixture activation reservation");
-        claim.prepare_activation(lease).expect("same owner activation");
+        claim
+            .prepare_activation(lease)
+            .expect("same owner activation");
         let prepared = claim.into_prepared().expect("prepared fixture activation");
         let token = server.stage_activated(prepared).expect("stage fixture");
         server.commit_staged_module(token).expect("publish fixture");
-        let module = server.acquire_current_for_dispatch(&name).expect("current fixture");
-        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(lease)
-            .expect("same VM heap");
+        let module = server
+            .acquire_current_for_dispatch(&name)
+            .expect("current fixture");
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).expect("same VM heap");
         let mut admission = table
             .reserve_direct_process(dreamvm_process::SpawnOpts::default())
             .expect("actual process admission");
@@ -69814,19 +69801,22 @@ mod tests {
             };
             let before = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(&vm);
             process
-                .selected_send_snapshot(&request, before)
+                .selected_send_snapshot(&request)
                 .expect("initial snapshot");
             process
-                .validate_selected_send_completion(&request, before)
+                .validate_selected_send_completion(&request)
                 .expect("initial completion");
             dreamvm_bif_erlang::trace::forget_module_breakpoints_on(&vm, "unrelated_module");
             let after = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(&vm);
-            assert_ne!(before, after, "unrelated publication advances the provider generation");
+            assert_ne!(
+                before, after,
+                "unrelated publication advances the provider generation"
+            );
             process
-                .selected_send_snapshot(&request, after)
+                .selected_send_snapshot(&request)
                 .expect("unrelated publication preserves retained send routes");
             process
-                .validate_selected_send_completion(&request, after)
+                .validate_selected_send_completion(&request)
                 .expect("unrelated publication preserves exact completion");
             assert_eq!(
                 process.selected_send_message_word(&request).unwrap(),

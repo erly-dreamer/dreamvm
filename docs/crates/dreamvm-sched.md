@@ -2,6 +2,12 @@
 
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
+Selected BEAM, native and Rust-host sends preserve their admitted ordinary
+trace destinations and flags through source preparation and publication
+retry. A later provider publication cannot abort or replay a partly
+published send. Destination liveness, exact host purpose, root admission
+and trace-before-payload publication retain their existing checks.
+
 `dreamvm-sched` is the runtime composition point between DREAM's
 process model and its optional BEAM engine. It owns runnable work, drives
 processes for bounded slots, folds asynchronous effects back into the owning
@@ -1762,9 +1768,10 @@ progress. Start, resume, and document installation keep their move-only
 carriers in separate call frames under the same complete root inventory.
 NIF and stateless settlement bypass the general materialization frame. Send
 preparation and prepared delivery also keep their phase-local carriers in
-separate frames, retaining the same captured provider generation and retry
-disposition across the join. Allocation refusal parks that request until the existing delayed
-resident service; it cannot immediately requeue as ordinary yielded work.
+separate frames, retaining the same admitted trace policy and retry
+disposition across the join. Allocation refusal parks that request until the
+existing delayed resident service; it cannot immediately requeue as ordinary
+yielded work.
 
 Rustler-compatible calls preserve that same rule. Their descriptor owns a
 fixed one-reduction baseline, and a normal `consume_timeslice` call owns the

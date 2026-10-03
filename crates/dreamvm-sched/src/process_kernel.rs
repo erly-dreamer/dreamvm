@@ -18151,24 +18151,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
         vm: &dreamvm_bif_erlang::VmRegistries,
-        current_provider_generation: u64,
     ) -> Result<crate::task::PendingResidentSend, RunningResidentSendSettlement> {
-        let pending = self.prepare_running_selected_send_source(
-            task,
-            heap_scope,
-            port_table,
-            pending,
-            vm,
-            current_provider_generation,
-        )?;
-        self.prepare_running_selected_send_traces(
-            task,
-            heap_scope,
-            port_table,
-            pending,
-            vm,
-            current_provider_generation,
-        )
+        let pending =
+            self.prepare_running_selected_send_source(task, heap_scope, port_table, pending, vm)?;
+        self.prepare_running_selected_send_traces(task, heap_scope, port_table, pending, vm)
     }
 
     #[inline(never)]
@@ -18183,46 +18169,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
         vm: &dreamvm_bif_erlang::VmRegistries,
-        current_provider_generation: u64,
     ) -> Result<crate::task::PendingResidentSend, RunningResidentSendSettlement> {
         use crate::task::PendingResidentSend;
         match pending {
             pending @ PendingResidentSend::BeamUnprepared { .. } => self
                 .prepare_running_selected_send_beam_unprepared(
-                    task,
-                    heap_scope,
-                    port_table,
-                    pending,
-                    vm,
-                    current_provider_generation,
+                    task, heap_scope, port_table, pending, vm,
                 ),
             pending @ PendingResidentSend::BeamPreparing { .. } => self
                 .prepare_running_selected_send_beam_preparing(
-                    task,
-                    heap_scope,
-                    port_table,
-                    pending,
-                    vm,
-                    current_provider_generation,
+                    task, heap_scope, port_table, pending, vm,
                 ),
             pending @ PendingResidentSend::RuntimeDebuggerUnprepared { .. } => self
                 .prepare_running_selected_send_runtime_debugger_unprepared(
-                    task,
-                    heap_scope,
-                    port_table,
-                    pending,
-                    vm,
-                    current_provider_generation,
+                    task, heap_scope, port_table, pending, vm,
                 ),
             preparing @ PendingResidentSend::RuntimeDebuggerPreparing { .. } => Ok(preparing),
             pending @ PendingResidentSend::NativeUnprepared { .. } => self
                 .prepare_running_selected_send_native_unprepared(
-                    task,
-                    heap_scope,
-                    port_table,
-                    pending,
-                    vm,
-                    current_provider_generation,
+                    task, heap_scope, port_table, pending, vm,
                 ),
             preparing @ PendingResidentSend::NativePreparing { .. } => Ok(preparing),
             prepared @ PendingResidentSend::SourcesPrepared { .. } => Ok(prepared),
@@ -18242,36 +18207,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
         vm: &dreamvm_bif_erlang::VmRegistries,
-        current_provider_generation: u64,
     ) -> Result<crate::task::PendingResidentSend, RunningResidentSendSettlement> {
         use crate::task::PendingResidentSend;
         match pending {
             pending @ PendingResidentSend::SourcesPrepared { .. } => self
                 .prepare_running_selected_send_sources_prepared(
-                    task,
-                    heap_scope,
-                    port_table,
-                    pending,
-                    vm,
-                    current_provider_generation,
+                    task, heap_scope, port_table, pending, vm,
                 ),
             pending @ PendingResidentSend::RuntimeDebuggerPreparing { .. } => self
                 .prepare_running_selected_send_runtime_debugger_preparing(
-                    task,
-                    heap_scope,
-                    port_table,
-                    pending,
-                    vm,
-                    current_provider_generation,
+                    task, heap_scope, port_table, pending, vm,
                 ),
             pending @ PendingResidentSend::NativePreparing { .. } => self
                 .prepare_running_selected_send_native_preparing(
-                    task,
-                    heap_scope,
-                    port_table,
-                    pending,
-                    vm,
-                    current_provider_generation,
+                    task, heap_scope, port_table, pending, vm,
                 ),
             prepared @ PendingResidentSend::Prepared { .. } => Ok(prepared),
             _ => unreachable!("one native send normalizes before destination settlement"),
@@ -18290,7 +18239,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
         vm: &dreamvm_bif_erlang::VmRegistries,
-        current_provider_generation: u64,
     ) -> Result<crate::task::PendingResidentSend, RunningResidentSendSettlement> {
         use crate::task::PendingResidentSend;
         use dreamvm_interp::SelectedSendFailure as Failure;
@@ -18299,18 +18247,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             unreachable!("the selected send dispatcher preserves its exact phase");
         };
 
-        let (target, routes, policy) = match task
-            .interp
-            .selected_send_snapshot(&request, current_provider_generation)
-        {
+        let (target, routes, policy) = match task.interp.selected_send_snapshot(&request) {
             Ok(snapshot) => snapshot,
             Err(failure) => return Err(RunningResidentSendSettlement::Fatal(failure)),
         };
         if selected_send_noconnect_short_circuit(self.context.state, vm, &target, policy) {
-            if let Err(failure) = task
-                .interp
-                .validate_selected_send_completion(&request, current_provider_generation)
-            {
+            if let Err(failure) = task.interp.validate_selected_send_completion(&request) {
                 return Err(RunningResidentSendSettlement::Fatal(failure));
             }
             let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
@@ -18349,10 +18291,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             match port_table.owner_snapshot(port) {
                 Ok(Some(_)) => {}
                 Ok(None) => {
-                    if let Err(failure) = task
-                        .interp
-                        .validate_selected_send_completion(&request, current_provider_generation)
-                    {
+                    if let Err(failure) = task.interp.validate_selected_send_completion(&request) {
                         return Err(RunningResidentSendSettlement::Fatal(failure));
                     }
                     let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
@@ -18492,7 +18431,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         _port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
         vm: &dreamvm_bif_erlang::VmRegistries,
-        current_provider_generation: u64,
     ) -> Result<crate::task::PendingResidentSend, RunningResidentSendSettlement> {
         use crate::task::{
             PendingResidentOrdinarySendTrace, PendingResidentSend, PendingResidentSeqTraceSend,
@@ -18699,7 +18637,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return Err(RunningResidentSendSettlement::Retry(
                     PendingResidentSend::Prepared {
                         completion: crate::task::PendingResidentSendCompletion::Beam(request),
-                        provider_generation: current_provider_generation,
                         ordinary,
                         seq_trace,
                         payload,
@@ -18845,7 +18782,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let payload = destination.bind_payload(sender, payload_message);
             PendingResidentSend::Prepared {
                 completion: crate::task::PendingResidentSendCompletion::Beam(request),
-                provider_generation: current_provider_generation,
                 ordinary,
                 seq_trace,
                 payload,
@@ -18866,7 +18802,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         _port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
         vm: &dreamvm_bif_erlang::VmRegistries,
-        current_provider_generation: u64,
     ) -> Result<crate::task::PendingResidentSend, RunningResidentSendSettlement> {
         use crate::task::PendingResidentSend;
         use dreamvm_interp::SelectedSendFailure as Failure;
@@ -18939,17 +18874,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .unwrap_or(Failure::UnsupportedPattern);
                 return Err(RunningResidentSendSettlement::Fatal(failure));
             }
-            if routes
-                .iter()
-                .any(|route| route.generation != current_provider_generation)
-            {
-                let failure = task
-                    .interp
-                    .abort_runtime_debugger_send(&request)
-                    .err()
-                    .unwrap_or(Failure::ProgramGeneration);
-                return Err(RunningResidentSendSettlement::Fatal(failure));
-            }
+
             let mut ordinary = Vec::new();
             if ordinary.try_reserve_exact(routes.len()).is_err() {
                 return Err(RunningResidentSendSettlement::Retry(
@@ -18962,7 +18887,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 trace_target,
                 seq_trace_receiver,
                 operation,
-                provider_generation: current_provider_generation,
                 routes,
                 ordinary,
             }
@@ -18982,7 +18906,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         _port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
         vm: &dreamvm_bif_erlang::VmRegistries,
-        current_provider_generation: u64,
     ) -> Result<crate::task::PendingResidentSend, RunningResidentSendSettlement> {
         use crate::task::PendingResidentSend;
         use dreamvm_interp::SelectedSendFailure as Failure;
@@ -19020,17 +18943,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 );
                 return Err(RunningResidentSendSettlement::Fatal(failure));
             }
-            if routes
-                .iter()
-                .any(|route| route.generation != current_provider_generation)
-            {
-                let failure = self.abort_selected_send_completion(
-                    task,
-                    &mut completion,
-                    Failure::ProgramGeneration,
-                );
-                return Err(RunningResidentSendSettlement::Fatal(failure));
-            }
+
             let mut ordinary = Vec::new();
             if ordinary.try_reserve_exact(routes.len()).is_err() {
                 return Err(RunningResidentSendSettlement::Retry(
@@ -19079,7 +18992,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 trace_target,
                 seq_trace_receiver,
                 operation,
-                provider_generation: current_provider_generation,
                 routes,
                 ordinary,
                 source,
@@ -19101,7 +19013,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         _port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
         vm: &dreamvm_bif_erlang::VmRegistries,
-        current_provider_generation: u64,
     ) -> Result<crate::task::PendingResidentSend, RunningResidentSendSettlement> {
         use crate::task::{
             PendingResidentOrdinarySendTrace, PendingResidentSend, PendingResidentSeqTraceSend,
@@ -19122,7 +19033,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 trace_target,
                 seq_trace_receiver,
                 operation,
-                provider_generation,
                 routes,
                 mut ordinary,
             } = preflight;
@@ -19135,15 +19045,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 );
                 return Err(RunningResidentSendSettlement::Fatal(failure));
             }
-            if provider_generation != current_provider_generation {
-                drop(sources);
-                let failure = self.abort_selected_send_completion(
-                    task,
-                    &mut completion,
-                    Failure::ProgramGeneration,
-                );
-                return Err(RunningResidentSendSettlement::Fatal(failure));
-            }
+
             let (payload_message, ordinary_messages, seq_trace_event, authored_trace_target) =
                 sources.into_parts();
             assert!(
@@ -19212,7 +19114,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
             PendingResidentSend::Prepared {
                 completion,
-                provider_generation,
                 ordinary,
                 seq_trace,
                 payload: destination.bind_payload(sender, payload_message),
@@ -19233,7 +19134,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         _port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
         _vm: &dreamvm_bif_erlang::VmRegistries,
-        current_provider_generation: u64,
     ) -> Result<crate::task::PendingResidentSend, RunningResidentSendSettlement> {
         use crate::task::{PendingResidentOrdinarySendTrace, PendingResidentSend};
         use dreamvm_interp::SelectedSendFailure as Failure;
@@ -19243,7 +19143,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             trace_target,
             seq_trace_receiver,
             operation,
-            provider_generation,
             routes,
             mut ordinary,
         } = pending
@@ -19251,14 +19150,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             unreachable!("the selected send dispatcher preserves its exact phase");
         };
         let prepared = {
-            if provider_generation != current_provider_generation {
-                let failure = task
-                    .interp
-                    .abort_runtime_debugger_send(&request)
-                    .err()
-                    .unwrap_or(Failure::ProgramGeneration);
-                return Err(RunningResidentSendSettlement::Fatal(failure));
-            }
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan =
                 RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
@@ -19293,7 +19184,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             trace_target,
                             seq_trace_receiver,
                             operation,
-                            provider_generation,
                             routes,
                             ordinary,
                         },
@@ -19350,7 +19240,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             PendingResidentSend::Prepared {
                 completion: crate::task::PendingResidentSendCompletion::RuntimeDebugger(request),
-                provider_generation,
                 ordinary,
                 seq_trace: None,
                 payload: destination.bind_payload(sender, payload_message),
@@ -19371,7 +19260,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         _port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
         vm: &dreamvm_bif_erlang::VmRegistries,
-        current_provider_generation: u64,
     ) -> Result<crate::task::PendingResidentSend, RunningResidentSendSettlement> {
         use crate::task::{
             PendingResidentOrdinarySendTrace, PendingResidentSend, PendingResidentSeqTraceSend,
@@ -19382,7 +19270,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             trace_target,
             seq_trace_receiver,
             operation,
-            provider_generation,
             routes,
             mut ordinary,
             source,
@@ -19392,14 +19279,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             unreachable!("the selected send dispatcher preserves its exact phase");
         };
         let prepared = {
-            if provider_generation != current_provider_generation {
-                let failure = self.abort_selected_send_completion(
-                    task,
-                    &mut completion,
-                    Failure::ProgramGeneration,
-                );
-                return Err(RunningResidentSendSettlement::Fatal(failure));
-            }
             let source = match self.build_running_native_send_source(task, heap_scope, source) {
                 RunningNativeEncodeBuild::Ready {
                     source,
@@ -19424,7 +19303,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             trace_target,
                             seq_trace_receiver,
                             operation,
-                            provider_generation,
                             routes,
                             ordinary,
                             source,
@@ -19481,7 +19359,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     trace_target,
                                     seq_trace_receiver,
                                     operation,
-                                    provider_generation,
                                     routes,
                                     ordinary,
                                     source: retry,
@@ -19577,7 +19454,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let payload = destination.bind_payload(sender, payload_message);
             PendingResidentSend::Prepared {
                 completion,
-                provider_generation,
                 ordinary,
                 seq_trace,
                 payload,
@@ -19609,35 +19485,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         };
         let vm = vm_registries;
-        let current_provider_generation =
-            dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
 
-        let pending = match self.prepare_running_selected_send(
-            task,
-            heap_scope,
-            port_table,
-            pending,
-            vm,
-            current_provider_generation,
-        ) {
-            Ok(pending) => pending,
-            Err(settlement) => return settlement,
-        };
+        let pending =
+            match self.prepare_running_selected_send(task, heap_scope, port_table, pending, vm) {
+                Ok(pending) => pending,
+                Err(settlement) => return settlement,
+            };
 
-        self.settle_running_prepared_send_phase(
-            task,
-            heap_scope,
-            port_table,
-            pending,
-            disposition,
-            current_provider_generation,
-        )
+        self.settle_running_prepared_send_phase(task, heap_scope, port_table, pending, disposition)
     }
 
     #[inline(never)]
     #[allow(
         clippy::too_many_arguments,
-        reason = "one prepared send retains its exact owner, provider, and retry disposition"
+        reason = "one prepared send retains its exact owner and retry disposition"
     )]
     fn settle_running_prepared_send_phase(
         &mut self,
@@ -19646,7 +19507,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
         disposition: &mut crate::task::SelectedPortTracePending,
-        current_provider_generation: u64,
     ) -> RunningResidentSendSettlement {
         use crate::task::{
             PendingResidentOrdinarySendTrace, PendingResidentSend, PendingResidentSendPayload,
@@ -19655,7 +19515,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_interp::SelectedSendFailure as Failure;
         let PendingResidentSend::Prepared {
             mut completion,
-            provider_generation,
             mut ordinary,
             mut seq_trace,
             mut payload,
@@ -19663,18 +19522,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         else {
             unreachable!("one selected send is prepared before destination settlement")
         };
-        if provider_generation != current_provider_generation {
-            let failure = self.abort_selected_send_completion(
-                task,
-                &mut completion,
-                Failure::ProgramGeneration,
-            );
-            return RunningResidentSendSettlement::Fatal(failure);
-        }
+
         if let crate::task::PendingResidentSendCompletion::Beam(request) = &completion
-            && let Err(failure) = task
-                .interp
-                .validate_selected_send_provider(request, current_provider_generation)
+            && let Err(failure) = task.interp.validate_selected_send(request)
         {
             return RunningResidentSendSettlement::Fatal(failure);
         }
@@ -19706,7 +19556,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     ordinary[index] = next;
                     return RunningResidentSendSettlement::Retry(PendingResidentSend::Prepared {
                         completion,
-                        provider_generation,
                         ordinary,
                         seq_trace,
                         payload,
@@ -19735,7 +19584,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return RunningResidentSendSettlement::Retry(
                                 PendingResidentSend::Prepared {
                                     completion,
-                                    provider_generation,
                                     ordinary,
                                     seq_trace,
                                     payload,
@@ -19756,7 +19604,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 return RunningResidentSendSettlement::Retry(
                                     PendingResidentSend::Prepared {
                                         completion,
-                                        provider_generation,
                                         ordinary,
                                         seq_trace,
                                         payload,
@@ -19780,7 +19627,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         return RunningResidentSendSettlement::Retry(
                             PendingResidentSend::Prepared {
                                 completion,
-                                provider_generation,
                                 ordinary,
                                 seq_trace,
                                 payload,
@@ -19797,7 +19643,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         return RunningResidentSendSettlement::Retry(
                             PendingResidentSend::Prepared {
                                 completion,
-                                provider_generation,
                                 ordinary,
                                 seq_trace,
                                 payload,
@@ -19819,7 +19664,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             if matches!(error, dreamvm_port::SelectedTracePortBatchError::Storage) {
                 return RunningResidentSendSettlement::Retry(PendingResidentSend::Prepared {
                     completion,
-                    provider_generation,
                     ordinary,
                     seq_trace,
                     payload,
@@ -19831,14 +19675,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
 
         self.finish_prepared_selected_send(
-            task,
-            heap_scope,
-            port_table,
-            completion,
-            provider_generation,
-            ordinary,
-            seq_trace,
-            payload,
+            task, heap_scope, port_table, completion, ordinary, seq_trace, payload,
         )
     }
 
@@ -20026,7 +19863,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let Some(vm) = vm_registries else {
             return fatal(Failure::ProgramGeneration, false, None);
         };
-        let current_generation = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
 
         let pending = match pending {
             PendingResidentSend::SourcesPrepared {
@@ -20040,7 +19876,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     trace_target,
                     seq_trace_receiver,
                     operation,
-                    provider_generation,
                     routes,
                     mut ordinary,
                 } = preflight;
@@ -20056,10 +19891,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     let incident = retire_selected_send_values(sources);
                     return fatal(Failure::Publication, true, incident);
                 }
-                if provider_generation != current_generation {
-                    let incident = retire_selected_send_values(sources);
-                    return fatal(Failure::ProgramGeneration, incident.is_some(), incident);
-                }
+
                 let (payload_source, ordinary_sources, seq_source, authored_trace_target) =
                     sources.into_parts();
                 assert!(
@@ -20129,7 +19961,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 };
                 PendingResidentSend::Prepared {
                     completion,
-                    provider_generation,
                     ordinary,
                     seq_trace,
                     payload: destination.bind_payload(sender.clone(), payload_source),
@@ -20144,7 +19975,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let PendingResidentSend::Prepared {
             completion,
-            provider_generation,
             mut ordinary,
             mut seq_trace,
             mut payload,
@@ -20155,24 +19985,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if !matches!(completion, PendingResidentSendCompletion::RustHost) {
             let incident = PendingResidentSend::Prepared {
                 completion,
-                provider_generation,
                 ordinary,
                 seq_trace,
                 payload,
             }
             .retire_with_incident();
             return fatal(Failure::StaleRequest, incident.is_some(), incident);
-        }
-        if provider_generation != current_generation {
-            let incident = PendingResidentSend::Prepared {
-                completion,
-                provider_generation,
-                ordinary,
-                seq_trace,
-                payload,
-            }
-            .retire_with_incident();
-            return fatal(Failure::ProgramGeneration, incident.is_some(), incident);
         }
 
         for index in 0..ordinary.len() {
@@ -20187,7 +20005,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     ordinary[index] = next;
                     return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared {
                         completion,
-                        provider_generation,
                         ordinary,
                         seq_trace,
                         payload,
@@ -20212,7 +20029,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return RustHostResidentSendSettlement::Retry(
                                 PendingResidentSend::Prepared {
                                     completion,
-                                    provider_generation,
                                     ordinary,
                                     seq_trace,
                                     payload,
@@ -20233,7 +20049,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 return RustHostResidentSendSettlement::Retry(
                                     PendingResidentSend::Prepared {
                                         completion,
-                                        provider_generation,
                                         ordinary,
                                         seq_trace,
                                         payload,
@@ -20257,7 +20072,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         return RustHostResidentSendSettlement::Retry(
                             PendingResidentSend::Prepared {
                                 completion,
-                                provider_generation,
                                 ordinary,
                                 seq_trace,
                                 payload,
@@ -20274,7 +20088,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         return RustHostResidentSendSettlement::Retry(
                             PendingResidentSend::Prepared {
                                 completion,
-                                provider_generation,
                                 ordinary,
                                 seq_trace,
                                 payload,
@@ -20291,10 +20104,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PendingResidentSendPayload::Dropped => {}
         }
 
-        let Some(vm) = vm_registries else {
+        let Some(_vm) = vm_registries else {
             let incident = PendingResidentSend::Prepared {
                 completion,
-                provider_generation,
                 ordinary,
                 seq_trace,
                 payload,
@@ -20302,17 +20114,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .retire_with_incident();
             return fatal(Failure::ProgramGeneration, incident.is_some(), incident);
         };
-        if dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm) != provider_generation {
-            let incident = PendingResidentSend::Prepared {
-                completion,
-                provider_generation,
-                ordinary,
-                seq_trace,
-                payload,
-            }
-            .retire_with_incident();
-            return fatal(Failure::ProgramGeneration, incident.is_some(), incident);
-        }
+
         if ordinary.iter().any(|event| {
             matches!(
                 event,
@@ -20329,7 +20131,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if matches!(error, dreamvm_port::SelectedTracePortBatchError::Storage) {
                     return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared {
                         completion,
-                        provider_generation,
                         ordinary,
                         seq_trace,
                         payload,
@@ -20627,7 +20428,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
         request: dreamvm_interp::SelectedSendRequest,
-        provider_generation: u64,
         ordinary: Vec<crate::task::PendingResidentOrdinarySendTrace>,
         seq_trace: Option<crate::task::PendingResidentSeqTraceSend>,
         port: dreamvm_term::Port,
@@ -20647,7 +20447,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Err(dreamvm_port::PortIdentityError::Storage) => {
                 return RunningResidentSendSettlement::Retry(PendingResidentSend::Prepared {
                     completion: PendingResidentSendCompletion::Beam(request),
-                    provider_generation,
                     ordinary,
                     seq_trace,
                     payload: PendingResidentSendPayload::Port {
@@ -20679,7 +20478,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Err(_) => {
                     return RunningResidentSendSettlement::Retry(PendingResidentSend::Prepared {
                         completion: PendingResidentSendCompletion::Beam(request),
-                        provider_generation,
                         ordinary,
                         seq_trace,
                         payload: PendingResidentSendPayload::Port {
@@ -20735,7 +20533,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     drop(badsig);
                     return RunningResidentSendSettlement::Retry(PendingResidentSend::Prepared {
                         completion: PendingResidentSendCompletion::Beam(request),
-                        provider_generation,
                         ordinary,
                         seq_trace,
                         payload: PendingResidentSendPayload::Port {
@@ -20756,7 +20553,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     drop((delivery, badsig));
                     return RunningResidentSendSettlement::Retry(PendingResidentSend::Prepared {
                         completion: PendingResidentSendCompletion::Beam(request),
-                        provider_generation,
                         ordinary,
                         seq_trace,
                         payload: PendingResidentSendPayload::Port {
@@ -21245,7 +21041,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "publication consumes its exact completion, provider generation, trace owners and payload in one terminal"
+        reason = "publication consumes its exact completion, trace owners and payload in one terminal"
     )]
     fn finish_prepared_selected_send(
         &mut self,
@@ -21253,7 +21049,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
         mut completion: crate::task::PendingResidentSendCompletion,
-        expected_provider_generation: u64,
         ordinary: Vec<crate::task::PendingResidentOrdinarySendTrace>,
         seq_trace: Option<crate::task::PendingResidentSeqTraceSend>,
         payload: crate::task::PendingResidentSendPayload,
@@ -21261,8 +21056,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use crate::task::PendingResidentSendPayload;
         use dreamvm_interp::SelectedSendFailure as Failure;
 
-        let provider_generation = match self.vm_registries {
-            Some(vm) => dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm),
+        match self.vm_registries {
+            Some(_) => (),
             None => {
                 let failure = self.abort_selected_send_completion(
                     task,
@@ -21272,18 +21067,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return RunningResidentSendSettlement::Fatal(failure);
             }
         };
-        if provider_generation != expected_provider_generation {
-            let failure = self.abort_selected_send_completion(
-                task,
-                &mut completion,
-                Failure::ProgramGeneration,
-            );
-            return RunningResidentSendSettlement::Fatal(failure);
-        }
+
         if let crate::task::PendingResidentSendCompletion::Beam(request) = &completion
-            && let Err(failure) = task
-                .interp
-                .validate_selected_send_completion(request, provider_generation)
+            && let Err(failure) = task.interp.validate_selected_send_completion(request)
         {
             let failure = self.abort_selected_send_completion(task, &mut completion, failure);
             return RunningResidentSendSettlement::Fatal(failure);
@@ -21348,7 +21134,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     heap_scope,
                     port_table,
                     request,
-                    expected_provider_generation,
                     ordinary,
                     seq_trace,
                     port,
@@ -21368,7 +21153,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return RunningResidentSendSettlement::Retry(
                         crate::task::PendingResidentSend::Prepared {
                             completion,
-                            provider_generation: expected_provider_generation,
                             ordinary,
                             seq_trace,
                             payload,
@@ -21382,7 +21166,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return RunningResidentSendSettlement::Retry(
                     crate::task::PendingResidentSend::Prepared {
                         completion,
-                        provider_generation: expected_provider_generation,
                         ordinary,
                         seq_trace,
                         payload,
@@ -60234,7 +60017,6 @@ impl ProcessKernel {
                 failure: Failure::StaleRequest,
             };
         };
-        let provider_generation = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
         let routes = match dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
             vm,
             &sender,
@@ -60247,15 +60029,6 @@ impl ProcessKernel {
             return RustHostResidentSendPreflightOutcome::Fatal {
                 target,
                 failure: Failure::UnsupportedPattern,
-            };
-        }
-        if routes
-            .iter()
-            .any(|route| route.generation != provider_generation)
-        {
-            return RustHostResidentSendPreflightOutcome::Fatal {
-                target,
-                failure: Failure::ProgramGeneration,
             };
         }
         let mut ordinary = Vec::new();
@@ -60313,7 +60086,6 @@ impl ProcessKernel {
             trace_target: prepared.trace_target,
             seq_trace_receiver: prepared.seq_trace_receiver,
             operation: prepared.operation,
-            provider_generation,
             routes,
             ordinary,
         })

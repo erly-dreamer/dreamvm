@@ -1269,7 +1269,6 @@ pub(crate) enum PendingResidentSend {
         trace_target: dreamvm_process::ResidentSendTraceTarget,
         seq_trace_receiver: Option<dreamvm_process::ResidentSeqTraceSendReceiver>,
         operation: dreamvm_process::ResidentSendTraceOperation,
-        provider_generation: u64,
         routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
         ordinary: Vec<PendingResidentOrdinarySendTrace>,
     },
@@ -1283,7 +1282,6 @@ pub(crate) enum PendingResidentSend {
         trace_target: dreamvm_process::ResidentSendTraceTarget,
         seq_trace_receiver: Option<dreamvm_process::ResidentSeqTraceSendReceiver>,
         operation: dreamvm_process::ResidentSendTraceOperation,
-        provider_generation: u64,
         routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
         ordinary: Vec<PendingResidentOrdinarySendTrace>,
         source: PendingNativeResidentSendSource,
@@ -1296,7 +1294,6 @@ pub(crate) enum PendingResidentSend {
     },
     Prepared {
         completion: PendingResidentSendCompletion,
-        provider_generation: u64,
         ordinary: Vec<PendingResidentOrdinarySendTrace>,
         seq_trace: Option<PendingResidentSeqTraceSend>,
         payload: PendingResidentSendPayload,
@@ -1508,7 +1505,6 @@ pub(crate) struct PendingResidentSendPreflight {
     pub(crate) trace_target: dreamvm_process::ResidentSendTraceTarget,
     pub(crate) seq_trace_receiver: Option<dreamvm_process::ResidentSeqTraceSendReceiver>,
     pub(crate) operation: dreamvm_process::ResidentSendTraceOperation,
-    pub(crate) provider_generation: u64,
     pub(crate) routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
     pub(crate) ordinary: Vec<PendingResidentOrdinarySendTrace>,
 }
