@@ -20,7 +20,7 @@
 %%     ERTS_MON_TYPE_SUSPEND demonitor handling,
 %%     erts_proc_sig_handle_incoming, execute_sys_tasks
 -module(waiting_suspend).
--export([run/0, worker/2, parked_worker/1, watched/0]).
+-export([run/0, worker/2, parked_worker/1, watched/0, traced_wait/1, token_receiver/0]).
 
 run() ->
     Parent = self(),
@@ -139,3 +139,13 @@ await_status(Pid, Wanted, Attempts) ->
             receive after 1 -> ok end,
             await_status(Pid, Wanted, Attempts - 1)
     end.
+
+%% A live host-operation sender carries a token prepared by real BEAM code.
+traced_wait(Target) ->
+    erlang:seq_trace(label, 88),
+    Target ! token_seed,
+    receive stop -> ok end.
+
+%% Observe the token installed by the actual selected receive boundary.
+token_receiver() ->
+    receive _Message -> erlang:seq_trace_info(label) end.

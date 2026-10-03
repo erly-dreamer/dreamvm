@@ -10,13 +10,21 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+
+fn selected_bif_table() -> BifTable {
+    let mut table = BifTable::new();
+    table.extend_process_bif_resolver();
+    table
+}
 use dreamvm_ir::lower;
 use dreamvm_node_substrate::{
     HostOp, ProcessEffectAck, ProcessEffectError, QuiescenceAck, SendDest, SubstrateQuery,
 };
-use dreamvm_process::{MsgToken, SeqTraceToken, SpawnOpts, signal_queue::Signal};
+use dreamvm_node_substrate::{SelectedHostSendSource, SelectedNativeExitSource};
+use dreamvm_process::{SpawnOpts, signal_queue::Signal};
 use dreamvm_sched::{EntryPoint, HaltKind, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Term};
+use dreamvm_term::{AtomIndex, OwnedTerm, Pid as DreamPid};
+use erly_etf::Term;
 use erly_symbols::{Atom, Pid as ErlPid};
 
 type LocalPidKey = (u32, u32);
@@ -30,14 +38,41 @@ const SENDER_SCHED: usize = 0;
 const RECEIVER_SCHED: usize = 1;
 const THIRD_SCHED: usize = 2;
 
+struct IdleHost;
+impl dreamvm_rust_process::RustProcess for IdleHost {
+    fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
+        Vec::new()
+    }
+}
+
+fn spawn_host(scheduler: &mut Scheduler) -> DreamPid {
+    let pid = scheduler
+        .admit_root_rust_host(
+            IdleHost,
+            dreamvm_sched::RootRustHostConfig::new(SpawnOpts::default(), "host_op_sender"),
+        )
+        .expect("admit actual native sender");
+    for _ in 0..16 {
+        if matches!(scheduler.run_one(), RunResult::Drained) {
+            break;
+        }
+    }
+    pid
+}
+
 fn spawn_parked(scheduler: &mut Scheduler, _suffix: &str) -> DreamPid {
-    let repr = dreamvm_loader::parse_beam(
-        dreamvm_test_fixtures::fixture_bytes("waiting_suspend"),
-    )
-    .expect("parse committed parked receiver");
+    spawn_actor(scheduler, "watched")
+}
+
+fn spawn_actor(scheduler: &mut Scheduler, function: &str) -> DreamPid {
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("waiting_suspend"))
+        .expect("parse committed parked receiver");
     let module = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
         .expect("lower committed parked receiver");
-    let function = scheduler.atom_table().intern("watched").expect("intern receiver");
+    let function = scheduler
+        .atom_table()
+        .intern(function)
+        .expect("intern receiver");
     let module = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate exact receive owner");
@@ -58,9 +93,16 @@ fn spawn_parked(scheduler: &mut Scheduler, _suffix: &str) -> DreamPid {
 }
 
 fn pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
+    pinned_pair_with("watched", "watched")
+}
+
+fn pinned_pair_with(
+    sender_function: &str,
+    receiver_function: &str,
+) -> (Vec<Scheduler>, DreamPid, DreamPid) {
     let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let primary = Scheduler::new(AtomTable::default(), selected_bif_table());
     let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
@@ -75,26 +117,53 @@ fn pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
     );
     let mut schedulers = set.into_schedulers();
 
-    let sender = spawn_parked(&mut schedulers[SENDER_SCHED], "sender");
+    let sender = spawn_host(&mut schedulers[SENDER_SCHED]);
     placement.lock().expect("placement map poisoned").insert(
         local_pid_key(&sender, schedulers[SENDER_SCHED].vm_identity_domain()),
         SENDER_SCHED,
     );
-    let receiver = spawn_parked(&mut schedulers[RECEIVER_SCHED], "receiver");
+    let receiver = spawn_actor(&mut schedulers[RECEIVER_SCHED], receiver_function);
     placement.lock().expect("placement map poisoned").insert(
         local_pid_key(&receiver, schedulers[RECEIVER_SCHED].vm_identity_domain()),
         RECEIVER_SCHED,
     );
+
+    if sender_function == "traced_wait" {
+        seed_host_token(&mut schedulers[SENDER_SCHED], &sender);
+    }
 
     assert!(!schedulers[SENDER_SCHED].test_contains_resident(&receiver));
     assert!(schedulers[RECEIVER_SCHED].test_contains_resident(&receiver));
     (schedulers, sender, receiver)
 }
 
+fn seed_host_token(scheduler: &mut Scheduler, host: &DreamPid) {
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("waiting_suspend"))
+        .unwrap();
+    let module = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
+    let module = scheduler
+        .activate_portable_module(Arc::new(module))
+        .unwrap();
+    let function = scheduler.atom_table().intern("traced_wait").unwrap();
+    let entry = scheduler
+        .prepare_selected_direct_entry(function, &[Term::Pid(host.to_erly())])
+        .unwrap();
+    scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
+    for _ in 0..16 {
+        scheduler.run_one();
+        if scheduler.test_with_resident(host, |process| process.has_selected_seq_trace_token())
+            == Some(true)
+        {
+            return;
+        }
+    }
+    panic!("the real BEAM token seed did not reach its native sender");
+}
+
 fn pinned_trio() -> (Vec<Scheduler>, DreamPid, DreamPid, DreamPid) {
     let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let primary = Scheduler::new(AtomTable::default(), selected_bif_table());
     let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
@@ -145,30 +214,66 @@ fn drain(scheduler: &mut Scheduler) {
     panic!("scheduler did not drain within the test budget");
 }
 
-fn owned(term: &Term) -> OffHeapTerm {
-    OffHeapTerm::detach(term)
+fn queue_send(scheduler: &mut Scheduler, from: DreamPid, dest: SendDest, value: &Term) {
+    let source = SelectedHostSendSource::from_etf(value, scheduler.vm_identity_domain()).unwrap();
+    scheduler
+        .host_op_sender()
+        .send_selected_host_source(from, dest, source)
+        .unwrap_or_else(|_| panic!("the live sender admits its exact semantic source"));
+    drain(scheduler);
+}
+
+fn queue_exit(
+    scheduler: &mut Scheduler,
+    from: DreamPid,
+    to: DreamPid,
+    value: &Term,
+    ack: Option<ProcessEffectAck>,
+) {
+    let source = SelectedHostSendSource::from_etf(value, scheduler.vm_identity_domain()).unwrap();
+    scheduler
+        .host_op_sender()
+        .send_selected_exit_source(from, to, source, ack)
+        .unwrap_or_else(|_| panic!("the live sender admits its exact exit source"));
+    drain(scheduler);
 }
 
 fn delivered_messages(scheduler: &mut Scheduler, receiver: &DreamPid) -> Vec<Term> {
-    scheduler.test_with_resident_ops(|residents| residents.ingest(receiver));
-    scheduler
-        .test_with_resident(receiver, |process| process.inbox.peek_all())
-        .expect("receiver remains resident")
+    scheduler.test_drain_scheduler_inbox();
+    let mut messages = Vec::new();
+    for _ in 0..64 {
+        match scheduler.test_take_mailbox_message(receiver) {
+            Ok(Some(value)) => messages.push(dreamvm_etf::owned_to_etf(value).unwrap()),
+            Ok(None) => return messages,
+            Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            )) => {}
+            Err(error) => panic!("selected mailbox take failed: {error:?}"),
+        }
+    }
+    panic!("mailbox observation exceeded the existing drain bound");
 }
 
 #[test]
 fn host_reply_reaches_a_sibling_owned_caller() {
     let (mut schedulers, sender, receiver) = pinned_pair();
-    let reply = Term::tuple2(Term::int(7), Term::int(42));
+    let reply = Term::Tuple(vec![Term::SmallInteger(7), Term::SmallInteger(42)]);
 
-    queue_and_drain(
-        &mut schedulers[SENDER_SCHED],
-        HostOp::Reply {
-            from: sender,
-            to: receiver.clone(),
-            msg: owned(&reply),
-        },
+    let reference = schedulers[SENDER_SCHED].eval_handle().mint_alias().unwrap();
+    let capability = dreamvm_messaging::ReplyTo::from_selected_parts(
+        receiver.clone(),
+        reference,
+        OwnedTerm::portable_small(7).unwrap(),
+        false,
     );
+    let (target, source) = capability
+        .into_unscoped_node_reply_source(42i64)
+        .unwrap_or_else(|_| panic!("prepare exact reply source"));
+    schedulers[SENDER_SCHED]
+        .host_op_sender()
+        .send_selected_reply_source(sender, target, source)
+        .unwrap_or_else(|_| panic!("admit exact reply source"));
+    drain(&mut schedulers[SENDER_SCHED]);
 
     assert_eq!(
         delivered_messages(&mut schedulers[RECEIVER_SCHED], &receiver),
@@ -180,18 +285,16 @@ fn host_reply_reaches_a_sibling_owned_caller() {
 fn host_pid_send_reaches_a_sibling_owned_process() {
     let (mut schedulers, sender, receiver) = pinned_pair();
 
-    queue_and_drain(
+    queue_send(
         &mut schedulers[SENDER_SCHED],
-        HostOp::Send {
-            from: sender,
-            dest: SendDest::LocalPid(receiver.clone()),
-            msg: owned(&Term::int(42)),
-        },
+        sender,
+        SendDest::LocalPid(receiver.clone()),
+        &Term::SmallInteger(42),
     );
 
     assert_eq!(
         delivered_messages(&mut schedulers[RECEIVER_SCHED], &receiver),
-        vec![Term::int(42)]
+        vec![Term::SmallInteger(42)]
     );
 }
 
@@ -200,19 +303,17 @@ fn host_exit_reaches_a_sibling_owned_process() {
     let (mut schedulers, sender, receiver) = pinned_pair();
     let (ack, rx) = ProcessEffectAck::channel();
 
-    queue_and_drain(
+    queue_exit(
         &mut schedulers[SENDER_SCHED],
-        HostOp::Exit {
-            from: sender,
-            to: receiver.clone(),
-            reason: owned(&Term::atom(Atom::known("boom"))),
-            ack: Some(ack),
-        },
+        sender,
+        receiver.clone(),
+        &Term::Atom(Atom::known("boom")),
+        Some(ack),
     );
-    assert_eq!(
+    assert!(matches!(
         rx.blocking_recv().expect("exit acknowledgement"),
-        Ok(dreamvm_node_substrate::ProcessEffectOutcome::Done)
-    );
+        Ok(dreamvm_node_substrate::ProcessEffectOutcome::ExitAccepted { fatal_self: false })
+    ));
 
     drain(&mut schedulers[RECEIVER_SCHED]);
     assert!(
@@ -224,7 +325,7 @@ fn host_exit_reaches_a_sibling_owned_process() {
 
 #[test]
 fn host_exit_to_remote_pid_queues_exit2() {
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler = Scheduler::new(AtomTable::default(), selected_bif_table());
     let token = scheduler
         .vm_identity_domain()
         .begin_distribution_incarnation()
@@ -241,28 +342,32 @@ fn host_exit_to_remote_pid_queues_exit2() {
     let sender = spawn_parked(&mut scheduler, "remote_exit_sender");
     let remote_node = Atom::from_utf8(b"peer@127.0.0.1").expect("valid node atom");
     let remote = DreamPid::external(ErlPid::new(remote_node, 17, 0, 1));
-    let reason = Term::tuple2(Term::atom(Atom::known("shutdown")), Term::int(7));
+    let reason = Term::Tuple(vec![
+        Term::Atom(Atom::known("shutdown")),
+        Term::SmallInteger(7),
+    ]);
     let (ack, rx) = ProcessEffectAck::channel();
 
-    queue_and_drain(
+    queue_exit(
         &mut scheduler,
-        HostOp::Exit {
-            from: sender.clone(),
-            to: remote.clone(),
-            reason: owned(&reason),
-            ack: Some(ack),
-        },
+        sender.clone(),
+        remote.clone(),
+        &reason,
+        Some(ack),
     );
-    assert_eq!(
+    assert!(matches!(
         rx.blocking_recv().expect("exit acknowledgement"),
-        Ok(dreamvm_node_substrate::ProcessEffectOutcome::Done)
-    );
+        Ok(dreamvm_node_substrate::ProcessEffectOutcome::ExitAccepted { fatal_self: false })
+    ));
 
     let pending = scheduler.dist_outbox().take_exits();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].from, sender);
     assert_eq!(pending[0].to, dreamvm_process::DistExitTarget::Pid(remote));
-    assert_eq!(pending[0].reason, owned(&reason));
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(pending[0].reason.clone()).unwrap(),
+        reason
+    );
 }
 
 #[test]
@@ -275,18 +380,16 @@ fn host_name_send_reaches_a_sibling_owned_process() {
         })
         .expect("register receiver name");
 
-    queue_and_drain(
+    queue_send(
         &mut schedulers[SENDER_SCHED],
-        HostOp::Send {
-            from: sender,
-            dest: SendDest::LocalName(name),
-            msg: owned(&Term::int(84)),
-        },
+        sender,
+        SendDest::LocalName(name),
+        &Term::SmallInteger(84),
     );
 
     assert_eq!(
         delivered_messages(&mut schedulers[RECEIVER_SCHED], &receiver),
-        vec![Term::int(84)]
+        vec![Term::SmallInteger(84)]
     );
 }
 
@@ -301,82 +404,84 @@ fn host_alias_send_reaches_a_sibling_owned_process() {
         residents.insert_alias(alias.clone(), receiver.clone());
     });
 
-    queue_and_drain(
+    queue_send(
         &mut schedulers[SENDER_SCHED],
-        HostOp::Send {
-            from: sender,
-            dest: SendDest::LocalAliasRef { alias_ref: alias },
-            msg: owned(&Term::int(126)),
-        },
+        sender,
+        SendDest::LocalAliasRef { alias_ref: alias },
+        &Term::SmallInteger(126),
     );
 
-    schedulers[RECEIVER_SCHED].test_with_resident_ops(|residents| residents.ingest(&receiver));
-    schedulers[RECEIVER_SCHED]
-        .test_with_resident(&receiver, |process| {
-            assert!(process.inbox.peek_all().is_empty());
-            match process.inbox.signal_iter().next() {
-                Some(Signal::AliasMsg { msg, .. }) => assert_eq!(*msg, Term::int(126)),
-                other => panic!("host alias send did not reach the sibling inbox: {other:?}"),
+    schedulers[RECEIVER_SCHED].test_drain_scheduler_inbox();
+    assert!(
+        schedulers[RECEIVER_SCHED]
+            .test_with_resident(&receiver, |process| {
+                process
+                    .inbox
+                    .signal_iter()
+                    .any(|signal| matches!(signal, Signal::AliasMsg { .. }))
+            })
+            .unwrap(),
+        "the alias remains an ordered signal before selected consumption"
+    );
+    assert_eq!(
+        delivered_messages(&mut schedulers[RECEIVER_SCHED], &receiver),
+        vec![Term::SmallInteger(126)]
+    );
+}
+
+fn token_receive_result(scheduler: &mut Scheduler, receiver: &DreamPid) -> Term {
+    for _ in 0..64 {
+        match scheduler.run_one() {
+            RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, value)
+                if &pid == receiver =>
+            {
+                return dreamvm_etf::owned_to_etf(value).unwrap();
             }
-        })
-        .expect("receiver remains resident");
+            RunResult::Exception(pid, error) if &pid == receiver => {
+                panic!("token receiver raised: {error:?}")
+            }
+            _ => {}
+        }
+    }
+    panic!("token receiver did not finish within the original drain bound");
 }
 
 #[test]
 fn tokenless_host_send_marks_the_sibling_message_with_a_nil_token() {
-    let (mut schedulers, sender, receiver) = pinned_pair();
-    queue_and_drain(
+    let (mut schedulers, sender, receiver) = pinned_pair_with("watched", "token_receiver");
+    queue_send(
         &mut schedulers[SENDER_SCHED],
-        HostOp::Send {
-            from: sender,
-            dest: SendDest::LocalPid(receiver.clone()),
-            msg: owned(&Term::int(1)),
-        },
+        sender,
+        SendDest::LocalPid(receiver.clone()),
+        &Term::SmallInteger(1),
     );
-
-    schedulers[RECEIVER_SCHED].test_with_resident_ops(|residents| residents.ingest(&receiver));
+    // OTP erl_bif_trace.c seq_trace_info returns [] for label without a token.
     assert_eq!(
-        schedulers[RECEIVER_SCHED]
-            .test_with_resident_mut_preserving_membership(&receiver, |process| {
-                process.inbox.consume_current_message()
-            })
-            .expect("receiver remains resident"),
-        Some(MsgToken::Nil)
+        token_receive_result(&mut schedulers[RECEIVER_SCHED], &receiver),
+        Term::Nil
     );
 }
 
 #[test]
 fn traced_host_send_installs_the_senders_token_on_a_sibling_receiver() {
-    let (mut schedulers, sender, receiver) = pinned_pair();
-    let token = SeqTraceToken {
-        label: Term::int(88),
-        ..Default::default()
-    };
-    schedulers[SENDER_SCHED]
-        .test_with_resident_mut_preserving_membership(&sender, |process| {
-            process.flags.seq_trace_token = Some(token);
-        })
-        .expect("sender remains resident");
-
-    queue_and_drain(
-        &mut schedulers[SENDER_SCHED],
-        HostOp::Send {
-            from: sender,
-            dest: SendDest::LocalPid(receiver.clone()),
-            msg: owned(&Term::int(2)),
-        },
+    let (mut schedulers, sender, receiver) = pinned_pair_with("traced_wait", "token_receiver");
+    assert!(
+        schedulers[SENDER_SCHED]
+            .test_with_resident(&sender, |process| process.has_selected_seq_trace_token())
+            .unwrap()
     );
-
-    schedulers[RECEIVER_SCHED].test_with_resident_ops(|residents| residents.ingest(&receiver));
-    match schedulers[RECEIVER_SCHED]
-        .test_with_resident_mut_preserving_membership(&receiver, |process| {
-            process.inbox.consume_current_message()
-        })
-        .expect("receiver remains resident")
-    {
-        Some(MsgToken::Token(token)) => assert_eq!(token.label, Term::int(88)),
-        other => panic!("host send did not carry the sender token: {other:?}"),
-    }
+    queue_send(
+        &mut schedulers[SENDER_SCHED],
+        sender,
+        SendDest::LocalPid(receiver.clone()),
+        &Term::SmallInteger(2),
+    );
+    let result = token_receive_result(&mut schedulers[RECEIVER_SCHED], &receiver);
+    assert!(
+        matches!(result, Term::Tuple(ref fields) if fields.len() == 2
+        && fields[0] == Term::Atom(Atom::known("label"))
+        && matches!(fields[1], Term::SmallInteger(88) | Term::Integer(88)))
+    );
 }
 
 #[test]
@@ -395,10 +500,10 @@ fn link_to_an_already_closed_sibling_reports_no_process_without_a_stale_half() {
         },
     );
 
-    assert_eq!(
+    assert!(matches!(
         rx.blocking_recv().expect("link acknowledgement"),
         Err(ProcessEffectError::NoProcess)
-    );
+    ));
     assert!(
         schedulers[SENDER_SCHED]
             .test_with_resident(&sender, |process| {
@@ -424,10 +529,14 @@ fn sibling_exit_accounts_for_a_link_admitted_before_inbox_closure() {
         },
     );
 
-    schedulers[RECEIVER_SCHED].terminate_process(
-        &receiver,
-        dreamvm_process::ExitReason::Abnormal(Term::atom(Atom::known("boom"))),
-    );
+    schedulers[RECEIVER_SCHED]
+        .host_op_sender()
+        .send_selected_native_exit_source(
+            receiver,
+            SelectedNativeExitSource::from_typed(Atom::known("boom")),
+        )
+        .unwrap_or_else(|_| panic!("admit target's exact terminal source"));
+    drain(&mut schedulers[RECEIVER_SCHED]);
     drain(&mut schedulers[SENDER_SCHED]);
 
     assert!(
@@ -449,10 +558,10 @@ fn deferred_sibling_link_turns_post_prepare_exit_into_noproc_link_exit() {
             ack: Some(ack),
         },
     );
-    assert_eq!(
+    assert!(matches!(
         rx.blocking_recv().expect("link prepare acknowledgement"),
         Ok(dreamvm_node_substrate::ProcessEffectOutcome::LinkPrepared { commit: true })
-    );
+    ));
     assert!(
         schedulers[SENDER_SCHED]
             .test_with_resident(&sender, |process| {
@@ -482,7 +591,7 @@ fn deferred_sibling_link_turns_post_prepare_exit_into_noproc_link_exit() {
 
 #[test]
 fn deferred_local_link_commit_does_not_overtake_an_older_fatal_exit() {
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler = Scheduler::new(AtomTable::default(), selected_bif_table());
     let source = spawn_parked(&mut scheduler, "ordered_link_source");
     let target = spawn_parked(&mut scheduler, "ordered_link_target");
     let (ack, rx) = ProcessEffectAck::channel();
@@ -495,22 +604,22 @@ fn deferred_local_link_commit_does_not_overtake_an_older_fatal_exit() {
             ack: Some(ack),
         },
     );
-    assert_eq!(
+    assert!(matches!(
         rx.blocking_recv().expect("link prepare acknowledgement"),
         Ok(dreamvm_node_substrate::ProcessEffectOutcome::LinkPrepared { commit: true })
-    );
+    ));
 
     // The host-op drain applies both operations before it runs either process.
     // The target record therefore still exists when CommitLink observes the
     // older fatal signal queued by Exit.
     let ingress = scheduler.host_op_sender();
     ingress
-        .send(HostOp::Exit {
-            from: source.clone(),
-            to: target.clone(),
-            reason: owned(&Term::atom(Atom::known("boom"))),
-            ack: None,
-        })
+        .send_selected_exit_source(
+            source.clone(),
+            target.clone(),
+            SelectedHostSendSource::from_typed(Atom::known("boom")),
+            None,
+        )
         .expect("scheduler holds the host-operation receiver");
     ingress
         .send(HostOp::CommitLink {
@@ -526,13 +635,24 @@ fn deferred_local_link_commit_does_not_overtake_an_older_fatal_exit() {
                 source_process.inbox.signal_iter().next(),
                 Some(Signal::Exit {
                     from,
-                    reason: dreamvm_process::ExitReason::Abnormal(reason),
+                    reason: dreamvm_process::ExitReason::Abnormal(_),
                     link_exit: true,
                     ..
-                }) if from == &target && *reason == Term::atom(Atom::known("noproc"))
+                }) if from == &target
             ));
         })
         .expect("source has not drained the linked exit yet");
+    let reason = (0..64)
+        .find_map(|_| match scheduler.run_one() {
+            RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Abnormal(reason), _)
+                if pid == source =>
+            {
+                Some(dreamvm_etf::owned_to_etf(reason).unwrap())
+            }
+            _ => None,
+        })
+        .expect("the earlier fatal exit settles the exact linked source");
+    assert_eq!(reason, Term::Atom(Atom::known("noproc")));
 }
 
 #[test]
@@ -559,10 +679,10 @@ fn abandoned_deferred_prepare_preserves_a_preexisting_sibling_link() {
             ack: Some(ack),
         },
     );
-    assert_eq!(
+    assert!(matches!(
         rx.blocking_recv().expect("link prepare acknowledgement"),
         Ok(dreamvm_node_substrate::ProcessEffectOutcome::LinkPrepared { commit: false })
-    );
+    ));
 
     assert!(
         schedulers[SENDER_SCHED]
@@ -586,7 +706,7 @@ fn abandoned_deferred_prepare_preserves_a_preexisting_sibling_link() {
 
 #[test]
 fn deferred_remote_link_publishes_only_when_committed() {
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler = Scheduler::new(AtomTable::default(), selected_bif_table());
     let token = scheduler
         .vm_identity_domain()
         .begin_distribution_incarnation()
@@ -613,10 +733,10 @@ fn deferred_remote_link_publishes_only_when_committed() {
             ack: Some(ack),
         },
     );
-    assert_eq!(
+    assert!(matches!(
         rx.blocking_recv().expect("remote link validation"),
         Ok(dreamvm_node_substrate::ProcessEffectOutcome::LinkPrepared { commit: true })
-    );
+    ));
     assert!(!scheduler.dist_outbox().has_pending_relationship_work());
     assert!(
         scheduler
@@ -666,14 +786,14 @@ fn quiescence_fence_waits_for_a_sibling_routed_exit_to_apply() {
     let fence = QuiescenceAck::new();
     let ingress = schedulers[SENDER_SCHED].host_op_sender();
     ingress
-        .send(HostOp::TerminateLocal {
-            pid: sender,
-            reason: Some(owned(&Term::atom(Atom::known("boom")))),
-        })
-        .expect("source scheduler remains alive");
+        .send_selected_native_exit_source(
+            sender,
+            SelectedNativeExitSource::from_typed(Atom::known("boom")),
+        )
+        .unwrap_or_else(|_| panic!("source scheduler remains alive"));
     ingress
         .send(HostOp::QuiescenceFence { ack: fence.clone() })
-        .expect("source scheduler remains alive");
+        .unwrap_or_else(|_| panic!("source scheduler remains alive"));
 
     drain(&mut schedulers[SENDER_SCHED]);
     assert!(
@@ -721,14 +841,14 @@ fn quiescence_fence_orders_sibling_work_before_a_node_wide_memory_read() {
     let fence = QuiescenceAck::new();
     let ingress = schedulers[SENDER_SCHED].host_op_sender();
     ingress
-        .send(HostOp::TerminateLocal {
-            pid: sender,
-            reason: Some(owned(&Term::atom(Atom::known("aggregate_boom")))),
-        })
-        .expect("source scheduler remains alive");
+        .send_selected_native_exit_source(
+            sender,
+            SelectedNativeExitSource::from_typed(Atom::known("aggregate_boom")),
+        )
+        .unwrap_or_else(|_| panic!("source scheduler remains alive"));
     ingress
         .send(HostOp::QuiescenceFence { ack: fence.clone() })
-        .expect("source scheduler remains alive");
+        .unwrap_or_else(|_| panic!("source scheduler remains alive"));
 
     drain(&mut schedulers[SENDER_SCHED]);
     assert!(
@@ -768,7 +888,7 @@ fn quiescence_fence_orders_sibling_work_before_a_node_wide_memory_read() {
 
 #[test]
 fn quiescence_fence_orders_local_ingress_before_a_liveness_query() {
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler = Scheduler::new(AtomTable::default(), selected_bif_table());
     let first = spawn_parked(&mut scheduler, "local_first");
     let second = spawn_parked(&mut scheduler, "local_second");
     queue_and_drain(
@@ -785,14 +905,14 @@ fn quiescence_fence_orders_local_ingress_before_a_liveness_query() {
     let fence = QuiescenceAck::new();
     let ingress = scheduler.host_op_sender();
     ingress
-        .send(HostOp::TerminateLocal {
-            pid: first,
-            reason: Some(owned(&Term::atom(Atom::known("local_boom")))),
-        })
-        .expect("scheduler remains alive");
+        .send_selected_native_exit_source(
+            first,
+            SelectedNativeExitSource::from_typed(Atom::known("local_boom")),
+        )
+        .unwrap_or_else(|_| panic!("scheduler remains alive"));
     ingress
         .send(HostOp::QuiescenceFence { ack: fence.clone() })
-        .expect("scheduler remains alive");
+        .unwrap_or_else(|_| panic!("scheduler remains alive"));
     drain(&mut scheduler);
     assert!(fence.wait(), "local causal work reached applied quiescence");
 
@@ -815,7 +935,7 @@ fn quiescence_fence_fails_when_a_participating_scheduler_has_stopped() {
     schedulers[SENDER_SCHED]
         .host_op_sender()
         .send(HostOp::QuiescenceFence { ack: fence.clone() })
-        .expect("source scheduler remains alive");
+        .unwrap_or_else(|_| panic!("source scheduler remains alive"));
     drain(&mut schedulers[SENDER_SCHED]);
 
     assert!(
@@ -897,14 +1017,14 @@ fn quiescence_fence_repeats_when_exit_propagation_crosses_an_arrived_scheduler()
     let fence = QuiescenceAck::new();
     let ingress = schedulers[SENDER_SCHED].host_op_sender();
     ingress
-        .send(HostOp::TerminateLocal {
-            pid: first,
-            reason: Some(owned(&Term::atom(Atom::known("chain_boom")))),
-        })
-        .expect("source scheduler remains alive");
+        .send_selected_native_exit_source(
+            first,
+            SelectedNativeExitSource::from_typed(Atom::known("chain_boom")),
+        )
+        .unwrap_or_else(|_| panic!("source scheduler remains alive"));
     ingress
         .send(HostOp::QuiescenceFence { ack: fence.clone() })
-        .expect("source scheduler remains alive");
+        .unwrap_or_else(|_| panic!("source scheduler remains alive"));
 
     drain(&mut schedulers[SENDER_SCHED]);
     drain(&mut schedulers[THIRD_SCHED]);

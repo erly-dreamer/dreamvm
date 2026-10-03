@@ -39,7 +39,14 @@ fn int(n: i64) -> Term {
     } else if let Ok(n) = i32::try_from(n) {
         Term::Integer(n)
     } else {
-        Term::BigInt(n.into())
+        Term::BigInt(erly_etf::BigInt {
+            sign: if n < 0 {
+                erly_etf::Sign::Negative
+            } else {
+                erly_etf::Sign::Positive
+            },
+            digits: n.unsigned_abs().to_le_bytes().to_vec(),
+        })
     }
 }
 
@@ -82,7 +89,7 @@ fn tuple(elems: Vec<Term>) -> Term {
 
 fn call(function: &str, arity: u32, args: &[Term]) -> Result<Term, Class> {
     assert_eq!(args.len(), arity as usize);
-    let harness = dreamvm_test_harness::new_harness();
+    let harness = new_harness();
     let result = harness.call(
         "fun_call_test",
         "apply_local",

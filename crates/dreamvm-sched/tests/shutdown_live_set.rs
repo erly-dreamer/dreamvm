@@ -10,7 +10,9 @@ use dreamvm_sched::{EntryPoint, Scheduler};
 use dreamvm_term::Pid as DreamPid;
 
 fn seed_application_master(scheduler: &mut Scheduler, master: &DreamPid) {
-    scheduler.test_seed_application_master(master.clone());
+    scheduler
+        .test_seed_application_master(master.clone())
+        .expect("admit application master in its VM");
 }
 
 fn drive_selected_close(scheduler: &mut Scheduler, pid: &DreamPid) {
@@ -18,7 +20,11 @@ fn drive_selected_close(scheduler: &mut Scheduler, pid: &DreamPid) {
     // the next scheduler turn retires it. Created processes need no BEAM slot.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
     while scheduler.test_contains_resident(pid) {
-        assert!(std::time::Instant::now() < deadline, "selected close did not retire its resident; {}", scheduler.render_process_snapshot());
+        assert!(
+            std::time::Instant::now() < deadline,
+            "selected close did not retire its resident; {}",
+            scheduler.render_process_snapshot()
+        );
         let _ = scheduler.run_one();
         scheduler.park_for_io_public(1);
     }
@@ -119,6 +125,12 @@ fn graceful_shutdown_tracks_exact_live_set_publication() {
 
     let mut foreign = Scheduler::new(AtomTable::default(), BifTable::new());
     let foreign_pid = foreign.test_admit_resident(SpawnOpts::default());
-    seed_application_master(&mut scheduler, &foreign_pid);
+    assert!(
+        matches!(
+            scheduler.test_seed_application_master(foreign_pid),
+            Err(dreamvm_term::RegionSetTermBuildRejection::PidIdentity)
+        ),
+        "another VM's local identity cannot enter the application table"
+    );
     assert_shutdown_idle(&mut scheduler);
 }

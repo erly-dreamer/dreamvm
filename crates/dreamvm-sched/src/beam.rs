@@ -5926,13 +5926,17 @@ impl Scheduler {
 
     /// Seed one application-master row without executing the named target.
     ///
+    /// # Errors
+    ///
+    /// Returns the selected build rejection for an inadmissible PID identity.
+    ///
     /// # Panics
     ///
     /// Panics if the isolated fixture cannot build or publish its fixed row,
     /// or an unrelated key collides with its fixed lexical hash.
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]
-    pub fn test_seed_application_master(&mut self, master: dreamvm_term::Pid) {
+    pub fn test_seed_application_master(&mut self, master: dreamvm_term::Pid) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
         use dreamvm_gc::Rootset;
         use dreamvm_term::{PreparedTermBuildPlan, TermBuildRootMap};
         self.init_otp_ac_tab_ets();
@@ -5958,8 +5962,7 @@ impl Scheduler {
                     |_| Ok::<_, core::convert::Infallible>(Rootset::with_capacity(0)),
                 )
                 .unwrap()
-                .build()
-                .unwrap();
+                .build()?;
             let (built, _, _, incident) = commit.into_parts();
             assert!(!incident);
             let mut row_word = scope.nil();
@@ -5986,8 +5989,8 @@ impl Scheduler {
                 .into_iter()
                 .next()
                 .unwrap();
-            (hash, key, row)
-        });
+            Ok::<_, dreamvm_term::RegionSetTermBuildRejection>((hash, key, row))
+        })?;
         let dreamvm_ets::ResidentEtsTableLookup::Live(table) = self
             .env
             .resident_ets_registry
@@ -6022,6 +6025,7 @@ impl Scheduler {
         table
             .commit(mutation)
             .unwrap_or_else(|_| panic!("application-master row publication"));
+        Ok(())
     }
     /// Publish the isolated-boot `ac_tab` through one unpublished resident
     /// table draft. OTP's application controller creates its own table during

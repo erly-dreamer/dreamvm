@@ -71,9 +71,6 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::ExitReason;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_sched::SchedulerExitReason;
 use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
@@ -116,13 +113,8 @@ fn drive(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> EtfTerm {
     let mut idle_parks = 0;
     for _ in 0..30_000 {
         match sched.run_one() {
-            #[cfg(feature = "term-heap-kernel-migration")]
             RunResult::Exited(pid, _, value) if &pid == entry => {
                 return dreamvm_etf::owned_to_etf(value).expect("portable compile result");
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            RunResult::Exited(pid, _, value) if &pid == entry => {
-                return dreamvm_etf::dream_to_etf(&value).expect("portable compile result");
             }
             RunResult::Exception(pid, exc) if &pid == entry => {
                 panic!("entry process raised: {exc:?}")
@@ -262,7 +254,8 @@ fn compile_forms_produces_loadable_beam_binary() {
     let atoms = sched.arc_atom_table();
     let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on the OTP code path for the compile_forms probe");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms)
+        .expect("pack validated kernel application descriptor");
 
     let boot = BootScript {
         name: "compile_forms_probe_boot".into(),
@@ -447,7 +440,8 @@ fn compile_file_produces_beam_file() {
     let atoms = sched.arc_atom_table();
     let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on OTP code path");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms)
+        .expect("pack validated kernel application descriptor");
     let boot = BootScript {
         name: "compile_file_probe_boot".into(),
         version: "1.0".into(),
@@ -556,13 +550,8 @@ fn drive_with_drains(
     let mut consecutive_drains = 0u64;
     for _ in 0..max_slots {
         match sched.run_one() {
-            #[cfg(feature = "term-heap-kernel-migration")]
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
                 return dreamvm_etf::owned_to_etf(value).expect("portable compile:file result");
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return dreamvm_etf::dream_to_etf(&value).expect("portable compile:file result");
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 panic!("entry exited abnormally: {reason:?}")

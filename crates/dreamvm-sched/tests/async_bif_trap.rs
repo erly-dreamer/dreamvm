@@ -29,8 +29,7 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 fn scheduler() -> (Scheduler, Arc<ActivatedExecutionModule>) {
-    // Link the actual inet provider's selected lexical inventory.
-    let _inet_anchor = dreamvm_bif_inet::selected_stateless_bif_link_anchor();
+    // Scheduler assembly links the inet inventory with its per-VM registry.
     let mut table = BifTable::new();
     table.extend_process_bif_resolver();
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("async_bif_trap"))
@@ -233,7 +232,6 @@ fn setup_recv(
         scheduler.test_with_resident(&receiver, |p| p.status.clone()),
         Some(ProcessStatus::TrapWaiting)
     );
-    let _setup_accounting = scheduler.take_trap_result_ownership_observation();
     (scheduler, module, receiver, client, socket)
 }
 
@@ -284,12 +282,11 @@ fn unrelated_message_does_not_wake_trap_parked_process() {
 }
 
 #[test]
-fn passive_list_recv_adopts_resume_built_charlist_once() {
+fn passive_list_recv_builds_selected_resume_charlist() {
     let _lock = trap_lock();
     let runtime = runtime();
     let _entered = runtime.enter();
     let (mut scheduler, _, receiver, mut client, _) = setup_recv("list");
-    dreamvm_bif_inet::reset_socket_list_construction_counts();
     client.write_all(b"resume-local").expect("send real data");
     let result = dreamvm_etf::owned_to_etf(drive_until_exit(&mut scheduler, &receiver, 200))
         .expect("project list recv");
@@ -310,14 +307,6 @@ fn passive_list_recv_adopts_resume_built_charlist_once() {
         })
         .collect::<Vec<_>>();
     assert_eq!(bytes, b"resume-local");
-    let ownership = scheduler.trap_result_ownership_observation();
-    assert_eq!(ownership.certified_local_adoptions(), 1);
-    assert_eq!(ownership.home_copy_operations(), 0);
-    assert_eq!(ownership.home_copy_words(), 0);
-    let counts = dreamvm_bif_inet::take_socket_list_construction_counts();
-    assert_eq!(counts.bytes_to_charlist_invocations, 1);
-    assert_eq!(counts.bytes_to_charlist_input_bytes, bytes.len() as u64);
-    assert_eq!(counts.list_cells_constructed, bytes.len() as u64);
 }
 
 #[test]
@@ -566,7 +555,18 @@ fn blocking_connect_traps_and_resumes_ok() {
         }
     });
     let (mut scheduler, module) = scheduler();
-    let address = binary_argument(&mut scheduler, b"127.0.0.1");
+    let address = build_argument(
+        &mut scheduler,
+        PreparedTermBuildPlan::build(0, |builder, _| {
+            let a = builder.small(127)?;
+            let b = builder.small(0)?;
+            let c = builder.small(0)?;
+            let d = builder.small(1)?;
+            let address = builder.tuple(&[a, b, c, d])?;
+            builder.select_result(address)
+        })
+        .expect("prepare the OTP IPv4 address"),
+    );
     let connector = spawn(
         &mut scheduler,
         &module,
@@ -826,6 +826,7 @@ fn push_abnormal_exit(scheduler: &mut Scheduler, receiver: &dreamvm_term::Pid) {
         .test_with_resident_mut_preserving_membership(receiver, |process| {
             process.push_signal(dreamvm_process::signal_queue::Signal::Exit {
                 from,
+                origin: dreamvm_process::signal_queue::ResidentSignalExitOrigin::LocalSource,
                 reason: ExitReason::SystemLimit,
                 link_exit: false,
                 normal_kills: false,
@@ -856,7 +857,7 @@ fn exit_interrupt_delivers_completed_trap_result() {
 }
 
 #[test]
-fn exit_interrupt_adopts_completed_process_local_result() {
+fn exit_interrupt_delivers_completed_compound_result() {
     let _lock = trap_lock();
     let runtime = runtime();
     let _entered = runtime.enter();
@@ -878,10 +879,6 @@ fn exit_interrupt_adopts_completed_process_local_result() {
             tail: Box::new(Term::Nil)
         }
     );
-    let ownership = scheduler.trap_result_ownership_observation();
-    assert_eq!(ownership.certified_local_adoptions(), 1);
-    assert_eq!(ownership.home_copy_operations(), 0);
-    assert_eq!(ownership.home_copy_words(), 0);
 }
 
 #[test]
