@@ -58,12 +58,25 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 /// Build a scheduler, lower + register `<caller>.beam`, spawn `caller:run()`,
 /// and drive to completion. Returns the entry pid's exit value.
 fn drive_caller(dir: &Path, caller: &str) -> Term {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut sched = Scheduler::new(AtomTable::default(), bifs);
+    for name in ["otp/erlang", "otp/erts_internal"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse actual purge dependency");
+        let module = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower actual purge dependency");
+        sched
+            .activate_portable_module(std::sync::Arc::new(module))
+            .expect("activate exact purge dependency");
+    }
     sched.code_path_mut().add_pathz(dir.to_path_buf());
 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
+    let module: DreamModule =
+        lower(&repr, sched.arc_environment().bifs.bif_table.as_ref()).expect("lower caller");
     let module = sched
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("activate exact caller owner");
@@ -86,6 +99,14 @@ fn drive_caller(dir: &Path, caller: &str) -> Term {
                 panic!("purge caller exits abnormally: {reason:?}")
             }
             RunResult::Exception(pid, err) if pid == entry => {
+                if let dreamvm_sched::InterpError::OwnedUncaughtException(exception) = err {
+                    let (class, flags, reason, stacktrace) = exception.into_parts();
+                    panic!(
+                        "purge caller raised class={class:?} flags={flags:?} reason={:?} stacktrace={:?}",
+                        dreamvm_etf::owned_to_etf(reason).expect("actual exception reason"),
+                        dreamvm_etf::owned_to_etf(stacktrace).expect("actual exception stacktrace")
+                    );
+                }
                 panic!("entry raised: {err:?}")
             }
             RunResult::Drained => panic!("scheduler drained with no exit"),
