@@ -1598,7 +1598,7 @@ fn local_registered_tuple_port_uses_the_port_terminal() {
     let port = scenario
         .scheduler
         .port_table_mut()
-        .open_port(&config, port_owner, &tokio::runtime::Handle::current())
+        .open_port(&config, port_owner.clone(), &tokio::runtime::Handle::current())
         .expect("open local cat port");
     let name = Atom::known("selected_send_tuple_port");
     let name_index = scenario
@@ -1611,12 +1611,16 @@ fn local_registered_tuple_port_uses_the_port_terminal() {
         .test_with_resident_ops(|residents| residents.register_port(name_index, port.clone()))
         .expect("register local port");
     let node = scenario.local_node();
+    // OTP io.c requires the command envelope PID to be the connected owner.
+    // Keep that owner alive while the separate sender returns normally.
     let sender = scenario.spawn(
-        "port_tuple_bang",
+        "bang",
         &[
-            EtfTerm::Atom(name),
-            EtfTerm::Atom(node),
-            EtfTerm::Binary(b"port payload".to_vec()),
+            tuple([EtfTerm::Atom(name), EtfTerm::Atom(node)]),
+            tuple([
+                EtfTerm::Pid(port_owner.to_erly()),
+                tuple([atom("command"), EtfTerm::Binary(b"port payload".to_vec())]),
+            ]),
         ],
     );
     let result = returned(scenario.drive_until_completion(&sender));
@@ -1624,7 +1628,7 @@ fn local_registered_tuple_port_uses_the_port_terminal() {
         matches!(result,
             EtfTerm::Tuple(ref fields)
                 if fields.len() == 2
-                    && fields[0] == EtfTerm::Pid(sender.to_erly())
+                    && fields[0] == EtfTerm::Pid(port_owner.to_erly())
                     && matches!(&fields[1], EtfTerm::Tuple(command)
                         if command.len() == 2
                             && command[0] == atom("command")
