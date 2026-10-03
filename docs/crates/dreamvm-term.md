@@ -72,8 +72,9 @@ length and all children before copying any root, then drops the reader at the
 call boundary.
 
 A bounded rooted semantic pair qualifies its two canonical root roles once per
-invocation. The immutable owner and role slices remain borrowed while tasks
-advance. Descendant admission does not replace either canonical root; a
+invocation. Its targeted HAMT and Flat descriptor probes and generic fallback
+share the same immutable reader while preserving exact slot and payload checks.
+The immutable owner and role slices remain borrowed while tasks advance. Descendant admission does not replace either canonical root; a
 required holder rebind returns first. The memo is lexical only, and the next
 invocation rechecks role receipts and publication before requalification.
 

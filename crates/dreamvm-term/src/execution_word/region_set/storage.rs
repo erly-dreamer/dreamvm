@@ -7897,7 +7897,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         // A Hybrid map is already an exact published descriptor object.
         // Qualify its targeted authority directly rather than projecting the
         // same object again through the generic semantic view.
-        if let Some((reference, descriptor)) = owner.map_update_hamt_descriptor_with_reference(word)
+        if let Some((reference, descriptor)) =
+            owner.map_update_hamt_descriptor_with_open_source(word, open_source)
             && matches!(&descriptor.semantic, HamtSemanticAuthority::Hybrid { .. })
         {
             return Ok(Some(LiveSemanticObject::Resident(
@@ -7910,7 +7911,9 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         {
             return Ok(None);
         }
-        if let Some((reference, map)) = owner.map_update_flat_descriptor(word) {
+        if let Some((reference, map)) =
+            owner.map_update_flat_descriptor_with_open_source(word, open_source)
+        {
             // The targeted projection qualifies this owner's live header and
             // exact descriptor. Its marker is the same semantic source marker.
             owner
@@ -7966,8 +7969,11 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 )));
             }
         }
-        let source =
-            LiveRegionSemanticSource::new(owner, word).map_err(map_map_update_plan_rejection)?;
+        let source = match open_source.as_ref() {
+            Some(source) => LiveRegionSemanticSource::from_open_source(owner, source, word),
+            None => LiveRegionSemanticSource::new(owner, word),
+        }
+        .map_err(map_map_update_plan_rejection)?;
         source
             .root_value()
             .map(|value| match value {
@@ -37753,6 +37759,14 @@ impl RegionSetOwner {
         &self,
         source: ExecutionWord,
     ) -> Option<(DescriptorReference, &HamtDescriptor)> {
+        self.map_update_hamt_descriptor_with_open_source(source, &mut None)
+    }
+
+    fn map_update_hamt_descriptor_with_open_source<'owner>(
+        &'owner self,
+        source: ExecutionWord,
+        open_source: &mut Option<LiveB5Source<'owner>>,
+    ) -> Option<(DescriptorReference, &'owner HamtDescriptor)> {
         let DecodedExecutionWord::External(reference) = source.decode().ok()? else {
             return None;
         };
@@ -37761,7 +37775,10 @@ impl RegionSetOwner {
         }
         let one_based_slot = NonZeroU32::new(reference.owner_slot())?;
         let index = usize::try_from(one_based_slot.get() - 1).ok()?;
-        let published = LiveB5Source::open_region_set_detach(self).ok()?;
+        if open_source.is_none() {
+            *open_source = Some(LiveB5Source::open_region_set_detach(self).ok()?);
+        }
+        let published = open_source.as_ref()?;
         let (slot, plan, record) = published.record_pointer(index).ok()?;
         if plan.kind != DescriptorRecordKind::HamtMap {
             return None;
@@ -37789,6 +37806,14 @@ impl RegionSetOwner {
         &self,
         source: ExecutionWord,
     ) -> Option<(DescriptorReference, &ResidentFlatMapDescriptor)> {
+        self.map_update_flat_descriptor_with_open_source(source, &mut None)
+    }
+
+    fn map_update_flat_descriptor_with_open_source<'owner>(
+        &'owner self,
+        source: ExecutionWord,
+        open_source: &mut Option<LiveB5Source<'owner>>,
+    ) -> Option<(DescriptorReference, &'owner ResidentFlatMapDescriptor)> {
         let DecodedExecutionWord::External(reference) = source.decode().ok()? else {
             return None;
         };
@@ -37797,7 +37822,10 @@ impl RegionSetOwner {
         }
         let one_based_slot = NonZeroU32::new(reference.owner_slot())?;
         let index = usize::try_from(one_based_slot.get() - 1).ok()?;
-        let published = LiveB5Source::open_region_set_detach(self).ok()?;
+        if open_source.is_none() {
+            *open_source = Some(LiveB5Source::open_region_set_detach(self).ok()?);
+        }
+        let published = open_source.as_ref()?;
         let (slot, plan, record) = published.record_pointer(index).ok()?;
         if plan.kind != DescriptorRecordKind::ResidentFlatMap {
             return None;
