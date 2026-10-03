@@ -60,7 +60,16 @@ fn decode(value: OwnedTerm) -> Vec<Token> {
     let mut visitor = TokenVisitor::default();
     value
         .visit_consuming(&mut visitor)
-        .expect("selected net-kernel result has one portable tuple shape");
+        .unwrap_or_else(|error| match error {
+            dreamvm_term::OwnedTermVisitFailure::Visitor(error) => panic!("{error}"),
+            dreamvm_term::OwnedTermVisitFailure::Storage => panic!("projection storage exhausted"),
+            dreamvm_term::OwnedTermVisitFailure::Projection => panic!("invalid owned projection"),
+            dreamvm_term::OwnedTermVisitFailure::Resource => panic!("unexpected resource"),
+            dreamvm_term::OwnedTermVisitFailure::PrivateTerm => panic!("unexpected private term"),
+            dreamvm_term::OwnedTermVisitFailure::MagicReferenceSave(_) => {
+                panic!("unexpected magic reference publication failure")
+            }
+        });
     visitor.0
 }
 

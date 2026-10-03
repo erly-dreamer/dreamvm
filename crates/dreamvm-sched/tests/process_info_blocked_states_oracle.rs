@@ -45,7 +45,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use erly_etf::Term;
 
 /// Load a fixture, spawn `Module:run/0`, drive to completion, return the exit
 /// value. Mirrors `process_info_cross_oracle::run_fixture`. A wedge surfaces as
@@ -77,8 +77,24 @@ fn run_fixture(fixture_name: &str) -> Term {
     let mut consecutive_drains = 0;
     for _ in 0..20_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if pid == entry_pid => return value,
+            RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, value)
+                if pid == entry_pid =>
+            {
+                return dreamvm_etf::owned_to_etf(value)
+                    .expect("project actual process-info result");
+            }
+            RunResult::Exited(pid, reason, _) if pid == entry_pid => {
+                panic!("fixture {fixture_name}: entry exits abnormally: {reason:?}");
+            }
             RunResult::Exception(pid, err) if pid == entry_pid => {
+                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &err {
+                    panic!(
+                        "fixture {fixture_name}: entry raised {:?}, reason {:?}, stacktrace {:?}",
+                        exception.class(),
+                        dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                        dreamvm_etf::owned_to_etf(exception.stacktrace().clone()),
+                    );
+                }
                 panic!("fixture {fixture_name}: entry pid raised: {err:?}")
             }
             RunResult::Drained => {
@@ -95,31 +111,25 @@ fn run_fixture(fixture_name: &str) -> Term {
     panic!("fixture {fixture_name}: entry pid did not exit within 20_000 slots")
 }
 
-fn list_elems(mut term: &Term) -> Vec<Term> {
-    let mut out = Vec::new();
-    loop {
-        match term.view() {
-            ReprView::Nil => return out,
-            ReprView::Cons(head, tail) => {
-                out.push(head.clone());
-                term = tail;
-            }
-            other => panic!("expected proper list, found {other:?}"),
-        }
+fn list_elems(term: &Term) -> Vec<Term> {
+    match term {
+        Term::Nil => Vec::new(),
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements.clone(),
+        other => panic!("expected proper list, found {other:?}"),
     }
 }
 
 fn atom_str(term: &Term, what: &str) -> String {
-    match term.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_owned(),
+    match term {
+        Term::Atom(a) => a.as_str().to_owned(),
         other => panic!("{what} must be an atom, got {other:?}"),
     }
 }
 
 /// `{Key, Value}` -> `(key_string, value)`.
 fn key_value(term: &Term, what: &str) -> (String, Term) {
-    match term.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => (
+    match term {
+        Term::Tuple(elems) if elems.len() == 2 => (
             atom_str(&elems[0], &format!("{what} key")),
             elems[1].clone(),
         ),
@@ -140,12 +150,13 @@ fn proplist_get(list: &Term, key: &str) -> Term {
 
 /// `{M, F, A}` -> `(module, function, arity)`.
 fn mfa_3tuple(term: &Term, what: &str) -> (String, String, i64) {
-    match term.view() {
-        ReprView::Tuple(elems) if elems.len() == 3 => (
+    match term {
+        Term::Tuple(elems) if elems.len() == 3 => (
             atom_str(&elems[0], &format!("{what} module")),
             atom_str(&elems[1], &format!("{what} function")),
-            match elems[2].view() {
-                ReprView::Int(n) => n,
+            match &elems[2] {
+                Term::SmallInteger(n) => i64::from(*n),
+                Term::Integer(n) => i64::from(*n),
                 other => panic!("{what} arity must be an integer, got {other:?}"),
             },
         ),
@@ -160,8 +171,8 @@ fn process_info_blocked_states_match_otp() {
     // hibernate wedge surfaces as the run_fixture "drained" panic.
     let result = run_fixture("process_info_blocked_states");
 
-    let top = match result.view() {
-        ReprView::Tuple(elems) if elems.len() == 3 => elems,
+    let top = match &result {
+        Term::Tuple(elems) if elems.len() == 3 => elems,
         other => panic!("run/0 must return {{ok, HibInfo, WaitInfo}}, got {other:?}"),
     };
     assert_eq!(atom_str(&top[0], "leading tag"), "ok");
@@ -180,10 +191,7 @@ fn process_info_blocked_states_match_otp() {
     );
     // current_stacktrace = [] (the stack was discarded on hibernate).
     assert!(
-        matches!(
-            proplist_get(hib, "current_stacktrace").view(),
-            ReprView::Nil
-        ),
+        matches!(proplist_get(hib, "current_stacktrace"), Term::Nil),
         "a hibernated process reports an EMPTY current_stacktrace (OTP 29.0.5)"
     );
     // status = waiting (NOT suspended -- the prior DREAM mapping was wrong).
@@ -195,8 +203,8 @@ fn process_info_blocked_states_match_otp() {
     // message_queue_len = 0.
     assert!(
         matches!(
-            proplist_get(hib, "message_queue_len").view(),
-            ReprView::Int(0)
+            proplist_get(hib, "message_queue_len"),
+            Term::SmallInteger(0) | Term::Integer(0)
         ),
         "a hibernated process has an empty mailbox -> {{message_queue_len, 0}}"
     );
