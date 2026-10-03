@@ -1817,7 +1817,8 @@ fn fiber_remote_registered_call_matches_name_target_down() {
         FiberFuture::from_body(build("remote-registered-down"), move |fib| {
             match fib.call(destination, Ping { seq: 9 }, Timeout::infinity()) {
                 Err(CallError::ServerDown(reason)) => assert!(
-                    matches!(reason.borrow().raw().view(), ReprView::Atom(atom) if atom.atom().as_str() == "noconnection")
+                    dreamvm_etf::owned_to_etf(reason).unwrap()
+                        == erly_etf::Term::Atom(erly_symbols::Atom::known("noconnection"))
                 ),
                 other => panic!("expected noconnection ServerDown, got {other:?}"),
             }
@@ -2037,7 +2038,8 @@ fn fiber_remote_call_noconnection_down_clears_without_redundant_demonitor() {
         FiberFuture::from_body(build("remote-down"), move |fib| {
             match fib.call(remote_for_body, Ping { seq: 9 }, Timeout::infinity()) {
                 Err(CallError::ServerDown(reason)) => assert!(
-                    matches!(reason.borrow().raw().view(), ReprView::Atom(a) if a.atom().as_str() == "noconnection")
+                    dreamvm_etf::owned_to_etf(reason).unwrap()
+                        == erly_etf::Term::Atom(erly_symbols::Atom::known("noconnection"))
                 ),
                 other => panic!("expected noconnection ServerDown, got {other:?}"),
             }
@@ -2083,7 +2085,8 @@ fn fiber_remote_call_surfaces_remote_exit_reason() {
         FiberFuture::from_body(build("remote-exit"), move |fib| {
             match fib.call(remote_for_body, Ping { seq: 12 }, Timeout::infinity()) {
                 Err(CallError::ServerDown(reason)) => assert!(
-                    matches!(reason.borrow().raw().view(), ReprView::Atom(a) if a.atom().as_str() == "shutdown")
+                    dreamvm_etf::owned_to_etf(reason).unwrap()
+                        == erly_etf::Term::Atom(erly_symbols::Atom::known("shutdown"))
                 ),
                 other => panic!("expected remote ServerDown(shutdown), got {other:?}"),
             }
@@ -2593,10 +2596,10 @@ fn fiber_remote_multi_call_preserves_noconnection_as_server_down() {
             let Err(CallError::ServerDown(reason)) = result else {
                 panic!("BEAM distribution failure must be ServerDown: {result:?}");
             };
-            assert!(matches!(
-                reason.borrow().raw().view(),
-                ReprView::Atom(atom) if atom.atom().as_str() == "noconnection"
-            ));
+            assert!(
+                dreamvm_etf::owned_to_etf(reason).unwrap()
+                    == erly_etf::Term::Atom(erly_symbols::Atom::known("noconnection"))
+            );
             normal_completion()
         })
         .expect("stack alloc"),
@@ -2807,12 +2810,14 @@ fn fiber_absolute_deadline_timers_fire() {
             .expect("a self-addressed absolute timer is local");
         loop {
             if let Delivery::Foreign(term) = fiber.recv::<u64>() {
-                let ReprView::Tuple(parts) = term.borrow().raw().view() else {
+                let envelope =
+                    dreamvm_etf::owned_to_etf(term).expect("project the received timer envelope");
+                let erly_etf::Term::Tuple(parts) = &envelope else {
                     continue;
                 };
                 if parts.len() == 3
-                    && matches!(parts[1].view(), ReprView::Ref(r) if r == &timer)
-                    && matches!(parts[2].view(), ReprView::Int(2))
+                    && parts[1] == erly_etf::Term::Reference(timer.to_erly())
+                    && parts[2] == erly_etf::Term::SmallInteger(2)
                 {
                     break;
                 }
