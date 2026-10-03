@@ -91,7 +91,12 @@ fn owned_pid(sched: &mut Scheduler, identity: DreamPid) -> OwnedTerm {
     }
     panic!("PID producer exceeded 2000 slots")
 }
-fn route_call(sched: &mut Scheduler, name: &str, args: Vec<OwnedTerm>) -> OwnedTerm {
+fn route_call(
+    sched: &mut Scheduler,
+    mut peer: Option<&mut Scheduler>,
+    name: &str,
+    args: Vec<OwnedTerm>,
+) -> OwnedTerm {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
         "runtime_authority_routes",
     ))
@@ -102,6 +107,9 @@ fn route_call(sched: &mut Scheduler, name: &str, args: Vec<OwnedTerm>) -> OwnedT
     let pid =
         sched.spawn_activated_module(module, EntryPoint { function, args }, SpawnOpts::default());
     for _ in 0..2_000 {
+        if let Some(peer) = peer.as_deref_mut() {
+            let _ = peer.run_one();
+        }
         match sched.run_one() {
             RunResult::Exited(exited, dreamvm_sched::SchedulerExitReason::Normal, value)
                 if exited == pid =>
@@ -192,6 +200,7 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
     let target = owned_pid(&mut schedulers[PROFILER_SCHED], profiler.clone());
     drop(route_call(
         &mut schedulers[PROFILER_SCHED],
+        None,
         "profile",
         vec![target],
     ));
@@ -273,11 +282,15 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
     }
     assert!(worker_exited, "the real-BEAM profile worker must exit");
 
-    drop(route_call(
-        &mut schedulers[PROFILER_SCHED],
-        "clear_profile",
-        vec![],
-    ));
+    {
+        let (primary, siblings) = schedulers.split_at_mut(1);
+        drop(route_call(
+            &mut primary[PROFILER_SCHED],
+            Some(&mut siblings[0]),
+            "clear_profile",
+            vec![],
+        ));
+    }
 
     // Drain scheduler 1's cross-scheduler inbox. `stuck/0` has no receive
     // clauses, so it parks again without consuming the profile messages.

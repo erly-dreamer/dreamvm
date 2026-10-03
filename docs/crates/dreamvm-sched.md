@@ -3480,6 +3480,14 @@ and the unclassified `other` remainder. Scheduler and runnable-process profile
 events are edge-triggered; a process that merely exhausts its reductions stays
 runnable and must not emit a false inactive/active pair.
 
+Retained process profile events resolve the current target at dispatch and
+prepare its globally qualified delivery route before building the rootless
+payload. System-message publication preserves the token and uses shared
+arrival ingress for sibling homes. A prepublication refusal retains the edge
+and its VM-wide sequence; accepted publication and contained retirement never
+replay it. This route does not require a Rust-host sender attachment or a
+local resident lookup at the producing home.
+
 The retired inverse native-tracer callback path and its cross-slot owning-term
 payload are deleted. Current trace producers retain their canonical source
 roles through the existing destination inventory and prepared publication.

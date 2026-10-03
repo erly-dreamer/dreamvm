@@ -49206,6 +49206,58 @@ impl ProcessKernel {
         Ok((work, published))
     }
 
+    /// Publish a VM-generated profile payload through its exact owner route.
+    /// Prepublication refusal leaves the caller's captured edge available.
+    #[cfg(feature = "beam")]
+    pub(crate) fn publish_selected_profile_message(
+        &mut self,
+        target: &DreamPid,
+        plan: PreparedTermBuildPlan,
+    ) -> Result<(), ()> {
+        let Some(route) = self.state.prepare_resident_delivery_route(target).map_err(|_| ())?
+        else {
+            return Ok(());
+        };
+        let (payload, retirement_incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            self.state.term_domain_lease(),
+            plan,
+            |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+        ).map_err(|_| ())?;
+        if retirement_incident {
+            tracing::error!(target: "dreamvm_sched::system_profile",
+                "profile payload build contained an owner-retirement panic");
+        }
+        let message = match dreamvm_process::ResidentStagedMessage::try_from_selected_system_payload(
+            payload,
+            dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
+        ) {
+            Ok(message) => message,
+            Err(payload) => {
+                if let Some(incident) = retire_selected_send_values(payload) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return Err(());
+            }
+        };
+        let delivery = match route.prepare_user_message_recover(message) {
+            Ok(delivery) => delivery,
+            Err((route, message)) => {
+                if let Some(incident) = retire_selected_send_values((route, message)) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return Err(());
+            }
+        };
+        // Commit owns accepted arrival entries, including sibling-home notices.
+        // A contained postpublication incident must never replay the edge.
+        if let Err(incident) = self.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+        }) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+        Ok(())
+    }
+
     /// Publish one already-prepared rootless build into an exact mailbox.
     ///
     /// Port delivery uses this entry after cloning and preparing the guarded

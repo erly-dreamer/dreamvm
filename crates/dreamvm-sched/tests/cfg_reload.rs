@@ -52,7 +52,11 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
 }
 
-fn report_process_exception(pid: dreamvm_term::Pid, error: dreamvm_interp::InterpError) {
+fn report_process_exception(
+    pid: dreamvm_term::Pid,
+    error: dreamvm_interp::InterpError,
+    scheduler: &Scheduler,
+) {
     if let dreamvm_interp::InterpError::OwnedUncaughtException(error) = error {
         let (class, _, reason, stacktrace) = error.into_parts();
         let reason = dreamvm_etf::owned_to_etf(reason).expect("portable exception reason");
@@ -63,8 +67,12 @@ fn report_process_exception(pid: dreamvm_term::Pid, error: dreamvm_interp::Inter
             return;
         }
         panic!(
-            "config reload process {pid:?} raised: class={class:?} reason={reason:?} stack={:?}",
-            dreamvm_etf::owned_to_etf(stacktrace)
+            "config reload process {pid:?} raised: class={class:?} reason={reason:?} stack={:?} \
+             erts_internal dispatchable={}",
+            dreamvm_etf::owned_to_etf(stacktrace),
+            scheduler.is_module_dispatchable(&dreamvm_term::AtomIndex::pack(
+                Atom::known("erts_internal"), 0, 0,
+            )),
         );
     }
     panic!("config reload process {pid:?} failed: {error:?}");
@@ -212,7 +220,7 @@ fn run_cfg_reload_driver(otp_root: &Path) -> EtfTerm {
                 return dreamvm_etf::owned_to_etf(value).expect("portable config reload result");
             }
             RunResult::Exception(pid, err) => {
-                report_process_exception(pid, err);
+                report_process_exception(pid, err, &sched);
             }
             RunResult::Drained => {
                 sched.park_for_io_public(10);
@@ -344,7 +352,7 @@ fn run_cfg_reload_driver_v2(otp_root: &Path) -> EtfTerm {
                 return dreamvm_etf::owned_to_etf(value).expect("portable config reload result");
             }
             RunResult::Exception(pid, err) => {
-                report_process_exception(pid, err);
+                report_process_exception(pid, err, &sched);
             }
             RunResult::Drained => {
                 sched.park_for_io_public(10);

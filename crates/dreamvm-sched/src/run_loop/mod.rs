@@ -2260,19 +2260,13 @@ impl Scheduler {
             };
             match receiver {
                 SelectedSystemProfileTarget::Process(pid) => {
-                    let source = dreamvm_node_substrate::SelectedHostSendSource::from_typed(
-                        helpers::SelectedProfileMessage(event.clone()),
-                    );
-                    if let Err(source) = self.host_op_sender().send_selected_host_source(
-                        pid.clone(),
-                        dreamvm_node_substrate::SendDest::LocalPid(pid),
-                        source,
-                    ) {
-                        if source.retire_with_incident().is_some() {
-                            tracing::error!(target: "dreamvm_sched::system_profile",
-                                "profile source retirement contained a panic");
-                        }
-                        // The retained edge and its global sequence remain pending.
+                    let plan = match event.destination_plan() {
+                        Ok(plan) => plan,
+                        Err(dreamvm_term::RegionSetTermBuildRejection::Allocation
+                            | dreamvm_term::RegionSetTermBuildRejection::Capacity) => return false,
+                        Err(error) => panic!("valid profile event build failed: {error:?}"),
+                    };
+                    if self.kernel.publish_selected_profile_message(&pid, plan).is_err() {
                         return false;
                     }
                 }
