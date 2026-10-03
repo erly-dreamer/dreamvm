@@ -1729,7 +1729,8 @@ as BEAM reductions because it has no reduction safepoints and claiming a
 precise equivalence would be false.
 
 NIF initialization retains its exact request while making deterministic
-progress. Allocation refusal parks that request until the existing delayed
+progress. Start, resume, and document installation keep their move-only
+carriers in separate call frames under the same complete root inventory. Allocation refusal parks that request until the existing delayed
 resident service; it cannot immediately requeue as ordinary yielded work.
 
 Rustler-compatible calls preserve that same rule. Their descriptor owns a

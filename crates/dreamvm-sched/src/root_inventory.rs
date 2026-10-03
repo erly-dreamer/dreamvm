@@ -3802,24 +3802,47 @@ impl<'roots> RunningRootInventory<'roots> {
             "a resident NIF-init detach retains its complete running root plan"
         );
 
-        if !interp
+        // Mutually exclusive detach phases keep their move-only carriers in
+        // separate frames while this complete inventory remains borrowed.
+        let outcome = if !interp
             .resident_nif_init_detach_installed(request)
             .map_err(RunningResidentNifInitPreparationFailure::Request)?
         {
-            let source = interp
-                .resident_nif_init_detach_source(request)
-                .map_err(RunningResidentNifInitPreparationFailure::Request)?;
-            let detach = term_context
-                .start_resident_nif_init_detach(term_lease, source)
-                .map_err(|_| RunningResidentNifInitPreparationFailure::Source)?;
-            interp
-                .install_resident_nif_init_detach(request, detach)
-                .map_err(RunningResidentNifInitPreparationFailure::Request)?;
-            // Consume the lexical proofs before resuming access to their owners.
-            let _ = (process, zero, table);
-            return Ok(RunningResidentNifInitDetachOutcome::Retry { work_charged: 0 });
-        }
+            Self::start_resident_nif_init_detach_phase(interp, term_context, term_lease, request)
+        } else {
+            Self::resume_resident_nif_init_detach_phase(interp, term_context, term_lease, request)
+        };
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (process, zero, table);
+        outcome
+    }
 
+    #[inline(never)]
+    fn start_resident_nif_init_detach_phase(
+        interp: &mut InterpreterProcess,
+        term_context: &dreamvm_process::ProcessTermContext<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        request: &dreamvm_interp::ResidentNifInitRequest,
+    ) -> Result<RunningResidentNifInitDetachOutcome, RunningResidentNifInitPreparationFailure> {
+        let source = interp
+            .resident_nif_init_detach_source(request)
+            .map_err(RunningResidentNifInitPreparationFailure::Request)?;
+        let detach = term_context
+            .start_resident_nif_init_detach(term_lease, source)
+            .map_err(|_| RunningResidentNifInitPreparationFailure::Source)?;
+        interp
+            .install_resident_nif_init_detach(request, detach)
+            .map_err(RunningResidentNifInitPreparationFailure::Request)?;
+        Ok(RunningResidentNifInitDetachOutcome::Retry { work_charged: 0 })
+    }
+
+    #[inline(never)]
+    fn resume_resident_nif_init_detach_phase(
+        interp: &mut InterpreterProcess,
+        term_context: &dreamvm_process::ProcessTermContext<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        request: &dreamvm_interp::ResidentNifInitRequest,
+    ) -> Result<RunningResidentNifInitDetachOutcome, RunningResidentNifInitPreparationFailure> {
         let refresh_work = interp
             .with_resident_nif_init_detach_mut(request, |detach| {
                 term_context.refresh_resident_nif_init_detach_after_collection(term_lease, detach)
@@ -3886,23 +3909,37 @@ impl<'roots> RunningRootInventory<'roots> {
                 }
             }
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready { work_charged: work } => {
-                let detach = interp
-                    .take_resident_nif_init_detach(request)
-                    .map_err(RunningResidentNifInitPreparationFailure::Request)?;
-                let source = term_context
-                    .finish_resident_nif_init_detach(term_lease, detach)
-                    .map_err(|_| RunningResidentNifInitPreparationFailure::Source)?;
-                interp
-                    .install_resident_nif_init_document_session(request, source)
-                    .map_err(RunningResidentNifInitPreparationFailure::Request)?;
+                Self::finish_resident_nif_init_detach_phase(
+                    interp,
+                    term_context,
+                    term_lease,
+                    request,
+                )?;
                 RunningResidentNifInitDetachOutcome::DocumentReady {
                     work_charged: work_charged(work),
                 }
             }
         };
-        // Consume the lexical proofs before resuming access to their owners.
-        let _ = (process, zero, table);
         Ok(outcome)
+    }
+
+    #[inline(never)]
+    fn finish_resident_nif_init_detach_phase(
+        interp: &mut InterpreterProcess,
+        term_context: &dreamvm_process::ProcessTermContext<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        request: &dreamvm_interp::ResidentNifInitRequest,
+    ) -> Result<(), RunningResidentNifInitPreparationFailure> {
+        let detach = interp
+            .take_resident_nif_init_detach(request)
+            .map_err(RunningResidentNifInitPreparationFailure::Request)?;
+        let source = term_context
+            .finish_resident_nif_init_detach(term_lease, detach)
+            .map_err(|_| RunningResidentNifInitPreparationFailure::Source)?;
+        interp
+            .install_resident_nif_init_document_session(request, source)
+            .map_err(RunningResidentNifInitPreparationFailure::Request)?;
+        Ok(())
     }
 
     /// Advance one Rustler argument source cohort without argument replay.
