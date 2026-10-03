@@ -1,62 +1,16 @@
-//! Arrival-order ordering between a deferred link-EXIT signal and a plain
-//! message for a NON-PARKED (Runnable/Running) target.
+//! Arrival order between a linked EXIT and a later ordinary message.
 //!
-//! # The invariant under test
-//!
-//! OTP keeps signals (link-EXIT, monitor-DOWN, ...) and ordinary messages in
-//! ONE arrival-ordered queue (`erl_proc_sig_queue.c`). When a non-message
-//! signal is folded into the message queue at the receiver's next receive, it
-//! is spliced in AT ITS ARRIVAL POSITION -- not appended to the tail
-//! (`convert_to_msg`: `*next_sig = msg` replaces the signal in place; the
-//! converted message inherits the signal's slot, and `mlenoffs` carries the
-//! count of messages that arrived after it). So a link-EXIT that ARRIVES
-//! before a later message is processed BEFORE that message.
-//!
-//! DREAM splits the inbound queue: plain messages land straight in the
-//! `Mailbox`, but typed signals sit in a separate per-process `SignalQueue`
-//! and are converted to a mailbox message only at the receiver's next
-//! `LoopRec` (`drain_signals`), where the converted message is APPENDED TO THE
-//! MAILBOX TAIL (`Process::push_with_token`). So a link-EXIT that arrives
-//! before a later message, but is drained after that message is already in the
-//! mailbox, is processed OUT of causal order: the later message is seen first.
-//!
-//! # Why NON-PARKED specifically
-//!
-//! The realistic consumer-facing case -- a parked (`Waiting`) trapping target
-//! (idle gen_servers / supervisors) -- is already fixed: `exit_process`
-//! converts a parked trapper's link-EXIT to a mailbox message in causal order
-//! at exit time (`dreamvm-process` `table.rs`, the `status == Waiting &&
-//! trap_exit` branch). The residual is the NON-PARKED (Runnable/Running)
-//! target, which still takes `exit_process`'s deferred `push_signal` path and
-//! drains the EXIT to the tail at its own next `LoopRec`.
-//!
-//! # The repro (run-queue order `[W, S, T]`)
-//!
-//! 1. T traps exits and is linked to W. T is Runnable but has NOT yet run
-//!    (so it is non-parked when W dies; the parked-case fix does not fire).
-//! 2. W exits abnormally -> a link-EXIT signal lands in T's signal queue
-//!    while T is Runnable (`exit_process` deferred path).
-//! 3. S then sends T a plain message M (lands behind the EXIT in the inbox).
-//! 4. T runs: at `LoopRec` the drain folds the EXIT into the message queue at
-//!    its arrival slot (ahead of M), then matches the head -> sees the EXIT.
-//!
-//! OTP order: `{'EXIT', W, system_limit}` then M. DREAM now matches; before the fix
-//! DREAM tail-appended the converted EXIT and saw M first (the pinned bug).
-//!
-//! # Status: GREEN (fixed)
-//!
-//! The structural fix landed: messages and signals share one arrival-ordered
-//! [`dreamvm_process::Inbox`] (chunk 1), and the receive-time `drain_signals`
-//! folds a converted Exit/DOWN signal into the message queue AT ITS ARRIVAL
-//! SLOT instead of the tail (chunk 2), matching OTP `convert_to_msg`. See
-//! `docs/design/otp-surface/signal-message-arrival-ordering.md`. This test was committed
-//! RED first and pins the invariant against regression.
+//! Both arrive while the real BEAM receiver is Runnable and has never run.
+//! Its sibling scheduler completes the linked worker's terminal publication
+//! before the later message is admitted. The receive must fold the EXIT at
+//! its original arrival slot, ahead of the later message, matching OTP's
+//! `erl_proc_sig_queue.c::convert_to_msg` in-place replacement.
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::{ExitReason, SpawnOpts};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use erly_etf::Term;
 
 /// Lower the committed BEAM receiver without running it before signal arrival.
@@ -77,19 +31,37 @@ fn receive_return_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::
 // ---------------------------------------------------------------------------
 #[test]
 fn nonparked_link_exit_before_later_message() {
-    let mut sched = make_scheduler();
-    let (t_module, run_idx) = receive_return_module(sched.atom_table());
-    let (w_module, _) = receive_return_module(sched.atom_table());
+    let primary = make_scheduler();
+    let placements = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let resolver = std::sync::Arc::clone(&placements);
+    let domain = primary.vm_identity_domain().clone();
+    let set = SchedulerSet::build_with_home_of(
+        primary,
+        2,
+        std::sync::Arc::new(move |pid| {
+            let key = pid.local_parts(&domain).expect("same VM placement");
+            *resolver
+                .lock()
+                .expect("placement lock")
+                .get(&key)
+                .unwrap_or(&0)
+        }),
+    );
+    let mut schedulers = set.into_schedulers();
+    let mut receiver = schedulers.pop().expect("receiver home");
+    let mut sched = schedulers.pop().expect("worker home");
+    let (t_module, run_idx) = receive_return_module(receiver.atom_table());
+    let (w_module, worker_run_idx) = receive_return_module(sched.atom_table());
 
     // T: the trapping target. Spawned FIRST so it is the run-queue head, but
-    // NOT run yet -- it must be non-parked (Runnable) when W dies.
-    let t_module = sched
+    // NOT run yet, it must be non-parked (Runnable) when W dies.
+    let t_module = receiver
         .activate_portable_module(std::sync::Arc::new(t_module))
         .expect("activate trapping target module");
-    let t = sched.spawn_activated_module(
+    let t = receiver.spawn_activated_module(
         t_module,
         EntryPoint {
-            function: run_idx.clone(),
+            function: run_idx,
             args: vec![],
         },
         SpawnOpts::default(),
@@ -102,47 +74,98 @@ fn nonparked_link_exit_before_later_message() {
     let w = sched.spawn_activated_module(
         w_module,
         EntryPoint {
-            function: run_idx,
+            function: worker_run_idx,
             args: vec![],
         },
         SpawnOpts::default(),
     );
 
+    placements
+        .lock()
+        .expect("placement lock")
+        .insert(t.local_parts(receiver.vm_identity_domain()).unwrap(), 1);
+    placements
+        .lock()
+        .expect("placement lock")
+        .insert(w.local_parts(sched.vm_identity_domain()).unwrap(), 0);
     // T traps exits, is linked to W, and is explicitly Runnable (non-parked).
-    sched
+    receiver
         .test_with_resident_mut_preserving_membership(&t, |process| {
             process.flags.trap_exit = true;
         })
         .expect("T is resident");
-    assert!(sched.test_with_resident_ops(|residents| residents.link(&t, &w)));
+    assert!(receiver.test_with_resident_ops(|residents| residents.link(&t, &w)));
+    // Apply cross-home link setup without dispatching the receiver.
+    for _ in 0..64 {
+        if sched
+            .test_with_resident(&w, |process| {
+                process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.links.iter().any(|peer| *peer == t))
+            })
+            .unwrap_or(false)
+        {
+            break;
+        }
+        let _ = sched.run_one();
+    }
+    assert!(
+        sched
+            .test_with_resident(&w, |process| {
+                process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.links.iter().any(|peer| *peer == t))
+            })
+            .unwrap_or(false),
+        "the worker's incoming link is installed before termination"
+    );
 
-    // Step 1 (W exits): the link-EXIT lands in T's signal queue. Because T is
-    // Runnable (not Waiting), exit_process takes the DEFERRED push_signal path
-    // -- the residual bug's code path -- rather than the parked-case fix.
+    // Drive the worker's terminal transaction while the receiver stays Runnable.
     // This canonical scalar abnormal terminal needs no fabricated resident root.
     sched.terminate_process(&w, ExitReason::SystemLimit);
 
+    for _ in 0..64 {
+        if !sched.test_contains_resident(&w) {
+            break;
+        }
+        let _ = sched.run_one();
+    }
+    assert!(
+        !sched.test_contains_resident(&w),
+        "worker terminal completes before late publication"
+    );
+    assert_eq!(
+        receiver.test_with_resident(&t, |p| p.status.clone()),
+        Some(dreamvm_process::ProcessStatus::Runnable)
+    );
+    assert!(
+        receiver
+            .test_with_resident(&t, |p| p.has_pending_signals())
+            .unwrap(),
+        "the worker's linked EXIT arrives before the late message"
+    );
+
     // Step 2: publish the later atom through the selected owned ingress.
-    let receiver_entry = sched
+    let receiver_entry = receiver
         .atom_table()
         .intern("receive_one")
         .expect("entry atom");
-    let mut message_cohort = sched
+    let mut message_cohort = receiver
         .prepare_selected_direct_entry(
             receiver_entry,
             &[Term::Atom("late_msg".parse().expect("late atom"))],
         )
         .expect("prepare exact owned message cohort");
     let late = message_cohort.args.pop().expect("one owned message");
-    assert!(sched.test_deliver_owned_message(&t, late));
+    assert!(receiver.test_deliver_owned_message(&t, late));
 
     // Step 3 (T runs): the drain folds the EXIT into the message queue at its
     // arrival slot (ahead of M), then matches the head. The first message T
     // consumes is the Exited return value.
-    let first = run_until_exit(&mut sched, &t);
+    let first = run_until_exit(&mut receiver, &t);
 
     // OTP: the link-EXIT arrived first, so the first message is
-    // `{'EXIT', W, system_limit}` -- and DREAM now matches (it returned `late_msg`
+    // `{'EXIT', W, system_limit}`, and DREAM now matches (it returned `late_msg`
     // before the fix).
     assert_eq!(
         first,
