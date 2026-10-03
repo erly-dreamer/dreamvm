@@ -1504,15 +1504,6 @@ these audited seams and follow ADR 0021's necessary-FFI rules.
 No foundation crate depends on this crate. Scheduler and interpreter code may
 consume its registries, delivery predicates, and trap helpers at higher layers.
 
-## Focused list-construction observation
-
-The non-default `test-observability` feature retains the stopped-runtime
-socket-list counter snapshot shape. The removed owning payload builders were
-its producers, so those fields remain zero in canonical execution. They do
-not measure destination-owned socket payload construction, surviving cells,
-or cross-thread active delivery. Current semantic and ownership evidence uses
-the real socket differentials below.
-
 ## Verification
 
 Run the crate tests and repository gate for every change:

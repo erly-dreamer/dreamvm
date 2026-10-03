@@ -92,8 +92,6 @@ mod getifaddrs;
 mod http_parser;
 
 mod inet_driver_selected;
-#[cfg(feature = "test-observability")]
-mod list_observability;
 mod monitor;
 // Native `prim_net` host: the modern `net` API backend (ADR 0025). Intercepts
 // the `prim_net` public API (called cross-module from `net.erl`) so
@@ -135,11 +133,6 @@ pub use inet_driver_selected::{
     InetDriverListenEffectResult, InetDriverListenError, InetDriverListenRequest,
     InetDriverNameError, InetDriverOpenError, InetDriverPort, InetDriverProtocol,
     PreparedInetDriverOpen, PreparedInetDriverSetopts, UnsupportedInetDriverOption,
-};
-#[cfg(feature = "test-observability")]
-pub use list_observability::{
-    SocketListConstructionCounts, reset_socket_list_construction_counts,
-    take_socket_list_construction_counts,
 };
 
 #[doc(hidden)]

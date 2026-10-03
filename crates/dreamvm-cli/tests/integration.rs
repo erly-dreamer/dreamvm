@@ -3884,8 +3884,6 @@ fn non_distributed_daemon_writes_merged_runtime_observation() {
         assert!(scheduler["scheduler_work"].is_object());
         assert!(scheduler["message_path"].is_object());
         assert!(scheduler["garbage_collection"].is_object());
-        assert!(scheduler["socket_list_construction"].is_object());
-        assert!(scheduler["trap_result_ownership"].is_object());
         assert!(scheduler["running_process_gc_roots"].is_object());
     }
     let scheduler_work = &report["scheduler_work"];
@@ -3921,14 +3919,6 @@ fn non_distributed_daemon_writes_merged_runtime_observation() {
             + garbage_collection["hibernate_requests"].as_u64().unwrap()
             + garbage_collection["minor_escalations"].as_u64().unwrap()
     );
-    let socket_lists = &report["socket_list_construction"];
-    assert!(
-        socket_lists["list_cells_constructed"].as_u64().unwrap()
-            >= socket_lists["bytes_to_charlist_input_bytes"]
-                .as_u64()
-                .unwrap()
-    );
-    assert!(report["trap_result_ownership"].is_object());
     let running_process_gc_roots = &report["running_process_gc_roots"];
     assert_eq!(
         running_process_gc_roots["running_process_root_slots"]

@@ -3456,14 +3456,9 @@ snapshots with the corresponding `merge_from` method. The shared
 `Scheduler::take_migration_override_observation` snapshots are taken once after
 all siblings stop and are not merged per scheduler. Reading live siblings is
 intentionally unsupported because most counters are plain scheduler-owned
-integers. Caller-thread collection and socket-builder snapshots must likewise
+integers. Caller-thread collection snapshots must likewise
 be taken inside each scheduler thread before it exits; joining the thread first
 cannot recover thread-local state.
-
-Trap-result ownership counters report certified local adoptions, generic home
-copy operations, and the young-region words allocated by those copies. They
-make a removed ownership pass visible without inferring it from later GC
-movement.
 
 This contract covers Store-backed scheduler slots and typed ownership
 boundaries. It adds no raw-pointer probe to `unsafe-jit`; generated map updates

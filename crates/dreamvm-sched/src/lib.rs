@@ -158,9 +158,6 @@ pub use spawn_child::{
 pub mod runtime_observation {
     pub use crate::authority_observation::SchedulerAuthoritySnapshot;
     pub use crate::gc_root_observation::RunningProcessGcRootSnapshot;
-    pub use dreamvm_bif_inet::{
-        SocketListConstructionCounts, take_socket_list_construction_counts,
-    };
     pub use dreamvm_gc::{GcObservationSnapshot, take_gc_observation};
     pub use dreamvm_process::authority_observation::ProcessAuthoritySnapshot;
     pub use dreamvm_resources::cross_sched::{

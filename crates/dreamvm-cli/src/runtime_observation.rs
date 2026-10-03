@@ -15,10 +15,8 @@ use dreamvm_interp::map_update_observation::{
 use dreamvm_process::message_observation::{MailboxTargetState, MessageSnapshot};
 use dreamvm_sched::Scheduler;
 use dreamvm_sched::runtime_observation::{
-    GcObservationSnapshot, RunningProcessGcRootSnapshot, SocketListConstructionCounts,
-    take_gc_observation, take_socket_list_construction_counts,
+    GcObservationSnapshot, RunningProcessGcRootSnapshot, take_gc_observation,
 };
-use dreamvm_sched::trap_result_observation::TrapResultOwnershipSnapshot;
 use dreamvm_sched::work_observation::SchedulerWorkSnapshot;
 use serde::Serialize;
 
@@ -30,8 +28,6 @@ pub(crate) struct StoppedRuntimeObservation {
     scheduler_work: SchedulerWorkSnapshot,
     message_path: MessageSnapshot,
     garbage_collection: GcObservationSnapshot,
-    socket_list_construction: SocketListConstructionCounts,
-    trap_result_ownership: TrapResultOwnershipSnapshot,
     running_process_gc_roots: RunningProcessGcRootSnapshot,
     map_updates: MapUpdateObservationSnapshot,
 }
@@ -47,8 +43,6 @@ impl StoppedRuntimeObservation {
             scheduler_work: scheduler.scheduler_work_observation(),
             message_path: scheduler.message_observation(),
             garbage_collection: take_gc_observation(),
-            socket_list_construction: take_socket_list_construction_counts(),
-            trap_result_ownership: scheduler.trap_result_ownership_observation(),
             running_process_gc_roots: scheduler.running_process_gc_root_observation(),
             map_updates: take_map_update_observation(),
         }
@@ -62,8 +56,6 @@ struct RuntimeObservationReport {
     scheduler_work: SchedulerWorkReport,
     message_path: MessagePathReport,
     garbage_collection: GarbageCollectionReport,
-    socket_list_construction: SocketListConstructionReport,
-    trap_result_ownership: TrapResultOwnershipReport,
     running_process_gc_roots: RunningProcessGcRootReport,
     map_updates: MapUpdateReport,
     code_service: CodeServiceReport,
@@ -76,8 +68,6 @@ struct SchedulerObservationReport {
     scheduler_work: SchedulerWorkReport,
     message_path: MessagePathReport,
     garbage_collection: GarbageCollectionReport,
-    socket_list_construction: SocketListConstructionReport,
-    trap_result_ownership: TrapResultOwnershipReport,
     running_process_gc_roots: RunningProcessGcRootReport,
     map_updates: MapUpdateReport,
 }
@@ -140,22 +130,6 @@ struct GarbageCollectionReport {
     old_dropped_words: u64,
     minor_promoted_words: u64,
     major_evacuated_words: u64,
-}
-
-#[derive(Debug, Serialize)]
-struct SocketListConstructionReport {
-    bytes_to_charlist_invocations: u64,
-    bytes_to_charlist_input_bytes: u64,
-    list_cells_constructed: u64,
-    binary_payload_list_prefix_branches: u64,
-    binary_payload_proper_list_branches: u64,
-}
-
-#[derive(Debug, Serialize)]
-struct TrapResultOwnershipReport {
-    certified_local_adoptions: u64,
-    home_copy_operations: u64,
-    home_copy_words: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -381,36 +355,6 @@ fn garbage_collection_report(snapshot: GcObservationSnapshot) -> GarbageCollecti
     }
 }
 
-fn socket_list_construction_report(
-    snapshot: SocketListConstructionCounts,
-) -> SocketListConstructionReport {
-    assert!(
-        snapshot.list_cells_constructed >= snapshot.bytes_to_charlist_input_bytes,
-        "constructed list cells must cover every charlist input byte"
-    );
-    assert!(
-        snapshot.binary_payload_proper_list_branches <= snapshot.bytes_to_charlist_invocations,
-        "every binary proper-list branch must invoke the charlist builder"
-    );
-    SocketListConstructionReport {
-        bytes_to_charlist_invocations: snapshot.bytes_to_charlist_invocations,
-        bytes_to_charlist_input_bytes: snapshot.bytes_to_charlist_input_bytes,
-        list_cells_constructed: snapshot.list_cells_constructed,
-        binary_payload_list_prefix_branches: snapshot.binary_payload_list_prefix_branches,
-        binary_payload_proper_list_branches: snapshot.binary_payload_proper_list_branches,
-    }
-}
-
-fn trap_result_ownership_report(
-    snapshot: TrapResultOwnershipSnapshot,
-) -> TrapResultOwnershipReport {
-    TrapResultOwnershipReport {
-        certified_local_adoptions: snapshot.certified_local_adoptions(),
-        home_copy_operations: snapshot.home_copy_operations(),
-        home_copy_words: snapshot.home_copy_words(),
-    }
-}
-
 fn running_process_gc_root_report(
     snapshot: RunningProcessGcRootSnapshot,
 ) -> RunningProcessGcRootReport {
@@ -576,16 +520,12 @@ fn report_from_snapshots_and_code_service(
     let mut scheduler_work = SchedulerWorkSnapshot::default();
     let mut message_path = MessageSnapshot::default();
     let mut garbage_collection = GcObservationSnapshot::default();
-    let mut socket_list_construction = SocketListConstructionCounts::default();
-    let mut trap_result_ownership = TrapResultOwnershipSnapshot::default();
     let mut running_process_gc_roots = RunningProcessGcRootSnapshot::default();
     let mut map_updates = MapUpdateObservationSnapshot::default();
     for snapshot in snapshots {
         scheduler_work.merge_from(snapshot.scheduler_work);
         message_path.merge_from(snapshot.message_path);
         garbage_collection.merge_from(snapshot.garbage_collection);
-        socket_list_construction.merge_from(snapshot.socket_list_construction);
-        trap_result_ownership.merge_from(snapshot.trap_result_ownership);
         running_process_gc_roots.merge_from(snapshot.running_process_gc_roots);
         map_updates.merge_from(snapshot.map_updates);
     }
@@ -598,10 +538,6 @@ fn report_from_snapshots_and_code_service(
             scheduler_work: scheduler_work_report(snapshot.scheduler_work),
             message_path: message_path_report(snapshot.message_path),
             garbage_collection: garbage_collection_report(snapshot.garbage_collection),
-            socket_list_construction: socket_list_construction_report(
-                snapshot.socket_list_construction,
-            ),
-            trap_result_ownership: trap_result_ownership_report(snapshot.trap_result_ownership),
             running_process_gc_roots: running_process_gc_root_report(
                 snapshot.running_process_gc_roots,
             ),
@@ -615,8 +551,6 @@ fn report_from_snapshots_and_code_service(
         scheduler_work: scheduler_work_report(scheduler_work),
         message_path: message_path_report(message_path),
         garbage_collection: garbage_collection_report(garbage_collection),
-        socket_list_construction: socket_list_construction_report(socket_list_construction),
-        trap_result_ownership: trap_result_ownership_report(trap_result_ownership),
         running_process_gc_roots: running_process_gc_root_report(running_process_gc_roots),
         map_updates: map_update_report(map_updates),
         code_service: code_service_report(code_service),
@@ -689,8 +623,6 @@ mod tests {
             scheduler_work: SchedulerWorkSnapshot::default(),
             message_path: MessageSnapshot::default(),
             garbage_collection: GcObservationSnapshot::default(),
-            socket_list_construction: SocketListConstructionCounts::default(),
-            trap_result_ownership: TrapResultOwnershipSnapshot::default(),
             running_process_gc_roots: RunningProcessGcRootSnapshot::default(),
             map_updates: MapUpdateObservationSnapshot::default(),
         }
@@ -738,14 +670,7 @@ mod tests {
         assert_eq!(value["message_path"]["alias_conversion_copy_words"], 0);
         assert_eq!(value["message_path"]["selective_receive_scans"], 0);
         assert_eq!(value["garbage_collection"]["minor_requests"], 0);
-        assert_eq!(
-            value["socket_list_construction"]["list_cells_constructed"],
-            0
-        );
-        assert_eq!(
-            value["trap_result_ownership"]["certified_local_adoptions"],
-            0
-        );
+
         assert_eq!(
             value["running_process_gc_roots"]["running_process_root_slots"],
             0
@@ -785,10 +710,7 @@ mod tests {
         assert_eq!(code_operations[0]["whole_operation_ns"], 0);
         assert_eq!(code_operations[0]["code_server_lock_acquisitions"], 0);
         assert_eq!(schedulers[0]["garbage_collection"]["minor_requests"], 0);
-        assert_eq!(
-            schedulers[1]["socket_list_construction"]["list_cells_constructed"],
-            0
-        );
+
         assert_eq!(
             value["message_path"]["mailbox_target_states"]
                 .as_object()
@@ -845,7 +767,7 @@ mod tests {
     }
 
     #[test]
-    fn merged_report_preserves_gc_and_socket_thread_breakdowns() {
+    fn merged_report_preserves_gc_thread_breakdowns() {
         let mut first = empty_snapshot();
         first.garbage_collection = GcObservationSnapshot {
             minor_requests: 1,
@@ -854,12 +776,6 @@ mod tests {
             young_kept_words: 2,
             minor_promoted_words: 2,
             ..GcObservationSnapshot::default()
-        };
-        first.socket_list_construction = SocketListConstructionCounts {
-            bytes_to_charlist_invocations: 1,
-            bytes_to_charlist_input_bytes: 4,
-            list_cells_constructed: 4,
-            ..SocketListConstructionCounts::default()
         };
         let mut second = empty_snapshot();
         second.garbage_collection = GcObservationSnapshot {
@@ -871,32 +787,14 @@ mod tests {
             major_evacuated_words: 7,
             ..GcObservationSnapshot::default()
         };
-        second.socket_list_construction = SocketListConstructionCounts {
-            bytes_to_charlist_invocations: 2,
-            bytes_to_charlist_input_bytes: 10,
-            list_cells_constructed: 13,
-            binary_payload_list_prefix_branches: 1,
-            binary_payload_proper_list_branches: 1,
-        };
 
         let value = serde_json::to_value(report_from_snapshots(2, &[first, second])).unwrap();
         assert_eq!(value["garbage_collection"]["minor_requests"], 1);
         assert_eq!(value["garbage_collection"]["major_requests"], 1);
         assert_eq!(value["garbage_collection"]["root_slots_presented"], 8);
-        assert_eq!(
-            value["socket_list_construction"]["bytes_to_charlist_invocations"],
-            3
-        );
-        assert_eq!(
-            value["socket_list_construction"]["list_cells_constructed"],
-            17
-        );
+
         assert_eq!(
             value["schedulers"][0]["garbage_collection"]["minor_passes"],
-            1
-        );
-        assert_eq!(
-            value["schedulers"][1]["socket_list_construction"]["binary_payload_list_prefix_branches"],
             1
         );
     }

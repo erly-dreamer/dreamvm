@@ -2413,8 +2413,6 @@ impl Scheduler {
             work_observation,
             #[cfg(feature = "test-observability")]
             authority_observation,
-            #[cfg(feature = "test-observability")]
-                trap_result_observation: _,
             async_bif_vm_state,
             pending_fiber_bootstraps,
             drive_ledger: _,

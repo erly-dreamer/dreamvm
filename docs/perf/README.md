@@ -264,7 +264,7 @@ target states, and exact copy and detach operations. Alias staging, receiver
 revalidation and copying, monitor and alias lifecycle, receive timers, and
 selective-receive scans expose the protocol work that ordinary pid-send
 counters cannot see. The packet also reports runtime collection movement,
-passive socket-list construction, every exact map-update backend, operation,
+every exact map-update backend, operation,
 source, outcome, and size bucket, plus every code-service operation, fallback,
 and terminal. A saturated or nonconserving code-service snapshot is invalid.
 The report retains merged totals and an ordered per-scheduler breakdown.

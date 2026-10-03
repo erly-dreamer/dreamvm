@@ -319,18 +319,17 @@ message delivery; the scheduler owns subscriber validation, `{init, started}`
 delivery, wakeup, and the no-lost-wakeup ordering.
 
 The nondefault `test-observability` feature forwards scheduler, process,
-collection, map-update, and socket-list construction counters into the
+collection and map-update counters into the
 assembled-host boundary. A `dreamvm build` executable
 inherits this feature only when the build-command executable itself was
 compiled with it. On the non-distributed daemon path, each scheduler thread
 returns one stopped snapshot carrying useful and normal process slots, park
 attempts, cross-home process signals, message admissions, mailbox target
 states, exact copy and detach work, collection requests and movement,
-interpreter and native map-update work, socket lists built on that scheduler
-thread, and trap-result local adoptions versus home-copy operations and words.
+interpreter and native map-update work.
 Ordinary running-process collections additionally separate X-register,
 Y-stack, and other root slots, with their collection count and maximum extents.
-Collection and socket state is thread-local, so each scheduler takes it before
+Collection state is thread-local, so each scheduler takes it before
 returning.
 The owner cannot recover it after joining the thread. The owner joins fresh
 and shim-created
@@ -365,13 +364,7 @@ bytes exclude allocator metadata, detached HAMT payloads, and RSS. Logical
 transfers do not claim payload graph copies or reference-count operations.
 
 The collection section covers runtime passes because process heaps are owned
-and collected on scheduler threads. The socket section is narrower: it covers
-passive TCP list receive and passive binary `{header, N}` construction through
-`dreamvm-bif-inet`. Active binary header construction runs on Tokio reader
-threads, and active TCP or UDP list delivery uses the uninstrumented builder in
-`dreamvm-resources`; neither appears in the packet. The report does not claim a
-whole-VM socket-list total until those producer and resource paths gain a
-separately owned observer.
+and collected on scheduler threads.
 
 This observer deliberately excludes the configured distributed-daemon path.
 That path has different scheduler ownership and is not used by the assembled
@@ -985,8 +978,8 @@ The composition features are:
   enable their replaced collectors or generated execution in the selected
   default composition;
 - `test-observability`, which forwards maintainer-only scheduler, process,
-  collection, running-process root composition, trap-result ownership,
-  map-update, explicit code-service, and socket-builder counters plus
+  collection, running-process root composition, map-update and explicit
+  code-service counters plus
   deterministic non-distributed daemon output;
 - `alloc-jemalloc` and `alloc-mimalloc`, which are mutually exclusive global
   allocator choices; and

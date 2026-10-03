@@ -26,8 +26,6 @@ mod run_loop;
 pub mod scheduler_set;
 mod task;
 #[cfg(feature = "test-observability")]
-pub mod trap_result_observation;
-#[cfg(feature = "test-observability")]
 pub mod work_observation;
 
 pub use controllers::application::{
@@ -1270,10 +1268,6 @@ pub struct Scheduler {
     #[cfg(feature = "test-observability")]
     authority_observation: crate::authority_observation::SchedulerAuthorityCounters,
 
-    /// Scheduler-local trap-result ownership counters.
-    #[cfg(feature = "test-observability")]
-    trap_result_observation: crate::trap_result_observation::TrapResultOwnershipCounters,
-
     /// Per-scheduler async-BIF attribution slot.
     ///
     /// Holds this scheduler's slot-attribution state. The scheduler installs it
@@ -2089,9 +2083,6 @@ impl Scheduler {
             #[cfg(feature = "test-observability")]
             authority_observation:
                 crate::authority_observation::SchedulerAuthorityCounters::default(),
-            #[cfg(feature = "test-observability")]
-            trap_result_observation:
-                crate::trap_result_observation::TrapResultOwnershipCounters::default(),
             // Current-process attribution is scheduler-local, so each
             // scheduler receives a fresh slot.
             async_bif_vm_state: Arc::new(dreamvm_resources::async_bif::AsyncBifVmState::new()),
@@ -2297,9 +2288,6 @@ impl Scheduler {
             #[cfg(feature = "test-observability")]
             authority_observation:
                 crate::authority_observation::SchedulerAuthorityCounters::default(),
-            #[cfg(feature = "test-observability")]
-            trap_result_observation:
-                crate::trap_result_observation::TrapResultOwnershipCounters::default(),
             // Each sibling owns a distinct current-process attribution slot.
             async_bif_vm_state: Arc::new(dreamvm_resources::async_bif::AsyncBifVmState::new()),
             // A sibling is built and moved onto its own OS thread before its
@@ -4150,14 +4138,6 @@ impl Scheduler {
         self.env.migration_override.take_observation()
     }
 
-    /// Snapshot this stopped scheduler's trap-result ownership counters.
-    #[cfg(feature = "test-observability")]
-    pub fn trap_result_ownership_observation(
-        &self,
-    ) -> crate::trap_result_observation::TrapResultOwnershipSnapshot {
-        self.trap_result_observation.snapshot()
-    }
-
     /// Clone the VM-local explicit code-service observer.
     ///
     /// Runtime owners retain this handle until every scheduler and service
@@ -4168,14 +4148,6 @@ impl Scheduler {
         &self,
     ) -> Arc<dreamvm_interp::code_service_observation::CodeServiceObservation> {
         Arc::clone(&self.env.code_service_observation)
-    }
-
-    /// Take and reset this stopped scheduler's trap-result ownership counters.
-    #[cfg(feature = "test-observability")]
-    pub fn take_trap_result_ownership_observation(
-        &mut self,
-    ) -> crate::trap_result_observation::TrapResultOwnershipSnapshot {
-        self.trap_result_observation.take()
     }
 
     /// Borrow the VM services that do not require resident authority.
