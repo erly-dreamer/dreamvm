@@ -121,6 +121,8 @@ impl MsaccState {
 /// the result list.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MsaccCounters {
+    // The current home phase is retained even while accumulation is disabled.
+    live_span: Option<LiveSpan>,
     /// Nanoseconds in the `aux` state (per-slot drains).
     pub aux_ns: u64,
     /// Nanoseconds in the `emulator` state (BEAM dispatch).
@@ -133,7 +135,26 @@ pub struct MsaccCounters {
     pub sleep_ns: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LiveSpan {
+    state: MsaccState,
+    start: std::time::Instant,
+}
+
 impl MsaccCounters {
+    fn settle_live_span(&mut self, now: std::time::Instant, enabled: bool) {
+        if let Some(span) = self.live_span {
+            if enabled {
+                self.add(
+                    span.state,
+                    u64::try_from(now.saturating_duration_since(span.start).as_nanos())
+                        .unwrap_or(u64::MAX),
+                );
+            }
+            self.live_span = Some(LiveSpan { start: now, ..span });
+        }
+    }
+
     /// Add `ns` to the counter for `state`.
     #[inline]
     fn add(&mut self, state: MsaccState, ns: u64) {
@@ -286,6 +307,45 @@ impl SlotAccumulator {
     }
 }
 
+/// Publish a normal home's current phase under the sole counter lock.
+///
+/// Call at every actual phase boundary, including while disabled. `None`
+/// closes the home span when it leaves scheduler execution. Existing deferred
+/// accumulator publication must not be used for a home joined to this API.
+///
+/// # Panics
+///
+/// Panics if the VM microstate counter lock is poisoned.
+pub fn transition_home_phase(
+    vm: &crate::vm_registries::VmRegistries,
+    sched_id: u32,
+    state: Option<MsaccState>,
+) {
+    let mut counters = vm.msacc_counters.lock().expect("msacc_counters poisoned");
+    let now = std::time::Instant::now();
+    let enabled = vm.msacc_enabled.load(std::sync::atomic::Ordering::Relaxed);
+    let home = counters.entry(sched_id).or_default();
+    home.settle_live_span(now, enabled);
+    home.live_span = state.map(|state| LiveSpan { state, start: now });
+}
+
+/// Settle all live normal-home prefixes before gathering under the same lock.
+///
+/// The selected reader must call this before copying counter records. It does
+/// not enable, disable, or reset accounting.
+///
+/// # Panics
+///
+/// Panics if the VM microstate counter lock is poisoned.
+pub fn settle_live_home_prefixes(vm: &crate::vm_registries::VmRegistries) {
+    let mut counters = vm.msacc_counters.lock().expect("msacc_counters poisoned");
+    let now = std::time::Instant::now();
+    let enabled = vm.msacc_enabled.load(std::sync::atomic::Ordering::Relaxed);
+    for home in counters.values_mut() {
+        home.settle_live_span(now, enabled);
+    }
+}
+
 /// Set the msacc enable flag, returning the prior state as a boolean.
 ///
 /// `Some(true)` enables, `Some(false)` disables, `None` (the `reset` value)
@@ -307,13 +367,27 @@ pub fn set_enabled_on(vm: &crate::vm_registries::VmRegistries, new_state: Option
     use std::sync::atomic::Ordering;
     let mut counters = vm.msacc_counters.lock().expect("msacc_counters poisoned");
     let prev = vm.msacc_enabled.load(Ordering::Relaxed);
+    let changes = new_state.is_none() || new_state.is_some_and(|enable| enable != prev);
+    if changes {
+        let now = std::time::Instant::now();
+        for home in counters.values_mut() {
+            home.settle_live_span(now, prev);
+        }
+    }
     match new_state {
         Some(enable) if enable != prev => {
             vm.msacc_enabled.store(enable, Ordering::Relaxed);
             vm.msacc_epoch.fetch_add(1, Ordering::Relaxed);
         }
         None => {
-            counters.clear();
+            counters.retain(|_, home| {
+                let live_span = home.live_span;
+                *home = MsaccCounters {
+                    live_span,
+                    ..MsaccCounters::default()
+                };
+                live_span.is_some()
+            });
             vm.msacc_epoch.fetch_add(1, Ordering::Relaxed);
         }
         Some(_) => {}
