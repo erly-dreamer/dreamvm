@@ -364,6 +364,33 @@ pub fn call(
     function: &str,
     args: &[Term],
 ) -> Result<Term, ExceptionSpec> {
+    if module == "erlang" && matches!(function, "<" | ">" | "=<" | ">=") {
+        // Arithmetic order uses the scheduler's retained semantic service.
+        // Its numeric relation is distinct from lexical exact term order.
+        assert_eq!(args.len(), 2);
+        let mut harness = dreamvm_test_harness::Harness::new();
+        harness
+            .load_fixture("fun_call_test")
+            .expect("real selected comparison wrapper");
+        let result = harness
+            .call(
+                "fun_call_test",
+                "apply_local",
+                &[
+                    Term::Export(erly_etf::Export {
+                        module: module.parse().unwrap(),
+                        function: function.parse().unwrap(),
+                        arity: 2,
+                    }),
+                    Term::List {
+                        elements: args.to_vec(),
+                        tail: Box::new(Term::Nil),
+                    },
+                ],
+            )
+            .expect_ok();
+        return Ok(dreamvm_etf::owned_to_etf(result).expect("portable comparison result"));
+    }
     let (resident, dispatch) = dispatch(table, module, function, args);
     match dispatch {
         Dispatch::Complete(result) => result,
@@ -557,7 +584,11 @@ impl YieldingResumeDestination for UnsignedDestination {
         purpose: dreamvm_error::YieldingSemanticPurpose,
         work_budget: u32,
     ) -> Result<dreamvm_error::YieldingSemanticStep, YieldingResumeFailure> {
-        if purpose == dreamvm_error::YieldingSemanticPurpose::ExactHash {
+        if matches!(
+            purpose,
+            dreamvm_error::YieldingSemanticPurpose::ExactHash
+                | dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder
+        ) {
             return Err(YieldingResumeFailure::BackendInvariant);
         }
         if work_budget == 0 {
@@ -579,11 +610,7 @@ impl YieldingResumeDestination for UnsignedDestination {
                             P::ExactEquality => left.exact_equal(&right).map(R::Equality),
                             P::EquivalentEquality => left.equivalent_equal(&right).map(R::Equality),
                             P::ArithmeticOrder => {
-                                if left.equivalent_equal(&right)? {
-                                    Ok(R::Ordering(std::cmp::Ordering::Equal))
-                                } else {
-                                    left.total_cmp(&right).map(R::Ordering)
-                                }
+                                unreachable!("scheduler arithmetic service required")
                             }
                             P::TotalOrder => left.total_cmp(&right).map(R::Ordering),
                             P::ExactHash => {

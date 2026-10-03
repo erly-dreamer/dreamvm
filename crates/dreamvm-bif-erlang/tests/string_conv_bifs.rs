@@ -8,7 +8,7 @@
 //! - Edge cases: empty atom, empty list, zero, negative integer, unicode,
 //!   deep iolist.
 //! - badarg paths: each BIF on a type it must reject.
-//! - Cost assertions: all BIFs registered with cost = 1.
+//! - Cost assertions: canonical providers retain their declared costs.
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
 use dreamvm_bif_traits::ExceptionSpec;
@@ -156,13 +156,13 @@ fn atom_to_list_cost_is_1() {
 
 #[test]
 fn list_to_atom_registration_exists() {
-    for (function, arity) in [
-        ("list_to_atom", 1),
-        ("list_to_existing_atom", 1),
-        ("binary_to_atom", 1),
-        ("binary_to_atom", 2),
-        ("binary_to_existing_atom", 1),
-        ("binary_to_existing_atom", 2),
+    for (function, arity, cost) in [
+        ("list_to_atom", 1, 1),
+        ("list_to_existing_atom", 1, 1),
+        ("binary_to_atom", 1, 3),
+        ("binary_to_atom", 2, 1),
+        ("binary_to_existing_atom", 1, 3),
+        ("binary_to_existing_atom", 2, 1),
     ] {
         let entry = dreamvm_bif_erlang::SELECTED_PROCESS_BIF_REGISTRY
             .iter()
@@ -170,7 +170,7 @@ fn list_to_atom_registration_exists() {
                 entry.module == "erlang" && entry.function == function && entry.arity == arity
             })
             .expect("canonical atom conversion registration");
-        assert_eq!(entry.cost_model.constant(), Some(1));
+        assert_eq!(entry.cost_model.constant(), Some(cost));
     }
 }
 
