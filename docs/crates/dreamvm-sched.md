@@ -3451,6 +3451,13 @@ bank at a statepoint. `Task::interp` owns the register file continuously; a
 schedule boundary exposes that resident state. The counters make those current
 facts measurable without inventing the remaining protocol state.
 
+Ordinary running-process collection retains only the category seal's verified
+scalar report under `test-observability`. Its X, Y, other-slot, extent, and
+placement counts enter the scheduler observer only after the collection
+commits. Refused admission and noncollecting boundaries record nothing. This
+adds neither a provider traversal nor another root authority; hibernate and
+taskless collection remain separate observation domains.
+
 A runtime owner stops or joins every scheduler, takes each
 `Scheduler::take_scheduler_work_observation` snapshot, takes the
 `Scheduler::take_running_process_gc_root_observation`,

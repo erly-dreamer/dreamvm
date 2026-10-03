@@ -123,22 +123,35 @@ pub(crate) struct RunningProcessGcRootCounters {
     snapshot: RunningProcessGcRootSnapshot,
 }
 
+/// Verified scalar composition of one committed ordinary collection.
+pub(crate) struct RunningProcessGcRootObservation {
+    pub(crate) x_register_slots: usize,
+    pub(crate) y_stack_slots: usize,
+    pub(crate) other_slots: usize,
+    pub(crate) x_register_extent: usize,
+    pub(crate) y_stack_extent: usize,
+    pub(crate) category_seal_enumerations: usize,
+    pub(crate) category_seal_slots: usize,
+    pub(crate) retained_zero_categories: usize,
+    pub(crate) inbox_front_slots: usize,
+    pub(crate) inbox_back_slots: usize,
+}
+
 impl RunningProcessGcRootCounters {
-    #[cfg(test)]
     #[inline]
-    pub(crate) fn record_collection(
-        &mut self,
-        x_register_slots: usize,
-        y_stack_slots: usize,
-        other_slots: usize,
-        x_register_extent: usize,
-        y_stack_extent: usize,
-        category_seal_enumerations: usize,
-        category_seal_slots: usize,
-        retained_zero_categories: usize,
-        inbox_front_slots: usize,
-        inbox_back_slots: usize,
-    ) {
+    pub(crate) fn record_collection(&mut self, observation: RunningProcessGcRootObservation) {
+        let RunningProcessGcRootObservation {
+            x_register_slots,
+            y_stack_slots,
+            other_slots,
+            x_register_extent,
+            y_stack_extent,
+            category_seal_enumerations,
+            category_seal_slots,
+            retained_zero_categories,
+            inbox_front_slots,
+            inbox_back_slots,
+        } = observation;
         let x_register_slots = u64::try_from(x_register_slots).unwrap_or(u64::MAX);
         let y_stack_slots = u64::try_from(y_stack_slots).unwrap_or(u64::MAX);
         let other_slots = u64::try_from(other_slots).unwrap_or(u64::MAX);
@@ -203,11 +216,44 @@ mod tests {
     #[test]
     fn stopped_scheduler_snapshots_merge_and_take_with_exact_composition() {
         let mut left = RunningProcessGcRootCounters::default();
-        left.record_collection(3, 2, 5, 8, 6, 1, 10, 11, 2, 1);
-        left.record_collection(1, 4, 2, 4, 7, 1, 7, 11, 1, 0);
+        left.record_collection(RunningProcessGcRootObservation {
+            x_register_slots: 3,
+            y_stack_slots: 2,
+            other_slots: 5,
+            x_register_extent: 8,
+            y_stack_extent: 6,
+            category_seal_enumerations: 1,
+            category_seal_slots: 10,
+            retained_zero_categories: 11,
+            inbox_front_slots: 2,
+            inbox_back_slots: 1,
+        });
+        left.record_collection(RunningProcessGcRootObservation {
+            x_register_slots: 1,
+            y_stack_slots: 4,
+            other_slots: 2,
+            x_register_extent: 4,
+            y_stack_extent: 7,
+            category_seal_enumerations: 1,
+            category_seal_slots: 7,
+            retained_zero_categories: 11,
+            inbox_front_slots: 1,
+            inbox_back_slots: 0,
+        });
 
         let mut right = RunningProcessGcRootCounters::default();
-        right.record_collection(8, 1, 3, 12, 3, 1, 12, 11, 4, 2);
+        right.record_collection(RunningProcessGcRootObservation {
+            x_register_slots: 8,
+            y_stack_slots: 1,
+            other_slots: 3,
+            x_register_extent: 12,
+            y_stack_extent: 3,
+            category_seal_enumerations: 1,
+            category_seal_slots: 12,
+            retained_zero_categories: 11,
+            inbox_front_slots: 4,
+            inbox_back_slots: 2,
+        });
 
         let mut merged = left.snapshot();
         merged.merge_from(right.take());

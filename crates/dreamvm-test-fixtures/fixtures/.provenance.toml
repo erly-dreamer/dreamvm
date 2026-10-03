@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-03T09:54:23Z"
-git_commit       = "028464e17421599c5b315d575dede620459d9cb5"
+generated_at     = "2026-10-03T10:19:04Z"
+git_commit       = "503072a559cfcf73f6231fb3cc6c054459fe248b"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -276,6 +276,7 @@ nif_convert_fixture = "6bc31aa79885890bcfbc15cd8e1c40cba484858e87dbc0183a27a46dc
 nif_resource_fixture = "d32bccad5d71c52dbe5d0b94be0723818390d1ff6dc6d2403b6ad8404ff8d3c3"
 node_eval_probe = "2de5e99babc81bac0e56d7d975e0c7d59a0eb0c1e6e0edfc6b65dc976f3b8e36"
 node_import_probe = "0a1dc280b2f262e09a253f264c96d3813d283657d488392faa89073047f4288f"
+observed_gc = "12c99b8eb61bad59d0dbd1785abe2444556ec56a595ba617e5fa1547b50df136"
 on_load_driver = "eff863d7bc2f7084c81330e3bab8658a43dd64bd56526db026257ec46edf94c6"
 on_load_fail = "40480c88094cf6b265913bb86ef7f4b141a8a9383b57559334947ab8b8859936"
 on_load_fail_driver = "78095e43107c27a47d3d58669958f8526476db050c59db75a71e1666aca0a52f"

@@ -1393,6 +1393,8 @@ static SELECTED_EXCEPTION_TRACE_BEAM: &[u8] =
 static TRACE_SESSION_SMOKE_BEAM: &[u8] = include_bytes!("../fixtures/trace_session_smoke.beam");
 static TRACE_INFO_READBACK_BEAM: &[u8] = include_bytes!("../fixtures/trace_info_readback.beam");
 static TPL_TAIL_CALL_BEAM: &[u8] = include_bytes!("../fixtures/tpl_tail_call.beam");
+// Ordinary execution roots retained across explicit GC, compiled with pinned OTP.
+static OBSERVED_GC_BEAM: &[u8] = include_bytes!("../fixtures/observed_gc.beam");
 static ASYNC_BIF_TRAP_BEAM: &[u8] = include_bytes!("../fixtures/async_bif_trap.beam");
 static PENDING_TRAP_RESUME_BEAM: &[u8] = include_bytes!("../fixtures/pending_trap_resume.beam");
 static TPL_WHITELIST_BEAM: &[u8] = include_bytes!("../fixtures/tpl_whitelist.beam");
@@ -2605,6 +2607,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "tpl_tail_call" => TPL_TAIL_CALL_BEAM,
         // dbg:tpl call-trace pattern whitelist: `call` flag without a pattern
         // traces nothing; only the patterned MFA fires.
+        "observed_gc" => OBSERVED_GC_BEAM,
         "async_bif_trap" => ASYNC_BIF_TRAP_BEAM,
         "pending_trap_resume" => PENDING_TRAP_RESUME_BEAM,
         "tpl_whitelist" => TPL_WHITELIST_BEAM,
@@ -3212,6 +3215,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "timetrap_SUITE",
         "tpl_bare_local",
         "tpl_tail_call",
+        "observed_gc",
         "async_bif_trap",
         "pending_trap_resume",
         "tpl_whitelist",

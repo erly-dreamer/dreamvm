@@ -269,6 +269,32 @@ pub(crate) struct RootReport {
     seal: RootSealObservation,
 }
 
+#[cfg(feature = "test-observability")]
+impl RootReport {
+    pub(crate) fn record_committed_running_collection(
+        self,
+        counters: &mut crate::gc_root_observation::RunningProcessGcRootCounters,
+    ) {
+        assert_eq!(self.lifecycle, RootLifecycle::Running);
+        let x = self.counts.get(RootCategory::XRegister);
+        let y = self.counts.get(RootCategory::YStack);
+        counters.record_collection(
+            crate::gc_root_observation::RunningProcessGcRootObservation {
+                x_register_slots: x,
+                y_stack_slots: y,
+                other_slots: self.counts.total() - x - y,
+                x_register_extent: self.x_extent,
+                y_stack_extent: self.y_extent,
+                category_seal_enumerations: self.seal.enumerations,
+                category_seal_slots: self.seal.placed_slots,
+                retained_zero_categories: self.seal.retained_zero_categories,
+                inbox_front_slots: self.seal.inbox_front_slots,
+                inbox_back_slots: self.seal.inbox_back_slots,
+            },
+        );
+    }
+}
+
 trait RootSink<'roots, Word> {
     fn root(&mut self, category: RootCategory, slot: &'roots mut Word);
 }
@@ -2199,6 +2225,8 @@ pub(crate) struct RootInventory<'roots> {
     _zero_roots: RetainedZeroRoots<'roots>,
 
     ranges: RootCategoryRanges,
+    #[cfg(feature = "test-observability")]
+    report: RootReport,
 }
 
 /// Unadmitted selected running scope retained only until one heap transaction
@@ -5400,12 +5428,21 @@ impl<'roots> RootInventory<'roots> {
         }
         let zero_categories = zero_roots.categories();
         let verified = seal.finish(lifecycle, x_extent, y_extent, zero_categories)?;
-        let (adapter, ranges, _) = CollectorRootsetAdapter::from_verified(verified);
+        let (adapter, ranges, report) = CollectorRootsetAdapter::from_verified(verified);
+        #[cfg(not(feature = "test-observability"))]
+        let _ = report;
         Ok(Self {
             adapter,
             _zero_roots: zero_roots,
             ranges,
+            #[cfg(feature = "test-observability")]
+            report,
         })
+    }
+
+    #[cfg(feature = "test-observability")]
+    pub(crate) fn verified_report(&self) -> RootReport {
+        self.report
     }
 
     /// Return the verified contiguous range containing every queued message
@@ -5470,6 +5507,8 @@ impl<'roots> RootInventory<'roots> {
             adapter,
             mut _zero_roots,
             ranges,
+            #[cfg(feature = "test-observability")]
+                report: _,
         } = self;
         let map_update_range = ranges.ranges[RootCategory::ResidentMapUpdate.index()];
         let mut post_collection = match _zero_roots.map_update_post_collection.take() {

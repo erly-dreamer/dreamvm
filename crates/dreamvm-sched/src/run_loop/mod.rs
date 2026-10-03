@@ -673,6 +673,8 @@ struct BeamSlotDriver<'slot> {
 
     pending_profile_events: &'slot mut crate::PendingSelectedSystemProfiles,
     #[cfg(feature = "test-observability")]
+    gc_root_observation: &'slot mut crate::gc_root_observation::RunningProcessGcRootCounters,
+    #[cfg(feature = "test-observability")]
     work_observation: &'slot mut crate::work_observation::SchedulerWorkCounters,
     #[cfg(feature = "test-observability")]
     authority_observation: &'slot mut crate::authority_observation::SchedulerAuthorityCounters,
@@ -2408,7 +2410,7 @@ impl Scheduler {
             #[cfg(debug_assertions)]
                 wedge_detections: _,
             #[cfg(feature = "test-observability")]
-                gc_root_observation: _,
+                gc_root_observation,
             #[cfg(feature = "test-observability")]
             work_observation,
             #[cfg(feature = "test-observability")]
@@ -2434,6 +2436,8 @@ impl Scheduler {
                 sched_profile_active,
 
                 pending_profile_events,
+                #[cfg(feature = "test-observability")]
+                gc_root_observation,
                 #[cfg(feature = "test-observability")]
                 work_observation,
                 #[cfg(feature = "test-observability")]
@@ -7856,6 +7860,8 @@ impl Scheduler {
                                         ),
                                 );
                                 let mut retained_zero_roots = None;
+                                #[cfg(feature = "test-observability")]
+                                let mut committed_root_report = None;
                                 let commit = heap_scope
                                     .collect_with_region_root_inventory_and_max_heap_semantics_lexical(
                                         term_lease,
@@ -7865,6 +7871,11 @@ impl Scheduler {
                                         reserved_young_words,
                                         |admission| {
                                             let inventory = inventory.admit(admission)?;
+                                            #[cfg(feature = "test-observability")]
+                                            {
+                                                committed_root_report =
+                                                    Some(inventory.verified_report());
+                                            }
                                             let excluded_roots = gc_snapshot
                                                 .message_queue_data_off_heap
                                                 .then(|| {
@@ -7880,6 +7891,10 @@ impl Scheduler {
                                     )
                                     .expect("the admitted running inventory must collect");
                                 drop(retained_zero_roots);
+                                #[cfg(feature = "test-observability")]
+                                committed_root_report
+                                    .expect("a committed collection retains its verified report")
+                                    .record_committed_running_collection(slot.gc_root_observation);
                                 if commit.retirement_incident {
                                     panic!("running collection retired a contained destructor panic");
                                 }
