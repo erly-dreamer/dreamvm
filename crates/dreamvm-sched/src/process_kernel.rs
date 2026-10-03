@@ -36135,6 +36135,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         }
         let mut info_activity: Option<dreamvm_port::PreparedPortInfoActivity> = None;
+        let mut charge_info = false;
         let settlement = match recipe {
             ResidentPortCallRecipe::Immediate(settlement) => settlement,
             ResidentPortCallRecipe::Ready(call) if matches!(&call, ResidentPortCall::Ports) => {
@@ -37098,6 +37099,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if info_activity.is_none() {
                     ResidentPortSettlementPlan::Atom(erly_symbols::Atom::known("undefined"))
                 } else if let Ok(item) = item {
+                    charge_info = true;
                     dreamvm_port::invoke_resident_port_call(
                         ResidentPortCall::Info {
                             port,
@@ -37965,6 +37967,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return Err(failure);
             }
         };
+        if charge_info {
+            // OTP io.c::erts_port_info charges ERTS_PORT_REDS_INFO only
+            // after a successful live port result (CONTEXT_REDS / 100).
+            task.interp.charge_resident_stateless_bif_cost(40);
+        }
         match prepared_terminal {
             PreparedPortTerminal::Word(word) => {
                 task.interp.finish_direct_port_return_word(armed, word);

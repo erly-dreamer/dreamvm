@@ -18,6 +18,11 @@ The crate covers these public Erlang operations:
   `port_set_data/2` and `port_get_data/1`; and
 - the `Port ! Message` command, close, and connect protocol.
 
+The public `erlang:port_info/1,2` wrappers translate the selected private
+`erts_internal` adapter's sentinel results into OTP exceptions. Successful
+live info operations charge OTP's port callback reductions once at terminal
+publication; missing ports and invalid items do not pay that success charge.
+
 Port BIF calls need a mutable VM-owned table. Host-backed open, close, and
 exit work requires the current Tokio runtime; table observations and monitor
 cleanup remain synchronous without one. The interpreter therefore routes

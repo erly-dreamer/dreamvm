@@ -56968,6 +56968,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     | ("port_set_data", 2)
             )
             || (func_name == "port_command" && module_name != "erts_internal")
+            // Public port_info owns sentinel-to-exception translation in erlang.erl.
+            || (func_name == "port_info" && module_name != "erts_internal")
         {
             return None;
         }
