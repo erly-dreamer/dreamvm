@@ -746,7 +746,19 @@ fn load_binary_external_fatal_during_local_hard_scan_drains_before_post_call_cod
                     .unwrap_or(false)
             });
             if let Some(requester) = requester {
-                sched.terminate_process(&requester, dreamvm_process::ExitReason::Kill);
+                // Deliver a real direct fatal signal through selected ingress.
+                // The immediate host close API intentionally skips trap barriers.
+                sched
+                    .dist_inbox_sender()
+                    .push(dreamvm_resources::DistEvent::Exit {
+                        to: requester,
+                        from: supervisor.clone(),
+                        envelope: dreamvm_resources::SelectedEtfExitEnvelope::new(
+                            dreamvm_resources::SelectedEtfExitReason::Kill,
+                            None,
+                        ),
+                        link_exit: false,
+                    });
                 injected = true;
             }
         }
