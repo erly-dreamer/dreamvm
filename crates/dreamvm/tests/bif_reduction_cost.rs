@@ -57,7 +57,35 @@ fn run_terms(
     fun: &str,
     args: &[EtfTerm],
 ) -> Result<EtfTerm, dreamvm::VmError> {
-    selected_value::run_etf(vm, module, fun, args).map(selected_value::into_etf)
+    selected_value::run_etf(vm, module, fun, args)
+        .map(selected_value::into_etf)
+        .inspect_err(|error| {
+            let dreamvm::VmError::CallError(failure) = error else {
+                return;
+            };
+            let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = failure.as_ref()
+            else {
+                return;
+            };
+            let reason = dreamvm_etf::owned_to_etf(exception.reason().clone());
+            eprintln!("{module}:{fun}/{} exception reason: {reason:?}", args.len());
+            if let Ok(EtfTerm::List { elements, .. }) =
+                dreamvm_etf::owned_to_etf(exception.stacktrace().clone())
+            {
+                if let Some(EtfTerm::Tuple(frame)) = elements.first() {
+                    // Argument graphs can be large; report only the frame identity.
+                    if let [module, function, arity_or_args, ..] = frame.as_slice() {
+                        let arity = match arity_or_args {
+                            EtfTerm::List { elements, .. } => Some(elements.len()),
+                            EtfTerm::Nil => Some(0),
+                            value => selected_value::etf_int(value)
+                                .and_then(|arity| usize::try_from(arity).ok()),
+                        };
+                        eprintln!("first exception frame: {module:?}:{function:?}/{arity:?}");
+                    }
+                }
+            }
+        })
 }
 
 fn run(vm: &mut Vm, fun: &str) -> EtfTerm {
