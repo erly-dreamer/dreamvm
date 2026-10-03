@@ -8,6 +8,13 @@ retry. A later provider publication cannot abort or replay a partly
 published send. Destination liveness, exact host purpose, root admission
 and trace-before-payload publication retain their existing checks.
 
+Selected fiber multi-call scatter admits remote PID slots through the same
+prepared distribution monitor, demonitor, and owned gen-call send transaction
+as selected single-call routes. Each queued request retains its reply reference
+for exact cancellation; a flushed request instead commits its reserved
+demonitor. The current scatter holder inventories the request and every slot
+until the ordinary receive or terminal cleanup consumes them.
+
 `dreamvm-sched` is the runtime composition point between DREAM's
 process model and its optional BEAM engine. It owns runnable work, drives
 processes for bounded slots, folds asynchronous effects back into the owning

@@ -1460,6 +1460,27 @@ impl PendingResidentSend {
         }
     }
 
+    pub(crate) fn native_remote_pid_with_completion(
+        target: Pid,
+        recipe: dreamvm_nif::SelectedEncodeRecipe,
+        completion: PendingNativeFiberSendContinuation,
+    ) -> Self {
+        let reply_ref = match &completion {
+            PendingNativeFiberSendContinuation::MultiCall { current, .. } => {
+                current.reply_ref.clone()
+            }
+            PendingNativeFiberSendContinuation::GenCall {
+                park: dreamvm_process::FiberPark::GenCall { reply_ref, .. },
+                ..
+            } => reply_ref.clone(),
+            _ => unreachable!("a remote gen-call send retains its exact reply reference"),
+        };
+        Self::NativeUnprepared {
+            target: PendingResidentSendTarget::RemotePidGenCall { target, reply_ref },
+            source: PendingNativeResidentSendSource::Encode(recipe),
+            completion: PendingResidentSendCompletion::NativeFiber(completion),
+        }
+    }
     pub(crate) fn native_remote_registered_with_completion(
         name: dreamvm_term::AtomIndex,
         node: dreamvm_term::AtomIndex,

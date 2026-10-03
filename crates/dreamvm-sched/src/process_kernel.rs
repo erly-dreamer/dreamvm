@@ -16563,18 +16563,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let outcome_index = scatter.next_index;
         let target = scatter.outcomes[outcome_index].0.clone();
         let reply_ref = scatter.reply_refs[outcome_index].clone();
-        if target.local_parts(self.identity_domain()).is_none() {
-            scatter.outcomes[outcome_index].1 = MultiCallCompletion::Unroutable;
-            scatter.next_index += 1;
-            return if scatter.next_index == scatter.outcomes.len() {
-                finish_selected_fiber_multi_call_settlement(scatter)
-            } else {
-                RunningResidentFiberMultiCallSettlement::Retry(
-                    PendingResidentFiberMultiCall::Scatter(scatter),
-                )
-            };
-        }
-        if !ResidentCallbackContext::is_alive(&self.context, &target) {
+        let remote = target.local_parts(self.identity_domain()).is_none();
+        if !remote && !ResidentCallbackContext::is_alive(&self.context, &target) {
             scatter.outcomes[outcome_index].1 = MultiCallCompletion::ServerDown(
                 dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc")),
             );
@@ -16605,75 +16595,114 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 PendingResidentFiberMultiCall::Scatter(scatter),
             );
         }
-        let target_reservation = self.context.write_process(&target, |process| {
-            process.map(|process| process.try_reserve_selected_process_monitor_target(false))
-        });
-        let monitor = match target_reservation {
-            Some(Ok(())) => PendingResidentFiberMonitorAdmission::Resident,
-            Some(Err(_)) => {
-                return RunningResidentFiberMultiCallSettlement::Retry(
-                    PendingResidentFiberMultiCall::Scatter(scatter),
-                );
+        let monitor = if remote {
+            let dist_target = dreamvm_process::DistMonitorTarget::Pid(target.clone());
+            let observer = self.process().pid.clone();
+            let monitor = match self.context.state.prepare_selected_dist_monitor(
+                dreamvm_process::PendingDistMonitor {
+                    watcher: observer.clone(),
+                    target: dist_target.clone(),
+                    ref_: reply_ref.clone(),
+                },
+            ) {
+                Ok(monitor) => monitor,
+                Err(_) => {
+                    return RunningResidentFiberMultiCallSettlement::Retry(
+                        PendingResidentFiberMultiCall::Scatter(scatter),
+                    );
+                }
+            };
+            let demonitor = match self.context.state.prepare_selected_dist_demonitor(
+                dreamvm_process::PendingDistDemonitor {
+                    watcher: observer,
+                    target: dist_target,
+                    ref_: reply_ref.clone(),
+                },
+            ) {
+                Ok(demonitor) => demonitor,
+                Err(_) => {
+                    drop(monitor);
+                    return RunningResidentFiberMultiCallSettlement::Retry(
+                        PendingResidentFiberMultiCall::Scatter(scatter),
+                    );
+                }
+            };
+            PendingResidentFiberMonitorAdmission::Distributed {
+                monitor: Some(monitor),
+                demonitor: Some(demonitor),
             }
-            None => {
-                let monitor_route =
-                    match self.context.state.prepare_resident_delivery_route(&target) {
-                        Ok(Some(route)) => route,
-                        Ok(None) => {
-                            scatter.outcomes[outcome_index].1 = MultiCallCompletion::ServerDown(
-                                dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known(
-                                    "noproc",
-                                )),
-                            );
-                            scatter.next_index += 1;
-                            return if scatter.next_index == scatter.outcomes.len() {
-                                finish_selected_fiber_multi_call_settlement(scatter)
-                            } else {
-                                RunningResidentFiberMultiCallSettlement::Retry(
+        } else {
+            let target_reservation = self.context.write_process(&target, |process| {
+                process.map(|process| process.try_reserve_selected_process_monitor_target(false))
+            });
+            match target_reservation {
+                Some(Ok(())) => PendingResidentFiberMonitorAdmission::Resident,
+                Some(Err(_)) => {
+                    return RunningResidentFiberMultiCallSettlement::Retry(
+                        PendingResidentFiberMultiCall::Scatter(scatter),
+                    );
+                }
+                None => {
+                    let monitor_route =
+                        match self.context.state.prepare_resident_delivery_route(&target) {
+                            Ok(Some(route)) => route,
+                            Ok(None) => {
+                                scatter.outcomes[outcome_index].1 = MultiCallCompletion::ServerDown(
+                                    dreamvm_term::OwnedTerm::portable_atom(
+                                        erly_symbols::Atom::known("noproc"),
+                                    ),
+                                );
+                                scatter.next_index += 1;
+                                return if scatter.next_index == scatter.outcomes.len() {
+                                    finish_selected_fiber_multi_call_settlement(scatter)
+                                } else {
+                                    RunningResidentFiberMultiCallSettlement::Retry(
+                                        PendingResidentFiberMultiCall::Scatter(scatter),
+                                    )
+                                };
+                            }
+                            Err(()) => {
+                                return RunningResidentFiberMultiCallSettlement::Retry(
                                     PendingResidentFiberMultiCall::Scatter(scatter),
-                                )
-                            };
-                        }
+                                );
+                            }
+                        };
+                    let demonitor_route =
+                        match self.context.state.prepare_resident_delivery_route(&target) {
+                            Ok(Some(route)) => route,
+                            Ok(None) | Err(()) => {
+                                return RunningResidentFiberMultiCallSettlement::Retry(
+                                    PendingResidentFiberMultiCall::Scatter(scatter),
+                                );
+                            }
+                        };
+                    let monitor = match monitor_route
+                        .prepare_process_monitor(reply_ref.clone(), self.process().pid.clone())
+                    {
+                        Ok(monitor) => monitor,
                         Err(()) => {
                             return RunningResidentFiberMultiCallSettlement::Retry(
                                 PendingResidentFiberMultiCall::Scatter(scatter),
                             );
                         }
                     };
-                let demonitor_route =
-                    match self.context.state.prepare_resident_delivery_route(&target) {
-                        Ok(Some(route)) => route,
-                        Ok(None) | Err(()) => {
-                            return RunningResidentFiberMultiCallSettlement::Retry(
-                                PendingResidentFiberMultiCall::Scatter(scatter),
-                            );
-                        }
-                    };
-                let monitor = match monitor_route
-                    .prepare_process_monitor(reply_ref.clone(), self.process().pid.clone())
-                {
-                    Ok(monitor) => monitor,
-                    Err(()) => {
-                        return RunningResidentFiberMultiCallSettlement::Retry(
-                            PendingResidentFiberMultiCall::Scatter(scatter),
-                        );
+                    let demonitor =
+                        match demonitor_route.prepare_process_demonitor(reply_ref.clone()) {
+                            Ok(demonitor) => demonitor,
+                            Err(()) => {
+                                if let Some(incident) = retire_selected_send_values(monitor) {
+                                    crate::host_attachment::retire_panic_contained(incident);
+                                    return RunningResidentFiberMultiCallSettlement::Fatal;
+                                }
+                                return RunningResidentFiberMultiCallSettlement::Retry(
+                                    PendingResidentFiberMultiCall::Scatter(scatter),
+                                );
+                            }
+                        };
+                    PendingResidentFiberMonitorAdmission::Routed {
+                        monitor: Some(monitor),
+                        demonitor: Some(demonitor),
                     }
-                };
-                let demonitor = match demonitor_route.prepare_process_demonitor(reply_ref.clone()) {
-                    Ok(demonitor) => demonitor,
-                    Err(()) => {
-                        if let Some(incident) = retire_selected_send_values(monitor) {
-                            crate::host_attachment::retire_panic_contained(incident);
-                            return RunningResidentFiberMultiCallSettlement::Fatal;
-                        }
-                        return RunningResidentFiberMultiCallSettlement::Retry(
-                            PendingResidentFiberMultiCall::Scatter(scatter),
-                        );
-                    }
-                };
-                PendingResidentFiberMonitorAdmission::Routed {
-                    monitor: Some(monitor),
-                    demonitor: Some(demonitor),
                 }
             }
         };
@@ -16715,13 +16744,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             reply_path,
             down_path,
         };
-        RunningResidentFiberMultiCallSettlement::Send(PendingResidentSend::native_with_completion(
-            target,
-            envelope,
-            PendingNativeFiberSendContinuation::MultiCall { scatter, current },
-        ))
+        let completion = PendingNativeFiberSendContinuation::MultiCall { scatter, current };
+        RunningResidentFiberMultiCallSettlement::Send(if remote {
+            PendingResidentSend::native_remote_pid_with_completion(target, envelope, completion)
+        } else {
+            PendingResidentSend::native_with_completion(target, envelope, completion)
+        })
     }
-
     /// Resolve and reserve one selected send destination before source build.
     fn prepare_selected_send_destination(
         &mut self,
@@ -21701,15 +21730,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let Some(admission) = monitor.take() else {
                     return SelectedNativeFiberPrepublication::Fatal(Failure::StaleRequest);
                 };
-                let dreamvm_process::FiberCallTarget::RemoteName { name, node } = server else {
-                    return SelectedNativeFiberPrepublication::Fatal(Failure::StaleRequest);
-                };
-                self.process_mut()
-                    .commit_selected_process_name_monitor_origin(
-                        reply_ref.clone(),
-                        name.clone(),
-                        node.clone(),
-                    );
+                match server {
+                    dreamvm_process::FiberCallTarget::Pid(target) => self
+                        .process_mut()
+                        .commit_selected_process_monitor_origin(reply_ref.clone(), target.clone()),
+                    dreamvm_process::FiberCallTarget::RemoteName { name, node } => self
+                        .process_mut()
+                        .commit_selected_process_name_monitor_origin(
+                            reply_ref.clone(),
+                            name.clone(),
+                            node.clone(),
+                        ),
+                }
                 self.context.state.commit_selected_dist_monitor(admission);
                 true
             }
@@ -21740,7 +21772,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         SelectedNativeFiberPrepublication::Continue
     }
-
     fn cleanup_selected_fiber_gen_call_monitor(
         &mut self,
         reply_ref: &DreamRef,
