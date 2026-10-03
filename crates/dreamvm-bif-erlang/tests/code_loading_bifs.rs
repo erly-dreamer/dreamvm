@@ -35,22 +35,74 @@ fn selected_call(
         ],
     )
 }
-fn selected_owned_unary(
-    harness: &Harness,
+fn persistent_scheduler() -> dreamvm_sched::Scheduler {
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let mut table = BifTable::new();
+    table.extend_process_bif_resolver();
+    let mut scheduler =
+        dreamvm_sched::Scheduler::new(dreamvm_atom_table::AtomTable::default(), table);
+    for fixture in ["otp/erlang", "otp/erts_internal", "fun_call_test"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
+            .expect("parse actual selected call wrapper");
+        let module = dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower actual selected call wrapper");
+        scheduler
+            .activate_portable_module(std::sync::Arc::new(module))
+            .expect("activate exact call wrapper");
+    }
+    scheduler
+}
+
+fn persistent_call(
+    scheduler: &mut dreamvm_sched::Scheduler,
+    function: &str,
+    args: &[Term],
+) -> dreamvm_term::OwnedTerm {
+    let apply = scheduler.atom_table().intern("apply_local").unwrap();
+    let entry = scheduler
+        .prepare_selected_direct_entry(
+            apply,
+            &[
+                Term::Export(erly_etf::Export {
+                    module: Atom::known("erlang"),
+                    function: Atom::from_utf8(function.as_bytes()).unwrap(),
+                    arity: u8::try_from(args.len()).unwrap(),
+                }),
+                Term::List {
+                    elements: args.to_vec(),
+                    tail: Box::new(Term::Nil),
+                },
+            ],
+        )
+        .expect("prepare exact call arguments");
+    let name = scheduler.atom_table().intern("fun_call_test").unwrap();
+    let module = scheduler.acquire_current_dispatch_module(&name).unwrap();
+    let pid = scheduler
+        .try_spawn_activated_module(module, entry, dreamvm_sched::SpawnOpts::default())
+        .expect("admit real call wrapper");
+    scheduler.run_entry(&pid).expect("selected call completes")
+}
+
+fn persistent_owned_unary(
+    scheduler: &mut dreamvm_sched::Scheduler,
     function: &str,
     value: dreamvm_term::OwnedTerm,
-) -> dreamvm_test_harness::CallResult {
-    harness.run_scheduled(
-        "fun_call_test",
-        "apply_one",
-        &[
+) -> Result<dreamvm_term::OwnedTerm, dreamvm_sched::InterpError> {
+    let apply = scheduler.atom_table().intern("apply_one").unwrap();
+    let name = scheduler.atom_table().intern("fun_call_test").unwrap();
+    let module = scheduler.acquire_current_dispatch_module(&name).unwrap();
+    let entry = dreamvm_sched::EntryPoint {
+        function: apply,
+        args: vec![
             dreamvm_term::OwnedTerm::portable_atom(Atom::known("erlang")),
-            dreamvm_term::OwnedTerm::portable_atom(
-                Atom::from_utf8(function.as_bytes()).expect("function atom"),
-            ),
+            dreamvm_term::OwnedTerm::portable_atom(Atom::from_utf8(function.as_bytes()).unwrap()),
             value,
         ],
-    )
+    };
+    let pid = scheduler
+        .try_spawn_activated_module(module, entry, dreamvm_sched::SpawnOpts::default())
+        .expect("admit same-VM owned call arguments");
+    scheduler.run_entry(&pid)
 }
 
 fn atom_term(name: &str) -> Term {
@@ -179,10 +231,13 @@ fn has_prepared_code_on_load_badarg_on_a_non_reference() {
 }
 #[test]
 fn has_prepared_code_on_load_badarg_on_an_unknown_reference() {
-    let harness = new_harness();
-    let reference = selected_call(&harness, "make_ref", &[]).expect_ok();
-    let exception =
-        selected_owned_unary(&harness, "has_prepared_code_on_load", reference).expect_exception();
+    let mut scheduler = persistent_scheduler();
+    let reference = persistent_call(&mut scheduler, "make_ref", &[]);
+    let Err(dreamvm_sched::InterpError::OwnedUncaughtException(exception)) =
+        persistent_owned_unary(&mut scheduler, "has_prepared_code_on_load", reference)
+    else {
+        panic!("unknown same-VM reference must raise badarg");
+    };
     let (class, _, reason, _) = exception.into_parts();
     assert_eq!(class, dreamvm_error::Class::Error);
     assert_eq!(
@@ -210,19 +265,22 @@ fn prepare_and_check(name: &str, source: &str, expected_on_load: bool) {
     };
     let dir = unique_tmpdir(name);
     let bytes = compile_to_beam(&erlc, &dir, name, source);
-    let harness = new_harness();
-    let handle = selected_call(
-        &harness,
+    let mut scheduler = persistent_scheduler();
+    let handle = persistent_call(
+        &mut scheduler,
         "prepare_loading",
         &[atom_term(name), Term::Binary(bytes)],
-    )
-    .expect_ok();
+    );
     handle
         .clone()
         .visit_consuming(&mut ReferenceVisitor)
         .unwrap_or_else(|_| panic!("visit prepared reference"));
-    selected_owned_unary(&harness, "has_prepared_code_on_load", handle)
-        .expect_value(atom_term(if expected_on_load { "true" } else { "false" }));
+    let result = persistent_owned_unary(&mut scheduler, "has_prepared_code_on_load", handle)
+        .expect("same-VM prepared handle remains valid");
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(result).expect("project on-load flag"),
+        atom_term(if expected_on_load { "true" } else { "false" })
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 #[test]
