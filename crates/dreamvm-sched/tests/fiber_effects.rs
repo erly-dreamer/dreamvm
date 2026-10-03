@@ -15,8 +15,9 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_fiber::{
     CallError, DEFAULT_STACK_BYTES, EvalError as FiberEvalError, Fiber, FiberBuild, FiberFuture,
-    FiberOutcome, Timeout, normal_result_term,
+    Timeout,
 };
+use dreamvm_error::TrapCompletion;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_messaging::{Delivery, Dest, KernelMask, ProcessEffectError, Request, Sig, classify};
 use dreamvm_nif::{Decode, Encode, OwnedTerm};
@@ -25,7 +26,7 @@ use dreamvm_process::{
     ProcessStatus, SpawnOpts,
 };
 use dreamvm_sched::fiber::spawn_fiber as spawn_dream_fiber;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
+use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason, SchedulerSet};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_symbols::Mfa;
 
@@ -147,14 +148,16 @@ fn spawn_sibling(
     count: i64,
 ) -> DreamPid {
     let spin = sched.atom_table().intern("spin").expect("intern spin");
-    sched.spawn_activated_module(
-        Arc::clone(sibling),
-        EntryPoint {
-            function: spin,
-            args: vec![Term::int(count)],
-        },
-        SpawnOpts::default(),
-    )
+    let entry = sched
+        .prepare_selected_direct_entry(spin, &[erly_etf::Term::Integer(count as i32)])
+        .expect("admit exact sibling spin argument");
+    sched.spawn_activated_module(Arc::clone(sibling), entry, SpawnOpts::default())
+}
+
+fn normal_completion() -> TrapCompletion {
+    TrapCompletion::Resume(dreamvm_error::resume::return_owned(
+        dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
+    ))
 }
 
 fn spawn_fiber(sched: &mut Scheduler, fiber: FiberFuture) -> DreamPid {
@@ -202,7 +205,7 @@ fn drive_until_exit(
     sched: &mut Scheduler,
     pid: &DreamPid,
     slots: usize,
-) -> Option<(ExitReason, Term)> {
+) -> Option<(SchedulerExitReason, dreamvm_term::OwnedTerm)> {
     for _ in 0..slots {
         match sched.run_one() {
             RunResult::Exited(p, reason, val) if p == *pid => {
@@ -242,7 +245,7 @@ fn claim_remote_calls(
 #[test]
 fn fiber_eval_runs_a_real_mfa_and_decodes_its_return() {
     let (mut sched, _sibling) = build_fiber_sched();
-    let body = |fiber: &mut Fiber| -> FiberOutcome {
+    let body = |fiber: &mut Fiber| -> TrapCompletion {
         let add: Mfa = "node_eval_probe:add/2".parse().expect("valid add MFA");
         let sum: i64 = fiber
             .eval_mfa(&add, &[19_i64, 23], Duration::from_secs(5))
@@ -261,7 +264,7 @@ fn fiber_eval_runs_a_real_mfa_and_decodes_its_return() {
             .expect("fiber eval pair/2");
         let pair: (i64, Vec<String>) = pair.decode().expect("decode owned eval return");
         assert_eq!(pair, (42, vec!["red".to_owned(), "dwarf".to_owned()]));
-        Ok(normal_result_term())
+        normal_completion()
     };
     let fiber = spawn_fiber(
         &mut sched,
@@ -275,7 +278,7 @@ fn fiber_eval_runs_a_real_mfa_and_decodes_its_return() {
 #[test]
 fn fiber_eval_preserves_a_raised_beam_exception() {
     let (mut sched, _sibling) = build_fiber_sched();
-    let body = |fiber: &mut Fiber| -> FiberOutcome {
+    let body = |fiber: &mut Fiber| -> TrapCompletion {
         let outcome: Result<i64, FiberEvalError> = fiber.eval(
             "node_eval_probe",
             "boom",
@@ -294,7 +297,7 @@ fn fiber_eval_preserves_a_raised_beam_exception() {
             }
             other => panic!("expected raised eval, got {other:?}"),
         }
-        Ok(normal_result_term())
+        normal_completion()
     };
     let fiber = spawn_fiber(
         &mut sched,
@@ -308,7 +311,7 @@ fn fiber_eval_preserves_a_raised_beam_exception() {
 #[test]
 fn fiber_eval_timeout_cancels_a_stuck_runner() {
     let (mut sched, _sibling) = build_fiber_sched();
-    let body = |fiber: &mut Fiber| -> FiberOutcome {
+    let body = |fiber: &mut Fiber| -> TrapCompletion {
         let outcome: Result<i64, FiberEvalError> = fiber.eval(
             "node_eval_probe",
             "stuck",
@@ -316,7 +319,7 @@ fn fiber_eval_timeout_cancels_a_stuck_runner() {
             Duration::from_millis(10),
         );
         assert!(matches!(outcome, Err(FiberEvalError::Timeout)));
-        Ok(normal_result_term())
+        normal_completion()
     };
     let fiber = spawn_fiber(
         &mut sched,
@@ -350,14 +353,14 @@ fn fiber_eval_timeout_cancels_a_stuck_runner() {
 #[test]
 fn exiting_a_fiber_cancels_its_in_flight_eval_runner() {
     let (mut sched, _sibling) = build_fiber_sched();
-    let body = |fiber: &mut Fiber| -> FiberOutcome {
+    let body = |fiber: &mut Fiber| -> TrapCompletion {
         let _: Result<i64, FiberEvalError> = fiber.eval(
             "node_eval_probe",
             "stuck",
             &[] as &[i64],
             Duration::from_secs(30),
         );
-        Ok(normal_result_term())
+        normal_completion()
     };
     let fiber = spawn_fiber(
         &mut sched,
@@ -399,11 +402,11 @@ fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
 
     // The client fiber: `fib.call` the server, assert the typed reply.
     let server_for_client = local_pid(&sched, &server);
-    let body = move |fib: &mut Fiber| -> FiberOutcome {
+    let body = move |fib: &mut Fiber| -> TrapCompletion {
         match fib.call(server_for_client, Ping { seq: 7 }, Timeout::infinity()) {
             Ok(pong) => {
                 assert_eq!(pong, Pong { seq: 7 }, "the typed reply decodes to Pong");
-                Ok(normal_result_term())
+                normal_completion()
             }
             Err(e) => panic!("fib.call failed: {e:?}"),
         }
@@ -520,7 +523,7 @@ fn fiber_call_routes_to_a_registered_server_on_a_sibling_scheduler() {
                 .expect("registered sibling call succeeds");
             assert_eq!(pong, Pong { seq: 11 });
             completed_from_body.store(true, Ordering::Release);
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -599,13 +602,13 @@ fn fiber_send_and_self_pid_effect_verbs() {
 
     let collector_for_fiber = local_pid(&sched, &collector);
     let tracer_pid = local_pid(&sched, &tracer);
-    let body = move |fib: &mut Fiber| -> FiberOutcome {
+    let body = move |fib: &mut Fiber| -> TrapCompletion {
         let p1 = fib.self_pid();
         let p2 = fib.self_pid(); // cached: must agree without a second resolve
         assert_eq!(p1, p2, "self_pid must be stable (cached after the first)");
         fib.send(collector_for_fiber, 42u32)
             .expect("send to a live pid routes");
-        Ok(normal_result_term())
+        normal_completion()
     };
     let fiber_pid = spawn_fiber(
         &mut sched,
@@ -671,7 +674,7 @@ fn fiber_registered_send_routes_to_the_observed_pid_and_traces_the_name() {
             fiber
                 .send(expected_name, 43_u32)
                 .expect("a registered local name resolves");
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -720,7 +723,7 @@ fn fiber_via_send_runs_the_real_resolver_before_common_delivery() {
             fiber
                 .send(via_probe_dest(collector_for_fiber), 47_u32)
                 .expect("the real via resolver returns the collector pid");
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -755,7 +758,7 @@ fn fiber_global_call_runs_the_real_resolver_then_monitored_gen_call() {
                 )
                 .expect("the real global resolver starts a monitored gen_call");
             assert_eq!(pong, Pong { seq: 19 });
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -796,7 +799,7 @@ fn fiber_resolver_failure_returns_the_purpose_error_once() {
                 fiber.send(unavailable_via_dest(), 53_u32),
                 Err(ProcessEffectError::UnroutableDestination)
             ));
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -819,7 +822,7 @@ fn exiting_a_fiber_cancels_its_real_resolver_runner() {
                 .send(blocking_via_dest(), 59_u32)
                 .expect("the blocking resolver would eventually return");
             resumed_in_body.store(true, Ordering::Release);
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -896,14 +899,14 @@ fn fiber_exit_queues_exact_reason_and_ignores_absent_pid() {
     let target_for_fiber = local_pid(&sched, &target);
     let fiber_pid = spawn_fiber(
         &mut sched,
-        FiberFuture::from_body(build("exit-effect"), move |fiber| -> FiberOutcome {
+        FiberFuture::from_body(build("exit-effect"), move |fiber| -> TrapCompletion {
             fiber
                 .exit(absent, erly_symbols::Atom::known("normal"))
                 .expect("an absent local pid is a successful no-op");
             fiber
                 .exit(target_for_fiber, 42_i64)
                 .expect("queue direct exit");
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -931,13 +934,13 @@ fn fatal_fiber_self_exit_does_not_resume_the_body() {
     let resumed_in_body = Arc::clone(&resumed);
     let fiber_pid = spawn_fiber(
         &mut sched,
-        FiberFuture::from_body(build("self-exit"), move |fiber| -> FiberOutcome {
+        FiberFuture::from_body(build("self-exit"), move |fiber| -> TrapCompletion {
             let own = fiber.self_pid();
             fiber
                 .exit(own, erly_symbols::Atom::known("normal"))
                 .expect("self exit is accepted");
             resumed_in_body.store(true, Ordering::SeqCst);
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -963,7 +966,7 @@ fn trapping_fiber_self_exit_returns_and_delivers_exit() {
     let (mut sched, _sibling) = build_fiber_sched();
     let fiber_pid = spawn_fiber(
         &mut sched,
-        FiberFuture::from_body(build("self-exit-trapped"), move |fiber| -> FiberOutcome {
+        FiberFuture::from_body(build("self-exit-trapped"), move |fiber| -> TrapCompletion {
             let own = fiber.self_pid();
             fiber
                 .exit(own.clone(), erly_symbols::Atom::known("normal"))
@@ -976,7 +979,7 @@ fn trapping_fiber_self_exit_returns_and_delivers_exit() {
                 }
                 other => panic!("expected trapped self EXIT, got {other:?}"),
             }
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -1002,7 +1005,7 @@ fn fiber_links_monitors_and_demonitors_processes() {
     let watched_for_fiber = local_pid(&sched, &watched_target);
     let expected_watched = watched_for_fiber.clone();
     let (first_delivery_tx, first_delivery_rx) = std::sync::mpsc::channel();
-    let body = move |fib: &mut Fiber| -> FiberOutcome {
+    let body = move |fib: &mut Fiber| -> TrapCompletion {
         let cancelled = fib
             .monitor(cancelled_for_fiber)
             .expect("monitor live target");
@@ -1025,7 +1028,7 @@ fn fiber_links_monitors_and_demonitors_processes() {
             Delivery::Down { mref, .. } => assert_eq!(mref, *watched.as_ref()),
             other => panic!("monitor DOWN must follow linked EXIT, got {other:?}"),
         }
-        Ok(normal_result_term())
+        normal_completion()
     };
     let observer = spawn_fiber(
         &mut sched,
@@ -1140,7 +1143,7 @@ fn fiber_remote_lifecycle_effects_use_distribution_queues() {
                     .expect("distributed runtime accepts a remote demonitor")
             );
             let _: Delivery<i64> = fiber.recv();
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -1219,7 +1222,7 @@ fn fiber_remote_lifecycle_effects_use_an_embedded_wire_identity() {
                     .demonitor(&monitor)
                     .expect("a wire-named embedded VM accepts a remote demonitor")
             );
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -1276,7 +1279,7 @@ fn fiber_treats_its_embedded_wire_pid_as_local() {
             fiber
                 .unlink(wire_for_fiber)
                 .expect("wire pid unlinks from its local process");
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -1369,7 +1372,7 @@ fn fiber_remote_lifecycle_effects_require_distribution() {
                 fiber.exit(remote, 42_i64),
                 Err(ProcessEffectError::RemoteUnsupported)
             ));
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -1397,7 +1400,7 @@ fn fiber_monitors_nodes_with_a_snapshot_and_typed_deliveries() {
                 }
                 _ => panic!("node monitor must classify nodeup deliveries"),
             }
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -1443,7 +1446,7 @@ fn fiber_traps_and_classifies_os_signals() {
                 Delivery::Signal(Sig::Winch) => {}
                 other => panic!("signal subscriber received {other:?}"),
             }
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -1487,7 +1490,7 @@ fn fiber_remote_send_uses_the_distribution_queue() {
         FiberFuture::from_body(build("remote-send"), move |fib| {
             fib.send(remote_for_fiber, 42_u32)
                 .expect("a remote pid is a routable send target");
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -1526,7 +1529,7 @@ fn fiber_remote_registered_send_uses_the_distribution_queue() {
         FiberFuture::from_body(build("remote-registered-send"), move |fib| {
             fib.send(destination, 42_u32)
                 .expect("a remote {Name, Node} is a routable send target");
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -1573,7 +1576,7 @@ fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
                 .call(destination, Ping { seq: 7 }, Timeout::infinity())
                 .expect("a remote registered name is a routable call target");
             assert_eq!(pong, Pong { seq: 7 });
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -1637,7 +1640,7 @@ fn fiber_remote_registered_call_timeout_cancels_both_unflushed_halves() {
                 fib.call(destination, Ping { seq: 8 }, Duration::from_millis(0)),
                 Err(CallError::Timeout)
             ));
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -1672,7 +1675,7 @@ fn fiber_remote_registered_call_timeout_after_flush_keeps_name_demonitor() {
             // Stay alive so monitor cleanup can be inspected independently of
             // the watcher-exit path.
             let _ = fib.recv::<u32>();
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -1734,7 +1737,7 @@ fn fiber_remote_registered_call_matches_name_target_down() {
                 ),
                 other => panic!("expected noconnection ServerDown, got {other:?}"),
             }
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -1784,7 +1787,7 @@ fn fiber_remote_call_uses_distribution_monitor_and_send_queues() {
                 .call(remote_for_fiber, Ping { seq: 7 }, Timeout::infinity())
                 .expect("a concrete remote pid is a routable call target");
             assert_eq!(pong, Pong { seq: 7 });
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -1842,7 +1845,7 @@ fn fiber_remote_call_timeout_cancels_unflushed_monitor_and_request() {
                 fib.call(remote, Ping { seq: 8 }, Duration::from_millis(0)),
                 Err(CallError::Timeout)
             ));
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -1884,7 +1887,7 @@ fn fiber_remote_call_timeout_after_flush_queues_demonitor_and_clears_monitor() {
             ));
             // Stay alive after cleanup so the test can inspect monitors_out.
             let _ = fib.recv::<u32>();
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -1954,7 +1957,7 @@ fn fiber_remote_call_noconnection_down_clears_without_redundant_demonitor() {
                 ),
                 other => panic!("expected noconnection ServerDown, got {other:?}"),
             }
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -2000,7 +2003,7 @@ fn fiber_remote_call_surfaces_remote_exit_reason() {
                 ),
                 other => panic!("expected remote ServerDown(shutdown), got {other:?}"),
             }
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -2036,7 +2039,7 @@ fn dropping_parked_remote_call_removes_unflushed_distribution_work() {
         &mut sched,
         FiberFuture::from_body(build("remote-drop"), move |fib| {
             let _ = fib.call::<Ping>(remote, Ping { seq: 10 }, Timeout::infinity());
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -2069,7 +2072,7 @@ fn dropping_parked_remote_call_after_flush_queues_demonitor() {
         &mut sched,
         FiberFuture::from_body(build("remote-drop-flushed"), move |fib| {
             let _ = fib.call::<Ping>(remote, Ping { seq: 13 }, Timeout::infinity());
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -2099,7 +2102,7 @@ fn dropping_parked_multi_call_removes_every_local_monitor() {
         &mut sched,
         FiberFuture::from_body(build("multi-drop-local"), move |fiber| {
             let _ = fiber.multi_call(&servers, Ping { seq: 7 }, Timeout::infinity());
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -2156,7 +2159,7 @@ fn dropping_parked_remote_multi_call_cancels_unflushed_requests() {
         &mut sched,
         FiberFuture::from_body(build("multi-drop-remote"), move |fiber| {
             let _ = fiber.multi_call(&servers, Ping { seq: 7 }, Timeout::infinity());
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -2198,7 +2201,7 @@ fn dropping_flushed_remote_multi_call_queues_every_demonitor() {
         &mut sched,
         FiberFuture::from_body(build("multi-drop-remote-flushed"), move |fiber| {
             let _ = fiber.multi_call(&servers, Ping { seq: 7 }, Timeout::infinity());
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -2263,7 +2266,7 @@ fn fiber_multi_call_scatters_and_gathers_typed_replies() {
     ];
     let expected_servers = servers.clone();
 
-    let body = move |fib: &mut Fiber| -> FiberOutcome {
+    let body = move |fib: &mut Fiber| -> TrapCompletion {
         let outcomes = fib.multi_call(&servers, Ping { seq: 7 }, Timeout::infinity());
         let actual: Vec<_> = outcomes
             .into_iter()
@@ -2281,7 +2284,7 @@ fn fiber_multi_call_scatters_and_gathers_typed_replies() {
             ],
             "outcomes follow input order even when replies arrive out of order and a pid repeats"
         );
-        Ok(normal_result_term())
+        normal_completion()
     };
     let client = spawn_fiber(
         &mut sched,
@@ -2339,7 +2342,7 @@ fn fiber_multi_call_preserves_server_down_reasons_and_decode_errors() {
     ];
     let expected_servers = servers.clone();
 
-    let body = move |fib: &mut Fiber| -> FiberOutcome {
+    let body = move |fib: &mut Fiber| -> TrapCompletion {
         let mut outcomes = fib
             .multi_call(&servers, Ping { seq: 7 }, Timeout::infinity())
             .into_iter();
@@ -2368,7 +2371,7 @@ fn fiber_multi_call_preserves_server_down_reasons_and_decode_errors() {
         assert_eq!(server, expected_servers[2]);
         assert!(matches!(result, Err(CallError::Decode(_))));
         assert!(outcomes.next().is_none());
-        Ok(normal_result_term())
+        normal_completion()
     };
     let client = spawn_fiber(
         &mut sched,
@@ -2427,7 +2430,7 @@ fn fiber_multi_call_reports_timeout_for_each_unanswered_input() {
     let silent_for_fiber = local_pid(&sched, &silent);
     let servers = [silent_for_fiber.clone(), silent_for_fiber.clone()];
 
-    let body = move |fib: &mut Fiber| -> FiberOutcome {
+    let body = move |fib: &mut Fiber| -> TrapCompletion {
         let outcomes = fib.multi_call(&servers, Ping { seq: 7 }, Duration::from_millis(0));
         assert_eq!(outcomes.len(), 2, "a repeated pid still owns two slots");
         for outcome in outcomes {
@@ -2435,7 +2438,7 @@ fn fiber_multi_call_reports_timeout_for_each_unanswered_input() {
             assert_eq!(server, silent_for_fiber);
             assert!(matches!(result, Err(CallError::Timeout)));
         }
-        Ok(normal_result_term())
+        normal_completion()
     };
     let client = spawn_fiber(
         &mut sched,
@@ -2450,10 +2453,10 @@ fn fiber_multi_call_reports_timeout_for_each_unanswered_input() {
 #[test]
 fn fiber_multi_call_empty_input_completes_immediately() {
     let (mut sched, _sibling_mod) = build_fiber_sched();
-    let body = |fib: &mut Fiber| -> FiberOutcome {
+    let body = |fib: &mut Fiber| -> TrapCompletion {
         let outcomes = fib.multi_call::<Ping>(&[], Ping { seq: 7 }, Timeout::infinity());
         assert!(outcomes.is_empty());
-        Ok(normal_result_term())
+        normal_completion()
     };
     let client = spawn_fiber(
         &mut sched,
@@ -2498,7 +2501,7 @@ fn fiber_remote_multi_call_preserves_noconnection_as_server_down() {
                 reason.borrow().raw().view(),
                 ReprView::Atom(atom) if atom.atom().as_str() == "noconnection"
             ));
-            Ok(normal_result_term())
+            normal_completion()
         })
         .expect("stack alloc"),
     );
@@ -2561,7 +2564,7 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
         scope_name.clone(),
         group.clone(),
     );
-    let body = move |fib: &mut Fiber| -> FiberOutcome {
+    let body = move |fib: &mut Fiber| -> TrapCompletion {
         let (_sub, members) = fib
             .pg_monitor(scope_b, group_b, Timeout::infinity())
             .expect("pg_monitor returns the snapshot");
@@ -2580,7 +2583,7 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
             Delivery::PgJoin { pids, .. } => {
                 assert_eq!(pids.len(), 1);
                 assert_eq!(pids[0], joiner_b, "the joiner pid classifies under PgJoin");
-                Ok(normal_result_term())
+                normal_completion()
             }
             _ => panic!("the {{Ref, join, Group, Pids}} delta must classify as PgJoin"),
         }
@@ -2687,7 +2690,7 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
 #[test]
 fn fiber_absolute_deadline_timers_fire() {
     let (mut sched, _sibling) = build_fiber_sched();
-    let body = |fiber: &mut Fiber| -> FiberOutcome {
+    let body = |fiber: &mut Fiber| -> TrapCompletion {
         let own = fiber.self_pid();
 
         // A deadline in the past: OTP clamps a past-due absolute timeout to
@@ -2720,7 +2723,7 @@ fn fiber_absolute_deadline_timers_fire() {
                 }
             }
         }
-        Ok(normal_result_term())
+        normal_completion()
     };
     let fiber = spawn_fiber(
         &mut sched,
