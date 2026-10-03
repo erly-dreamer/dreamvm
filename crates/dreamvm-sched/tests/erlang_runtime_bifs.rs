@@ -3247,8 +3247,10 @@ run() ->
     true = erlang:system_flag(scheduler_wall_time, true),
     true = erlang:system_flag(scheduler_wall_time, false),
     true = is_list(erlang:statistics(scheduler_wall_time)),
+    true = wall_all_valid(),
     true = erlang:system_flag(scheduler_wall_time, false),
     undefined = erlang:statistics(scheduler_wall_time),
+    undefined = erlang:statistics(scheduler_wall_time_all),
     Parent = self(),
     {Child, Ref} = spawn_monitor(fun() ->
         false = erlang:system_flag(scheduler_wall_time, true),
@@ -3263,6 +3265,16 @@ run() ->
     undefined = await_disabled(100),
     term_to_binary({false, false, true, true, enabled, true, undefined,
                     child_enabled, normal, undefined}).
+wall_all_valid() ->
+    Rows = erlang:statistics(scheduler_wall_time_all),
+    Count = erlang:system_info(schedulers) +
+            erlang:system_info(dirty_cpu_schedulers) +
+            erlang:system_info(dirty_io_schedulers),
+    lists:sort([Id || {Id, _, _} <- Rows]) =:= lists:seq(1, Count)
+        andalso lists:all(fun({_, Active, Total}) ->
+            is_integer(Active) andalso is_integer(Total)
+                andalso Active >= 0 andalso Total >= Active
+        end, Rows).
 await_disabled(0) -> error(references_not_retired);
 await_disabled(N) ->
     case erlang:statistics(scheduler_wall_time) of
