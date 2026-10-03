@@ -3277,7 +3277,35 @@ await_disabled(N) ->
         String::from_utf8_lossy(&otp.stderr)
     );
     let oracle = std::fs::read(&oracle_path).expect("read wall-time oracle ETF");
-    let value = drive_caller(&dir, "swt_public_references");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP owner");
+    let mut scheduler = runtime_scheduler();
+    for path in otp.ebin_dirs().expect("installed OTP application paths") {
+        scheduler.code_path_mut().add_pathz(path);
+    }
+    let module = install_module(&mut scheduler, &dir, "swt_public_references");
+    let function = scheduler.atom_table().intern("run").expect("run atom");
+    let entry = scheduler
+        .prepare_selected_direct_entry(function, &[])
+        .expect("prepare reference-law entry");
+    let pid = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
+    let mut idle_parks = 0;
+    let mut result = None;
+    for _ in 0..2_000 {
+        match scheduler.run_one() {
+            RunResult::Exited(entry, _, value) if entry == pid => {
+                result = Some(dreamvm_etf::owned_to_etf(value).expect("export reference law"));
+                break;
+            }
+            RunResult::Exception(entry, error) if entry == pid => entry_exception(error),
+            RunResult::Drained => {
+                scheduler.park_for_io_public(10);
+                idle_parks += 1;
+                assert!(idle_parks <= 500, "scheduler stayed idle for five seconds");
+            }
+            _ => idle_parks = 0,
+        }
+    }
+    let value = result.expect("reference-law entry must finish within 2000 slots");
     let Term::Binary(dream) = &value else {
         panic!("expected reference-law ETF binary, got {value:?}");
     };
