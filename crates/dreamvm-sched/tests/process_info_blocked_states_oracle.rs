@@ -86,16 +86,28 @@ fn run_fixture(fixture_name: &str) -> Term {
             RunResult::Exited(pid, reason, _) if pid == entry_pid => {
                 panic!("fixture {fixture_name}: entry exits abnormally: {reason:?}");
             }
-            RunResult::Exception(pid, err) if pid == entry_pid => {
+            RunResult::Exited(pid, reason, _)
+                if !matches!(reason, dreamvm_sched::SchedulerExitReason::Normal) =>
+            {
+                panic!("fixture {fixture_name}: peer {pid:?} exits abnormally: {reason:?}");
+            }
+            RunResult::Exception(pid, err) => {
                 if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &err {
                     panic!(
-                        "fixture {fixture_name}: entry raised {:?}, reason {:?}, stacktrace {:?}",
+                        "fixture {fixture_name}: pid {pid:?} raised {:?}, reason {:?}, stacktrace {:?}; {}",
                         exception.class(),
                         dreamvm_etf::owned_to_etf(exception.reason().clone()),
                         dreamvm_etf::owned_to_etf(exception.stacktrace().clone()),
+                        sched.render_process_snapshot(),
                     );
                 }
                 panic!("fixture {fixture_name}: entry pid raised: {err:?}")
+            }
+            RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, value) => {
+                eprintln!(
+                    "fixture peer {pid:?} returns {:?}",
+                    dreamvm_etf::owned_to_etf(value)
+                );
             }
             RunResult::Drained => {
                 consecutive_drains += 1;

@@ -30,6 +30,36 @@ fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> Loc
         .expect("the placement and baseline directories only track pids owned by this VM")
 }
 
+fn reject_peer_exception(pid: &DreamPid, error: &dreamvm_interp::InterpError) -> ! {
+    if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error {
+        panic!(
+            "fixture pid {pid:?} raised {:?}, reason {:?}, stacktrace {:?}",
+            exception.class(),
+            dreamvm_etf::owned_to_etf(exception.reason().clone()),
+            dreamvm_etf::owned_to_etf(exception.stacktrace().clone()),
+        );
+    }
+    panic!("fixture pid {pid:?} raised {error:?}");
+}
+
+fn selected_bifs() -> BifTable {
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    bifs
+}
+
+fn activate_cpc_wrappers(scheduler: &mut Scheduler) {
+    for name in ["otp/erlang", "otp/erts_internal"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse committed CPC wrapper");
+        let module = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower CPC wrapper with selected process providers");
+        scheduler
+            .activate_portable_module(Arc::new(module))
+            .expect("activate CPC wrapper");
+    }
+}
+
 fn lower_fixture(bifs: &BifTable) -> DreamModule {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("purge_live_frame"))
         .expect("parse purge_live_frame.beam");
@@ -86,11 +116,12 @@ fn stage_old_frame_on_sibling() -> Scenario {
 
 fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize) -> Scenario {
     let atoms = AtomTable::default();
-    let bifs = BifTable::new();
+    let bifs = selected_bifs();
     let module_v1 = lower_fixture(&bifs);
     let module_name_atom = module_v1.module_name().clone();
 
     let mut primary = Scheduler::new(atoms, bifs);
+    activate_cpc_wrappers(&mut primary);
     // Public registration joins this exact Arc to both CodeServer and
     // dispatch. A second direct CodeServer load would falsely demote v1
     // before the fixture publishes v2 below.
@@ -175,10 +206,19 @@ fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize
                         .unwrap_or(false)
                 })
                 .collect();
-            if parked.len() < expected_holders
-                && let RunResult::NodeTerminated(reason) = schedulers[HOLDER_HOME].run_one()
-            {
-                panic!("node terminated before old-frame holder parked: {reason:?}");
+            if parked.len() < expected_holders {
+                match schedulers[HOLDER_HOME].run_one() {
+                    RunResult::Exception(pid, error) => reject_peer_exception(&pid, &error),
+                    RunResult::Exited(pid, reason, _)
+                        if !matches!(reason, SchedulerExitReason::Normal) =>
+                    {
+                        panic!("bootstrap peer {pid:?} exited {reason:?}");
+                    }
+                    RunResult::NodeTerminated(reason) => {
+                        panic!("node terminated before old-frame holder parked: {reason:?}");
+                    }
+                    _ => {}
+                }
             }
             (parked.len() >= expected_holders).then_some(parked)
         })
@@ -205,9 +245,14 @@ fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize
         "the VM-wide live set must publish every sibling holder"
     );
 
+    eprintln!(
+        "old-frame holder before v2: {}",
+        schedulers[HOLDER_HOME].render_process_snapshot()
+    );
+
     // Loading a distinct Arc demotes the exact generation held by the worker's
     // live frames to `old`.
-    let module_v2 = lower_fixture(&BifTable::new());
+    let module_v2 = lower_fixture(&selected_bifs());
     let arc_v2 = schedulers[PURGER_HOME]
         .activate_portable_module(Arc::new(module_v2))
         .expect("joined v2 registration must demote v1");
@@ -290,14 +335,14 @@ fn run_driver(scenario: &mut Scenario, function: &str, args: Vec<Term>) -> Term 
             RunResult::Exited(pid, _, value) if pid == driver => {
                 return dreamvm_etf::owned_to_etf(value).expect("project purge result");
             }
-            RunResult::Exception(pid, error) if pid == driver => {
-                panic!("purge driver raised: {error:?}")
-            }
+            RunResult::Exception(pid, error) => reject_peer_exception(&pid, &error),
             RunResult::NodeTerminated(reason) => panic!("node terminated: {reason:?}"),
             _ => {}
         }
         for scheduler in scenario.schedulers.iter_mut().skip(1) {
-            let _ = scheduler.run_one();
+            if let RunResult::Exception(pid, error) = scheduler.run_one() {
+                reject_peer_exception(&pid, &error);
+            }
         }
     }
     panic!("purge driver did not complete within 5,000 round-robin slots");

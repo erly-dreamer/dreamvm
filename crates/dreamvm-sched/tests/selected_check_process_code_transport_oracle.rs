@@ -36,6 +36,36 @@ fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> LocalPidKey {
         .expect("the CPC placement table contains only local pids")
 }
 
+fn reject_peer_exception(pid: &DreamPid, error: &dreamvm_interp::InterpError) -> ! {
+    if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error {
+        panic!(
+            "fixture pid {pid:?} raised {:?}, reason {:?}, stacktrace {:?}",
+            exception.class(),
+            dreamvm_etf::owned_to_etf(exception.reason().clone()),
+            dreamvm_etf::owned_to_etf(exception.stacktrace().clone()),
+        );
+    }
+    panic!("fixture pid {pid:?} raised {error:?}");
+}
+
+fn selected_bifs() -> BifTable {
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    bifs
+}
+
+fn activate_cpc_wrappers(scheduler: &mut Scheduler) {
+    for name in ["otp/erlang", "otp/erts_internal"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse committed CPC wrapper");
+        let module = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower CPC wrapper with selected process providers");
+        scheduler
+            .activate_portable_module(Arc::new(module))
+            .expect("activate CPC wrapper");
+    }
+}
+
 fn lower_fixture(bifs: &BifTable) -> DreamModule {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("purge_live_frame"))
         .expect("parse purge_live_frame.beam");
@@ -53,10 +83,11 @@ struct Scenario {
 impl Scenario {
     fn new() -> Self {
         let atoms = AtomTable::default();
-        let bifs = BifTable::new();
+        let bifs = selected_bifs();
         let module_v1 = lower_fixture(&bifs);
         let module_name_atom = module_v1.module_name().clone();
         let mut primary = Scheduler::new(atoms, bifs);
+        activate_cpc_wrappers(&mut primary);
         let arc_v1 = primary
             .activate_portable_module(Arc::new(module_v1))
             .expect("publish fixture v1 through joined activation");
@@ -127,6 +158,12 @@ impl Scenario {
                 };
                 if found.is_none() {
                     match schedulers[HOLDER_HOME].run_one() {
+                        RunResult::Exception(pid, error) => reject_peer_exception(&pid, &error),
+                        RunResult::Exited(pid, reason, _)
+                            if !matches!(reason, SchedulerExitReason::Normal) =>
+                        {
+                            panic!("bootstrap peer {pid:?} exited {reason:?}")
+                        }
                         RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
                             panic!("node terminated before old-frame holder parked")
                         }
@@ -141,9 +178,14 @@ impl Scenario {
             HOLDER_HOME,
         );
 
+        eprintln!(
+            "old-frame holder before v2: {}",
+            schedulers[HOLDER_HOME].render_process_snapshot()
+        );
+
         // A distinct real lowering is the new generation. Exact Arc identity,
         // not source equality, defines the old frame held by the worker.
-        let module_v2 = lower_fixture(&BifTable::new());
+        let module_v2 = lower_fixture(&selected_bifs());
         let arc_v2 = schedulers[CALLER_HOME]
             .activate_portable_module(Arc::new(module_v2))
             .expect("publish fixture v2 and demote v1");
@@ -201,9 +243,7 @@ impl Scenario {
                         );
                         return value;
                     }
-                    RunResult::Exception(pid, error) if pid == driver => {
-                        panic!("CPC fixture driver raised: {error:?}")
-                    }
+                    RunResult::Exception(pid, error) => reject_peer_exception(&pid, &error),
                     RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
                         panic!("node terminated while driving CPC fixture")
                     }
