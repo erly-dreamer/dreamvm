@@ -417,7 +417,7 @@ impl Scenario {
             vec![EtfTerm::Pid(ready_observer.to_erly())],
         );
         self.drive_until_status(TARGET_HOME, &target, ProcessStatus::Waiting);
-        let exits = self.drive_until_exits(&[ready_observer.clone()]);
+        let exits = self.drive_until_exits(std::slice::from_ref(&ready_observer));
         let ready = exits.value(&ready_observer);
         assert_eq!(
             ready,
@@ -437,7 +437,7 @@ impl Scenario {
             vec![EtfTerm::Pid(ready_observer.to_erly())],
         );
         self.drive_until_status(TARGET_HOME, &target, ProcessStatus::Hibernated);
-        let exits = self.drive_until_exits(&[ready_observer.clone()]);
+        let exits = self.drive_until_exits(std::slice::from_ref(&ready_observer));
         assert_eq!(
             exits.value(&ready_observer),
             &Value::tuple(vec![
@@ -456,7 +456,7 @@ impl Scenario {
             vec![EtfTerm::Pid(ready_observer.to_erly())],
         );
         self.drive_until_status(TARGET_HOME, &target, ProcessStatus::Waiting);
-        let exits = self.drive_until_exits(&[ready_observer.clone()]);
+        let exits = self.drive_until_exits(std::slice::from_ref(&ready_observer));
         assert_eq!(
             exits.value(&ready_observer),
             &Value::tuple(vec![
@@ -909,7 +909,7 @@ fn direct_process_bif_non_tail_and_tail_continuations_resume_once() {
             Some(true),
         );
     }
-    let exits = tail.drive_until_exits(&[requester.clone()]);
+    let exits = tail.drive_until_exits(std::slice::from_ref(&requester));
     assert_empty_message_queue_snapshot(exits.value(&requester));
     assert!(
         !tail.schedulers[CALLER_HOME].test_contains_resident(&requester),
@@ -957,7 +957,7 @@ fn direct_process_bif_continuation_survives_requested_major_gc_while_parked() {
             ..SpawnOpts::default()
         },
     );
-    let collected = scenario.drive_home_until_exits(CALLER_HOME, &[collector.clone()]);
+    let collected = scenario.drive_home_until_exits(CALLER_HOME, std::slice::from_ref(&collector));
     assert_eq!(collected.value(&collector), &Value::atom("ok"));
     assert_eq!(
         scenario.schedulers[CALLER_HOME]
@@ -1133,7 +1133,7 @@ fn direct_process_bif_holder_correlates_raised_failed_and_unattempted_latches() 
         .flatten()
         .expect("the real ProcessBIF trap retains its original pending future");
     drop(parked);
-    let exits = scenario.drive_home_until_exits(CALLER_HOME, &[requester.clone()]);
+    let exits = scenario.drive_home_until_exits(CALLER_HOME, std::slice::from_ref(&requester));
     assert_eq!(
         exits.value(&requester),
         &Value::atom("committed_before_panic")
@@ -1177,7 +1177,7 @@ fn trapped_abnormal_exit_closes_one_parked_direct_process_bif_continuation() {
         })
     );
     scenario.schedulers[CALLER_HOME].wake_for_signal(requester.clone());
-    let exits = scenario.drive_home_until_exits(CALLER_HOME, &[requester.clone()]);
+    let exits = scenario.drive_home_until_exits(CALLER_HOME, std::slice::from_ref(&requester));
     assert_eq!(
         exits.value(&requester),
         &Value::tuple(vec![Value::atom("error"), Value::atom("closed")]),
@@ -1288,7 +1288,7 @@ fn request_cutoff_excludes_later_ordinary_suffix_and_reports_waiting() {
             marker,
         ],
     );
-    let marker_sent = scenario.drive_until_exits(&[marker_sender.clone()]);
+    let marker_sent = scenario.drive_until_exits(std::slice::from_ref(&marker_sender));
     let marker_sent = envelope_fields(marker_sent.value(&marker_sender), "marker_sent", 4);
     assert_eq!(marker_sent[2], Value::Pid(target.clone()));
     assert_eq!(marker_sent[3], Value::atom("after_request_cutoff"));
