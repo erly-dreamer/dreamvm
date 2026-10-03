@@ -1,6 +1,6 @@
 //! Code-loading calls through the selected scheduler and pinned OTP wrappers.
 
-use dreamvm_bif_erlang::{BifTable, ProcessBifKind, ProcessBifTable};
+use dreamvm_bif_erlang::BifTable;
 use dreamvm_test_harness::Harness;
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -101,12 +101,13 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 }
 
 #[test]
-fn prepare_loading_2_is_in_registry() {
-    let table = ProcessBifTable::new();
-    let index = table
-        .lookup("erlang", "prepare_loading", 2)
-        .expect("selected provider");
-    assert_eq!(table.kind(index), Some(ProcessBifKind::SelectedTable));
+fn internal_prepare_loading_2_is_in_registry() {
+    let table = BifTable::new();
+    assert!(
+        table
+            .lookup("erts_internal", "prepare_loading", 2)
+            .is_some()
+    );
 }
 #[test]
 fn has_prepared_code_on_load_1_is_in_registry() {
@@ -121,8 +122,11 @@ fn has_prepared_code_on_load_1_is_in_registry() {
 fn prepare_loading_and_has_on_load_are_in_bif_table() {
     let mut table = BifTable::new();
     table.extend_process_bif_resolver();
-    for (function, arity) in [("prepare_loading", 2), ("has_prepared_code_on_load", 1)] {
-        assert!(table.lookup("erlang", function, arity).is_some());
+    for (module, function, arity) in [
+        ("erts_internal", "prepare_loading", 2),
+        ("erlang", "has_prepared_code_on_load", 1),
+    ] {
+        assert!(table.lookup(module, function, arity).is_some());
     }
 }
 #[test]

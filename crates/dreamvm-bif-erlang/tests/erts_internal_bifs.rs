@@ -96,11 +96,16 @@ fn binary_to_integer_base16_otp_wrapper_shape() {
     assert_eq!(result, int(255));
 }
 
-/// Non-integer binary raises badarg.
+/// The internal parser returns badarg for a non-integer binary.
+/// The public erlang wrapper converts that sentinel into an exception.
 #[test]
-fn binary_to_integer_bad_binary_is_badarg() {
+fn binary_to_integer_bad_binary_returns_badarg() {
     let t = new_harness();
-    assert!(ei_call(&t, "binary_to_integer", &[binary(b"notanint"), int(10)]).is_err());
+    assert_eq!(
+        ei_call(&t, "binary_to_integer", &[binary(b"notanint"), int(10)])
+            .expect("internal parser sentinel"),
+        atom_term("badarg")
+    );
 }
 
 // ---------------------------------------------------------------------------
