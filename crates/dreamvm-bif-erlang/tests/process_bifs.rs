@@ -776,43 +776,10 @@ fn send_after_4_abs_over_monotonic_end_raises_badarg() {
 
 #[test]
 fn start_timer_4_abs_at_monotonic_end_succeeds() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let dest = Term::pid(caller.clone());
-
-    // The boundary itself is INCLUSIVE in OTP (`t > END -> badarg`), so a
-    // deadline exactly at END must return a ref. Cancel it so the test leaves
-    // no live far-future timer behind.
-    let r = dispatch(
-        &table,
-        "erlang",
-        "start_timer",
-        4,
-        &caller,
-        &[
-            Term::from(OTP_MONOTONIC_END_MS),
-            dest,
-            atom_term("x"),
-            abs_true_opts(),
-        ],
-        &mut pt,
-    )
-    .expect("start_timer/4 {abs,true} AT the end boundary must succeed");
-    assert!(
-        matches!(r.view(), ReprView::Ref(_)),
-        "must return a timer ref, got {:?}",
-        r.view()
-    );
-
-    // The returned ref cancels cleanly (timer is live, far in the future).
-    let cancelled = dispatch(&table, "erlang", "cancel_timer", 1, &caller, &[r], &mut pt)
-        .expect("cancel_timer/1 must not raise");
-    assert!(
-        matches!(cancelled.view(), ReprView::Int(_)),
-        "cancel of a live far-future timer returns remaining ms, got {:?}",
-        cancelled.view()
-    );
+    selected_case("timer", "at_end").expect_value(erly_etf::Term::Tuple(vec![
+        erly_etf::Term::Atom(erly_symbols::Atom::known("true")),
+        erly_etf::Term::Atom(erly_symbols::Atom::known("true")),
+    ]));
 }
 
 #[test]
@@ -947,49 +914,10 @@ fn send_after_delivers_bare_message() {
 ///   cancel already-cancelled -> false
 #[test]
 fn cancel_timer_returns_remaining_ms_then_false() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let dest = Term::pid(caller.clone());
-
-    let r = dispatch(
-        &table,
-        "erlang",
-        "start_timer",
-        3,
-        &caller,
-        &[Term::from(10_000_i64), dest, atom_term("x")],
-        &mut pt,
-    )
-    .expect("start_timer/3 must return a ref");
-
-    let first = dispatch(
-        &table,
-        "erlang",
-        "cancel_timer",
-        1,
-        &caller,
-        std::slice::from_ref(&r),
-        &mut pt,
-    )
-    .expect("cancel_timer/1 must not raise");
-    match first.view() {
-        ReprView::Int(ms) => {
-            assert!(
-                (0..=10_000).contains(&ms),
-                "remaining ms must be in [0, 10000], got {ms}"
-            );
-        }
-        other => panic!("cancel of a live timer must return remaining ms, got {other:?}"),
-    }
-
-    let second = dispatch(&table, "erlang", "cancel_timer", 1, &caller, &[r], &mut pt)
-        .expect("second cancel must not raise");
-    assert!(
-        matches!(second.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
-        "cancel of an already-cancelled timer must return `false`, got {:?}",
-        second.view()
-    );
+    selected_case("timer", "cancel_twice").expect_value(erly_etf::Term::Tuple(vec![
+        erly_etf::Term::Atom(erly_symbols::Atom::known("true")),
+        erly_etf::Term::Atom(erly_symbols::Atom::known("false")),
+    ]));
 }
 
 /// OTP `read_timer/1` is a non-destructive peek: returns remaining ms on a
@@ -1070,36 +998,10 @@ fn read_timer_peeks_remaining_then_false_after_cancel() {
 ///   read fake ref -> false
 #[test]
 fn cancel_and_read_unknown_ref_return_false() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-
-    // A fresh make_ref-shaped ref (creation 0, high id words) that was never a
-    // timer -- the wheel has no entry under it.
-    let fake = make_ref_term(&pt, 200_000, 321);
-
-    let c = dispatch(
-        &table,
-        "erlang",
-        "cancel_timer",
-        1,
-        &caller,
-        std::slice::from_ref(&fake),
-        &mut pt,
-    )
-    .expect("cancel of an unknown ref must not raise");
-    assert!(
-        matches!(c.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
-        "cancel of an unknown ref returns `false`, got {:?}",
-        c.view()
-    );
-    let rd = dispatch(&table, "erlang", "read_timer", 1, &caller, &[fake], &mut pt)
-        .expect("read of an unknown ref must not raise");
-    assert!(
-        matches!(rd.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
-        "read of an unknown ref returns `false`, got {:?}",
-        rd.view()
-    );
+    selected_case("timer", "unknown_ref").expect_value(erly_etf::Term::Tuple(vec![
+        erly_etf::Term::Atom(erly_symbols::Atom::known("false")),
+        erly_etf::Term::Atom(erly_symbols::Atom::known("false")),
+    ]));
 }
 
 /// OTP `cancel_timer(Ref, [{async, true}, {info, true}])`: returns `ok`
