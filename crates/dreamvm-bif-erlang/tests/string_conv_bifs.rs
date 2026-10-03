@@ -1,4 +1,4 @@
-//! Tests for the string/charlist/iolist/NIF-sentinel BIFs added in v0.5 Phase 2:
+//! Selected string, charlist, iolist, and NIF-sentinel BIF contracts:
 //!   `erlang:atom_to_list/1`, `erlang:list_to_atom/1`,
 //!   `erlang:integer_to_list/1`,
 //!   `erlang:display/1`, `erlang:nif_error/1`, `erlang:nif_error/2`.
@@ -11,8 +11,11 @@
 //! - Cost assertions: all BIFs registered with cost = 1.
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
-use dreamvm_error::Class;
-use dreamvm_term::Term;
+use dreamvm_bif_traits::ExceptionSpec;
+use erly_etf::Term;
+
+#[path = "support/selected_bif.rs"]
+mod selected_bif;
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -20,24 +23,41 @@ use erly_symbols::Atom;
 // ---------------------------------------------------------------------------
 
 fn int(n: i64) -> Term {
-    Term::from(n)
+    if let Ok(n) = u8::try_from(n) {
+        Term::SmallInteger(n)
+    } else {
+        Term::Integer(i32::try_from(n).expect("fixture integer fits ETF"))
+    }
 }
 
 fn atom_term(name: &str) -> Term {
     let a = Atom::from_utf8(name.as_bytes()).expect("valid ASCII atom");
-    Term::atom(a)
+    Term::Atom(a)
 }
 
 fn nil() -> Term {
-    Term::nil()
+    Term::Nil
 }
 
 fn cons(head: Term, tail: Term) -> Term {
-    Term::cons(head, tail)
+    match &tail {
+        Term::List { elements, tail } => {
+            let mut elements = elements.clone();
+            elements.insert(0, head);
+            Term::List {
+                elements,
+                tail: tail.clone(),
+            }
+        }
+        _ => Term::List {
+            elements: vec![head],
+            tail: Box::new(tail),
+        },
+    }
 }
 
 fn binary(bytes: Vec<u8>) -> Term {
-    Term::binary(bytes)
+    Term::Binary(bytes)
 }
 
 /// Build a proper list from a slice of Terms.
@@ -62,8 +82,14 @@ fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
         .unwrap_or_else(|| panic!("BIF erlang:{function}/{arity} not in registry"))
 }
 
-fn call(function: &str, arity: u32, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
-    (find_bif(function, arity).func)(args).into_sync_result()
+fn call(function: &str, arity: u32, args: &[Term]) -> Result<Term, ExceptionSpec> {
+    assert_eq!(args.len(), arity as usize);
+    selected_bif::call(
+        &dreamvm_bif_erlang::BifTable::new(),
+        "erlang",
+        function,
+        args,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -101,19 +127,19 @@ fn atom_to_list_true_atom() {
 #[test]
 fn atom_to_list_badarg_on_integer() {
     let err = call("atom_to_list", 1, &[int(42)]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn atom_to_list_badarg_on_list() {
     let err = call("atom_to_list", 1, &[cons(int(97), nil())]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn atom_to_list_badarg_on_binary() {
     let err = call("atom_to_list", 1, &[binary(vec![97, 98])]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
@@ -194,19 +220,26 @@ fn integer_to_list_large_positive() {
 #[test]
 fn integer_to_list_badarg_on_atom() {
     let err = call("integer_to_list", 1, &[atom_term("foo")]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn integer_to_list_badarg_on_float() {
-    let err = call("integer_to_list", 1, &[Term::from(std::f64::consts::PI)]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    let err = call(
+        "integer_to_list",
+        1,
+        &[Term::Float(
+            erly_etf::EtfFloat::try_from(std::f64::consts::PI).expect("finite fixture float"),
+        )],
+    )
+    .unwrap_err();
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn integer_to_list_badarg_on_list() {
     let err = call("integer_to_list", 1, &[cons(int(1), nil())]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
@@ -278,25 +311,25 @@ fn integer_to_list_2_base36_max_digit() {
 #[test]
 fn integer_to_list_2_base_too_small_is_badarg() {
     let err = call("integer_to_list", 2, &[int(255), int(1)]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn integer_to_list_2_base_too_large_is_badarg() {
     let err = call("integer_to_list", 2, &[int(255), int(37)]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn integer_to_list_2_non_integer_value_is_badarg() {
     let err = call("integer_to_list", 2, &[atom_term("foo"), int(16)]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn integer_to_list_2_non_integer_base_is_badarg() {
     let err = call("integer_to_list", 2, &[int(255), atom_term("foo")]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
@@ -358,9 +391,9 @@ fn display_cost_is_1() {
 
 /// Build `[[[...[<<"x">>]...]]]` nested `depth` levels deep.
 fn nested_iolist(depth: usize) -> Term {
-    let mut t = Term::binary(b"x".to_vec());
+    let mut t = Term::Binary(b"x".to_vec());
     for _ in 0..depth {
-        t = Term::cons(t, nil());
+        t = cons(t, nil());
     }
     t
 }
@@ -379,14 +412,12 @@ fn iolist_walk_charges_one_reduction_per_eight_cells() {
     // A bare binary visits one element whatever its size, so it charges the
     // floor -- not `byte_size/8`, which a `len(arg1)` descriptor would give.
     let _ = take_extra_reductions();
-    call("iolist_size", 1, &[Term::binary(vec![0u8; 64 * 1024])]).expect("binary iodata");
+    call("iolist_size", 1, &[Term::Binary(vec![0u8; 64 * 1024])]).expect("binary iodata");
     assert_eq!(take_extra_reductions(), 1);
 
     // A flat list of 800 bytes visits 800 cons cells plus the terminating
     // `[]`: (801 - 1) / 8 + 1.
-    let flat = (0..800)
-        .rev()
-        .fold(nil(), |t, i| Term::cons(int(i % 256), t));
+    let flat = (0..800).rev().fold(nil(), |t, i| cons(int(i % 256), t));
     let _ = take_extra_reductions();
     call("iolist_size", 1, std::slice::from_ref(&flat)).expect("flat iodata");
     assert_eq!(take_extra_reductions(), 101);
@@ -399,9 +430,7 @@ fn iolist_walk_charges_the_work_that_found_a_bad_element() {
     // OTP's `L_return` bumps reductions on the type-error exit too.
     let bad = (0..800)
         .rev()
-        .fold(Term::cons(atom_term("nope"), nil()), |t, i| {
-            Term::cons(int(i % 256), t)
-        });
+        .fold(cons(atom_term("nope"), nil()), |t, i| cons(int(i % 256), t));
     let _ = take_extra_reductions();
     call("iolist_size", 1, &[bad]).expect_err("atom is not iodata");
     assert_eq!(take_extra_reductions(), 101);

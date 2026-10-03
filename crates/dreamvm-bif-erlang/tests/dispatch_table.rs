@@ -229,6 +229,7 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
                 entry.module,
                 "erlang"
                     | "dreamvm_user_io"
+                    | "maps"
                     | "io"
                     | "counters"
                     | "os"
