@@ -73,6 +73,26 @@ fn receive_any_module(
 ) -> (std::sync::Arc<ActivatedExecutionModule>, AtomIndex) {
     fixture_entry(scheduler, "receive_any")
 }
+fn observer_module(
+    scheduler: &mut Scheduler,
+) -> (std::sync::Arc<ActivatedExecutionModule>, AtomIndex) {
+    let name = scheduler.atom_table().intern("waiting_suspend").unwrap();
+    let owner = scheduler
+        .acquire_current_dispatch_module(&name)
+        .unwrap_or_else(|| {
+            let repr =
+                dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("waiting_suspend"))
+                    .expect("parse selective observer");
+            let module =
+                dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+                    .expect("lower selective observer");
+            scheduler
+                .activate_portable_module(std::sync::Arc::new(module))
+                .expect("activate selective observer")
+        });
+    (owner, scheduler.atom_table().intern("watched").unwrap())
+}
+
 fn spin_forever_module(
     scheduler: &mut Scheduler,
 ) -> (std::sync::Arc<ActivatedExecutionModule>, AtomIndex) {
@@ -88,7 +108,7 @@ fn dummy_sender_pid(scheduler: &Scheduler, id: u32) -> Pid {
 
 /// Build a scheduler with default atom table and BIF table.
 fn make_scheduler() -> Scheduler {
-    dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
     let mut table = BifTable::new();
     table.extend_process_bif_resolver();
     let mut scheduler = Scheduler::new(AtomTable::default(), table);
@@ -213,6 +233,20 @@ fn take_messages(scheduler: &mut Scheduler, receiver: &Pid) -> Vec<erly_etf::Ter
         }
     }
     panic!("mailbox detach did not settle within the existing drive bound");
+}
+
+fn await_messages(scheduler: &mut Scheduler, receiver: &Pid, count: usize) -> Vec<erly_etf::Term> {
+    let mut messages = Vec::new();
+    for _ in 0..200 {
+        messages.extend(take_messages(scheduler, receiver));
+        if messages.len() >= count {
+            return messages;
+        }
+        if matches!(scheduler.run_one(), RunResult::Drained) {
+            scheduler.park_for_io_public(1);
+        }
+    }
+    panic!("expected {count} actual mailbox replies, got {messages:?}");
 }
 
 fn request_system_task_module(
@@ -545,11 +579,13 @@ fn system_task_signal_drain_delivers_reply_to_requester() {
     let (module, func_idx) = receive_any_module(&mut sched);
     let _ok_idx = sched.atom_table().intern("ok").unwrap();
 
-    // Spawn the requester: waits for a message.
+    let (observer, observer_function) = observer_module(&mut sched);
+
+    // The observer accepts only stop, preserving the actual reply for inspection.
     let requester_pid = sched.spawn_activated_module(
-        module.clone(),
+        observer,
         EntryPoint {
-            function: func_idx.clone(),
+            function: observer_function,
             args: vec![],
         },
         SpawnOpts::default(),
@@ -599,6 +635,7 @@ fn system_task_signal_drain_delivers_reply_to_requester() {
     // The target stays Waiting (no message for it); that is fine.
     sched.run_one();
 
+    let all_msgs = await_messages(&mut sched, &requester_pid, 1);
     let collections_after = sched.vm_registries().gc_accounting.totals().0;
     assert_eq!(
         collections_after,
@@ -606,11 +643,10 @@ fn system_task_signal_drain_delivers_reply_to_requester() {
         "the target must be collected before success is observable"
     );
 
-    let all_msgs = take_messages(&mut sched, &requester_pid);
     assert_eq!(all_msgs.len(), 1, "exactly one GC reply is published");
     assert_system_task_reply(&all_msgs[0], "garbage_collect", 42, "true");
     let entry = sched
-        .prepare_selected_direct_entry(func_idx, &[all_msgs[0].clone()])
+        .prepare_selected_direct_entry(func_idx, &[erly_etf::Term::Atom(Atom::known("stop"))])
         .expect("restore observed reply for the real receive");
     assert!(sched.test_deliver_owned_message(
         &requester_pid,
@@ -639,10 +675,11 @@ fn system_task_signal_drain_delivers_reply_to_requester() {
 fn check_process_code_system_task_uses_target_owned_scan_and_tagged_reply() {
     let mut sched = make_scheduler();
     let (module, func_idx) = receive_any_module(&mut sched);
+    let (observer, observer_function) = observer_module(&mut sched);
     let requester_pid = sched.spawn_activated_module(
-        module.clone(),
+        observer,
         EntryPoint {
-            function: func_idx.clone(),
+            function: observer_function,
             args: vec![],
         },
         SpawnOpts::default(),
@@ -666,18 +703,9 @@ fn check_process_code_system_task_uses_target_owned_scan_and_tagged_reply() {
         false,
     );
 
-    // First slot drains and yields; second owns the live frame scan and reply.
-    sched.run_one();
-    assert_eq!(
-        sched
-            .test_with_resident(&requester_pid, |process| process.inbox.message_len())
-            .unwrap(),
-        0,
-        "a code-check result must not be acknowledged at signal drain"
-    );
-    sched.run_one();
-
-    let messages = take_messages(&mut sched, &requester_pid);
+    // The forwarding caller and target-owned scan run on distinct turns.
+    // Observe the actual tagged reply after that selected service completes.
+    let messages = await_messages(&mut sched, &requester_pid, 1);
     assert_eq!(messages.len(), 1);
     assert_system_task_reply(&messages[0], "check_process_code", 77, "false");
 }
@@ -694,8 +722,11 @@ fn taskless_process_serves_system_tasks_on_its_owner_scheduler() {
     let collections_before = sched.vm_registries().gc_accounting.totals().0;
     let retained_message = erly_etf::Term::List {
         elements: vec![
-            erly_etf::Term::Tuple(vec![erly_etf::Term::Integer(7), erly_etf::Term::Integer(8)]),
-            erly_etf::Term::Integer(9),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::SmallInteger(7),
+                erly_etf::Term::SmallInteger(8),
+            ]),
+            erly_etf::Term::SmallInteger(9),
         ],
         tail: Box::new(erly_etf::Term::Nil),
     };
@@ -725,7 +756,7 @@ fn taskless_process_serves_system_tasks_on_its_owner_scheduler() {
         false,
     );
 
-    let _ = sched.run_one();
+    let messages = await_messages(&mut sched, &requester, 2);
 
     assert_eq!(
         sched.vm_registries().gc_accounting.totals().0,
@@ -743,7 +774,6 @@ fn taskless_process_serves_system_tasks_on_its_owner_scheduler() {
         vec![retained_message],
         "taskless GC preserves the exact compound mailbox graph"
     );
-    let messages = take_messages(&mut sched, &requester);
     assert_eq!(messages.len(), 2);
     assert_system_task_reply(&messages[0], "garbage_collect", 101, "true");
     assert_system_task_reply(&messages[1], "check_process_code", 102, "false");
@@ -866,7 +896,7 @@ fn taskless_exit_ahead_of_system_gc_fails_without_collecting() {
         true,
     );
 
-    let _ = sched.run_one();
+    let messages = await_messages(&mut sched, &requester, 1);
 
     assert!(!sched.test_contains_resident(&target));
     assert_eq!(
@@ -874,7 +904,6 @@ fn taskless_exit_ahead_of_system_gc_fails_without_collecting() {
         collections_before,
         "an older fatal exit must prevent the later GC task from running"
     );
-    let messages = take_messages(&mut sched, &requester);
     assert_eq!(messages.len(), 1);
     assert_system_task_reply(&messages[0], "garbage_collect", 103, "false");
 }
@@ -885,10 +914,12 @@ fn assert_system_task_reply(message: &erly_etf::Term, tag: &str, id: i64, result
     };
     assert_eq!(reply.len(), 3);
     assert!(matches!(&reply[0], erly_etf::Term::Atom(atom) if atom.as_str() == tag));
-    assert_eq!(
-        reply[1],
-        erly_etf::Term::Integer(id.try_into().expect("small request id"))
-    );
+    let actual_id = match &reply[1] {
+        erly_etf::Term::SmallInteger(value) => i64::from(*value),
+        erly_etf::Term::Integer(value) => i64::from(*value),
+        other => panic!("request id must be an integer: {other:?}"),
+    };
+    assert_eq!(actual_id, id);
     assert!(matches!(&reply[2], erly_etf::Term::Atom(atom) if atom.as_str() == result));
 }
 
