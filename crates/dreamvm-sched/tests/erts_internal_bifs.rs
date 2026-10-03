@@ -18,8 +18,8 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
+use erly_etf::Term;
 
 fn erlc_path() -> Option<PathBuf> {
     let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
@@ -79,7 +79,12 @@ fn drive_caller(dir: &Path, caller: &str) -> Term {
     );
     for _ in 0..2_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if pid == entry => return value,
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).expect("portable purge result");
+            }
+            RunResult::Exited(pid, reason, _) if pid == entry => {
+                panic!("purge caller exits abnormally: {reason:?}")
+            }
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("entry raised: {err:?}")
             }
@@ -129,13 +134,13 @@ fn erts_internal_purge_module_returns_correct_op_shapes() {
 
     let value = drive_caller(&dir, "erts_internal_purge_test");
 
-    let ReprView::Tuple(elems) = value.view() else {
+    let Term::Tuple(elems) = &value else {
         panic!("expected 4-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 4, "expected 4 elements, got {value:?}");
 
-    let atom_str = |t: &Term| match t.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_owned(),
+    let atom_str = |t: &Term| match t {
+        Term::Atom(a) => a.as_str().to_owned(),
         other => panic!("expected atom, got {other:?}"),
     };
 
@@ -191,12 +196,8 @@ fn erts_internal_purge_module_unknown_op_raises_badarg() {
     );
 
     let value = drive_caller(&dir, "erts_internal_purge_bad_op");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
-            "caught_badarg",
-            "unknown Op must raise badarg"
-        ),
+    match &value {
+        Term::Atom(a) => assert_eq!(a.as_str(), "caught_badarg", "unknown Op must raise badarg"),
         other => panic!("expected caught_badarg atom, got {other:?}"),
     }
 
@@ -227,9 +228,9 @@ fn erts_internal_purge_module_non_atom_module_raises_badarg() {
     );
 
     let value = drive_caller(&dir, "erts_internal_purge_bad_mod");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
+    match &value {
+        Term::Atom(a) => assert_eq!(
+            a.as_str(),
             "caught_badarg",
             "non-atom module must raise badarg"
         ),
@@ -276,8 +277,8 @@ fn erts_internal_breakpoint_returns_ok() {
     );
 
     let value = drive_caller(&dir, "erts_internal_breakpoint_test");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "ok", "breakpoint/4 must return ok"),
+    match &value {
+        Term::Atom(a) => assert_eq!(a.as_str(), "ok", "breakpoint/4 must return ok"),
         other => panic!("expected ok atom, got {other:?}"),
     }
 
@@ -314,9 +315,9 @@ fn erts_internal_notify_breakpoint_hit_returns_noproc_without_debugger() {
     );
 
     let value = drive_caller(&dir, "erts_internal_notify_bp_test");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
+    match &value {
+        Term::Atom(a) => assert_eq!(
+            a.as_str(),
             "noproc",
             "notify_breakpoint_hit/3 must return noproc with no debugger registered (erl_debugger.c:446)"
         ),
