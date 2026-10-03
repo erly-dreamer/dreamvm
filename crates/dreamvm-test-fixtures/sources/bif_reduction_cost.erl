@@ -589,9 +589,13 @@ slope_trapping() ->
 reds_fresh(Fun) ->
     Parent = self(),
     Ref = make_ref(),
-    spawn(fun() -> Parent ! {Ref, reds(Fun)} end),
+    {Child, Monitor} = spawn_monitor(fun() -> Parent ! {Ref, reds(Fun)} end),
     receive
-        {Ref, Delta} -> Delta
+        {Ref, Delta} ->
+            demonitor(Monitor, [flush]),
+            Delta;
+        {'DOWN', Monitor, process, Child, Reason} ->
+            erlang:error({measurement_failed, Reason})
     end.
 
 loop_reverse(0, _L) -> ok;
