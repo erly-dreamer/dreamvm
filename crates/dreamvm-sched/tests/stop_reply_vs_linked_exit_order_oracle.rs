@@ -45,11 +45,21 @@ fn stop_reply_vs_linked_exit_order_matches_otp() {
         .expect("spawn erlc");
     assert!(status.success(), "erlc failed");
 
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut sched = Scheduler::new(AtomTable::default(), bifs.clone());
+    for name in ["otp/erlang", "otp/erts_internal"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse pinned process wrapper");
+        let module = lower(&repr, &bifs).expect("lower pinned process wrapper");
+        sched
+            .activate_portable_module(Arc::new(module))
+            .expect("activate pinned process wrapper");
+    }
     sched.code_path_mut().add_pathz(dir.clone());
     let bytes = std::fs::read(dir.join("sched_stop_order.beam")).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
+    let module: DreamModule = lower(&repr, &bifs).expect("lower");
     let module = sched
         .activate_portable_module(Arc::new(module))
         .expect("activate exact fixture owner");

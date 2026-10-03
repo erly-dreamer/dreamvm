@@ -26,9 +26,19 @@ boundary before timer-wheel publication. Bare timers retain their exact
 payload. Deadline capture precedes envelope construction, and a failed
 construction publishes no timer.
 
+Parked native completions may import ordered immutable owned roles into one
+prepared result envelope. The existing complete running root inventory joins
+all sources before one return publication. The scalar single-role entry uses
+the same installer, and a refused source-vector allocation publishes nothing.
+
 Direct port settlement retains the exact running process attribution through
 host-worker preparation and trap installation, then releases it before the
 scheduler handles the settlement result.
+
+Direct mailbox publication to a parked selected mailbox await restores the
+exact resident seat and nominates its existing owner Service. The Service
+scans the committed arrival and settles the retained native call before BEAM
+execution resumes; delivery does not queue its saved call instruction again.
 
 Selected sendfile duplication is submitted when its admitted trap is polled,
 through the existing VM-accounted blocking workers. Only that worker acquires
@@ -3874,3 +3884,13 @@ A BEAM introspection boundary settles an exhausted arrival Action through the
 guarded FIFO drain's atomic quiet transition. The existing Service retains the
 request without waking a receive-parked interpreter. A remaining FIFO front is
 restored with its exact owner claim and keeps the Action indexed.
+
+Direct distributed-spawn replies publish the restored mailbox-await owner's
+existing Service after mailbox commit. They have no arrival Action to carry
+that wake. Suppressed replies retain their no-message behavior; a postcommit
+service refusal is terminal and cannot replay the published reply.
+
+Selected mailbox-await Service records an observable exit before folding its
+resident signal prefix. A yielded fold retains the interruption in the same
+await holder. Fatal folding retires the process first; otherwise the existing
+rootless interruption recipe and terminal retry transaction settle the call.

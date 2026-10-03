@@ -79,6 +79,7 @@ use crate::signals::ExitReason;
 #[doc(hidden)]
 pub enum SelectedMailboxAwaitPhase {
     Scanning,
+    Interrupted,
     Matched,
     SelectingTerminal,
     PreparedTerminal,
@@ -202,6 +203,10 @@ enum SelectedMailboxAwaitState {
         cursor: ResidentMailboxAwaitCursor,
         recipe: Box<dyn dreamvm_error::MailboxResumeRecipe + Send>,
     },
+    Interrupted {
+        common: SelectedMailboxAwaitCommon,
+        recipe: Box<dyn dreamvm_error::MailboxResumeRecipe + Send>,
+    },
     Matched {
         common: SelectedMailboxAwaitCommon,
         message: SelectedMailboxAwaitMessage,
@@ -236,6 +241,10 @@ impl SelectedMailboxAwaitState {
             } => {
                 let _: &SelectedMailboxAwaitCommon = common;
                 let _: &ResidentMailboxAwaitCursor = cursor;
+                let _: &Box<dyn dreamvm_error::MailboxResumeRecipe + Send> = recipe;
+            }
+            Self::Interrupted { common, recipe } => {
+                let _: &SelectedMailboxAwaitCommon = common;
                 let _: &Box<dyn dreamvm_error::MailboxResumeRecipe + Send> = recipe;
             }
             Self::Matched {
@@ -274,6 +283,7 @@ impl SelectedMailboxAwaitState {
     fn common(&self) -> &SelectedMailboxAwaitCommon {
         match self {
             Self::Scanning { common, .. }
+            | Self::Interrupted { common, .. }
             | Self::Matched { common, .. }
             | Self::SelectingTerminal { common, .. }
             | Self::PreparedTerminal { common, .. } => common,
@@ -283,6 +293,7 @@ impl SelectedMailboxAwaitState {
     fn phase(&self) -> SelectedMailboxAwaitPhase {
         match self {
             Self::Scanning { .. } => SelectedMailboxAwaitPhase::Scanning,
+            Self::Interrupted { .. } => SelectedMailboxAwaitPhase::Interrupted,
             Self::Matched { .. } => SelectedMailboxAwaitPhase::Matched,
             Self::SelectingTerminal { .. } => SelectedMailboxAwaitPhase::SelectingTerminal,
             Self::PreparedTerminal { .. } => SelectedMailboxAwaitPhase::PreparedTerminal,
@@ -291,7 +302,7 @@ impl SelectedMailboxAwaitState {
 
     fn message_root_count(&self) -> usize {
         match self {
-            Self::Scanning { .. } => 0,
+            Self::Scanning { .. } | Self::Interrupted { .. } => 0,
             Self::Matched { .. } => 1,
             Self::SelectingTerminal { source, .. } | Self::PreparedTerminal { source, .. } => {
                 source.message_root_count()
@@ -301,7 +312,7 @@ impl SelectedMailboxAwaitState {
 
     fn message_root_mut(&mut self) -> Option<&mut ExecutionWord> {
         match self {
-            Self::Scanning { .. } => None,
+            Self::Scanning { .. } | Self::Interrupted { .. } => None,
             Self::Matched { message, .. } => Some(&mut message.message),
             Self::SelectingTerminal { source, .. } | Self::PreparedTerminal { source, .. } => {
                 source.message_root_mut()
@@ -312,6 +323,7 @@ impl SelectedMailboxAwaitState {
     fn into_cleanup(self) -> SelectedMailboxAwaitCleanup {
         let common = match self {
             Self::Scanning { common, .. }
+            | Self::Interrupted { common, .. }
             | Self::Matched { common, .. }
             | Self::SelectingTerminal { common, .. }
             | Self::PreparedTerminal { common, .. } => common,
@@ -7212,6 +7224,24 @@ impl Process {
             .map(|state| (state.common().generation, state.phase()))
     }
 
+    /// Retain an observable exit selection while owner signal folding retries.
+    /// Already selected message or terminal work keeps its original receipt.
+    #[doc(hidden)]
+    pub fn select_mailbox_await_interruption(&mut self) {
+        let Some(rare) = self.rare_opt_mut() else {
+            return;
+        };
+        let Some(state) = rare.selected_mailbox_await.take() else {
+            return;
+        };
+        rare.selected_mailbox_await = Some(match state {
+            SelectedMailboxAwaitState::Scanning { common, recipe, .. } => {
+                SelectedMailboxAwaitState::Interrupted { common, recipe }
+            }
+            state => state,
+        });
+    }
+
     /// Clone the two watched reference identities and timeout state for one
     /// exact scanning generation. The process remains their sole lifecycle
     /// owner; this snapshot carries no cleanup or mailbox authority.
@@ -7470,7 +7500,7 @@ impl Process {
                 SelectedMailboxAwaitResumeEvent::TimedOut,
             ) if common.timed_out => (common, SelectedMailboxAwaitSource::Rootless, recipe),
             (
-                SelectedMailboxAwaitState::Scanning { common, recipe, .. },
+                SelectedMailboxAwaitState::Interrupted { common, recipe },
                 SelectedMailboxAwaitResumeEvent::Interrupted,
             ) => (common, SelectedMailboxAwaitSource::Rootless, recipe),
             (state, _) => {

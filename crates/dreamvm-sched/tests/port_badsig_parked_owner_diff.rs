@@ -128,12 +128,22 @@ fn dream_subject(dir: &Path) -> Term {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let _guard = rt.enter();
 
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut sched = Scheduler::new(AtomTable::default(), bifs.clone());
+    for name in ["otp/erlang", "otp/erts_internal", "otp/io"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse pinned I/O wrapper");
+        let module = lower(&repr, &bifs).expect("lower pinned I/O wrapper");
+        sched
+            .activate_portable_module(std::sync::Arc::new(module))
+            .expect("activate pinned I/O wrapper");
+    }
     sched.code_path_mut().add_pathz(dir.to_path_buf());
 
     let bytes = std::fs::read(dir.join(format!("{MODULE}.beam"))).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower .beam");
+    let module: DreamModule = lower(&repr, &bifs).expect("lower .beam");
     let module = sched
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("activate exact fixture owner");

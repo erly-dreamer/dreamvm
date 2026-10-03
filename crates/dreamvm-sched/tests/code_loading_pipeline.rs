@@ -48,6 +48,18 @@ dreamvm_nif::inventory::submit! {
     }
 }
 
+fn activate_code_wrappers(sched: &mut Scheduler) {
+    for name in ["otp/erlang", "otp/erts_internal"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse pinned code wrapper");
+        let module = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower pinned code wrapper");
+        sched
+            .activate_portable_module(Arc::new(module))
+            .expect("activate pinned code wrapper");
+    }
+}
+
 fn erlc_path() -> Option<PathBuf> {
     let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -139,11 +151,13 @@ fn drive_caller_with(dir: &Path, caller: &str, configure: impl FnOnce(&mut Sched
 fn drive_caller_with_bif_table(
     dir: &Path,
     caller: &str,
-    bif_table: BifTable,
+    mut bif_table: BifTable,
     configure: impl FnOnce(&mut Scheduler),
 ) -> Term {
+    bif_table.extend_process_bif_resolver();
     let lowering_bif_table = bif_table.clone();
     let mut sched = Scheduler::new(AtomTable::default(), bif_table);
+    activate_code_wrappers(&mut sched);
     configure(&mut sched);
     sched.code_path_mut().add_pathz(dir.to_path_buf());
 
@@ -168,9 +182,18 @@ fn drive_caller_with_bif_table(
             RunResult::Exited(pid, _, value) if pid == entry => {
                 return owned_to_etf(value).expect("decode selected caller result");
             }
-            RunResult::Exception(pid, err) if pid == entry => {
-                panic!("entry raised: {err:?}")
-            }
+            RunResult::Exception(pid, err) if pid == entry => match err {
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                    let (class, _, reason, stack) = exception.into_parts();
+                    let stack = format!("{:?}", owned_to_etf(stack));
+                    panic!(
+                        "entry raised {class:?}: {:?}; stack={}",
+                        owned_to_etf(reason),
+                        &stack[..stack.len().min(600)]
+                    );
+                }
+                other => panic!("entry fault: {other:?}"),
+            },
             RunResult::Drained => std::thread::sleep(std::time::Duration::from_millis(1)),
             _ => {}
         }
@@ -671,6 +694,7 @@ fn load_binary_external_fatal_during_local_hard_scan_drains_before_post_call_cod
     compile(&erlc, &dir, "load_binary_exit_caller", &caller);
 
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    activate_code_wrappers(&mut sched);
     sched.code_path_mut().add_pathz(dir.clone());
     let bytes = std::fs::read(dir.join("load_binary_exit_caller.beam")).expect("read caller");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");

@@ -4979,6 +4979,15 @@ impl ResidentCallbackContext<'_, '_> {
         if !eligible {
             return (ResidentDeliveryWake::None, PeerDisposition::Restore);
         }
+        // A selected mailbox await retains its native call at the saved IP.
+        // Owner Service scans the committed message before resuming that call;
+        // ordinary BEAM dispatch must not replay the parked instruction.
+        if kind == ResidentExecutionKind::Beam
+            && process.status == ProcessStatus::TrapWaiting
+            && process.selected_mailbox_await_status().is_some()
+        {
+            return (ResidentDeliveryWake::Owner, PeerDisposition::Parked);
+        }
         // The BEAM-enabled fiber tier retains a small synthetic Task for the
         // bootstrap and terminal tail, so its Store execution kind is Beam.
         // Once `pending_trap` owns the real body, `is_fiber` is the authority:
@@ -11443,6 +11452,14 @@ where
         plan: PreparedTermBuildPlan,
     ) -> Result<(), dreamvm_error::ResumeFailure> {
         self.install(None, Vec::new(), plan)
+    }
+
+    fn install_return_owned_terms_build(
+        &mut self,
+        values: Vec<OwnedTerm>,
+        plan: PreparedTermBuildPlan,
+    ) -> Result<(), dreamvm_error::ResumeFailure> {
+        self.install(None, values, plan)
     }
 
     fn install_raise_term(
@@ -22516,6 +22533,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             || self.process().pending_trap.is_some()
         {
             return SelectedMailboxAwaitDrive::Fatal { incident: None };
+        }
+
+        if phase == Phase::Interrupted {
+            let Some(recipe) = self
+                .process_mut()
+                .take_selected_mailbox_await_recipe(generation, Event::Interrupted)
+            else {
+                return SelectedMailboxAwaitDrive::Fatal { incident: None };
+            };
+            let (outcome, terminal) = {
+                let mut destination = RunningMailboxResumeDestination {
+                    resident: self,
+                    task,
+                    heap_scope,
+                    generation,
+                };
+                let mut context = MailboxResumeContext::new(&mut destination);
+                let outcome = recipe.resume_interrupted(&mut context);
+                (outcome, context.into_terminal())
+            };
+            return self.finish_selected_mailbox_await_resume(task, generation, outcome, terminal);
         }
 
         if phase == Phase::Scanning {
@@ -50609,7 +50647,19 @@ impl ProcessKernel {
                 let incident =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(unused_tag)))
                         .err();
-                let _ = (target, wake);
+                if wake == ResidentDeliveryWake::Owner {
+                    // Direct reply publication owns no arrival Action. Hand the
+                    // committed mailbox to its restored continuation's Service.
+                    if self
+                        .nominate_pending_resident_service(&target, 0, dreamvm_timer::now_ms())
+                        .is_err()
+                    {
+                        return SelectedDistSpawnReplyPublication::Fatal {
+                            incident,
+                            retirement_incident,
+                        };
+                    }
+                }
                 SelectedDistSpawnReplyPublication::Settled {
                     incident,
                     retirement_incident,
@@ -51167,7 +51217,7 @@ impl ProcessKernel {
         if wake == ResidentDeliveryWake::Owner {
             // A direct import has no arrival Action to nominate its owner
             // service. Publish the same handoff only after the exact seat is
-            // restored, so a parked fiber observes the committed message.
+            // restored, so a parked native continuation observes the committed message.
             self.nominate_pending_resident_service(&outcome.target, 0, dreamvm_timer::now_ms())
                 .expect("a published mailbox retains its pre-reserved owner Service seat");
         }
@@ -51305,6 +51355,22 @@ impl ProcessKernel {
         owned: OwnedTerm,
         plan: PreparedTermBuildPlan,
     ) -> Result<(), dreamvm_error::ResumeFailure> {
+        let mut values = Vec::new();
+        values.try_reserve_exact(1).map_err(|_| {
+            dreamvm_error::ResumeFailure::new(dreamvm_error::ResumeFailureKind::Build, false)
+        })?;
+        values.push(owned);
+        self.install_parked_trap_owned_returns_build(pid, values, plan)
+    }
+
+    /// Import ordered owned trap roles and their prepared destination envelope.
+    #[cfg(feature = "beam")]
+    pub(crate) fn install_parked_trap_owned_returns_build(
+        &mut self,
+        pid: &DreamPid,
+        owned: Vec<OwnedTerm>,
+        plan: PreparedTermBuildPlan,
+    ) -> Result<(), dreamvm_error::ResumeFailure> {
         use dreamvm_error::{ResumeFailure, ResumeFailureKind};
         use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
 
@@ -51353,7 +51419,7 @@ impl ProcessKernel {
                 let mut retained_zero_roots = None;
                 let prepared = heap_scope.prepare_same_vm_owned_term_term_build(
                     term_lease,
-                    vec![owned],
+                    owned,
                     plan,
                     |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                     |admission| {

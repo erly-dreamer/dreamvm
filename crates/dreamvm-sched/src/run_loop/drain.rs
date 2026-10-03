@@ -534,6 +534,15 @@ impl ResumeDestination for ParkedTrapResumeDestination<'_> {
             .install_parked_trap_owned_return_build(self.pid, value, plan)
     }
 
+    fn install_return_owned_terms_build(
+        &mut self,
+        values: Vec<OwnedTerm>,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), ResumeFailure> {
+        self.kernel
+            .install_parked_trap_owned_returns_build(self.pid, values, plan)
+    }
+
     fn install_raise_term(
         &mut self,
         class: ExceptionClass,
@@ -1445,6 +1454,17 @@ impl Scheduler {
     ) -> SelectedMailboxAwaitServiceOutcome {
         if self.kernel.resident_has_pending_owner_exit(pid) {
             return SelectedMailboxAwaitServiceOutcome::Complete;
+        }
+        // The exact await holder retains this rootless selection if folding
+        // yields after converting the observable EXIT. Fatal folding still
+        // retires the process before its interruption recipe can run.
+        if self
+            .kernel
+            .with_resident(pid, |process| process.has_pending_observable_exit())
+            .unwrap_or(false)
+        {
+            self.kernel
+                .with_resident_mut(pid, |process| process.select_mailbox_await_interruption());
         }
         match self.fold_parked_signals(pid) {
             ParkedFoldOutcome::Terminated => {

@@ -1,6 +1,7 @@
 -module(selected_send_destinations).
 
 -export([
+    remote_send_gc/1,
     bang/2,
     bang_wait/2,
     call_send/2,
@@ -423,3 +424,9 @@ off_vm_alias_owner(Observer, Options) ->
                 Next -> {First, Next}
             end
     end.
+
+%% The detached distribution envelope remains queued through sender collection.
+remote_send_gc(Remote) ->
+    erlang:send(Remote, [42]),
+    erlang:garbage_collect(),
+    ok.

@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-03T06:44:15Z"
-git_commit       = "c31ce62ca18eee8d69e01018eb1952eb657b924e"
+generated_at     = "2026-10-03T07:15:01Z"
+git_commit       = "82896e8b62730af4bf94dfa6b394da3f64e43b72"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -242,6 +242,7 @@ lists_parity_edges = "8c04ff391599cbcf6a54c74577176bedb5bb23e8fe7de65755ca7cc56c
 loader_candidate_oracle = "f0d8b9e0e389f9018caeb12a9fcf4eb7e74eedd852cddab326bcb4660f4bf1b5"
 logger_calls = "ca8242261a190aba43783c4b840818974d3b47d62fbedf99a95d17e96a185a9f"
 logger_olp_probe = "96c254663e9c15dd2be144cc7438f475a04037dcc08642231b01376c974116e1"
+mailbox_await_selected = "dd6f3cb8ab1fc415595723fbaf6c97523d1af6ab38ff9a20dcb34f0b64a44008"
 mailbox_cap_fifo_intact = "794fd2c8594967072d208fb297d883cf2e6ef6f1d29869ed14ad4cd731156467"
 mailbox_cap_overflow = "57830eca369770b3966407effc3d400132b91855337e51ec41e0a269428b4610"
 map_compare = "fda18af0e5cad22871ee5b31ffb72bba75b452bd0c678b24cd864134b0e30d31"
@@ -355,7 +356,7 @@ selected_port_build_retirement = "98b5cf467764d98cc25e1e8ae0664d07a000dfff56e29e
 selected_process_dictionary = "37093b08fe1106f2a6125d93a3f403d79b89e09a01b112582e92bcb197033958"
 selected_receive_candidate_source_stability = "e03bf347c03b80f56e345eeea007d338068f3ee3c6197cce8267e1a195c4b780"
 selected_self_gc_settlement = "70ff5115f4800bd5261fbbe5529ece71cf3d9bd40f48102c61b60772275d7539"
-selected_send_destinations = "87b9e490e61267c7397a83ef70b24fd0be3fd34d22e8d6cfe5c1616b1d64d68b"
+selected_send_destinations = "90fa17d5a8689224504528ef311f04a1f3d89092aae28a33978d3fb891ca849a"
 selected_spawn_opt_oracle = "169165e55c876cf0c4322a8c5073eba6e1f9660dcb1a25892022a1fac9aff0db"
 selected_yield_settlement = "408de95c9e1a7410f03b7e96287239fd528e81eb0fbce9f9b60dc101f8429fcb"
 self_node_routing = "97e1cc35ac5665636f907d65c966d6bd1599f8dd8b90329fe48c1f0f5c1b7646"

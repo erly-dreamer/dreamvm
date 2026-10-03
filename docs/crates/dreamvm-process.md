@@ -2172,3 +2172,9 @@ transported arrivals before installing their exact owner claim. A valid
 PendingSpawn activation restamps the existing ingress and Action proof. Dead
 or invalid routes retire every accepted entry through typed request completion
 and contained resource cleanup, without replaying the published batch.
+
+A selected mailbox await retains observable-exit interruption as a rootless
+phase in its sole process-owned holder. Signal folding may yield without
+losing that selection. Fatal exit settlement still precedes the interruption
+recipe; a completed fold consumes the recipe once and retains its prepared
+terminal on destination refusal.

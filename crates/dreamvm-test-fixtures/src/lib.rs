@@ -226,6 +226,9 @@ static NATIVE_GET_STATE_PROBE_BEAM: &[u8] =
 // target also serves the pinned-OTP sys:get_state protocol companion.
 static DREAMVM_NATIVE_GET_STATE_MAILBOX_BEAM: &[u8] =
     include_bytes!("../fixtures/dreamvm_native_get_state_mailbox.beam");
+// Real selected mailbox-await recipe and cross-module resume entries.
+static MAILBOX_AWAIT_SELECTED_BEAM: &[u8] =
+    include_bytes!("../fixtures/mailbox_await_selected.beam");
 // Complete selected BEAM send-destination matrix. The fixture drives the
 // `send` opcode and the external erlang:send/2,3 call shapes.
 static SELECTED_SEND_DESTINATIONS_BEAM: &[u8] =
@@ -2202,6 +2205,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "fiber_via_registry" => FIBER_VIA_REGISTRY_BEAM,
         "embedded_shutdown_hook" => EMBEDDED_SHUTDOWN_HOOK_BEAM,
         "dreamvm_native_get_state_mailbox" => DREAMVM_NATIVE_GET_STATE_MAILBOX_BEAM,
+        "mailbox_await_selected" => MAILBOX_AWAIT_SELECTED_BEAM,
         "selected_send_destinations" => SELECTED_SEND_DESTINATIONS_BEAM,
         "native_get_state_probe" => NATIVE_GET_STATE_PROBE_BEAM,
         "native_spawn_contract" => NATIVE_SPAWN_CONTRACT_BEAM,
@@ -3024,6 +3028,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "lists_parity_edges",
         "logger_calls",
         "logger_olp_probe",
+        "mailbox_await_selected",
         "mailbox_cap_fifo_intact",
         "mailbox_cap_overflow",
         "map_compare",
