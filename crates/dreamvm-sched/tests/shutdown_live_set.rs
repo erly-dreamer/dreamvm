@@ -13,6 +13,37 @@ fn seed_application_master(scheduler: &mut Scheduler, master: &DreamPid) {
     scheduler.test_seed_application_master(master.clone());
 }
 
+fn assert_shutdown_idle(scheduler: &mut Scheduler) {
+    if !scheduler.graceful_shutdown_pending() {
+        return;
+    }
+    let registry = &scheduler.arc_environment().resident_ets_registry;
+    let dreamvm_ets::ResidentEtsTableLookup::Live(table) =
+        registry.resolve_name(&erly_symbols::Atom::known("ac_tab"))
+    else {
+        panic!("shutdown remains pending without the application table");
+    };
+    let masters = (|| {
+        let mut query = registry
+            .begin_ac_tab_application_masters(&table.owner())?
+            .unwrap();
+        let mut found = Vec::new();
+        loop {
+            match query.advance()? {
+                dreamvm_ets::ResidentAcTabApplicationMastersStep::Pending => {}
+                dreamvm_ets::ResidentAcTabApplicationMastersStep::Master(pid) => found.push(pid),
+                dreamvm_ets::ResidentAcTabApplicationMastersStep::End => {
+                    return Ok::<_, dreamvm_ets::ResidentAcTabHostQueryRejection>(found);
+                }
+            }
+        }
+    })();
+    panic!(
+        "shutdown remains pending; application masters={masters:?}; {}",
+        scheduler.render_process_snapshot()
+    );
+}
+
 #[test]
 fn graceful_shutdown_tracks_exact_live_set_publication() {
     let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
@@ -33,7 +64,7 @@ fn graceful_shutdown_tracks_exact_live_set_publication() {
         Some(ProcessStatus::Created)
     );
     scheduler.terminate_process(&taskless_pid, ExitReason::Normal);
-    assert!(!scheduler.graceful_shutdown_pending());
+    assert_shutdown_idle(&mut scheduler);
 
     // Exercise the runnable case with a real BEAM Task rather than fabricating
     // an impossible Taskless Runnable/Exiting state.
@@ -63,7 +94,7 @@ fn graceful_shutdown_tracks_exact_live_set_publication() {
     );
     assert!(scheduler.graceful_shutdown_pending());
     scheduler.terminate_process(&runnable_pid, ExitReason::Normal);
-    assert!(!scheduler.graceful_shutdown_pending());
+    assert_shutdown_idle(&mut scheduler);
 
     let unpublished_pid = scheduler
         .vm_identity_domain()
@@ -71,10 +102,10 @@ fn graceful_shutdown_tracks_exact_live_set_publication() {
         .expect("mint unpublished VM-local pid");
     assert!(!scheduler.test_contains_resident(&unpublished_pid));
     seed_application_master(&mut scheduler, &unpublished_pid);
-    assert!(!scheduler.graceful_shutdown_pending());
+    assert_shutdown_idle(&mut scheduler);
 
     let mut foreign = Scheduler::new(AtomTable::default(), BifTable::new());
     let foreign_pid = foreign.test_admit_resident(SpawnOpts::default());
     seed_application_master(&mut scheduler, &foreign_pid);
-    assert!(!scheduler.graceful_shutdown_pending());
+    assert_shutdown_idle(&mut scheduler);
 }

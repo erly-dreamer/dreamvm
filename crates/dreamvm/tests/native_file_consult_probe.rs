@@ -6,7 +6,6 @@
 //! the test compares the registered host transaction with the public call
 //! through the selected runtime.
 
-#![cfg(feature = "term-heap-kernel-migration")]
 
 mod support;
 

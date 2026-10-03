@@ -4,7 +4,6 @@
 //! pinned OTP and DREAM. OTP supplies the input ETF and expected result, so
 //! integer tag choices on the wire cannot change the operands under test.
 
-#![cfg(feature = "term-heap-kernel-migration")]
 
 use std::path::Path;
 use std::process::Command;

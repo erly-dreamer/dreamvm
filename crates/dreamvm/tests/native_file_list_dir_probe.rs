@@ -6,7 +6,6 @@
 //! from committed BEAM bytecode through the installed native FileHost and the
 //! scheduler's HostOp reply path, then compares it with the public wrapper.
 
-#![cfg(feature = "term-heap-kernel-migration")]
 
 mod support;
 

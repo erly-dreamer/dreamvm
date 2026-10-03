@@ -1,6 +1,5 @@
 //! Pinned OTP differential for local erlang:spawn_opt/4 admission.
 
-#![cfg(feature = "term-heap-kernel-migration")]
 
 use std::path::Path;
 use std::process::Command;
