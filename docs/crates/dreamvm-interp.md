@@ -2014,3 +2014,12 @@ running slot before performing that work. Publication still holds one trace
 write lock through its generation-qualified commit; it never yields while
 locked. Retaining budget-limited preparation across service turns remains
 unfinished.
+
+Concrete trace publication keys now remain in the existing selected trace
+holder across charged semantic-service turns. Immediate enable, disable,
+pause, and restart publications use the same holder as compiled programs.
+A generation change discards only derived keys and rederives the canonical
+function rows; allocation refusal preserves completed scratch and the exact
+unpublished value. The final registry commit consumes scratch only after
+all map storage is admitted. Snapshot and flag traversal remain synchronous
+charged prerequisites; further budget-limited preparation is unfinished.

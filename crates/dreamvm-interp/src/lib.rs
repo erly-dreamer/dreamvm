@@ -5403,6 +5403,7 @@ struct SelectedTracePatternPlan {
     source_index: usize,
     options: dreamvm_bif_erlang::trace::SelectedTraceCallPatternOptions,
     functions: Vec<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
+    preparation: dreamvm_bif_erlang::trace::SelectedTraceCallPatternPreparation,
     expected_vm_generation: u64,
     match_count: usize,
     dispatch: SelectedTracePatternDispatch,
@@ -5415,6 +5416,7 @@ enum SelectedTracePatternCompileState {
     Detaching(dreamvm_gc::ProcessOwnedTermCohortDetachSession),
     Compiling(SelectedTraceMatchCompileWorkspace),
     Ready(Arc<SelectedTraceMatchProgram>),
+    Publication(dreamvm_bif_erlang::trace::SelectedTracePatternPublication),
 }
 
 /// Process-owned compile continuation for one selected pattern.
@@ -56503,7 +56505,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     fn publish_selected_trace_pattern(
         vm: &dreamvm_bif_erlang::VmRegistries,
-        plan: &SelectedTracePatternPlan,
+        plan: &mut SelectedTracePatternPlan,
         publication: dreamvm_bif_erlang::trace::SelectedTracePatternPublication,
         mut charge: impl FnMut(usize),
     ) -> Result<u64, dreamvm_bif_erlang::trace::SelectedTracePatternPublicationConflict> {
@@ -56526,7 +56528,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     plan.expected_vm_generation,
                     session_id,
                     (call.key.clone(), plan.options),
-                    &plan.functions,
+                    &mut plan.preparation,
                     publication,
                     charge,
                 )
@@ -56665,6 +56667,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 source_index: offset + 1,
                 options,
                 functions,
+                preparation: Default::default(),
                 expected_vm_generation,
                 match_count,
                 dispatch,
@@ -56691,29 +56694,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                         SelectedTracePatternSourceKind::Compile => unreachable!(),
                     };
-                    if let Err(conflict) =
-                        Self::publish_selected_trace_pattern(vm, &plan, publication, |work| {
-                            self.process
-                                .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX))
-                        })
-                    {
-                        if conflict.missing_session {
-                            return Err(self.selected_trace_pattern_session_error());
-                        }
-                        return Err(InterpError::SelectedTraceSemanticService {
+                    let generation = self
+                        .process
+                        .next_selected_trace_pattern_generation
+                        .ok_or(SelectedTracePatternSourceFailure::StaleRequest)?;
+                    self.process.next_selected_trace_pattern_generation = generation
+                        .get()
+                        .checked_add(1)
+                        .and_then(core::num::NonZeroU64::new);
+                    self.process.selected_trace_pattern_compile =
+                        Some(SelectedTracePatternCompileHolder {
+                            generation,
                             resume_ip: self.process.ip,
-                            allocation_retry: conflict.storage_refused,
+                            plan,
+                            call_cost_paid: true,
+                            state: SelectedTracePatternCompileState::Publication(publication),
                         });
-                    }
-                    if let Some(barrier) = ctx.resident_ops.trace_code_barrier() {
-                        barrier();
-                    }
-                    return self.finish_selected_trace_pattern(
-                        module,
-                        arity,
-                        dispatch,
-                        match_count,
-                    );
+                    return Err(InterpError::SelectedTraceSemanticService {
+                        resume_ip: self.process.ip,
+                        allocation_retry: false,
+                    });
                 }
             }
         }
@@ -56742,7 +56742,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     | SelectedTracePatternCompileState::Detaching(_) => {
                         return Err(SelectedTracePatternSourceFailure::StaleRequest.into());
                     }
-                    SelectedTracePatternCompileState::Ready(_) => None,
+                    SelectedTracePatternCompileState::Ready(_)
+                    | SelectedTracePatternCompileState::Publication(_) => None,
                     SelectedTracePatternCompileState::Compiling(workspace) => {
                         Some(workspace.resume(work_budget))
                     }
@@ -56817,7 +56818,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .selected_trace_pattern_compile
             .as_ref()
             .is_some_and(|holder| {
-                holder.plan.options.call_count.is_some() && !holder.plan.options.local
+                matches!(holder.state, SelectedTracePatternCompileState::Ready(_))
+                    && holder.plan.options.call_count.is_some()
+                    && !holder.plan.options.local
             })
         {
             self.process.selected_trace_pattern_compile = None;
@@ -56889,20 +56892,53 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 SelectedTracePatternSubject::Message(_) => 1,
             };
             plan.functions = functions;
+            plan.preparation = Default::default();
             plan.expected_vm_generation = current_generation;
         }
-        let holder = self
+        if self.process.fcalls <= 0 {
+            return Err(InterpError::SelectedTraceSemanticService {
+                resume_ip: self.process.ip,
+                allocation_retry: false,
+            });
+        }
+        let row_budget = usize::try_from(self.process.fcalls).unwrap_or(1).min(64);
+        let fcalls = &mut self.process.fcalls;
+        let plan = &mut self
+            .process
+            .selected_trace_pattern_compile
+            .as_mut()
+            .expect("retained trace plan")
+            .plan;
+        let ready = plan
+            .preparation
+            .resume(&plan.functions, row_budget, |work| {
+                *fcalls = fcalls.saturating_sub(i32::try_from(work).unwrap_or(i32::MAX));
+            })
+            .map_err(|_| InterpError::SelectedTraceSemanticService {
+                resume_ip: self.process.ip,
+                allocation_retry: true,
+            })?;
+        if !ready || self.process.fcalls <= 0 {
+            return Err(InterpError::SelectedTraceSemanticService {
+                resume_ip: self.process.ip,
+                allocation_retry: false,
+            });
+        }
+        let mut holder = self
             .process
             .selected_trace_pattern_compile
             .take()
-            .expect("ready selected trace compiler remains installed");
-        let SelectedTracePatternCompileState::Ready(program) = holder.state else {
-            return Err(SelectedTracePatternSourceFailure::StaleRequest.into());
+            .expect("ready selected trace holder remains installed");
+        let publication = match holder.state {
+            SelectedTracePatternCompileState::Ready(program) => {
+                dreamvm_bif_erlang::trace::SelectedTracePatternPublication::Program(
+                    dreamvm_trace::registry::SelectedTraceMatchProgramRef::new(program),
+                )
+            }
+            SelectedTracePatternCompileState::Publication(publication) => publication,
+            _ => return Err(SelectedTracePatternSourceFailure::StaleRequest.into()),
         };
-        let publication = dreamvm_bif_erlang::trace::SelectedTracePatternPublication::Program(
-            dreamvm_trace::registry::SelectedTraceMatchProgramRef::new(program),
-        );
-        match Self::publish_selected_trace_pattern(vm, &holder.plan, publication, |work| {
+        match Self::publish_selected_trace_pattern(vm, &mut holder.plan, publication, |work| {
             self.process
                 .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX))
         }) {
@@ -56921,21 +56957,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if conflict.missing_session {
                     return Err(self.selected_trace_pattern_session_error());
                 }
-                let dreamvm_bif_erlang::trace::SelectedTracePatternPublication::Program(program) =
-                    conflict.publication
-                else {
-                    unreachable!("a compile publication conflict returns its exact program")
+                let state = match conflict.publication {
+                    dreamvm_bif_erlang::trace::SelectedTracePatternPublication::Program(
+                        program,
+                    ) => {
+                        let program = program
+                            .downcast_arc::<SelectedTraceMatchProgram>()
+                            .ok_or(SelectedTracePatternSourceFailure::StaleRequest)?;
+                        SelectedTracePatternCompileState::Ready(program)
+                    }
+                    publication => SelectedTracePatternCompileState::Publication(publication),
                 };
-                let program = program
-                    .downcast_arc::<SelectedTraceMatchProgram>()
-                    .ok_or(SelectedTracePatternSourceFailure::StaleRequest)?;
                 self.process.selected_trace_pattern_compile =
                     Some(SelectedTracePatternCompileHolder {
                         generation: holder.generation,
                         resume_ip: holder.resume_ip,
                         plan: holder.plan,
                         call_cost_paid: holder.call_cost_paid,
-                        state: SelectedTracePatternCompileState::Ready(program),
+                        state,
                     });
                 Err(InterpError::SelectedTraceSemanticService {
                     resume_ip: self.process.ip,

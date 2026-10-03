@@ -765,57 +765,76 @@ pub fn publish_selected_call_pattern(
         .is_ok()
 }
 
-/// Publish ordinary call and count state for one qualified function snapshot.
+type SelectedTracePreparedKeys = (MfaKey, MfaKey, MfaKey, [MfaKey; 4]);
+
+/// Call-local publication scratch retained across selected semantic-service turns.
 ///
-/// The caller retains the canonical rows selected at `expected_generation`.
-/// All storage admission precedes mutation; the registry, derived call gates,
-/// and generation become visible under the same write lock.
+/// Only canonical function rows from the caller's generation-qualified snapshot
+/// are accepted. No registry lock or borrowed reader survives a preparation turn.
 #[doc(hidden)]
-pub fn publish_selected_call_pattern_options_if_generation(
-    vm: &crate::vm_registries::VmRegistries,
-    expected_generation: u64,
-    session_id: u64,
-    selection: (MfaKey, SelectedTraceCallPatternOptions),
-    functions: &[(Atom, Atom, u32)],
-    publication: SelectedTracePatternPublication,
-    mut charge: impl FnMut(usize),
-) -> Result<u64, SelectedTracePatternPublicationConflict> {
-    let (key, options) = selection;
-    fn key_for(module: &str, function: &str, arity: u32) -> Option<MfaKey> {
-        let mut m = String::new();
-        let mut f = String::new();
-        m.try_reserve_exact(module.len()).ok()?;
-        f.try_reserve_exact(function.len()).ok()?;
-        m.push_str(module);
-        f.push_str(function);
-        Some(MfaKey {
-            module: m,
-            function: f,
-            arity,
-        })
-    }
-    fn state<'patterns, T>(
-        patterns: &'patterns std::collections::HashMap<MfaKey, T>,
-        covering: &[MfaKey; 4],
-    ) -> Option<&'patterns T> {
-        covering.iter().find_map(|key| patterns.get(key))
-    }
-    charge(functions.len().saturating_mul(core::mem::size_of::<(
-        MfaKey,
-        MfaKey,
-        MfaKey,
-        [MfaKey; 4],
-    )>()));
-    let mut keys = Vec::new();
-    let admitted = keys.try_reserve_exact(functions.len()).is_ok()
-        && functions.iter().all(|(m, f, a)| {
-            charge(
+#[derive(Default)]
+pub struct SelectedTraceCallPatternPreparation {
+    keys: Vec<SelectedTracePreparedKeys>,
+}
+
+/// Storage admission refusal during unpublished call-pattern preparation.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectedTracePatternPreparationRejection {
+    /// Scratch storage could not be admitted; completed rows remain retained.
+    Allocation,
+}
+
+impl SelectedTraceCallPatternPreparation {
+    /// Prepare one charged work slice, preserving completed rows on refusal.
+    ///
+    /// One complete canonical row is the minimum progress unit. A slice stops
+    /// after that row consumes its work budget, before starting another row.
+    ///
+    /// Returns whether all rows are ready. Allocation refusal leaves the next
+    /// row unpublished and retryable; work is debited before each row admission.
+    pub fn resume(
+        &mut self,
+        functions: &[(Atom, Atom, u32)],
+        work_budget: usize,
+        mut charge: impl FnMut(usize),
+    ) -> Result<bool, SelectedTracePatternPreparationRejection> {
+        fn key_for(module: &str, function: &str, arity: u32) -> Option<MfaKey> {
+            let mut m = String::new();
+            let mut f = String::new();
+            m.try_reserve_exact(module.len()).ok()?;
+            f.try_reserve_exact(function.len()).ok()?;
+            m.push_str(module);
+            f.push_str(function);
+            Some(MfaKey {
+                module: m,
+                function: f,
+                arity,
+            })
+        }
+        let mut charged = 0usize;
+        while self.keys.len() < functions.len() && charged < work_budget {
+            let (m, f, a) = &functions[self.keys.len()];
+            let storage = if self.keys.len() == self.keys.capacity() {
+                self.keys
+                    .len()
+                    .saturating_add(1)
+                    .saturating_mul(core::mem::size_of::<SelectedTracePreparedKeys>())
+            } else {
+                core::mem::size_of::<SelectedTracePreparedKeys>()
+            };
+            let work = storage.saturating_add(
                 m.as_str()
                     .len()
                     .saturating_add(f.as_str().len())
                     .saturating_mul(7)
                     .saturating_add(32),
             );
+            charge(work);
+            charged = charged.saturating_add(work);
+            self.keys
+                .try_reserve(1)
+                .map_err(|_| SelectedTracePatternPreparationRejection::Allocation)?;
             let (
                 Some(count),
                 Some(global),
@@ -834,28 +853,54 @@ pub fn publish_selected_call_pattern_options_if_generation(
                 key_for("$all$", "$all$", u32::MAX),
             )
             else {
-                return false;
+                return Err(SelectedTracePatternPreparationRejection::Allocation);
             };
-            keys.push((
+            self.keys.push((
                 count,
                 global,
                 local,
                 [exact, any_arity, any_function, any_module],
             ));
-            true
-        });
+        }
+        Ok(self.keys.len() == functions.len())
+    }
+}
+
+/// Publish ordinary call and count state for one qualified function snapshot.
+///
+/// The caller retains the canonical rows selected at `expected_generation`.
+/// All storage admission precedes mutation; the registry, derived call gates,
+/// and generation become visible under the same write lock.
+#[doc(hidden)]
+pub fn publish_selected_call_pattern_options_if_generation(
+    vm: &crate::vm_registries::VmRegistries,
+    expected_generation: u64,
+    session_id: u64,
+    selection: (MfaKey, SelectedTraceCallPatternOptions),
+    preparation: &mut SelectedTraceCallPatternPreparation,
+    publication: SelectedTracePatternPublication,
+    mut charge: impl FnMut(usize),
+) -> Result<u64, SelectedTracePatternPublicationConflict> {
+    let (key, options) = selection;
+    let function_count = preparation.keys.len();
+    fn state<'patterns, T>(
+        patterns: &'patterns std::collections::HashMap<MfaKey, T>,
+        covering: &[MfaKey; 4],
+    ) -> Option<&'patterns T> {
+        covering.iter().find_map(|key| patterns.get(key))
+    }
     let mut sessions = vm
         .trace
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let current_generation = vm.selected_trace_pattern_generation.load(Ordering::Relaxed);
     let missing_session = session_id != SESSION_DEFAULT && sessions.get(session_id).is_none();
-    if !admitted || missing_session || current_generation != expected_generation {
+    if missing_session || current_generation != expected_generation {
         return Err(SelectedTracePatternPublicationConflict {
             publication,
             current_generation,
             missing_session,
-            storage_refused: !admitted,
+            storage_refused: false,
         });
     }
     let registry = sessions.get_or_default_mut(session_id);
@@ -865,17 +910,17 @@ pub fn publish_selected_call_pattern_options_if_generation(
         .saturating_add(registry.local_patterns.len())
         .saturating_add(registry.call_count_patterns.len())
         .saturating_mul(2);
-    charge(registry_work.saturating_add(functions.len().saturating_mul(16)));
-    if registry.patterns.try_reserve(functions.len() + 1).is_err()
+    charge(registry_work.saturating_add(function_count.saturating_mul(16)));
+    if registry.patterns.try_reserve(function_count + 1).is_err()
         || registry
             .local_patterns
-            .try_reserve(functions.len() + 1)
+            .try_reserve(function_count + 1)
             .is_err()
         || registry
             .call_count_patterns
-            .try_reserve(functions.len())
+            .try_reserve(function_count)
             .is_err()
-        || registry.call_counts.try_reserve(functions.len()).is_err()
+        || registry.call_counts.try_reserve(function_count).is_err()
     {
         return Err(SelectedTracePatternPublicationConflict {
             publication,
@@ -904,7 +949,7 @@ pub fn publish_selected_call_pattern_options_if_generation(
             registry.patterns.insert(key, value);
         }
     }
-    for (count_key, global_key, local_key, covering) in keys {
+    for (count_key, global_key, local_key, covering) in core::mem::take(&mut preparation.keys) {
         if !options.local && options.call_count.is_none() && enabling {
             registry
                 .local_patterns
