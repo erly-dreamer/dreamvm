@@ -139,6 +139,8 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# Benchmarks use the production scheduler's activation and entry contracts.
+dreamvm-sched = { path = "../dreamvm-sched" }
 # The `wants_env` pole's end-to-end proof registers a test-only `#[bif]` into the
 # TEST binary's inventory and drives it through the real dispatch loop.
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }

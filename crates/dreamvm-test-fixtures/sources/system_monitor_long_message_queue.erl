@@ -18,7 +18,7 @@
 %% `{monitor, Pid, long_message_queue, Bool}` is `monitor_generic` at
 %% `erl_trace.c:1747-1761` / `:1889` / `:1914`.
 -module(system_monitor_long_message_queue).
--export([run/0]).
+-export([run/0, options_roundtrip/0, invalid_watermark/0]).
 
 run() ->
     Self = self(),
@@ -81,3 +81,27 @@ victim_drain() ->
         after 5000 -> ok
         end
     end.
+
+%% Exercise the ordinary selected option parser and query roundtrip.
+options_roundtrip() ->
+    Self = self(),
+    _ = erlang:system_monitor(Self,
+        [busy_port, busy_dist_port, {long_message_queue, {2, 5}}]),
+    {Self, Options} = erlang:system_monitor(),
+    true = lists:member(busy_port, Options),
+    true = lists:member(busy_dist_port, Options),
+    true = lists:member({long_message_queue, {2, 5}}, Options),
+    _ = erlang:system_monitor(undefined),
+    undefined = erlang:system_monitor(),
+    pass.
+
+invalid_watermark() ->
+    try erlang:system_monitor(self(), [{long_message_queue, {5, 5}}]) of
+        _ -> error(expected_badarg)
+    catch error:badarg -> ok
+    end,
+    _ = erlang:system_monitor(self(), [{long_message_queue, false}]),
+    {_, Options} = erlang:system_monitor(),
+    false = lists:keymember(long_message_queue, 1, Options),
+    _ = erlang:system_monitor(undefined),
+    pass.

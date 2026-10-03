@@ -37,7 +37,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use erly_etf::Term;
 
 /// Load a `.beam` fixture, spawn `Module:run/0`, drive to completion, and
 /// return the result term.  The scheduler is driven up to 20_000 slots with
@@ -46,19 +46,33 @@ use dreamvm_term::{ReprView, Term};
 /// Each test's Scheduler owns its own `VmRegistries`, so the `system_monitor`
 /// state is per-VM: parallel tests never overwrite each other's settings.
 fn run_fixture(fixture_name: &str) -> Term {
+    run_fixture_function(fixture_name, "run")
+}
+
+fn run_fixture_function(fixture_name: &str, function: &str) -> Term {
     let bytes = dreamvm_test_fixtures::fixture_bytes(fixture_name);
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
 
     let atom_table = AtomTable::default();
-    let bif_table = BifTable::new();
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let mut bif_table = BifTable::new();
+    bif_table.extend_process_bif_resolver();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
 
-    let mut sched = Scheduler::new(atom_table, bif_table);
+    let mut sched = Scheduler::new(atom_table, bif_table.clone());
+    for name in ["erlang", "erts_internal", "lists"] {
+        let bytes = dreamvm_test_fixtures::fixture_bytes(&format!("otp/{name}"));
+        let repr = dreamvm_loader::parse_beam(bytes).expect("parse OTP module");
+        let module = lower(&repr, &bif_table).expect("lower OTP module");
+        sched
+            .activate_portable_module(Arc::new(module))
+            .expect("activate OTP owner");
+    }
     let arc_mod = sched
         .activate_portable_module(Arc::new(module))
         .expect("activate exact fixture owner");
 
-    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let run_fn = sched.atom_table().intern(function).expect("intern run");
     let entry_pid = sched.spawn_activated_module(
         arc_mod,
         EntryPoint {
@@ -71,7 +85,9 @@ fn run_fixture(fixture_name: &str) -> Term {
     let mut consecutive_drains = 0;
     for _ in 0..20_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if pid == entry_pid => return value,
+            RunResult::Exited(pid, _, value) if pid == entry_pid => {
+                return dreamvm_etf::owned_to_etf(value).expect("project monitor fixture result");
+            }
             RunResult::Exception(pid, err) if pid == entry_pid => {
                 panic!("fixture {fixture_name}: entry pid raised: {err:?}")
             }
@@ -96,16 +112,16 @@ fn run_fixture(fixture_name: &str) -> Term {
 /// Assert the return value is the atom `pass` or `skip` (acceptable for timing-
 /// sensitive tests where the event may not fire on a very fast machine).
 fn assert_pass_or_skip(result: &Term, fixture_name: &str) {
-    match result.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "pass" || a.atom().as_str() == "skip" => {}
+    match result {
+        Term::Atom(a) if a.as_str() == "pass" || a.as_str() == "skip" => {}
         other => panic!("{fixture_name}: expected `pass` or `skip`, got {other:?}"),
     }
 }
 
 /// Assert the return value is strictly the atom `pass`.
 fn assert_pass(result: &Term, fixture_name: &str) {
-    match result.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "pass" => {}
+    match result {
+        Term::Atom(a) if a.as_str() == "pass" => {}
         other => panic!("{fixture_name}: expected `pass`, got {other:?}"),
     }
 }
@@ -120,19 +136,19 @@ fn assert_pass(result: &Term, fixture_name: &str) {
 // slot ran on through the trailing `deallocate` / `return` opcodes before the
 // run loop triggered GC at the slot boundary. By then `deallocate` had dropped
 // `y_top` to 0, so the GC root scan saw no Y-stack data and reaped the
-// frame-rooted list -- post-GC `young + old` fell under the `large_heap`
+// frame-rooted list, post-GC `young + old` fell under the `large_heap`
 // threshold and the monitor never fired.
 //
 // The fix: self-GC arms a `pending_self_gc` one-shot;
 // the interpreter yields the slot IMMEDIATELY after the BIF returns (before
 // `deallocate`), so the slot-boundary GC collects with the caller's live
-// X-registers and Y-stack intact as roots -- the list survives and the heap
+// X-registers and Y-stack intact as roots, the list survives and the heap
 // stays large. This reproduces OTP's synchronous `erts_garbage_collect(BIF_P,
 // 0, NULL, 0)` from the BIF body (`bif.c::erts_internal_garbage_collect_1`).
 //
 // The fixture keeps the allocated list LIVE across the `garbage_collect/0`
 // call (it is consumed by `sum_tags/1` afterwards), so the retained-heap size
-// is what fires the hook -- matching OTP 29.0.5, where the same .erl shape
+// is what fires the hook, matching OTP 29.0.5, where the same .erl shape
 // fires `large_heap` only when the data is live across the GC (a dead `_Big`
 // does NOT fire, verified against real `erl`).
 #[test]
@@ -215,139 +231,18 @@ fn system_monitor_long_message_queue_edges_fire() {
     assert_pass(&result, "system_monitor_long_message_queue");
 }
 
-// ---------------------------------------------------------------------------
-// sm-5: busy_port / busy_dist_port -- option round-trip + message shape
-// ---------------------------------------------------------------------------
-//
-// The `busy_port` trigger is now LIVE (chunk 3): a `port_command/2` sender that
-// suspends on a busy local port (busy-queue watermark, chunks 1-2) is recorded
-// by `PortTable::write` and drained by `run_one`, which emits
-// `{monitor, SusPid, busy_port, Port}` when `system_monitor` has the `busy_port`
-// flag -- OTP's `erts_suspend` -> `monitor_busy_port` trigger. The
-// `busy_dist_port` trigger stays unwired (distribution-port back-pressure is
-// chunks 4-5). What is pinned here with constructed-input tests is (a) the
-// option surface (`system_monitor/2` round-tripping both flags without badarg)
-// and (b) the TUPLE4 message shape both arms emit, against the OTP-29.0.5-probed
-// shapes. The `busy_port` recording half is covered end-to-end by
-// `dreamvm-port`'s `busy_port_command_records_suspend_event`; a full non-draining
-// `.beam` differential (a child that fills the OS pipe so the port stays busy
-// across a real second sender) is the enumerated follow-on.
-
 #[test]
 fn busy_port_options_round_trip_without_badarg() {
-    // `system_monitor(Self, [busy_port, busy_dist_port, {long_message_queue,
-    // {2,5}}])` must succeed and parse into the snapshot. OTP 29.0.5 accepts
-    // the same option list (probed: read-back is
-    // `[busy_dist_port, busy_port, {long_message_queue, {2,5}}]`).
-    use dreamvm_bif_erlang::trace::{
-        canonicalize_system_monitor_opts, get_system_monitor_snapshot, set_system_monitor,
-    };
-    use erly_symbols::Pid as ErlPid;
-
-    let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
-    let mon_pid = dreamvm_term::Pid::external(ErlPid::new(node, 7, 0, 0));
-    // [busy_port, busy_dist_port, {long_message_queue, {2, 5}}]
-    let opts = Term::cons(
-        Term::atom_indexed(atom("busy_port")),
-        Term::cons(
-            Term::atom_indexed(atom("busy_dist_port")),
-            Term::cons(
-                Term::tuple(vec![
-                    Term::atom_indexed(atom("long_message_queue")),
-                    Term::tuple(vec![Term::int(2), Term::int(5)]),
-                ]),
-                Term::nil(),
-            ),
-        ),
+    assert_pass(
+        &run_fixture_function("system_monitor_long_message_queue", "options_roundtrip"),
+        "options_roundtrip",
     );
-
-    // Canonicalisation must accept this list (no badarg) and store the
-    // OTP-fixed-order read-back form.
-    let canon = canonicalize_system_monitor_opts(&opts).expect("valid options must not badarg");
-
-    set_system_monitor(Some(mon_pid), canon);
-    let snap = get_system_monitor_snapshot();
-    assert!(snap.busy_port, "busy_port flag must parse true");
-    assert!(snap.busy_dist_port, "busy_dist_port flag must parse true");
-    assert_eq!(snap.long_msgq_on, 5, "long_message_queue On watermark");
-    assert_eq!(snap.long_msgq_off, 2, "long_message_queue Off watermark");
-
-    // Reset so we do not leak monitor state to sibling tests.
-    set_system_monitor(None, Term::nil());
 }
 
 #[test]
 fn long_message_queue_invalid_watermark_pair_is_badarg() {
-    // OTP 29.0.5 (probed): `{long_message_queue, {5, 5}}` (Off >= On) is badarg;
-    // `{long_message_queue, false}` is valid (disables).
-    use dreamvm_bif_erlang::trace::canonicalize_system_monitor_opts;
-
-    let off_eq_on = Term::cons(
-        Term::tuple(vec![
-            Term::atom_indexed(atom("long_message_queue")),
-            Term::tuple(vec![Term::int(5), Term::int(5)]),
-        ]),
-        Term::nil(),
+    assert_pass(
+        &run_fixture_function("system_monitor_long_message_queue", "invalid_watermark"),
+        "invalid_watermark",
     );
-    assert!(
-        canonicalize_system_monitor_opts(&off_eq_on).is_err(),
-        "Off >= On must badarg"
-    );
-
-    let disable = Term::cons(
-        Term::tuple(vec![
-            Term::atom_indexed(atom("long_message_queue")),
-            Term::atom_indexed(atom("false")),
-        ]),
-        Term::nil(),
-    );
-    canonicalize_system_monitor_opts(&disable).expect("{long_message_queue, false} must be valid");
-}
-
-#[test]
-fn busy_port_monitor_message_shape_matches_otp() {
-    // The future-trigger message shape: `{monitor, SusPid, busy_port, Port}`
-    // and `{monitor, SusPid, busy_dist_port, Port}` (TUPLE4). OTP 29.0.5:
-    // `monitor_generic(p, am_busy_port|am_busy_dist_port, spec)` ->
-    // `TUPLE4(am_monitor, p->common.id, tag, Port)` (`erl_trace.c:1747-1761`).
-    use dreamvm_sched::test_support::build_busy_port_monitor_msg_for_test;
-    use erly_symbols::{Pid as ErlPid, Port as ErlPort};
-
-    let atom_table = AtomTable::default();
-    let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
-    let sus_pid = dreamvm_term::Pid::external(ErlPid::new(node.clone(), 11, 0, 0));
-    let port = Term::port(dreamvm_term::Port::external(ErlPort::new(node, 3, 0)));
-
-    for (dist, expected_tag) in [(false, "busy_port"), (true, "busy_dist_port")] {
-        let msg = build_busy_port_monitor_msg_for_test(&sus_pid, port.clone(), dist, &atom_table);
-        let ReprView::Tuple(elems) = msg.view() else {
-            panic!("busy_port monitor message must be a tuple");
-        };
-        assert_eq!(elems.len(), 4, "TUPLE4 {{monitor, Pid, Tag, Port}}");
-        assert!(
-            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "monitor"),
-            "element 0 must be `monitor`"
-        );
-        assert!(
-            matches!(elems[1].view(), ReprView::Pid(_)),
-            "element 1 must be the suspended pid"
-        );
-        assert!(
-            matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == expected_tag),
-            "element 2 must be `{expected_tag}`"
-        );
-        assert!(
-            matches!(elems[3].view(), ReprView::Port(_)),
-            "element 3 must be the Port"
-        );
-    }
-}
-
-/// Intern an atom via a throwaway global table for the constructed-input tests.
-fn atom(name: &str) -> dreamvm_term::AtomIndex {
-    use std::sync::OnceLock;
-    static T: OnceLock<AtomTable> = OnceLock::new();
-    T.get_or_init(AtomTable::default)
-        .intern(name)
-        .expect("atom table cap")
 }

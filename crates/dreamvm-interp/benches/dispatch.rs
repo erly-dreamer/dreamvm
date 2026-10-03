@@ -1,7 +1,7 @@
 // Criterion benchmarks for the dreamvm-interp dispatch loop.
 //
 // Workload: `factorial(20)` and `factorial(5)` end-to-end via
-// `call_function_with_policy::<LatencyPolicy>`. These exercise the full
+// the selected scheduler entry. These exercise the full
 // dispatch loop including:
 //   - IR instruction fetch and decode
 //   - Arithmetic BIF dispatch (erlang:*/2, erlang:-/2, erlang:=</2, erlang:=:=/2)
@@ -10,29 +10,29 @@
 //
 // The factorial fixture is compiled from `.erl` source against the mise-pinned OTP
 // and committed under `dreamvm-test-fixtures`. Loading and lowering happen outside
-// the timed region; each iteration exercises only the dispatch loop.
-//
-// Performance budget (from `docs/crates/dreamvm-interp.md`):
-//   factorial(20) round-trip: O(10 us) target at v0.2 baseline.
-//   B3 (bif-macro rewrite) must not regress this by more than 5%.
-//   v0.3+ comparisons should exceed the v0.2 baseline after any unsafe-arena work.
+// the timed region. Each iteration includes selected argument admission,
+// process entry, dispatch, and terminal cleanup. Historical direct-interpreter
+// timings are not comparable with this complete scheduled-entry measurement.
 
 #![allow(missing_docs)]
 
+use std::cell::RefCell;
 use std::hint::black_box;
 use std::sync::Arc;
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_code_server::{ActivatedExecutionModule, CodeServer};
-use dreamvm_interp::{LatencyPolicy, call_function_with_policy};
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{
     DreamModule, FunctionIr, Instruction, Label, LabelOffsets, ModuleValue, Operand,
     PortableModuleAtomImage, Register, lower,
 };
 use dreamvm_loader::parse_beam;
-use dreamvm_term::{AtomIndex, ReprView, Term, VmIdentityDomain};
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::Scheduler;
+use dreamvm_term::{AtomIndex, OwnedTerm};
+use erly_etf::Term;
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -41,7 +41,7 @@ use erly_symbols::Atom;
 
 struct BenchFixture {
     module: Arc<ActivatedExecutionModule>,
-    bif_table: BifTable,
+    scheduler: RefCell<Scheduler>,
     fact_atom: AtomIndex,
 }
 
@@ -49,16 +49,17 @@ impl BenchFixture {
     fn new() -> Self {
         let atom_table = Arc::new(AtomTable::default());
         let bif_table = BifTable::new();
+        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
         let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
         let module_repr = parse_beam(bytes).expect("parse_beam must succeed");
         let module = activate_default(
             lower(&module_repr, &bif_table).expect("lower must succeed"),
-            &atom_table,
+            &mut scheduler,
         );
         let fact_atom = atom_table.intern("fact").expect("intern must succeed");
         Self {
             module,
-            bif_table,
+            scheduler: RefCell::new(scheduler),
             fact_atom,
         }
     }
@@ -70,7 +71,7 @@ impl BenchFixture {
 /// dispatch loop).
 struct ModuleFixture {
     module: Arc<ActivatedExecutionModule>,
-    bif_table: BifTable,
+    scheduler: RefCell<Scheduler>,
     entry_atom: AtomIndex,
 }
 
@@ -78,24 +79,42 @@ impl ModuleFixture {
     fn from_bytes(bytes: &[u8], entry: &str) -> Self {
         let atom_table = Arc::new(AtomTable::default());
         let bif_table = BifTable::new();
+        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
         let module_repr = parse_beam(bytes).expect("parse_beam must succeed");
         let module = activate_default(
             lower(&module_repr, &bif_table).expect("lower must succeed"),
-            &atom_table,
+            &mut scheduler,
         );
         let entry_atom = atom_table.intern(entry).expect("intern entry must succeed");
         Self {
             module,
-            bif_table,
+            scheduler: RefCell::new(scheduler),
             entry_atom,
         }
     }
 }
 
-fn activate_default(module: DreamModule, atoms: &Arc<AtomTable>) -> Arc<ActivatedExecutionModule> {
-    CodeServer::new(VmIdentityDomain::new(), Arc::clone(atoms))
-        .activate_default_direct(Arc::new(module))
-        .expect("benchmark module activates in its exact VM")
+fn activate_default(
+    module: DreamModule,
+    scheduler: &mut Scheduler,
+) -> Arc<ActivatedExecutionModule> {
+    scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("benchmark module activates through its scheduler")
+}
+
+fn run_selected(
+    module: &Arc<ActivatedExecutionModule>,
+    scheduler: &RefCell<Scheduler>,
+    function: AtomIndex,
+    args: &[Term],
+) -> dreamvm_sched::SchedulerRunValue {
+    let mut scheduler = scheduler.borrow_mut();
+    let entry = scheduler
+        .prepare_selected_direct_entry(function, args)
+        .expect("benchmark arguments admit in the scheduler VM");
+    let pid = scheduler.spawn_activated_module(Arc::clone(module), entry, SpawnOpts::default());
+    scheduler.run_entry(&pid).expect("benchmark entry returns")
 }
 
 // ---------------------------------------------------------------------------
@@ -108,18 +127,17 @@ fn bench_interp(c: &mut Criterion) {
     let mut group = c.benchmark_group("interp");
 
     // factorial(20): exercises deep recursion; primary ADR 0009 data point.
-    let arg20 = Term::from(20_i64);
+    let arg20 = Term::SmallInteger(20);
     group.bench_function("factorial20/latency_policy", |b| {
         b.iter_batched(
             || fixture.fact_atom.clone(),
             |atom| {
-                let result = call_function_with_policy::<LatencyPolicy>(
+                let result = run_selected(
                     black_box(&fixture.module),
+                    &fixture.scheduler,
                     atom,
                     black_box(std::slice::from_ref(&arg20)),
-                    &fixture.bif_table,
-                )
-                .expect("factorial(20) must not fail");
+                );
                 black_box(result);
             },
             BatchSize::SmallInput,
@@ -127,18 +145,17 @@ fn bench_interp(c: &mut Criterion) {
     });
 
     // factorial(5): smaller recursion depth; isolates base overhead.
-    let arg5 = Term::from(5_i64);
+    let arg5 = Term::SmallInteger(5);
     group.bench_function("factorial5/latency_policy", |b| {
         b.iter_batched(
             || fixture.fact_atom.clone(),
             |atom| {
-                let result = call_function_with_policy::<LatencyPolicy>(
+                let result = run_selected(
                     black_box(&fixture.module),
+                    &fixture.scheduler,
                     atom,
                     black_box(std::slice::from_ref(&arg5)),
-                    &fixture.bif_table,
-                )
-                .expect("factorial(5) must not fail");
+                );
                 black_box(result);
             },
             BatchSize::SmallInput,
@@ -163,18 +180,17 @@ fn bench_fib(c: &mut Criterion) {
     let fixture = ModuleFixture::from_bytes(dreamvm_test_fixtures::fixture_bytes("fib"), "fib");
 
     let mut group = c.benchmark_group("fib");
-    let arg = Term::from(28_i64);
+    let arg = Term::SmallInteger(28);
     group.bench_function("fib28/latency_policy", |b| {
         b.iter_batched(
             || fixture.entry_atom.clone(),
             |atom| {
-                let result = call_function_with_policy::<LatencyPolicy>(
+                let result = run_selected(
                     black_box(&fixture.module),
+                    &fixture.scheduler,
                     atom,
                     black_box(std::slice::from_ref(&arg)),
-                    &fixture.bif_table,
-                )
-                .expect("fib(28) must not fail");
+                );
                 black_box(result);
             },
             BatchSize::SmallInput,
@@ -203,18 +219,17 @@ fn bench_list_walk(c: &mut Criterion) {
     let fixture = ModuleFixture::from_bytes(LIST_WALK_BEAM, "sum_built");
 
     let mut group = c.benchmark_group("list_walk");
-    let arg = Term::from(2000_i64);
+    let arg = Term::Integer(2000);
     group.bench_function("sum_built2000/latency_policy", |b| {
         b.iter_batched(
             || fixture.entry_atom.clone(),
             |atom| {
-                let result = call_function_with_policy::<LatencyPolicy>(
+                let result = run_selected(
                     black_box(&fixture.module),
+                    &fixture.scheduler,
                     atom,
                     black_box(std::slice::from_ref(&arg)),
-                    &fixture.bif_table,
-                )
-                .expect("list_walk:sum_built(2000) must not fail");
+                );
                 black_box(result);
             },
             BatchSize::SmallInput,
@@ -228,17 +243,17 @@ fn bench_list_walk(c: &mut Criterion) {
 // ---------------------------------------------------------------------------
 //
 // OTP uses specialized switch machinery for large `select_val` tables. DREAM's
-// interpreter currently linearly scans the `(Term, Label)` vector. This
+// interpreter currently linearly scans the `(ModuleValue, Label)` vector. This
 // synthetic module keeps the dispatch loop in one scheduler slot while running
 // 1000 identical 64-case selections, making the case-table lookup cost visible
-// above `call_function_with_policy` setup.
+// above selected entry setup.
 
 const SELECT_VAL_CASES: usize = 64;
 const SELECT_VAL_REPETITIONS: usize = 1000;
 
 struct SelectValFixture {
     module: Arc<ActivatedExecutionModule>,
-    bif_table: BifTable,
+    scheduler: RefCell<Scheduler>,
     entry_atom: AtomIndex,
 }
 
@@ -296,11 +311,12 @@ impl SelectValFixture {
             instructions,
             label_offsets,
         );
-        let module = activate_default(module, &atom_table);
+        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let module = activate_default(module, &mut scheduler);
 
         Self {
             module,
-            bif_table: BifTable::new(),
+            scheduler: RefCell::new(scheduler),
             entry_atom,
         }
     }
@@ -316,13 +332,12 @@ fn bench_select_val(c: &mut Criterion) {
         b.iter_batched(
             || hit_last.entry_atom.clone(),
             |atom| {
-                let result = call_function_with_policy::<LatencyPolicy>(
+                let result = run_selected(
                     black_box(&hit_last.module),
+                    &hit_last.scheduler,
                     atom,
                     black_box(&[]),
-                    &hit_last.bif_table,
-                )
-                .expect("select_val hit workload must not fail");
+                );
                 black_box(result);
             },
             BatchSize::SmallInput,
@@ -333,13 +348,12 @@ fn bench_select_val(c: &mut Criterion) {
         b.iter_batched(
             || miss.entry_atom.clone(),
             |atom| {
-                let result = call_function_with_policy::<LatencyPolicy>(
+                let result = run_selected(
                     black_box(&miss.module),
+                    &miss.scheduler,
                     atom,
                     black_box(&[]),
-                    &miss.bif_table,
-                )
-                .expect("select_val miss workload must not fail");
+                );
                 black_box(result);
             },
             BatchSize::SmallInput,
@@ -475,36 +489,42 @@ fn bench_call_resolution(c: &mut Criterion) {
 // ---------------------------------------------------------------------------
 //
 // `is_boolean` is a hot guard opcode. The former path projected an AtomIndex
-// from the immediate term and compared its UTF-8 name with "true"/"false".
-// The production path compares the canonical immediate word with the cached
-// boolean words. Keep the former predicate here as a measurable baseline.
+// from the canonical portable immediate and compared its UTF-8 name with "true"/"false".
+// Compare name projection with canonical atom identity, using the current
+// portable immediate owner. Keep both predicates as the identity microbenchmark.
 
-fn string_is_boolean(value: &Term) -> bool {
-    matches!(
-        value.view(),
-        ReprView::Atom(atom) if matches!(atom.atom().as_str(), "true" | "false")
-    )
+fn string_is_boolean(value: &OwnedTerm) -> bool {
+    value
+        .as_portable_atom()
+        .is_some_and(|atom| matches!(atom.as_str(), "true" | "false"))
 }
 
 fn bench_boolean_identity(c: &mut Criterion) {
-    let true_atom = Term::cached_true();
-    let non_atom = Term::int(1);
-    // Initialize both cached identities before either timed path.
-    assert_eq!(true_atom.as_boolean(), Some(true));
-    assert_eq!(Term::cached_false().as_boolean(), Some(false));
-
+    let true_identity = Atom::known("true");
+    let false_identity = Atom::known("false");
+    let true_atom = OwnedTerm::portable_atom(true_identity.clone());
+    let non_atom = OwnedTerm::portable_small(1).expect("small immediate");
+    let identity_is_boolean = |value: &OwnedTerm| {
+        value
+            .as_portable_atom()
+            .is_some_and(|atom| atom == &true_identity || atom == &false_identity)
+    };
+    assert!(identity_is_boolean(&true_atom));
+    assert!(identity_is_boolean(&OwnedTerm::portable_atom(
+        false_identity.clone()
+    )));
     let mut group = c.benchmark_group("boolean_atom_guard");
     group.bench_function("string_projection/true", |b| {
         b.iter(|| black_box(string_is_boolean(black_box(&true_atom))));
     });
-    group.bench_function("canonical_word/true", |b| {
-        b.iter(|| black_box(black_box(&true_atom).as_boolean().is_some()));
+    group.bench_function("canonical_identity/true", |b| {
+        b.iter(|| black_box(identity_is_boolean(black_box(&true_atom))));
     });
     group.bench_function("string_projection/non_atom", |b| {
         b.iter(|| black_box(string_is_boolean(black_box(&non_atom))));
     });
-    group.bench_function("canonical_word/non_atom", |b| {
-        b.iter(|| black_box(black_box(&non_atom).as_boolean().is_some()));
+    group.bench_function("canonical_identity/non_atom", |b| {
+        b.iter(|| black_box(identity_is_boolean(black_box(&non_atom))));
     });
     group.finish();
 }
