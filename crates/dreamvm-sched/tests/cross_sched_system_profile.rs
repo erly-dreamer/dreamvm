@@ -217,6 +217,7 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
     );
 
     let mut worker_exited = false;
+    let mut messages = Vec::new();
     for _ in 0..100_000 {
         // Profile delivery is globally ordered; its owner must drain sibling events.
         let _ = schedulers[PROFILER_SCHED].run_one();
@@ -225,8 +226,19 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
             RunResult::Exception(pid, error) if pid == worker => {
                 panic!("profile worker raised: {error:?}")
             }
-            RunResult::Drained if worker_exited => break,
             _ => {}
+        }
+        if worker_exited {
+            // Captures resolve the current profiler at dispatch, so keep the
+            // configuration live until both sibling producers are observed.
+            messages.extend(take_messages(&mut schedulers[PROFILER_SCHED], &profiler));
+            if messages
+                .iter()
+                .any(|message| is_worker_profile(message, &worker))
+                && messages.iter().any(is_sibling_scheduler_profile)
+            {
+                break;
+            }
         }
     }
     assert!(worker_exited, "the real-BEAM profile worker must exit");
@@ -245,7 +257,7 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
         }
     }
 
-    let messages = take_messages(&mut schedulers[PROFILER_SCHED], &profiler);
+    messages.extend(take_messages(&mut schedulers[PROFILER_SCHED], &profiler));
     let observed: Vec<_> = messages
         .iter()
         .map(|message| dreamvm_etf::owned_to_etf(message.clone()).expect("profile ETF projection"))

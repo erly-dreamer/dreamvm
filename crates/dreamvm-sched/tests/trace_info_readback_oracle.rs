@@ -63,6 +63,13 @@ fn run_fixture() -> EtfTerm {
     bif_table.extend_process_bif_resolver();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
     let mut sched = Scheduler::new(atom_table, bif_table);
+    let erlang = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
+        .expect("parse public erlang wrappers");
+    let erlang = lower(&erlang, sched.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower public erlang wrappers");
+    sched
+        .activate_portable_module(Arc::new(erlang))
+        .expect("activate public erlang wrappers");
     let module = sched
         .activate_portable_module(Arc::new(module))
         .expect("activate exact fixture owner");

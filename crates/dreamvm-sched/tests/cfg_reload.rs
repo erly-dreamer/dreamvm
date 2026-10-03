@@ -199,7 +199,11 @@ fn run_cfg_reload_driver(otp_root: &Path) -> EtfTerm {
             RunResult::Drained => {
                 sched.park_for_io_public(10);
                 idle_parks += 1;
-                assert!(idle_parks <= 500, "scheduler stayed idle for five seconds");
+                assert!(
+                    idle_parks <= 500,
+                    "scheduler stayed idle for five seconds\n{}",
+                    sched.render_process_snapshot()
+                );
             }
             RunResult::NodeTerminated(reason) => {
                 panic!("node terminated: {reason:?}")
@@ -327,7 +331,11 @@ fn run_cfg_reload_driver_v2(otp_root: &Path) -> EtfTerm {
             RunResult::Drained => {
                 sched.park_for_io_public(10);
                 idle_parks += 1;
-                assert!(idle_parks <= 500, "scheduler stayed idle for five seconds");
+                assert!(
+                    idle_parks <= 500,
+                    "scheduler stayed idle for five seconds\n{}",
+                    sched.render_process_snapshot()
+                );
             }
             RunResult::NodeTerminated(reason) => {
                 panic!("node terminated: {reason:?}")

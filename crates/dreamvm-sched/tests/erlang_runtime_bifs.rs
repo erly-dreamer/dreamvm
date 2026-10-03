@@ -21,7 +21,15 @@ fn runtime_scheduler() -> Scheduler {
     let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    Scheduler::new(AtomTable::default(), bifs)
+    let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+    let erlang = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
+        .expect("parse public erlang wrappers");
+    let erlang = lower(&erlang, scheduler.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower public erlang wrappers");
+    scheduler
+        .activate_portable_module(std::sync::Arc::new(erlang))
+        .expect("activate public erlang wrappers");
+    scheduler
 }
 
 fn entry_exception(error: dreamvm_interp::InterpError) -> ! {
