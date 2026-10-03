@@ -16,7 +16,7 @@
 //!
 //! - The Rust SDK surface comes from `dreamvm-native/src/lib.rs`: each public
 //!   module, its `Stability:` rustdoc tag, and its re-exported items in the
-//!   default `beam` and `term-heap-kernel-migration` composition. Doc-hidden
+//!   default `beam` composition. Doc-hidden
 //!   macro plumbing is excluded.
 //!
 //! The prelude is a curated subset of the non-internal modules. The check keeps
@@ -550,7 +550,7 @@ fn selected_default_cfg(meta: &syn::Meta) -> Option<bool> {
                 return None;
             };
             match feature.value().as_str() {
-                "beam" | "term-heap-kernel-migration" => Some(true),
+                "beam" => Some(true),
                 _ => None,
             }
         }
@@ -1022,12 +1022,12 @@ mod tests {
     }
 
     #[test]
-    fn selected_default_inventory_excludes_legacy_reexports() {
+    fn default_inventory_selects_beam_reexports() {
         let module: syn::ItemMod = syn::parse_quote! {
             pub mod codec {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                pub use legacy::TermRef;
-                #[cfg(feature = "term-heap-kernel-migration")]
+                #[cfg(not(feature = "beam"))]
+                pub use native_only::NativeValue;
+                #[cfg(feature = "beam")]
                 pub use selected::OwnedTerm;
             }
         };
@@ -1035,11 +1035,11 @@ mod tests {
             mod_reexports(&module),
             vec![("selected".into(), "OwnedTerm".into())]
         );
-        let legacy_module: syn::ItemMod = syn::parse_quote! {
-            #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
+        let native_only_module: syn::ItemMod = syn::parse_quote! {
+            #[cfg(not(feature = "beam"))]
             pub mod config {}
         };
-        assert!(!selected_default_enabled(&legacy_module.attrs));
+        assert!(!selected_default_enabled(&native_only_module.attrs));
     }
 
     #[test]

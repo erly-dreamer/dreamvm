@@ -26344,12 +26344,10 @@ impl RegionSetOwner {
                     .nodes
                     .iter()
                     .all(|node| matches!(node, TermBuildNode::Cons { .. }))
-            {
-                if let Some(commit) =
+                && let Some(commit) =
                     self.try_install_prepared_cons_build(lease, local_roots, &plan, base)?
-                {
-                    return Ok(Some(commit));
-                }
+            {
+                return Ok(Some(commit));
             }
             self.try_install_prepared_term_tail(lease, local_roots, &mut plan, base)
         })();
