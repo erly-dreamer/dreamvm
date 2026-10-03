@@ -99,6 +99,56 @@ timer(cancel_unknown_option) ->
 timer(cancel_improper_options) ->
     Ref = erlang:start_timer(10000, self(), opt),
     erlang:cancel_timer(Ref, [{async,true}|bad]);
+timer(wrapped) ->
+    Ref = erlang:start_timer(10, self(), hello),
+    receive {timeout, DeliveredRef, hello} ->
+        DeliveredRef =:= Ref andalso mailbox_empty()
+    end;
+timer(bare) ->
+    _ = erlang:send_after(10, self(), bare_msg),
+    receive Message -> Message =:= bare_msg andalso mailbox_empty() end;
+timer(abs_future) ->
+    Deadline = erlang:monotonic_time(millisecond) + 10,
+    Ref = erlang:start_timer(Deadline, self(), abs_hi, [{abs,true}]),
+    receive {timeout, DeliveredRef, abs_hi} ->
+        DeliveredRef =:= Ref andalso mailbox_empty()
+    end;
+timer(abs_past) ->
+    Deadline = erlang:monotonic_time(millisecond) - 1,
+    _ = erlang:send_after(Deadline, self(), abs_now, [{abs,true}]),
+    receive Message -> Message =:= abs_now andalso mailbox_empty() end;
+timer(abs_zero) ->
+    Ref = erlang:send_after(0, self(), abs_now, [{abs,true}]),
+    _ = erlang:cancel_timer(Ref),
+    is_reference(Ref);
+timer(relative_zero) ->
+    _ = erlang:send_after(0, self(), zero),
+    receive Message -> Message =:= zero andalso mailbox_empty() end;
+timer(negative_absolute_start) ->
+    Ref = erlang:start_timer(-1, self(), m, [{abs,true}]),
+    _ = erlang:cancel_timer(Ref),
+    is_reference(Ref);
+timer(negative_absolute_send) ->
+    Ref = erlang:send_after(-1, self(), m, [{abs,true}]),
+    _ = erlang:cancel_timer(Ref),
+    is_reference(Ref);
+timer(negative_relative) -> erlang:start_timer(-1, self(), m);
+timer(unknown_start_option) -> erlang:start_timer(10, self(), m, [{bogus,true}]);
+timer(cancel_non_ref) -> erlang:cancel_timer(foo);
+timer(late_name) ->
+    Parent = self(),
+    Target = spawn(fun() ->
+        receive Message ->
+            Parent ! {delivered, self(), Message, mailbox_empty()}
+        end
+    end),
+    Ref = erlang:start_timer(10, late_name, hi),
+    try
+        true = register(late_name, Target),
+        receive {delivered, Target, {timeout, DeliveredRef, hi}, Empty} ->
+            DeliveredRef =:= Ref andalso Empty andalso mailbox_empty()
+        end
+    after exit(Target, kill) end;
 timer(unknown_ref) ->
     Ref = make_ref(),
     {erlang:cancel_timer(Ref), erlang:read_timer(Ref)}.
@@ -132,3 +182,5 @@ flush(multi) ->
     Remaining = receive Message -> Message =:= Other after 0 -> false end,
     Empty = receive _ -> false after 0 -> true end,
     {Reply, Remaining andalso Empty}.
+
+mailbox_empty() -> receive _ -> false after 0 -> true end.
