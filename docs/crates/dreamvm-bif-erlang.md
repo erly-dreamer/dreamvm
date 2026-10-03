@@ -2586,8 +2586,10 @@ baseline. `context_switches` counts opened process slots and returns zero in
 the tuple's second element, as in OTP. CPU runtime samples actual thread user
 CPU on supported hosts. A runtime query folds its caller's sampled prefix
 into the sole total before observing the baseline, and normal or panic
-settlement folds only the suffix. Completed dirty NIF callbacks charge that
-same VM independently of caller survival. Ongoing sibling and worker prefixes
+settlement folds only the suffix. Completed VM-attributed blocking callbacks
+charge that same VM independently of caller survival through the common
+Tokio and standard-worker accounting path. Queued cancellation does not open
+a CPU span, while an executing callback charges even when it unwinds. Ongoing sibling and worker prefixes
 and other off-slot work remain uncovered; this partial producer is not
 accepted as complete OTP accounting.
 Unsupported hosts raise `notsup` rather than substituting wall or system time.
@@ -2599,8 +2601,9 @@ the caller's pending cycle first and excludes that prefix from its final
 emulator fold. A per-VM transition epoch, checked again under the counter lock at
 publication, prevents stale home accumulators from restoring reset data.
 Enable preserves counters and repeated enable or disable is a no-op.
-In-progress sibling spans are discarded across transitions; same-slot
-enable timing still needs reconciliation before this contract is complete.
+Dispatch continuations refresh timing gates after a same-slot transition.
+In-progress sibling spans are discarded across transitions; reconciling
+those spans remains necessary before this timing contract is complete.
 
 Selected scheduler binding readers use the calling VM's sole binding owner.
 The setter probes OS support before policy validation, normalizes

@@ -3481,8 +3481,9 @@ caller's pending cycle before gathering configured normal homes, including
 offline homes. Prefix publication advances the local cycle; the final
 epilogue folds only the emulator suffix. A shared transition epoch
 prevents stale local cycles from restoring reset counters. Unchanged epochs
-use an atomic fast path. Sibling spans are discarded across transitions,
-and same-slot enable timing remains incomplete.
+use an atomic fast path. Continuations refresh timing gates after same-slot
+transitions. Sibling spans are discarded across transitions and require
+reconciliation before the timing contract is complete.
 Scheduler and runnable-process profile
 events are edge-triggered; a process that merely exhausts its reductions stays
 runnable and must not emit a false inactive/active pair.
@@ -3511,7 +3512,7 @@ Current accounting limitations must stay visible:
 - A reduction snapshot can include the caller's in-flight slot but does not
   stop sibling schedulers for one simultaneous VM-wide instant.
 - Runtime statistics sample thread user CPU for BEAM execution slots and
-  dirty NIF callbacks. Queries publish the caller's sampled prefix into the
+  VM-attributed blocking callbacks. Queries publish the caller's sampled prefix into the
   shared total; normal and panic settlement fold only the remaining suffix.
   Dirty callbacks charge their exact VM even if the caller has died. Other
   off-slot producers and ongoing sibling or worker prefixes remain uncovered,

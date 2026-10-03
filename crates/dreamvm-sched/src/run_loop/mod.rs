@@ -86,31 +86,6 @@ pub(crate) fn thread_user_cpu_us() -> Option<u64> {
     }
 }
 
-/// Charge an admitted worker even when its caller dies or its callback unwinds.
-pub(crate) struct WorkerUserCpuAccounting {
-    metrics: Arc<dreamvm_resources::runtime_metrics::RuntimeMetrics>,
-    start_us: Option<u64>,
-}
-
-impl WorkerUserCpuAccounting {
-    pub(crate) fn new(metrics: Arc<dreamvm_resources::runtime_metrics::RuntimeMetrics>) -> Self {
-        let start_us = thread_user_cpu_us();
-        if start_us.is_none() {
-            metrics.mark_user_cpu_unavailable();
-        }
-        Self { metrics, start_us }
-    }
-}
-
-impl Drop for WorkerUserCpuAccounting {
-    fn drop(&mut self) {
-        match (self.start_us.take(), thread_user_cpu_us()) {
-            (Some(start), Some(end)) => self.metrics.add_user_cpu_us(end.saturating_sub(start)),
-            _ => self.metrics.mark_user_cpu_unavailable(),
-        }
-    }
-}
-
 /// One scheduler drive's exact reduction-accounting phase.
 ///
 /// A resident may finish before dispatch starts, or a selected service may
@@ -3483,6 +3458,10 @@ impl Scheduler {
                 Arc::clone(&self.env.atom_table),
                 Arc::clone(&self.io.native_apply_token),
             ),
+        );
+        self.env.vm_registries.blocking_pool.install_cpu_observer(
+            Arc::clone(&self.env.vm_registries.runtime_metrics),
+            thread_user_cpu_us,
         );
         dreamvm_resources::blocking_pool::set_current(Arc::clone(
             &self.env.vm_registries.blocking_pool,

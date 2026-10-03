@@ -517,7 +517,10 @@ Independent or recreated VMs receive independent instances:
   slots, and independent destructive statistics baselines;
 - `blocking_pool`: configured DREAM blocking-pool ceiling, active offload
   count, bounded per-VM Tokio admission, and the bounded standard-worker
-  fallback for drives without Tokio;
+  fallback for drives without Tokio. Both worker paths charge completed user
+  CPU to the exact submitting VM metrics owner using the scheduler-installed
+  safe sampler. The scoped guard folds normal and panic completion, retains
+  attribution across caller death, and skips cancellation before execution;
 - `native_trap`: workspace-internal result-slot, completion-wake,
   cancellation, resume-time construction, and explicit result-residency
   disposition for async and blocking native traps. It is public so sibling BIF

@@ -388,7 +388,7 @@ fn bif_system_info_selected<'call>(
 /// `statistics(microstate_accounting)` returns maps for normal scheduler homes
 /// with measured `aux`, `emulator`, `gc`, `other`, and `sleep` counters.
 /// `statistics(runtime)` reports user CPU milliseconds attributed to BEAM
-/// execution slots and completed dirty NIF callbacks. Other work outside those
+/// execution slots and completed VM-attributed blocking callbacks. Other work outside those
 /// boundaries is currently omitted. Hosts without user-mode thread sampling
 /// raise `notsup`.
 /// The current VM's accounting owners supply these observations.

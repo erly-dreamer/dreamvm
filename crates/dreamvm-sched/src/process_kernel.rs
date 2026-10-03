@@ -5586,6 +5586,7 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
             .residents
             .prepare_pending_pid(pid, crate::resident_store::PendingResidentKind::Trap)
         else {
+            eprintln!("selected trap refusal: pending seat pid={pid:?}");
             return false;
         };
         let parked = self.write_process_by_status(pid, |process| {
@@ -5593,6 +5594,7 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
             process.pending_trap = Some(future);
         });
         if parked.is_none() {
+            eprintln!("selected trap refusal: process write pid={pid:?}");
             return false;
         }
         self.residents.commit_pending(prepared);
@@ -20429,6 +20431,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         containment: PreparedRunningProcessBifContainment,
     ) -> RunningResidentSendSettlement {
         task.interp.complete_selected_send(request, result);
+        // A self-directed port exit must reach the ordinary signal fold before
+        // another opcode, even when staging owns no pending action.
+        let self_signal_drain = self.context.residents.take_self_signal_drain();
+        if self_signal_drain {
+            self.context.residents.request_self_signal_drain();
+        }
         if containment.terminal.holder_drop_panic.is_some() {
             let completion = crate::run_loop::PendingActiveBeamCompletion::new(
                 self.process().pid.clone(),
@@ -20448,7 +20456,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if !self.has_current_resident_action() {
             drop(containment);
             return RunningResidentSendSettlement::Installed(
-                crate::task::PendingResidentSendOutcome::BeamContinue,
+                if self_signal_drain {
+                    crate::task::PendingResidentSendOutcome::BeamYield
+                } else {
+                    crate::task::PendingResidentSendOutcome::BeamContinue
+                },
             );
         }
         match self.drain_current_selected_staging(task, heap_scope) {
@@ -20457,7 +20469,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             } => {
                 drop(containment);
                 RunningResidentSendSettlement::Installed(
-                    crate::task::PendingResidentSendOutcome::BeamContinue,
+                    if self_signal_drain {
+                        crate::task::PendingResidentSendOutcome::BeamYield
+                    } else {
+                        crate::task::PendingResidentSendOutcome::BeamContinue
+                    },
                 )
             }
             ActiveSelectedStagingDrain::Parked { preclose_panic } => {
@@ -38792,18 +38808,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     wake: Arc::clone(self.query_wake),
                 };
                 let (reply, receipt) = std::sync::mpsc::channel();
-                let metrics = Arc::clone(
-                    &self
-                        .vm_registries
-                        .ok_or(ResidentStatelessBifFailure::Dispatch)?
-                        .runtime_metrics,
-                );
                 let worker = dreamvm_resources::native_trap::submit_blocking_with(
                     dreamvm_resources::blocking_pool::current(),
                     dreamvm_resources::cancel::CancelToken::never(),
                     move |_cancel| {
-                        let _cpu_accounting =
-                            crate::run_loop::WorkerUserCpuAccounting::new(metrics);
                         let _caught_dispatch = dreamvm_resources::CaughtDispatch::new();
                         let outcome =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

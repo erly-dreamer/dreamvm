@@ -274,10 +274,34 @@ impl<T> Future for FallbackTask<T> {
     }
 }
 
+#[derive(Clone, Debug)]
+struct WorkerCpuObserver {
+    metrics: Arc<crate::runtime_metrics::RuntimeMetrics>,
+    sample: fn() -> Option<u64>,
+}
+
+struct WorkerCpuGuard<'a> {
+    observer: &'a WorkerCpuObserver,
+    start: Option<u64>,
+}
+
+impl Drop for WorkerCpuGuard<'_> {
+    fn drop(&mut self) {
+        match (self.start, (self.observer.sample)()) {
+            (Some(start), Some(end)) => self
+                .observer
+                .metrics
+                .add_user_cpu_us(end.saturating_sub(start)),
+            _ => self.observer.metrics.mark_user_cpu_unavailable(),
+        }
+    }
+}
+
 /// Blocking-pool observability owned by one VM/runtime composition.
 #[derive(Debug)]
 pub struct BlockingPoolAccounting {
     pool_size: RwLock<Option<usize>>,
+    cpu_observer: OnceLock<WorkerCpuObserver>,
     in_flight: Arc<AtomicUsize>,
     admitted: AtomicUsize,
     fallback: Mutex<Option<Arc<FallbackBlockingPool>>>,
@@ -288,6 +312,7 @@ impl BlockingPoolAccounting {
     pub fn with_known_pool_size(pool_size: usize) -> Self {
         Self {
             pool_size: RwLock::new(Some(pool_size)),
+            cpu_observer: OnceLock::new(),
             in_flight: Arc::new(AtomicUsize::new(0)),
             admitted: AtomicUsize::new(0),
             fallback: Mutex::new(None),
@@ -298,10 +323,37 @@ impl BlockingPoolAccounting {
     pub fn with_unknown_pool_size() -> Self {
         Self {
             pool_size: RwLock::new(None),
+            cpu_observer: OnceLock::new(),
             in_flight: Arc::new(AtomicUsize::new(0)),
             admitted: AtomicUsize::new(0),
             fallback: Mutex::new(None),
         }
+    }
+
+    /// Bind completed worker CPU to this VM's existing metrics owner.
+    ///
+    /// The runtime supplies user-mode thread sampling; this coordination crate
+    /// performs no operating-system sampling itself. Reinstalling the same
+    /// owner and sampler is idempotent.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the accounting handle is rebound to another owner or sampler.
+    #[doc(hidden)]
+    pub fn install_cpu_observer(
+        &self,
+        metrics: Arc<crate::runtime_metrics::RuntimeMetrics>,
+        sample: fn() -> Option<u64>,
+    ) {
+        let installed = self.cpu_observer.get_or_init(|| WorkerCpuObserver {
+            metrics: Arc::clone(&metrics),
+            sample,
+        });
+        assert!(
+            Arc::ptr_eq(&installed.metrics, &metrics)
+                && std::ptr::fn_addr_eq(installed.sample, sample),
+            "blocking accounting keeps one VM metrics owner and sampler",
+        );
     }
 
     /// Configured ceiling, when the runtime composition supplied one.
@@ -350,7 +402,7 @@ impl BlockingPoolAccounting {
 
     /// Run one closure while charging it to this VM's in-flight gauge.
     pub fn run_tracked<T>(&self, work: impl FnOnce() -> T) -> T {
-        run_tracked_counter(&self.in_flight, work)
+        run_tracked_counter(&self.in_flight, self.cpu_observer.get(), work)
     }
 
     /// Admit work to this VM's bounded standard-worker fallback.
@@ -382,7 +434,10 @@ impl BlockingPoolAccounting {
             Arc::clone(fallback.as_ref().expect("fallback initialized"))
         };
         let in_flight = Arc::clone(&self.in_flight);
-        pool.submit(cancel, move || run_tracked_counter(&in_flight, work))
+        let cpu_observer = self.cpu_observer.get().cloned();
+        pool.submit(cancel, move || {
+            run_tracked_counter(&in_flight, cpu_observer.as_ref(), work)
+        })
     }
 }
 
@@ -407,7 +462,11 @@ impl Drop for BlockingAdmission {
     }
 }
 
-fn run_tracked_counter<T>(in_flight: &AtomicUsize, work: impl FnOnce() -> T) -> T {
+fn run_tracked_counter<T>(
+    in_flight: &AtomicUsize,
+    cpu_observer: Option<&WorkerCpuObserver>,
+    work: impl FnOnce() -> T,
+) -> T {
     struct InFlightGuard<'a>(&'a AtomicUsize);
 
     impl Drop for InFlightGuard<'_> {
@@ -419,6 +478,13 @@ fn run_tracked_counter<T>(in_flight: &AtomicUsize, work: impl FnOnce() -> T) -> 
 
     in_flight.fetch_add(1, Ordering::Relaxed);
     let _guard = InFlightGuard(in_flight);
+    let _cpu_guard = cpu_observer.map(|observer| {
+        let start = (observer.sample)();
+        if start.is_none() {
+            observer.metrics.mark_user_cpu_unavailable();
+        }
+        WorkerCpuGuard { observer, start }
+    });
     work()
 }
 
@@ -572,6 +638,10 @@ mod tests {
     fn tracked_work_is_isolated_and_releases_on_unwind() {
         let a = BlockingPoolAccounting::with_known_pool_size(3);
         let b = BlockingPoolAccounting::with_unknown_pool_size();
+        let metrics = Arc::new(crate::runtime_metrics::RuntimeMetrics::new());
+        let other_metrics = Arc::new(crate::runtime_metrics::RuntimeMetrics::new());
+        a.install_cpu_observer(Arc::clone(&metrics), || None);
+        b.install_cpu_observer(Arc::clone(&other_metrics), || None);
 
         let result = std::panic::catch_unwind(|| {
             a.run_tracked(|| {
@@ -584,6 +654,8 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(a.in_flight(), 0);
         assert_eq!(b.in_flight(), 0);
+        assert!(!metrics.user_cpu_available());
+        assert!(other_metrics.user_cpu_available());
     }
 
     #[test]
@@ -721,6 +793,10 @@ mod tests {
             .expect("first job entered");
         assert_eq!(accounting.in_flight(), 1);
 
+        // The running job captured no observer. The cancelled queued job must
+        // not even sample this newly installed unavailable provider.
+        let metrics = Arc::new(crate::runtime_metrics::RuntimeMetrics::new());
+        accounting.install_cpu_observer(Arc::clone(&metrics), || None);
         let ran = Arc::new(AtomicBool::new(false));
         let ran_on_worker = Arc::clone(&ran);
         let token = CancelToken::new();
@@ -734,18 +810,22 @@ mod tests {
         assert_eq!(wait_for(first), Ok(()));
         assert_eq!(wait_for(queued), Err(FallbackTaskError::Cancelled));
         assert!(!ran.load(Ordering::Acquire));
+        assert!(metrics.user_cpu_available());
         assert_eq!(accounting.in_flight(), 0);
     }
 
     #[test]
     fn fallback_panic_releases_accounting_and_keeps_the_worker_alive() {
         let accounting = accounting_with_pool(1, 1);
+        let metrics = Arc::new(crate::runtime_metrics::RuntimeMetrics::new());
+        accounting.install_cpu_observer(Arc::clone(&metrics), || None);
         let panicked = accounting
             .spawn_fallback(CancelToken::never(), || -> usize {
                 panic!("injected fallback panic")
             })
             .expect("panicking job admitted");
         assert_eq!(wait_for(panicked), Err(FallbackTaskError::Panicked));
+        assert!(!metrics.user_cpu_available());
         assert_eq!(accounting.in_flight(), 0);
 
         let healthy = accounting
