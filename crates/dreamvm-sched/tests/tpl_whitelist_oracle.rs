@@ -40,13 +40,14 @@
 //! (erts_call_trace -- requires a breakpoint on the called function).
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::{ExitReason, SpawnOpts};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
+use erly_etf::Term;
 
 /// Load `tpl_whitelist.beam`, run `run/0`, and return the collected
 /// trace-message list (the entry's return value).
@@ -71,10 +72,16 @@ fn run_entry() -> Vec<Term> {
         SpawnOpts::default(),
     );
 
-    let mut result: Option<Term> = None;
+    let mut result: Option<dreamvm_term::OwnedTerm> = None;
+    // Finish before the fixture's receive timeouts can return an empty list.
+    let deadline = Instant::now() + Duration::from_secs(2);
     for _ in 0..1_000_000 {
+        assert!(
+            Instant::now() < deadline,
+            "tpl_whitelist:run/0 exceeded its drive deadline"
+        );
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if pid == entry => {
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
                 result = Some(value);
                 break;
             }
@@ -84,29 +91,28 @@ fn run_entry() -> Vec<Term> {
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("tpl_whitelist:run/0 raised: {err:?}");
             }
-            RunResult::Drained => break,
+            RunResult::Exited(_, SchedulerExitReason::Normal, _) => {}
+            RunResult::Exited(pid, reason, _) => {
+                panic!("tpl whitelist peer {pid:?} exited abnormally: {reason:?}");
+            }
+            RunResult::Exception(pid, err) => {
+                panic!("tpl whitelist peer {pid:?} raised: {err:?}");
+            }
+            RunResult::Drained => sched.park_for_io_public(1),
             _ => {}
         }
     }
 
     let value = result.unwrap_or_else(|| panic!("tpl_whitelist:run/0 never returned"));
-    term_list_to_vec(&value)
+    term_list_to_vec(&dreamvm_etf::owned_to_etf(value).expect("project actual trace list"))
 }
 
-fn term_list_to_vec(t: &Term) -> Vec<Term> {
-    let mut out = Vec::new();
-    let mut cur = t.clone();
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(h, tl) => {
-                out.push(h.clone());
-                cur = tl.clone();
-            }
-            other => panic!("expected a proper list, got {other:?}"),
-        }
+fn term_list_to_vec(value: &Term) -> Vec<Term> {
+    match value {
+        Term::Nil => Vec::new(),
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements.clone(),
+        other => panic!("expected a proper list, got {other:?}"),
     }
-    out
 }
 
 /// `dbg:p(W, call)` with NO `dbg:tpl` pattern installed must deliver ZERO
