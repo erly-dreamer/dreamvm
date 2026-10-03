@@ -843,31 +843,17 @@ pub struct VmRegistries {
     // false | reset)`.
     //
     // DREAM mirrors this with a VM-global enable flag plus a per-scheduler-id
-    // counter map. Each scheduler accumulates its slot-state nanoseconds into a
-    // thread-local accumulator while a slot runs (zero atomics on the hot path)
-    // and flushes the accumulator into this shared map at slot end -- but only
-    // when `msacc_enabled` is set, so the disabled default costs exactly one
-    // `Relaxed` bool load per slot and never touches the lock (OTP's zero-cost-
-    // when-disabled contract).
-    //
-    // OTP source: `erts/emulator/beam/erl_msacc.c` (gather + reset),
-    // `erts/emulator/beam/bif.c::system_flag_2` (the enable/reset switch).
-    /// Whether microstate accounting is currently *accumulating*. `false` by
-    /// default (OTP's disabled default); toggled by
-    /// `system_flag(microstate_accounting, true | false)`. When `false`, the
-    /// scheduler slot loop does not accumulate (the zero-cost-when-disabled
-    /// contract). It does NOT gate the gather: `statistics(microstate_
-    /// accounting)` returns the per-scheduler list whether the flag is on or
-    /// off, matching a standard (msacc-compiled-in) OTP build -- `undefined` is
-    /// the not-compiled-in value, not the flag-off value.
+    // counter map containing each normal home's current phase and counters.
+    // Phase boundaries and transitions share the same immutable clock and lock.
+    /// Whether microstate spans accumulate into the normal-home counters.
+    /// Disabled homes still publish their actual phase so a sibling enable
+    /// starts at its transition boundary. Gather remains available while off.
     pub msacc_enabled: AtomicBool,
-    /// Transition epoch, changed under the microstate counter lock.
-    pub msacc_epoch: AtomicU64,
     /// Per-scheduler-id microstate counters, keyed by `SchedulerId` (`1..=N`).
-    /// A scheduler flushes its slot-state nanoseconds here at slot end while
-    /// `msacc_enabled` is set. Read by `statistics(microstate_accounting)` to
+    /// Phase boundaries settle current spans while `msacc_enabled` is set.
+    /// Read by `statistics(microstate_accounting)` to
     /// build the `[#{type=>scheduler, id=>Id, counters=>#{State=>Ns}}]` list,
-    /// and cleared on `system_flag(microstate_accounting, reset)` and on enable.
+    /// and cleared on `system_flag(microstate_accounting, reset)`.
     pub msacc_counters: std::sync::Mutex<HashMap<u32, crate::msacc::MsaccCounters>>,
 
     // -----------------------------------------------------------------------
@@ -1392,7 +1378,6 @@ impl VmRegistries {
             system_profile_delivery: std::sync::Mutex::new(SelectedProfileDeliveryOrder::default()),
             system_profile_active: AtomicBool::new(false),
             msacc_enabled: AtomicBool::new(false),
-            msacc_epoch: AtomicU64::new(0),
             msacc_counters: std::sync::Mutex::new(HashMap::new()),
 
             console_input_eof: AtomicBool::new(false),

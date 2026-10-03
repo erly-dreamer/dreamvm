@@ -2,7 +2,7 @@
 //!
 //! OTP's microstate accounting tracks, per VM thread, how long the thread
 //! spends in each of a small set of *states* (`emulator`, `gc`, `sleep`, ...).
-//! It is disabled by default (zero cost), enabled with
+//! It is disabled by default, enabled with
 //! `erlang:system_flag(microstate_accounting, true)`, reset with `reset`, and
 //! read back with `erlang:statistics(microstate_accounting)`, which returns a
 //! list of one map per thread:
@@ -116,9 +116,8 @@ impl MsaccState {
 ///
 /// One of these lives per scheduler-id in the shared
 /// [`crate::vm_registries::VmRegistries::msacc_counters`] map. A scheduler
-/// flushes its slot-state accumulator into its entry at slot end (only while
-/// msacc is enabled); `statistics(microstate_accounting)` reads them to build
-/// the result list.
+/// publishes its current phase here even while disabled. Boundaries and
+/// statistics settle the active prefix only while accumulation is enabled.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MsaccCounters {
     // The current home phase is retained even while accumulation is disabled.
@@ -167,143 +166,104 @@ impl MsaccCounters {
         };
         *slot = slot.saturating_add(ns);
     }
-
-    /// The accumulated nanoseconds for `state`.
-    fn get(&self, state: MsaccState) -> u64 {
-        match state {
-            MsaccState::Aux => self.aux_ns,
-            MsaccState::Emulator => self.emulator_ns,
-            MsaccState::Gc => self.gc_ns,
-            MsaccState::Other => self.other_ns,
-            MsaccState::Sleep => self.sleep_ns,
-        }
-    }
-
-    /// Fold another accumulator's counters into this one (used to merge a
-    /// scheduler's per-slot accumulator into its registry entry).
-    pub fn merge(&mut self, other: &MsaccCounters) {
-        for state in MsaccState::ALL {
-            self.add(state, other.get(state));
-        }
-    }
 }
 
-/// A scheduler-thread-local accumulator that buckets per-slot state spans
-/// before they are flushed into the shared registry.
-///
-/// The scheduler holds one of these per thread. It records nanoseconds into
-/// the bucket for each state as the slot phases run, then [`flush`] folds the
-/// whole accumulator into the scheduler's registry entry at slot end -- one
-/// lock acquisition per slot, and only when msacc is enabled. Keeping the
-/// per-phase adds thread-local (no atomics, no lock) keeps the enabled path
-/// cheap and the disabled path free (the scheduler never calls into here when
-/// the enable flag is clear).
-///
-/// [`flush`]: SlotAccumulator::flush_into
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SlotAccumulator {
-    counters: MsaccCounters,
-    epoch: u64,
+#[derive(Clone)]
+struct HomePhase {
+    vm: std::sync::Arc<crate::vm_registries::VmRegistries>,
+    id: u32,
+    state: MsaccState,
+    scope_id: u64,
 }
 
-impl SlotAccumulator {
-    /// A fresh zeroed accumulator.
-    pub fn new() -> Self {
-        Self::default()
-    }
+std::thread_local! {
+    static NEXT_HOME_SCOPE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static CURRENT_HOME_PHASE: std::cell::RefCell<Option<HomePhase>> = const { std::cell::RefCell::new(None) };
+}
 
-    /// Discard a pending cycle from an earlier enable, disable, or reset.
-    /// Returns whether the cycle epoch changed.
+/// A thread-bound normal-home phase, restored across nested VM entry and unwind.
+///
+/// Every phase is published while disabled as well, so a sibling enable starts
+/// at the actual transition instead of losing the remainder of an open span.
+pub struct HomePhaseScope {
+    home: HomePhase,
+    previous: Option<HomePhase>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl HomePhaseScope {
+    /// Open the actual normal-home phase and pause an enclosing VM invocation.
     ///
     /// # Panics
     ///
-    /// Panics if the VM microstate counter lock is poisoned.
-    pub fn synchronize_epoch(&mut self, vm: &crate::vm_registries::VmRegistries) -> bool {
-        if self.epoch == vm.msacc_epoch.load(std::sync::atomic::Ordering::Relaxed) {
-            return false;
+    /// Panics if a microstate owner lock is poisoned.
+    pub fn enter(
+        vm: std::sync::Arc<crate::vm_registries::VmRegistries>,
+        id: u32,
+        state: MsaccState,
+    ) -> Self {
+        let previous = CURRENT_HOME_PHASE.with(|slot| slot.borrow_mut().take());
+        if let Some(previous) = &previous {
+            transition_home_phase(&previous.vm, previous.id, None);
         }
-        let _counters = vm.msacc_counters.lock().expect("msacc_counters poisoned");
-        let epoch = vm.msacc_epoch.load(std::sync::atomic::Ordering::Relaxed);
-        if self.epoch == epoch {
-            return false;
+        let scope_id = NEXT_HOME_SCOPE.with(|next| {
+            let id = next
+                .get()
+                .checked_add(1)
+                .expect("normal-home scope identity exhausted");
+            next.set(id);
+            id
+        });
+        let home = HomePhase {
+            vm,
+            id,
+            state,
+            scope_id,
+        };
+        transition_home_phase(&home.vm, home.id, Some(state));
+        CURRENT_HOME_PHASE.with(|slot| *slot.borrow_mut() = Some(home.clone()));
+        Self {
+            home,
+            previous,
+            _thread: std::marker::PhantomData,
         }
-        self.counters = MsaccCounters::default();
-        self.epoch = epoch;
-        true
     }
 
-    /// Record `ns` nanoseconds spent in `state` this slot.
-    #[inline]
-    pub fn record(&mut self, state: MsaccState, ns: u64) {
-        self.counters.add(state, ns);
-    }
-
-    /// Whether anything was recorded (skip the flush + lock when a slot
-    /// recorded nothing -- e.g. a drained slot that only parked is handled by
-    /// recording `sleep` directly, so a genuinely empty accumulator means no
-    /// work to publish).
-    fn is_empty(&self) -> bool {
-        self.counters == MsaccCounters::default()
-    }
-
-    /// Fold this accumulator into scheduler `sched_id`'s entry in `vm`, then
-    /// reset it for the next slot. No-op (no lock) when nothing was recorded.
-    ///
-    /// Takes the registry explicitly (rather than via the slot thread-local)
-    /// because the scheduler flushes at the run-loop boundary -- *outside* the
-    /// per-slot `set_current_vm` window -- so it must reach its own
-    /// `Arc<VmRegistries>` directly (the same way the scheduler reads
-    /// `wall_time_enabled`). See `Scheduler::run_one`.
+    /// Move this executing home to its next actual phase.
     ///
     /// # Panics
     ///
-    /// Panics if `vm.msacc_counters`'s `Mutex` is poisoned, i.e. a prior
-    /// holder of the lock panicked while holding it.
-    pub fn flush_into(&mut self, vm: &crate::vm_registries::VmRegistries, sched_id: u32) {
-        if self.is_empty() {
-            return;
-        }
-        {
-            let mut map = vm.msacc_counters.lock().expect("msacc_counters poisoned");
-            // The same lock serializes reset and publication. A sibling reset
-            // cannot be followed by a stale local cycle resurrecting its data.
-            if self.epoch == vm.msacc_epoch.load(std::sync::atomic::Ordering::Relaxed)
-                && vm.msacc_enabled.load(std::sync::atomic::Ordering::Relaxed)
-            {
-                map.entry(sched_id).or_default().merge(&self.counters);
-            }
-        }
-        self.counters = MsaccCounters::default();
+    /// Panics on a poisoned owner lock or a non-current scope.
+    pub fn set_phase(&self, state: MsaccState) {
+        CURRENT_HOME_PHASE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let current = slot.as_mut().expect("an active home phase");
+            assert!(
+                std::sync::Arc::ptr_eq(&current.vm, &self.home.vm)
+                    && current.id == self.home.id
+                    && current.scope_id == self.home.scope_id,
+                "only the current normal home changes phase"
+            );
+            transition_home_phase(&current.vm, current.id, Some(state));
+            current.state = state;
+        });
     }
+}
 
-    /// Attribute `total_ns` (the whole slot-cycle wall span) by charging the
-    /// unaccounted remainder to [`MsaccState::Other`], then flush into
-    /// scheduler `sched_id`'s registry entry and reset.
-    ///
-    /// `aux` / `emulator` / `gc` / `sleep` were recorded during the cycle via
-    /// [`record`]; `other = total - (aux + emulator + gc + sleep)` captures the
-    /// run-loop bookkeeping not attributed to a named state (post-slot exit
-    /// cascades, spawn-intent drains, the wedge scan, ...). The remainder is
-    /// saturating so clock jitter never produces a negative charge.
-    ///
-    /// [`record`]: SlotAccumulator::record
-    pub fn flush_cycle(
-        &mut self,
-        vm: &crate::vm_registries::VmRegistries,
-        sched_id: u32,
-        total_ns: u64,
-    ) {
-        let named = self
-            .counters
-            .aux_ns
-            .saturating_add(self.counters.emulator_ns)
-            .saturating_add(self.counters.gc_ns)
-            .saturating_add(self.counters.sleep_ns);
-        let other = total_ns.saturating_sub(named);
-        if other > 0 {
-            self.counters.add(MsaccState::Other, other);
+impl Drop for HomePhaseScope {
+    fn drop(&mut self) {
+        CURRENT_HOME_PHASE.with(|slot| {
+            assert_eq!(
+                slot.borrow().as_ref().map(|home| home.scope_id),
+                Some(self.home.scope_id),
+                "normal-home scopes retire in invocation order"
+            );
+        });
+        transition_home_phase(&self.home.vm, self.home.id, None);
+        if let Some(previous) = &self.previous {
+            transition_home_phase(&previous.vm, previous.id, Some(previous.state));
         }
-        self.flush_into(vm, sched_id);
+        CURRENT_HOME_PHASE.with(|slot| *slot.borrow_mut() = self.previous.take());
     }
 }
 
@@ -332,18 +292,22 @@ pub fn transition_home_phase(
 /// Settle all live normal-home prefixes before gathering under the same lock.
 ///
 /// The selected reader must call this before copying counter records. It does
-/// not enable, disable, or reset accounting.
+/// not enable, disable, or reset accounting. The returned guard keeps the
+/// snapshot and transitions serialized until the reader has copied its rows.
 ///
 /// # Panics
 ///
 /// Panics if the VM microstate counter lock is poisoned.
-pub fn settle_live_home_prefixes(vm: &crate::vm_registries::VmRegistries) {
+pub fn settle_live_home_prefixes(
+    vm: &crate::vm_registries::VmRegistries,
+) -> std::sync::MutexGuard<'_, std::collections::HashMap<u32, MsaccCounters>> {
     let mut counters = vm.msacc_counters.lock().expect("msacc_counters poisoned");
     let now = std::time::Instant::now();
     let enabled = vm.msacc_enabled.load(std::sync::atomic::Ordering::Relaxed);
     for home in counters.values_mut() {
         home.settle_live_span(now, enabled);
     }
+    counters
 }
 
 /// Set the msacc enable flag, returning the prior state as a boolean.
@@ -377,7 +341,6 @@ pub fn set_enabled_on(vm: &crate::vm_registries::VmRegistries, new_state: Option
     match new_state {
         Some(enable) if enable != prev => {
             vm.msacc_enabled.store(enable, Ordering::Relaxed);
-            vm.msacc_epoch.fetch_add(1, Ordering::Relaxed);
         }
         None => {
             counters.retain(|_, home| {
@@ -388,7 +351,6 @@ pub fn set_enabled_on(vm: &crate::vm_registries::VmRegistries, new_state: Option
                 };
                 live_span.is_some()
             });
-            vm.msacc_epoch.fetch_add(1, Ordering::Relaxed);
         }
         Some(_) => {}
     }
@@ -406,7 +368,7 @@ pub fn is_enabled() -> bool {
 ///
 /// The scheduler reads its own `Arc<VmRegistries>` directly because the
 /// run-loop boundary is outside the per-slot `set_current_vm` window. A single
-/// `Relaxed` load -- the disabled default's only msacc cost.
+/// `Relaxed` load. Phase publication remains active while accumulation is off.
 pub fn is_enabled_on(vm: &crate::vm_registries::VmRegistries) -> bool {
     use std::sync::atomic::Ordering;
     vm.msacc_enabled.load(Ordering::Relaxed)
@@ -417,30 +379,89 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reset_rejects_pending_sibling_cycles_and_reenable_retains_counters() {
-        let vm = crate::vm_registries::VmRegistries::new();
+    fn live_phases_preserve_reset_noop_and_nested_restoration() {
+        let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        let home = HomePhaseScope::enter(std::sync::Arc::clone(&vm), 1, MsaccState::Emulator);
         assert!(!set_enabled_on(&vm, Some(true)));
-        let mut caller = SlotAccumulator::new();
-        let mut sibling = SlotAccumulator::new();
-        assert!(caller.synchronize_epoch(&vm));
-        assert!(sibling.synchronize_epoch(&vm));
-        caller.record(MsaccState::Emulator, 17);
-        caller.flush_into(&vm, 1);
-        sibling.record(MsaccState::Gc, 23);
+        drop(settle_live_home_prefixes(&vm));
+        let before_noop = vm.msacc_counters.lock().unwrap()[&1];
         assert!(set_enabled_on(&vm, Some(true)));
-        assert!(!caller.synchronize_epoch(&vm), "double enable is a no-op");
+        assert_eq!(vm.msacc_counters.lock().unwrap()[&1], before_noop);
+        assert!(vm.msacc_counters.lock().unwrap()[&1].live_span.is_some());
         assert!(set_enabled_on(&vm, None));
-        sibling.flush_into(&vm, 2);
-        assert!(vm.msacc_counters.lock().unwrap().is_empty());
-        assert!(caller.synchronize_epoch(&vm));
-        caller.record(MsaccState::Emulator, 31);
-        caller.flush_into(&vm, 1);
+        assert!(vm.msacc_counters.lock().unwrap()[&1].live_span.is_some());
         assert!(set_enabled_on(&vm, Some(false)));
+        let retained = vm.msacc_counters.lock().unwrap()[&1].emulator_ns;
+        drop(settle_live_home_prefixes(&vm));
+        assert_eq!(vm.msacc_counters.lock().unwrap()[&1].emulator_ns, retained);
         assert!(!set_enabled_on(&vm, Some(true)));
-        assert_eq!(vm.msacc_counters.lock().unwrap()[&1].emulator_ns, 31);
-        assert!(caller.synchronize_epoch(&vm));
-        caller.record(MsaccState::Emulator, 7);
-        caller.flush_into(&vm, 1);
-        assert_eq!(vm.msacc_counters.lock().unwrap()[&1].emulator_ns, 38);
+
+        let inner_vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        {
+            let inner = HomePhaseScope::enter(std::sync::Arc::clone(&inner_vm), 2, MsaccState::Aux);
+            assert!(vm.msacc_counters.lock().unwrap()[&1].live_span.is_none());
+            inner.set_phase(MsaccState::Gc);
+            assert_eq!(
+                inner_vm.msacc_counters.lock().unwrap()[&2]
+                    .live_span
+                    .unwrap()
+                    .state,
+                MsaccState::Gc
+            );
+        }
+        assert!(
+            inner_vm.msacc_counters.lock().unwrap()[&2]
+                .live_span
+                .is_none()
+        );
+        assert_eq!(
+            vm.msacc_counters.lock().unwrap()[&1]
+                .live_span
+                .unwrap()
+                .state,
+            MsaccState::Emulator
+        );
+
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _inner =
+                HomePhaseScope::enter(std::sync::Arc::clone(&inner_vm), 2, MsaccState::Sleep);
+            panic!("exercise nested normal-home unwind");
+        }));
+        assert!(unwind.is_err());
+        assert!(
+            inner_vm.msacc_counters.lock().unwrap()[&2]
+                .live_span
+                .is_none()
+        );
+        assert_eq!(
+            vm.msacc_counters.lock().unwrap()[&1]
+                .live_span
+                .unwrap()
+                .state,
+            MsaccState::Emulator
+        );
+        // Same-home reentry must restore its outer phase, not leave a closed
+        // row or confuse the two lexical scopes with one scheduler identity.
+        {
+            let inner = HomePhaseScope::enter(std::sync::Arc::clone(&vm), 1, MsaccState::Aux);
+            inner.set_phase(MsaccState::Other);
+        }
+        assert_eq!(
+            vm.msacc_counters.lock().unwrap()[&1]
+                .live_span
+                .unwrap()
+                .state,
+            MsaccState::Emulator
+        );
+        home.set_phase(MsaccState::Emulator);
+        assert_eq!(
+            vm.msacc_counters.lock().unwrap()[&1]
+                .live_span
+                .unwrap()
+                .state,
+            MsaccState::Emulator
+        );
+        drop(home);
+        assert!(vm.msacc_counters.lock().unwrap()[&1].live_span.is_none());
     }
 }

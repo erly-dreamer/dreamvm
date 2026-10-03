@@ -2594,16 +2594,17 @@ and other off-slot work remain uncovered; this partial producer is not
 accepted as complete OTP accounting.
 Unsupported hosts raise `notsup` rather than substituting wall or system time.
 
-The selected microstate reader snapshots the existing per-VM normal-home
-counters and emits their canonical state maps, including pristine offline
-records. Each gathered record charges interpreter work. A query publishes
-the caller's pending cycle first and excludes that prefix from its final
-emulator fold. A per-VM transition epoch, checked again under the counter lock at
-publication, prevents stale home accumulators from restoring reset data.
-Enable preserves counters and repeated enable or disable is a no-op.
-Dispatch continuations refresh timing gates after a same-slot transition.
-In-progress sibling spans are discarded across transitions; reconciling
-those spans remains necessary before this timing contract is complete.
+The selected microstate reader settles live normal-home phase prefixes under
+its per-VM counter lock and emits canonical state maps, including pristine
+offline records. Each gathered record charges interpreter work. Actual phase
+boundaries publish aux, emulator, gc, sleep, and other spans in the same owner,
+even while disabled. Enable, disable, and reset settle sibling spans at their
+transition before changing accumulation; reset preserves the active phase and
+restarts its span. Enable retains counters and repeated transitions are no-ops.
+A thread-bound scope pauses an outer home during synchronous nested VM entry
+and restores its phase on normal return or unwind. Deferred slot aggregates
+are deleted. Dirty, auxiliary, and poll thread records remain outside this
+normal-home producer contract and are not fabricated.
 
 Selected scheduler binding readers use the calling VM's sole binding owner.
 The setter probes OS support before policy validation, normalizes

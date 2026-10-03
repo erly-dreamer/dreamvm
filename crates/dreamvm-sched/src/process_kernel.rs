@@ -33876,7 +33876,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let microstates = if matches!(query, Query::MicrostateAccounting) {
             let count = vm.total_schedulers.load(std::sync::atomic::Ordering::Relaxed);
-            let counters = vm.msacc_counters.lock().expect("msacc_counters poisoned");
+            let counters = dreamvm_bif_erlang::msacc::settle_live_home_prefixes(vm);
             let mut records = Vec::new();
             records.try_reserve_exact(count).map_err(|_| Failure::HolderAllocation)?;
             for id in 1..=count {

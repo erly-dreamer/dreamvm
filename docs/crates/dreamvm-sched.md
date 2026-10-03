@@ -3475,15 +3475,14 @@ generation, including a closing owner. The same terminal retains the admitted
 entry across publication refusal. A slice that parks before cleanup completes
 emits `out_exiting`; a final-edge retry emits only `out_exited`.
 
-Per-scheduler microstate accounting records `aux`, `emulator`, `gc`, `sleep`,
-and the unclassified `other` remainder. The selected reader publishes the
-caller's pending cycle before gathering configured normal homes, including
-offline homes. Prefix publication advances the local cycle; the final
-epilogue folds only the emulator suffix. A shared transition epoch
-prevents stale local cycles from restoring reset counters. Unchanged epochs
-use an atomic fast path. Continuations refresh timing gates after same-slot
-transitions. Sibling spans are discarded across transitions and require
-reconciliation before the timing contract is complete.
+Per-scheduler microstate accounting publishes actual `aux`, `emulator`, `gc`,
+`sleep`, and `other` phase boundaries into the sole per-VM counter owner.
+The selected reader settles live prefixes before gathering configured normal
+homes, including pristine offline records. Enable, disable, and reset settle
+sibling spans under that same lock before changing accumulation. Reset
+preserves an active phase and restarts its span. The thread-bound phase scope
+pauses an outer home during nested VM entry and restores it on return or
+unwind. Deferred cycle aggregation and its transition epoch are deleted.
 Scheduler and runnable-process profile
 events are edge-triggered; a process that merely exhausts its reductions stays
 runnable and must not emit a false inactive/active pair.

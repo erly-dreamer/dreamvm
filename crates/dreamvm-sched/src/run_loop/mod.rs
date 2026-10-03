@@ -676,8 +676,6 @@ struct BeamSlotDriver<'slot> {
     work_observation: &'slot mut crate::work_observation::SchedulerWorkCounters,
     #[cfg(feature = "test-observability")]
     authority_observation: &'slot mut crate::authority_observation::SchedulerAuthorityCounters,
-    msacc_acc: &'slot mut dreamvm_bif_erlang::msacc::SlotAccumulator,
-    msacc_cycle_start: &'slot mut Option<std::time::Instant>,
     async_bif_vm_state: &'slot Arc<dreamvm_resources::async_bif::AsyncBifVmState>,
     pending_fiber_bootstraps: &'slot mut HashMap<(u32, u32), i64>,
 }
@@ -2396,8 +2394,6 @@ impl Scheduler {
             authority_observation,
             #[cfg(feature = "test-observability")]
                 trap_result_observation: _,
-            msacc_acc,
-            msacc_cycle_start,
             async_bif_vm_state,
             pending_fiber_bootstraps,
             drive_ledger: _,
@@ -2423,8 +2419,6 @@ impl Scheduler {
                 work_observation,
                 #[cfg(feature = "test-observability")]
                 authority_observation,
-                msacc_acc,
-                msacc_cycle_start,
                 async_bif_vm_state,
                 pending_fiber_bootstraps,
             },
@@ -3623,6 +3617,11 @@ impl Scheduler {
     }
 
     fn run_one_slot(&mut self, outer_drive_loop: bool) -> RunResult {
+        let msacc_phase = dreamvm_bif_erlang::msacc::HomePhaseScope::enter(
+            Arc::clone(&self.env.vm_registries),
+            self.id.get(),
+            dreamvm_bif_erlang::msacc::MsaccState::Other,
+        );
         let _cpu_guard = dreamvm_resources::runtime_metrics::UserCpuScope::enter(
             Arc::clone(&self.env.vm_registries.runtime_metrics),
             thread_user_cpu_us,
@@ -3686,36 +3685,7 @@ impl Scheduler {
             // A plain increment on this scheduler's own thread; no atomics.
             self.logical_slot_clock = self.logical_slot_clock.wrapping_add(1);
 
-            // Microstate accounting (msacc): open / roll the per-scheduler timing
-            // cycle. When enabled, the prior cycle's accumulated slot-state
-            // nanoseconds (recorded across the last run_one + any park) are flushed
-            // into the shared registry here, with the unaccounted remainder charged
-            // to `other` from the full cycle wall span. Then a fresh cycle opens.
-            // Disabled is one `Relaxed` bool load with no further work -- OTP's
-            // zero-cost-when-disabled contract. The `aux` span (the pre-dispatch
-            // drains) is timed from `msacc_aux_start` below.
-            if self.msacc_acc.synchronize_epoch(&self.env.vm_registries) {
-                self.msacc_cycle_start = None;
-            }
-            let mut msacc_on = dreamvm_bif_erlang::msacc::is_enabled_on(&self.env.vm_registries);
-            let msacc_aux_start = if msacc_on {
-                let now = std::time::Instant::now();
-                if let Some(start) = self.msacc_cycle_start.take() {
-                    let total_ns = now.duration_since(start).as_nanos() as u64;
-                    let sched_id = self.id.get();
-                    self.msacc_acc
-                        .flush_cycle(&self.env.vm_registries, sched_id, total_ns);
-                }
-                self.msacc_cycle_start = Some(now);
-                Some(now)
-            } else {
-                // Drop any half-open cycle so a re-enable starts clean rather than
-                // attributing a huge `other` span across the disabled gap.
-                if !msacc_on {
-                    self.msacc_cycle_start = None;
-                }
-                None
-            };
+            msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Aux);
 
             {
                 // Crashdump requests originate off-thread, but every local
@@ -3953,17 +3923,7 @@ impl Scheduler {
                 // and active BEAM execution together. A stale token is therefore
                 // rejected at the authority boundary instead of becoming a
                 // separate ghost-pid recovery path.
-                // msacc: the pre-dispatch region above (timer expiry + the signal /
-                // async-io / dist / host / cross-scheduler inbox drains + the wedge
-                // scan) is the scheduler's `aux` bookkeeping. Record its span before
-                // the dequeue; any return below (Drained / HaltRequested when the queue
-                // is empty, or a dispatched slot) carries this `aux` charge into the
-                // cycle flushed at the next run_one entry.
-                if let Some(aux_start) = msacc_aux_start {
-                    let aux_ns = aux_start.elapsed().as_nanos() as u64;
-                    self.msacc_acc
-                        .record(dreamvm_bif_erlang::msacc::MsaccState::Aux, aux_ns);
-                }
+                msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Other);
                 if let Some(reason) = self.io.pending_node_termination.take() {
                     return RunResult::NodeTerminated(reason);
                 }
@@ -4539,7 +4499,7 @@ impl Scheduler {
             // owner-aware process-exit calls below.
 
             let mut operand_materialization_elapsed = std::time::Duration::ZERO;
-            let mut msacc_emulator_flushed = std::time::Duration::ZERO;
+
 
             gc_retry_seat = Some(match task.pending_post_dispatch_gc.take() {
                 Some(seat) => seat,
@@ -4581,17 +4541,8 @@ impl Scheduler {
                 slot_elapsed,
             ) = loop {
 
-                if slot.msacc_acc.synchronize_epoch(&slot.env.vm_registries) {
-                    *slot.msacc_cycle_start = dreamvm_bif_erlang::msacc::is_enabled_on(
-                        &slot.env.vm_registries,
-                    ).then(std::time::Instant::now);
-                    msacc_emulator_flushed = operand_materialization_elapsed;
-                }
-                // A selected flag setter may enable timing within this same
-                // withdrawn slot. Resume with fresh gates after its committed
-                // transition rather than retaining the slot-entry flag.
-                msacc_on = dreamvm_bif_erlang::msacc::is_enabled_on(&slot.env.vm_registries);
-                slot_timing_on = msacc_on || sched_wall_time_on || long_schedule_timing_on;
+                msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Emulator);
+                slot_timing_on = sched_wall_time_on || long_schedule_timing_on;
 
                 if let Some(pending) = task.pending_fiber_relationship.take() {
                     let resume_start = slot_timing_on.then(std::time::Instant::now);
@@ -6506,33 +6457,6 @@ impl Scheduler {
                             operand_materialization_elapsed += elapsed;
                         }
                         let (call, invocation, effect) = completion.into_parts();
-                        if slot.msacc_acc.synchronize_epoch(&slot.env.vm_registries) {
-                            *slot.msacc_cycle_start = None;
-                            msacc_emulator_flushed = operand_materialization_elapsed;
-                        }
-                        if matches!(
-                            effect.as_ref(),
-                            Some(dreamvm_process::SelectedProcessBifEffect::Statistics(
-                                dreamvm_process::process_bif::SelectedStatisticsQuery::MicrostateAccounting
-                            ))
-                        ) && dreamvm_bif_erlang::msacc::is_enabled_on(&slot.env.vm_registries) {
-                            let now = std::time::Instant::now();
-                            if let Some(start) = slot.msacc_cycle_start.take() {
-                                let prefix = operand_materialization_elapsed
-                                    .saturating_sub(msacc_emulator_flushed);
-                                slot.msacc_acc.record(
-                                    dreamvm_bif_erlang::msacc::MsaccState::Emulator,
-                                    prefix.as_nanos() as u64,
-                                );
-                                msacc_emulator_flushed = operand_materialization_elapsed;
-                                slot.msacc_acc.flush_cycle(
-                                    &slot.env.vm_registries,
-                                    slot.id.get(),
-                                    now.duration_since(start).as_nanos() as u64,
-                                );
-                            }
-                            *slot.msacc_cycle_start = Some(now);
-                        }
                         match active_kernel.settle_running_process_bif_with_services(
                             task,
                             &mut heap_scope,
@@ -7121,22 +7045,7 @@ impl Scheduler {
             }
             *slot.deleted_modules_scratch = deleted_modules;
 
-            if slot.msacc_acc.synchronize_epoch(&slot.env.vm_registries) {
-                *slot.msacc_cycle_start = dreamvm_bif_erlang::msacc::is_enabled_on(
-                    &slot.env.vm_registries,
-                ).then(std::time::Instant::now);
-                msacc_emulator_flushed = slot_elapsed.unwrap_or_default();
-            }
-            msacc_on = dreamvm_bif_erlang::msacc::is_enabled_on(&slot.env.vm_registries);
-            // msacc: the dispatch span (`slot_elapsed`, the `Dispatcher::run` call
-            // bracketed by `slot_start`/`slot_start.elapsed()` above) is time
-            // running BEAM code -- the `emulator` state.
-            if msacc_on && let Some(slot_elapsed) = slot_elapsed {
-                slot.msacc_acc.record(
-                    dreamvm_bif_erlang::msacc::MsaccState::Emulator,
-                    slot_elapsed.saturating_sub(msacc_emulator_flushed).as_nanos() as u64,
-                );
-            }
+            msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Other);
 
             // Accumulate the per-process reduction counter, including budget
             // overshoot by the boundary operation.
@@ -7887,11 +7796,13 @@ impl Scheduler {
                 }
 
                 let gc_timing_on = will_gc
-                    && (msacc_on
-                        || dreamvm_bif_erlang::trace::system_monitor_gc_on(
-                            &slot.env.vm_registries,
-                        ));
+                    && dreamvm_bif_erlang::trace::system_monitor_gc_on(
+                        &slot.env.vm_registries,
+                    );
                 let gc_start = gc_timing_on.then(std::time::Instant::now);
+                if will_gc {
+                    msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Gc);
+                }
 
                 // Updated inside the `proc` borrow via a Cell so the `emit_gc_event`
                 // path can read it after the borrow releases.
@@ -8034,6 +7945,7 @@ impl Scheduler {
                             gc_elapsed = start.elapsed();
                         }
                         gc_did_run = should_gc;
+                        msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Other);
                 }
 
                 {
@@ -8358,17 +8270,6 @@ impl Scheduler {
                     task.interp.truncate_suspended_y_roots(y_gc_extent);
                 }
 
-                // msacc: the GC sweep span (`gc_elapsed`, the `gc_minor`/`gc_major`
-                // pass bracketed by `gc_start`/`gc_start.elapsed()` above) is the
-                // `gc` state. Only charged when a collection actually ran this slot.
-                // Recorded inside this block while `gc_did_run` / `gc_elapsed` are
-                // in scope.
-                if msacc_on && gc_did_run {
-                    slot.msacc_acc.record(
-                        dreamvm_bif_erlang::msacc::MsaccState::Gc,
-                        gc_elapsed.as_nanos() as u64,
-                    );
-                }
             }
 
             slot.pending_profile_events.restore_gc_retry_seat(gc_retry_seat.take().expect("an admitted empty GC seat"));
@@ -9104,19 +9005,12 @@ impl Scheduler {
         };
         #[cfg(feature = "test-observability")]
         self.work_observation.record_park_attempt();
-        // msacc: time the park as `sleep` (the scheduler idle, waiting for the
-        // next timer). The actual sleep happens in `do_park_until_next_timer`;
-        // its elapsed span is recorded into the open cycle's accumulator, which
-        // the next run_one flush attributes. Off when msacc is disabled.
-        let msacc_sleep_start = dreamvm_bif_erlang::msacc::is_enabled_on(&self.env.vm_registries)
-            .then(std::time::Instant::now);
+        let _msacc_phase = dreamvm_bif_erlang::msacc::HomePhaseScope::enter(
+            Arc::clone(&self.env.vm_registries),
+            self.id.get(),
+            dreamvm_bif_erlang::msacc::MsaccState::Sleep,
+        );
         let parked = self.do_park_until_next_timer(deadline);
-        if let Some(start) = msacc_sleep_start {
-            self.msacc_acc.record(
-                dreamvm_bif_erlang::msacc::MsaccState::Sleep,
-                start.elapsed().as_nanos() as u64,
-            );
-        }
         parked
     }
 
@@ -9278,6 +9172,12 @@ impl Scheduler {
             return;
         }
 
+        let _msacc_phase = dreamvm_bif_erlang::msacc::HomePhaseScope::enter(
+            Arc::clone(&self.env.vm_registries),
+            self.id.get(),
+            dreamvm_bif_erlang::msacc::MsaccState::Sleep,
+        );
+
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
                 tokio::task::block_in_place(|| handle.block_on(notified));
@@ -9314,19 +9214,12 @@ impl Scheduler {
     pub(crate) fn park_for_io(&mut self, max_wait_ms: u64) {
         #[cfg(feature = "test-observability")]
         self.work_observation.record_park_attempt();
-        // msacc: time this park as `sleep` (the scheduler idle, blocked on port
-        // data / a cross-scheduler poke). The span is recorded into the open
-        // cycle's accumulator; the next run_one flush attributes it. Off when
-        // msacc is disabled.
-        let msacc_sleep_start = dreamvm_bif_erlang::msacc::is_enabled_on(&self.env.vm_registries)
-            .then(std::time::Instant::now);
+        let _msacc_phase = dreamvm_bif_erlang::msacc::HomePhaseScope::enter(
+            Arc::clone(&self.env.vm_registries),
+            self.id.get(),
+            dreamvm_bif_erlang::msacc::MsaccState::Sleep,
+        );
         self.do_park_for_io(max_wait_ms);
-        if let Some(start) = msacc_sleep_start {
-            self.msacc_acc.record(
-                dreamvm_bif_erlang::msacc::MsaccState::Sleep,
-                start.elapsed().as_nanos() as u64,
-            );
-        }
     }
 
     /// The actual park body for [`park_for_io`]: block up to `max_wait_ms`,

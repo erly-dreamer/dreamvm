@@ -1274,24 +1274,6 @@ pub struct Scheduler {
     #[cfg(feature = "test-observability")]
     trap_result_observation: crate::trap_result_observation::TrapResultOwnershipCounters,
 
-    /// Per-scheduler microstate-accounting accumulator (observability: msacc).
-    ///
-    /// Buckets this scheduler's slot-state nanoseconds (`emulator` / `gc` /
-    /// `aux` / `sleep`) across one run-loop cycle, then flushes into the shared
-    /// per-VM registry at the next cycle boundary (charging the unaccounted
-    /// remainder to `other`). Only touched when
-    /// `dreamvm_bif_erlang::msacc::is_enabled()` -- the disabled default reads
-    /// one `Relaxed` bool per slot and never records, matching OTP's
-    /// zero-cost-when-disabled contract. See `dreamvm_bif_erlang::msacc`.
-    msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator,
-
-    /// The `Instant` at which the current msacc cycle started, or `None` when
-    /// no cycle is open (msacc disabled, or the prior cycle was just flushed).
-    /// The cycle's total wall span (`now - cycle_start`) attributes the
-    /// `other` remainder at flush. Reset whenever msacc is found disabled so a
-    /// re-enable starts a fresh cycle.
-    msacc_cycle_start: Option<std::time::Instant>,
-
     /// Per-scheduler async-BIF attribution slot.
     ///
     /// Holds this scheduler's slot-attribution state. The scheduler installs it
@@ -2110,8 +2092,6 @@ impl Scheduler {
             #[cfg(feature = "test-observability")]
             trap_result_observation:
                 crate::trap_result_observation::TrapResultOwnershipCounters::default(),
-            msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator::new(),
-            msacc_cycle_start: None,
             // Current-process attribution is scheduler-local, so each
             // scheduler receives a fresh slot.
             async_bif_vm_state: Arc::new(dreamvm_resources::async_bif::AsyncBifVmState::new()),
@@ -2320,8 +2300,6 @@ impl Scheduler {
             #[cfg(feature = "test-observability")]
             trap_result_observation:
                 crate::trap_result_observation::TrapResultOwnershipCounters::default(),
-            msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator::new(),
-            msacc_cycle_start: None,
             // Each sibling owns a distinct current-process attribution slot.
             async_bif_vm_state: Arc::new(dreamvm_resources::async_bif::AsyncBifVmState::new()),
             // A sibling is built and moved onto its own OS thread before its

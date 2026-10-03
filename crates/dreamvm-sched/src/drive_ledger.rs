@@ -16,7 +16,7 @@
 //!   material for a later in-slot yield decision. This ledger only accumulates;
 //!   no scheduling decision reads it yet.
 //!
-//! The ledger is per-scheduler (like `msacc_acc`): "which native type ran on
+//! The ledger is per-scheduler: "which native type ran on
 //! this scheduler's slot" is a per-scheduler fact. It is a diagnostic seam, read
 //! through [`Scheduler::drive_ledger`](crate::Scheduler::drive_ledger).
 
