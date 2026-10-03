@@ -129,7 +129,7 @@ fn atom_name_validation_and_existing_lookup_preserve_otp_precedence() {
     // tail, while existing lookup collapses that length failure to badarg.
     let long = chars(&[b'a'; 256], atom("improper_tail"));
     raises(
-        invoke(&harness, "list_to_atom", &[long.clone()]),
+        invoke(&harness, "list_to_atom", std::slice::from_ref(&long)),
         "system_limit",
     );
     raises(invoke(&harness, "list_to_existing_atom", &[long]), "badarg");
