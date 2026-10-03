@@ -201,21 +201,37 @@ fn mint_ref(sched: &Scheduler, id: u32) -> Ref {
         .expect("valid local reference")
 }
 
-/// The reason of the first `Signal::Down` queued for `observer` under `mref`.
-fn queued_down_reason(sched: &Scheduler, observer: &Pid, mref: &Ref) -> Option<OwnedTerm> {
-    sched.test_with_resident(observer, |process| {
-        process.inbox.signal_iter().find_map(|signal| match signal {
-            Signal::Down { ref_id, reason, .. } if ref_id == mref => Some(reason.clone()),
-            _ => None,
-        })
-    })?
+/// Observe the actual DOWN after the receiver's canonical signal service.
+fn queued_down_reason(
+    sched: &mut Scheduler,
+    observer: &Pid,
+    mref: &Ref,
+) -> Option<erly_etf::EtfTerm> {
+    for _ in 0..400 {
+        if let Ok(Some(message)) = sched.test_take_mailbox_message(observer) {
+            let message = dreamvm_etf::owned_to_etf(message).expect("project monitor reply");
+            if let erly_etf::EtfTerm::Tuple(fields) = &message {
+                if fields.elements.len() == 5
+                    && matches!(&fields.elements[0], erly_etf::EtfTerm::Atom(atom) if atom.as_str() == "DOWN")
+                    && fields.elements[1] == erly_etf::EtfTerm::Reference(mref.to_erly())
+                {
+                    return Some(fields.elements[4].clone());
+                }
+            }
+            panic!("unexpected monitor reply: {message:?}");
+        }
+        if matches!(sched.run_one(), RunResult::Drained) {
+            sched.park_for_io_public(1);
+        }
+    }
+    None
 }
 
-fn atom_name(term: &OwnedTerm) -> String {
-    term.as_portable_atom()
-        .expect("atom reason")
-        .as_str()
-        .to_owned()
+fn atom_name(term: &erly_etf::EtfTerm) -> String {
+    let erly_etf::EtfTerm::Atom(atom) = term else {
+        panic!("expected atom reason: {term:?}");
+    };
+    atom.as_str().to_owned()
 }
 
 /// Drive the scheduler, watching the WATCHER at every slot, and report whether
@@ -263,7 +279,7 @@ fn a_monitor_queued_ahead_of_a_fatal_exit_still_answers_its_observer() {
     });
     sched.wake_for_signal(victim.clone());
 
-    let reason = queued_down_reason(&sched, &observer, &mref).expect(
+    let reason = queued_down_reason(&mut sched, &observer, &mref).expect(
         "the observer must be answered: a monitor request queued ahead of the fatal exit \
          was destroyed by the trap-interrupt drain, so a supervisor waiting on this DOWN \
          parks forever",
@@ -296,7 +312,7 @@ fn a_monitor_queued_behind_a_fatal_exit_reports_noproc() {
     });
     sched.wake_for_signal(victim.clone());
 
-    let reason = queued_down_reason(&sched, &observer, &mref)
+    let reason = queued_down_reason(&mut sched, &observer, &mref)
         .expect("a monitor request behind the fatal exit is answered at exit cleanup");
     assert_eq!(
         atom_name(&reason),
@@ -311,6 +327,9 @@ fn a_monitor_queued_behind_a_fatal_exit_reports_noproc() {
 fn a_link_queued_ahead_of_a_fatal_exit_still_reaches_the_linker() {
     let (mut sched, victim, _watcher) = park_a_victim(false);
     let linker = quiet_peer(&mut sched);
+    sched.test_with_resident_mut_preserving_membership(&linker, |process| {
+        process.flags.trap_exit = true;
+    });
 
     let exit = fatal_exit(&sched, 903, "die");
     sched.test_with_resident_mut_preserving_membership(&victim, |process| {
@@ -319,23 +338,25 @@ fn a_link_queued_ahead_of_a_fatal_exit_still_reaches_the_linker() {
     });
     sched.wake_for_signal(victim.clone());
 
-    let reason = sched
-        .test_with_resident(&linker, |process| {
-            process.inbox.signal_iter().find_map(|signal| match signal {
-                Signal::Exit {
-                    reason: ExitReason::Abnormal(term),
-                    link_exit: true,
-                    ..
-                } => Some(term.clone()),
-                _ => None,
-            })
-        })
-        .expect("the linker is still alive")
-        .expect(
-            "the linker must be told: a link request queued ahead of the fatal exit was \
-             destroyed by the trap-interrupt drain, so the linker holds a half-link to a \
-             dead process and is never notified",
-        );
+    let mut reason = None;
+    for _ in 0..400 {
+        if let Ok(Some(message)) = sched.test_take_mailbox_message(&linker) {
+            let message = dreamvm_etf::owned_to_etf(message).expect("project linked EXIT");
+            let erly_etf::EtfTerm::Tuple(fields) = message else {
+                panic!("linked EXIT must be a tuple");
+            };
+            assert_eq!(fields.elements.len(), 3);
+            assert!(
+                matches!(&fields.elements[0], erly_etf::EtfTerm::Atom(atom) if atom.as_str() == "EXIT")
+            );
+            reason = Some(fields.elements[2].clone());
+            break;
+        }
+        if matches!(sched.run_one(), RunResult::Drained) {
+            sched.park_for_io_public(1);
+        }
+    }
+    let reason = reason.expect("an applied link must publish its actual EXIT");
     assert_eq!(
         atom_name(&reason),
         "die",
@@ -447,7 +468,7 @@ fn a_port_exit_reports_its_own_reason_to_the_owners_monitor() {
     });
     sched.wake_for_signal(victim.clone());
 
-    let reason = queued_down_reason(&sched, &observer, &mref)
+    let reason = queued_down_reason(&mut sched, &observer, &mref)
         .expect("the owner's observer must be told the owner died");
     assert_eq!(
         atom_name(&reason),

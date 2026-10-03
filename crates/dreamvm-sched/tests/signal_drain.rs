@@ -82,6 +82,25 @@ fn make_scheduler() -> Scheduler {
     Scheduler::new(atom_table, bif_table)
 }
 
+/// Detach messages through the receiver's selected mailbox transaction.
+fn take_messages(scheduler: &mut Scheduler, receiver: &Pid) -> Vec<erly_etf::EtfTerm> {
+    let mut messages = Vec::new();
+    for _ in 0..200 {
+        match scheduler.test_take_mailbox_message(receiver) {
+            Ok(Some(message)) => messages.push(
+                dreamvm_etf::owned_to_etf(message).expect("project selected mailbox message"),
+            ),
+            Ok(None) => return messages,
+            Err(_) => {
+                if matches!(scheduler.run_one(), RunResult::Drained) {
+                    scheduler.park_for_io_public(1);
+                }
+            }
+        }
+    }
+    panic!("mailbox detach did not settle within the existing drive bound");
+}
+
 fn request_system_task_module(
     scheduler: &mut Scheduler,
 ) -> (std::sync::Arc<ActivatedExecutionModule>, AtomIndex) {
@@ -634,19 +653,9 @@ fn check_process_code_system_task_uses_target_owned_scan_and_tagged_reply() {
     );
     sched.run_one();
 
-    let messages = sched
-        .test_with_resident(&requester_pid, |process| process.inbox.peek_all())
-        .unwrap();
+    let messages = take_messages(&mut sched, &requester_pid);
     assert_eq!(messages.len(), 1);
-    let ReprView::Tuple(reply) = messages[0].view() else {
-        panic!("code-check reply must be a tuple");
-    };
-    assert_eq!(reply.len(), 3);
-    assert!(
-        matches!(reply[0].view(), ReprView::Atom(a) if a.atom().as_str() == "check_process_code")
-    );
-    assert_eq!(reply[1], Term::int(77));
-    assert!(matches!(reply[2].view(), ReprView::Atom(a) if a.atom().as_str() == "false"));
+    assert_system_task_reply(&messages[0], "check_process_code", 77, "false");
 }
 
 #[test]
@@ -708,9 +717,7 @@ fn taskless_process_serves_system_tasks_on_its_owner_scheduler() {
         vec![retained_message],
         "task-less GC must retain and rewrite process-owned inbox roots"
     );
-    let messages = sched
-        .test_with_resident(&requester, |process| process.inbox.peek_all())
-        .unwrap();
+    let messages = take_messages(&mut sched, &requester);
     assert_eq!(messages.len(), 2);
     assert_system_task_reply(&messages[0], "garbage_collect", 101, "true");
     assert_system_task_reply(&messages[1], "check_process_code", 102, "false");
@@ -760,9 +767,7 @@ fn slot_local_signal_wake_serves_a_taskless_targets_system_task() {
             ),
             "the requester must remain live after issuing {tag}: {result:?}"
         );
-        let messages = sched
-            .test_with_resident(&requester, |process| process.inbox.peek_all())
-            .expect("requester remains parked");
+        let messages = take_messages(&mut sched, &requester);
         assert_eq!(
             messages.len(),
             1,
@@ -854,9 +859,7 @@ fn slot_local_signal_wake_keeps_pending_spawn_work_parked() {
         ),
         "the installed child task must run with its queued system task: {second:?}"
     );
-    let replies = sched
-        .test_with_resident(&requester, |process| process.inbox.peek_all())
-        .expect("requester remains alive");
+    let replies = take_messages(&mut sched, &requester);
     assert_eq!(replies.len(), 1);
     assert_system_task_reply(&replies[0], "garbage_collect", 203, "true");
 }
@@ -899,21 +902,22 @@ fn taskless_exit_ahead_of_system_gc_fails_without_collecting() {
         collections_before,
         "an older fatal exit must prevent the later GC task from running"
     );
-    let messages = sched
-        .test_with_resident(&requester, |process| process.inbox.peek_all())
-        .unwrap();
+    let messages = take_messages(&mut sched, &requester);
     assert_eq!(messages.len(), 1);
     assert_system_task_reply(&messages[0], "garbage_collect", 103, "false");
 }
 
-fn assert_system_task_reply(message: &Term, tag: &str, id: i64, result: &str) {
-    let ReprView::Tuple(reply) = message.view() else {
+fn assert_system_task_reply(message: &erly_etf::EtfTerm, tag: &str, id: i64, result: &str) {
+    let erly_etf::EtfTerm::Tuple(reply) = message else {
         panic!("system-task reply must be a tuple: {message:?}");
     };
-    assert_eq!(reply.len(), 3);
-    assert!(matches!(reply[0].view(), ReprView::Atom(a) if a.atom().as_str() == tag));
-    assert_eq!(reply[1], Term::int(id));
-    assert!(matches!(reply[2].view(), ReprView::Atom(a) if a.atom().as_str() == result));
+    assert_eq!(reply.elements.len(), 3);
+    assert!(matches!(&reply.elements[0], erly_etf::EtfTerm::Atom(atom) if atom.as_str() == tag));
+    assert_eq!(
+        reply.elements[1],
+        erly_etf::EtfTerm::Integer(id.try_into().expect("small request id"))
+    );
+    assert!(matches!(&reply.elements[2], erly_etf::EtfTerm::Atom(atom) if atom.as_str() == result));
 }
 
 // ---------------------------------------------------------------------------
