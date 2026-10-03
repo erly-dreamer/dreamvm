@@ -23567,14 +23567,64 @@ impl RegionSetOwner {
         })
     }
 
+    fn commit_active_writable_alias(
+        mut record: NonNull<ResidentBinaryLeaseDescriptor>,
+        result_pointer: NonNull<ObjectStorageWord>,
+        alias: PreparedActiveWritableAlias,
+        tail: &OwnedBitstringBytes,
+        prepared_growth: Option<BinaryOwnerLease>,
+    ) -> u64 {
+        let result_header = ObjectStorageWord::header(alias.kind, 6)
+            .expect("the fixed active writable window header remains representable");
+        // SAFETY: both callers hold the exclusive stopped owner after ending
+        // its immutable source loan. The exact binary lease record is qualified
+        // before tail publication or replacement retirement.
+        let descriptor = unsafe { record.as_mut() };
+        assert!(descriptor.admits_writer_epoch(alias.source_epoch));
+        assert!(
+            prepared_growth.is_some() || descriptor.owner.active_writable_is_uniquely_owned(),
+            "the backing is unique or its replacement is prepared before append"
+        );
+        let copied_bits = descriptor
+            .owner
+            .append_active_writable(&tail.bytes, tail.bit_len, prepared_growth)
+            .expect("all fallible append storage was prepared before publication");
+        descriptor.writable_epoch = alias.result_epoch;
+        descriptor.writable_active = true;
+        descriptor
+            .validate()
+            .expect("the committed active writable descriptor remains coherent");
+        // SAFETY: the caller qualifies the uniquely owned current backing or
+        // retires the prior owner before this purpose transaction,
+        // the process remains stopped throughout this purpose transaction,
+        // and the prepared result is one initialized seven-word window. The
+        // append above is infallible because every allocation was prepared
+        // before mutation. Rewriting these scalar fields is likewise
+        // infallible and makes only the new result window current; existing
+        // source aliases deliberately retain their old epoch and extent.
+        unsafe {
+            result_pointer.as_ptr().write(result_header);
+            result_pointer
+                .as_ptr()
+                .add(2)
+                .write(ObjectStorageWord::from_raw(alias.result_bit_len));
+            result_pointer
+                .as_ptr()
+                .add(4)
+                .write(ObjectStorageWord::from_raw(alias.result_epoch));
+        }
+        copied_bits
+    }
+
     /// Append one exact bit payload through the active-writable descriptor.
     ///
     /// The complete root inventory remains caller-owned on every rejection.
     /// Checked zero append returns the exact source without relocating or
     /// touching its epoch. A current writer prepares every fallible growth and
-    /// replacement allocation first, publishes one new epoch-qualified direct
-    /// window, retires the old RegionSet, and only then mutates the now-unique
-    /// descriptor. Stale and pinned sources take the copying branch below.
+    /// replacement allocation first. A uniquely owned current backing publishes
+    /// its new epoch-qualified window in a fitting vacant tail; otherwise the
+    /// complete owner relocates before descriptor mutation. Existing windows
+    /// retain their prior epoch and extent. Stale and pinned sources copy.
     #[doc(hidden)]
     pub fn install_active_writable_append(
         &mut self,
@@ -23788,6 +23838,7 @@ impl RegionSetOwner {
                             result_epoch,
                             descriptor.generation,
                             descriptor.retained_words(),
+                            descriptor.owner.active_writable_is_uniquely_owned(),
                             prepared_growth,
                         ))
                     } else {
@@ -24026,6 +24077,7 @@ impl RegionSetOwner {
             result_epoch,
             generation,
             source_retained_words,
+            uniquely_owned,
             prepared_growth,
         )) = current
         else {
@@ -24061,6 +24113,143 @@ impl RegionSetOwner {
                 RegionSetWritableAppendRejection::Build(RegionSetTermBuildRejection::Capacity),
             ));
         };
+        // The current descriptor stays in place when its exact backing is
+        // uniquely owned and the seven-word result fits the vacant young tail.
+        // All fallible preparation precedes both tail publication and append.
+        if uniquely_owned {
+            let fitting = (|| -> Result<_, RegionSetTermBuildRejection> {
+                let descriptor = source.descriptor;
+                let Some(young_end) = descriptor.young_len.checked_add(7) else {
+                    return Ok(None);
+                };
+                if young_end > descriptor.young_capacity {
+                    return Ok(None);
+                }
+                for index in descriptor.young_len..young_end {
+                    if source
+                        .start(DirectSpace::Young, index)
+                        .map_err(map_term_build_relocation_rejection)?
+                        != DirectStartShape::Vacant
+                        || !matches!(
+                            source
+                                .word(DirectSpace::Young, index)
+                                .map_err(map_term_build_relocation_rejection)?
+                                .decode_control(),
+                            Ok(ObjectStorageControl::Uninitialized)
+                        )
+                    {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    }
+                }
+                let (_, record_plan, record) = source
+                    .record_pointer(source_lease.slot_index)
+                    .map_err(map_term_build_relocation_rejection)?;
+                if record_plan.kind != DescriptorRecordKind::ResidentBinaryLease {
+                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                }
+                let pointer = destination_direct_pointer(
+                    source.base,
+                    &source.direct,
+                    DirectSpace::Young,
+                    descriptor.young_len,
+                )
+                .map_err(|rejection| map_term_build_relocation_rejection(rejection.into()))?;
+                let exported_root = ExecutionWord::direct(pointer, DirectKind::Boxed)
+                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                let slot = source_lease
+                    .slot_index
+                    .checked_add(1)
+                    .and_then(|slot| u32::try_from(slot).ok())
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                let lease_word = ExecutionWord::external(ExternalKind::Boxed, slot, 0)
+                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                let mut words = Vec::new();
+                words
+                    .try_reserve_exact(7)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                words.extend([
+                    ObjectStorageWord::header(header.kind(), 6)
+                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                    ObjectStorageWord::from_raw(BINARY_WINDOW_ACTIVE_WRITABLE),
+                    ObjectStorageWord::from_raw(window.bit_len),
+                    ObjectStorageWord::from_raw(0),
+                    ObjectStorageWord::from_raw(source_epoch),
+                    ObjectStorageWord::execution(lease_word),
+                    ObjectStorageWord::from_raw(source_lease.slot_generation.get()),
+                ]);
+                Ok(Some((
+                    descriptor,
+                    young_end,
+                    words,
+                    record.cast::<ResidentBinaryLeaseDescriptor>(),
+                    pointer,
+                    exported_root,
+                )))
+            })();
+            let fitting = match fitting {
+                Ok(fitting) => fitting,
+                Err(rejection) => {
+                    return Err(reject(
+                        existing_roots,
+                        tail,
+                        RegionSetWritableAppendRejection::Build(rejection),
+                    ));
+                }
+            };
+            if let Some((descriptor, young_end, words, record, pointer, exported_root)) = fitting {
+                let alias = PreparedActiveWritableAlias {
+                    direct_offset: 0,
+                    source_root_ordinal,
+                    source_slot_index: source_lease.slot_index,
+                    source_slot_generation: source_lease.slot_generation,
+                    source_epoch,
+                    result_epoch,
+                    result_bit_len,
+                    kind: if result_bit_len.is_multiple_of(8) {
+                        ObjectKind::Binary
+                    } else {
+                        ObjectKind::BitBinary
+                    },
+                };
+                let starts = [
+                    DirectStartShape::Boxed,
+                    DirectStartShape::Interior,
+                    DirectStartShape::Interior,
+                    DirectStartShape::Interior,
+                    DirectStartShape::Interior,
+                    DirectStartShape::Interior,
+                    DirectStartShape::Interior,
+                ];
+                let prepared_tail = PreparedTermBuildTail {
+                    base: source.base,
+                    allocation: source.allocation,
+                    direct: source.direct,
+                    descriptor,
+                    young_end,
+                    cold_end: descriptor.cold_len,
+                    words,
+                    starts: &starts,
+                    records: Vec::new(),
+                };
+                drop(source);
+                self.commit_prepared_term_tail(prepared_tail);
+                let copied_bits = Self::commit_active_writable_alias(
+                    record,
+                    pointer,
+                    alias,
+                    &tail,
+                    prepared_growth,
+                );
+                return Ok(RegionSetWritableAppendCommit {
+                    rewritten_existing_roots: None,
+                    exported_root,
+                    copied_bits,
+                    replacement_young_binary_words,
+                    replacement_old_binary_words,
+                    retirement_incident: false,
+                });
+            }
+        }
         let direct_starts = vec![
             DirectStartShape::Boxed,
             DirectStartShape::Interior,
@@ -24125,14 +24314,12 @@ impl RegionSetOwner {
         } = prepared;
         let active_writable_alias = active_writable_alias
             .expect("an active writable append prepares exactly one result window");
-        let result_header = ObjectStorageWord::header(active_writable_alias.kind, 6)
-            .expect("the fixed active writable window header remains representable");
         let retirement_incident = self.commit_stopped_replacement(
             &mut candidate,
             retirement,
             "an active writable alias publishes one replacement owner",
         );
-        let (mut record, result_pointer) = {
+        let (record, result_pointer) = {
             let source = LiveB5Source::open(self)
                 .expect("a published active writable replacement remains valid");
             let (_, record_plan, record) = source
@@ -24157,39 +24344,13 @@ impl RegionSetOwner {
                 .expect("the active writable result start remains addressable");
             (record.cast::<ResidentBinaryLeaseDescriptor>(), pointer)
         };
-        let descriptor = unsafe { record.as_mut() };
-        assert!(descriptor.admits_writer_epoch(source_epoch));
-        assert!(
-            prepared_growth.is_some() || descriptor.owner.active_writable_is_uniquely_owned(),
-            "the old RegionSet retires before an in-place append begins"
+        let copied_bits = Self::commit_active_writable_alias(
+            record,
+            result_pointer,
+            active_writable_alias,
+            &tail,
+            prepared_growth,
         );
-        let copied_bits = descriptor
-            .owner
-            .append_active_writable(&tail.bytes, tail_bits, prepared_growth)
-            .expect("all fallible append storage was prepared before publication");
-        descriptor.writable_epoch = result_epoch;
-        descriptor.writable_active = true;
-        descriptor
-            .validate()
-            .expect("the committed active writable descriptor remains coherent");
-        // SAFETY: `commit_stopped_replacement` retired the only prior owner,
-        // the process remains stopped throughout this purpose transaction,
-        // and the prepared result is one initialized seven-word window. The
-        // append above is infallible because every allocation was prepared
-        // before retirement. Rewriting these scalar fields is likewise
-        // infallible and makes only the new result window current; relocated
-        // source aliases deliberately retain their old epoch and extent.
-        unsafe {
-            result_pointer.as_ptr().write(result_header);
-            result_pointer
-                .as_ptr()
-                .add(2)
-                .write(ObjectStorageWord::from_raw(result_bit_len));
-            result_pointer
-                .as_ptr()
-                .add(4)
-                .write(ObjectStorageWord::from_raw(result_epoch));
-        }
         {
             let source = LiveB5Source::open(self)
                 .expect("the completed active writable append remains valid");
@@ -81931,7 +82092,8 @@ mod tests {
         );
         fitting_owner.close();
 
-        let (mut growth_owner, growth_active, _) = active_writable_fixture(&domain, 65, &bytes, 520);
+        let (mut growth_owner, growth_active, _) =
+            active_writable_fixture(&domain, 65, &bytes, 520);
         let growth_roots = Box::new([growth_active]);
         arm_active_writable_allocation_fault();
         let failure = growth_owner

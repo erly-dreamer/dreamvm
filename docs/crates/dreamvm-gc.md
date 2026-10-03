@@ -188,9 +188,11 @@ reinvoking native code.
 Writable binary settlement is another purpose-bounded use of that sole scope.
 The GC facade admits the complete running inventory before preparing an active
 append or fresh writer. Preparation returns the exact source and reserved tail
-on every precommit rejection. Installation rewrites every root, publishes the
-unpublished writer into the holder, and reports any retirement incident after
-the owner swap; such an incident is terminal and can never retry phase one.
+on every precommit rejection. A fitting current-writer append preserves the
+owner and root coordinates, preparing its new window and backing growth before
+mutation. The moving fallback rewrites every root. Installation publishes the
+unpublished writer into the holder and reports any retirement incident after
+an owner swap; such an incident is terminal and can never retry phase one.
 Tail finish accepts only that current descriptor epoch and is allocation-free.
 It writes the previously unreachable suffix before descriptor and destination
 publication, so a later put failure cannot expose partial tail bytes.
