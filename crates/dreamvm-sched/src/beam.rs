@@ -2119,6 +2119,12 @@ impl Scheduler {
             drive_ledger: crate::drive_ledger::DriveLedger::default(),
             _identity_runtime_owner: identity_runtime_owner,
         };
+        // Observe the actual one-home queue before a pool replaces this view
+        // with its complete sibling set.
+        sched.install_run_queue_observer(vec![(
+            sched.resident_run_queue_observer(),
+            sched.async_bif_vm_state(),
+        )]);
         sched.register_socket_delivery_waker();
 
         sched.register_selected_trace_session_retirement_waker();

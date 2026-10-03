@@ -658,6 +658,10 @@ pub enum SelectedStatisticsQuery {
     WallClock,
     /// Completed schedule-out reductions with an independent baseline.
     Reductions,
+    /// Completed reductions plus the exact caller's current slot work.
+    ExactReductions,
+    /// Queued processes in the normal scheduler lanes, excluding executing work.
+    RunQueue,
     /// Completed collections and reclaimed process-heap words.
     GarbageCollection,
     /// Port-driver and classic socket byte totals.

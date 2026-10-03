@@ -381,7 +381,9 @@ fn bif_system_info_selected<'call>(
 /// `statistics(io)` returns `{{input, BytesIn}, {output, BytesOut}}`.
 /// `statistics(wall_clock)` and `statistics(reductions)` return
 /// `{Total, SinceLastCall}` from independent VM-wide baselines. Reductions
-/// include work folded at completed scheduling boundaries.
+/// include work folded at completed scheduling boundaries. Exact reductions
+/// also include the caller's current slot work, with an independent baseline.
+/// `statistics(run_queue)` observes queued normal-scheduler work.
 /// The current VM's existing accounting owners supply both observations.
 /// Terminal, file, and modern socket NIF traffic bypasses port accounting,
 /// matching OTP 29's `io.c` and `erl_bif_info.c::statistics_1`.
@@ -408,11 +410,11 @@ fn bif_statistics_selected<'call>(
             "io" => Query::Io,
             "wall_clock" => Query::WallClock,
             "reductions" => Query::Reductions,
+            "exact_reductions" => Query::ExactReductions,
+            "run_queue" => Query::RunQueue,
             // These valid queries still require their selected owner joins.
             "runtime"
-            | "exact_reductions"
             | "context_switches"
-            | "run_queue"
             | "run_queue_lengths"
             | "run_queue_lengths_all"
             | "active_tasks"

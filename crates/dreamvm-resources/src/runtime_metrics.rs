@@ -14,6 +14,13 @@ struct LastCalls {
     exact_reductions: u64,
 }
 
+#[derive(Clone, Copy)]
+enum Observation {
+    WallClock,
+    Reductions,
+    ExactReductions(u64),
+}
+
 /// VM-lifetime runtime statistics.
 #[derive(Debug)]
 pub struct RuntimeMetrics {
@@ -68,17 +75,32 @@ impl RuntimeMetrics {
         prepare: impl FnMut((u64, u64)) -> Result<C, E>,
         install: impl FnOnce(C) -> Result<T, E>,
     ) -> Result<T, E> {
-        self.observe(false, prepare, install)
+        self.observe(Observation::Reductions, prepare, install)
     }
 
     /// `{Total, SinceLastCall}` for the exact counter. `in_flight` is the
     /// caller's work in its current, not-yet-folded slot.
     pub fn exact_reductions(&self, in_flight: u64) -> (u64, u64) {
-        let total = self.reductions_total().saturating_add(in_flight);
-        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        let delta = total.saturating_sub(last.exact_reductions);
-        last.exact_reductions = total;
-        (total, delta)
+        self.observe_exact_reductions(in_flight, Ok::<_, std::convert::Infallible>, Ok)
+            .unwrap_or_else(|never| match never {})
+    }
+
+    /// Prepare exact reductions before committing the independent baseline.
+    ///
+    /// `in_flight` is the exact caller's work not yet folded at schedule-out.
+    /// Preparation follows [`Self::observe_reductions`]; only successful
+    /// synchronous result installation changes the baseline.
+    ///
+    /// # Errors
+    ///
+    /// Returns a preparation or installation error without changing the baseline.
+    pub fn observe_exact_reductions<C, T, E>(
+        &self,
+        in_flight: u64,
+        prepare: impl FnMut((u64, u64)) -> Result<C, E>,
+        install: impl FnOnce(C) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.observe(Observation::ExactReductions(in_flight), prepare, install)
     }
 
     /// `{Total, SinceLastCall}` milliseconds since this VM was created.
@@ -101,33 +123,36 @@ impl RuntimeMetrics {
         prepare: impl FnMut((u64, u64)) -> Result<C, E>,
         install: impl FnOnce(C) -> Result<T, E>,
     ) -> Result<T, E> {
-        self.observe(true, prepare, install)
+        self.observe(Observation::WallClock, prepare, install)
     }
 
     fn observe<C, T, E>(
         &self,
-        wall_clock: bool,
+        observation: Observation,
         mut prepare: impl FnMut((u64, u64)) -> Result<C, E>,
         install: impl FnOnce(C) -> Result<T, E>,
     ) -> Result<T, E> {
         loop {
             let (baseline, total) = {
                 let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-                if wall_clock {
-                    (
+                match observation {
+                    Observation::WallClock => (
                         last.wall_clock_ms,
                         self.started_at.elapsed().as_millis() as u64,
-                    )
-                } else {
-                    (last.reductions, self.reductions_total())
+                    ),
+                    Observation::Reductions => (last.reductions, self.reductions_total()),
+                    Observation::ExactReductions(in_flight) => (
+                        last.exact_reductions,
+                        self.reductions_total().saturating_add(in_flight),
+                    ),
                 }
             };
             let prepared = prepare((total, total.saturating_sub(baseline)))?;
             let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-            let current = if wall_clock {
-                &mut last.wall_clock_ms
-            } else {
-                &mut last.reductions
+            let current = match observation {
+                Observation::WallClock => &mut last.wall_clock_ms,
+                Observation::Reductions => &mut last.reductions,
+                Observation::ExactReductions(_) => &mut last.exact_reductions,
             };
             if *current != baseline {
                 // Destroy the abandoned preparation outside the owner lock.

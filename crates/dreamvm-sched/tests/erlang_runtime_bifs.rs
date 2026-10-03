@@ -3845,3 +3845,34 @@ fn multi_scheduler_process_limit_counts_every_table() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Exact reductions include the caller's current slot; normal run queues exclude it.
+#[test]
+fn exact_reductions_and_run_queue_read_current_vm_owners() {
+    let Some(erlc) = erlc_path() else {
+        return;
+    };
+    let dir = unique_tmpdir("selected-statistics-owners");
+    compile(
+        &erlc,
+        &dir,
+        "selected_statistics_owners",
+        "-module(selected_statistics_owners).\n-export([run/0]).\n\
+         run() -> {Before, _} = erlang:statistics(exact_reductions),\n\
+                  {After, Delta} = erlang:statistics(exact_reductions),\n\
+                  {After >= Before, Delta >= 0, erlang:statistics(run_queue)}.\n",
+    );
+    let value = drive_caller(&dir, "selected_statistics_owners");
+    let Term::Tuple(fields) = &value else {
+        panic!("statistics owner tuple: {value:?}");
+    };
+    assert_eq!(fields.len(), 3);
+    assert_eq!(fields[0], atom("true"));
+    assert_eq!(fields[1], atom("true"));
+    assert_eq!(
+        term_to_i64(&fields[2]),
+        Some(0),
+        "executing caller is outside its queue"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

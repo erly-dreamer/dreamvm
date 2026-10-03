@@ -33813,6 +33813,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         use dreamvm_process::process_bif::SelectedStatisticsQuery as Query;
         let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
+        // Match the exact slot fold without publishing its reductions twice.
+        let in_flight =
+            (<dreamvm_interp::LatencyPolicy as dreamvm_interp::SchedulingPolicy>::SLOT_BUDGET
+                as i64
+                - i64::from(task.interp.fcalls))
+            .max(0) as u64;
+        let queued = if matches!(query, Query::RunQueue) {
+            let snapshot = vm.run_queue_snapshot().ok_or(Failure::Dispatch)?;
+            Some(
+                snapshot
+                    .iter()
+                    .fold(0_u64, |total, (length, _)| total.saturating_add(*length)),
+            )
+        } else {
+            None
+        };
         // Heap replacement can retire resources, so prepare outside the
         // metrics lock. A concurrent baseline change rebuilds this fixed
         // scalar result, without replaying the native call or its effect.
@@ -33824,13 +33840,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                 }
                 let result = match query {
-                    Query::WallClock | Query::Reductions => {
+                    Query::WallClock | Query::Reductions | Query::ExactReductions => {
                         let (total, delta) =
                             observation.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                         let total = builder.unsigned_integer(total)?;
                         let delta = builder.unsigned_integer(delta)?;
                         builder.tuple(&[total, delta])?
                     }
+                    Query::RunQueue => builder.unsigned_integer(
+                        queued.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?,
                     Query::GarbageCollection => {
                         let (collections, words) = vm.gc_accounting.totals();
                         let collections = builder.unsigned_integer(collections)?;
@@ -33882,7 +33901,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Query::Reductions => vm
                 .runtime_metrics
                 .observe_reductions(|value| prepare(Some(value)), install),
-            Query::GarbageCollection | Query::Io => install(prepare(None)?),
+            Query::ExactReductions => vm.runtime_metrics.observe_exact_reductions(
+                in_flight,
+                |value| prepare(Some(value)),
+                install,
+            ),
+            Query::RunQueue | Query::GarbageCollection | Query::Io => install(prepare(None)?),
         }?;
         Ok(RunningSelectedProcessBifSettlement::Continue)
     }

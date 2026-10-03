@@ -1728,6 +1728,12 @@ on both retry and completion. Arbitrary native callback work is not reported
 as BEAM reductions because it has no reduction safepoints and claiming a
 precise equivalence would be false.
 
+Selected exact reductions add the current caller's unfolded slot work to the
+VM total and commit their independent baseline only after result publication.
+Normal run-queue queries observe the actual owned queue, excluding executing
+work. A standalone scheduler installs that same observer before a scheduler
+set replaces it with the complete sibling view.
+
 NIF initialization retains its exact request while making deterministic
 progress. Start, resume, and document installation keep their move-only
 carriers in separate call frames under the same complete root inventory.
