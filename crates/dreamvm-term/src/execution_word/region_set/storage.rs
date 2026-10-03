@@ -31661,6 +31661,120 @@ impl RegionSetOwner {
         Ok(need)
     }
 
+    /// Compare a fitting Flat insertion candidate without publishing its key.
+    ///
+    /// An unsupported comparison prepares the ordinary source-free key-root
+    /// need. Only a charged scalar result escapes the immutable owner loan.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the scoped point comparison retains exact source and incoming root roles with its current operation capability and work budget"
+    )]
+    #[doc(hidden)]
+    pub fn prepare_map_update_flat_key_order(
+        &self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        source_role: usize,
+        pair: usize,
+        incoming_role: usize,
+        roots: PreparedMapUpdateResidentRootSet<'_>,
+        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
+        work_budget: usize,
+    ) -> Result<PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticFailure>
+    {
+        let mut work_charged = 0;
+        let result = (|| {
+            let plan = PreparedMapUpdateCandidateSemanticRejection::Plan;
+            let semantic = PreparedMapUpdateCandidateSemanticRejection::Semantic;
+            let source_word = roots
+                .word(source_role)
+                .ok_or_else(|| plan(PreparedMapUpdateSemanticPlanRejection::RoleMismatch))?;
+            let pair_count = self
+                .map_update_flat_pair_count(lease, source_word)
+                .map_err(plan)?;
+            if pair >= pair_count || !workspace.is_clear() {
+                return Err(plan(PreparedMapUpdateSemanticPlanRejection::Candidate));
+            }
+            if work_budget == 0 {
+                return Err(semantic(
+                    PreparedLexicalSemanticWorkspaceRejection::EmptyWorkBudget,
+                ));
+            }
+            let incoming = roots
+                .word(incoming_role)
+                .ok_or_else(|| plan(PreparedMapUpdateSemanticPlanRejection::RoleMismatch))?;
+            let identity = self
+                .root_scan_identity(lease)
+                .map_err(|error| plan(PreparedMapUpdateSemanticPlanRejection::TermDomain(error)))?;
+            self.shallow_validate_root_word(&identity, incoming)
+                .map_err(|_| plan(PreparedMapUpdateSemanticPlanRejection::RoleMismatch))?;
+            let qualified = self
+                .lexical_root_scan_identity(capability.vm())
+                .map_err(|error| {
+                    semantic(PreparedLexicalSemanticWorkspaceRejection::TermDomain(error))
+                })?;
+            if !identity.same_publication(&qualified) {
+                return Err(semantic(
+                    PreparedLexicalSemanticWorkspaceRejection::PublicationChanged,
+                ));
+            }
+            if work_budget > 1
+                && matches!(incoming.decode(),
+                Ok(DecodedExecutionWord::Direct(reference)) if reference.kind() == DirectKind::Boxed)
+            {
+                let source = LiveB5Source::open_region_set_detach(self)
+                    .map_err(|_| plan(PreparedMapUpdateSemanticPlanRejection::SourceChanged))?;
+                let live = LiveRegionSemanticSource::from_open_source(self, &source, source_word)
+                    .map_err(|error| semantic(map_lexical_semantic_rejection(error)))?;
+                let SemanticValue::Object(LiveSemanticObject::Resident(map)) = live
+                    .root_value()
+                    .map_err(|error| semantic(map_lexical_semantic_rejection(error)))?
+                else {
+                    return Err(plan(PreparedMapUpdateSemanticPlanRejection::MapRoot));
+                };
+                let candidate = live
+                    .resident_field_word(map, pair)
+                    .map_err(|error| semantic(map_lexical_semantic_rejection(error)))?;
+                if let Some(order) = compare_flat_point_immediate_tuple_order(
+                    self,
+                    &source,
+                    incoming,
+                    candidate,
+                    work_budget - 1,
+                    &mut work_charged,
+                )
+                .map_err(|error| semantic(map_lexical_semantic_rejection(error)))?
+                {
+                    return Ok(PreparedMapUpdateCandidateSemanticProgress::ReadyOrder {
+                        work_charged,
+                        order,
+                    });
+                }
+            }
+            let need = self
+                .prepare_map_update_flat_key_root_need(
+                    lease,
+                    update_generation,
+                    source_role,
+                    source_word,
+                    pair,
+                    workspace,
+                )
+                .map_err(plan)?;
+            Ok(
+                PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
+                    work_charged,
+                    need,
+                },
+            )
+        })();
+        result.map_err(|rejection| PreparedMapUpdateCandidateSemanticFailure {
+            rejection,
+            work_charged,
+        })
+    }
+
     /// Count the exact overlay-first collision route for one current source.
     #[doc(hidden)]
     pub fn map_update_candidate_count(

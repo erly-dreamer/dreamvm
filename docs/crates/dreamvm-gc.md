@@ -2,6 +2,12 @@
 
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
+Flat insertion preparation forwards the current root roles, activated
+capability and work budget into one immutable comparison loan. A decided
+tuple order needs no candidate root; an unsupported comparison returns the
+ordinary FlatEntry admission with its attempted work charge. Promotion keeps
+its mandatory key-root admission.
+
 ADR 0049 selects the C1 heap authority. Every `ProcessHeap` owns one B5
 `RegionSetOwner`; stopped collection consumes complete `ExecutionWord` root
 inventories. The arena and snapshot collectors are deleted. Attachment remains

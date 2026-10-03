@@ -29275,29 +29275,42 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?
             .resident_candidate_root
             .is_none();
-        if needs_root {
-            let need = {
-                let holder = self
-                    .resident_map_update
-                    .as_mut()
-                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
-                let current_role = holder.current_result_category_ordinal()?;
-                terms
-                    .prepare_map_update_flat_key_root_need(
-                        lease,
-                        request.generation.get(),
-                        current_role,
-                        current,
-                        candidate,
-                        &mut holder.candidate_semantics,
-                    )
-                    .map_err(map_map_update_semantic_plan_failure)?
-            };
-            let admission = self.prepare_map_update_semantic_root_admission(request, need)?;
-            return Ok(MapUpdateSettlementAction::NeedResidentSemanticRoot { admission });
-        }
-
-        let progress = {
+        let progress = if needs_root {
+            let holder = self
+                .resident_map_update
+                .as_mut()
+                .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+            let current_role = holder.current_result_category_ordinal()?;
+            let (key_role, _, _) = holder.selected_point_roles(selection)?;
+            let roots =
+                PreparedMapUpdateResidentRootSet::new(&holder.roots, &holder.semantic_roots);
+            let capability = holder
+                .owner
+                .activated_module()
+                .lexical_semantic_capability();
+            let progress = terms.prepare_map_update_flat_key_order(
+                lease,
+                request.generation.get(),
+                current_role,
+                candidate,
+                key_role,
+                roots,
+                &capability,
+                &mut holder.candidate_semantics,
+                work_budget,
+            );
+            progress.map_err(|failure| {
+                charge_lexical_semantic_work(&mut self.fcalls, failure.work_charged);
+                match failure.rejection {
+                    dreamvm_term::PreparedMapUpdateCandidateSemanticRejection::Plan(rejection) => {
+                        map_map_update_semantic_plan_failure(rejection)
+                    }
+                    dreamvm_term::PreparedMapUpdateCandidateSemanticRejection::Semantic(_) => {
+                        MapUpdateSettlementFailure::InvalidInstruction
+                    }
+                }
+            })?
+        } else {
             let holder = self
                 .resident_map_update
                 .as_mut()
@@ -29315,26 +29328,27 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .owner
                 .activated_module()
                 .lexical_semantic_capability();
-            terms.start_or_resume_map_update_semantic_pair(
-                lease,
-                request.generation.get(),
-                &mut holder.candidate_semantics,
-                roots,
-                &capability,
-                PreparedLexicalSemanticPurpose::FlatMapKeyOrder,
-                PreparedLexicalSemanticOperandRef::Resident(incoming),
-                Some(key_role),
-                None,
-                PreparedLexicalSemanticOperandRef::Resident(candidate_word),
-                Some(candidate_role),
-                None,
-                work_budget,
-            )
+            terms
+                .start_or_resume_map_update_semantic_pair(
+                    lease,
+                    request.generation.get(),
+                    &mut holder.candidate_semantics,
+                    roots,
+                    &capability,
+                    PreparedLexicalSemanticPurpose::FlatMapKeyOrder,
+                    PreparedLexicalSemanticOperandRef::Resident(incoming),
+                    Some(key_role),
+                    None,
+                    PreparedLexicalSemanticOperandRef::Resident(candidate_word),
+                    Some(candidate_role),
+                    None,
+                    work_budget,
+                )
+                .map_err(|failure| {
+                    charge_lexical_semantic_work(&mut self.fcalls, failure.work_charged);
+                    MapUpdateSettlementFailure::InvalidInstruction
+                })?
         };
-        let progress = progress.map_err(|failure| {
-            charge_lexical_semantic_work(&mut self.fcalls, failure.work_charged);
-            MapUpdateSettlementFailure::InvalidInstruction
-        })?;
         match progress {
             PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
                 charge_lexical_semantic_work(&mut self.fcalls, work_charged);

@@ -2297,6 +2297,40 @@ impl ProcessTermScope<'_> {
         )
     }
 
+    /// Compare a scoped Flat insertion candidate or prepare its ordinary root.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the point-order loan keeps exact source/key roles, operation capability, and charged work"
+    )]
+    #[doc(hidden)]
+    pub fn prepare_map_update_flat_key_order(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        source_role: usize,
+        pair: usize,
+        incoming_role: usize,
+        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        self.heap.region_set.prepare_map_update_flat_key_order(
+            lease,
+            update_generation,
+            source_role,
+            pair,
+            incoming_role,
+            roots,
+            capability,
+            workspace,
+            work_budget,
+        )
+    }
+
     /// Count one exact overlay-first candidate route under this owner.
     #[doc(hidden)]
     pub fn map_update_candidate_count(

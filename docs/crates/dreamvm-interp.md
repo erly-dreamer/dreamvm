@@ -2,6 +2,12 @@
 
 Layer: 7 (`crates/xtask/src/main.rs::layer_map`)
 
+Flat point insertion consumes one qualified scoped ordering result before
+requesting a candidate key root when the immediate tuple comparison fits its
+work budget. Both scoped and rooted results use the same insertion transition.
+Unsupported candidates retain the ordinary key-root request and root inventory;
+no child word or reader survives the service boundary.
+
 Selected record materialization qualifies its exact execution owner, IP and
 destination before lending register inputs as local pins. The same request
 and allocation-free destination credit settle both fitting append and moving
