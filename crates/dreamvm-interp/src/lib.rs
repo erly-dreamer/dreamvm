@@ -62191,7 +62191,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         .atom(*index)
                                         .ok_or(InterpError::ForeignActivatedOperand)?;
                                     source
-                                        .atom_name_is(atom.as_str())
+                                        .atom_name_is(atom.atom().as_str())
                                         .map_err(|_| InterpError::MalformedLexicalOperand)?
                                 }
                                 ModuleValue::Image(_) => return Ok(None),
