@@ -434,6 +434,10 @@ fn assert_badmap(ex: &(ExceptionSpec, Option<Term>), expected: &Term) {
     );
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "the test observes the exact owned offending value inline"
+)]
 fn call_with_exception_value(
     function: &str,
     args: &[Term],

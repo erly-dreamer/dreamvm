@@ -339,6 +339,10 @@ fn dispatch_with_exception_value(
 }
 
 /// Preserve the selected exception's qualified offending value after the loan ends.
+#[allow(
+    clippy::result_large_err,
+    reason = "the test observes the exact owned offending value inline"
+)]
 pub fn call_with_exception_value(
     table: &dreamvm_bif_erlang::BifTable,
     module: &str,
