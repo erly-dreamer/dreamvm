@@ -199,6 +199,22 @@ fn take_message(sched: &mut Scheduler, pid: &DreamPid) -> Option<dreamvm_term::O
     }
 }
 
+fn take_events(sched: &mut Scheduler, pid: &DreamPid) -> Vec<erly_etf::Term> {
+    let mut events = Vec::new();
+    for _ in 0..20_000 {
+        match sched.test_take_mailbox_message(pid) {
+            Ok(Some(message)) => events
+                .push(dreamvm_etf::owned_to_etf(message).expect("project selected mailbox event")),
+            Ok(None) => return events,
+            Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            )) => {}
+            Err(error) => panic!("selected mailbox event failed: {error:?}"),
+        }
+    }
+    panic!("selected mailbox projection exceeded the existing call drive bound")
+}
+
 fn classify_owned<T: Decode>(source: dreamvm_term::OwnedTerm) -> Delivery<T> {
     use dreamvm_messaging::SelectedDeliveryProgress;
     let mut session = classify::<T>(source, KernelMask::EMPTY);
@@ -296,27 +312,35 @@ fn drive_until_exit(
 
 fn inject_remote_pong(sched: &mut Scheduler, target: &DreamPid, reference: &DreamRef, seq: u32) {
     let reference = reference.clone();
-    let producer = spawn_fiber(sched, FiberFuture::from_body(build("remote-reply-input"), move |_| {
-        TrapCompletion::Resume(dreamvm_error::resume::return_build(move |builder| {
-            let tag = builder.reference(reference)?;
-            let seq = builder.small(i64::from(seq))?;
-            let pong = builder.tuple(&[seq])?;
-            let reply = builder.tuple(&[tag, pong])?;
-            builder.select_result(reply)
-        }))
-    }).expect("allocate real reply producer"));
-    let (reason, payload) = drive_until_exit(sched, &producer, 20_000)
-        .expect("the selected reply producer completes");
+    let producer = spawn_fiber(
+        sched,
+        FiberFuture::from_body(build("remote-reply-input"), move |_| {
+            TrapCompletion::Resume(dreamvm_error::resume::return_build(move |builder| {
+                let tag = builder.reference(reference)?;
+                let seq = builder.small(i64::from(seq))?;
+                let pong = builder.tuple(&[seq])?;
+                let reply = builder.tuple(&[tag, pong])?;
+                builder.select_result(reply)
+            }))
+        })
+        .expect("allocate real reply producer"),
+    );
+    let (reason, payload) =
+        drive_until_exit(sched, &producer, 20_000).expect("the selected reply producer completes");
     assert!(matches!(reason, SchedulerExitReason::Normal));
-    sched.dist_inbox_sender().push(dreamvm_resources::DistEvent::Send {
-        to: target.clone(),
-        message: dreamvm_resources::OwnedMessageEnvelope::new(
-            payload,
-            dreamvm_resources::StagedToken::Reset,
-            false,
-            dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("undefined")),
-        ),
-    });
+    sched
+        .dist_inbox_sender()
+        .push(dreamvm_resources::DistEvent::Send {
+            to: target.clone(),
+            message: dreamvm_resources::OwnedMessageEnvelope::new(
+                payload,
+                dreamvm_resources::StagedToken::Reset,
+                false,
+                dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known(
+                    "undefined",
+                )),
+            ),
+        });
 }
 
 fn claim_remote_calls(
@@ -731,29 +755,22 @@ fn fiber_send_and_self_pid_effect_verbs() {
         "self_pid + send both succeeded"
     );
 
-    // The collector received the fiber's send.
-    let got = sched
-        .test_with_resident(&collector, |p| p.inbox.peek_all().first().cloned())
-        .flatten()
-        .expect("the collector received the fiber's send");
-    assert!(
-        matches!(got.view(), ReprView::Int(42)),
-        "fib.send delivered the message; got {got:?}"
+    let got = take_message(&mut sched, &collector).expect("the collector receives the send");
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(got).unwrap(),
+        erly_etf::Term::SmallInteger(42)
     );
-
-    let trace_events = sched
-        .test_with_resident(&tracer, |process| process.inbox.peek_all())
-        .expect("tracer exists");
+    let trace_events = take_events(&mut sched, &tracer);
+    let expected = erly_etf::Term::Tuple(vec![
+        erly_etf::Term::Atom(erly_symbols::Atom::known("trace")),
+        erly_etf::Term::Pid(fiber_pid.to_erly()),
+        erly_etf::Term::Atom(erly_symbols::Atom::known("send")),
+        erly_etf::Term::SmallInteger(42),
+        erly_etf::Term::Pid(collector.to_erly()),
+    ]);
     assert!(
-        trace_events.iter().any(|event| {
-            matches!(event.view(), ReprView::Tuple(fields)
-                if fields.len() == 5
-                    && matches!(fields[1].view(), ReprView::Pid(pid) if pid == &fiber_pid)
-                    && matches!(fields[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "send")
-                    && matches!(fields[3].view(), ReprView::Int(42))
-                    && matches!(fields[4].view(), ReprView::Pid(pid) if pid == &collector))
-        }),
-        "the traced fiber send must emit the ordinary sender-side event; got {trace_events:?}"
+        trace_events.contains(&expected),
+        "the ordinary sender event is exact: {trace_events:?}"
     );
 }
 
@@ -794,26 +811,24 @@ fn fiber_registered_send_routes_to_the_observed_pid_and_traces_the_name() {
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the registered send resumes its fiber");
     assert!(matches!(reason, SchedulerExitReason::Normal));
-    let message = sched
-        .test_with_resident(&collector, |process| {
-            process.inbox.peek_all().first().cloned()
-        })
-        .flatten()
-        .expect("the observed registered process receives the message");
-    assert!(matches!(message.view(), ReprView::Int(43)));
-
-    let trace_events = sched
-        .test_with_resident(&tracer, |process| process.inbox.peek_all())
-        .expect("tracer exists");
-    assert!(trace_events.iter().any(|event| {
-        matches!(event.view(), ReprView::Tuple(fields)
-            if fields.len() == 5
-                && matches!(fields[1].view(), ReprView::Pid(pid) if pid == &fiber_pid)
-                && matches!(fields[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "send")
-                && matches!(fields[3].view(), ReprView::Int(43))
-                && matches!(fields[4].view(), ReprView::Atom(atom)
-                    if atom.atom().as_str() == name.as_str()))
-    }));
+    let message =
+        take_message(&mut sched, &collector).expect("the registered collector receives the send");
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(message).unwrap(),
+        erly_etf::Term::SmallInteger(43)
+    );
+    let trace_events = take_events(&mut sched, &tracer);
+    let expected = erly_etf::Term::Tuple(vec![
+        erly_etf::Term::Atom(erly_symbols::Atom::known("trace")),
+        erly_etf::Term::Pid(fiber_pid.to_erly()),
+        erly_etf::Term::Atom(erly_symbols::Atom::known("send")),
+        erly_etf::Term::SmallInteger(43),
+        erly_etf::Term::Atom(name),
+    ]);
+    assert!(
+        trace_events.contains(&expected),
+        "the registered destination stays in the trace: {trace_events:?}"
+    );
 }
 
 #[test]
@@ -1883,12 +1898,14 @@ fn fiber_remote_registered_call_matches_name_target_down() {
         }
     };
     let _request = sched.dist_outbox().take_sends();
-    sched.dist_inbox_sender().push(dreamvm_resources::DistEvent::MonitorPExit {
-        recipient: dreamvm_resources::DistMonitorRecipient::Process(fiber_pid.clone()),
-        ref_: monitor.ref_.clone(),
-        from: dreamvm_resources::DistMonitorObject::Name(service.as_str().to_owned()),
-        reason: dreamvm_resources::SelectedEtfExitReason::Noconnection,
-    });
+    sched
+        .dist_inbox_sender()
+        .push(dreamvm_resources::DistEvent::MonitorPExit {
+            recipient: dreamvm_resources::DistMonitorRecipient::Process(fiber_pid.clone()),
+            ref_: monitor.ref_.clone(),
+            from: dreamvm_resources::DistMonitorObject::Name(service.as_str().to_owned()),
+            reason: dreamvm_resources::SelectedEtfExitReason::Noconnection,
+        });
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the name-target DOWN must resume the fiber");
