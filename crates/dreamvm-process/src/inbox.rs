@@ -12713,6 +12713,58 @@ impl Inbox {
             .sum()
     }
 
+    pub(crate) fn prepare_selected_exit_trace_change_count(&self) -> usize {
+        self.signal_iter()
+            .filter(|signal| matches!(signal, Signal::SelectedTraceChange { .. }))
+            .count()
+    }
+
+    pub(crate) fn commit_selected_exit_trace_changes(
+        &mut self,
+        expected: usize,
+        retired: &mut Vec<crate::SelectedTraceChangeRequest>,
+    ) {
+        let initial = retired.len();
+        assert!(
+            retired.capacity().saturating_sub(initial) >= expected,
+            "trace-change retirement capacity is prepared before exit"
+        );
+        let mut index = 0;
+        while index < self.entries.len() {
+            if !matches!(
+                &self.entries[index],
+                InboxEntry::Signal(signal)
+                    if matches!(&**signal, Signal::SelectedTraceChange { .. })
+            ) {
+                index += 1;
+                continue;
+            }
+            let InboxEntry::Signal(signal) =
+                self.entries.remove(index).expect("trace-change exit index")
+            else {
+                unreachable!("trace-change preflight selected one signal");
+            };
+            let Signal::SelectedTraceChange { request } = *signal else {
+                unreachable!("trace-change preflight selected its exact request");
+            };
+            retired.push(request);
+            self.signal_count -= 1;
+            if index < self.save_ptr {
+                self.save_ptr -= 1;
+            }
+        }
+        assert_eq!(
+            retired.len() - initial,
+            expected,
+            "trace-change exit census remains exact"
+        );
+        self.signal_floor = self
+            .entries
+            .iter()
+            .position(|entry| matches!(entry, InboxEntry::Signal(_)))
+            .unwrap_or(self.entries.len());
+    }
+
     /// Count queued ordered introspection requests before owner exit mutates
     /// state. Each request already retains one default-`undefined` caller reply.
     pub(crate) fn prepare_selected_exit_introspect_count(&self) -> usize {

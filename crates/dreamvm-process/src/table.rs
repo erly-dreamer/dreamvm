@@ -4317,6 +4317,7 @@ struct SelectedOwnerExitSnapshot {
     queued_reply_order: Vec<crate::inbox::SelectedQueuedExitReplyOrder>,
     queued_process_liveness_count: usize,
     queued_introspect_count: usize,
+    queued_trace_change_count: usize,
     pending_introspect_count: usize,
     pending_system_gc_count: usize,
     pending_system_code_check_count: usize,
@@ -4604,6 +4605,7 @@ pub struct PreparedSelectedOwnerExit {
     pending_internal_system_code_check_failures: Vec<PendingInternalSystemCodeCheck>,
     introspect_failures: Vec<PreparedResidentSignalDelivery>,
     introspect_retirements: Vec<crate::inbox::RetiredSelectedIntrospectRequest>,
+    trace_change_retirements: Vec<crate::SelectedTraceChangeRequest>,
     exit_traces: Vec<SelectedPreparedExitTrace>,
     lifecycle: Option<PreparedSelectedOwnerExitLifecycle>,
 }
@@ -4616,6 +4618,7 @@ struct PreparedSelectedOwnerExitLifecycle {
     queued_process_liveness_count: usize,
     pending_internal_system_code_check_count: usize,
     queued_introspect_count: usize,
+    queued_trace_change_count: usize,
     pending_introspect_count: usize,
     pending_system_gc_count: usize,
     pending_system_code_check_count: usize,
@@ -5011,6 +5014,8 @@ pub fn prepare_selected_owner_exit<DetachError>(
             let queued_reply_order = process.prepare_selected_exit_reply_order()?;
             let queued_process_liveness_count =
                 process.prepare_selected_exit_process_liveness_count();
+            let queued_trace_change_count =
+                process.inbox.prepare_selected_exit_trace_change_count();
             let (queued_introspect_count, pending_introspect_count) =
                 process.prepare_selected_exit_introspect_counts();
             let pending_system_gc_count = process
@@ -5160,6 +5165,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 queued_reply_order,
                 queued_process_liveness_count,
                 queued_introspect_count,
+                queued_trace_change_count,
                 pending_introspect_count,
                 pending_system_gc_count,
                 pending_system_code_check_count,
@@ -5182,6 +5188,10 @@ pub fn prepare_selected_owner_exit<DetachError>(
         .queued_introspect_count
         .checked_add(snapshot.pending_introspect_count)
         .ok_or(SelectedOwnerExitPrepareError::Storage)?;
+    let mut trace_change_retirements = Vec::new();
+    trace_change_retirements
+        .try_reserve_exact(snapshot.queued_trace_change_count)
+        .map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
     let mut introspect_retirements = Vec::new();
     introspect_retirements
         .try_reserve_exact(introspect_retirement_count)
@@ -6038,6 +6048,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
             .pending_internal_system_code_check_failures,
         introspect_failures: detached.introspect_failures,
         introspect_retirements,
+        trace_change_retirements,
         exit_traces: detached.exit_traces,
         lifecycle: Some(PreparedSelectedOwnerExitLifecycle {
             status_reason,
@@ -6046,6 +6057,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
             queued_system_tasks: snapshot.queued_system_tasks,
             queued_process_liveness_count: snapshot.queued_process_liveness_count,
             queued_introspect_count: snapshot.queued_introspect_count,
+            queued_trace_change_count: snapshot.queued_trace_change_count,
             pending_introspect_count: snapshot.pending_introspect_count,
             pending_system_gc_count: snapshot.pending_system_gc_count,
             pending_system_code_check_count: snapshot.pending_system_code_check_count,
@@ -6078,6 +6090,7 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
         pending_internal_system_code_check_failures,
         introspect_failures,
         introspect_retirements,
+        trace_change_retirements,
         lifecycle: lifecycle_slot,
         ..
     } = prepared;
@@ -6108,6 +6121,10 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
                 lifecycle.pending_internal_system_code_check_count,
                 process_liveness_failures,
                 pending_internal_system_code_check_failures,
+            );
+            process.inbox.commit_selected_exit_trace_changes(
+                lifecycle.queued_trace_change_count,
+                trace_change_retirements,
             );
             process.commit_selected_exit_introspect(
                 lifecycle.queued_introspect_count,
@@ -6206,6 +6223,26 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
             &mut first,
         );
     }
+    for retired in trace_change_retirements.drain(..) {
+        let crate::SelectedTraceChangeRequest {
+            request,
+            session,
+            ack,
+        } = retired;
+        let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop((request, session));
+        }));
+        let outcome = if retired.is_ok() {
+            dreamvm_error::SelectedTraceChangeOutcome::TargetGone
+        } else {
+            dreamvm_error::SelectedTraceChangeOutcome::Retired
+        };
+        retain_first_selected_incident(retired, &mut first);
+        retain_first_selected_incident(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ack.complete(outcome))),
+            &mut first,
+        );
+    }
     for retired in introspect_retirements.drain(..) {
         let (reply, source_drop) = retired.into_parts();
         introspect_failures.push(reply);
@@ -6284,9 +6321,14 @@ pub fn commit_selected_owner_exit(
         pending_internal_system_code_check_failures,
         introspect_failures,
         introspect_retirements,
+        trace_change_retirements,
         exit_traces,
         lifecycle: _,
     } = prepared;
+    assert!(
+        trace_change_retirements.is_empty(),
+        "committed exit retires every trace-change transfer before publication"
+    );
     assert!(
         introspect_retirements.is_empty(),
         "committed owner exit retires every introspection source before publication"

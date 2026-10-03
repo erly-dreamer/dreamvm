@@ -30,6 +30,10 @@ retirement. Module tracer state remains an immutable owned role. Completion
 holds no resident word and wakes only after releasing its plain container lock;
 target settlement must release the registry guard and owner lease before
 retiring the transfer holder.
+Queued target death withdraws the exact trace-change requests into preallocated
+retirement storage during the resident visit. After that visit ends, contained
+source and session retirement precedes the `TargetGone` acknowledgement. A
+hostile retirement reports `Retired` and retains the first cleanup incident.
 
 ## Purpose
 
