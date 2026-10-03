@@ -168,6 +168,11 @@ mod resident_ops;
 mod resident_owner;
 pub mod signal_queue;
 mod signals;
+mod selected_trace_change;
+#[doc(hidden)]
+pub use selected_trace_change::{
+    SelectedTraceChangeAck, SelectedTraceChangeRequest, SelectedTraceChangeWait,
+};
 mod table;
 
 pub use alias_registry::{AliasRegistry, AliasTarget, CompletionSender, SharedAliasRegistry};

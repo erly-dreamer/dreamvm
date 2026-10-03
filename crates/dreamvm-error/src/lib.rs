@@ -2853,6 +2853,33 @@ pub struct YieldingTrace4Request {
     pub destination: Option<YieldingTraceDestination>,
 }
 
+/// Scalar answer from the target owner of one selected trace change.
+///
+/// An applied answer is emitted only after the session membership and the
+/// live process event gate commit together. Other answers describe a refusal
+/// before either effect, so the caller can preserve its exact terminal rules.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectedTraceChangeOutcome {
+    /// The target owner committed the change; `changed` serves match actions.
+    Applied {
+        /// Whether the session association changed during this transaction.
+        changed: bool,
+    },
+    /// The target no longer has a live process owner.
+    TargetGone,
+    /// The validated request conflicts with an existing live association.
+    Badarg,
+    /// The retained session was explicitly destroyed before publication.
+    MissingSession,
+    /// The match-action provider generation no longer matches its request.
+    StaleGeneration,
+    /// Destination admission refused storage before any effect.
+    Allocation,
+    /// The admitted request was canceled or its producer retired unserved.
+    Retired,
+}
+
 /// Terminal installed by the scheduler's selected trace settlement.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

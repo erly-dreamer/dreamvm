@@ -23,6 +23,14 @@ removed. There is no term ownership selector. Upper scheduler publication
 still has to join the same exact process
 term scope and complete root inventory before the C1 cut is accepted.
 
+Selected trace-change transfer uses the existing yielding request and canonical
+session handle. Its unique acknowledgement distinguishes applied changes,
+target death, semantic refusal, stale generation, storage refusal, and unserved
+retirement. Module tracer state remains an immutable owned role. Completion
+holds no resident word and wakes only after releasing its plain container lock;
+target settlement must release the registry guard and owner lease before
+retiring the transfer holder.
+
 ## Purpose
 
 `dreamvm-process` owns DREAM's process lifecycle state and the operations that
