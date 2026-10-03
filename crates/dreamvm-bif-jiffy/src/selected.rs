@@ -1086,11 +1086,59 @@ impl DecodeContinuation {
         }))
     }
 
+    // Jiffy reports a malformed literal at its first byte, including an
+    // incomplete literal at EOF. Serde reports the byte where recognition
+    // fails, so recover only this fixed-size token from that exact location.
+    fn literal_fault_position(bytes: &[u8], error: &serde_json::Error) -> Option<usize> {
+        let message = error.to_string();
+        if !message.starts_with("expected ident")
+            && !message.starts_with("EOF while parsing a value")
+        {
+            return None;
+        }
+        let mut line = 1;
+        let mut line_start = 0;
+        for (index, byte) in bytes.iter().enumerate() {
+            if line == error.line() {
+                break;
+            }
+            if *byte == b'\n' {
+                line += 1;
+                line_start = index + 1;
+            }
+        }
+        let consumed = line_start.checked_add(error.column())?.min(bytes.len());
+        let fault = if error.is_eof() {
+            consumed
+        } else {
+            consumed.checked_sub(1)?
+        };
+        for start in (fault.saturating_sub(4)..fault).rev() {
+            let expected: &[u8] = match bytes[start] {
+                b't' => b"true",
+                b'f' => b"false",
+                b'n' => b"null",
+                _ => continue,
+            };
+            let prefix = &bytes[start..fault];
+            if prefix.len() < expected.len()
+                && expected.starts_with(prefix)
+                && (error.is_eof() || bytes.get(fault) != expected.get(prefix.len()))
+            {
+                return Some(start + 1);
+            }
+        }
+        None
+    }
+
     fn parse(&mut self) -> Result<(), (usize, &'static str)> {
         let mut stream = serde_json::Deserializer::from_slice(&self.bytes).into_iter::<HostJson>();
         let value = match stream.next() {
             Some(Ok(value)) => value,
             Some(Err(error)) => {
+                if let Some(position) = Self::literal_fault_position(&self.bytes, &error) {
+                    return Err((position, "invalid_literal"));
+                }
                 let kind = if error.is_eof() {
                     "truncated_json"
                 } else if error.to_string().contains("string") {
@@ -1842,6 +1890,25 @@ mod tests {
         assert_eq!(pairs[1].0, b"a");
         assert!(matches!(pairs[0].1, HostJson::Number(ref value) if value == "1"));
         assert!(matches!(pairs[1].1, HostJson::Number(ref value) if value == "2"));
+
+        // These token-start positions are pinned by the jiffy 2.0.1 oracle.
+        for (bytes, position) in [
+            (b"tru".as_slice(), 1),
+            (b"falze".as_slice(), 1),
+            (b"nulx".as_slice(), 1),
+            (b"[ tru ]".as_slice(), 3),
+            (br#"{"a":[1,tru]}"#.as_slice(), 9),
+        ] {
+            let error = serde_json::Deserializer::from_slice(bytes)
+                .into_iter::<HostJson>()
+                .next()
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(
+                DecodeContinuation::literal_fault_position(bytes, &error),
+                Some(position)
+            );
+        }
     }
 
     #[test]
