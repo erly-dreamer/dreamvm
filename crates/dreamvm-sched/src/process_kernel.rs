@@ -44949,11 +44949,14 @@ impl ProcessKernel {
     }
 
     /// Observe one owned mailbox message through the existing resident transaction.
+    /// A stopped BEAM owner may already have scanned past unmatched messages;
+    /// the test observation starts at the mailbox head before the native take.
     #[cfg(all(feature = "beam", any(test, feature = "test-observability")))]
     pub(crate) fn test_take_mailbox_message(
         &mut self,
         pid: &DreamPid,
     ) -> Result<Option<OwnedTerm>, SelectedFileDeviceMailboxTakeFailure> {
+        self.with_resident_mut(pid, |process| process.inbox.reset_save());
         FileDeviceServiceContext {
             state: &mut self.state,
             residents: &mut self.residents,

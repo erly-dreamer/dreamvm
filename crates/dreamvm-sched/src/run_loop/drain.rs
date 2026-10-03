@@ -11813,6 +11813,23 @@ impl Scheduler {
                     }
                     _ => {}
                 }
+                let work = self
+                    .kernel
+                    .with_resident(pid, |process| {
+                        let waits = process
+                            .rare_opt()
+                            .and_then(|rare| rare.pending_purge_scan.as_ref())
+                            .map_or(0, |scan| scan.replies.len());
+                        let entries = process
+                            .inbox
+                            .message_len()
+                            .saturating_add(process.inbox.signal_len());
+                        waits.saturating_mul(entries.saturating_add(1))
+                    })
+                    .unwrap_or(0);
+                // Match work includes misses, not only completed fences. The
+                // parked caller owns this conservative scalar extent charge.
+                self.charge_parked_system_reductions(pid, u32::try_from(work).unwrap_or(u32::MAX));
                 self.kernel.with_resident_mut(pid, |process| {
                     process.complete_retained_hard_load_liveness_replies();
                 });
