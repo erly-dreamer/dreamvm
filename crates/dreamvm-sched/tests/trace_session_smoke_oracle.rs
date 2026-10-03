@@ -59,6 +59,18 @@ use erly_etf::Term;
 // Harness (same shape as dbg_trace_smoke_oracle.rs)
 // ---------------------------------------------------------------------------
 
+fn exception_failure(pid: dreamvm_term::Pid, error: dreamvm_interp::InterpError) -> ! {
+    if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error {
+        let (class, flags, reason, stacktrace) = exception.into_parts();
+        panic!(
+            "trace-session process {pid:?} raised class={class:?} flags={flags:?} reason={:?} stacktrace={:?}",
+            dreamvm_etf::owned_to_etf(reason).expect("project actual exception reason"),
+            dreamvm_etf::owned_to_etf(stacktrace).expect("project actual exception stacktrace"),
+        );
+    }
+    panic!("trace-session process {pid:?} faulted: {error:?}");
+}
+
 /// Load `trace_session_smoke.beam`, run `run/0`, and return its `{Traced, Flags,
 /// Destroyed, Msgs}` 4-tuple.
 fn run_session_smoke() -> Term {
@@ -113,10 +125,10 @@ fn run_entry(entry_fn: &str) -> Term {
                 panic!("trace_session_smoke entry exited abnormally: {reason:?}");
             }
             RunResult::Exception(pid, err) if pid == entry => {
-                panic!("trace_session_smoke entry raised: {err:?}");
+                exception_failure(pid, err);
             }
             RunResult::Exception(pid, err) => {
-                panic!("trace-session peer {pid:?} raised: {err:?}");
+                exception_failure(pid, err);
             }
             RunResult::NodeTerminated(reason) => {
                 panic!(
