@@ -9,7 +9,7 @@
 use std::{path::Path, process::Command};
 
 use dreamvm::Vm;
-use dreamvm_term::Term;
+use erly_etf::Term;
 use dreamvm_test_toolchain::OtpInstallation;
 
 #[path = "support/selected_value.rs"]
@@ -44,7 +44,7 @@ fn otp_result(erl: &Path, fixture_dir: &Path) -> Term {
     );
     let stdout = String::from_utf8(output.stdout).expect("OTP oracle stdout is UTF-8");
     let hex = stdout.lines().last().expect("OTP oracle emitted ETF hex");
-    dreamvm_etf::binary_to_term(&decode_hex(hex)).expect("decode OTP rand oracle ETF")
+    erly_etf::decode_with_prefix(&decode_hex(hex)).expect("decode OTP rand oracle ETF")
 }
 
 #[test]
@@ -64,7 +64,7 @@ fn public_rand_max_handler_semantics_match_pinned_otp() {
 
     assert_eq!(
         selected_value::into_etf(actual),
-        dreamvm_etf::dream_to_etf(&expected).expect("OTP result projects to ETF"),
+        expected,
         "max-based rand algorithms must match OTP's exact refill, normal, and state semantics"
     );
 }
