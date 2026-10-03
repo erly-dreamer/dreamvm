@@ -33858,6 +33858,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         Query::DirtyCpuSchedulersOnline => {
                             vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed) as u64
                         }
+                        Query::DirtyIoSchedulers => u64::try_from(
+                            dreamvm_resources::runtime_metrics::DIRTY_IO_SCHEDULERS,
+                        )
+                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                         _ => unreachable!("VM scalar query"),
                     };
                     builder.unsigned_integer(value)?
@@ -33902,7 +33906,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .max(0) as u64;
         let queued = if matches!(
             query,
-            Query::RunQueue | Query::RunQueueLengths { .. } | Query::TotalRunQueueLengths { .. }
+            Query::RunQueue | Query::RunQueues | Query::RunQueueLengths { .. } | Query::TotalRunQueueLengths { .. }
         ) {
             let snapshot = vm.run_queue_snapshot().ok_or(Failure::Dispatch)?;
             let active = matches!(
@@ -33912,7 +33916,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             );
             let include_io = matches!(
                 query,
-                Query::RunQueueLengths { all: true, .. }
+                Query::RunQueues | Query::RunQueueLengths { all: true, .. }
                     | Query::TotalRunQueueLengths { all: true, .. }
             );
             let dirty = vm.runtime_metrics.dirty_work_snapshot();
@@ -34034,7 +34038,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .fold(0_u64, |sum, value| sum.saturating_add(*value));
                         builder.unsigned_integer(total)?
                     }
-                    Query::RunQueueLengths { .. } => {
+                    Query::RunQueues | Query::RunQueueLengths { .. } => {
                         let lengths = queued
                             .as_ref()
                             .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
@@ -34045,11 +34049,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         for length in lengths {
                             fields.push(builder.unsigned_integer(*length)?);
                         }
-                        let mut list = builder.nil()?;
-                        for field in fields.into_iter().rev() {
-                            list = builder.cons(field, list)?;
+                        if matches!(query, Query::RunQueues) {
+                            builder.tuple(&fields)?
+                        } else {
+                            let mut list = builder.nil()?;
+                            for field in fields.into_iter().rev() {
+                                list = builder.cons(field, list)?;
+                            }
+                            list
                         }
-                        list
                     }
                     Query::SchedulerWallTime { .. } => {
                         if let Some(rows) = &wall_times {
@@ -34155,6 +34163,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .runtime_metrics
                 .observe_runtime(|value| prepare(Some(value)), install),
             Query::RunQueue
+            | Query::RunQueues
             | Query::RunQueueLengths { .. }
             | Query::TotalRunQueueLengths { .. }
             | Query::SchedulerWallTime { .. }
@@ -38950,7 +38959,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
             });
         }
-        if let Some((generation, schedule)) =
+        let seat_admission = if let Some(deferred) = task
+            .interp
+            .take_resident_rustler_call_deferred_seat(&call)?
+        {
+            Some(deferred)
+        } else if let Some((generation, schedule)) =
             task.interp.resident_rustler_call_dirty_admission(&call)?
         {
             let vm = self
@@ -38961,7 +38975,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 vm.runtime_metrics.prepare_dirty_seats(
                     vm.dirty_cpu_schedulers.load(Ordering::Relaxed),
                     vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed),
-                    10,
+                    dreamvm_resources::runtime_metrics::DIRTY_IO_SCHEDULERS,
                 )
             };
             let accounting = dreamvm_resources::blocking_pool::current()
@@ -38999,10 +39013,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     unreachable!("only dirty callbacks request seats")
                 }
             };
-            let mut work = vm
+            let work = vm
                 .runtime_metrics
                 .admit_dirty_work(kind)
                 .with_admission(admission);
+            Some((generation, work))
+        } else {
+            None
+        };
+        if let Some((generation, mut work)) = seat_admission {
             if work.try_acquire_seat() {
                 task.interp
                     .retain_resident_rustler_call_seat(&call, generation, Ok(work))?;
@@ -39047,8 +39066,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .expect("an active native call has its blocking owner"),
                     admission,
                     dreamvm_resources::cancel::CancelToken::never(),
-                    move |_cancel| {
-                        dirty_work.start();
+                    move |_cancel, admission| {
+                        dirty_work = dirty_work.with_admission(admission);
+                        if !dirty_work.try_start() {
+                            return dreamvm_interp::ResidentRustlerCallCompletion::WorkerEntrySeatDeferred { invocation, work: dirty_work };
+                        }
                         let _caught_dispatch = dreamvm_resources::CaughtDispatch::new();
                         let outcome =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -39068,7 +39090,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 )
                             }))
                             .unwrap_or(dreamvm_bif_traits::NifCallOutcome::Panicked);
-                        dreamvm_interp::ResidentRustlerCallCompletion {
+                        dreamvm_interp::ResidentRustlerCallCompletion::Callback {
                             invocation,
                             outcome,
                         }

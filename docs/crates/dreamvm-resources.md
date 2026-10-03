@@ -531,7 +531,11 @@ Independent or recreated VMs receive independent instances:
   transfers that exact credit under accounting-Arc qualification without a
   second reservation. The existing Rustler holder retains detached arguments
   during the wait. Cancellation drops the queued admission and credit without
-  occupying a worker. Actual callback entry starts the seat clock; completion
+  occupying a worker. Worker entry rechecks the online limit under the seat
+  owner lock. An offline reservation returns a typed deferred invocation with
+  the same bounded credit for asynchronous reacquisition, without invoking the
+  callback or charging active time. Actual callback entry starts the seat clock;
+  completion
   or unwind releases the seat exactly once. Idle seats retain their stable
   identity and elapsed wall epoch. Generic blocking-pool work is not classified
   as dirty native work;

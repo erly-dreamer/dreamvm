@@ -201,10 +201,16 @@ where
     T: Send + 'static,
     OP: FnOnce(CancelToken) -> T + Send + 'static,
 {
-    submit_blocking_inner(accounting, None, cancel, op)
+    submit_blocking_inner(accounting, None, cancel, move |cancel, admission| {
+        let _admission = admission;
+        op(cancel)
+    })
 }
 
 /// Submit work with the exact bounded credit reserved before an asynchronous wait.
+///
+/// The callback receives that move-only credit so a deferred invocation can
+/// retain it while awaiting another execution seat.
 ///
 /// # Errors
 ///
@@ -222,13 +228,23 @@ pub fn submit_pre_admitted_blocking_with<T, OP>(
 ) -> Result<BlockingTask<T>, BlockingSubmitError>
 where
     T: Send + 'static,
-    OP: FnOnce(CancelToken) -> T + Send + 'static,
+    OP: FnOnce(CancelToken, crate::blocking_pool::BlockingAdmission) -> T + Send + 'static,
 {
     assert!(
         admission.belongs_to(&accounting),
         "blocking credit belongs to its VM owner"
     );
-    submit_blocking_inner(Some(accounting), Some(admission), cancel, op)
+    submit_blocking_inner(
+        Some(accounting),
+        Some(admission),
+        cancel,
+        move |cancel, admission| {
+            op(
+                cancel,
+                admission.expect("pre-admitted work retains its exact credit"),
+            )
+        },
+    )
 }
 
 fn submit_blocking_inner<T, OP>(
@@ -239,7 +255,7 @@ fn submit_blocking_inner<T, OP>(
 ) -> Result<BlockingTask<T>, BlockingSubmitError>
 where
     T: Send + 'static,
-    OP: FnOnce(CancelToken) -> T + Send + 'static,
+    OP: FnOnce(CancelToken, Option<crate::blocking_pool::BlockingAdmission>) -> T + Send + 'static,
 {
     let wake = socket_delivery::waker();
     let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
@@ -254,13 +270,12 @@ where
             let worker_wake = wake.clone();
             let worker_cancel = cancel.clone();
             let work = move || {
-                let _admission = admission;
                 if worker_cancel.is_cancelled() {
                     worker_wake.wake();
                     return;
                 }
                 crate::blocking_pool::run_tracked(accounting.as_deref(), move || {
-                    let result = op(worker_cancel);
+                    let result = op(worker_cancel, Some(admission));
                     store_and_wake(&store, &worker_wake, result)
                 })
             };
@@ -272,8 +287,7 @@ where
             let op_cancel = cancel.clone();
             let task =
                 crate::blocking_pool::spawn_fallback(accounting.as_deref(), cancel, move || {
-                    let _admission = admission;
-                    let result = op(op_cancel);
+                    let result = op(op_cancel, admission);
                     store_and_wake(&store, &worker_wake, result)
                 })
                 .map_err(|error| match error {

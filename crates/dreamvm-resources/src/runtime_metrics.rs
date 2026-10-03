@@ -173,6 +173,11 @@ pub enum DirtyWorkKind {
     Io,
 }
 
+/// Configured logical dirty-IO seats, matching the pinned OTP default.
+///
+/// DREAM does not currently expose a dirty-IO composition override.
+pub const DIRTY_IO_SCHEDULERS: usize = 10;
+
 /// Queued and executing native work for one declared dirty kind.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -223,12 +228,15 @@ pub struct DirtyWorkScope {
 }
 
 impl DirtyWorkScope {
-    /// Transfer this admitted call from its queue to actual worker execution.
+    /// Enter actual worker execution only while the reserved seat is online.
+    ///
+    /// An offline reservation is released and returns `false`, retaining the
+    /// queued call and its bounded credit for asynchronous reacquisition.
     ///
     /// # Panics
     ///
     /// Panics if invoked twice or the executing count overflows.
-    pub fn start(&mut self) {
+    pub fn try_start(&mut self) -> bool {
         assert!(!self.executing, "one admitted dirty call starts once");
         let mut counts = self
             .metrics
@@ -238,6 +246,18 @@ impl DirtyWorkScope {
         let seat = self
             .seat
             .expect("a dirty callback owns an execution seat before submission");
+        if self.index == 0 && seat >= counts.cpu_online {
+            assert!(
+                counts.seats[self.index][seat].occupied
+                    && counts.seats[self.index][seat].running.is_none(),
+                "only an unstarted reservation can defer"
+            );
+            counts.seats[self.index][seat].occupied = false;
+            self.seat = None;
+            drop(counts);
+            self.metrics.dirty_notify.notify_waiters();
+            return false;
+        }
         let now = Instant::now();
         assert!(
             counts.seats[self.index][seat].occupied
@@ -257,6 +277,7 @@ impl DirtyWorkScope {
         count.queued = queued;
         count.executing = executing;
         self.executing = true;
+        true
     }
     /// Bind the existing bounded submission credit before waiting for a seat.
     ///
@@ -833,7 +854,7 @@ mod tests {
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut io = queued_vm.admit_dirty_work(super::DirtyWorkKind::Io);
             assert!(io.try_acquire_seat());
-            io.start();
+            assert!(io.try_start());
             let snapshot = queued_vm.dirty_work_snapshot();
             assert_eq!(snapshot[1].queued, 0);
             assert_eq!(snapshot[1].executing, 1);
@@ -844,6 +865,29 @@ mod tests {
         let mut after_unwind = queued_vm.admit_dirty_work(super::DirtyWorkKind::Io);
         assert!(after_unwind.try_acquire_seat());
         drop(after_unwind);
+
+        // A reserved seat is not executing. Shrinking before physical entry
+        // defers it, while an already running callback can finish normally.
+        let transition_vm = Arc::new(RuntimeMetrics::new());
+        transition_vm.prepare_dirty_seats(2, 2, 1).unwrap();
+        let mut running = transition_vm.admit_dirty_work(super::DirtyWorkKind::Cpu);
+        assert!(running.try_acquire_seat());
+        assert!(running.try_start());
+        let mut reserved = transition_vm.admit_dirty_work(super::DirtyWorkKind::Cpu);
+        assert!(reserved.try_acquire_seat());
+        transition_vm.set_dirty_cpu_online(1);
+        assert!(!reserved.try_start());
+        let deferred_counts = transition_vm.dirty_work_snapshot()[0];
+        assert_eq!((deferred_counts.queued, deferred_counts.executing), (1, 1));
+        assert!(!reserved.try_acquire_seat());
+        transition_vm.set_dirty_cpu_online(2);
+        assert!(reserved.try_acquire_seat());
+        assert!(reserved.try_start());
+        transition_vm.set_dirty_cpu_online(1);
+        drop(reserved);
+        drop(running);
+        let finished_counts = transition_vm.dirty_work_snapshot()[0];
+        assert_eq!((finished_counts.queued, finished_counts.executing), (0, 0));
 
         // Constructed scalar-clock evidence for ownership partitioning. This
         // is not a physical CPU or OTP timing oracle.

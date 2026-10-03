@@ -1321,15 +1321,27 @@ fn erlang_statistics_other_keys_return_without_raising() {
              TRQ = erlang:statistics(total_run_queue_lengths),\n\
              SWT = erlang:statistics(scheduler_wall_time),\n\
              MSA = erlang:statistics(microstate_accounting),\n\
+             Queues = erlang:statistics(run_queues),\n\
+             DirtyIo = erlang:system_info(dirty_io_schedulers),\n\
+             Normal = erlang:system_info(schedulers),\n\
              BadKey = (catch erlang:statistics(not_a_valid_statistics_key)),\n\
-             {CS, GC, IO, RQ, TRQ, SWT, MSA, BadKey}.\n",
+             {CS, GC, IO, RQ, TRQ, SWT, MSA, BadKey, Queues, Normal, DirtyIo}.\n",
     );
 
     let value = drive_caller(&dir, "erlang_runtime_stats_other");
     let Term::Tuple(elems) = &value else {
-        panic!("expected 8-tuple, got {value:?}");
+        panic!("expected 11-tuple, got {value:?}");
     };
-    assert_eq!(elems.len(), 8, "expected 8-tuple");
+    assert_eq!(elems.len(), 11, "expected 11-tuple");
+
+    let Term::Tuple(queues) = &elems[8] else {
+        panic!("run_queues must be a tuple, got {:?}", elems[8]);
+    };
+    let normal = term_to_i64(&elems[9]).expect("scheduler count must be integer");
+    assert_eq!(queues.len(), usize::try_from(normal).unwrap() + 2);
+    assert!(queues.iter().all(|queue| term_to_i64(queue).is_some_and(|n| n >= 0)));
+
+    assert_eq!(term_to_i64(&elems[10]), Some(10));
 
     // context_switches: {N, 0}
     match &elems[0] {

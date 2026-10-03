@@ -2679,3 +2679,10 @@ native `system_flag/2` registration refuses a reached wall-time body with its
 typed framework exception; only the internal low-level writer selects the
 wall-time effect. Public enable references and caller death remain owned by
 `kernel_refc`.
+
+The selected `statistics(run_queues)` observer returns the queued normal-home
+depths followed by dirty CPU and IO depths as a tuple. It uses the same owner
+snapshot as the queue-length list observers, without counting executing work.
+The separate string-key branch in pinned OTP `erl_bif_info.c::statistics_1`
+selects this tuple. `system_info(dirty_io_schedulers)` reports the canonical
+configured IO seat count even before lazy worker admission.

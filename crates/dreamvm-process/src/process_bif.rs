@@ -458,6 +458,8 @@ pub enum SelectedSystemInfoVmQuery {
     DirtyCpuSchedulers,
     /// Currently online dirty CPU compatibility count.
     DirtyCpuSchedulersOnline,
+    /// Configured dirty IO execution seats, including seats not yet started.
+    DirtyIoSchedulers,
     /// Ordered global garbage collection defaults.
     GarbageCollection,
     /// Default major collection interval.
@@ -667,6 +669,8 @@ pub enum SelectedStatisticsQuery {
     ContextSwitches,
     /// Queued normal and dirty CPU work, excluding executing work.
     RunQueue,
+    /// Queued work per normal home followed by the dirty CPU and IO queues.
+    RunQueues,
     /// Normal and dirty CPU queue lengths, optionally including dirty IO.
     RunQueueLengths { active: bool, all: bool },
     /// Sum the selected queue families, optionally including executing calls.

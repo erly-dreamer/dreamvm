@@ -41,6 +41,10 @@ pub(super) enum ResidentRustlerCallStage {
         arguments: Vec<std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>>,
         work: dreamvm_resources::runtime_metrics::DirtyWorkScope,
     },
+    DirtySeatDeferred {
+        arguments: Vec<std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>>,
+        work: dreamvm_resources::runtime_metrics::DirtyWorkScope,
+    },
     CallbackRunning,
     DirtyWaiting {
         receiver: std::sync::mpsc::Receiver<Option<ResidentRustlerCallCompletion>>,
@@ -336,6 +340,34 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         )
     }
 
+    /// Withdraw only an unstarted deferred seat, retaining its original sources.
+    #[doc(hidden)]
+    pub fn take_resident_rustler_call_deferred_seat(
+        &mut self,
+        call: &ResidentProcessBifCall,
+    ) -> Result<
+        Option<(
+            core::num::NonZeroU64,
+            dreamvm_resources::runtime_metrics::DirtyWorkScope,
+        )>,
+        ResidentStatelessBifFailure,
+    > {
+        let holder = self.resident_rustler_call_mut(call)?;
+        if !matches!(
+            holder.stage,
+            ResidentRustlerCallStage::DirtySeatDeferred { .. }
+        ) {
+            return Ok(None);
+        }
+        let ResidentRustlerCallStage::DirtySeatDeferred { arguments, work } =
+            core::mem::replace(&mut holder.stage, ResidentRustlerCallStage::CallbackRunning)
+        else {
+            unreachable!()
+        };
+        holder.stage = ResidentRustlerCallStage::CallbackReady { arguments };
+        Ok(Some((holder.generation, work)))
+    }
+
     /// Retain the exact dirty seat receipt without withdrawing callback sources.
     #[doc(hidden)]
     pub fn retain_resident_rustler_call_seat(
@@ -564,9 +596,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 /// The invocation retains original argument owners alongside their semantic
 /// documents until the caller installs its terminal or retires the receipt.
 #[doc(hidden)]
-pub struct ResidentRustlerCallCompletion {
-    pub invocation: ResidentRustlerCallInvocation,
-    pub outcome: dreamvm_bif_traits::NifCallOutcome,
+pub enum ResidentRustlerCallCompletion {
+    Callback {
+        invocation: ResidentRustlerCallInvocation,
+        outcome: dreamvm_bif_traits::NifCallOutcome,
+    },
+    WorkerEntrySeatDeferred {
+        invocation: ResidentRustlerCallInvocation,
+        work: dreamvm_resources::runtime_metrics::DirtyWorkScope,
+    },
 }
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
@@ -655,7 +693,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .try_recv()
             .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
             .ok_or(ResidentStatelessBifFailure::Dispatch)?;
-        let invocation = completion.invocation;
+        let (invocation, outcome) = match completion {
+            ResidentRustlerCallCompletion::Callback {
+                invocation,
+                outcome,
+            } => (invocation, Ok(outcome)),
+            ResidentRustlerCallCompletion::WorkerEntrySeatDeferred { invocation, work } => {
+                (invocation, Err(work))
+            }
+        };
         if invocation.generation != holder.generation
             || invocation.arguments.len() != holder.selected.arity as usize
             || invocation.argument_sources.len() != holder.selected.arity as usize
@@ -669,10 +715,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
         holder.argument_sources = invocation.argument_sources;
-        holder.stage = ResidentRustlerCallStage::CallbackComplete {
-            arguments: invocation.arguments,
-            outcome: completion.outcome,
-            effects: std::collections::VecDeque::new(),
+        holder.stage = match outcome {
+            Ok(outcome) => ResidentRustlerCallStage::CallbackComplete {
+                arguments: invocation.arguments,
+                outcome,
+                effects: std::collections::VecDeque::new(),
+            },
+            Err(work) => ResidentRustlerCallStage::DirtySeatDeferred {
+                arguments: invocation.arguments,
+                work,
+            },
         };
         self.parked_direct_process_bif_trap
             .as_mut()
@@ -694,6 +746,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         holder.stage,
                         ResidentRustlerCallStage::CallbackComplete { .. }
                             | ResidentRustlerCallStage::DirtySeatReady { .. }
+                            | ResidentRustlerCallStage::DirtySeatDeferred { .. }
                     )
             })
     }
