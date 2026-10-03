@@ -6,29 +6,57 @@
 //!
 use std::collections::HashSet;
 
-#[path = "support/env_bif.rs"]
-mod env_bif;
+use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
-use dreamvm_bif_erlang::BifTable;
-use dreamvm_term::{ReprView, Term};
+fn new_harness() -> Harness {
+    let mut harness = Harness::new();
+    harness
+        .load_fixture("fun_call_test")
+        .expect("load real apply wrapper");
+    harness
+}
 
 fn int(n: i64) -> Term {
-    Term::from(n)
+    if let Ok(n) = u8::try_from(n) {
+        Term::SmallInteger(n)
+    } else if let Ok(n) = i32::try_from(n) {
+        Term::Integer(n)
+    } else {
+        Term::BigInt(n.into())
+    }
 }
-
-fn call(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
-    let bif_ref = table
-        .lookup("erlang", func, args.len() as u32)
-        .unwrap_or_else(|| panic!("erlang:{func}/{} not registered", args.len()));
-    table.dispatch(bif_ref, args).into_sync_result()
+fn call(harness: &Harness, func: &str, args: &[Term]) -> Result<Term, ()> {
+    let result = harness.call(
+        "fun_call_test",
+        "apply_local",
+        &[
+            Term::Export(erly_etf::Export {
+                module: "erlang".parse().expect("module atom"),
+                function: func.parse().expect("function atom"),
+                arity: u8::try_from(args.len()).expect("BIF arity"),
+            }),
+            Term::List {
+                elements: args.to_vec(),
+                tail: Box::new(Term::Nil),
+            },
+        ],
+    );
+    if result.result.is_err() {
+        let (class, _, reason, _) = result.expect_exception().into_parts();
+        assert_eq!(class, dreamvm_error::Class::Error);
+        let reason = dreamvm_etf::owned_to_etf(reason).expect("project reason");
+        assert!(matches!(reason, Term::Atom(atom) if atom.as_str()=="badarg"));
+        Err(())
+    } else {
+        Ok(dreamvm_etf::owned_to_etf(result.expect_ok()).expect("project selected result"))
+    }
 }
-
-fn as_int(t: &Term) -> i64 {
-    match t.view() {
-        ReprView::Int(n) => n,
-        // Some integer results exceed the narrow-Term `i61` immediate range.
-        // The results covered here still fit in i64.
-        ReprView::BigInt(n) => num_traits::ToPrimitive::to_i64(n).expect("timestamp fits i64"),
+fn as_int(term: &Term) -> i64 {
+    match term {
+        Term::SmallInteger(n) => i64::from(*n),
+        Term::Integer(n) => i64::from(*n),
+        Term::BigInt(n) => num_traits::ToPrimitive::to_i64(n).expect("timestamp fits i64"),
         other => panic!("expected integer, got {other:?}"),
     }
 }
@@ -39,25 +67,17 @@ fn as_int(t: &Term) -> i64 {
 
 #[test]
 fn make_ref_values_are_unique() {
-    let mut env = env_bif::EnvBifHarness::new();
+    let harness = new_harness();
     let mut seen = HashSet::new();
     for _ in 0..100_000 {
-        let r = env
-            .call("erlang", "make_ref", 0, &[])
-            .into_sync_result()
-            .expect("make_ref/0 must not error");
-        match r.view() {
-            ReprView::Ref(rf) => {
-                // The full ref identity (all id words) must be distinct. Render
-                // it to a stable string for set membership.
-                let key = format!("{rf:?}");
-                assert!(
-                    seen.insert(key),
-                    "make_ref/0 returned a duplicate ref: {rf:?}"
-                );
-            }
-            other => panic!("make_ref/0 returned a non-ref term: {other:?}"),
-        }
+        let reference = call(&harness, "make_ref", &[]).expect("make_ref/0 must not error");
+        let Term::Reference(reference) = reference else {
+            panic!("make_ref returned non-reference");
+        };
+        assert!(
+            seen.insert(reference),
+            "make_ref returned duplicate identity"
+        );
     }
 }
 
@@ -70,14 +90,14 @@ fn make_ref_values_are_unique() {
 
 /// `{{Y,Mo,D},{H,Mi,S}}` nested tuple, matching OTP's calendar datetime shape.
 fn datetime(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Term {
-    let date = Term::tuple(vec![int(y), int(mo), int(d)]);
-    let time = Term::tuple(vec![int(h), int(mi), int(s)]);
-    Term::tuple(vec![date, time])
+    let date = Term::Tuple(vec![int(y), int(mo), int(d)]);
+    let time = Term::Tuple(vec![int(h), int(mi), int(s)]);
+    Term::Tuple(vec![date, time])
 }
 
 #[test]
 fn universaltime_to_posixtime_rejects_overflowing_day() {
-    let t = BifTable::new();
+    let t = new_harness();
     // OTP: each of these raises error:badarg because the day exceeds the real
     // last day of that month (Feb 31, Feb 30 on a leap year, Apr 31).
     for (y, mo, d) in [(2023, 2, 31), (2024, 2, 30), (2023, 4, 31), (2023, 6, 31)] {
@@ -95,7 +115,7 @@ fn universaltime_to_posixtime_rejects_overflowing_day() {
 
 #[test]
 fn universaltime_to_posixtime_accepts_valid_last_day() {
-    let t = BifTable::new();
+    let t = new_harness();
     // The real last day of each month must still convert.
     let cases: &[(i64, i64, i64, i64)] = &[
         (2023, 1, 31, 1675123200),
@@ -116,7 +136,7 @@ fn universaltime_to_posixtime_accepts_valid_last_day() {
 
 #[test]
 fn universaltime_to_posixtime_rejects_year_below_1600() {
-    let t = BifTable::new();
+    let t = new_harness();
     // OTP `univ_to_seconds`: IN_RANGE(1600, year, INT_MAX-1).
     for y in [0, 1, 1599] {
         let r = call(

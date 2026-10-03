@@ -101,6 +101,8 @@ tracing = { workspace = true }
 [dev-dependencies]
 criterion = { workspace = true }
 dreamvm-etf = { path = "../dreamvm-etf" }
+dreamvm-ir = { path = "../dreamvm-ir" }
+dreamvm-sched = { path = "../dreamvm-sched" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false, features = ["runtime"] }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }

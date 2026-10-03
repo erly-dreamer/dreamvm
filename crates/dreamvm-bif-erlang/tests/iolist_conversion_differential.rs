@@ -21,8 +21,17 @@
 //! tests instead.
 
 use dreamvm_error::Class;
+use dreamvm_test_harness::Harness;
 use erly_etf::{BitBinary, Term};
 use erly_symbols::Atom;
+
+fn new_harness() -> Harness {
+    let mut harness = Harness::new();
+    harness
+        .load_fixture("fun_call_test")
+        .expect("load real apply wrapper");
+    harness
+}
 
 fn int(n: i64) -> Term {
     if let Ok(n) = u8::try_from(n) {
@@ -30,7 +39,7 @@ fn int(n: i64) -> Term {
     } else if let Ok(n) = i32::try_from(n) {
         Term::Integer(n)
     } else {
-        Term::BigInteger(n.into())
+        Term::BigInt(n.into())
     }
 }
 
@@ -73,8 +82,22 @@ fn tuple(elems: Vec<Term>) -> Term {
 
 fn call(function: &str, arity: u32, args: &[Term]) -> Result<Term, Class> {
     assert_eq!(args.len(), arity as usize);
-    let harness = dreamvm_test_harness::Harness::new();
-    let result = harness.call("erlang", function, args);
+    let harness = dreamvm_test_harness::new_harness();
+    let result = harness.call(
+        "fun_call_test",
+        "apply_local",
+        &[
+            Term::Export(erly_etf::Export {
+                module: "erlang".parse().expect("module atom"),
+                function: function.parse().expect("function atom"),
+                arity: u8::try_from(args.len()).expect("BIF arity"),
+            }),
+            Term::List {
+                elements: args.to_vec(),
+                tail: Box::new(Term::Nil),
+            },
+        ],
+    );
     if result.result.is_err() {
         let (class, _, reason, _) = result.expect_exception().into_parts();
         let reason = dreamvm_etf::owned_to_etf(reason).expect("project exception reason");

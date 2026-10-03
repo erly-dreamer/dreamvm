@@ -6,34 +6,49 @@
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-#[path = "support/env_bif.rs"]
-mod env_bif;
-
-use dreamvm_error::NativeOutcome;
-use dreamvm_process::ProcessTable;
-use dreamvm_term::{
-    NodeIdentityReservation, NodeName, OffHeapTerm, ReprView, Term, VmIdentityDomain,
-};
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::lower;
+use dreamvm_process::{ProcessTable, SpawnOpts};
+use dreamvm_sched::{RunResult, Scheduler};
+use dreamvm_term::{NodeIdentityReservation, NodeName, OwnedTerm, VmIdentityDomain};
 use dreamvm_timer::{DeliveryKind, TimerWheel};
+use erly_etf::Term;
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// Extract the node-atom string from a `Repr::Ref` term, panicking otherwise.
-fn ref_node(t: &Term) -> String {
-    match t.view() {
-        ReprView::Ref(r) => r.to_erly().node().as_str().to_string(),
-        other => panic!("expected Repr::Ref, got {other:?}"),
+fn invoke_make_ref(scheduler: &mut Scheduler, bifs: &BifTable) -> OwnedTerm {
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("fun_call_test"))
+        .expect("parse real apply fixture");
+    let module = lower(&repr, bifs).expect("lower apply fixture");
+    let module = scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact fixture owner");
+    let function = scheduler
+        .atom_table()
+        .intern("apply_local")
+        .expect("wrapper atom");
+    let entry = scheduler
+        .prepare_selected_direct_entry(
+            function,
+            &[
+                Term::Export(erly_etf::Export {
+                    module: "erlang".parse().unwrap(),
+                    function: "make_ref".parse().unwrap(),
+                    arity: 0,
+                }),
+                Term::Nil,
+            ],
+        )
+        .expect("prepare selected reference call");
+    let pid = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
+    for _ in 0..256 {
+        match scheduler.run_one() {
+            RunResult::Exited(exited, _, value) if exited == pid => return value,
+            RunResult::Exception(exited, error) if exited == pid => {
+                panic!("make_ref failed: {error:?}")
+            }
+            _ => {}
+        }
     }
-}
-
-/// Invoke `erlang:make_ref/0` through its Env dispatch pole.
-fn invoke_make_ref(domain: VmIdentityDomain) -> Term {
-    match env_bif::call_in_domain(domain, "erlang", "make_ref", 0, &[]) {
-        NativeOutcome::Return(term) => term,
-        other => panic!("make_ref/0 returned unexpected NativeOutcome variant: {other:?}"),
-    }
+    panic!("selected make_ref did not complete");
 }
 
 // ---------------------------------------------------------------------------
@@ -46,7 +61,11 @@ fn invoke_make_ref(domain: VmIdentityDomain) -> Term {
 /// seeds the live node atom.
 #[test]
 fn make_ref_carries_live_node_after_dist_up() {
-    let domain = VmIdentityDomain::new();
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut scheduler = Scheduler::new(AtomTable::default(), bifs.clone());
+    let domain = scheduler.vm_identity_domain().clone();
     let owner = domain
         .begin_distribution_incarnation()
         .expect("begin test node incarnation");
@@ -56,9 +75,14 @@ fn make_ref_carries_live_node_after_dist_up() {
     domain
         .activate_distribution(&owner, &mut reservation)
         .expect("activate test node identity");
-    let term = invoke_make_ref(domain);
+    let term = invoke_make_ref(&mut scheduler, &bifs);
+    let Term::Reference(reference) =
+        dreamvm_etf::owned_to_etf(term).expect("project minted reference")
+    else {
+        panic!("make_ref returned non-reference");
+    };
     assert_eq!(
-        ref_node(&term),
+        reference.node().as_str(),
         "testnode@127.0.0.1",
         "make_ref/0 after dist-up must carry the live node atom"
     );
@@ -71,15 +95,10 @@ fn make_ref_carries_live_node_after_dist_up() {
 /// A timer wheel bound to a non-distributed VM mints `nonode@nohost` refs.
 #[test]
 fn timer_ref_default_node_is_nonode() {
-    let dest = Term::int(0); // placeholder; timer wheel doesn't validate dest type
-    let mut w = TimerWheel::new_in_domain(VmIdentityDomain::new());
-    let r = w.start(
-        0,
-        1000,
-        OffHeapTerm::detach(&dest),
-        OffHeapTerm::detach(&dest),
-        DeliveryKind::Bare,
-    );
+    let domain = VmIdentityDomain::new();
+    let resident = domain.mint_pid(1, 0).expect("resident timer target");
+    let mut w = TimerWheel::new_in_domain(domain);
+    let r = w.start_selected_resident_deadline(1000, resident, DeliveryKind::ReceiveTimeout);
     assert_eq!(
         r.node_atom().as_str(),
         "nonode@nohost",
@@ -100,15 +119,9 @@ fn timer_ref_in_distributed_domain_carries_live_atom() {
     domain
         .activate_distribution(&token, &mut reservation)
         .expect("activate timer test identity");
-    let dest = Term::int(0);
+    let resident = domain.mint_pid(1, 0).expect("resident timer target");
     let mut w = TimerWheel::new_in_domain(domain);
-    let r = w.start(
-        0,
-        1000,
-        OffHeapTerm::detach(&dest),
-        OffHeapTerm::detach(&dest),
-        DeliveryKind::Bare,
-    );
+    let r = w.start_selected_resident_deadline(1000, resident, DeliveryKind::ReceiveTimeout);
     assert_eq!(
         r.node_atom().as_str(),
         "timernode@host",
@@ -130,15 +143,13 @@ fn process_table_domain_seeds_timer_wheel_node() {
     domain
         .activate_distribution(&owner, &mut reservation)
         .expect("activate scheduler test identity");
+    let resident = domain.mint_pid(1, 0).expect("resident timer target");
     let mut table = ProcessTable::new_in_domain(Arc::new(AtomTable::default()), domain);
 
-    let value = Term::int(0);
-    let timer_ref = table.timers_mut().start(
-        0,
-        1_000,
-        OffHeapTerm::detach(&value),
-        OffHeapTerm::detach(&value),
-        DeliveryKind::Bare,
+    let timer_ref = table.timers_mut().start_selected_resident_deadline(
+        1000,
+        resident,
+        DeliveryKind::ReceiveTimeout,
     );
     assert_eq!(
         timer_ref.node_atom().as_str(),

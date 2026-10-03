@@ -11,7 +11,7 @@
 %%   apply_badarity/0     -- erlang:apply/2 with a wrong-arity fun -> error:{badarity, _}.
 -module(fun_call_test).
 -export([make_fun/0, make_fun_env/1, call_local_fun/1,
-         compose/2, apply_local/2, badfun_raises/0,
+         compose/2, apply_local/2, apply_one/3, badfun_raises/0,
          apply_nonfun/0, apply_badarity/0]).
 
 %% make_fun/0
@@ -83,3 +83,7 @@ apply_badarity() ->
     catch
         error:{badarity, _} -> badarity_caught
     end.
+
+%% Keep one opaque selected argument resident across dynamic provider calls.
+apply_one(Module, Function, Value) ->
+    apply(Module, Function, [Value]).

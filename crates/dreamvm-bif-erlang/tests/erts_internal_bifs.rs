@@ -7,13 +7,21 @@ use dreamvm_test_harness::Harness;
 use erly_etf::Term;
 use erly_symbols::Atom;
 
+fn new_harness() -> Harness {
+    let mut harness = Harness::new();
+    harness
+        .load_fixture("fun_call_test")
+        .expect("load real apply wrapper");
+    harness
+}
+
 fn int(n: i64) -> Term {
     if let Ok(n) = u8::try_from(n) {
         Term::SmallInteger(n)
     } else if let Ok(n) = i32::try_from(n) {
         Term::Integer(n)
     } else {
-        Term::BigInteger(n.into())
+        Term::BigInt(n.into())
     }
 }
 fn atom_term(name: &str) -> Term {
@@ -23,7 +31,21 @@ fn binary(bytes: &[u8]) -> Term {
     Term::Binary(bytes.to_vec())
 }
 fn ei_call(harness: &Harness, function: &str, args: &[Term]) -> Result<Term, ()> {
-    let result = harness.call("erts_internal", function, args);
+    let result = harness.call(
+        "fun_call_test",
+        "apply_local",
+        &[
+            Term::Export(erly_etf::Export {
+                module: "erts_internal".parse().expect("module atom"),
+                function: function.parse().expect("function atom"),
+                arity: u8::try_from(args.len()).expect("BIF arity"),
+            }),
+            Term::List {
+                elements: args.to_vec(),
+                tail: Box::new(Term::Nil),
+            },
+        ],
+    );
     if result.result.is_err() {
         let (class, _, reason, _) = result.expect_exception().into_parts();
         assert_eq!(class, dreamvm_error::Class::Error);
@@ -49,7 +71,7 @@ fn ei_call(harness: &Harness, function: &str, args: &[Term]) -> Result<Term, ()>
 /// OTP 29.0.5: `erts_internal:binary_to_integer(<<"42">>, 10) -> 42`.
 #[test]
 fn binary_to_integer_base10_otp_wrapper_shape() {
-    let t = Harness::new();
+    let t = new_harness();
     // Exact call shape the OTP erlang.erl wrapper uses: (Binary, Base)
     let result = ei_call(&t, "binary_to_integer", &[binary(b"42"), int(10)])
         .expect("binary_to_integer base10");
@@ -61,7 +83,7 @@ fn binary_to_integer_base10_otp_wrapper_shape() {
 /// OTP 29.0.5: `erts_internal:binary_to_integer(<<"FF">>, 16) -> 255`.
 #[test]
 fn binary_to_integer_base16_otp_wrapper_shape() {
-    let t = Harness::new();
+    let t = new_harness();
     let result = ei_call(&t, "binary_to_integer", &[binary(b"FF"), int(16)])
         .expect("binary_to_integer base16");
     assert_eq!(result, int(255));
@@ -70,7 +92,7 @@ fn binary_to_integer_base16_otp_wrapper_shape() {
 /// Non-integer binary raises badarg.
 #[test]
 fn binary_to_integer_bad_binary_is_badarg() {
-    let t = Harness::new();
+    let t = new_harness();
     assert!(ei_call(&t, "binary_to_integer", &[binary(b"notanint"), int(10)]).is_err());
 }
 
@@ -86,7 +108,7 @@ fn binary_to_integer_bad_binary_is_badarg() {
 /// OTP 29.0.5: `erts_internal:time_unit() -> 1000000000`.
 #[test]
 fn time_unit_returns_nanosecond_hz() {
-    let t = Harness::new();
+    let t = new_harness();
     let result = ei_call(&t, "time_unit", &[]).expect("time_unit");
     assert_eq!(
         result,
@@ -100,7 +122,7 @@ fn time_unit_returns_nanosecond_hz() {
 /// OTP 29.0.5: `erts_internal:perf_counter_unit() -> 1000000000`.
 #[test]
 fn perf_counter_unit_returns_nanosecond_hz() {
-    let t = Harness::new();
+    let t = new_harness();
     let result = ei_call(&t, "perf_counter_unit", &[]).expect("perf_counter_unit");
     assert_eq!(
         result,
@@ -126,7 +148,7 @@ fn perf_counter_unit_returns_nanosecond_hz() {
 /// `buf_to_intlist` which converts bytes to a list of small integers.
 #[test]
 fn term_to_string_1_returns_charlist() {
-    let t = Harness::new();
+    let t = new_harness();
     // OTP wrapper: init.erl calls term_to_string/2 with explicit limit;
     // term_to_string/1 is the no-limit form.
     let result = ei_call(&t, "term_to_string", &[atom_term("hello")]).expect("term_to_string/1");
@@ -151,7 +173,7 @@ fn term_to_string_1_returns_charlist() {
 /// OTP 29.0.5: `erts_internal:term_to_string(hello, 10) -> "hello"` (fits limit).
 #[test]
 fn term_to_string_2_with_limit_returns_charlist() {
-    let t = Harness::new();
+    let t = new_harness();
     // Exact call shape from init.erl:666: term_to_string(X, 32768)
     let result =
         ei_call(&t, "term_to_string", &[atom_term("hello"), int(32768)]).expect("term_to_string/2");
@@ -166,7 +188,7 @@ fn term_to_string_2_with_limit_returns_charlist() {
 /// OTP 29.0.5: `erts_internal:term_to_string(hello, undefined) -> "hello"`.
 #[test]
 fn term_to_string_2_undefined_limit() {
-    let t = Harness::new();
+    let t = new_harness();
     let result = ei_call(
         &t,
         "term_to_string",
@@ -192,7 +214,7 @@ fn term_to_string_2_undefined_limit() {
 /// OTP 29.0.5: `erts_internal:cmp_term(1, 2) -> -1`.
 #[test]
 fn cmp_term_less_than() {
-    let t = Harness::new();
+    let t = new_harness();
     let result = ei_call(&t, "cmp_term", &[int(1), int(2)]).expect("cmp_term(1,2)");
     match &result {
         Term::Integer(n) => assert!(*n < 0, "cmp_term(1,2) must be negative, got {n}"),
@@ -205,7 +227,7 @@ fn cmp_term_less_than() {
 /// OTP 29.0.5: `erts_internal:cmp_term(2, 1) -> 1`.
 #[test]
 fn cmp_term_greater_than() {
-    let t = Harness::new();
+    let t = new_harness();
     let result = ei_call(&t, "cmp_term", &[int(2), int(1)]).expect("cmp_term(2,1)");
     match &result {
         Term::SmallInteger(n) => assert!(*n > 0, "cmp_term(2,1) must be positive, got {n}"),
@@ -218,7 +240,7 @@ fn cmp_term_greater_than() {
 /// OTP 29.0.5: `erts_internal:cmp_term(1, 1) -> 0`.
 #[test]
 fn cmp_term_equal() {
-    let t = Harness::new();
+    let t = new_harness();
     let result = ei_call(&t, "cmp_term", &[int(1), int(1)]).expect("cmp_term(1,1)");
     assert_eq!(result, int(0), "cmp_term(1,1) must be 0");
 }
@@ -243,7 +265,7 @@ fn cmp_term_equal() {
 /// node).  DREAM matches this exactly.
 #[test]
 fn get_creation_returns_integer_on_non_distributed_node() {
-    let t = Harness::new();
+    let t = new_harness();
     let result = ei_call(&t, "get_creation", &[]).expect("get_creation");
     // Non-distributed node: must be the atom `undefined` (OTP behaviour).
     match &result {

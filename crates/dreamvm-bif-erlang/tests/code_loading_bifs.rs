@@ -7,11 +7,57 @@ use erly_symbols::Atom;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+fn new_harness() -> Harness {
+    let mut harness = Harness::new();
+    harness
+        .load_fixture("fun_call_test")
+        .expect("load real apply wrapper");
+    harness
+}
+fn selected_call(
+    harness: &Harness,
+    function: &str,
+    args: &[Term],
+) -> dreamvm_test_harness::CallResult {
+    harness.call(
+        "fun_call_test",
+        "apply_local",
+        &[
+            Term::Export(erly_etf::Export {
+                module: "erlang".parse().expect("module atom"),
+                function: function.parse().expect("function atom"),
+                arity: u8::try_from(args.len()).expect("BIF arity"),
+            }),
+            Term::List {
+                elements: args.to_vec(),
+                tail: Box::new(Term::Nil),
+            },
+        ],
+    )
+}
+fn selected_owned_unary(
+    harness: &Harness,
+    function: &str,
+    value: dreamvm_term::OwnedTerm,
+) -> dreamvm_test_harness::CallResult {
+    harness.run_scheduled(
+        "fun_call_test",
+        "apply_one",
+        &[
+            dreamvm_term::OwnedTerm::portable_atom(Atom::known("erlang")),
+            dreamvm_term::OwnedTerm::portable_atom(
+                Atom::from_utf8(function.as_bytes()).expect("function atom"),
+            ),
+            value,
+        ],
+    )
+}
+
 fn atom_term(name: &str) -> Term {
     Term::Atom(Atom::from_utf8(name.as_bytes()).expect("valid atom"))
 }
 fn assert_badarg(harness: &Harness, function: &str, args: &[Term]) {
-    let exception = harness.call("erlang", function, args).expect_exception();
+    let exception = selected_call(harness, function, args).expect_exception();
     let (class, _, reason, _) = exception.into_parts();
     assert_eq!(class, dreamvm_error::Class::Error);
     assert_eq!(
@@ -82,7 +128,7 @@ fn prepare_loading_and_has_on_load_are_in_bif_table() {
 #[test]
 fn prepare_loading_badarg_on_non_atom_module() {
     assert_badarg(
-        &Harness::new(),
+        &new_harness(),
         "prepare_loading",
         &[
             Term::SmallInteger(42),
@@ -93,25 +139,24 @@ fn prepare_loading_badarg_on_non_atom_module() {
 #[test]
 fn prepare_loading_badarg_on_non_binary_beam() {
     assert_badarg(
-        &Harness::new(),
+        &new_harness(),
         "prepare_loading",
         &[atom_term("foo"), Term::SmallInteger(42)],
     );
 }
 #[test]
 fn prepare_loading_returns_error_badfile_on_garbage_binary() {
-    Harness::new()
-        .call(
-            "erlang",
-            "prepare_loading",
-            &[atom_term("foo"), Term::Binary(vec![0xde, 0xad, 0xbe, 0xef])],
-        )
-        .expect_value(Term::Tuple(vec![atom_term("error"), atom_term("badfile")]));
+    selected_call(
+        &new_harness(),
+        "prepare_loading",
+        &[atom_term("foo"), Term::Binary(vec![0xde, 0xad, 0xbe, 0xef])],
+    )
+    .expect_value(Term::Tuple(vec![atom_term("error"), atom_term("badfile")]));
 }
 #[test]
 fn has_prepared_code_on_load_badarg_on_non_tuple() {
     assert_badarg(
-        &Harness::new(),
+        &new_harness(),
         "has_prepared_code_on_load",
         &[atom_term("not_a_handle")],
     );
@@ -119,7 +164,7 @@ fn has_prepared_code_on_load_badarg_on_non_tuple() {
 #[test]
 fn has_prepared_code_on_load_badarg_on_a_non_reference() {
     assert_badarg(
-        &Harness::new(),
+        &new_harness(),
         "has_prepared_code_on_load",
         &[Term::Tuple(vec![
             atom_term("$dream_prepared_code"),
@@ -130,11 +175,10 @@ fn has_prepared_code_on_load_badarg_on_a_non_reference() {
 }
 #[test]
 fn has_prepared_code_on_load_badarg_on_an_unknown_reference() {
-    let harness = Harness::new();
-    let reference = harness.call("erlang", "make_ref", &[]).expect_ok();
-    let exception = harness
-        .run_scheduled("erlang", "has_prepared_code_on_load", &[reference])
-        .expect_exception();
+    let harness = new_harness();
+    let reference = selected_call(&harness, "make_ref", &[]).expect_ok();
+    let exception =
+        selected_owned_unary(&harness, "has_prepared_code_on_load", reference).expect_exception();
     let (class, _, reason, _) = exception.into_parts();
     assert_eq!(class, dreamvm_error::Class::Error);
     assert_eq!(
@@ -162,20 +206,18 @@ fn prepare_and_check(name: &str, source: &str, expected_on_load: bool) {
     };
     let dir = unique_tmpdir(name);
     let bytes = compile_to_beam(&erlc, &dir, name, source);
-    let harness = Harness::new();
-    let handle = harness
-        .call(
-            "erlang",
-            "prepare_loading",
-            &[atom_term(name), Term::Binary(bytes)],
-        )
-        .expect_ok();
+    let harness = new_harness();
+    let handle = selected_call(
+        &harness,
+        "prepare_loading",
+        &[atom_term(name), Term::Binary(bytes)],
+    )
+    .expect_ok();
     handle
         .clone()
         .visit_consuming(&mut ReferenceVisitor)
         .unwrap_or_else(|_| panic!("visit prepared reference"));
-    harness
-        .run_scheduled("erlang", "has_prepared_code_on_load", &[handle])
+    selected_owned_unary(&harness, "has_prepared_code_on_load", handle)
         .expect_value(atom_term(if expected_on_load { "true" } else { "false" }));
     let _ = std::fs::remove_dir_all(dir);
 }
