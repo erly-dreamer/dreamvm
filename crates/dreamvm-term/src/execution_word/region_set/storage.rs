@@ -11619,7 +11619,9 @@ pub enum RegionSetBoundedMapProjection {
 impl RegionSetTermRef<'_> {
     fn semantic_source(&self) -> Result<LiveRegionSemanticSource<'_>, PersistentMapRejection> {
         match self.source {
-            Some(source) => LiveRegionSemanticSource::from_open_source(self.owner, source, self.word),
+            Some(source) => {
+                LiveRegionSemanticSource::from_open_source(self.owner, source, self.word)
+            }
             None => LiveRegionSemanticSource::new(self.owner, self.word),
         }
     }
@@ -11823,7 +11825,9 @@ impl RegionSetTermRef<'_> {
         {
             return Ok(class);
         }
-        let source = self.semantic_source().map_err(map_live_semantic_rejection)?;
+        let source = self
+            .semantic_source()
+            .map_err(map_live_semantic_rejection)?;
         super::super::persistent_map_store::lexical_term_class(&source)
             .map_err(map_live_semantic_rejection)
     }
@@ -13187,10 +13191,9 @@ impl RegionSetTermRef<'_> {
         &self,
         other: &ActivatedModuleLiteralTermRef<'_>,
     ) -> Result<core::cmp::Ordering, RegionSetTermProjectionRejection> {
-        let operation = PreparedSemanticOperation::try_prepare(|_budget| {
-            Ok((self.semantic_source()?, other))
-        })
-        .map_err(map_live_semantic_rejection)?;
+        let operation =
+            PreparedSemanticOperation::try_prepare(|_budget| Ok((self.semantic_source()?, other)))
+                .map_err(map_live_semantic_rejection)?;
         semantic_compare_prepared_operation(&operation)
             .map(|(ordering, _)| ordering)
             .map_err(map_live_semantic_rejection)
@@ -13770,9 +13773,7 @@ impl RegionSetTermRef<'_> {
         configured_known_payload_bytes: usize,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
         let operation = PreparedSemanticOperation::try_prepare_with_limit(
-            |_budget| {
-                Ok((self.semantic_source()?, other.semantic_source()?))
-            },
+            |_budget| Ok((self.semantic_source()?, other.semantic_source()?)),
             configured_known_payload_bytes,
         )
         .map_err(map_live_semantic_rejection)?;
@@ -13786,10 +13787,9 @@ impl RegionSetTermRef<'_> {
         other: &ActivatedModuleLiteralTermRef<'_>,
         relation: SemanticEquality,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
-        let operation = PreparedSemanticOperation::try_prepare(|_budget| {
-            Ok((self.semantic_source()?, other))
-        })
-        .map_err(map_live_semantic_rejection)?;
+        let operation =
+            PreparedSemanticOperation::try_prepare(|_budget| Ok((self.semantic_source()?, other)))
+                .map_err(map_live_semantic_rejection)?;
         semantic_equal_prepared_operation(&operation, relation)
             .map(|(equal, _)| equal)
             .map_err(map_live_semantic_rejection)
@@ -36778,10 +36778,9 @@ impl RegionSetOwner {
                 let attempt = (|| {
                     if purpose == PreparedLexicalSemanticPurpose::GetMapElements {
                         workspace.semantic.revalidate_get_map_elements_selection(
-                            workspace
-                                .resident_publication
-                                .as_ref()
-                                .ok_or(PreparedLexicalSemanticWorkspaceRejection::PublicationChanged)?,
+                            workspace.resident_publication.as_ref().ok_or(
+                                PreparedLexicalSemanticWorkspaceRejection::PublicationChanged,
+                            )?,
                             capability.qualification(),
                         )?;
                     }
@@ -82734,9 +82733,7 @@ mod tests {
             )
             .unwrap();
         assert!(growth.rewritten_existing_roots.is_none());
-        assert!(before.same_publication(
-            &fitting_owner.root_scan_identity(&domain.lease).unwrap()
-        ));
+        assert!(before.same_publication(&fitting_owner.root_scan_identity(&domain.lease).unwrap()));
         assert_eq!(growth.copied_bits, 528);
         assert_eq!(growth.replacement_young_binary_words, 732 / BEAM_WORD_BYTES);
         assert_eq!(growth.replacement_old_binary_words, 0);
@@ -89051,7 +89048,12 @@ mod tests {
             let nested_right = builder.tuple(&[child_right])?;
             let stored_map = builder.canonical_map(
                 &[(fields_right, one)],
-                CanonicalMapBuildBudget::new(1, 1, 100_000, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES),
+                CanonicalMapBuildBudget::new(
+                    1,
+                    1,
+                    100_000,
+                    MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+                ),
             )?;
             let output = builder.tuple(&[
                 arity_left,

@@ -2,7 +2,6 @@
 //! and pinned OTP 29.0.5. The fixture covers reusable GCM resources and
 //! truncated ChaCha20-Poly1305 tags, including authentication failure.
 
-
 use std::{path::Path, process::Command};
 
 use dreamvm::Vm;

@@ -4,9 +4,9 @@ use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
     YieldingMapSnapshotDirection, YieldingMapSnapshotId, YieldingMapSnapshotOrder,
-    YieldingMapSnapshotRole,
-    YieldingMapSnapshotStep, YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
-    YieldingRootSeed, YieldingSemanticPurpose, YieldingSemanticResult, YieldingSemanticStep,
+    YieldingMapSnapshotRole, YieldingMapSnapshotStep, YieldingResumeContext, YieldingResumeFailure,
+    YieldingRootId, YieldingRootSeed, YieldingSemanticPurpose, YieldingSemanticResult,
+    YieldingSemanticStep,
 };
 use dreamvm_term::LexicalTermClass;
 

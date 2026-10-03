@@ -10,7 +10,6 @@
 //! - badarg paths: each BIF on a type it must reject.
 //! - Cost assertions: all BIFs registered with cost = 1.
 
-
 use dreamvm_bif_erlang::BIF_REGISTRY;
 use dreamvm_error::Class;
 use dreamvm_term::Term;

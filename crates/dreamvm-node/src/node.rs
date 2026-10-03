@@ -4726,8 +4726,7 @@ mod tests {
     use dreamvm_distribution::DistError;
 
     use super::{
-        DreamNode, PeerDirection, RECONNECT_BACKOFF_BASE,
-        RECONNECT_BACKOFF_CAP, ReconnectBackoff,
+        DreamNode, PeerDirection, RECONNECT_BACKOFF_BASE, RECONNECT_BACKOFF_CAP, ReconnectBackoff,
     };
     use crate::error::NodeCoordError;
 

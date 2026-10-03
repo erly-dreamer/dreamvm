@@ -9,8 +9,8 @@
 use std::{path::Path, process::Command};
 
 use dreamvm::Vm;
-use erly_etf::Term;
 use dreamvm_test_toolchain::OtpInstallation;
+use erly_etf::Term;
 
 #[path = "support/selected_value.rs"]
 mod selected_value;

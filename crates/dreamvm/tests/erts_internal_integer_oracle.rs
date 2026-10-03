@@ -1,6 +1,5 @@
 //! Pinned OTP differential for the selected internal integer parser protocol.
 
-
 use std::path::Path;
 use std::process::Command;
 

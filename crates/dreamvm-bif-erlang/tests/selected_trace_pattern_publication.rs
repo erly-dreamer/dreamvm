@@ -6,7 +6,6 @@
 //! route, and that retrying with the returned generation publishes that same
 //! owner atomically.
 
-
 use std::any::Any;
 use std::sync::Arc;
 

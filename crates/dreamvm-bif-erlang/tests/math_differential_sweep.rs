@@ -19,7 +19,6 @@
 //! `erl_bif_guard.c` / `erl_bif_misc.c` (float/round/trunc/ceil/floor),
 //! `bif.c` (float<->string), `big.c` (div/rem).
 
-
 use dreamvm_bif_erlang::BIF_REGISTRY;
 use dreamvm_error::Class;
 use dreamvm_term::{ReprView, Term};

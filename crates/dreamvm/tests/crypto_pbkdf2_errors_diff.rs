@@ -1,7 +1,6 @@
 //! Public PBKDF2 NIF errors through the same committed BEAM fixture on DREAM
 //! and pinned OTP 29.0.5, including the dirty CPU completion path.
 
-
 use std::{path::Path, process::Command};
 
 use dreamvm::Vm;

@@ -6,7 +6,6 @@
 //! the test compares the registered host transaction with the public call
 //! through the selected runtime.
 
-
 mod support;
 
 use std::process::Command;

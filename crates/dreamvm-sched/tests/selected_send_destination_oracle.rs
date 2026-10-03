@@ -1598,7 +1598,11 @@ fn local_registered_tuple_port_uses_the_port_terminal() {
     let port = scenario
         .scheduler
         .port_table_mut()
-        .open_port(&config, port_owner.clone(), &tokio::runtime::Handle::current())
+        .open_port(
+            &config,
+            port_owner.clone(),
+            &tokio::runtime::Handle::current(),
+        )
         .expect("open local cat port");
     let name = Atom::known("selected_send_tuple_port");
     let name_index = scenario

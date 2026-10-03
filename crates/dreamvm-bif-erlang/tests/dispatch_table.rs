@@ -7,7 +7,6 @@
 //! - `BifTable::lookup` returns `None` for an unregistered MFA.
 //! - All registry entries are reachable.
 
-
 use dreamvm_bif_erlang::{BIF_REGISTRY, BifTable};
 use dreamvm_error::{BifCostMetadata, BifRegistration, NativeOutcome};
 use dreamvm_term::Term;

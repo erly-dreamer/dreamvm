@@ -15,7 +15,6 @@
 //! real `BIF_REGISTRY` (not the `_inner` fns) so they exercise the same
 //! dispatch path the interpreter takes.
 
-
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;

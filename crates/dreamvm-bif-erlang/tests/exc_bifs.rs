@@ -3,7 +3,6 @@
 //! Coverage:
 //! - `raise/3` validates supplied stacktraces.
 
-
 use dreamvm_bif_erlang::BIF_REGISTRY;
 use dreamvm_error::Class;
 use dreamvm_term::{ReprView, Term};

@@ -6,7 +6,6 @@
 //! from committed BEAM bytecode through the installed native FileHost and the
 //! scheduler's HostOp reply path, then compares it with the public wrapper.
 
-
 mod support;
 
 use std::process::Command;
