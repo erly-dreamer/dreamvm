@@ -370,7 +370,26 @@ fn claim_remote_calls(
 #[test]
 fn fiber_eval_runs_a_real_mfa_and_decodes_its_return() {
     let (mut sched, _sibling) = build_fiber_sched();
-    let body = |fiber: &mut Fiber| -> TrapCompletion {
+    let input_producer = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("eval-strings-input"), |_| {
+            TrapCompletion::Resume(dreamvm_error::resume::return_build(|builder| {
+                let red =
+                    builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(b"red".to_vec()))?;
+                let dwarf =
+                    builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(b"dwarf".to_vec()))?;
+                let nil = builder.nil()?;
+                let tail = builder.cons(dwarf, nil)?;
+                let list = builder.cons(red, tail)?;
+                builder.select_result(list)
+            }))
+        })
+        .expect("allocate actual eval input producer"),
+    );
+    let (reason, strings) = drive_until_exit(&mut sched, &input_producer, 20_000)
+        .expect("the selected eval input is built");
+    assert!(matches!(reason, SchedulerExitReason::Normal));
+    let body = move |fiber: &mut Fiber| -> TrapCompletion {
         let add: Mfa = "node_eval_probe:add/2".parse().expect("valid add MFA");
         let sum: i64 = fiber
             .eval_mfa(&add, &[19_i64, 23], Duration::from_secs(5))
@@ -381,13 +400,16 @@ fn fiber_eval_runs_a_real_mfa_and_decodes_its_return() {
             .eval_terms_mfa(
                 &pair_target,
                 vec![
-                    OwnedTerm::encode(&42_i64),
-                    OwnedTerm::encode(&vec!["red".to_owned(), "dwarf".to_owned()]),
+                    dreamvm_term::OwnedTerm::portable_small(42).unwrap(),
+                    strings,
                 ],
                 Duration::from_secs(5),
             )
             .expect("fiber eval pair/2");
-        let pair: (i64, Vec<String>) = pair.decode().expect("decode owned eval return");
+        let pair = match classify_owned::<(i64, Vec<String>)>(pair) {
+            Delivery::Info(pair) => pair,
+            _ => panic!("the eval pair has its exact typed result shape"),
+        };
         assert_eq!(pair, (42, vec!["red".to_owned(), "dwarf".to_owned()]));
         normal_completion()
     };
