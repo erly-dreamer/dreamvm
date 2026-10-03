@@ -477,11 +477,20 @@ impl NodeSubstrate for DreamConformance {
 
     fn exit(&mut self, to: ErlPid, reason: EtfTerm) -> Result<(), Self::Error> {
         let recipient = self.retained_local_pid(&to);
+        let terminal_expected = recipient.as_ref().is_some_and(|pid| {
+            self.sched
+                .test_with_resident(pid, |process| {
+                    // OTP ignores normal exits at a nontrapper. Kill is untrappable;
+                    // other reasons terminate only a nontrapping recipient.
+                    reason == EtfTerm::Atom(Atom::known("kill"))
+                        || (!process.flags.trap_exit
+                            && reason != EtfTerm::Atom(Atom::known("normal")))
+                })
+                .unwrap_or(false)
+        });
         self.tx.exit(to, reason).map_err(SubjectError::Tx)?;
         self.pump();
-        if let Some(pid) = recipient
-            && !self.is_alive(&pid)
-        {
+        if terminal_expected && let Some(pid) = recipient {
             self.drive_observation(|subject| {
                 !subject.death_monitors.values().any(|target| *target == pid)
             });
