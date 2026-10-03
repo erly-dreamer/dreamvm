@@ -10908,6 +10908,31 @@ impl Default for PreparedLexicalSemanticWorkspace {
     }
 }
 
+fn finish_lexical_semantic_pair(
+    workspace: &mut PreparedLexicalSemanticWorkspace,
+    purpose: PreparedLexicalSemanticPurpose,
+    relation: PreparedLexicalSemanticRelation,
+) -> Result<PreparedLexicalSemanticResult, PreparedLexicalSemanticWorkspaceRejection> {
+    let membership = workspace.map_membership;
+    if purpose == PreparedLexicalSemanticPurpose::GetMapElements {
+        let selected =
+            membership.ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?;
+        workspace.push_get_map_elements_match(PreparedGetMapElementsMatchedValue {
+            map: selected.map,
+            pair: selected.next_candidate,
+            pair_count: selected.pair_count,
+        })?;
+    }
+    workspace.clear();
+    Ok(if let Some(membership) = membership {
+        PreparedLexicalSemanticResult::Membership(Some(membership.next_candidate))
+    } else if relation.orders() {
+        PreparedLexicalSemanticResult::Ordering(Ordering::Equal)
+    } else {
+        PreparedLexicalSemanticResult::Equality(true)
+    })
+}
+
 fn reject_lexical_semantic_pair(
     workspace: &mut PreparedLexicalSemanticWorkspace,
     work_charged: usize,
@@ -36273,6 +36298,7 @@ impl RegionSetOwner {
             // descendant root. Keep the normal selection receipt and miss path.
             if purpose == PreparedLexicalSemanticPurpose::GetMapElements
                 && workspace.semantic.scalar_cursor.is_none()
+                && workspace.semantic.pair_tasks.len() == 1
                 && let Some(source) = open_source.as_ref()
                 && let PreparedLexicalSemanticOperandRef::Resident(query) = right
                 && let Some(membership) = workspace.semantic.map_membership
@@ -36351,6 +36377,34 @@ impl RegionSetOwner {
                 match attempt {
                     Some(true) => {
                         workspace.semantic.pair_tasks.pop();
+                        if work_charged == work_budget {
+                            return Ok(PreparedMapUpdateCandidateSemanticProgress::Pending {
+                                work_charged,
+                            });
+                        }
+                        let result = finish_lexical_semantic_pair(
+                            &mut workspace.semantic,
+                            purpose,
+                            PreparedLexicalSemanticRelation::ExactEquality,
+                        )
+                        .map_err(|rejection| {
+                            workspace.clear();
+                            PreparedMapUpdateCandidateSemanticFailure {
+                                rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                                    rejection,
+                                ),
+                                work_charged,
+                            }
+                        })?;
+                        let PreparedLexicalSemanticResult::Membership(selected) = result else {
+                            unreachable!("a qualified lookup finishes its membership receipt");
+                        };
+                        return Ok(
+                            PreparedMapUpdateCandidateSemanticProgress::ReadyMembership {
+                                work_charged,
+                                selected,
+                            },
+                        );
                     }
                     Some(false) => {
                         let progress =
@@ -46466,31 +46520,10 @@ impl RegionSetOwner {
                 }
                 None => {
                     let Some(task) = workspace.pair_tasks.last().copied() else {
-                        let membership = workspace.map_membership;
-                        if purpose == PreparedLexicalSemanticPurpose::GetMapElements {
-                            let selected = workspace.map_membership.ok_or(
-                                PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
-                            )?;
-                            workspace.push_get_map_elements_match(
-                                PreparedGetMapElementsMatchedValue {
-                                    map: selected.map,
-                                    pair: selected.next_candidate,
-                                    pair_count: selected.pair_count,
-                                },
-                            )?;
-                        }
-                        workspace.clear();
+                        let result = finish_lexical_semantic_pair(workspace, purpose, relation)?;
                         return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
                             work_charged,
-                            result: if let Some(membership) = membership {
-                                PreparedLexicalSemanticResult::Membership(Some(
-                                    membership.next_candidate,
-                                ))
-                            } else if relation.orders() {
-                                PreparedLexicalSemanticResult::Ordering(Ordering::Equal)
-                            } else {
-                                PreparedLexicalSemanticResult::Equality(true)
-                            },
+                            result,
                         });
                     };
                     *failure_work_charged = work_charged + 1;
@@ -46794,27 +46827,10 @@ impl RegionSetOwner {
             }
 
             if workspace.pair_tasks.is_empty() {
-                let membership = workspace.map_membership;
-                if purpose == PreparedLexicalSemanticPurpose::GetMapElements {
-                    let selected = workspace
-                        .map_membership
-                        .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?;
-                    workspace.push_get_map_elements_match(PreparedGetMapElementsMatchedValue {
-                        map: selected.map,
-                        pair: selected.next_candidate,
-                        pair_count: selected.pair_count,
-                    })?;
-                }
-                workspace.clear();
+                let result = finish_lexical_semantic_pair(workspace, purpose, relation)?;
                 return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
                     work_charged,
-                    result: if let Some(membership) = membership {
-                        PreparedLexicalSemanticResult::Membership(Some(membership.next_candidate))
-                    } else if relation.orders() {
-                        PreparedLexicalSemanticResult::Ordering(Ordering::Equal)
-                    } else {
-                        PreparedLexicalSemanticResult::Equality(true)
-                    },
+                    result,
                 });
             }
         }
