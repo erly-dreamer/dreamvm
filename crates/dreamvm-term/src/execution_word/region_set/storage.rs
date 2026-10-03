@@ -26141,15 +26141,28 @@ impl RegionSetOwner {
         plan: &PreparedTermBuild,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
-        self.validate_bounded_cons_plan(lease, local_roots, plan)?;
-        if !self.has_cons_build_capacity(plan.direct_words)? {
-            return Ok(None);
-        }
-        let mut pairs = Vec::new();
-        pairs
-            .try_reserve_exact(plan.nodes.len())
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        let result = self.resolve_cons_append_pairs(local_roots, plan, &mut pairs)?;
+        let (pairs, result) = {
+            let mut admission = self.validate_bounded_cons_plan(lease, local_roots, plan)?;
+            // Root admission stays lazy for immediate-only inputs. Open at
+            // the original capacity boundary and reuse this immutable loan.
+            if admission.source.is_none() {
+                admission.source = Some(
+                    LiveB5Source::open_region_set_detach(self)
+                        .map_err(map_term_build_relocation_rejection)?,
+                );
+            }
+            let source = admission.source.as_ref().expect("capacity reader is open");
+            if !Self::has_cons_build_capacity(source, plan.direct_words)? {
+                return Ok(None);
+            }
+            let mut pairs = Vec::new();
+            pairs
+                .try_reserve_exact(plan.nodes.len())
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            let result =
+                Self::resolve_cons_append_pairs_in_source(source, local_roots, plan, &mut pairs)?;
+            (pairs, result)
+        };
         Ok(Some(self.commit_cons_append_pairs(
             pairs,
             result,
@@ -26577,12 +26590,12 @@ impl RegionSetOwner {
         Ok((commit, work))
     }
 
-    fn validate_bounded_cons_plan(
-        &self,
+    fn validate_bounded_cons_plan<'owner>(
+        &'owner self,
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
         plan: &PreparedTermBuild,
-    ) -> Result<(), RegionSetTermBuildRejection> {
+    ) -> Result<RegionSetRootAdmissionView<'owner>, RegionSetTermBuildRejection> {
         if plan.nodes.len() > 64
             || plan.cold_descriptors != 0
             || plan.young_binary_words != 0
@@ -26616,12 +26629,14 @@ impl RegionSetOwner {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
         }
-        validate_value(plan.root, plan.nodes.len())
+        validate_value(plan.root, plan.nodes.len())?;
+        Ok(admission)
     }
 
-    fn has_cons_build_capacity(&self, words: usize) -> Result<bool, RegionSetTermBuildRejection> {
-        let source = LiveB5Source::open_region_set_detach(self)
-            .map_err(map_term_build_relocation_rejection)?;
+    fn has_cons_build_capacity(
+        source: &LiveB5Source<'_>,
+        words: usize,
+    ) -> Result<bool, RegionSetTermBuildRejection> {
         let end = source
             .descriptor
             .young_len
@@ -26650,6 +26665,15 @@ impl RegionSetOwner {
     ) -> Result<ExecutionWord, RegionSetTermBuildRejection> {
         let source = LiveB5Source::open_region_set_detach(self)
             .map_err(map_term_build_relocation_rejection)?;
+        Self::resolve_cons_append_pairs_in_source(&source, roots, plan, pairs)
+    }
+
+    fn resolve_cons_append_pairs_in_source(
+        source: &LiveB5Source<'_>,
+        roots: &[ExecutionWord],
+        plan: &PreparedTermBuild,
+        pairs: &mut Vec<(ExecutionWord, ExecutionWord)>,
+    ) -> Result<ExecutionWord, RegionSetTermBuildRejection> {
         let resolve = |value: usize| match plan.values[value] {
             PreparedTermBuildValue::ExistingRoot(index) => Ok(roots[index]),
             PreparedTermBuildValue::Inline(word) => Ok(word),
