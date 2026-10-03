@@ -389,12 +389,14 @@ fn fiber_eval_preserves_a_raised_beam_exception() {
         match outcome {
             Err(FiberEvalError::Raised(exception)) => {
                 assert_eq!(exception.class, dreamvm_nif::ExceptionClass::Error);
-                let reason: erly_symbols::Atom = exception.reason.decode().expect("atom reason");
-                assert_eq!(reason.as_str(), "byebye");
-                assert!(matches!(
-                    exception.stacktrace.borrow().raw().view(),
-                    ReprView::Cons(..)
-                ));
+                assert_eq!(
+                    dreamvm_etf::owned_to_etf(exception.reason).expect("project raised reason"),
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("byebye")),
+                );
+                let stack = dreamvm_etf::owned_to_etf(exception.stacktrace)
+                    .expect("project raised stacktrace");
+                assert!(matches!(&stack, erly_etf::Term::List { elements, tail }
+                    if !elements.is_empty() && matches!(tail.as_ref(), erly_etf::Term::Nil)));
             }
             other => panic!("expected raised eval, got {other:?}"),
         }
@@ -1881,18 +1883,12 @@ fn fiber_remote_registered_call_matches_name_target_down() {
         }
     };
     let _request = sched.dist_outbox().take_sends();
-    let monitor_ref = local_ref(&sched, &monitor.ref_);
-    let down = Term::tuple(vec![
-        atom_b(b"DOWN"),
-        Term::reference(monitor_ref),
-        atom_b(b"process"),
-        Term::tuple2(
-            Term::atom(service),
-            Term::atom(erly_symbols::Atom::known(remote_node.as_str())),
-        ),
-        atom_b(b"noconnection"),
-    ]);
-    assert!(sched.test_with_resident_ops(|residents| residents.deliver_routed(&fiber_pid, down)));
+    sched.dist_inbox_sender().push(dreamvm_resources::DistEvent::MonitorPExit {
+        recipient: dreamvm_resources::DistMonitorRecipient::Process(fiber_pid.clone()),
+        ref_: monitor.ref_.clone(),
+        from: dreamvm_resources::DistMonitorObject::Name(service.as_str().to_owned()),
+        reason: dreamvm_resources::SelectedEtfExitReason::Noconnection,
+    });
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the name-target DOWN must resume the fiber");
