@@ -9,8 +9,9 @@ use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
 
-use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
-use dreamvm_term::{Pid as DreamPid, Term};
+use dreamvm_term::Pid as DreamPid;
+use dreamvm_term::{OwnedTermVisitEvent, OwnedTermVisitor};
+use erly_etf::Term;
 use erly_symbols::Atom;
 
 const FIXTURE: &str = "call_ext_append_probe";
@@ -19,32 +20,35 @@ const EXPECTED_OTP: &str =
     "{[1,2,3,4],tail,[1,2|tail],{error,badarg,{erlang,'++',[[1|tail],[2]]}}}\n";
 
 fn atom(name: &str) -> Term {
-    Term::atom(Atom::from_utf8(name.as_bytes()).expect("fixture atoms are valid"))
+    Term::Atom(Atom::from_utf8(name.as_bytes()).expect("fixture atoms are valid"))
 }
 
 fn list(values: impl IntoIterator<Item = Term>) -> Term {
-    improper_list(values, Term::nil())
+    improper_list(values, Term::Nil)
 }
 
 fn improper_list(values: impl IntoIterator<Item = Term>, tail: Term) -> Term {
-    let mut values = values.into_iter().collect::<Vec<_>>();
-    let mut result = tail;
-    while let Some(value) = values.pop() {
-        result = Term::cons(value, result);
+    Term::List {
+        elements: values.into_iter().collect(),
+        tail: Box::new(tail),
     }
-    result
 }
 
 fn expected_term() -> Term {
     let tail = atom("tail");
-    let improper_left = improper_list([Term::int(1)], tail.clone());
-    let frame_args = list([improper_left, list([Term::int(2)])]);
-    let frame = Term::tuple(vec![atom("erlang"), atom("++"), frame_args]);
-    let error = Term::tuple(vec![atom("error"), atom("badarg"), frame]);
-    Term::tuple(vec![
-        list([Term::int(1), Term::int(2), Term::int(3), Term::int(4)]),
+    let improper_left = improper_list([Term::SmallInteger(1)], tail.clone());
+    let frame_args = list([improper_left, list([Term::SmallInteger(2)])]);
+    let frame = Term::Tuple(vec![atom("erlang"), atom("++"), frame_args]);
+    let error = Term::Tuple(vec![atom("error"), atom("badarg"), frame]);
+    Term::Tuple(vec![
+        list([
+            Term::SmallInteger(1),
+            Term::SmallInteger(2),
+            Term::SmallInteger(3),
+            Term::SmallInteger(4),
+        ]),
         tail.clone(),
-        improper_list([Term::int(1), Term::int(2)], tail),
+        improper_list([Term::SmallInteger(1), Term::SmallInteger(2)], tail),
         error,
     ])
 }
@@ -139,31 +143,35 @@ impl OwnedTermVisitor for TokenVisitor {
 }
 
 fn expected_tokens(term: Term) -> Vec<Token> {
-    fn push(term: Term, output: &mut Vec<Token>) {
-        match term.into_repr_owned() {
-            dreamvm_term::ReprOwned::Atom(value) => {
-                output.push(Token::Atom(value.atom().as_str().to_owned()));
-            }
-            dreamvm_term::ReprOwned::Int(value) => output.push(Token::Small(value)),
-            dreamvm_term::ReprOwned::Nil => output.push(Token::Nil),
-            dreamvm_term::ReprOwned::Tuple(fields) => {
+    fn push_list(values: &[Term], tail: &Term, output: &mut Vec<Token>) {
+        if let Some((head, rest)) = values.split_first() {
+            output.push(Token::BeginCons);
+            push(head, output);
+            push_list(rest, tail, output);
+            output.push(Token::End);
+        } else {
+            push(tail, output);
+        }
+    }
+    fn push(term: &Term, output: &mut Vec<Token>) {
+        match term {
+            Term::Atom(value) => output.push(Token::Atom(value.as_str().to_owned())),
+            Term::SmallInteger(value) => output.push(Token::Small(i64::from(*value))),
+            Term::Integer(value) => output.push(Token::Small(i64::from(*value))),
+            Term::Nil => output.push(Token::Nil),
+            Term::Tuple(fields) => {
                 output.push(Token::BeginTuple(fields.len()));
                 for field in fields {
                     push(field, output);
                 }
                 output.push(Token::End);
             }
-            dreamvm_term::ReprOwned::Cons(head, tail) => {
-                output.push(Token::BeginCons);
-                push(head, output);
-                push(tail, output);
-                output.push(Token::End);
-            }
+            Term::List { elements, tail } => push_list(elements, tail, output),
             _ => panic!("append result uses only scalar, list, and tuple values"),
         }
     }
     let mut output = Vec::new();
-    push(term, &mut output);
+    push(&term, &mut output);
     output
 }
 
@@ -177,7 +185,7 @@ fn selected_call_ext_append_matches_pinned_otp() {
                 let mut visitor = TokenVisitor::default();
                 value
                     .visit_consuming(&mut visitor)
-                    .expect("selected append result has the exact OTP shape");
+                    .unwrap_or_else(|_| panic!("selected append result has the exact OTP shape"));
                 assert_eq!(visitor.0, expected_tokens(expected_term()));
                 let Some(otp) = run_pinned_otp() else {
                     eprintln!("pinned OTP unavailable; append oracle excluded precisely");

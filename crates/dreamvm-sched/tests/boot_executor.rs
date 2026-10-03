@@ -14,9 +14,30 @@ use dreamvm_code_server::{
     BootInstruction, BootScript, KernelProcessEntry as CsKernelProcessEntry,
 };
 use dreamvm_config::BootMode;
-use dreamvm_nif::OwnedTerm;
 use dreamvm_sched::{BootExecError, BootExecutor, Scheduler};
+use dreamvm_term::OwnedTerm;
+use erly_etf::Term;
 use erly_symbols::Atom;
+
+fn exception_parts(reason: OwnedTerm) -> (Atom, Atom, Vec<Term>) {
+    let value = dreamvm_etf::owned_to_etf(reason).expect("project owned caught exception");
+    let Term::Tuple(fields) = &value else {
+        panic!("caught exception is a tuple");
+    };
+    let [
+        Term::Atom(class),
+        Term::Atom(exception),
+        Term::List {
+            elements: stack,
+            tail,
+        },
+    ] = fields.as_slice()
+    else {
+        panic!("caught exception retains its class, reason, and stack: {fields:?}");
+    };
+    assert_eq!(tail.as_ref(), &Term::Nil, "caught stack is a proper list");
+    (class.clone(), exception.clone(), stack.clone())
+}
 
 /// Preload `otp/lists` into the scheduler's module table. Required by tests
 /// that exercise `lists:foldl/3`; the call dispatches through `lists.beam`.
@@ -144,8 +165,8 @@ fn executor_surfaces_primload_nofile() {
             // `code_server::handle_call`); the executor surfaces the reason
             // verbatim from the driver's exit envelope.
             assert_eq!(
-                reason.decode::<Atom>().expect("nofile reason is an atom"),
-                atom("nofile")
+                dreamvm_etf::owned_to_etf(reason).expect("project owned nofile reason"),
+                Term::Atom(atom("nofile"))
             );
         }
         other => panic!("expected BootExecError::PrimLoad, got {other:?}"),
@@ -192,9 +213,7 @@ fn executor_preserves_apply_exception() {
             assert_eq!(module, "boot_apply_crasher");
             assert_eq!(function, "go");
             assert_eq!(arity, 0);
-            let (class, exception, stack): (Atom, Atom, Vec<OwnedTerm>) = reason
-                .decode()
-                .expect("the caught exception remains structurally decodable");
+            let (class, exception, stack): (Atom, Atom, Vec<Term>) = exception_parts(reason);
             assert_eq!(class, atom("error"));
             assert_eq!(exception, atom("boot_crash_under_test"));
             assert!(!stack.is_empty(), "the caught exception retains its stack");
@@ -358,9 +377,7 @@ fn executor_surfaces_undef_from_apply_entry() {
         } => {
             assert_eq!(module, "boot_apply_undef");
             assert_eq!(function, "nonexistent_function");
-            let (class, exception, _stack): (Atom, Atom, Vec<OwnedTerm>) = reason
-                .decode()
-                .expect("the caught exception remains structurally decodable");
+            let (class, exception, _stack): (Atom, Atom, Vec<Term>) = exception_parts(reason);
             assert_eq!(class, atom("error"));
             assert_eq!(exception, atom("undef"));
         }

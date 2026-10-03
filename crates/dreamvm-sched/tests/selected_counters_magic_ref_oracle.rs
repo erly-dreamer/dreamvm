@@ -14,8 +14,6 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{
     BifTable, test_selected_fixed_ok_mutation_admission, test_take_selected_counters_observation,
 };
-use dreamvm_bif_traits::BifVisibility;
-use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
 use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::{ProcessPriority, ProcessStatus, SpawnOpts};
@@ -37,15 +35,8 @@ fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> LocalPidKey {
         .expect("the counters placement table contains only local pids")
 }
 
-fn unexpected_fixture_bif<'call>(
-    call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
-) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    call.raise(ExceptionSpec::Badarg)
-        .expect("the fixture-only selected terminal installs")
-}
-
 fn fixture_bif_table() -> BifTable {
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
     let mut table = BifTable::new();
     table.extend_process_bif_resolver();
     for (function, arity) in [
@@ -78,37 +69,6 @@ fn fixture_bif_table() -> BifTable {
         "the forced-GC fixture uses the real selected system-task row",
     );
 
-    // Scheduler construction lowers embedded IO and distribution support
-    // modules. These exact missing rows are fail-closed bootstrap support;
-    // the fixture imports none of them and all counters rows above are real.
-    let missing = [
-        ("erlang", "is_pid", 1),
-        ("erlang", "-", 2),
-        ("erlang", "+", 2),
-    ]
-    .into_iter()
-    .filter(|&(module, function, arity)| {
-        let module = Atom::from_utf8(module.as_bytes()).unwrap();
-        let function = Atom::from_utf8(function.as_bytes()).unwrap();
-        table.resolve_bif(&module, &function, arity).is_none()
-            && table
-                .resolve_process_bif_index(&module, &function, arity)
-                .is_none()
-    })
-    .map(|(module, function, arity)| BifRegistration {
-        module,
-        function,
-        arity,
-        cost_model: BifCostModel::Constant(1),
-        func: unexpected_fixture_bif,
-        cost_metadata: dreamvm_bif_traits::BifCostMetadata::legacy(),
-        capability: None,
-        visibility: BifVisibility::Public,
-        native_impl: env!("CARGO_PKG_NAME"),
-        origin: module_path!(),
-    })
-    .collect::<Vec<_>>();
-    table.extend_entries(missing);
     table
 }
 

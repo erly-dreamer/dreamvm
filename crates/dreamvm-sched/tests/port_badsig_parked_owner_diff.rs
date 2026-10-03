@@ -33,7 +33,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::Term;
+use erly_etf::Term;
 
 const MODULE: &str = "port_badsig_parked_owner";
 
@@ -151,7 +151,9 @@ fn dream_subject(dir: &Path) -> Term {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while std::time::Instant::now() < deadline {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if pid == entry => return value,
+            RunResult::Exited(pid, _, value) if pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).expect("project owned port result");
+            }
             RunResult::Exception(pid, err) if pid == entry => panic!("entry raised: {err:?}"),
             // Every process is parked on the port reader task or a timer.
             RunResult::Drained => sched.park_for_io_public(5),
@@ -164,12 +166,12 @@ fn dream_subject(dir: &Path) -> Term {
 /// Render a DREAM term the way `io:format(\"~p\", [T])` renders it, for the
 /// two-atom tuple this differential produces.
 fn render_pair(value: &Term) -> String {
-    let dreamvm_term::ReprView::Tuple(fields) = value.view() else {
+    let Term::Tuple(fields) = value else {
         panic!("expected a 2-tuple, got {value:?}");
     };
     assert_eq!(fields.len(), 2, "expected a 2-tuple, got {value:?}");
-    let atom = |t: &Term| match t.view() {
-        dreamvm_term::ReprView::Atom(a) => a.atom().as_str().to_owned(),
+    let atom = |t: &Term| match t {
+        Term::Atom(a) => a.as_str().to_owned(),
         other => panic!("expected an atom, got {other:?}"),
     };
     format!("{{{},{}}}", atom(&fields[0]), atom(&fields[1]))

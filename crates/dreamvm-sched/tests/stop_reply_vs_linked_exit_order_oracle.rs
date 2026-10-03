@@ -15,7 +15,6 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::ReprView;
 
 fn erlc_path() -> Option<PathBuf> {
     let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
@@ -86,8 +85,9 @@ fn stop_reply_vs_linked_exit_order_matches_otp() {
         }
     }
     let value = value.expect("fixture did not exit");
-    let got = match value.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
+    let projected = dreamvm_etf::owned_to_etf(value).expect("project exact fixture return");
+    let got = match &projected {
+        erly_etf::Term::Atom(a) => a.as_str().to_string(),
         other => panic!("expected atom, got {other:?}"),
     };
     assert_eq!(

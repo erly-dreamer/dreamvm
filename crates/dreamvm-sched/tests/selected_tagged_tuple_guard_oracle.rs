@@ -7,8 +7,9 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
-use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Term};
+use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
+use erly_etf::Term;
 use erly_symbols::Atom;
 
 const FIXTURE: &str = "guards";
@@ -32,7 +33,7 @@ fn decode_small(value: OwnedTerm) -> i64 {
     let mut visitor = SmallVisitor::default();
     value
         .visit_consuming(&mut visitor)
-        .expect("selected tagged-tuple fixture returns one small integer");
+        .unwrap_or_else(|_| panic!("selected tagged-tuple fixture returns one small integer"));
     visitor
         .0
         .expect("selected tagged-tuple fixture visited one value")
@@ -61,12 +62,13 @@ impl Scenario {
             .atom_table()
             .intern("tagged_tuple")
             .expect("intern tagged_tuple function");
+        let prepared = self
+            .scheduler
+            .prepare_selected_direct_entry(function, &[argument])
+            .expect("prepare selected tagged-tuple argument");
         let entry = self.scheduler.spawn_activated_module(
             Arc::clone(&self.owner),
-            EntryPoint {
-                function,
-                args: vec![argument],
-            },
+            prepared,
             SpawnOpts::default(),
         );
 
@@ -92,9 +94,9 @@ impl Scenario {
 }
 
 fn tagged_tuple(tag: &str, values: impl IntoIterator<Item = Term>) -> Term {
-    let mut fields = Vec::from([Term::atom(Atom::known(tag))]);
+    let mut fields = Vec::from([Term::Atom(Atom::known(tag))]);
     fields.extend(values);
-    Term::tuple(fields)
+    Term::Tuple(fields)
 }
 
 fn run_pinned_otp() -> Option<String> {
@@ -132,15 +134,21 @@ fn run_pinned_otp() -> Option<String> {
 fn selected_is_tagged_tuple_matches_pinned_otp() {
     let mut scenario = Scenario::new();
     assert_eq!(
-        scenario.run(tagged_tuple("selected_tag", [Term::int(41)])),
+        scenario.run(tagged_tuple("selected_tag", [Term::SmallInteger(41)])),
         41
     );
     assert_eq!(
-        scenario.run(tagged_tuple("selected_tag", [Term::int(41), Term::int(42)])),
+        scenario.run(tagged_tuple(
+            "selected_tag",
+            [Term::SmallInteger(41), Term::SmallInteger(42)]
+        )),
         -3
     );
-    assert_eq!(scenario.run(tagged_tuple("other_tag", [Term::int(41)])), -3);
-    assert_eq!(scenario.run(Term::int(41)), -3);
+    assert_eq!(
+        scenario.run(tagged_tuple("other_tag", [Term::SmallInteger(41)])),
+        -3
+    );
+    assert_eq!(scenario.run(Term::SmallInteger(41)), -3);
 
     let Some(otp) = run_pinned_otp() else {
         eprintln!("skipping OTP leg: pinned OTP 29.0.5 is unavailable");

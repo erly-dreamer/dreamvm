@@ -233,7 +233,23 @@ impl Scenario {
                 }
             }
         }
-        panic!("soft-purge fixture driver did not complete");
+        let state = self.schedulers[CALLER_HOME].test_with_resident(driver, |process| {
+            (
+                process.status.clone(),
+                process.pending_trap.is_some(),
+                process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.pending_purge_scan.is_some()),
+                process.has_pending_observable_exit(),
+                process.has_pending_fatal_exit(),
+                process.has_pending_system_code_checks(),
+                process.has_pending_process_liveness_barrier(),
+            )
+        });
+        panic!(
+            "soft-purge fixture driver did not complete: state={state:?}; {}",
+            self.schedulers[CALLER_HOME].render_process_snapshot(),
+        );
     }
 
     fn run_driver(&mut self, function: &str, args: Vec<Term>) -> OwnedTerm {

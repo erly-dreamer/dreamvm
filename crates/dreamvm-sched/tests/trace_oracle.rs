@@ -368,7 +368,7 @@ fn run_procs(extra_flags: u32) -> Vec<String> {
             // Tag is at index 2 for both `trace` (4-tuple) and `trace_ts`
             // (5-tuple) shapes.
             matches!(
-                elems.get(2).map(|x| x),
+                elems.get(2),
                 Some(Term::Atom(a)) if PROCS_TAGS.contains(&a.as_str())
             )
         })

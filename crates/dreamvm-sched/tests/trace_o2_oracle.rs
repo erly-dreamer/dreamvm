@@ -476,7 +476,7 @@ fn running_emits_in_out_scheduler_events() {
                 return false;
             };
             matches!(
-                elems.get(2).map(|x| x),
+                elems.get(2),
                 Some(Term::Atom(a)) if matches!(a.as_str(), "in" | "out")
             )
         })

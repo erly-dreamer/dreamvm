@@ -16,19 +16,6 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn collect_rust_sources(path: &Path, sources: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(path)
-        .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()))
-    {
-        let path = entry.expect("workspace directory entry").path();
-        if path.is_dir() {
-            collect_rust_sources(&path, sources);
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
-            sources.push(path);
-        }
-    }
-}
-
 fn declaration<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
     let source = source
         .split_once(start)

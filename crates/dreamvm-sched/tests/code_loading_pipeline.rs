@@ -23,15 +23,12 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 
-use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, NativeCall, NativeOutcome};
-
-use dreamvm_error::BifVisibility;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 
-use dreamvm_term::BifResolver;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_etf::owned_to_etf;
+use erly_etf::Term;
 
 dreamvm_nif::inventory::submit! {
     dreamvm_nif::imports::BeamImportRegistration {
@@ -109,6 +106,28 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
     p
 }
 
+fn integer(value: &Term) -> Option<i64> {
+    match value {
+        Term::SmallInteger(value) => Some(i64::from(*value)),
+        Term::Integer(value) => Some(i64::from(*value)),
+        _ => None,
+    }
+}
+
+fn tuple(value: &Term) -> Option<&[Term]> {
+    match value {
+        Term::Tuple(fields) => Some(fields),
+        _ => None,
+    }
+}
+
+fn singleton_list(value: Term, tail: Term) -> Term {
+    Term::List {
+        elements: vec![value],
+        tail: Box::new(tail),
+    }
+}
+
 fn drive_caller(dir: &Path, caller: &str) -> Term {
     drive_caller_with(dir, caller, |_| {})
 }
@@ -146,7 +165,9 @@ fn drive_caller_with_bif_table(
     );
     for _ in 0..4_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if pid == entry => return value,
+            RunResult::Exited(pid, _, value) if pid == entry => {
+                return owned_to_etf(value).expect("decode selected caller result");
+            }
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("entry raised: {err:?}")
             }
@@ -158,39 +179,9 @@ fn drive_caller_with_bif_table(
 }
 
 fn selected_code_path_shape_bif_table() -> BifTable {
-    fn unexpected_scaffold_bif<'call>(
-        _call: &mut NativeCall<'call>,
-        _args: BifArgs<'call>,
-    ) -> NativeOutcome<'call> {
-        panic!("selected code-path lowering scaffold must never execute")
-    }
-
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
     let mut bif_table = BifTable::new();
     bif_table.extend_process_bif_resolver();
-    let missing = dreamvm_bif_erlang::CANONICAL_BIFS
-        .iter()
-        .copied()
-        .filter(|&(module, function, arity)| {
-            let module =
-                erly_symbols::Atom::from_utf8(module.as_bytes()).expect("canonical module atom");
-            let function = erly_symbols::Atom::from_utf8(function.as_bytes())
-                .expect("canonical function atom");
-            bif_table.resolve_bif(&module, &function, arity).is_none()
-        })
-        .map(|(module, function, arity)| BifRegistration {
-            module,
-            function,
-            arity,
-            cost_model: BifCostModel::Constant(1),
-            func: unexpected_scaffold_bif,
-            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
-            capability: None,
-            visibility: BifVisibility::Public,
-            native_impl: env!("CARGO_PKG_NAME"),
-            origin: module_path!(),
-        })
-        .collect::<Vec<_>>();
-    bif_table.extend_entries(missing);
     bif_table
 }
 
@@ -218,16 +209,12 @@ fn code_path_mutations_validate_directories_off_thread() {
     compile(&erlc, &dir, "code_path_mutation_caller", &source);
 
     let result = drive_caller(&dir, "code_path_mutation_caller");
-    let fields = result.as_tuple().expect("path operation result tuple");
-    assert!(matches!(fields[0].view(), ReprView::Atom(value) if value.atom().as_str() == "true"));
-    let missing_error = fields[1].as_tuple().expect("missing path error tuple");
-    assert!(
-        matches!(missing_error[0].view(), ReprView::Atom(value) if value.atom().as_str() == "error")
-    );
-    assert!(
-        matches!(missing_error[1].view(), ReprView::Atom(value) if value.atom().as_str() == "bad_directory")
-    );
-    assert!(matches!(fields[2].view(), ReprView::Atom(value) if value.atom().as_str() == "true"));
+    let fields = tuple(&result).expect("path operation result tuple");
+    assert!(matches!(&fields[0], Term::Atom(value) if value.as_str() == "true"));
+    let missing_error = tuple(&fields[1]).expect("missing path error tuple");
+    assert!(matches!(&missing_error[0], Term::Atom(value) if value.as_str() == "error"));
+    assert!(matches!(&missing_error[1], Term::Atom(value) if value.as_str() == "bad_directory"));
+    assert!(matches!(&fields[2], Term::Atom(value) if value.as_str() == "true"));
 
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -250,19 +237,15 @@ fn erlang_loaded_returns_unique_sorted_module_atoms() {
 
     let result = drive_caller(&dir, "erlang_loaded_caller");
     let mut names = Vec::new();
-    let mut cursor = result;
-    loop {
-        match cursor.into_repr_owned() {
-            dreamvm_term::ReprOwned::Nil => break,
-            dreamvm_term::ReprOwned::Cons(head, tail) => {
-                let ReprView::Atom(module) = head.view() else {
-                    panic!("erlang:loaded/0 returned a non-atom module");
-                };
-                names.push(module.atom().as_str().to_owned());
-                cursor = tail;
-            }
-            other => panic!("erlang:loaded/0 returned an improper list: {other:?}"),
-        }
+    let Term::List { elements, tail } = &result else {
+        panic!("erlang:loaded/0 returned a non-list: {result:?}");
+    };
+    assert_eq!(tail.as_ref(), &Term::Nil, "loaded module list is proper");
+    for head in elements {
+        let Term::Atom(module) = head else {
+            panic!("erlang:loaded/0 returned a non-atom module");
+        };
+        names.push(module.as_str().to_owned());
     }
 
     assert!(names.iter().any(|name| name == "erlang"));
@@ -299,12 +282,10 @@ fn code_path_queries_resolve_through_the_code_service() {
     );
 
     let result = drive_caller(&dir, "code_path_query_caller");
-    let fields = result.as_tuple().expect("path query result tuple");
-    assert!(matches!(fields[0].view(), ReprView::Atom(value) if value.atom().as_str() == "true"));
-    assert!(matches!(fields[1].view(), ReprView::Atom(value) if value.atom().as_str() == "true"));
-    assert!(
-        matches!(fields[2].view(), ReprView::Atom(value) if value.atom().as_str() == "non_existing")
-    );
+    let fields = tuple(&result).expect("path query result tuple");
+    assert!(matches!(&fields[0], Term::Atom(value) if value.as_str() == "true"));
+    assert!(matches!(&fields[1], Term::Atom(value) if value.as_str() == "true"));
+    assert!(matches!(&fields[2], Term::Atom(value) if value.as_str() == "non_existing"));
 
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -347,11 +328,11 @@ fn code_path_service_rejects_non_otp_argument_shapes() {
         selected_code_path_shape_bif_table(),
         |_| {},
     );
-    let fields = result.as_tuple().expect("argument classification tuple");
+    let fields = tuple(&result).expect("argument classification tuple");
     assert_eq!(fields.len(), 7);
     assert!(fields.iter().all(|field| {
-        matches!(field.view(), ReprView::Atom(value)
-            if value.atom().as_str() == "function_clause")
+        matches!(&field, Term::Atom(value)
+            if value.as_str() == "function_clause")
     }));
 
     let _ = std::fs::remove_dir_all(dir);
@@ -410,23 +391,23 @@ fn strict_load_binary_rejection_keeps_the_good_generation_everywhere() {
     let value = drive_caller_with(&dir, "strict_reload_caller", |sched| {
         sched.native_import_state().set_strict_imports(true);
     });
-    let expected = Term::tuple(vec![
-        Term::tuple(vec![
-            Term::atom(erly_symbols::Atom::known("error")),
-            Term::tuple(vec![
-                Term::atom(erly_symbols::Atom::known("native_imports")),
-                Term::cons(
-                    Term::tuple(vec![
-                        Term::atom(erly_symbols::Atom::known("strict_reload_target")),
-                        Term::atom(erly_symbols::Atom::known("required")),
-                        Term::int(0),
+    let expected = Term::Tuple(vec![
+        Term::Tuple(vec![
+            Term::Atom(erly_symbols::Atom::known("error")),
+            Term::Tuple(vec![
+                Term::Atom(erly_symbols::Atom::known("native_imports")),
+                singleton_list(
+                    Term::Tuple(vec![
+                        Term::Atom(erly_symbols::Atom::known("strict_reload_target")),
+                        Term::Atom(erly_symbols::Atom::known("required")),
+                        Term::SmallInteger(0),
                     ]),
-                    Term::nil(),
+                    Term::Nil,
                 ),
             ]),
         ]),
-        Term::atom(erly_symbols::Atom::known("good")),
-        Term::atom(erly_symbols::Atom::known("false")),
+        Term::Atom(erly_symbols::Atom::known("good")),
+        Term::Atom(erly_symbols::Atom::known("false")),
     ]);
     assert_eq!(value, expected);
 
@@ -493,7 +474,7 @@ fn load_binary_auto_purge_preserves_metadata_and_validation_precedence() {
 
     let value = drive_caller(&dir, "load_binary_policy_caller");
     assert!(
-        matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "ok"),
+        matches!(&value, Term::Atom(atom) if atom.as_str() == "ok"),
         "load-binary policy/metadata matrix failed: {value:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -557,7 +538,7 @@ fn load_binary_auto_purge_runs_on_load_once_and_restores_failed_candidate() {
 
     let value = drive_caller(&dir, "load_binary_hook_caller");
     assert!(
-        matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "ok"),
+        matches!(&value, Term::Atom(atom) if atom.as_str() == "ok"),
         "load-binary on_load terminal matrix failed: {value:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -625,9 +606,9 @@ fn load_binary_self_old_holder_dies_only_after_retained_candidate_publishes() {
 
     let value = drive_caller(&dir, "load_binary_self_caller");
     assert!(
-        matches!(value.view(), ReprView::Tuple(fields) if fields.len() == 2
-            && matches!(fields[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "killed")
-            && matches!(fields[1].view(), ReprView::Atom(atom) if atom.atom().as_str() == "none")),
+        matches!(&value, Term::Tuple(fields) if fields.len() == 2
+            && matches!(&fields[0], Term::Atom(atom) if atom.as_str() == "killed")
+            && matches!(&fields[1], Term::Atom(atom) if atom.as_str() == "none")),
         "self-old load published or resumed in the wrong order: {value:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -726,15 +707,14 @@ fn load_binary_external_fatal_during_local_hard_scan_drains_before_post_call_cod
                     .unwrap_or(false)
             });
             if let Some(requester) = requester {
-                sched.test_with_resident_ops(|residents| {
-                    residents.kill_old_code_holders(std::slice::from_ref(&requester));
-                    residents.queue_wakeup(requester);
-                });
+                sched.terminate_process(&requester, dreamvm_process::ExitReason::Kill);
                 injected = true;
             }
         }
         match result {
-            RunResult::Exited(pid, _, value) if pid == supervisor => Some(value),
+            RunResult::Exited(pid, _, value) if pid == supervisor => {
+                Some(owned_to_etf(value).expect("decode supervisor result"))
+            }
             RunResult::Exception(pid, error) if pid == supervisor => {
                 panic!("external-fatal supervisor raised: {error:?}")
             }
@@ -748,10 +728,10 @@ fn load_binary_external_fatal_during_local_hard_scan_drains_before_post_call_cod
         "fixture must kill the requester during its hard scan"
     );
     assert!(
-        matches!(value.view(), ReprView::Tuple(fields) if fields.len() == 3
-            && matches!(fields[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "killed")
-            && matches!(fields[1].view(), ReprView::Atom(atom) if atom.atom().as_str() == "none")
-            && matches!(fields[2].view(), ReprView::Int(3))),
+        matches!(&value, Term::Tuple(fields) if fields.len() == 3
+            && matches!(&fields[0], Term::Atom(atom) if atom.as_str() == "killed")
+            && matches!(&fields[1], Term::Atom(atom) if atom.as_str() == "none")
+            && matches!(&fields[2], Term::SmallInteger(3))),
         "external fatal exit overtook publication or post-call drain: {value:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -786,22 +766,22 @@ fn strict_ensure_loaded_rejection_removes_the_candidate_from_every_registry() {
     let value = drive_caller_with(&dir, "strict_ensure_caller", |sched| {
         sched.native_import_state().set_strict_imports(true);
     });
-    let expected = Term::tuple(vec![
-        Term::tuple(vec![
-            Term::atom(erly_symbols::Atom::known("error")),
-            Term::tuple(vec![
-                Term::atom(erly_symbols::Atom::known("native_imports")),
-                Term::cons(
-                    Term::tuple(vec![
-                        Term::atom(erly_symbols::Atom::known("strict_ensure_target")),
-                        Term::atom(erly_symbols::Atom::known("required")),
-                        Term::int(0),
+    let expected = Term::Tuple(vec![
+        Term::Tuple(vec![
+            Term::Atom(erly_symbols::Atom::known("error")),
+            Term::Tuple(vec![
+                Term::Atom(erly_symbols::Atom::known("native_imports")),
+                singleton_list(
+                    Term::Tuple(vec![
+                        Term::Atom(erly_symbols::Atom::known("strict_ensure_target")),
+                        Term::Atom(erly_symbols::Atom::known("required")),
+                        Term::SmallInteger(0),
                     ]),
-                    Term::nil(),
+                    Term::Nil,
                 ),
             ]),
         ]),
-        Term::atom(erly_symbols::Atom::known("false")),
+        Term::Atom(erly_symbols::Atom::known("false")),
     ]);
     assert_eq!(value, expected);
 
@@ -878,9 +858,9 @@ fn code_loading_pipeline_end_to_end() {
     compile(&erlc, &dir, "code_pipeline_caller", &caller_src);
 
     let value = drive_caller(&dir, "code_pipeline_caller");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
+    match &value {
+        Term::Atom(a) => assert_eq!(
+            a.as_str(),
             "true",
             "module_loaded must return true after finish_loading"
         ),
@@ -935,9 +915,9 @@ fn raw_finish_loading_runs_public_on_load_continuation() {
     );
 
     let value = drive_caller(&dir, "finish_after_caller");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
+    match &value {
+        Term::Atom(a) => assert_eq!(
+            a.as_str(),
             "published",
             "finish_after_on_load returned before the candidate was published"
         ),
@@ -992,15 +972,15 @@ fn finish_after_on_load_false_keeps_the_candidate_unpublished() {
     );
 
     let value = drive_caller(&dir, "finish_after_rejected_caller");
-    match value.view() {
-        ReprView::Tuple(values) if values.len() == 2 => {
+    match &value {
+        Term::Tuple(values) if values.len() == 2 => {
             assert!(matches!(
-                values[0].view(),
-                ReprView::Atom(atom) if atom.atom().as_str() == "true"
+                &values[0],
+                Term::Atom(atom) if atom.as_str() == "true"
             ));
             assert!(matches!(
-                values[1].view(),
-                ReprView::Atom(atom) if atom.atom().as_str() == "false"
+                &values[1],
+                Term::Atom(atom) if atom.as_str() == "false"
             ));
         }
         _ => panic!("expected {{true,false}}, got {value:?}"),
@@ -1034,9 +1014,9 @@ fn finish_loading_badarg_on_non_handle_list() {
     );
 
     let value = drive_caller(&dir, "finish_loading_badarg_caller");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
+    match &value {
+        Term::Atom(a) => assert_eq!(
+            a.as_str(),
             "caught_badarg",
             "finish_loading with invalid handle must raise badarg"
         ),
@@ -1065,8 +1045,8 @@ fn finish_loading_empty_batch_returns_ok() {
     );
 
     let value = drive_caller(&dir, "finish_loading_empty_caller");
-    match value.view() {
-        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "ok"),
+    match &value {
+        Term::Atom(atom) => assert_eq!(atom.as_str(), "ok"),
         _ => panic!("expected ok atom, got {value:?}"),
     }
 
@@ -1104,9 +1084,9 @@ fn code_root_dir_and_lib_dir_return_strings() {
     );
 
     let value = drive_caller(&dir, "root_dir_caller");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
+    match &value {
+        Term::Atom(a) => assert_eq!(
+            a.as_str(),
             "ok",
             "code:root_dir/0 and code:lib_dir/0 must return non-empty charlists"
         ),
@@ -1163,9 +1143,9 @@ fn code_load_binary_loads_module_from_bytes() {
     compile(&erlc, &dir, "lb_caller", &caller_src);
 
     let value = drive_caller(&dir, "lb_caller");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
+    match &value {
+        Term::Atom(a) => assert_eq!(
+            a.as_str(),
             "loaded_ok",
             "code:load_binary/3 must load the module and make is_loaded return {{file,_}}"
         ),
@@ -1237,9 +1217,9 @@ fn code_load_binary_atom_filename_round_trips_verbatim() {
     compile(&erlc, &dir, "lba_caller", &caller_src);
 
     let value = drive_caller(&dir, "lba_caller");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
+    match &value {
+        Term::Atom(a) => assert_eq!(
+            a.as_str(),
             "atom_ok",
             "code:load_binary/3 with an atom filename must make which/is_loaded \
              report the atom verbatim (cover relies on this)"
@@ -1366,9 +1346,9 @@ fn code_delete_promotes_staged_etf_entry_soft_purge_does_not_and_empty_finish_fl
     compile(&erlc, &dir, "purge_lifecycle_caller", &caller_src);
 
     let value = drive_caller(&dir, "purge_lifecycle_caller");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
+    match &value {
+        Term::Atom(a) => assert_eq!(
+            a.as_str(),
             "lifecycle_ok",
             "two-version lifecycle (load -> upgrade -> check_old -> soft_purge) must work"
         ),
@@ -1460,9 +1440,9 @@ fn code_atomic_load_success_promotes_staged_etf_entry_in_one_batch_flip() {
     compile(&erlc, &dir, "al_caller", &caller_src);
 
     let value = drive_caller(&dir, "al_caller");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
+    match &value {
+        Term::Atom(a) => assert_eq!(
+            a.as_str(),
             "atomic_ok",
             "code:atomic_load/1 must commit all modules and make them is_loaded"
         ),
@@ -1517,9 +1497,9 @@ fn code_atomic_load_partial_failure_does_not_promote_staged_etf_entry() {
     compile(&erlc, &dir, "al_pf_caller", &caller_src);
 
     let value = drive_caller(&dir, "al_pf_caller");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
+    match &value {
+        Term::Atom(a) => assert_eq!(
+            a.as_str(),
             "partial_ok",
             "a failing entry must poison the batch; nothing committed"
         ),
@@ -1562,9 +1542,9 @@ fn code_atomic_load_rejects_duplicated_module() {
     );
 
     let value = drive_caller(&dir, "al_dup_caller");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
+    match &value {
+        Term::Atom(a) => assert_eq!(
+            a.as_str(),
             "dup_ok",
             "a duplicated module must reject the batch with reason `duplicated`"
         ),
@@ -1646,9 +1626,9 @@ fn code_atomic_load_rejects_not_purged_and_commits_nothing() {
     compile(&erlc, &dir, "al_np_caller", &caller_src);
 
     let value = drive_caller(&dir, "al_np_caller");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
+    match &value {
+        Term::Atom(a) => assert_eq!(
+            a.as_str(),
             "np_ok",
             "old code must reject the batch with `not_purged`, committing nothing"
         ),
@@ -1692,9 +1672,9 @@ fn code_atomic_load_rejects_on_load_module() {
     );
 
     let value = drive_caller(&dir, "al_onload_caller");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
+    match &value {
+        Term::Atom(a) => assert_eq!(
+            a.as_str(),
             "onload_ok",
             "an -on_load module must reject the batch with `on_load_not_allowed`"
         ),
@@ -1741,8 +1721,8 @@ fn code_atomic_load_duplicated_wins_over_badfile() {
     );
 
     let value = drive_caller(&dir, "al_dvb_caller");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "dvb_ok"),
+    match &value {
+        Term::Atom(a) => assert_eq!(a.as_str(), "dvb_ok"),
         _ => panic!("expected dvb_ok, got {value:?}"),
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -1773,8 +1753,8 @@ fn code_atomic_load_duplicated_wins_over_nofile() {
     );
 
     let value = drive_caller(&dir, "al_dm_caller");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "dm_ok"),
+    match &value {
+        Term::Atom(a) => assert_eq!(a.as_str(), "dm_ok"),
         _ => panic!("expected dm_ok, got {value:?}"),
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -1803,8 +1783,8 @@ fn code_atomic_load_triple_duplicate_yields_two_entries() {
     );
 
     let value = drive_caller(&dir, "al_td_caller");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "td_ok"),
+    match &value {
+        Term::Atom(a) => assert_eq!(a.as_str(), "td_ok"),
         _ => panic!("expected td_ok, got {value:?}"),
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -1846,8 +1826,8 @@ fn code_atomic_load_badfile_wins_over_on_load() {
     );
 
     let value = drive_caller(&dir, "al_bvo_caller");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "bvo_ok"),
+    match &value {
+        Term::Atom(a) => assert_eq!(a.as_str(), "bvo_ok"),
         _ => panic!("expected bvo_ok, got {value:?}"),
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -1880,8 +1860,8 @@ fn code_atomic_load_binary_form_errors_precede_atom_form() {
     );
 
     let value = drive_caller(&dir, "al_eo_caller");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "eo_ok"),
+    match &value {
+        Term::Atom(a) => assert_eq!(a.as_str(), "eo_ok"),
         _ => panic!("expected eo_ok, got {value:?}"),
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -1919,11 +1899,11 @@ fn code_atomic_load_malformed_element_raises_function_clause() {
     );
 
     let value = drive_caller(&dir, "al_be_caller");
-    match value.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => match (elems[0].view(), elems[1].view()) {
-            (ReprView::Atom(a), ReprView::Atom(b)) => {
-                assert_eq!(a.atom().as_str(), "fc1", "non-atom module must raise");
-                assert_eq!(b.atom().as_str(), "fc2", "binary filename must raise");
+    match &value {
+        Term::Tuple(elems) if elems.len() == 2 => match (&elems[0], &elems[1]) {
+            (Term::Atom(a), Term::Atom(b)) => {
+                assert_eq!(a.as_str(), "fc1", "non-atom module must raise");
+                assert_eq!(b.as_str(), "fc2", "binary filename must raise");
             }
             _ => panic!("expected {{fc1, fc2}}, got {value:?}"),
         },
@@ -1958,9 +1938,9 @@ fn code_atomic_load_non_list_raises_function_clause() {
     );
 
     let value = drive_caller(&dir, "al_nonlist_caller");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
+    match &value {
+        Term::Atom(a) => assert_eq!(
+            a.as_str(),
             "fc_ok",
             "a non-list argument must raise function_clause, not return a tuple"
         ),
@@ -2034,18 +2014,18 @@ fn cold_load_abs_does_not_block_other_beam_processes() {
     let value = drive_caller(&dir, "cold_load_caller");
     writer.join().expect("writer thread");
 
-    let ReprView::Tuple(result) = value.view() else {
+    let Term::Tuple(result) = &value else {
         panic!("expected load result and ticker count, got {value:?}");
     };
     assert_eq!(result.len(), 2);
     assert!(
-        matches!(result[0].view(), ReprView::Tuple(load) if load.len() == 2
-            && matches!(load[0].view(), ReprView::Atom(a) if a.atom().as_str() == "module")
-            && matches!(load[1].view(), ReprView::Atom(a) if a.atom().as_str() == "cold_load_target")),
+        matches!(&result[0], Term::Tuple(load) if load.len() == 2
+            && matches!(&load[0], Term::Atom(a) if a.as_str() == "module")
+            && matches!(&load[1], Term::Atom(a) if a.as_str() == "cold_load_target")),
         "cold load failed: {value:?}"
     );
     assert!(
-        matches!(result[1].view(), ReprView::Int(count) if count > 0),
+        integer(&result[1]).is_some_and(|count| count > 0),
         "ticker made no progress while filesystem load waited: {value:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -2121,18 +2101,18 @@ fn cancelling_cold_load_rolls_back_and_releases_code_lane() {
 
     let value = drive_caller(&dir, "cancel_load_caller");
     writer.join().expect("writer thread");
-    let ReprView::Tuple(result) = value.view() else {
+    let Term::Tuple(result) = &value else {
         panic!("expected cancellation observation and later load, got {value:?}");
     };
     assert_eq!(result.len(), 2);
     assert!(
-        matches!(result[0].view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
+        matches!(&result[0], Term::Atom(a) if a.as_str() == "false"),
         "cancelled generation became visible: {value:?}"
     );
     assert!(
-        matches!(result[1].view(), ReprView::Tuple(load) if load.len() == 2
-            && matches!(load[0].view(), ReprView::Atom(a) if a.atom().as_str() == "module")
-            && matches!(load[1].view(), ReprView::Atom(a) if a.atom().as_str() == "cancel_load_target")),
+        matches!(&result[1], Term::Tuple(load) if load.len() == 2
+            && matches!(&load[0], Term::Atom(a) if a.as_str() == "module")
+            && matches!(&load[1], Term::Atom(a) if a.as_str() == "cancel_load_target")),
         "code lane did not accept the later load: {value:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -2167,10 +2147,10 @@ fn explicit_load_file_runs_on_load_before_publication() {
     );
     let value = drive_caller(&dir, "explicit_on_load_ok_caller");
     assert!(
-        matches!(value.view(), ReprView::Tuple(result) if result.len() == 2
-            && matches!(result[0].view(), ReprView::Tuple(load) if load.len() == 2
-                && matches!(load[0].view(), ReprView::Atom(a) if a.atom().as_str() == "module"))
-            && matches!(result[1].view(), ReprView::Atom(a) if a.atom().as_str() == "ran")),
+        matches!(&value, Term::Tuple(result) if result.len() == 2
+            && matches!(&result[0], Term::Tuple(load) if load.len() == 2
+                && matches!(&load[0], Term::Atom(a) if a.as_str() == "module"))
+            && matches!(&result[1], Term::Atom(a) if a.as_str() == "ran")),
         "load returned before its on_load hook completed: {value:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -2305,11 +2285,11 @@ fn explicit_load_file_rolls_back_failed_on_load() {
     );
     let value = drive_caller(&dir, "explicit_on_load_fail_caller");
     assert!(
-        matches!(value.view(), ReprView::Tuple(result) if result.len() == 2
-            && matches!(result[0].view(), ReprView::Tuple(load) if load.len() == 2
-                && matches!(load[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error")
-                && matches!(load[1].view(), ReprView::Atom(a) if a.atom().as_str() == "on_load_failure"))
-            && matches!(result[1].view(), ReprView::Atom(a) if a.atom().as_str() == "false")),
+        matches!(&value, Term::Tuple(result) if result.len() == 2
+            && matches!(&result[0], Term::Tuple(load) if load.len() == 2
+                && matches!(&load[0], Term::Atom(a) if a.as_str() == "error")
+                && matches!(&load[1], Term::Atom(a) if a.as_str() == "on_load_failure"))
+            && matches!(&result[1], Term::Atom(a) if a.as_str() == "false")),
         "failed on_load candidate was not rolled back: {value:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -2340,7 +2320,7 @@ fn code_query_work_is_charged_to_the_calling_process() {
     }
     let value = drive_caller(&dir, "query_reductions_caller");
     assert!(
-        matches!(value.view(), ReprView::Int(reductions) if reductions >= 64),
+        integer(&value).is_some_and(|reductions| reductions >= 64),
         "whole-path query work was not charged to its caller: {value:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -2381,10 +2361,10 @@ fn ensure_modules_loaded_runs_each_on_load_candidate_in_sequence() {
     );
     let value = drive_caller(&dir, "ensure_many_hooks_caller");
     assert!(
-        matches!(value.view(), ReprView::Tuple(result) if result.len() == 3
-            && matches!(result[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok")
-            && matches!(result[1].view(), ReprView::Atom(a) if a.atom().as_str() == "a")
-            && matches!(result[2].view(), ReprView::Atom(a) if a.atom().as_str() == "b")),
+        matches!(&value, Term::Tuple(result) if result.len() == 3
+            && matches!(&result[0], Term::Atom(a) if a.as_str() == "ok")
+            && matches!(&result[1], Term::Atom(a) if a.as_str() == "a")
+            && matches!(&result[2], Term::Atom(a) if a.as_str() == "b")),
         "ensure_modules_loaded did not finish every on_load candidate: {value:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -2423,8 +2403,8 @@ fn scheduler_code_service_ensure_many_ghost_only_does_not_flip_etf_entries() {
     );
     let value = drive_caller(&dir, "ensure_many_ghost_etf_caller");
     assert!(
-        matches!(value.view(), ReprView::Atom(atom)
-            if atom.atom().as_str() == "ghost_only_stays_staged"),
+        matches!(&value, Term::Atom(atom)
+            if atom.as_str() == "ghost_only_stays_staged"),
         "ghost-only ensure_modules_loaded promoted staged ETF entries: {value:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
