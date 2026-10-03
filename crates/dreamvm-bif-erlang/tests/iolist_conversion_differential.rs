@@ -20,7 +20,6 @@
 //! scope for a `dreamvm-bif-erlang` unit battery and exercised in the interp
 //! tests instead.
 
-mod mock_interner;
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
 use dreamvm_error::Class;

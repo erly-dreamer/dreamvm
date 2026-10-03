@@ -13,7 +13,6 @@
 
 #[path = "support/env_bif.rs"]
 mod env_bif;
-mod mock_interner;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

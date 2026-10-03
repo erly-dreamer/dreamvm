@@ -18,13 +18,11 @@
 //! # v0.2 scope
 //!
 //! - Integer-valued return entries: compared via `str::parse::<i64>`.
-//! - Boolean atom return entries (`"true"` / `"false"`): compared via
-//!   `mock_interner::true_term()` / `false_term()` (same path as BIF bodies).
+//! - Boolean atom return entries (`"true"` / `"false"`): compared by atom identity.
 //! - Exception entries: asserted as `Err(_)`.
 //! - Atom-valued arg entries (e.g. `is_integer(foo)`): deferred until
 //!   `parse_term_notation` supports atom notation.
 
-mod mock_interner;
 
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_error::NativeOutcome;

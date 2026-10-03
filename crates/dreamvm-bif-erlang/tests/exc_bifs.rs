@@ -3,7 +3,6 @@
 //! Coverage:
 //! - `raise/3` validates supplied stacktraces.
 
-mod mock_interner;
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
 use dreamvm_error::Class;
