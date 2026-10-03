@@ -10,38 +10,38 @@
 //!   - the HYGIENE case: a reply to an alias unregistered by the caller's
 //!     timeout DROPS silently, where the old shortcut delivered mailbox garbage.
 //!
-//! Both drive the REAL scheduler drain (`HostOp::Send { LocalAliasRef }` ->
-//! `deliver_send_prio` -> the alias resolution). No `.beam` needed -- this is the
+//! Both drive the REAL scheduler drain (`HostOp::OffVmSendSource { LocalAliasRef }` ->
+//! selected publication -> the alias resolution). No `.beam` needed -- this is the
 //! delivery seam, not bytecode execution.
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_node_substrate::{HostOp, SendDest};
+use dreamvm_node_substrate::{HostOp, SelectedHostSendSource, SendDest};
 use dreamvm_process::CompletionSender;
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{OffHeapTerm, Ref as DreamRef, Term};
+use dreamvm_term::{OwnedTerm, Ref as DreamRef};
+use erly_etf::Term;
 use tokio::sync::oneshot;
 
-fn reply_channel() -> (CompletionSender, oneshot::Receiver<OffHeapTerm>) {
-    let (tx, rx) = oneshot::channel::<OffHeapTerm>();
-    let sender = CompletionSender::new(move |term| {
+fn reply_channel() -> (CompletionSender, oneshot::Receiver<OwnedTerm>) {
+    let (tx, rx) = oneshot::channel::<OwnedTerm>();
+    let sender = CompletionSender::new_owned(move |term| {
         let _ = tx.send(term);
     });
     (sender, rx)
 }
 
-/// Push a `HostOp::Send` to a local alias ref and pump the drain a few slots.
+/// Push a `HostOp::OffVmSendSource` to a local alias ref and pump the drain a few slots.
 fn send_to_local_alias(sched: &mut Scheduler, alias: DreamRef, msg: Term) {
-    let from = sched
-        .vm_identity_domain()
-        .mint_pid(1, 0)
-        .expect("the synthetic sender fits this scheduler VM");
+    let from = sched.test_admit_resident(dreamvm_process::SpawnOpts::default());
+    let source = SelectedHostSendSource::from_etf(&msg, sched.vm_identity_domain())
+        .expect("prepare exact off-VM alias reply source");
     sched
         .host_op_sender()
-        .send(HostOp::Send {
+        .send(HostOp::OffVmSendSource {
             from,
             dest: SendDest::LocalAliasRef { alias_ref: alias },
-            msg: OffHeapTerm::detach(&msg),
+            source,
         })
         .expect("host op queued");
     for _ in 0..10 {
@@ -63,13 +63,15 @@ fn local_alias_reply_reaches_an_off_vm_channel_caller() {
 
     // The server replies to the alias ref: the drain resolves the channel alias
     // and hands the term to the waiting caller.
-    send_to_local_alias(&mut sched, alias, Term::int(42));
+    send_to_local_alias(&mut sched, alias, Term::SmallInteger(42));
 
     assert_eq!(
-        rx.try_recv()
-            .expect("the channel caller received its reply")
-            .into_term(),
-        Term::int(42),
+        dreamvm_etf::owned_to_etf(
+            rx.try_recv()
+                .expect("the channel caller received its reply")
+        )
+        .expect("project actual owned alias reply"),
+        Term::SmallInteger(42),
     );
 }
 
@@ -96,7 +98,7 @@ fn local_alias_reply_after_timeout_unregister_drops_silently() {
 
     // A late server reply to the now-spent alias must DROP silently (no panic, no
     // misrouted mailbox garbage).
-    send_to_local_alias(&mut sched, alias, Term::int(99));
+    send_to_local_alias(&mut sched, alias, Term::SmallInteger(99));
 
     assert!(
         matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed)),

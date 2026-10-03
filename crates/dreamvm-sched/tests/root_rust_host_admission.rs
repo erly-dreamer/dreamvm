@@ -14,7 +14,7 @@ use dreamvm_rust_process::RustProcess;
 use dreamvm_sched::{
     RootRustHostAdmissionError, RootRustHostConfig, Scheduler, SchedulerSet, home_index,
 };
-use dreamvm_term::Term;
+use dreamvm_term::OwnedTerm;
 
 struct RootProbe {
     tracker: PendingMessageTracker,
@@ -32,9 +32,20 @@ impl RustProcess for RootProbe {
         Some(self.tracker.clone())
     }
 
-    fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+    fn handle_message_owned(&mut self, _msg: OwnedTerm) -> Vec<OwnedTerm> {
         Vec::new()
     }
+}
+
+fn terminate_and_drive(scheduler: &mut Scheduler, pid: &dreamvm_term::Pid) {
+    scheduler.terminate_process(pid, ExitReason::Kill);
+    for _ in 0..10_000 {
+        if !scheduler.test_contains_resident(pid) {
+            return;
+        }
+        let _ = scheduler.run_one();
+    }
+    panic!("root host physical retirement did not finish within bounded slots");
 }
 
 #[test]
@@ -74,10 +85,10 @@ fn sibling_root_host_publishes_and_retires_its_exact_static_home() {
     assert!(owner.test_contains_resident(&routed));
     assert!(!sibling.test_contains_resident(&routed));
 
-    owner.terminate_process(&routed, ExitReason::Kill);
+    terminate_and_drive(&mut owner, &routed);
     assert_eq!(placement.get(&routed), None);
     for pid in admitted {
-        owner.terminate_process(&pid, ExitReason::Kill);
+        terminate_and_drive(&mut owner, &pid);
     }
 }
 
@@ -176,7 +187,7 @@ fn sibling_root_name_race_keeps_one_exact_live_host() {
                 });
                 inspect_barrier.wait();
                 if owns_winner {
-                    scheduler.terminate_process(&winner, ExitReason::Kill);
+                    terminate_and_drive(&mut scheduler, &winner);
                 }
                 cleanup_barrier.wait();
                 let report = OwnerReport {

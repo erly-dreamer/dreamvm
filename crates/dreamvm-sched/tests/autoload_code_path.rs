@@ -1239,6 +1239,9 @@ fn nested_apply_3_callable_purge_restores_all_outer_inputs() {
                 parked = true;
                 break;
             }
+            // Selected argument materialization can yield before reaching the
+            // exact callable-purge wait; it consumes the same bounded turns.
+            RunResult::Yielded(pid) if pid == entry => {}
             RunResult::ResidentActionWait(_)
             | RunResult::ProfileDeliveryWait
             | RunResult::Drained => sched.park_for_io_public(10),
