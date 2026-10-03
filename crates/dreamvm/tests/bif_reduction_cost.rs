@@ -1,15 +1,15 @@
-//! K3 Gap B: size-proportional BIF reduction costs -- differential probe.
+//! K3 Gap B: size-proportional BIF reduction costs, differential probe.
 //!
 //! The size-proportional BIFs (`length/1`, `++/2`, `binary_to_list/1`,
 //! `list_to_binary/1`) charge reductions proportional to their input size --
 //! some through the cost DSL `len(argN) / D`, `length/1` and
 //! `binary_to_list/1` through their continuations. This pins the two
 //! *observable* properties the
-//! reduction-cost model decided matter -- and does so by SHAPE (growth slope +
+//! reduction-cost model decided matter, and does so by SHAPE (growth slope +
 //! yielding), not exact reduction integers, per
 //! `docs/design/scheduler/reduction-cost-model.md` section 3.2:
 //!
-//!   1. SLOPE -- the `process_info(reductions)` delta for a fixed loop of BIF
+//!   1. SLOPE, the `process_info(reductions)` delta for a fixed loop of BIF
 //!      calls grows when the input size grows. Run over a 10x-larger input, the
 //!      delta must be materially larger. With the old flat cost the delta was
 //!      ~constant (slope ~0); the growth is the proof the charge is now
@@ -17,7 +17,7 @@
 //!      precedent (lower bound + monotonicity, never equality): we assert
 //!      `large > small * MARGIN`, not `large == OTP_large`.
 //!
-//!   2. YIELDING -- a process running a proportional-BIF loop yields enough
+//!   2. YIELDING, a process running a proportional-BIF loop yields enough
 //!      that a sibling makes progress: the sibling's `tick` markers reach the
 //!      parent mailbox before the loop returns. This is the BEAM-compat
 //!      must-fix (a process must not monopolise a scheduler unboundedly longer
@@ -34,7 +34,6 @@
 //! ADR 0008: real `.beam` fixture compiled against OTP 29.0.5.
 
 use dreamvm::Vm;
-use dreamvm_term::Term;
 use erly_etf::Term as EtfTerm;
 use std::process::Command;
 
@@ -52,13 +51,13 @@ fn build_vm() -> Vm {
     vm
 }
 
-fn run_terms(vm: &Vm, module: &str, fun: &str, args: &[Term]) -> Result<EtfTerm, dreamvm::VmError> {
-    let args = args
-        .iter()
-        .map(dreamvm_etf::dream_to_etf)
-        .collect::<Result<Vec<_>, _>>()
-        .expect("fixture input projects to ETF");
-    selected_value::run_etf(vm, module, fun, &args).map(selected_value::into_etf)
+fn run_terms(
+    vm: &Vm,
+    module: &str,
+    fun: &str,
+    args: &[EtfTerm],
+) -> Result<EtfTerm, dreamvm::VmError> {
+    selected_value::run_etf(vm, module, fun, args).map(selected_value::into_etf)
 }
 
 fn run(vm: &mut Vm, fun: &str) -> EtfTerm {
@@ -68,7 +67,7 @@ fn run(vm: &mut Vm, fun: &str) -> EtfTerm {
 
 fn tuple(t: &EtfTerm) -> Vec<EtfTerm> {
     match t {
-        EtfTerm::Tuple(e) => e.clone(),
+        EtfTerm::Tuple(e) => e.elements.clone(),
         other => panic!("expected tuple, got {other:?}"),
     }
 }
@@ -85,33 +84,40 @@ fn bool_atom(t: &EtfTerm) -> bool {
     }
 }
 
-fn int_list(values: &[i64]) -> dreamvm_term::Term {
-    values
-        .iter()
-        .rev()
-        .fold(dreamvm_term::Term::nil(), |tail, value| {
-            dreamvm_term::Term::cons(dreamvm_term::Term::int(*value), tail)
-        })
+fn int_list(values: &[i64]) -> EtfTerm {
+    term_list(
+        values
+            .iter()
+            .map(|value| EtfTerm::Integer((*value).try_into().expect("small fixture integer"))),
+    )
 }
 
-fn repeated_list(
-    count: usize,
-    value: dreamvm_term::Term,
-    tail: dreamvm_term::Term,
-) -> dreamvm_term::Term {
-    (0..count).fold(tail, |tail, _| {
-        dreamvm_term::Term::cons(value.clone(), tail)
-    })
+fn repeated_list(count: usize, value: EtfTerm, tail: EtfTerm) -> EtfTerm {
+    let mut elements = vec![value; count];
+    // Keep large input spines in one ETF vector, including their final suffix.
+    match &tail {
+        EtfTerm::List {
+            elements: suffix,
+            tail: final_tail,
+        } => {
+            elements.extend_from_slice(suffix);
+            EtfTerm::List {
+                elements,
+                tail: final_tail.clone(),
+            }
+        }
+        _ => EtfTerm::List {
+            elements,
+            tail: Box::new(tail),
+        },
+    }
 }
 
-fn term_list(values: impl IntoIterator<Item = dreamvm_term::Term>) -> dreamvm_term::Term {
-    let values: Vec<_> = values.into_iter().collect();
-    values
-        .into_iter()
-        .rev()
-        .fold(dreamvm_term::Term::nil(), |tail, value| {
-            dreamvm_term::Term::cons(value, tail)
-        })
+fn term_list(values: impl IntoIterator<Item = EtfTerm>) -> EtfTerm {
+    EtfTerm::List {
+        elements: values.into_iter().collect(),
+        tail: Box::new(EtfTerm::Nil),
+    }
 }
 
 fn proper_list_len(term: &EtfTerm) -> usize {
@@ -142,11 +148,11 @@ fn byte_list_edges(term: &EtfTerm) -> (usize, i64, i64) {
 /// equal (the loop's own baseline reductions are identical); the proportional
 /// charge is what pulls the LARGE delta above the SMALL one.
 ///
-/// The margin is deliberately loose (1.5x) -- the exact slope depends on the
+/// The margin is deliberately loose (1.5x), the exact slope depends on the
 /// divisor and the loop's per-iteration baseline, which is internal latitude.
 /// What is load-bearing is *monotone growth with input size*, the signal that
 /// distinguishes a proportional charge from a flat one. (A flat-cost build
-/// produces a ratio of ~1.0 and fails this assertion -- the failing-test-first
+/// produces a ratio of ~1.0 and fails this assertion, the failing-test-first
 /// proof.)
 #[test]
 fn reductions_grow_with_input_size_for_proportional_bifs() {
@@ -169,7 +175,7 @@ fn reductions_grow_with_input_size_for_proportional_bifs() {
         );
         assert!(
             large * MARGIN_DEN > small * MARGIN_NUM,
-            "{name}: reduction delta must GROW with input size -- 10x input \
+            "{name}: reduction delta must GROW with input size, 10x input \
              must charge >= 1.5x reductions (small={small}, large={large}, \
              ratio={:.2}). A ratio near 1.0 means the cost is still FLAT, not \
              size-proportional (pre-Gap-B behaviour).",
@@ -207,7 +213,7 @@ fn proportional_bif_loop_yields_to_sibling() {
 fn yielding_binary_to_list_interleaves_and_completes() {
     const SIZE: usize = (4_000 + 1) * 256 + 17;
     let vm = build_vm();
-    let binary = dreamvm_term::Term::binary((0..SIZE).map(|i| i as u8).collect());
+    let binary = EtfTerm::Binary((0..SIZE).map(|i| i as u8).collect());
     let result = run_terms(
         &vm,
         "bif_reduction_cost",
@@ -228,7 +234,7 @@ fn yielding_binary_to_list_interleaves_and_completes() {
 fn yielding_binary_to_list_preserves_tail_return_and_upfront_badarg() {
     const SIZE: usize = (4_000 + 1) * 256 + 17;
     let vm = build_vm();
-    let binary = dreamvm_term::Term::binary((0..SIZE).map(|i| i as u8).collect());
+    let binary = EtfTerm::Binary((0..SIZE).map(|i| i as u8).collect());
     let result = run_terms(&vm, "bif_reduction_cost", "binary_to_list_tail", &[binary])
         .expect("multi-slice binary_to_list completes through tail position");
     assert_eq!(byte_list_edges(&result), (SIZE, 0, (SIZE - 1) as u8 as i64));
@@ -237,7 +243,7 @@ fn yielding_binary_to_list_preserves_tail_return_and_upfront_badarg() {
         &vm,
         "bif_reduction_cost",
         "binary_to_list_catch",
-        &[dreamvm_term::Term::int(9)],
+        &[EtfTerm::Integer(9)],
     )
     .expect("non-bitstring badarg re-enters catch");
     match &result {
@@ -253,13 +259,10 @@ fn yielding_binary_to_list_preserves_tail_return_and_upfront_badarg() {
 fn yielding_longest_common_binary_interleaves_and_preserves_direction() {
     let vm = build_vm();
     let common = vec![b'x'; 5_001];
-    let prefix_bins = dreamvm_term::Term::cons(
-        dreamvm_term::Term::binary(common.clone()),
-        dreamvm_term::Term::cons(
-            dreamvm_term::Term::binary(common.clone()),
-            dreamvm_term::Term::nil(),
-        ),
-    );
+    let prefix_bins = term_list([
+        EtfTerm::Binary(common.clone()),
+        EtfTerm::Binary(common.clone()),
+    ]);
     let result = run_terms(
         &vm,
         "bif_reduction_cost",
@@ -278,13 +281,7 @@ fn yielding_longest_common_binary_interleaves_and_preserves_direction() {
     first.extend_from_slice(&common);
     let mut second = vec![b'b'];
     second.extend_from_slice(&common);
-    let suffix_bins = dreamvm_term::Term::cons(
-        dreamvm_term::Term::binary(first),
-        dreamvm_term::Term::cons(
-            dreamvm_term::Term::binary(second),
-            dreamvm_term::Term::nil(),
-        ),
-    );
+    let suffix_bins = term_list([EtfTerm::Binary(first), EtfTerm::Binary(second)]);
     let result = run_terms(
         &vm,
         "bif_reduction_cost",
@@ -300,9 +297,9 @@ fn yielding_binary_join_interleaves_and_reports_late_badarg() {
     const JOIN_SLICE_BYTES: usize = 256 * 4_000;
 
     let vm = build_vm();
-    let large = dreamvm_term::Term::binary(vec![b'a'; JOIN_SLICE_BYTES + 1]);
-    let parts = term_list([large.clone(), dreamvm_term::Term::binary(vec![b'b'])]);
-    let separator = dreamvm_term::Term::binary(vec![b',']);
+    let large = EtfTerm::Binary(vec![b'a'; JOIN_SLICE_BYTES + 1]);
+    let parts = term_list([large.clone(), EtfTerm::Binary(vec![b'b'])]);
+    let separator = EtfTerm::Binary(vec![b',']);
     let result = run_terms(
         &vm,
         "bif_reduction_cost",
@@ -327,10 +324,7 @@ fn yielding_binary_join_interleaves_and_reports_late_badarg() {
         "bif_reduction_cost",
         "binary_join_tail",
         &[
-            term_list([
-                dreamvm_term::Term::binary(vec![b'a']),
-                dreamvm_term::Term::binary(vec![b'b']),
-            ]),
+            term_list([EtfTerm::Binary(vec![b'a']), EtfTerm::Binary(vec![b'b'])]),
             separator.clone(),
         ],
     )
@@ -340,7 +334,10 @@ fn yielding_binary_join_interleaves_and_reports_late_badarg() {
     };
     assert_eq!(bytes, b"a,b");
 
-    let improper = dreamvm_term::Term::cons(large, dreamvm_term::Term::int(9));
+    let improper = EtfTerm::List {
+        elements: vec![large],
+        tail: Box::new(EtfTerm::Integer(9)),
+    };
     let result = run_terms(
         &vm,
         "bif_reduction_cost",
@@ -360,7 +357,7 @@ fn yielding_binary_join_interleaves_and_reports_late_badarg() {
 fn yielding_suffix_interleaves_and_reports_late_badarg() {
     let vm = build_vm();
     let suffix = int_list(&[2, 3]);
-    let list = repeated_list(64_001, dreamvm_term::Term::int(1), int_list(&[2, 3]));
+    let list = repeated_list(64_001, EtfTerm::Integer(1), int_list(&[2, 3]));
     let result = run_terms(
         &vm,
         "bif_reduction_cost",
@@ -384,16 +381,12 @@ fn yielding_suffix_interleaves_and_reports_late_badarg() {
     .expect("tail-position suffix check completes");
     assert!(!bool_atom(&result));
 
-    let improper = repeated_list(
-        64_001,
-        dreamvm_term::Term::int(1),
-        dreamvm_term::Term::int(9),
-    );
+    let improper = repeated_list(64_001, EtfTerm::Integer(1), EtfTerm::Integer(9));
     let result = run_terms(
         &vm,
         "bif_reduction_cost",
         "suffix_catch",
-        &[dreamvm_term::Term::nil(), improper],
+        &[EtfTerm::Nil, improper],
     )
     .expect("late suffix badarg re-enters catch");
     let EtfTerm::Atom(atom) = &result else {
@@ -409,7 +402,7 @@ fn yielding_suffix_interleaves_and_reports_late_badarg() {
 fn yielding_crc32_interleaves_and_completes() {
     const SIZE: usize = 40_000 + 17;
     let vm = build_vm();
-    let binary = dreamvm_term::Term::binary(vec![b'x'; SIZE]);
+    let binary = EtfTerm::Binary(vec![b'x'; SIZE]);
     let expected = run_terms(
         &vm,
         "bif_reduction_cost",
@@ -430,10 +423,10 @@ fn yielding_crc32_interleaves_and_completes() {
 #[test]
 fn yielding_crc32_preserves_late_badarg() {
     let vm = build_vm();
-    let invalid = dreamvm_term::Term::cons(
-        dreamvm_term::Term::binary(vec![b'x'; 40_000]),
-        dreamvm_term::Term::atom("bad".parse().expect("test atom")),
-    );
+    let invalid = EtfTerm::List {
+        elements: vec![EtfTerm::Binary(vec![b'x'; 40_000])],
+        tail: Box::new(EtfTerm::Atom(erly_symbols::Atom::known("bad").into())),
+    };
     let result = run_terms(&vm, "bif_reduction_cost", "crc32_catch", &[invalid])
         .expect("late CRC32 badarg re-enters catch");
     match &result {
@@ -487,14 +480,11 @@ fn crc32_observable_contract_matches_pinned_otp() {
         .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).expect("OTP emitted valid hex"))
         .collect::<Vec<_>>();
     let expected =
-        dreamvm_etf::binary_to_term(&etf).expect("decode pinned C BEAM CRC32 oracle ETF");
+        erly_etf::decode_with_prefix(&etf).expect("decode pinned C BEAM CRC32 oracle ETF");
 
     let mut vm = build_vm();
     let actual = run(&mut vm, "crc32_oracle");
-    assert_eq!(
-        actual,
-        dreamvm_etf::dream_to_etf(&expected).expect("OTP result projects to ETF")
-    );
+    assert_eq!(actual, expected);
 }
 
 /// Direct tests establish the stage boundary and exact root enumeration; this
@@ -503,10 +493,11 @@ fn crc32_observable_contract_matches_pinned_otp() {
 #[test]
 fn yielding_subtract_interleaves_and_completes() {
     let vm = build_vm();
-    let lhs = (0..200_000).fold(dreamvm_term::Term::nil(), |tail, _| {
-        dreamvm_term::Term::cons(dreamvm_term::Term::int(1), tail)
-    });
-    let rhs = dreamvm_term::Term::cons(dreamvm_term::Term::int(2), dreamvm_term::Term::nil());
+    let lhs = repeated_list(200_000, EtfTerm::Integer(1), EtfTerm::Nil);
+    let rhs = EtfTerm::List {
+        elements: vec![EtfTerm::Integer(2)],
+        tail: Box::new(EtfTerm::Nil),
+    };
     let result = run_terms(
         &vm,
         "bif_reduction_cost",
@@ -525,22 +516,21 @@ fn yielding_subtract_interleaves_and_completes() {
 #[test]
 fn yielding_subtract_preserves_tail_return_and_late_badarg() {
     let vm = build_vm();
-    let lhs = (0..200_000).fold(dreamvm_term::Term::nil(), |tail, _| {
-        dreamvm_term::Term::cons(dreamvm_term::Term::int(1), tail)
-    });
-    let rhs = dreamvm_term::Term::cons(dreamvm_term::Term::int(1), dreamvm_term::Term::nil());
+    let lhs = repeated_list(200_000, EtfTerm::Integer(1), EtfTerm::Nil);
+    let rhs = EtfTerm::List {
+        elements: vec![EtfTerm::Integer(1)],
+        tail: Box::new(EtfTerm::Nil),
+    };
     let result = run_terms(&vm, "bif_reduction_cost", "subtract_tail", &[lhs, rhs])
         .expect("multi-slice subtract completes through tail position");
     assert_eq!(proper_list_len(&result), 199_999);
 
-    let improper_rhs = (0..200_000).fold(dreamvm_term::Term::int(9), |tail, _| {
-        dreamvm_term::Term::cons(dreamvm_term::Term::int(2), tail)
-    });
+    let improper_rhs = repeated_list(200_000, EtfTerm::Integer(2), EtfTerm::Integer(9));
     let result = run_terms(
         &vm,
         "bif_reduction_cost",
         "subtract_catch",
-        &[dreamvm_term::Term::nil(), improper_rhs],
+        &[EtfTerm::Nil, improper_rhs],
     )
     .expect("late improper-tail exception re-enters catch");
     match &result {
@@ -555,10 +545,8 @@ fn yielding_subtract_preserves_tail_return_and_late_badarg() {
 #[test]
 fn yielding_reverse_interleaves_and_completes() {
     let vm = build_vm();
-    let element = dreamvm_term::Term::int(1);
-    let list = (0..200_000).fold(dreamvm_term::Term::nil(), |tail, _| {
-        dreamvm_term::Term::cons(element.clone(), tail)
-    });
+    let element = EtfTerm::Integer(1);
+    let list = repeated_list(200_000, element.clone(), EtfTerm::Nil);
     let result = run_terms(&vm, "bif_reduction_cost", "reverse_interleave", &[list])
         .expect("large reverse/1 completes");
     let values = tuple(&result);
@@ -572,17 +560,13 @@ fn yielding_reverse_interleaves_and_completes() {
 #[test]
 fn yielding_reverse_preserves_tail_return_and_late_badarg() {
     let vm = build_vm();
-    let element = dreamvm_term::Term::int(1);
-    let proper = (0..200_000).fold(dreamvm_term::Term::nil(), |tail, _| {
-        dreamvm_term::Term::cons(element.clone(), tail)
-    });
+    let element = EtfTerm::Integer(1);
+    let proper = repeated_list(200_000, element.clone(), EtfTerm::Nil);
     let result = run_terms(&vm, "bif_reduction_cost", "reverse_tail", &[proper])
         .expect("multi-slice reverse completes through tail position");
     assert_eq!(proper_list_len(&result), 200_000);
 
-    let improper = (0..200_000).fold(dreamvm_term::Term::int(9), |tail, _| {
-        dreamvm_term::Term::cons(element.clone(), tail)
-    });
+    let improper = repeated_list(200_000, element.clone(), EtfTerm::Integer(9));
     let result = run_terms(&vm, "bif_reduction_cost", "reverse_catch", &[improper])
         .expect("late improper-tail exception re-enters catch");
     match &result {
@@ -634,14 +618,11 @@ fn native_exception_argument_frames_match_pinned_otp() {
         .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).expect("valid OTP hex"))
         .collect::<Vec<_>>();
     let expected =
-        dreamvm_etf::binary_to_term(&etf).expect("decode pinned C BEAM argument-frame oracle ETF");
+        erly_etf::decode_with_prefix(&etf).expect("decode pinned C BEAM argument-frame oracle ETF");
 
     let mut vm = build_vm();
     let actual = run(&mut vm, "argument_pin_oracle");
-    assert_eq!(
-        actual,
-        dreamvm_etf::dream_to_etf(&expected).expect("OTP result projects to ETF")
-    );
+    assert_eq!(actual, expected);
 }
 
 /// OTP's pure-Erlang sequence loop consumes four elements per recursive call.
@@ -655,9 +636,9 @@ fn yielding_seq_interleaves_and_preserves_result() {
         "bif_reduction_cost",
         "seq_interleave",
         &[
-            dreamvm_term::Term::int(40_000),
-            dreamvm_term::Term::int(0),
-            dreamvm_term::Term::int(-2),
+            EtfTerm::Integer(40_000),
+            EtfTerm::Integer(0),
+            EtfTerm::Integer(-2),
         ],
     )
     .expect("multi-slice lists:seq/3 completes");
@@ -675,9 +656,9 @@ fn yielding_seq_interleaves_and_preserves_result() {
         "bif_reduction_cost",
         "seq_tail",
         &[
-            dreamvm_term::Term::int(1),
-            dreamvm_term::Term::int(16_001),
-            dreamvm_term::Term::int(1),
+            EtfTerm::Integer(1),
+            EtfTerm::Integer(16_001),
+            EtfTerm::Integer(1),
         ],
     )
     .expect("multi-slice lists:seq/3 completes through tail position");
@@ -691,16 +672,16 @@ fn yielding_seq_interleaves_and_preserves_result() {
 #[test]
 fn yielding_keyfind_interleaves_and_completes() {
     let vm = build_vm();
-    let missing = dreamvm_term::Term::atom(
-        erly_symbols::Atom::from_utf8(b"missing_keyfind").expect("valid atom"),
+    let missing = EtfTerm::Atom(
+        (erly_symbols::Atom::from_utf8(b"missing_keyfind").expect("valid atom")).into(),
     );
-    let present = dreamvm_term::Term::atom(
-        erly_symbols::Atom::from_utf8(b"present_keyfind").expect("valid atom"),
+    let present = EtfTerm::Atom(
+        (erly_symbols::Atom::from_utf8(b"present_keyfind").expect("valid atom")).into(),
     );
-    let row = dreamvm_term::Term::tuple(vec![present, dreamvm_term::Term::int(1)]);
-    let list = (0..100_000).fold(dreamvm_term::Term::nil(), |tail, _| {
-        dreamvm_term::Term::cons(row.clone(), tail)
+    let row = EtfTerm::Tuple(erly_etf::Tuple {
+        elements: vec![present, EtfTerm::Integer(1)],
     });
+    let list = repeated_list(100_000, row.clone(), EtfTerm::Nil);
     let result = run_terms(
         &vm,
         "bif_reduction_cost",
@@ -719,15 +700,22 @@ fn yielding_keyfind_interleaves_and_completes() {
 #[test]
 fn yielding_keyfind_preserves_tail_return_and_late_badarg() {
     let vm = build_vm();
-    let target = dreamvm_term::Term::atom(
-        erly_symbols::Atom::from_utf8(b"keyfind_target").expect("valid atom"),
+    let target = EtfTerm::Atom(
+        (erly_symbols::Atom::from_utf8(b"keyfind_target").expect("valid atom")).into(),
     );
-    let ordinary =
-        dreamvm_term::Term::tuple(vec![dreamvm_term::Term::int(1), dreamvm_term::Term::int(2)]);
-    let target_row = dreamvm_term::Term::tuple(vec![target.clone(), dreamvm_term::Term::int(3)]);
-    let proper = (0..100_000).fold(
-        dreamvm_term::Term::cons(target_row, dreamvm_term::Term::nil()),
-        |tail, _| dreamvm_term::Term::cons(ordinary.clone(), tail),
+    let ordinary = EtfTerm::Tuple(erly_etf::Tuple {
+        elements: vec![EtfTerm::Integer(1), EtfTerm::Integer(2)],
+    });
+    let target_row = EtfTerm::Tuple(erly_etf::Tuple {
+        elements: vec![target.clone(), EtfTerm::Integer(3)],
+    });
+    let proper = repeated_list(
+        100_000,
+        ordinary.clone(),
+        EtfTerm::List {
+            elements: vec![target_row],
+            tail: Box::new(EtfTerm::Nil),
+        },
     );
     let result = run_terms(
         &vm,
@@ -737,14 +725,9 @@ fn yielding_keyfind_preserves_tail_return_and_late_badarg() {
     )
     .expect("late keyfind match completes through tail position");
     let result_tuple = tuple(&result);
-    assert_eq!(
-        result_tuple[0],
-        dreamvm_etf::dream_to_etf(&target).expect("fixture target projects to ETF")
-    );
+    assert_eq!(result_tuple[0], target);
 
-    let improper = (0..100_000).fold(dreamvm_term::Term::int(9), |tail, _| {
-        dreamvm_term::Term::cons(ordinary.clone(), tail)
-    });
+    let improper = repeated_list(100_000, ordinary.clone(), EtfTerm::Integer(9));
     let result = run_terms(
         &vm,
         "bif_reduction_cost",
@@ -764,16 +747,16 @@ fn yielding_keyfind_preserves_tail_return_and_late_badarg() {
 #[test]
 fn yielding_keymember_interleaves_and_completes() {
     let vm = build_vm();
-    let missing = dreamvm_term::Term::atom(
-        erly_symbols::Atom::from_utf8(b"missing_keymember").expect("valid atom"),
+    let missing = EtfTerm::Atom(
+        (erly_symbols::Atom::from_utf8(b"missing_keymember").expect("valid atom")).into(),
     );
-    let present = dreamvm_term::Term::atom(
-        erly_symbols::Atom::from_utf8(b"present_keymember").expect("valid atom"),
+    let present = EtfTerm::Atom(
+        (erly_symbols::Atom::from_utf8(b"present_keymember").expect("valid atom")).into(),
     );
-    let row = dreamvm_term::Term::tuple(vec![present, dreamvm_term::Term::int(1)]);
-    let list = (0..100_000).fold(dreamvm_term::Term::nil(), |tail, _| {
-        dreamvm_term::Term::cons(row.clone(), tail)
+    let row = EtfTerm::Tuple(erly_etf::Tuple {
+        elements: vec![present, EtfTerm::Integer(1)],
     });
+    let list = repeated_list(100_000, row.clone(), EtfTerm::Nil);
     let result = run_terms(
         &vm,
         "bif_reduction_cost",
@@ -792,15 +775,22 @@ fn yielding_keymember_interleaves_and_completes() {
 #[test]
 fn yielding_keymember_preserves_first_match_and_late_badarg() {
     let vm = build_vm();
-    let target = dreamvm_term::Term::atom(
-        erly_symbols::Atom::from_utf8(b"keymember_target").expect("valid atom"),
+    let target = EtfTerm::Atom(
+        (erly_symbols::Atom::from_utf8(b"keymember_target").expect("valid atom")).into(),
     );
-    let ordinary =
-        dreamvm_term::Term::tuple(vec![dreamvm_term::Term::int(1), dreamvm_term::Term::int(2)]);
-    let target_row = dreamvm_term::Term::tuple(vec![target.clone(), dreamvm_term::Term::int(3)]);
-    let proper = (0..100_000).fold(
-        dreamvm_term::Term::cons(target_row, dreamvm_term::Term::int(9)),
-        |tail, _| dreamvm_term::Term::cons(ordinary.clone(), tail),
+    let ordinary = EtfTerm::Tuple(erly_etf::Tuple {
+        elements: vec![EtfTerm::Integer(1), EtfTerm::Integer(2)],
+    });
+    let target_row = EtfTerm::Tuple(erly_etf::Tuple {
+        elements: vec![target.clone(), EtfTerm::Integer(3)],
+    });
+    let proper = repeated_list(
+        100_000,
+        ordinary.clone(),
+        EtfTerm::List {
+            elements: vec![target_row],
+            tail: Box::new(EtfTerm::Integer(9)),
+        },
     );
     let result = run_terms(
         &vm,
@@ -811,9 +801,7 @@ fn yielding_keymember_preserves_first_match_and_late_badarg() {
     .expect("late keymember match must return before inspecting an improper suffix");
     assert!(bool_atom(&result));
 
-    let improper = (0..100_000).fold(dreamvm_term::Term::int(9), |tail, _| {
-        dreamvm_term::Term::cons(ordinary.clone(), tail)
-    });
+    let improper = repeated_list(100_000, ordinary.clone(), EtfTerm::Integer(9));
     let result = run_terms(
         &vm,
         "bif_reduction_cost",
@@ -833,16 +821,16 @@ fn yielding_keymember_preserves_first_match_and_late_badarg() {
 #[test]
 fn yielding_keysearch_interleaves_and_completes() {
     let vm = build_vm();
-    let missing = dreamvm_term::Term::atom(
-        erly_symbols::Atom::from_utf8(b"missing_keysearch").expect("valid atom"),
+    let missing = EtfTerm::Atom(
+        (erly_symbols::Atom::from_utf8(b"missing_keysearch").expect("valid atom")).into(),
     );
-    let present = dreamvm_term::Term::atom(
-        erly_symbols::Atom::from_utf8(b"present_keysearch").expect("valid atom"),
+    let present = EtfTerm::Atom(
+        (erly_symbols::Atom::from_utf8(b"present_keysearch").expect("valid atom")).into(),
     );
-    let row = dreamvm_term::Term::tuple(vec![present, dreamvm_term::Term::int(1)]);
-    let list = (0..100_000).fold(dreamvm_term::Term::nil(), |tail, _| {
-        dreamvm_term::Term::cons(row.clone(), tail)
+    let row = EtfTerm::Tuple(erly_etf::Tuple {
+        elements: vec![present, EtfTerm::Integer(1)],
     });
+    let list = repeated_list(100_000, row.clone(), EtfTerm::Nil);
     let result = run_terms(
         &vm,
         "bif_reduction_cost",
@@ -861,15 +849,22 @@ fn yielding_keysearch_interleaves_and_completes() {
 #[test]
 fn yielding_keysearch_preserves_wrapped_first_match_and_late_badarg() {
     let vm = build_vm();
-    let target = dreamvm_term::Term::atom(
-        erly_symbols::Atom::from_utf8(b"keysearch_target").expect("valid atom"),
+    let target = EtfTerm::Atom(
+        (erly_symbols::Atom::from_utf8(b"keysearch_target").expect("valid atom")).into(),
     );
-    let ordinary =
-        dreamvm_term::Term::tuple(vec![dreamvm_term::Term::int(1), dreamvm_term::Term::int(2)]);
-    let target_row = dreamvm_term::Term::tuple(vec![target.clone(), dreamvm_term::Term::int(3)]);
-    let proper = (0..100_000).fold(
-        dreamvm_term::Term::cons(target_row, dreamvm_term::Term::int(9)),
-        |tail, _| dreamvm_term::Term::cons(ordinary.clone(), tail),
+    let ordinary = EtfTerm::Tuple(erly_etf::Tuple {
+        elements: vec![EtfTerm::Integer(1), EtfTerm::Integer(2)],
+    });
+    let target_row = EtfTerm::Tuple(erly_etf::Tuple {
+        elements: vec![target.clone(), EtfTerm::Integer(3)],
+    });
+    let proper = repeated_list(
+        100_000,
+        ordinary.clone(),
+        EtfTerm::List {
+            elements: vec![target_row],
+            tail: Box::new(EtfTerm::Integer(9)),
+        },
     );
     let result = run_terms(
         &vm,
@@ -884,14 +879,9 @@ fn yielding_keysearch_preserves_wrapped_first_match_and_late_badarg() {
         other => panic!("expected value atom, got {other:?}"),
     }
     let matched = tuple(&wrapped[1]);
-    assert_eq!(
-        matched[0],
-        dreamvm_etf::dream_to_etf(&target).expect("fixture target projects to ETF")
-    );
+    assert_eq!(matched[0], target);
 
-    let improper = (0..100_000).fold(dreamvm_term::Term::int(9), |tail, _| {
-        dreamvm_term::Term::cons(ordinary.clone(), tail)
-    });
+    let improper = repeated_list(100_000, ordinary.clone(), EtfTerm::Integer(9));
     let result = run_terms(
         &vm,
         "bif_reduction_cost",
@@ -916,10 +906,8 @@ fn yielding_keysearch_preserves_wrapped_first_match_and_late_badarg() {
 #[test]
 fn yielding_lists_member_interleaves_and_completes() {
     let vm = build_vm();
-    let element = dreamvm_term::Term::int(1);
-    let list = (0..200_000).fold(dreamvm_term::Term::nil(), |tail, _| {
-        dreamvm_term::Term::cons(element.clone(), tail)
-    });
+    let element = EtfTerm::Integer(1);
+    let list = repeated_list(200_000, element.clone(), EtfTerm::Nil);
     let result = run_terms(&vm, "bif_reduction_cost", "member_interleave", &[list])
         .expect("large lists:member/2 miss completes");
     let values = tuple(&result);
@@ -933,13 +921,17 @@ fn yielding_lists_member_interleaves_and_completes() {
 #[test]
 fn yielding_lists_member_preserves_tail_return_and_late_badarg() {
     let vm = build_vm();
-    let target = dreamvm_term::Term::atom(
-        erly_symbols::Atom::from_utf8(b"member_target").expect("valid atom"),
+    let target = EtfTerm::Atom(
+        (erly_symbols::Atom::from_utf8(b"member_target").expect("valid atom")).into(),
     );
-    let ordinary = dreamvm_term::Term::int(1);
-    let proper = (0..200_000).fold(
-        dreamvm_term::Term::cons(target.clone(), dreamvm_term::Term::nil()),
-        |tail, _| dreamvm_term::Term::cons(ordinary.clone(), tail),
+    let ordinary = EtfTerm::Integer(1);
+    let proper = repeated_list(
+        200_000,
+        ordinary.clone(),
+        EtfTerm::List {
+            elements: vec![target.clone()],
+            tail: Box::new(EtfTerm::Nil),
+        },
     );
     let result = run_terms(
         &vm,
@@ -950,9 +942,7 @@ fn yielding_lists_member_preserves_tail_return_and_late_badarg() {
     .expect("late member hit completes through tail position");
     assert!(bool_atom(&result), "the late target is found");
 
-    let improper = (0..200_000).fold(dreamvm_term::Term::int(9), |tail, _| {
-        dreamvm_term::Term::cons(ordinary.clone(), tail)
-    });
+    let improper = repeated_list(200_000, ordinary.clone(), EtfTerm::Integer(9));
     let result = run_terms(
         &vm,
         "bif_reduction_cost",
@@ -975,11 +965,8 @@ fn jiffy_encode_slices_interleave_before_the_bif_returns() {
     // Build the argument outside the scheduled process. If the fixture built
     // it itself, that work could exhaust a slot and let the sibling run before
     // encode starts, allowing post-return charging to pass this oracle.
-    let item = dreamvm_term::Term::binary(b"x".to_vec());
-    let mut document = dreamvm_term::Term::nil();
-    for _ in 0..50_000 {
-        document = dreamvm_term::Term::cons(item.clone(), document);
-    }
+    let item = EtfTerm::Binary(b"x".to_vec());
+    let document = repeated_list(50_000, item, EtfTerm::Nil);
     let result = run_terms(
         &vm,
         "bif_reduction_cost",
@@ -1000,15 +987,14 @@ fn jiffy_encode_slices_interleave_before_the_bif_returns() {
     );
 }
 
-fn repeated_binary_list(count: usize, tail: dreamvm_term::Term) -> dreamvm_term::Term {
-    let item = dreamvm_term::Term::binary(b"x".to_vec());
-    (0..count).fold(tail, |tail, _| dreamvm_term::Term::cons(item.clone(), tail))
+fn repeated_binary_list(count: usize, tail: EtfTerm) -> EtfTerm {
+    repeated_list(count, EtfTerm::Binary(b"x".to_vec()), tail)
 }
 
 #[test]
 fn yielding_jiffy_encode_preserves_top_level_tail_return() {
     let vm = build_vm();
-    let document = repeated_binary_list(50_000, dreamvm_term::Term::nil());
+    let document = repeated_binary_list(50_000, EtfTerm::Nil);
     let result = run_terms(&vm, "bif_reduction_cost", "jiffy_encode_tail", &[document])
         .expect("top-level tail encode completes");
     match &result {
@@ -1020,11 +1006,15 @@ fn yielding_jiffy_encode_preserves_top_level_tail_return() {
 #[test]
 fn late_yielding_jiffy_exception_reenters_try_catch() {
     let vm = build_vm();
-    let invalid =
-        dreamvm_term::Term::tuple(vec![dreamvm_term::Term::int(1), dreamvm_term::Term::int(2)]);
+    let invalid = EtfTerm::Tuple(erly_etf::Tuple {
+        elements: vec![EtfTerm::Integer(1), EtfTerm::Integer(2)],
+    });
     let document = repeated_binary_list(
         50_000,
-        dreamvm_term::Term::cons(invalid, dreamvm_term::Term::nil()),
+        EtfTerm::List {
+            elements: vec![invalid],
+            tail: Box::new(EtfTerm::Nil),
+        },
     );
     let result = run_terms(&vm, "bif_reduction_cost", "jiffy_encode_catch", &[document])
         .expect("late encode exception is caught");
@@ -1037,11 +1027,15 @@ fn late_yielding_jiffy_exception_reenters_try_catch() {
 #[test]
 fn spawned_yielding_jiffy_bif_runs_to_its_late_exception() {
     let vm = build_vm();
-    let invalid =
-        dreamvm_term::Term::tuple(vec![dreamvm_term::Term::int(1), dreamvm_term::Term::int(2)]);
+    let invalid = EtfTerm::Tuple(erly_etf::Tuple {
+        elements: vec![EtfTerm::Integer(1), EtfTerm::Integer(2)],
+    });
     let document = repeated_binary_list(
         50_000,
-        dreamvm_term::Term::cons(invalid, dreamvm_term::Term::nil()),
+        EtfTerm::List {
+            elements: vec![invalid],
+            tail: Box::new(EtfTerm::Nil),
+        },
     );
     let result = run_terms(
         &vm,
@@ -1056,7 +1050,7 @@ fn spawned_yielding_jiffy_bif_runs_to_its_late_exception() {
     }
 }
 
-fn repeated_json_numbers(count: usize, valid: bool) -> dreamvm_term::Term {
+fn repeated_json_numbers(count: usize, valid: bool) -> EtfTerm {
     let mut bytes = Vec::with_capacity(count * 2 + 8);
     bytes.push(b'[');
     for index in 0..count {
@@ -1070,7 +1064,7 @@ fn repeated_json_numbers(count: usize, valid: bool) -> dreamvm_term::Term {
     } else {
         bytes.extend_from_slice(b",tru]");
     }
-    dreamvm_term::Term::binary(bytes)
+    EtfTerm::Binary(bytes)
 }
 
 #[test]
@@ -1153,7 +1147,7 @@ fn reductions_grow_with_input_size_for_trapping_bifs() {
         );
         assert!(
             large * MARGIN_DEN > small * MARGIN_NUM,
-            "{name}: reduction delta must GROW with input size -- 10x input \
+            "{name}: reduction delta must GROW with input size, 10x input \
              must charge >= 1.5x reductions (small={small}, large={large}, \
              ratio={:.2}). A ratio near 1.0 means the cost is still flat, not \
              size-proportional.",
@@ -1164,21 +1158,21 @@ fn reductions_grow_with_input_size_for_trapping_bifs() {
 
 /// The whole-term-WALK BIFs whose cost is proportional to the DEEP node count,
 /// not a top-level length (K3 Gap B residual): `phash2/1` and
-/// `binary_to_term/1`. The `len(argN)` cost DSL could not size these -- it
+/// `binary_to_term/1`. The `len(argN)` cost DSL could not size these, it
 /// measures only the outermost shape, charging flat (1) for a deeply-nested
-/// term -- so they are charged post-hoc from the work the BIF body already
+/// term, so they are charged post-hoc from the work the BIF body already
 /// does (its hash / decode walk), with no second pre-dispatch walk.
 ///
 /// Two contracts, asserted by SHAPE (reduction-cost-model 3.2):
 ///
-///   1. SLOPE -- `phash2`/`binary_to_term` over a DEEPLY-NESTED term 10x larger
+///   1. SLOPE, `phash2`/`binary_to_term` over a DEEPLY-NESTED term 10x larger
 ///      charge materially more reductions (proportional to node count). With
 ///      the pre-fix flat cost the deltas were ~equal (ratio ~1.0). The
 ///      DEEP-term input is the load-bearing part: its top-level length is a
-///      constant 2 (a 2-tuple), so a `len(argN)` charge would NOT grow -- only
+///      constant 2 (a 2-tuple), so a `len(argN)` charge would NOT grow, only
 ///      a deep-walk-derived charge does.
 ///
-///   2. FLAT-GUARD -- `term_to_binary/1` stays FLAT even on a 10x-larger deep
+///   2. FLAT-GUARD, `term_to_binary/1` stays FLAT even on a 10x-larger deep
 ///      term, matching OTP 29.0.5 (measured: small=34, large=34, ratio 1.0).
 ///      OTP charges `term_to_binary` ~1 reduction regardless of term size;
 ///      charging it proportionally would DIVERGE from C BEAM (BEAM-compat is
@@ -1188,7 +1182,7 @@ fn reductions_grow_with_input_size_for_trapping_bifs() {
 /// OTP 29.0.5 reference (same fixture, NOT asserted equal):
 ///   phash2:         small ~1444  large ~14105 (ratio ~9.8)
 ///   binary_to_term: small ~6551  large ~14608 (ratio ~2.2)
-///   term_to_binary: small ~34    large ~34    (ratio ~1.0  -- FLAT)
+///   term_to_binary: small ~34    large ~34    (ratio ~1.0 , FLAT)
 #[test]
 fn reductions_grow_with_deep_term_size_for_walk_bifs() {
     let mut vm = build_vm();
@@ -1208,7 +1202,7 @@ fn reductions_grow_with_deep_term_size_for_walk_bifs() {
         );
         assert!(
             large * MARGIN_DEN > small * MARGIN_NUM,
-            "{name}: reduction delta must GROW with DEEP term size -- a 10x-larger \
+            "{name}: reduction delta must GROW with DEEP term size, a 10x-larger \
              nested term must charge >= 1.5x reductions (small={small}, \
              large={large}, ratio={:.2}). A ratio near 1.0 means the cost is \
              still FLAT: the top-level `len(argN)` DSL cannot size a deep term, \
@@ -1219,7 +1213,7 @@ fn reductions_grow_with_deep_term_size_for_walk_bifs() {
 
     // FLAT-GUARD: term_to_binary must stay flat (OTP charges ~1 reduction
     // regardless of size). The deltas across a 10x-larger deep term must stay
-    // within a tight band of each other -- a clear growth would mean DREAM has
+    // within a tight band of each other, a clear growth would mean DREAM has
     // wrongly made term_to_binary size-proportional, diverging from C BEAM.
     let (t2b_small, t2b_large) = (int(&e[4]), int(&e[5]));
     assert!(
@@ -1227,7 +1221,7 @@ fn reductions_grow_with_deep_term_size_for_walk_bifs() {
         "term_to_binary/1 must stay FLAT across a 10x-larger deep term to match \
          OTP 29.0.5 (small={t2b_small}, large={t2b_large}, ratio={:.2}). A \
          materially larger LARGE delta means it was wrongly made \
-         size-proportional -- OTP charges ~1 reduction regardless of term size, \
+         size-proportional, OTP charges ~1 reduction regardless of term size, \
          so a proportional charge here DIVERGES from C BEAM.",
         t2b_large as f64 / t2b_small.max(1) as f64
     );
