@@ -11,12 +11,13 @@ use std::sync::Arc;
 
 use dreamvm_bif_erlang::trace::{
     SelectedTracePatternPublication, publish_selected_call_pattern_if_generation,
-    publish_selected_tracee, selected_trace_pattern_generation, snapshot_selected_call_routes,
+    selected_trace_pattern_generation, snapshot_selected_call_routes,
 };
 use dreamvm_trace::flags::TRACE_CALLS;
 use dreamvm_trace::registry::{
     MfaKey, SESSION_DEFAULT, SelectedCallTracePattern, SelectedCallTraceRoute,
-    SelectedTraceMatchProgram, SelectedTraceMatchProgramRef,
+    SelectedTraceDestination, SelectedTraceMatchProgram, SelectedTraceMatchProgramRef,
+    SelectedTraceeAssociation, SelectedTraceePublication,
 };
 
 #[derive(Debug)]
@@ -54,13 +55,28 @@ fn generation_conflict_returns_exact_program_before_atomic_retry() {
         SelectedTracePatternPublication::Enable,
     )
     .unwrap_or_else(|_| panic!("initial publication"));
-    assert!(publish_selected_tracee(
-        &vm,
-        SESSION_DEFAULT,
-        tracee.clone(),
-        TRACE_CALLS,
-        tracer.clone(),
-    ));
+    // This is registry publication evidence; it does not mutate a live PCB.
+    {
+        let mut sessions = vm.trace.write().unwrap();
+        let reservation = sessions
+            .reserve_selected_tracee(SESSION_DEFAULT, 1)
+            .expect("reserve exact fixture trace row");
+        assert!(
+            sessions
+                .publish_selected_tracee(
+                    &reservation,
+                    tracee.clone(),
+                    SelectedTraceePublication::Set {
+                        flags: TRACE_CALLS,
+                        association: SelectedTraceeAssociation::Direct(
+                            SelectedTraceDestination::Process(tracer.clone()),
+                        ),
+                    }
+                )
+                .expect("publish exact fixture trace row")
+                .is_none()
+        );
+    }
 
     let program = Arc::new(FixtureProgram(17));
     let conflict = match publish_selected_call_pattern_if_generation(
@@ -87,17 +103,18 @@ fn generation_conflict_returns_exact_program_before_atomic_retry() {
     assert_eq!(returned.0, 17);
 
     let before_retry =
-        snapshot_selected_call_routes(&vm, &tracee, None, 0, "selected_trace_fixture", "call", 0);
+        snapshot_selected_call_routes(&vm, &tracee, "selected_trace_fixture", "call", 0);
     assert!(matches!(
         before_retry.as_slice(),
         [SelectedCallTraceRoute {
             generation,
-            tracer: route_tracer,
+            session_id: SESSION_DEFAULT,
+            destination: SelectedTraceDestination::Process(route_tracer),
             flags,
             pattern: SelectedCallTracePattern::Enable,
             local: false,
         }] if *generation == armed_generation
-            && *route_tracer == tracer
+            && route_tracer == &tracer
             && *flags == TRACE_CALLS
     ));
 
@@ -113,7 +130,7 @@ fn generation_conflict_returns_exact_program_before_atomic_retry() {
     )
     .unwrap_or_else(|_| panic!("exact returned program retries atomically"));
     let after_retry =
-        snapshot_selected_call_routes(&vm, &tracee, None, 0, "selected_trace_fixture", "call", 0);
+        snapshot_selected_call_routes(&vm, &tracee, "selected_trace_fixture", "call", 0);
     let [route] = after_retry.as_slice() else {
         panic!("one selected call route remains")
     };
