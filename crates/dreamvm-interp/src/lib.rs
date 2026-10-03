@@ -23299,9 +23299,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Prepare one selected shallow tuple update without exporting words.
     ///
-    /// All allocation and coordinate canonicalization complete before the one
-    /// lexical shape read. The request then retains only exact register and
-    /// activated-image coordinates, plus a sealed semantic recipe.
+    /// Coordinate storage allocation and canonicalization complete before the
+    /// lexical shape read. The request retains exact register and activated
+    /// coordinates plus a checked scalar recipe. The consumer prepares and
+    /// validates its source-free build plan before any installation effect.
     pub(crate) fn selected_update_record_materialization(
         &mut self,
         terms: &dreamvm_process::ProcessTermContext<'_>,
@@ -23415,7 +23416,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             updates: recipe_updates.into_boxed_slice(),
             local_root_count,
         };
-        drop(recipe.prepare_plan()?);
 
         let source_matches =
             with_lexical_operand(source, self, owner.activated_module(), terms, |term| {

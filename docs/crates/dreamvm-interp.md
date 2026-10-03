@@ -2,6 +2,12 @@
 
 Layer: 7 (`crates/xtask/src/main.rs::layer_map`)
 
+UpdateRecord prepares its coordinate storage and checks update ordinals and
+field bounds before the lexical source-arity read. Its rootless request retains
+that scalar recipe. The installation consumer alone allocates and seals the
+source-free build plan, including geometry and reachability validation, before
+pins, literal preparation, or destination effects; retries retain the recipe.
+
 Flat point insertion consumes one qualified scoped ordering result before
 requesting a candidate key root when the immediate tuple comparison fits its
 work budget. Both scoped and rooted results use the same insertion transition.
