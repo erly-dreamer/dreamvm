@@ -42,6 +42,11 @@ mod selected_value;
 
 fn build_vm() -> Vm {
     let mut vm = Vm::new();
+    // spawn/1 is the pinned erlang wrapper around the selected spawn/3 leaf.
+    vm.load_bytes(
+        dreamvm_test_fixtures::otp_fixture_bytes("erlang").expect("otp/erlang fixture present"),
+    )
+    .expect("otp/erlang must load");
     vm.load_bytes(
         dreamvm_test_fixtures::otp_fixture_bytes("lists").expect("otp/lists fixture present"),
     )

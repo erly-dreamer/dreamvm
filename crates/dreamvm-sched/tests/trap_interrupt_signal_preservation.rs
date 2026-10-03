@@ -576,8 +576,25 @@ fn a_port_exit_reports_its_own_reason_to_the_owners_monitor() {
     await_relationship_admission(&mut sched, reply);
     exit_owned_port(&mut sched, &victim);
 
-    let reason = queued_down_reason(&mut sched, &observer, &mref)
-        .expect("the owner's observer must be told the owner died");
+    let reason = queued_down_reason(&mut sched, &observer, &mref).unwrap_or_else(|| {
+        let owner = sched.test_with_resident(&victim, |process| {
+            (
+                process.status.clone(),
+                process.has_pending_owner_exit_reason(),
+                process.rare_opt().is_some_and(|rare| rare.monitors_in.contains_key(&mref)),
+            )
+        });
+        let observer_state = sched.test_with_resident(&observer, |process| {
+            (
+                process.status.clone(),
+                process.rare_opt().is_some_and(|rare| rare.monitors_out.contains_key(&mref)),
+            )
+        });
+        panic!(
+            "port owner's DOWN missing: owner={owner:?}, observer={observer_state:?}, {}",
+            sched.render_process_snapshot()
+        );
+    });
     assert_eq!(
         atom_name(&reason),
         "badsig",
