@@ -23,6 +23,7 @@
     runtime_cross_home/1,
     runtime_cross_home_receiver/0,
     runtime_cancel/0,
+    runtime_set_dirty_online/1,
     local_consume/1,
     local_fallible_consume/1,
     rustler_consume_timeslice/1,
@@ -160,3 +161,6 @@ runtime_cancel() ->
     rustler_fallible_consume_timeslice({hold, Ref}).
 
 runtime_admission() -> dirty_case(0).
+
+runtime_set_dirty_online(Count) ->
+    erlang:system_flag(dirty_cpu_schedulers_online, Count).

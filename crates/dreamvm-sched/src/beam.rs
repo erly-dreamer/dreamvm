@@ -2853,10 +2853,9 @@ impl Scheduler {
             .vm_registries
             .total_schedulers
             .store(total as usize, std::sync::atomic::Ordering::Relaxed);
-        // DREAM has no distinct dirty-CPU worker topology yet. Seed the
-        // per-VM compatibility total/online pair from OTP's default mapping so
-        // system_info/system_flag have coherent configured state without
-        // affecting which workers execute.
+        // Seed logical dirty-CPU seats from the finalized normal composition.
+        // Their online count governs callback entry on the existing backend;
+        // changing it leaves already-running callbacks uninterrupted.
         self.env
             .vm_registries
             .dirty_cpu_schedulers
