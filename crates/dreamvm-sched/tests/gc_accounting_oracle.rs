@@ -59,9 +59,10 @@
 //!   `erts/emulator/beam/erl_process.c:9559-9575` -- `scheduler_gc_proc`.
 //!   `erts/emulator/beam/erl_bif_info.c` -- `process_info_2` `minor_gcs` key.
 
-use dreamvm_gc::ProcessHeap;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_gc::{ProcessHeap, ProcessRegionPostCollection, Rootset};
+use dreamvm_term::{RegionSetCollectionKind, VmIdentityDomain, VmIdentityRuntimeOwner};
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -78,11 +79,12 @@ fn run_gc_stats_probe() -> (i64, i64, i64, i64, i64) {
         .expect("gc_stats_probe fixture must load cleanly");
 
     let call_result = harness.run_scheduled("gc_stats_probe", "run", &[]);
-    let result = call_result.expect_ok();
+    let result =
+        dreamvm_etf::owned_to_etf(call_result.expect_ok()).expect("project actual selected result");
 
     // Expected: {ComputeResult, MinGcsBefore, MinGcsAfter, RedsBefore, RedsAfter}
-    match result.view() {
-        ReprView::Tuple(elems) if elems.len() == 5 => {
+    match &result {
+        Term::Tuple(elems) if elems.len() == 5 => {
             let compute = extract_int(&elems[0], "ComputeResult");
             let min_before = extract_int(&elems[1], "MinGcsBefore");
             let min_after = extract_int(&elems[2], "MinGcsAfter");
@@ -95,8 +97,9 @@ fn run_gc_stats_probe() -> (i64, i64, i64, i64, i64) {
 }
 
 fn extract_int(term: &Term, label: &str) -> i64 {
-    match term.view() {
-        ReprView::Int(n) => n,
+    match term {
+        Term::SmallInteger(n) => i64::from(*n),
+        Term::Integer(n) => i64::from(*n),
         other => panic!("{label} must be an integer, got: {other:?}"),
     }
 }
@@ -236,30 +239,32 @@ fn gc_stats_probe_reductions_delta_exceeds_minimum() {
 /// grow-on-demand) could change the escalation threshold that determines when
 /// `gc_minor` promotes to `gc_major` (which resets the counter to 0).
 ///
-/// Currently: 5 explicit `gc_minor` calls on a heap with 5 terms produce
+/// Five explicit minor collections with a complete empty inventory produce
 /// `minor_gc_count() == 5` because escalation only triggers at
 /// `minor_gc_count >= max_minor_gcs` (default: `u16::MAX`).
 #[test]
 fn process_heap_minor_gc_count_increments_per_gc_minor_call() {
-    let mut heap = ProcessHeap::new();
-
-    // Allocate a small number of terms to give the GC something to scan.
-    let roots: Vec<Term> = (0i64..5).map(Term::from).collect();
-    for t in &roots {
-        heap.alloc(t.clone());
-    }
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().expect("exact term owner");
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).expect("heap admission");
 
     let initial_count = heap.minor_gc_count();
 
-    // Five explicit minor GC calls; none should escalate to major (count < u16::MAX).
+    // Five explicit committed minor collections remain below u16::MAX.
     for _ in 0..5 {
-        heap.gc_minor(&roots, None);
+        heap.collect_with_region_root_inventory(&lease, RegionSetCollectionKind::Minor, |_| {
+            Ok::<_, core::convert::Infallible>((
+                Rootset::with_capacity(0),
+                ProcessRegionPostCollection::none(),
+            ))
+        })
+        .expect("minor collection commits");
     }
 
     let final_count = heap.minor_gc_count();
 
     // The counter must have incremented. Exact value: initial + 5, unless
-    // gc_minor escalated to gc_major (which resets to 0). With only 5 terms
+    // collection escalated to full (which resets to 0). With an empty inventory
     // and max_minor_gcs=u16::MAX, escalation cannot happen here.
     assert_eq!(
         final_count,
@@ -272,21 +277,25 @@ fn process_heap_minor_gc_count_increments_per_gc_minor_call() {
 /// After a `gc_major` call, `minor_gc_count()` resets to 0.
 ///
 /// OTP: `erl_gc.c` full-sweep resets the minor GC counter to 0 after a major
-/// collection. DREAM mirrors this in `ProcessHeap::gc_major_inner`.
+/// collection. DREAM mirrors this in its committed RegionSet collection.
 ///
 /// **TIER-B regression signal**: if B2 changes the escalation logic and breaks
 /// the reset, this test catches it.
 #[test]
 fn process_heap_minor_gc_count_resets_after_major_gc() {
-    let mut heap = ProcessHeap::new();
-    let roots: Vec<Term> = (0i64..3).map(Term::from).collect();
-    for t in &roots {
-        heap.alloc(t.clone());
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().expect("exact term owner");
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).expect("heap admission");
+    for _ in 0..2 {
+        heap.collect_with_region_root_inventory(&lease, RegionSetCollectionKind::Minor, |_| {
+            Ok::<_, core::convert::Infallible>((
+                Rootset::with_capacity(0),
+                ProcessRegionPostCollection::none(),
+            ))
+        })
+        .expect("minor collection commits");
     }
 
-    // Run two minor GCs to raise the counter.
-    heap.gc_minor(&roots, None);
-    heap.gc_minor(&roots, None);
     assert_eq!(
         heap.minor_gc_count(),
         2,
@@ -294,7 +303,13 @@ fn process_heap_minor_gc_count_resets_after_major_gc() {
     );
 
     // Major GC resets the counter.
-    heap.gc_major(&roots, None);
+    heap.collect_with_region_root_inventory(&lease, RegionSetCollectionKind::Full, |_| {
+        Ok::<_, core::convert::Infallible>((
+            Rootset::with_capacity(0),
+            ProcessRegionPostCollection::none(),
+        ))
+    })
+    .expect("full collection commits");
     assert_eq!(
         heap.minor_gc_count(),
         0,
@@ -348,9 +363,8 @@ fn gc_cost_formula_constants_are_stable() {
 /// spine intact. There are exactly 25 primes below 100; a corrupted spine or a
 /// GC that dropped a live cons cell would change the count or the values.
 ///
-/// This runs through `run_scheduled` (the scheduler `run_loop` path that the K3
-/// change touches), unlike the `harness.call` path which bypasses the
-/// slot-boundary GC entirely.
+/// This runs through the selected scheduler entry and its production GC
+/// boundaries. The portable ETF result is projected only after completion.
 #[test]
 fn sieve_via_scheduler_survives_heap_pressure_gc() {
     let mut harness = Harness::new();
@@ -359,8 +373,9 @@ fn sieve_via_scheduler_survives_heap_pressure_gc() {
         .expect("sieve fixture must load cleanly");
 
     let result = harness
-        .run_scheduled("sieve", "run", &[Term::from(100i64)])
+        .run_scheduled_etf("sieve", "run", &[Term::SmallInteger(100)])
         .expect_ok();
+    let result = dreamvm_etf::owned_to_etf(result).expect("project actual sieve result");
 
     // Walk the result list, collecting the primes. A GC that corrupted the
     // spine (dropped a live cons cell, or promoted a stale clone) would change
@@ -368,12 +383,12 @@ fn sieve_via_scheduler_survives_heap_pressure_gc() {
     let mut primes = Vec::new();
     let mut cur = &result;
     loop {
-        match cur.view() {
-            ReprView::Cons(pair_h, pair_t) => {
-                primes.push(extract_int(pair_h, "prime"));
-                cur = pair_t;
+        match cur {
+            Term::List { elements, tail } => {
+                primes.extend(elements.iter().map(|value| extract_int(value, "prime")));
+                cur = tail;
             }
-            ReprView::Nil => break,
+            Term::Nil => break,
             other => panic!("sieve result must be a proper list, got tail: {other:?}"),
         }
     }

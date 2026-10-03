@@ -39,13 +39,13 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_process::SpawnOpts;
 use dreamvm_rust_process::RustProcess;
 use dreamvm_sched::{RootRustHostConfig, Scheduler};
-use dreamvm_term::{Pid as DreamPid, Term};
+use dreamvm_term::{OwnedTerm, Pid as DreamPid};
 
 /// A minimal native process: consumes each message, replies nothing. The drive
 /// pass charges it one reduction per message regardless of body.
 struct Sink;
 impl RustProcess for Sink {
-    fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+    fn handle_message_owned(&mut self, _msg: OwnedTerm) -> Vec<OwnedTerm> {
         Vec::new()
     }
 }
@@ -102,9 +102,10 @@ fn bench_drive_pass(c: &mut Criterion) {
             || {
                 let (mut sched, pids) = scheduler_with_hosts();
                 for pid in &pids {
-                    sched.test_with_resident_ops(|residents| {
-                        residents.send(pid, Term::int(1));
-                    });
+                    assert!(sched.test_deliver_owned_message(
+                        pid,
+                        OwnedTerm::portable_small(1).expect("small benchmark message"),
+                    ));
                 }
                 sched
             },

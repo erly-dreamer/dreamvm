@@ -190,6 +190,7 @@ criterion = { workspace = true }
 
 [[bench]]
 name = "drive_pass"
+required-features = ["test-observability"]
 harness = false
 
 # The workspace default is `unsafe_code = "forbid"`. Under `unsafe-jit` this
