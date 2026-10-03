@@ -444,6 +444,20 @@ fn iolist_walk_charges_one_reduction_per_eight_cells() {
     );
     result.expect("flat iodata");
     assert_eq!(reductions, 101);
+
+    // Empty heads add no visit; each nonempty nested list has its own tail.
+    // OTP erl_iolist.c decrements yc for cons cells and final tails only.
+    for (head, size, expected_charge) in [(nil(), 0, 2), (list_of(&[int(1)]), 8, 4)] {
+        let input = list_of(&vec![head; 8]);
+        let (result, reductions) = selected_bif::call_with_reductions(
+            &dreamvm_bif_erlang::BifTable::new(),
+            "erlang",
+            "iolist_size",
+            &[input],
+        );
+        assert_eq!(result.unwrap(), int(size));
+        assert_eq!(reductions, expected_charge);
+    }
 }
 
 #[test]

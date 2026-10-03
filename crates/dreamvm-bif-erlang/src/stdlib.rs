@@ -6881,6 +6881,7 @@ impl YieldingBifSeed for ListToBinarySeed {
             first_head: None,
             singleton_binary: None,
             size: 0,
+            pending_size_visits: 0,
             bit_size: 0,
             output: Vec::new(),
             output_bits: 0,
@@ -6909,6 +6910,8 @@ struct IolistFrame {
     position: IolistPosition,
     // Length and cursor are bits for Bitstring, bytes for every other form.
     binary: Option<(u64, u64)>,
+    // A refused size terminal cannot debit the same final tail twice.
+    size_tail_debited: bool,
 }
 
 struct ListToBinaryContinuation {
@@ -6925,6 +6928,8 @@ struct ListToBinaryContinuation {
     singleton_binary: Option<YieldingRootId>,
     // Whole bytes for Binary, Iovec, and Size.
     size: usize,
+    // OTP size yield visits retained until a charged step commits.
+    pending_size_visits: u64,
     // Exact bits for Bitstring.
     bit_size: u64,
     output: Vec<u8>,
@@ -6971,23 +6976,39 @@ impl ListToBinaryContinuation {
         Ok(())
     }
 
+    fn charged_reductions(&mut self, work: usize) -> u32 {
+        if self.result_form != IolistResultForm::Size {
+            return Self::reductions(work);
+        }
+        let visits = std::mem::take(&mut self.pending_size_visits);
+        u32::try_from(visits.max(1).div_ceil(8)).expect("checked size visit debit")
+    }
+
+    fn next_size_visit(&self) -> Option<u64> {
+        self.pending_size_visits
+            .checked_add(1)
+            .filter(|visits| visits.div_ceil(8) <= u64::from(u32::MAX))
+    }
+
     fn badarg(
+        &mut self,
         context: &mut YieldingResumeContext<'_>,
         work: usize,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         context.raise_badarg()?;
         Ok(YieldingBifStep::Complete {
-            reductions: Self::reductions(work),
+            reductions: self.charged_reductions(work),
         })
     }
 
     fn system_limit(
+        &mut self,
         context: &mut YieldingResumeContext<'_>,
         work: usize,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         context.raise_system_limit()?;
         Ok(YieldingBifStep::Complete {
-            reductions: Self::reductions(work),
+            reductions: self.charged_reductions(work),
         })
     }
 
@@ -7008,6 +7029,7 @@ impl ListToBinaryContinuation {
                 IolistPosition::Top
             },
             binary: None,
+            size_tail_debited: false,
         });
         Ok(())
     }
@@ -7024,7 +7046,7 @@ impl ListToBinaryContinuation {
                 builder.select_result(value)
             })?;
             return Ok(YieldingBifStep::Complete {
-                reductions: Self::reductions(work.max(1)),
+                reductions: self.charged_reductions(work.max(1)),
             });
         }
         // Keep the completed output until publication succeeds. In particular,
@@ -7045,7 +7067,7 @@ impl ListToBinaryContinuation {
             .map_err(|_| YieldingResumeFailure::Build)?;
             context.return_prepared_term_plan(plan)?;
             return Ok(YieldingBifStep::Complete {
-                reductions: Self::reductions(work),
+                reductions: self.charged_reductions(work),
             });
         }
         let result_form = self.result_form;
@@ -7076,7 +7098,7 @@ impl ListToBinaryContinuation {
         // This terminal restores the context to Active on refusal.
         context.return_prepared_term_plan(plan)?;
         Ok(YieldingBifStep::Complete {
-            reductions: Self::reductions(work),
+            reductions: self.charged_reductions(work),
         })
     }
 }
@@ -7095,7 +7117,7 @@ impl ListToBinaryContinuation {
                     // Publication refusal leaves the retained source for retry.
                     context.return_root(self.source)?;
                     return Ok(YieldingBifStep::Complete {
-                        reductions: Self::reductions(1),
+                        reductions: self.charged_reductions(1),
                     });
                 }
                 self.top_is_binary = true;
@@ -7122,7 +7144,7 @@ impl ListToBinaryContinuation {
                     // the subbinary's backing and sharing identity.
                     context.return_root(binary)?;
                     return Ok(YieldingBifStep::Complete {
-                        reductions: Self::reductions(work),
+                        reductions: self.charged_reductions(work),
                     });
                 }
                 if self.phase == ListToBinaryPhase::Size
@@ -7151,7 +7173,7 @@ impl ListToBinaryContinuation {
             }
             if work >= LIST_TO_BINARY_WORK_PER_SLICE {
                 return Ok(YieldingBifStep::Yielded {
-                    reductions: Self::reductions(work),
+                    reductions: self.charged_reductions(work),
                 });
             }
 
@@ -7211,10 +7233,10 @@ impl ListToBinaryContinuation {
                     if let Some(len) = context.etf_bitstring_len(frame.root)? {
                         if self.phase == ListToBinaryPhase::Size {
                             let Some(size) = self.bit_size.checked_add(len) else {
-                                return Self::system_limit(context, work);
+                                return self.system_limit(context, work);
                             };
                             if !dreamvm_term::resident_binary_bit_extent_supported(size) {
-                                return Self::system_limit(context, work);
+                                return self.system_limit(context, work);
                             }
                             self.bit_size = size;
                             if frame.position == IolistPosition::Tail
@@ -7236,19 +7258,30 @@ impl ListToBinaryContinuation {
                         continue;
                     }
                 } else if let Some(len) = context.binary_len(frame.root)? {
+                    if self.result_form == IolistResultForm::Size
+                        && !frame.size_tail_debited
+                        && (frame.position != IolistPosition::Head
+                            || (self.top_is_binary && Some(frame.root) == self.top_cursor))
+                    {
+                        let Some(visits) = self.next_size_visit() else {
+                            return self.system_limit(context, work);
+                        };
+                        self.pending_size_visits = visits;
+                        self.stack[index].size_tail_debited = true;
+                    }
                     if self.phase == ListToBinaryPhase::Size {
                         let Some(size) = self.size.checked_add(len) else {
-                            return Self::system_limit(context, work);
+                            return self.system_limit(context, work);
                         };
                         if self.result_form != IolistResultForm::Size {
                             let Some(bits) = size.checked_mul(8) else {
-                                return Self::system_limit(context, work);
+                                return self.system_limit(context, work);
                             };
                             let Ok(bits) = u64::try_from(bits) else {
-                                return Self::system_limit(context, work);
+                                return self.system_limit(context, work);
                             };
                             if !dreamvm_term::resident_binary_bit_extent_supported(bits) {
-                                return Self::system_limit(context, work);
+                                return self.system_limit(context, work);
                             }
                         }
                         self.size = size;
@@ -7274,30 +7307,30 @@ impl ListToBinaryContinuation {
                     && let Some(byte) = context.small_integer(frame.root)?
                 {
                     if !(0..=255).contains(&byte) {
-                        return Self::badarg(context, work);
+                        return self.badarg(context, work);
                     }
                     if self.phase == ListToBinaryPhase::Size {
                         if self.result_form == IolistResultForm::Bitstring {
                             let Some(size) = self.bit_size.checked_add(8) else {
-                                return Self::system_limit(context, work);
+                                return self.system_limit(context, work);
                             };
                             if !dreamvm_term::resident_binary_bit_extent_supported(size) {
-                                return Self::system_limit(context, work);
+                                return self.system_limit(context, work);
                             }
                             self.bit_size = size;
                         } else {
                             let Some(size) = self.size.checked_add(1) else {
-                                return Self::system_limit(context, work);
+                                return self.system_limit(context, work);
                             };
                             if self.result_form != IolistResultForm::Size {
                                 let Some(bits) = size.checked_mul(8) else {
-                                    return Self::system_limit(context, work);
+                                    return self.system_limit(context, work);
                                 };
                                 let Ok(bits) = u64::try_from(bits) else {
-                                    return Self::system_limit(context, work);
+                                    return self.system_limit(context, work);
                                 };
                                 if !dreamvm_term::resident_binary_bit_extent_supported(bits) {
-                                    return Self::system_limit(context, work);
+                                    return self.system_limit(context, work);
                                 }
                             }
                             self.size = size;
@@ -7328,12 +7361,30 @@ impl ListToBinaryContinuation {
             if self.first_head == Some(frame.root) {
                 self.first_head = None;
             }
-            match context.pop_list_root(frame.root)? {
+            let next_visit =
+                if self.result_form == IolistResultForm::Size && !frame.size_tail_debited {
+                    let Some(visits) = self.next_size_visit() else {
+                        return self.system_limit(context, work);
+                    };
+                    Some(visits)
+                } else {
+                    None
+                };
+            let cell = context.pop_list_root(frame.root)?;
+            if (frame.position != IolistPosition::Head
+                || matches!(cell, YieldingListCell::Cons { .. }))
+                && let Some(visits) = next_visit
+            {
+                self.pending_size_visits = visits;
+                self.stack[index].size_tail_debited =
+                    !matches!(cell, YieldingListCell::Cons { .. });
+            }
+            match cell {
                 YieldingListCell::Nil => {
                     context.release_root(frame.root)?;
                     self.stack.pop();
                 }
-                YieldingListCell::Improper => return Self::badarg(context, work),
+                YieldingListCell::Improper => return self.badarg(context, work),
                 YieldingListCell::Cons { head } => {
                     if self.phase == ListToBinaryPhase::Size && Some(frame.root) == self.top_cursor
                     {
@@ -7347,6 +7398,7 @@ impl ListToBinaryContinuation {
                         root: head,
                         position: IolistPosition::Head,
                         binary: None,
+                        size_tail_debited: false,
                     });
                 }
             }

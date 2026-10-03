@@ -1461,10 +1461,14 @@ carrying the input's nesting on the scheduler thread's stack would reject
 input OTP accepts, and would do it by aborting the OS process rather than
 raising something a BEAM program can catch.
 
-The selected size continuation charges its bounded walk by visited work,
-equivalent to OTP's eight cons cells per reduction, with a one-reduction
-terminal floor. A `len(argN)` descriptor sees only the top-level spine of a
-nested iolist and cannot supply that count.
+The selected size continuation debits cons cells and final list tails,
+matching OTP's eight yield visits per reduction with a one-reduction floor.
+Head bytes, head binaries, and empty list heads do not add visits. Physical
+projection work retains its separate bounded slice limit. Unsettled visit
+debits and final-tail markers survive refused publication and are cleared
+only when a charged progress or terminal step succeeds. A `len(argN)`
+descriptor sees only the top-level spine of a nested iolist and cannot supply
+that count.
 
 Selected `erlang:iolist_to_binary/1`, `iolist_to_iovec/1`,
 `list_to_binary/1`, `list_to_bitstring/1`, and `binary:list_to_bin/1` share a
