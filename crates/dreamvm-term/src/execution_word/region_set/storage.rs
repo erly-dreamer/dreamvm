@@ -26593,8 +26593,10 @@ impl RegionSetOwner {
         let identity = self
             .root_scan_identity(lease)
             .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        let mut admission = self.root_admission_view();
         for (index, word) in roots.iter().copied().enumerate() {
-            self.shallow_validate_root_word(&identity, word)
+            admission
+                .admit(&identity, word)
                 .map_err(|rejection| RegionSetTermBuildRejection::Root { index, rejection })?;
         }
         let validate_value = |value: usize, node_limit: usize| match plan.values.get(value) {
