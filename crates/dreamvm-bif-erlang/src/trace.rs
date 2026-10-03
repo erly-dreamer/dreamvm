@@ -780,31 +780,36 @@ pub fn publish_selected_call_pattern_options_if_generation(
     functions: &[(Atom, Atom, u32)],
     publication: SelectedTracePatternPublication,
 ) -> Result<u64, SelectedTracePatternPublicationConflict> {
-    fn key_for(module: &Atom, function: &Atom, arity: u32) -> Option<MfaKey> {
+    fn key_for(module: &str, function: &str, arity: u32) -> Option<MfaKey> {
         let mut m = String::new();
         let mut f = String::new();
-        m.try_reserve_exact(module.as_str().len()).ok()?;
-        f.try_reserve_exact(function.as_str().len()).ok()?;
-        m.push_str(module.as_str());
-        f.push_str(function.as_str());
+        m.try_reserve_exact(module.len()).ok()?;
+        f.try_reserve_exact(function.len()).ok()?;
+        m.push_str(module);
+        f.push_str(function);
         Some(MfaKey { module: m, function: f, arity })
     }
-    fn covers(pattern: &MfaKey, concrete: &MfaKey) -> bool {
-        (pattern.module == "_" || pattern.module == concrete.module)
-            && (pattern.function == "_" || pattern.function == concrete.function)
-            && (pattern.arity == u32::MAX || pattern.arity == concrete.arity)
-    }
-    fn state<'patterns, T>(patterns: &'patterns std::collections::HashMap<MfaKey, T>, concrete: &MfaKey) -> Option<&'patterns T> {
-        patterns.iter().filter(|(pattern, _)| covers(pattern, concrete))
-            .max_by_key(|(pattern, _)| (pattern.module != "_", pattern.function != "_", pattern.arity != u32::MAX))
-            .map(|(_, state)| state)
+    fn state<'patterns, T>(
+        patterns: &'patterns std::collections::HashMap<MfaKey, T>,
+        covering: &[MfaKey; 4],
+    ) -> Option<&'patterns T> {
+        covering.iter().find_map(|key| patterns.get(key))
     }
     let mut keys = Vec::new();
-    let admitted = keys.try_reserve_exact(functions.len()).is_ok() && functions.iter().all(|(m, f, a)| {
-        let (Some(count), Some(global), Some(local)) = (key_for(m, f, *a), key_for(m, f, *a), key_for(m, f, *a)) else { return false; };
-        keys.push((count, global, local));
-        true
-    });
+    let admitted = keys.try_reserve_exact(functions.len()).is_ok()
+        && functions.iter().all(|(m, f, a)| {
+            let (Some(count), Some(global), Some(local), Some(exact), Some(any_arity), Some(any_function), Some(any_module)) = (
+                key_for(m.as_str(), f.as_str(), *a),
+                key_for(m.as_str(), f.as_str(), *a),
+                key_for(m.as_str(), f.as_str(), *a),
+                key_for(m.as_str(), f.as_str(), *a),
+                key_for(m.as_str(), f.as_str(), u32::MAX),
+                key_for(m.as_str(), "$all$", u32::MAX),
+                key_for("$all$", "$all$", u32::MAX),
+            ) else { return false; };
+            keys.push((count, global, local, [exact, any_arity, any_function, any_module]));
+            true
+        });
     let mut sessions = vm.trace.write().unwrap_or_else(std::sync::PoisonError::into_inner);
     let current_generation = vm.selected_trace_pattern_generation.load(Ordering::Relaxed);
     let missing_session = session_id != SESSION_DEFAULT && sessions.get(session_id).is_none();
@@ -832,7 +837,7 @@ pub fn publish_selected_call_pattern_options_if_generation(
         if options.local { registry.local_patterns.insert(key, value); }
         else { registry.patterns.insert(key, value); }
     }
-    for (count_key, global_key, local_key) in keys {
+    for (count_key, global_key, local_key, covering) in keys {
         if !options.local && options.call_count.is_none() && enabling {
             registry.local_patterns.insert(local_key, MatchSpecValue::Disable);
             registry.call_counts.remove(&count_key);
@@ -840,13 +845,13 @@ pub fn publish_selected_call_pattern_options_if_generation(
             continue;
         }
         if let Some(operation) = options.call_count {
-            let previous = state(&registry.call_count_patterns, &count_key).copied();
+            let previous = state(&registry.call_count_patterns, &covering).copied();
             let installed = matches!(previous, Some(ProfilePatternState::Active | ProfilePatternState::Paused));
             let shared_breakpoint = installed
-                || state(&registry.local_patterns, &count_key).is_some_and(|value| !matches!(value, MatchSpecValue::Disable))
-                || state(&registry.meta_patterns, &count_key).is_some_and(|value| !matches!(value.match_spec, MatchSpecValue::Disable))
-                || state(&registry.call_time_patterns, &count_key).is_some_and(|value| !matches!(value, ProfilePatternState::Disabled))
-                || state(&registry.call_memory_patterns, &count_key).is_some_and(|value| !matches!(value, ProfilePatternState::Disabled));
+                || state(&registry.local_patterns, &covering).is_some_and(|value| !matches!(value, MatchSpecValue::Disable))
+                || state(&registry.meta_patterns, &covering).is_some_and(|value| !matches!(value.match_spec, MatchSpecValue::Disable))
+                || state(&registry.call_time_patterns, &covering).is_some_and(|value| !matches!(value, ProfilePatternState::Disabled))
+                || state(&registry.call_memory_patterns, &covering).is_some_and(|value| !matches!(value, ProfilePatternState::Disabled));
             let next = match operation {
                 SelectedCallCountOperation::Disable => ProfilePatternState::Disabled,
                 SelectedCallCountOperation::Pause if installed => ProfilePatternState::Paused,
@@ -2138,17 +2143,20 @@ pub fn forget_module_breakpoints(module: &str) {
 ///
 /// Panics if the selected trace-pattern publication generation is exhausted.
 pub fn forget_module_breakpoints_on(vm: &crate::vm_registries::VmRegistries, module: &str) {
-    if vm.sessions_with_patterns.load(Ordering::Relaxed) == 0 {
-        return;
-    }
     let mut sessions = vm
         .trace
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for registry in sessions.0.values_mut() {
         let before = ordinary_patterns_active(registry);
+        let count_before = profile_patterns_have_active(&registry.call_count_patterns);
         forget_module_in_ordinary_surface(&mut registry.patterns, module);
         forget_module_in_ordinary_surface(&mut registry.local_patterns, module);
+        registry.call_count_patterns.retain(|key, _| key.module != module);
+        registry.call_counts.retain(|key, _| key.module != module);
+        if count_before && !profile_patterns_have_active(&registry.call_count_patterns) {
+            decrement_session_counter(&vm.sessions_with_call_count);
+        }
         if before && !ordinary_patterns_active(registry) {
             let _ = vm.sessions_with_patterns.fetch_update(
                 Ordering::Relaxed,

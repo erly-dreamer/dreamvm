@@ -2703,3 +2703,8 @@ publication refusal returns its original source, and a compiler retry refreshes
 the callable snapshot rather than carrying stale matches into a new generation.
 The existing call-entry accumulator and trace-info readers consume these same
 registry fields.
+
+Canonical code publication retires concrete call-count states and values for
+the replaced module and advances the trace publication generation even when
+only profiling breakpoints are enabled. Retained trace plans therefore rederive
+matched functions after a code snapshot changes.
