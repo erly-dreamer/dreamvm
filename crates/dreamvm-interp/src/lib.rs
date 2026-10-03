@@ -69755,6 +69755,88 @@ mod tests {
 
     #[cfg(target_pointer_width = "64")]
     #[test]
+    fn retained_send_survives_unrelated_module_breakpoint_publication() {
+        let atoms = Arc::new(make_atom_table());
+        let bifs = BifTable::new();
+        let portable = lower_test_module(
+            dreamvm_test_fixtures::fixture_bytes("selected_send_destinations"),
+            &bifs,
+        );
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let mut table = ProcessTable::new_in_domain(Arc::clone(&atoms), domain.clone());
+        let lease = table.term_domain_lease();
+        let mut server = dreamvm_code_server::CodeServer::new(domain, Arc::clone(&atoms));
+        let name = portable.module_name().clone();
+        let info = dreamvm_loader::LoadedModuleInfo {
+            name: name.clone(), md5: [0; 16], on_load: None,
+        };
+        let mut claim = server.reserve_module_activation(Arc::new(portable), info, None)
+            .expect("real fixture activation reservation");
+        claim.prepare_activation(lease).expect("same owner activation");
+        let prepared = claim.into_prepared().expect("prepared fixture activation");
+        let token = server.stage_activated(prepared).expect("stage fixture");
+        server.commit_staged_module(token).expect("publish fixture");
+        let module = server.acquire_current_for_dispatch(&name).expect("current fixture");
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(lease)
+            .expect("same VM heap");
+        let mut admission = table
+            .reserve_direct_process(dreamvm_process::SpawnOpts::default())
+            .expect("actual process admission");
+        let pid = admission.pid().clone();
+        let mut process =
+            admission.with_initial_term_scope(|scope| Process::new_in_term_scope(pid, scope));
+        admission.publish(&mut table);
+        process.ip = module
+            .module()
+            .resolve_function(&erly_symbols::Atom::known("bang"), 2)
+            .expect("real bang/2 entry");
+        let proof = dreamvm_term::execution_word_proof();
+        process.x_regs[0] = proof
+            .atom(atoms.intern("retained_send_target").unwrap().index())
+            .unwrap();
+        process.x_regs[1] = proof.small(47).unwrap();
+        let providers = ProcessBifTable::new();
+        let vm = dreamvm_bif_erlang::VmRegistries::new();
+        heap.with_term_scope(|mut scope| {
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+            ctx.term_context = Some(&terms);
+            ctx.vm_registries = Some(&vm);
+            let request = match dispatch_loop::<LatencyPolicy>(
+                &mut process,
+                &module,
+                &bifs,
+                Some(&mut ctx),
+                false,
+            ) {
+                Err(InterpError::SelectedSendRequested { request }) => request,
+                other => panic!("real send must retain its request: {other:?}"),
+            };
+            let before = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(&vm);
+            process
+                .selected_send_snapshot(&request, before)
+                .expect("initial snapshot");
+            process
+                .validate_selected_send_completion(&request, before)
+                .expect("initial completion");
+            dreamvm_bif_erlang::trace::forget_module_breakpoints_on(&vm, "unrelated_module");
+            let after = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(&vm);
+            assert_ne!(before, after, "unrelated publication advances the provider generation");
+            process
+                .selected_send_snapshot(&request, after)
+                .expect("unrelated publication preserves retained send routes");
+            process
+                .validate_selected_send_completion(&request, after)
+                .expect("unrelated publication preserves exact completion");
+            assert_eq!(
+                process.selected_send_message_word(&request).unwrap(),
+                proof.small(47).unwrap()
+            );
+        });
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
     fn nested_dynamic_apply_retains_rewritable_outer_roots_until_exception() {
         let owner = ExecutionModuleOwner::activated(minimal_module(vec![Instruction::Return]));
         let proof = dreamvm_term::execution_word_proof();
