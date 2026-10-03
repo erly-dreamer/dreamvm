@@ -2256,33 +2256,28 @@ fn dropping_flushed_remote_multi_call_queues_every_demonitor() {
     }
 }
 
-/// Read the `$gen_call` envelope from `server`'s mailbox, and answer it to
-/// `client` through the REAL ReplyTo wire (`{Mref, Pong}`).
-fn answer_at<T: Encode + ?Sized>(
+/// Answer one canonically detached request through its exact reply capability.
+fn answer_envelope<T: Encode + Send + 'static>(
     sched: &mut Scheduler,
     server: &DreamPid,
     client: &DreamPid,
-    mailbox_index: usize,
-    reply: &T,
+    envelope: dreamvm_term::OwnedTerm,
+    reply: T,
 ) {
-    let envelope = sched
-        .test_with_resident(server, |p| p.inbox.peek_all().get(mailbox_index).cloned())
-        .flatten()
-        .expect("the server received a $gen_call envelope");
-    let from = match classify::<Ping>(OwnedTerm::from_raw(&envelope), KernelMask::EMPTY) {
+    let from = match classify_owned::<Ping>(envelope) {
         Delivery::Call { msg, from } => {
             assert_eq!(msg, Ping { seq: 7 });
             from
         }
         _ => panic!("the scattered request must classify as Delivery::Call"),
     };
-    let (_target, reply_msg) = from
-        .into_unscoped_reply_message(reply)
-        .expect("the raw test envelope produces an unbound reply");
-    assert!(
-        sched.test_with_resident_ops(|residents| residents.deliver_routed(client, reply_msg)),
-        "the reply must reach the gathering fiber"
-    );
+    let (target, source) = from
+        .into_unscoped_node_reply_source(reply)
+        .unwrap_or_else(|_| panic!("the selected scattered reply is unscoped"));
+    assert_eq!(target.as_pid(), Some(client));
+    sched.host_op_sender()
+        .send_selected_reply_source(server.clone(), target, source)
+        .unwrap_or_else(|_| panic!("the exact server generation admits its reply"));
 }
 
 #[test]
@@ -2326,30 +2321,31 @@ fn fiber_multi_call_scatters_and_gathers_typed_replies() {
     );
 
     // Drive until BOTH servers have their scattered envelope.
-    let mut scattered = false;
+    let mut first_server = Vec::new();
+    let mut second_server = None;
     for _ in 0..40_000 {
         let _ = sched.run_one();
-        let has = |s: &DreamPid| {
-            sched
-                .test_with_resident(s, |p| !p.inbox.peek_all().is_empty())
-                .unwrap_or(false)
-        };
-        if sched
-            .test_with_resident(&s1, |p| p.inbox.peek_all().len() == 2)
-            .unwrap_or(false)
-            && has(&s2)
+        if first_server.len() < 2
+            && let Some(envelope) = take_message(&mut sched, &s1)
         {
-            scattered = true;
+            first_server.push(envelope);
+        }
+        if second_server.is_none() {
+            second_server = take_message(&mut sched, &s2);
+        }
+        if first_server.len() == 2 && second_server.is_some() {
             break;
         }
     }
-    assert!(scattered, "the scatter never reached both servers");
+    assert_eq!(first_server.len(), 2, "the scatter reaches both repeated input slots");
+    let second = second_server.expect("the scatter reaches the second server");
+    let later = first_server.pop().expect("second repeated input");
+    let earlier = first_server.pop().expect("first repeated input");
 
-    // Answer in a different order from the input. The gather still reports
-    // one slot per input position, including both calls to s1.
-    answer_at(&mut sched, &s1, &client, 1, &Pong { seq: 3 });
-    answer_at(&mut sched, &s2, &client, 0, &Pong { seq: 2 });
-    answer_at(&mut sched, &s1, &client, 0, &Pong { seq: 1 });
+    // Owned envelopes keep each distinct tag while replies arrive out of order.
+    answer_envelope(&mut sched, &s1, &client, later, Pong { seq: 3 });
+    answer_envelope(&mut sched, &s2, &client, second, Pong { seq: 2 });
+    answer_envelope(&mut sched, &s1, &client, earlier, Pong { seq: 1 });
 
     let (reason, _val) = drive_until_exit(&mut sched, &client, 200_000)
         .expect("the fiber must complete once both replies arrive");
@@ -2441,12 +2437,14 @@ fn fiber_multi_call_preserves_server_down_reasons_and_decode_errors() {
             break;
         }
     }
-    answer_at(
+    let bad_envelope = take_message(&mut sched, &bad_reply)
+        .expect("the bad-reply server retains its exact request");
+    answer_envelope(
         &mut sched,
         &bad_reply,
         &client,
-        0,
-        &WrongPong { seq: 7, extra: 1 },
+        bad_envelope,
+        WrongPong { seq: 7, extra: 1 },
     );
 
     let (reason, _) = drive_until_exit(&mut sched, &client, 200_000)

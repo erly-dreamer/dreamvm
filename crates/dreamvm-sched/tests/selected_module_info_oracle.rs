@@ -7,11 +7,11 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, Scheduler};
+use dreamvm_sched::Scheduler;
 
 use dreamvm_sched::{RunResult, SchedulerExitReason};
 
-use dreamvm_term::Term;
+use erly_etf::Term;
 
 use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
 use erly_symbols::Atom;
@@ -43,14 +43,10 @@ fn entry(
         .atom_table()
         .intern("module_info")
         .expect("intern module_info function");
-    scheduler.spawn_activated_module(
-        owner,
-        EntryPoint {
-            function,
-            args: vec![Term::atom(Atom::known(key))],
-        },
-        SpawnOpts::default(),
-    )
+    let entry = scheduler
+        .prepare_selected_direct_entry(function, &[Term::Atom(Atom::known(key))])
+        .expect("prepare module-info key in the exact scheduler VM");
+    scheduler.spawn_activated_module(owner, entry, SpawnOpts::default())
 }
 
 enum ExpectedScalar {
@@ -93,7 +89,7 @@ fn assert_selected_scalar(value: OwnedTerm, expected: ExpectedScalar) {
     };
     value
         .visit_consuming(&mut visitor)
-        .expect("visit selected module-info result");
+        .unwrap_or_else(|_| panic!("visit selected module-info result"));
     assert!(visitor.seen, "selected module-info result must visit once");
 }
 

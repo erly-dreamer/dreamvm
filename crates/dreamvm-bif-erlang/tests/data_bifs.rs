@@ -29,7 +29,7 @@ fn int(n: i64) -> Term {
 }
 
 fn float(v: f64) -> Term {
-    Term::Float(v)
+    Term::Float(erly_etf::EtfFloat::try_from(v).expect("finite fixture float"))
 }
 
 fn atom_term(name: &str) -> Term {
@@ -42,12 +42,16 @@ fn nil() -> Term {
 }
 
 fn cons(head: Term, tail: Term) -> Term {
-    match tail {
-        Term::List { mut elements, tail } => {
+    match &tail {
+        Term::List { elements, tail } => {
+            let mut elements = elements.clone();
             elements.insert(0, head);
-            Term::List { elements, tail }
+            Term::List {
+                elements,
+                tail: tail.clone(),
+            }
         }
-        tail => Term::List {
+        _ => Term::List {
             elements: vec![head],
             tail: Box::new(tail),
         },
