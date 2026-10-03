@@ -1390,6 +1390,7 @@ static SELECTED_EXCEPTION_TRACE_BEAM: &[u8] =
 static TRACE_SESSION_SMOKE_BEAM: &[u8] = include_bytes!("../fixtures/trace_session_smoke.beam");
 static TRACE_INFO_READBACK_BEAM: &[u8] = include_bytes!("../fixtures/trace_info_readback.beam");
 static TPL_TAIL_CALL_BEAM: &[u8] = include_bytes!("../fixtures/tpl_tail_call.beam");
+static PENDING_TRAP_RESUME_BEAM: &[u8] = include_bytes!("../fixtures/pending_trap_resume.beam");
 static TPL_WHITELIST_BEAM: &[u8] = include_bytes!("../fixtures/tpl_whitelist.beam");
 static TPL_BARE_LOCAL_BEAM: &[u8] = include_bytes!("../fixtures/tpl_bare_local.beam");
 static TPL_XMOD_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/tpl_xmod_driver.beam");
@@ -2599,6 +2600,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "tpl_tail_call" => TPL_TAIL_CALL_BEAM,
         // dbg:tpl call-trace pattern whitelist: `call` flag without a pattern
         // traces nothing; only the patterned MFA fires.
+        "pending_trap_resume" => PENDING_TRAP_RESUME_BEAM,
         "tpl_whitelist" => TPL_WHITELIST_BEAM,
         // bare `trace_pattern(MFA, true, [local])` non-tail call delivery.
         "tpl_bare_local" => TPL_BARE_LOCAL_BEAM,
@@ -3203,6 +3205,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "timetrap_SUITE",
         "tpl_bare_local",
         "tpl_tail_call",
+        "pending_trap_resume",
         "tpl_whitelist",
         "tpl_xmod_callee",
         "tpl_xmod_driver",

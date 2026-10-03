@@ -1,255 +1,150 @@
-//! Chunk 3 bridge test: `NativeOutcome::Trap(future)` routes through
-//! `InterpError::Trapped { future: Some(...) }` → `Process.pending_trap` → resume.
-//!
-//! Constructs a synthetic BIF that returns `NativeOutcome::Trap` directly (an
-//! immediately-ready async block), feeds it through the real interpreter +
-//! scheduler, and asserts:
-//!
-//! 1. The process parks in `TrapWaiting`.
-//! 2. `Process.pending_trap` is `Some` (the future was installed).
-//! 3. After `resume_completed_traps` runs (via the drive loop), the process
-//!    resumes with `X[0] = Term::int(42)`.
-//!
-//! This test covers the NEW path added in chunk 3 of the
-//! `trap-state-on-process` refactor; the OLD `async_bif::arm()` path is
-//! covered by `async_bif_trap.rs`.
+//! Real BEAM calls retain selected trap futures and publish their built results.
+
+use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_erlang::{BifFn, BifTable};
-use dreamvm_error::NativeOutcome;
-use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, PortableModuleAtomImage};
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_bif_traits::{
+    BifArgs, BifCostModel, BifFn, BifRegistration, BifVisibility, NativeCall, NativeOutcome,
+};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, Pid, Term};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
+use dreamvm_term::{OwnedTerm, Pid};
 
-/// Synthetic trapping BIF: returns `NativeOutcome::Trap(future)` where the future
-/// resolves immediately to `Ok(Term::int(42))`. No captures; fits `fn(&[Term])`.
-fn trapping_bif(_args: &[Term]) -> NativeOutcome {
-    let future = Box::pin(async { Ok(Term::from(42i64)) });
-    NativeOutcome::Trap(future)
+#[cfg(feature = "test-observability")]
+static COMPOUND_CALLBACKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn trapping_bif<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::TrapFuture(Box::pin(async {
+        dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(|builder| {
+            let result = builder.small(42)?;
+            builder.select_result(result)
+        }))
+    }))
 }
 
 #[cfg(feature = "test-observability")]
-fn process_local_trapping_bif(_args: &[Term]) -> NativeOutcome {
-    fn dead() -> Result<Term, dreamvm_error::Exception> {
-        Ok(Term::nil())
-    }
-
-    dreamvm_resources::native_trap::trap_future_with_process_local_build(
-        async { [1_i64, 2, 3] },
-        |values| {
-            Ok(values.into_iter().rev().fold(Term::nil(), |tail, value| {
-                Term::cons(Term::int(value), tail)
-            }))
-        },
-        dead,
-    )
-    .expect("test runs inside an entered Tokio runtime")
+fn process_local_trapping_bif<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    COMPOUND_CALLBACKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    NativeOutcome::TrapFuture(Box::pin(async {
+        dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(|builder| {
+            let mut result = builder.nil()?;
+            for value in [3, 2, 1] {
+                let head = builder.small(value)?;
+                result = builder.cons(head, result)?;
+            }
+            builder.select_result(result)
+        }))
+    }))
 }
 
-/// Build a module whose single function calls `test:trap_bif/0` via `CallExt`.
-///
-/// IR shape:
-///   label 1: CallExt(test, trap_bif, 0); Return
-///
-/// The `Return` is unreachable if the BIF traps successfully (the scheduler
-/// resumes at IP = the Return instruction, which then exits cleanly).
-fn trap_bif_module(atoms: &AtomTable) -> (DreamModule, AtomIndex) {
-    let canonical = ["trap_test", "run", "test", "trap_bif"]
-        .map(|name| name.parse::<erly_symbols::Atom>().expect("canonical atom"));
-    let atom_image = PortableModuleAtomImage::new(canonical.to_vec()).expect("portable atom image");
-    let [module_atom, function_atom, test_atom, trap_atom] = &canonical;
-    let mod_idx = atom_image.locus_of(module_atom).expect("module locus");
-    let fun_locus = atom_image.locus_of(function_atom).expect("function locus");
-    let test_mod = atom_image.locus_of(test_atom).expect("callee module locus");
-    let trap_fun = atom_image
-        .locus_of(trap_atom)
-        .expect("callee function locus");
-
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::CallExt {
-            arity: 0,
-            dest: ExtFunc {
-                module: test_mod,
-                function: trap_fun,
-                arity: 0,
-                bif_slot: None,
-            },
+fn scheduler_with_trap_bif(callback: BifFn) -> (Scheduler, Pid) {
+    let repr =
+        dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("pending_trap_resume"))
+            .expect("parse committed real trap caller");
+    let mut table = BifTable::new();
+    table.extend_entries([BifRegistration {
+        module: "test",
+        function: "trap_bif",
+        arity: 0,
+        func: callback,
+        cost_model: BifCostModel::Constant(1),
+        cost_metadata: dreamvm_bif_traits::BifCostMetadata::legacy(),
+        capability: None,
+        visibility: BifVisibility::Public,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: module_path!(),
+    }]);
+    let module = dreamvm_ir::lower(&repr, &table).expect("lower real selected trap caller");
+    let mut sched = Scheduler::new(AtomTable::default(), table);
+    let owner = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate real caller");
+    let function = sched.atom_table().intern("run").expect("entry atom");
+    let pid = sched.spawn_activated_module(
+        owner,
+        EntryPoint {
+            function,
+            args: vec![],
         },
-        // Resume point: after trap completes, execution continues here.
-        // X[0] already holds the future result (42); Return exits cleanly.
-        Instruction::Return,
-    ];
-    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
-    label_offsets.insert(Label(1), 0);
-
-    let module = DreamModule::with_defaults(
-        atom_image,
-        mod_idx,
-        vec![FunctionIr {
-            name: fun_locus,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
+        SpawnOpts::default(),
     );
-    (module, atoms.intern("run").expect("entry atom"))
+    (sched, pid)
 }
 
-/// Drive `run_one` up to `max_slots` times; return the process exit value
-/// if it exits within budget, else panic.
-fn drive_to_exit(sched: &mut Scheduler, pid: &Pid, max_slots: usize) -> Term {
+fn drive_to_exit(sched: &mut Scheduler, pid: &Pid, max_slots: usize) -> OwnedTerm {
     for _ in 0..max_slots {
         match sched.run_one() {
-            RunResult::Exited(p, _, val) if p == *pid => return val,
+            RunResult::Exited(done, SchedulerExitReason::Normal, value) if done == *pid => {
+                return value;
+            }
+            RunResult::Exited(done, reason, _) if done == *pid => {
+                panic!("trap caller exits abnormally: {reason:?}")
+            }
+            RunResult::Exception(done, error) if done == *pid => {
+                panic!("trap caller raises: {error:?}")
+            }
             _ => {}
         }
     }
     panic!("process did not exit within {max_slots} slots");
 }
 
-#[cfg(feature = "test-observability")]
-fn scheduler_with_trap_bif(trap_bif: BifFn) -> (Scheduler, Pid) {
-    let atoms = AtomTable::default();
-    let mut bif_table = BifTable::new();
-    bif_table.extend_entries(std::iter::once(dreamvm_error::BifRegistration::manual(
-        "test",
-        "trap_bif",
-        0u32,
-        0u32,
-        trap_bif,
-        dreamvm_error::BifCostMetadata::legacy(),
-        env!("CARGO_PKG_NAME"),
-        module_path!(),
-    )));
-    let mut scheduler = Scheduler::new(AtomTable::default(), bif_table);
-    let (module, entry_fun) = trap_bif_module(&atoms);
-    let module = scheduler
-        .activate_portable_module(std::sync::Arc::new(module))
-        .expect("activate trap fixture module");
-    let pid = scheduler.spawn_activated_module(
-        module,
-        EntryPoint {
-            function: entry_fun,
-            args: vec![],
-        },
-        SpawnOpts::default(),
-    );
-    (scheduler, pid)
-}
-
-/// Verify that a BIF returning `NativeOutcome::Trap(future)` parks the process in
-/// `TrapWaiting` with `pending_trap = Some(...)`, and that the scheduler's
-/// `resume_completed_traps` (called inside `run_one`) correctly resumes it
-/// with the future's result in `X[0]`.
 #[test]
 fn bif_return_trap_parks_and_resumes_with_future_result() {
-    // Use two separate default AtomTable instances: `atoms` for building the
-    // module (establishes AtomIndex values), `sched` for runtime dispatch.
-    // Both start from the same default set and intern the same names in the
-    // same order, so the indices match (see `hibernate.rs` for the pattern).
-    let atoms = AtomTable::default();
-
-    // Register the synthetic trapping BIF under `test:trap_bif/0`.
-    let mut bif_table = BifTable::new();
-    bif_table.extend_entries(std::iter::once(dreamvm_error::BifRegistration::manual(
-        "test",
-        "trap_bif",
-        0u32,
-        0u32,
-        trapping_bif as BifFn,
-        dreamvm_error::BifCostMetadata::legacy(),
-        env!("CARGO_PKG_NAME"),
-        module_path!(),
-    )));
-
-    let mut sched = Scheduler::new(AtomTable::default(), bif_table);
-
-    let (module, entry_fun) = trap_bif_module(&atoms);
-    let module = sched
-        .activate_portable_module(std::sync::Arc::new(module))
-        .expect("activate trap fixture module");
-    let pid = sched.spawn_activated_module(
-        module,
-        EntryPoint {
-            function: entry_fun,
-            args: vec![],
-        },
-        SpawnOpts::default(),
-    );
-
-    // Slot 1: the process runs CallExt → trapping_bif → NativeOutcome::Trap.
-    // The interpreter raises InterpError::Trapped { future: Some(...) }.
-    // The scheduler installs the future on proc.pending_trap and parks.
-    let r1 = sched.run_one();
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let _entered = runtime.enter();
+    let (mut sched, pid) = scheduler_with_trap_bif(trapping_bif as BifFn);
+    let first = sched.run_one();
     assert!(
-        matches!(r1, RunResult::Waiting(_)),
-        "expected Waiting after NativeOutcome::Trap; got {r1:?}"
+        matches!(first, RunResult::Waiting(_)),
+        "expected trap Waiting, got {first:?}"
     );
-
-    // Verify TrapWaiting status and pending_trap presence.
     sched
-        .test_with_resident(&pid, |proc| {
-            assert_eq!(
-                proc.status,
-                ProcessStatus::TrapWaiting,
-                "process must be TrapWaiting after installing a pending_trap future"
-            );
-            assert!(
-                proc.pending_trap.is_some(),
-                "pending_trap must be Some after NativeOutcome::Trap installation"
-            );
+        .test_with_resident(&pid, |process| {
+            assert_eq!(process.status, ProcessStatus::TrapWaiting);
+            assert!(process.pending_trap.is_some());
         })
-        .expect("process must be alive after trap");
-
-    // Slot 2+: `run_one` calls `resume_completed_traps` which polls the future.
-    // The future (`async { Ok(Term::from(42i64)) }`) is immediately ready, so
-    // the process transitions Runnable and on the next run exits with X[0] = 42.
-    let exit_val = drive_to_exit(&mut sched, &pid, 5);
-
-    // The process resumed at the Return instruction and exited with X[0].
-    // X[0] was written by `resume_completed_traps` from the future result.
+        .expect("trap caller remains alive");
+    let value = drive_to_exit(&mut sched, &pid, 5);
     assert_eq!(
-        exit_val,
-        Term::from(42i64),
-        "process should exit with the future result (42) in X[0]"
+        dreamvm_etf::owned_to_etf(value).expect("project actual trap result"),
+        erly_etf::Term::SmallInteger(42)
     );
-
-    #[cfg(feature = "test-observability")]
-    {
-        let ownership = sched.trap_result_ownership_observation();
-        assert_eq!(ownership.certified_local_adoptions(), 0);
-        assert_eq!(ownership.home_copy_operations(), 1);
-    }
-
-    // Verify pending_trap is cleared after resume.
-    assert!(
-        !sched.test_contains_resident(&pid),
-        "process must not be resident after clean exit"
-    );
+    assert!(!sched.test_contains_resident(&pid));
 }
 
-/// A compound result built by the process-local trap constructor is already in
-/// the resuming process's young arena. The scheduler adopts it into X0 without
-/// running the generic deep-copy ownership boundary a second time.
+/// The resume recipe builds the compound result in the exact destination owner.
 #[cfg(feature = "test-observability")]
 #[test]
 fn process_local_compound_trap_result_is_adopted_once() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     let _entered = runtime.enter();
+    COMPOUND_CALLBACKS.store(0, std::sync::atomic::Ordering::SeqCst);
     let (mut sched, pid) = scheduler_with_trap_bif(process_local_trapping_bif as BifFn);
-
     assert!(matches!(sched.run_one(), RunResult::Waiting(_)));
-    let exit_val = drive_to_exit(&mut sched, &pid, 10);
-    let (_, tail) = exit_val.as_cons().expect("first list cell");
-    let (_, tail) = tail.as_cons().expect("second list cell");
-    let (_, tail) = tail.as_cons().expect("third list cell");
-    assert!(tail.is_nil(), "compound result remains a proper list");
-
-    let ownership = sched.trap_result_ownership_observation();
-    assert_eq!(ownership.certified_local_adoptions(), 1);
-    assert_eq!(ownership.home_copy_operations(), 0);
-    assert_eq!(ownership.home_copy_words(), 0);
+    let value = drive_to_exit(&mut sched, &pid, 10);
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(value).expect("project actual compound trap result"),
+        erly_etf::Term::List {
+            elements: vec![
+                erly_etf::Term::SmallInteger(1),
+                erly_etf::Term::SmallInteger(2),
+                erly_etf::Term::SmallInteger(3)
+            ],
+            tail: Box::new(erly_etf::Term::Nil),
+        }
+    );
+    assert_eq!(
+        COMPOUND_CALLBACKS.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the resumed destination build does not replay its native callback"
+    );
+    assert!(!sched.test_contains_resident(&pid));
 }
