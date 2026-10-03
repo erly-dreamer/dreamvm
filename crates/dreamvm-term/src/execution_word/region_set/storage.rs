@@ -75624,6 +75624,127 @@ mod tests {
         reason = "source-preserving refusals return the exact unboxed prepared cohort"
     )]
     fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
+        // Exhausted Flat replacement must back the next geometric spare slot.
+        let exhausted_domain = Domain::new();
+        let flat = || {
+            ResidentFlatMapDescriptor::new(
+                1,
+                FlatMapPhysicalOrder::CanonicalAtBuild,
+                vec![
+                    ExecutionWord::small(1).unwrap(),
+                    ExecutionWord::small(10).unwrap(),
+                ]
+                .into_boxed_slice(),
+            )
+            .unwrap()
+        };
+        let mut exhausted = RegionSetOwner::build(
+            &exhausted_domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![
+                    Some(ResidentDescriptorInput::FlatMap(flat())),
+                    Some(ResidentDescriptorInput::FlatMap(flat())),
+                ]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 2,
+            },
+        )
+        .unwrap();
+        let mut aliases = [external_word(1), external_word(2)];
+        let mut current = aliases[0];
+        let key = ExecutionWord::small(1).unwrap();
+        let zero_baseline = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: 0,
+            old_binary_words: 0,
+        };
+        for (generation, next_value) in [(211, 11), (212, 12)] {
+            let before = exhausted
+                .root_scan_identity(&exhausted_domain.lease)
+                .unwrap();
+            let allocation = exhausted.live_base_and_layout().unwrap().1;
+            let value = ExecutionWord::small(next_value).unwrap();
+            let receipt = exhausted
+                .prepare_map_update_point_receipt(
+                    &exhausted_domain.lease,
+                    generation,
+                    2,
+                    current,
+                    3,
+                    key,
+                    4,
+                    value,
+                    0,
+                    PreparedMapUpdatePointRoute::FlatReplace {
+                        pair: 0,
+                        pair_count: 1,
+                    },
+                )
+                .unwrap();
+            let commit = exhausted
+                .install_prepared_map_update_point_with_binary_baseline(
+                    &exhausted_domain.lease,
+                    generation,
+                    vec![aliases[0], aliases[1], current, key, value].into_boxed_slice(),
+                    receipt,
+                    None,
+                    zero_baseline,
+                )
+                .unwrap();
+            let RegionSetMapUpdatePointCommit::Changed {
+                rewritten_existing_roots: roots,
+                replacement_young_binary_words,
+                replacement_old_binary_words,
+                retirement_incident,
+                ..
+            } = commit
+            else {
+                panic!("changed Flat value must publish")
+            };
+            let after = exhausted
+                .root_scan_identity(&exhausted_domain.lease)
+                .unwrap();
+            if generation == 211 {
+                assert!(!before.same_publication(&after));
+            } else {
+                assert!(
+                    before.same_publication(&after),
+                    "the next Flat update must fit"
+                );
+                assert_eq!(exhausted.live_base_and_layout().unwrap().1, allocation);
+                assert_eq!(roots[0], aliases[0]);
+                assert_eq!(roots[1], aliases[1]);
+            }
+            aliases = [roots[0], roots[1]];
+            current = roots[2];
+            for alias in aliases {
+                assert_eq!(
+                    exhausted
+                        .map_update_flat_descriptor(alias)
+                        .unwrap()
+                        .1
+                        .children
+                        .slots[1],
+                    ExecutionWord::small(10).unwrap()
+                );
+            }
+            assert_eq!(
+                exhausted
+                    .map_update_flat_descriptor(current)
+                    .unwrap()
+                    .1
+                    .children
+                    .slots[1],
+                value
+            );
+            assert_eq!(
+                (replacement_young_binary_words, replacement_old_binary_words),
+                (0, 0)
+            );
+            assert!(!retirement_incident);
+        }
         let domain = Domain::new();
         let descriptor = ResidentFlatMapDescriptor::new(
             2,
