@@ -93,6 +93,7 @@ pub enum SelectedIntrospectRequest {
     CatchLevel,
     Label,
     Backtrace,
+    ProcessDisplay,
     CurrentFunction,
     CurrentLocation,
     GcInfo,

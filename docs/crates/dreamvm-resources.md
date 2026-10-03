@@ -949,3 +949,7 @@ Changes to cross-thread ownership or queue coordination should run the relevant
 real scheduler integration test when they join an integrated candidate. Follow
 the [working loop](../process/loop.md) for branch-checkpoint and broader
 validation cadence.
+
+`IntrospectItems::ProcessDisplay` is a rootless purpose on the existing ordered
+introspection request and reply lane. It adds no message queue, callback, or
+resident word owner; the target scheduler owns its execution snapshot.

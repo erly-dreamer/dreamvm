@@ -5611,19 +5611,9 @@ pub const ERTS_INTERNAL_PROCESS_FLAG_3_COST: u32 = 2;
 // `Type =/= backtrace` -> `badopt` (which `erlang:process_display/2` maps to
 // `badarg`); an exiting/dead target -> `badarg`.
 //
-// DREAM implementation: the live execution stack (instruction pointer, CP,
-// y-registers) lives on the interpreter's `ProcessImpl` at layer 7, which is
-// not reachable from a `ProcessTable`-only BIF body. What IS reachable on the
-// target `Process` from this layer is its spawn point (`initial_call`) and the
-// `last_calls` ring buffer (the most recent MFAs it executed, recorded when
-// `process_flag(save_calls, N)` is enabled). DREAM emits the best faithful
-// backtrace it can produce from that vantage, formatted OTP-shaped, to stderr.
-// This is intentionally shallower than C BEAM's frame-by-frame dump; deepening
-// it to true source-line-accurate frames is the separate stacktrace-depth
-// backlog item (it needs layer-7 interpreter cooperation). The exact stderr
-// text is not byte-identical to C BEAM -- it is a human-readable debug dump,
-// not a structured term -- but it is OTP-shaped (the same line vocabulary) so
-// it reads naturally to anyone who knows the C BEAM output.
+// The selected request uses the same ordered target-owner introspection lane
+// as process_info. Its live Task snapshot is printed only after reply admission
+// succeeds, before the prepared reply is committed.
 //
 // OTP source: `erts/emulator/beam/erl_bif_info.c` (`erts_internal_process_
 // display_2`, `process_display`) + `erl_process.c` (`erts_stack_dump`,
@@ -5631,6 +5621,86 @@ pub const ERTS_INTERNAL_PROCESS_FLAG_3_COST: u32 = 2;
 
 /// Reduction cost for `erts_internal:process_display/2`.
 pub const ERTS_INTERNAL_PROCESS_DISPLAY_2_COST: u32 = 2;
+
+/// Print a local process's live backtrace and return `true`.
+///
+/// Invalid display types return `badopt` before PID validation. Nonlocal,
+/// absent, or exiting targets return `badarg`. The target's owner prints the
+/// execution snapshot before replying through the ordered introspection lane.
+#[bif(
+    module = "erts_internal",
+    name = "process_display",
+    arity = 2,
+    cost = 2,
+    wants_process = true
+)]
+fn bif_process_display_selected<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let valid_type = match args.with_term_ref(1, |kind| kind.as_atom()) {
+        Ok(Ok(Some(atom))) => atom.as_str() == "backtrace",
+        Ok(Ok(None)) => false,
+        Ok(Err(_)) | Err(_) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("a rejected display type projection retains its exception terminal");
+        }
+    };
+    let target = if valid_type {
+        match args.with_term_ref(0, |target| target.with_pid(Clone::clone)) {
+            Ok(Ok(Some(target))) if process.is_local_pid(&target) => Some(target),
+            Ok(Ok(_)) => None,
+            Ok(Err(_)) | Err(_) => {
+                return call
+                    .raise(ExceptionSpec::RustPanic)
+                    .expect("a rejected display PID projection retains its exception terminal");
+            }
+        }
+    } else {
+        None
+    };
+    let Some(target) = target else {
+        return call
+            .return_atom(
+                args,
+                Atom::known(if valid_type { "badarg" } else { "badopt" }),
+            )
+            .unwrap_or_else(|_| {
+                call.raise(ExceptionSpec::SystemLimit)
+                    .expect("a refused display result retains its exception terminal")
+            });
+    };
+    let wait = match process.select_introspection(target, SelectedIntrospectRequest::ProcessDisplay)
+    {
+        Ok(wait) => wait,
+        Err(()) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("a refused display effect retains its exception terminal");
+        }
+    };
+    dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
+        match wait.await {
+            dreamvm_resources::ResidentIntrospectResult::Undefined => {
+                dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(
+                    |builder| {
+                        let result = builder.atom(Atom::known("badarg"))?;
+                        builder.select_result(result)
+                    },
+                ))
+            }
+            dreamvm_resources::ResidentIntrospectResult::Term(value) => {
+                dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_detached(value))
+            }
+            dreamvm_resources::ResidentIntrospectResult::TraceInfo(_) => {
+                panic!("a display request receives only its own result purpose")
+            }
+        }
+    }))
+}
 
 // ---------------------------------------------------------------------------
 // erts_internal:is_process_alive/2

@@ -39762,7 +39762,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 push_static("label");
                 false
             }
-            IntrospectItems::Backtrace => {
+            IntrospectItems::Backtrace | IntrospectItems::ProcessDisplay => {
                 push_static("backtrace");
                 false
             }
@@ -45371,7 +45371,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.pending_load_binary_purge.as_ref(),
                     Some(PendingLoadBinaryPurge::Initial(_))
                 ));
-
 
         if !defer_load_binary_hard_signals
             && self

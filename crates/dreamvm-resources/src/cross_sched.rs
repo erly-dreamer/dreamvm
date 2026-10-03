@@ -1470,6 +1470,8 @@ pub enum IntrospectItems {
     /// `process_info(Pid, backtrace)` -- the text stack dump as a binary.
     /// OTP `ERTS_PI_IX_BACKTRACE` (`erts_stack_dump`).
     Backtrace,
+    /// Print the target-owner execution backtrace before replying to process_display.
+    ProcessDisplay,
     /// `process_info(Pid, current_function)`: the target's currently-executing
     /// `{M, F, A}` (or `undefined`). OTP `ERTS_PI_IX_CURRENT_FUNCTION`
     /// (`current_function`); the MFA is derived from the target's live
@@ -1541,6 +1543,7 @@ impl IntrospectItems {
             | Self::CatchLevel
             | Self::Label
             | Self::Backtrace
+            | Self::ProcessDisplay
             | Self::CurrentFunction
             | Self::CurrentLocation
             | Self::GcInfo
@@ -1559,6 +1562,7 @@ impl IntrospectItems {
             | Self::CatchLevel
             | Self::Label
             | Self::Backtrace
+            | Self::ProcessDisplay
             | Self::CurrentFunction
             | Self::CurrentLocation
             | Self::GcInfo => {}

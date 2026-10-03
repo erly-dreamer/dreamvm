@@ -2648,3 +2648,8 @@ lookup and export discovery exclude private-NIF rows; local NIF lowering uses
 a visibility index over those same slots. The interpreter's existing
 process-sentinel branch at `nif_start` enters the ordinary resident process
 BIF holder. Private callbacks have no public export or second dispatch body.
+
+The selected `erts_internal:process_display/2` leaf validates the display type
+before the PID, matching `erl_bif_info.c::erts_internal_process_display_2`.
+It requests the existing ordered introspection lane and returns the owner
+response without borrowing or printing another process from the caller.

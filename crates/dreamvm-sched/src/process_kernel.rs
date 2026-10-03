@@ -3257,7 +3257,7 @@ fn parse_taskless_selected_introspect_request(
             push_static("label");
             false
         }
-        IntrospectItems::Backtrace => {
+        IntrospectItems::Backtrace | IntrospectItems::ProcessDisplay => {
             push_static("backtrace");
             false
         }
@@ -3355,6 +3355,20 @@ fn parse_taskless_selected_introspect_request(
         list_form,
         omit_absent_registered_name,
     })
+}
+
+#[cfg(feature = "beam")]
+fn prepare_selected_process_display_plan(
+    result: &'static str,
+) -> Result<PreparedTermBuildPlan, ()> {
+    PreparedTermBuildPlan::build(0, |builder, roots| {
+        if !roots.is_empty() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let result = builder.atom(erly_symbols::Atom::known(result))?;
+        builder.select_result(result)
+    })
+    .map_err(|_| ())
 }
 
 #[cfg(feature = "beam")]
@@ -7007,6 +7021,7 @@ pub(crate) enum SelectedIntrospectTargetBuildFailure {
 /// authority has returned to the store.
 #[cfg(feature = "beam")]
 pub(crate) struct SelectedIntrospectCompletion {
+    display_output: Option<Vec<u8>>,
     reply: dreamvm_process::PreparedResidentSignalDelivery,
     source: dreamvm_process::SelectedIntrospectSourceRetirement,
 }
@@ -7017,7 +7032,16 @@ impl SelectedIntrospectCompletion {
         reply: dreamvm_process::PreparedResidentSignalDelivery,
         source: dreamvm_process::SelectedIntrospectSourceRetirement,
     ) -> Self {
-        Self { reply, source }
+        Self {
+            reply,
+            source,
+            display_output: None,
+        }
+    }
+
+    fn with_display_output(mut self, output: Option<Vec<u8>>) -> Self {
+        self.display_output = output;
+        self
     }
 }
 
@@ -7234,9 +7258,19 @@ pub(crate) fn commit_selected_introspect_completion(
     owner: &mut impl dreamvm_process::ResidentOwner,
     completion: SelectedIntrospectCompletion,
 ) -> std::thread::Result<()> {
-    let SelectedIntrospectCompletion { reply, source } = completion;
+    let SelectedIntrospectCompletion {
+        reply,
+        source,
+        display_output,
+    } = completion;
     let mut first = None;
     retain_first_panic(source.retire(), &mut first);
+    if let Some(output) = display_output {
+        use std::io::Write;
+        // The reply is already admitted. Diagnostic I/O failure does not
+        // cancel the selected result or replay the target-owner operation.
+        let _ = std::io::stderr().lock().write_all(&output);
+    }
     let publication =
         dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply).map(|_| ());
     retain_first_panic(publication, &mut first);
@@ -9909,7 +9943,10 @@ fn advance_claimed_selected_owner_exit(
             .expect("holder settlement retains its prepared close");
         #[cfg(feature = "beam")]
         let preserve_beam = lease.execution_kind() == ResidentExecutionKind::Beam
-            && matches!(prepared.prepared.attachment, PreparedTerminalAttachment::None);
+            && matches!(
+                prepared.prepared.attachment,
+                PreparedTerminalAttachment::None
+            );
         #[cfg(not(feature = "beam"))]
         let preserve_beam = false;
         if matches!(
@@ -20479,26 +20516,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         if !self.has_current_resident_action() {
             drop(containment);
-            return RunningResidentSendSettlement::Installed(
-                if self_signal_drain {
-                    crate::task::PendingResidentSendOutcome::BeamYield
-                } else {
-                    crate::task::PendingResidentSendOutcome::BeamContinue
-                },
-            );
+            return RunningResidentSendSettlement::Installed(if self_signal_drain {
+                crate::task::PendingResidentSendOutcome::BeamYield
+            } else {
+                crate::task::PendingResidentSendOutcome::BeamContinue
+            });
         }
         match self.drain_current_selected_staging(task, heap_scope) {
             ActiveSelectedStagingDrain::Drained {
                 preclose_panic: None,
             } => {
                 drop(containment);
-                RunningResidentSendSettlement::Installed(
-                    if self_signal_drain {
-                        crate::task::PendingResidentSendOutcome::BeamYield
-                    } else {
-                        crate::task::PendingResidentSendOutcome::BeamContinue
-                    },
-                )
+                RunningResidentSendSettlement::Installed(if self_signal_drain {
+                    crate::task::PendingResidentSendOutcome::BeamYield
+                } else {
+                    crate::task::PendingResidentSendOutcome::BeamContinue
+                })
             }
             ActiveSelectedStagingDrain::Parked { preclose_panic } => {
                 if let Some(incident) = preclose_panic {
@@ -28840,7 +28873,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .process()
             .selected_process_info_snapshot_at(heap_scope.observation(), &observed_status);
         let mut pins = std::mem::take(&mut parsed.pins);
-        let execution_snapshot = task
+        let mut execution_snapshot = task
             .interp
             .selected_introspect_execution_snapshot(
                 heap_scope,
@@ -28863,23 +28896,31 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         pins.extend(process_pins);
         let registered_name = self.context.state.registered_name(&process_snapshot.pid);
         let local_node = self.context.state.local_node().clone();
-        let plan = prepare_selected_introspect_plan(
-            parsed,
-            execution_snapshot,
-            process_snapshot,
-            registered_name,
-            local_node,
-            message_pins,
-            seq_trace,
-            pins.len(),
-        )
+        let display_output = matches!(items, dreamvm_resources::IntrospectItems::ProcessDisplay)
+            .then(|| std::mem::take(&mut execution_snapshot.backtrace));
+        let plan = if display_output.is_some() {
+            prepare_selected_process_display_plan("true")
+        } else {
+            prepare_selected_introspect_plan(
+                parsed,
+                execution_snapshot,
+                process_snapshot,
+                registered_name,
+                local_node,
+                message_pins,
+                seq_trace,
+                pins.len(),
+            )
+        }
         .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
         let detached =
             self.build_running_selected_introspect_result(task, heap_scope, plan, pins)?;
         let request = self.process_mut().rare_mut().pending_introspect.remove(0);
         let (reply, source) = request.select_result(detached);
         task.interp.clear_resident_introspect_source();
-        Ok(Some(SelectedIntrospectCompletion::new(reply, source)))
+        Ok(Some(
+            SelectedIntrospectCompletion::new(reply, source).with_display_output(display_output),
+        ))
     }
 
     /// Assemble a launch map into the same VM's immutable cache ownership.
@@ -33870,17 +33911,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             None
         };
         let microstates = if matches!(query, Query::MicrostateAccounting) {
-            let count = vm.total_schedulers.load(std::sync::atomic::Ordering::Relaxed);
+            let count = vm
+                .total_schedulers
+                .load(std::sync::atomic::Ordering::Relaxed);
             let counters = dreamvm_bif_erlang::msacc::settle_live_home_prefixes(vm);
             let mut records = Vec::new();
-            records.try_reserve_exact(count).map_err(|_| Failure::HolderAllocation)?;
+            records
+                .try_reserve_exact(count)
+                .map_err(|_| Failure::HolderAllocation)?;
             for id in 1..=count {
                 let id = u32::try_from(id).map_err(|_| Failure::Dispatch)?;
                 records.push((id, counters.get(&id).copied().unwrap_or_default()));
             }
-            task.interp.charge_resident_yielding_reductions(
-                u32::try_from(count).unwrap_or(u32::MAX),
-            );
+            task.interp
+                .charge_resident_yielding_reductions(u32::try_from(count).unwrap_or(u32::MAX));
             Some(records)
         } else {
             None
@@ -33945,7 +33989,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         queued.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                     )?,
                     Query::MicrostateAccounting => {
-                        let records = microstates.as_ref()
+                        let records = microstates
+                            .as_ref()
                             .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                         let mut list = builder.nil()?;
                         for (id, counters) in records.iter().rev() {
@@ -34031,10 +34076,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Query::Runtime => vm
                 .runtime_metrics
                 .observe_runtime(|value| prepare(Some(value)), install),
-            Query::RunQueue | Query::ContextSwitches | Query::MicrostateAccounting
-            | Query::GarbageCollection | Query::Io => {
-                install(prepare(None)?)
-            }
+            Query::RunQueue
+            | Query::ContextSwitches
+            | Query::MicrostateAccounting
+            | Query::GarbageCollection
+            | Query::Io => install(prepare(None)?),
         }?;
         Ok(RunningSelectedProcessBifSettlement::Continue)
     }
@@ -39763,6 +39809,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                     dreamvm_process::SelectedIntrospectRequest::Backtrace => {
                         dreamvm_resources::IntrospectItems::Backtrace
+                    }
+                    dreamvm_process::SelectedIntrospectRequest::ProcessDisplay => {
+                        dreamvm_resources::IntrospectItems::ProcessDisplay
                     }
                     dreamvm_process::SelectedIntrospectRequest::CurrentFunction => {
                         dreamvm_resources::IntrospectItems::CurrentFunction
@@ -49288,7 +49337,10 @@ impl ProcessKernel {
         target: &DreamPid,
         plan: PreparedTermBuildPlan,
     ) -> Result<(), ()> {
-        let Some(route) = self.state.prepare_resident_delivery_route(target).map_err(|_| ())?
+        let Some(route) = self
+            .state
+            .prepare_resident_delivery_route(target)
+            .map_err(|_| ())?
         else {
             return Ok(());
         };
@@ -49296,7 +49348,8 @@ impl ProcessKernel {
             self.state.term_domain_lease(),
             plan,
             |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
-        ).map_err(|_| ())?;
+        )
+        .map_err(|_| ())?;
         if retirement_incident {
             tracing::error!(target: "dreamvm_sched::system_profile",
                 "profile payload build contained an owner-retirement panic");
@@ -52813,7 +52866,12 @@ impl ProcessKernel {
         pending_work_overflow: Option<PendingWorkOverflowReason>,
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
         self.select_resident_exit_with_terminal_purpose(
-            pid, reason, mode, preclose_panic, pending_work_overflow, false,
+            pid,
+            reason,
+            mode,
+            preclose_panic,
+            pending_work_overflow,
+            false,
         )
     }
 
@@ -55622,7 +55680,12 @@ impl ProcessKernel {
     fn exit_process_from_port_signal(&mut self, pid: &DreamPid, reason: ExitReason) {
         match self
             .select_resident_exit_with_terminal_purpose(
-                pid, reason, ResidentExitMode::Ordinary, None, None, true,
+                pid,
+                reason,
+                ResidentExitMode::Ordinary,
+                None,
+                None,
+                true,
             )
             .expect("a port signal terminal retains exact owner authority")
         {
@@ -64169,7 +64232,10 @@ impl ProcessKernel {
                         )
                         .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
                     pins.extend(process_pins);
-                    let build_plan = prepare_selected_introspect_plan(
+                    let build_plan = if matches!(items, dreamvm_resources::IntrospectItems::ProcessDisplay) {
+                        prepare_selected_process_display_plan("badarg")
+                    } else {
+                        prepare_selected_introspect_plan(
                         parsed,
                         execution,
                         snapshot,
@@ -64179,6 +64245,7 @@ impl ProcessKernel {
                         seq_trace,
                         pins.len(),
                     )
+                    }
                     .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
                     let plan = RootCountPlan::taskless(process);
                     let authorities = TasklessResidentRootAuthorities {
@@ -64303,6 +64370,7 @@ impl ProcessKernel {
                     Option<(
                         dreamvm_process::PreparedResidentSignalDelivery,
                         dreamvm_process::SelectedIntrospectSourceRetirement,
+                        Option<Vec<u8>>,
                     )>,
                     SelectedIntrospectTargetBuildFailure,
                 > {
@@ -64328,7 +64396,8 @@ impl ProcessKernel {
                             |vm| dreamvm_bif_erlang::trace::selected_process_trace_info_snapshot(vm, &resident.process().pid, session),
                         );
                         let request = resident.process_mut().rare_mut().pending_introspect.remove(0);
-                        return Ok(Some(request.select_trace_info(snapshot)));
+                        let (reply, source) = request.select_trace_info(snapshot);
+                        return Ok(Some((reply, source, None)));
                     }
                     if !task.interp.has_resident_introspect_source()
                         && let Some(source) = items.selected_owned_source()
@@ -64424,7 +64493,7 @@ impl ProcessKernel {
                             &observed_status,
                         );
                     let mut pins = std::mem::take(&mut parsed.pins);
-                    let execution = task
+                    let mut execution = task
                         .interp
                         .selected_introspect_execution_snapshot(
                             &mut heap_scope,
@@ -64450,7 +64519,12 @@ impl ProcessKernel {
                         )
                         .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
                     pins.extend(process_pins);
-                    let build_plan = prepare_selected_introspect_plan(
+                    let display_output = matches!(items, dreamvm_resources::IntrospectItems::ProcessDisplay)
+                        .then(|| std::mem::take(&mut execution.backtrace));
+                    let build_plan = if display_output.is_some() {
+                        prepare_selected_process_display_plan("true")
+                    } else {
+                        prepare_selected_introspect_plan(
                         parsed,
                         execution,
                         snapshot,
@@ -64460,6 +64534,7 @@ impl ProcessKernel {
                         seq_trace,
                         pins.len(),
                     )
+                    }
                     .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
                     let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                     let plan = RootCountPlan::running(
@@ -64524,15 +64599,17 @@ impl ProcessKernel {
                         .rare_mut()
                         .pending_introspect
                         .remove(0);
-                    let completion = request.select_result(detached);
+                    let (reply, source) = request.select_result(detached);
                     task.interp.clear_resident_introspect_source();
-                    Ok(Some(completion))
+                    Ok(Some((reply, source, display_output)))
                 },
             )
             .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
         let restored = lease.restore_origin();
         let completion = match transaction {
-            Ok(Some((reply, source))) => Some(SelectedIntrospectCompletion::new(reply, source)),
+            Ok(Some((reply, source, output))) => {
+                Some(SelectedIntrospectCompletion::new(reply, source).with_display_output(output))
+            }
             Ok(None) => None,
             Err(failure) => {
                 return if restored.is_err() {

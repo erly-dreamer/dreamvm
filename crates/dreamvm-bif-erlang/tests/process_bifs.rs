@@ -22,13 +22,23 @@ fn selected_case(function: &str, case: &str) -> dreamvm_test_harness::CallResult
                 .expect("committed OTP I/O wrapper");
         }
     }
-    harness.call(
+    let result = harness.call(
         "process_bifs_selected",
         function,
         &[erly_etf::Term::Atom(
             erly_symbols::Atom::from_utf8(case.as_bytes()).unwrap(),
         )],
-    )
+    );
+    if function == "display" && result.result.is_err() {
+        let exception = result.expect_exception();
+        let (class, _, reason, stack) = exception.into_parts();
+        panic!(
+            "display({case}) raised {class:?}: reason={:?}, stack={:?}",
+            dreamvm_etf::owned_to_etf(reason).unwrap(),
+            dreamvm_etf::owned_to_etf(stack).unwrap(),
+        );
+    }
+    result
 }
 fn selected_badarg(function: &str, case: &str) {
     let exception = selected_case(function, case).expect_exception();

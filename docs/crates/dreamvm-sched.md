@@ -3825,3 +3825,10 @@ an empty signal stack rather than an invented exception-unwind frame. OTP's
 `erl_proc_sig_queue.c` forwards the reason to `erts_set_self_exiting`, which
 sets exit/panic metadata and enters `beam_exit` without exception unwind
 (`erl_process.c`).
+
+Selected process display captures the target Task backtrace under the same
+owner and root authority as process information. The prepared introspection
+completion owns the diagnostic bytes after all fallible result building and
+reply admission. After lease restoration it writes them once before committing
+the prepared reply; retries before completion cannot repeat output. Taskless
+records do not fabricate execution frames.

@@ -1958,3 +1958,7 @@ failure cancels the exact request through the existing fatal path. Only a succes
 `maps:take/2` lookup enters the point-delete transaction. This matches pinned
 OTP `lib/stdlib/src/maps.erl`'s `take/2` contract and the missing timer-reference
 branch in `lib/kernel/src/logger_h_common.erl:cancel_repeated_filesync/1`.
+
+The process-display introspection purpose parses as the existing backtrace
+key, so its execution snapshot retains the same Task qualification and root
+partition. The scheduler owns diagnostic output and the selected response.
