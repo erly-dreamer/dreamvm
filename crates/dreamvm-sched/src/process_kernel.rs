@@ -63339,6 +63339,195 @@ impl ProcessKernel {
         }
     }
 
+    // Prepare and commit the exact target row while the request remains in its
+    // arrival slot. Allocation refusal leaves that source available for retry.
+    #[cfg(feature = "beam")]
+    fn settle_selected_owner_trace_change(
+        &mut self,
+        target: &DreamPid,
+        request: &dreamvm_error::YieldingTrace4Request,
+        port_table: Option<&dreamvm_port::PortTable>,
+    ) -> Option<(
+        dreamvm_error::SelectedTraceChangeOutcome,
+        Option<crate::host_attachment::HostPanic>,
+    )> {
+        use dreamvm_error::{SelectedTraceChangeOutcome as Outcome, YieldingTrace4Purpose};
+        use dreamvm_trace::registry::{
+            SelectedTraceDestination as Destination, SelectedTraceeAssociation as Association,
+            SelectedTraceePrepareRejection as PrepareError,
+            SelectedTraceePublicationRejection as PublicationError,
+        };
+
+        let Some(vm) = self.vm_registries.as_ref().map(Arc::clone) else {
+            return Some((Outcome::Retired, None));
+        };
+        // Every owned tracer handle is declared outside the registry guard.
+        // Its last reference cannot retire while a registry or resident visit
+        // is held, including preparation refusal and a disappearing target.
+        let mut proposed = None;
+        let mut session_pin = None;
+        let mut prepared = None;
+        let mut displaced = None;
+        let mut sessions = vm
+            .trace
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reservation = match sessions.reserve_selected_tracee(request.session_id, 1) {
+            Ok(reservation) => reservation,
+            Err(PublicationError::MissingSession) => return Some((Outcome::MissingSession, None)),
+            Err(PublicationError::Allocation) => return None,
+        };
+        let outcome = (|| {
+            if let YieldingTrace4Purpose::MatchAction {
+                expected_generation,
+                ..
+            } = request.purpose
+                && dreamvm_bif_erlang::trace::selected_trace_pattern_generation(&vm)
+                    != expected_generation
+            {
+                return Outcome::StaleGeneration;
+            }
+            if request.enable
+                || matches!(request.purpose, YieldingTrace4Purpose::MatchAction { .. })
+            {
+                proposed = match &request.destination {
+                    Some(dreamvm_error::YieldingTraceDestination::Process(pid)) => {
+                        Some(Association::Direct(Destination::Process(pid.clone())))
+                    }
+                    Some(dreamvm_error::YieldingTraceDestination::Port(port)) => {
+                        Some(Association::Direct(Destination::Port(port.clone())))
+                    }
+                    Some(dreamvm_error::YieldingTraceDestination::Module { module, state }) => {
+                        Some(Association::Direct(Destination::Module {
+                            module: module.clone(),
+                            state: state.clone(),
+                        }))
+                    }
+                    None if matches!(
+                        request.purpose,
+                        YieldingTrace4Purpose::MatchAction { .. }
+                    ) =>
+                    {
+                        None
+                    }
+                    None => {
+                        let Some(handle) = sessions.selected_session_handle(request.session_id)
+                        else {
+                            return Outcome::MissingSession;
+                        };
+                        let association = Association::Session(Arc::downgrade(&handle));
+                        session_pin = Some(handle);
+                        Some(association)
+                    }
+                };
+            }
+            let change = self.with_resident_ops(|ops| {
+                let tracer_enabled = |old: &Association, _target: &DreamPid| match old.destination()
+                {
+                    None => Ok(false),
+                    Some(Destination::Process(pid)) => Ok(ops.is_alive_observed(&pid)),
+                    Some(Destination::Port(port)) => port_table
+                        .map(|ports| ports.is_port_open(&port).unwrap_or(false))
+                        .ok_or(()),
+                    Some(Destination::Module { module, state }) => {
+                        if module.as_str() != "erl_tracer" {
+                            return Err(());
+                        }
+                        let (pid, port) = state.trace_state_endpoint().map_err(|_| ())?;
+                        match (pid, port) {
+                            (Some(pid), None) => Ok(ops.is_alive_observed(&pid)),
+                            (None, Some(port)) => port_table
+                                .map(|ports| ports.is_port_open(&port).unwrap_or(false))
+                                .ok_or(()),
+                            (None, None) => Ok(false),
+                            (Some(_), Some(_)) => Err(()),
+                        }
+                    }
+                };
+                match request.purpose {
+                    YieldingTrace4Purpose::Ordinary => sessions.prepare_selected_tracee_change(
+                        request.session_id,
+                        target,
+                        request.enable,
+                        request.flags,
+                        proposed.as_ref(),
+                        selected_trace4_associations_match,
+                        tracer_enabled,
+                    ),
+                    YieldingTrace4Purpose::MatchAction {
+                        disable,
+                        return_changed,
+                        ..
+                    } => sessions.prepare_selected_tracee_delta(
+                        request.session_id,
+                        target,
+                        disable,
+                        request.flags,
+                        return_changed,
+                        proposed.as_ref(),
+                        selected_trace4_associations_match,
+                        tracer_enabled,
+                    ),
+                }
+            });
+            prepared = match change {
+                Ok(change) => Some(change),
+                Err(PrepareError::MissingSession) => return Outcome::MissingSession,
+                Err(PrepareError::AlreadyTraced) => return Outcome::Badarg,
+                Err(PrepareError::MissingTracer | PrepareError::Probe(())) => {
+                    return Outcome::Retired;
+                }
+            };
+            let change = prepared
+                .as_ref()
+                .expect("the prepared target change is retained");
+            let changed = change.changed;
+            let aggregate = change.aggregate_process_flags;
+            let applied = self.with_resident_ops(|ops| {
+                ops.with_selected_tracee_aggregate(target, aggregate, || {
+                    let change = prepared
+                        .take()
+                        .expect("one target publication consumes the change");
+                    displaced = sessions
+                        .publish_selected_tracee(&reservation, target.clone(), change.publication)
+                        .expect("the same guard retains the reserved session row");
+                })
+            });
+            if applied.is_some() {
+                Outcome::Applied { changed }
+            } else {
+                Outcome::TargetGone
+            }
+        })();
+        drop(sessions);
+        drop(reservation);
+        let mut first = None;
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(prepared))),
+            &mut first,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(proposed))),
+            &mut first,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(session_pin))),
+            &mut first,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(displaced))),
+            &mut first,
+        );
+        Some((
+            if first.is_some() {
+                Outcome::Retired
+            } else {
+                outcome
+            },
+            first,
+        ))
+    }
+
     fn drain_native_process_signals_with_service(
         &mut self,
         resident_pid: &DreamPid,
@@ -63559,6 +63748,67 @@ impl ProcessKernel {
                     progressed = true;
                     break;
                 }
+            }
+
+            #[cfg(feature = "beam")]
+            if let Some(snapshot) = self
+                .with_resident(pid, |process| match process.inbox.signal_iter().next() {
+                    Some(Signal::SelectedTraceChange { request }) => Some(request.request.clone()),
+                    _ => None,
+                })
+                .flatten()
+            {
+                let Some((outcome, mut first)) = self.settle_selected_owner_trace_change(
+                    &resident_pid,
+                    &snapshot,
+                    port_table.as_deref(),
+                ) else {
+                    break;
+                };
+                let signal = self
+                    .with_resident_mut(pid, dreamvm_process::Process::next_signal)
+                    .flatten()
+                    .expect("the target transaction retains its exact front request");
+                let Signal::SelectedTraceChange { request: transfer } = signal else {
+                    unreachable!("target-owner settlement cannot replace its arrival slot")
+                };
+                // Both resident visits and the registry guard have ended.
+                // Retire owned tracer state before waking its unique caller.
+                let dreamvm_process::SelectedTraceChangeRequest {
+                    request,
+                    session,
+                    ack,
+                } = transfer;
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(request))),
+                    &mut first,
+                );
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(session))),
+                    &mut first,
+                );
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(snapshot))),
+                    &mut first,
+                );
+                let outcome = if first.is_some() {
+                    dreamvm_error::SelectedTraceChangeOutcome::Retired
+                } else {
+                    outcome
+                };
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ack.complete(outcome))),
+                    &mut first,
+                );
+                if let Some(incident) = first {
+                    tracing::error!(
+                        target: "dreamvm_sched::trace_change",
+                        "target trace settlement contains a retirement or acknowledgement incident"
+                    );
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                progressed = true;
+                continue;
             }
 
             let link_snapshot = match self.with_resident(pid, |process| {

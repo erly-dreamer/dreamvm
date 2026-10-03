@@ -2725,6 +2725,14 @@ keeps its normal containment precedence. The built-in `erl_tracer`
 module's process or local Port State uses this terminal; other module callbacks
 remain a selected trace terminal gap.
 
+The selected target-owner trace-change consumer prepares its reserved session
+row while the exact request remains at the signal frontier. Storage refusal
+retains that request for retry. Registry publication and the target aggregate
+flag gate commit under the same registry guard and resident visit. Owned tracer
+handles retire after both guards end, before the unique acknowledgement wakes
+its caller. The caller-side trace continuations must use this consumer before
+cross-home mutation is enabled.
+
 The selected slot drives pending sends in a separate call frame from other
 resident materialization. A local alias can publish a structured message and
 fold its arrival into the running process in the same slot; separating these
