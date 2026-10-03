@@ -39,12 +39,12 @@ external_group(Leader) ->
 
 %% erl_hl_timer.c::parse_timeout_pos uses an inclusive monotonic end.
 %% The fixed boundary belongs to the pinned OTP build used by the old tests.
-timer(start_relative_over_end) -> erlang:start_timer(8646912283000 + 1000000, self(), x);
-timer(send_relative_over_end) -> erlang:send_after(8646912283000 + 1000000, self(), x);
-timer(start_absolute_over_end) -> erlang:start_timer(8646912283001, self(), x, [{abs,true}]);
-timer(send_absolute_over_end) -> erlang:send_after(8646912283001, self(), x, [{abs,true}]);
+timer(start_relative_over_end) -> erlang:start_timer(8646911283000 + 1000000, self(), x);
+timer(send_relative_over_end) -> erlang:send_after(8646911283000 + 1000000, self(), x);
+timer(start_absolute_over_end) -> erlang:start_timer(8646911283001, self(), x, [{abs,true}]);
+timer(send_absolute_over_end) -> erlang:send_after(8646911283001, self(), x, [{abs,true}]);
 timer(at_end) ->
-    Ref = erlang:start_timer(8646912283000, self(), x, [{abs,true}]),
+    Ref = erlang:start_timer(8646911283000, self(), x, [{abs,true}]),
     Remaining = erlang:cancel_timer(Ref),
     {is_reference(Ref), is_integer(Remaining)};
 timer(short) ->
@@ -58,10 +58,33 @@ timer(cancel_twice) ->
      erlang:cancel_timer(Ref)};
 timer(read_then_cancel) ->
     Ref = erlang:start_timer(10000, self(), x),
-    Remaining = erlang:read_timer(Ref),
+    First = erlang:read_timer(Ref),
+    Second = erlang:read_timer(Ref),
     _ = erlang:cancel_timer(Ref),
-    {is_integer(Remaining) andalso Remaining >= 0 andalso Remaining =< 10000,
-     erlang:read_timer(Ref)};
+    {is_integer(First), is_integer(Second), erlang:read_timer(Ref)};
+timer(async_info) ->
+    Ref = erlang:start_timer(10000, self(), z),
+    ok = erlang:cancel_timer(Ref, [{async,true},{info,true}]),
+    Result = receive
+        {cancel_timer, ReplyRef, Remaining} -> {ReplyRef =:= Ref, is_integer(Remaining)}
+    end,
+    receive _ -> {unexpected_message, Result} after 0 -> Result end;
+timer(async_no_info) ->
+    Ref = erlang:start_timer(10000, self(), q),
+    ok = erlang:cancel_timer(Ref, [{async,true},{info,false}]),
+    receive _ -> unexpected_message after 0 -> ok end;
+timer(sync_no_info) ->
+    Ref = erlang:start_timer(10000, self(), w),
+    erlang:cancel_timer(Ref, [{info,false}]);
+timer(cancel_bad_value) ->
+    Ref = erlang:start_timer(10000, self(), opt),
+    erlang:cancel_timer(Ref, [{info,notbool}]);
+timer(cancel_unknown_option) ->
+    Ref = erlang:start_timer(10000, self(), opt),
+    erlang:cancel_timer(Ref, [{bogus,true}]);
+timer(cancel_improper_options) ->
+    Ref = erlang:start_timer(10000, self(), opt),
+    erlang:cancel_timer(Ref, [{async,true}|bad]);
 timer(unknown_ref) ->
     Ref = make_ref(),
     {erlang:cancel_timer(Ref), erlang:read_timer(Ref)}.

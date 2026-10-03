@@ -23,21 +23,29 @@ use dreamvm_term::{Pid, ReprView, Term};
 // Real selected-runtime replacements retain local identities inside BEAM.
 fn selected_case(function: &str, case: &str) -> dreamvm_test_harness::CallResult {
     let mut harness = dreamvm_test_harness::Harness::new();
-    harness.load_fixture("process_bifs_selected").expect("committed process fixture");
-    harness.call("process_bifs_selected", function, &[erly_etf::Term::Atom(
-        erly_symbols::Atom::from_utf8(case.as_bytes()).unwrap(),
-    )])
+    harness
+        .load_fixture("process_bifs_selected")
+        .expect("committed process fixture");
+    harness.call(
+        "process_bifs_selected",
+        function,
+        &[erly_etf::Term::Atom(
+            erly_symbols::Atom::from_utf8(case.as_bytes()).unwrap(),
+        )],
+    )
 }
 fn selected_badarg(function: &str, case: &str) {
     let exception = selected_case(function, case).expect_exception();
     let (class, _, reason, _) = exception.into_parts();
     assert_eq!(class, dreamvm_error::Class::Error);
-    assert_eq!(dreamvm_etf::owned_to_etf(reason).unwrap(),
-        erly_etf::Term::Atom(erly_symbols::Atom::known("badarg")));
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(reason).unwrap(),
+        erly_etf::Term::Atom(erly_symbols::Atom::known("badarg"))
+    );
 }
 fn selected_true(function: &str, case: &str) {
-    selected_case(function, case).expect_value(
-        erly_etf::Term::Atom(erly_symbols::Atom::known("true")));
+    selected_case(function, case)
+        .expect_value(erly_etf::Term::Atom(erly_symbols::Atom::known("true")));
 }
 
 fn make_table() -> ProcessTable {
@@ -926,70 +934,11 @@ fn cancel_timer_returns_remaining_ms_then_false() {
 ///   read after cancel -> false
 #[test]
 fn read_timer_peeks_remaining_then_false_after_cancel() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let dest = Term::pid(caller.clone());
-
-    let r = dispatch(
-        &table,
-        "erlang",
-        "start_timer",
-        3,
-        &caller,
-        &[Term::from(10_000_i64), dest, atom_term("y")],
-        &mut pt,
-    )
-    .expect("start_timer/3 must return a ref");
-
-    // read does NOT remove: two reads in a row both see remaining ms.
-    let read1 = dispatch(
-        &table,
-        "erlang",
-        "read_timer",
-        1,
-        &caller,
-        std::slice::from_ref(&r),
-        &mut pt,
-    )
-    .expect("read_timer/1 must not raise");
-    assert!(
-        matches!(read1.view(), ReprView::Int(_)),
-        "read of a live timer returns remaining ms, got {:?}",
-        read1.view()
-    );
-    let read2 = dispatch(
-        &table,
-        "erlang",
-        "read_timer",
-        1,
-        &caller,
-        std::slice::from_ref(&r),
-        &mut pt,
-    )
-    .expect("second read_timer/1 must not raise");
-    assert!(
-        matches!(read2.view(), ReprView::Int(_)),
-        "read is non-destructive: a second read still sees the live timer"
-    );
-
-    dispatch(
-        &table,
-        "erlang",
-        "cancel_timer",
-        1,
-        &caller,
-        std::slice::from_ref(&r),
-        &mut pt,
-    )
-    .expect("cancel must not raise");
-    let read3 = dispatch(&table, "erlang", "read_timer", 1, &caller, &[r], &mut pt)
-        .expect("read after cancel must not raise");
-    assert!(
-        matches!(read3.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
-        "read after cancel must return `false`, got {:?}",
-        read3.view()
-    );
+    selected_case("timer", "read_then_cancel").expect_value(erly_etf::Term::Tuple(vec![
+        erly_etf::Term::Atom(erly_symbols::Atom::known("true")),
+        erly_etf::Term::Atom(erly_symbols::Atom::known("true")),
+        erly_etf::Term::Atom(erly_symbols::Atom::known("false")),
+    ]));
 }
 
 /// OTP: `cancel_timer` / `read_timer` on a ref that names no timer (a fresh
@@ -1011,74 +960,10 @@ fn cancel_and_read_unknown_ref_return_false() {
 ///   cancel async info msg: {cancel_timer,#Ref<...>,10000} (tuple_size 3)
 #[test]
 fn cancel_timer_async_info_returns_ok_and_delivers_info_message() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let dest = Term::pid(caller.clone());
-
-    let r = dispatch(
-        &table,
-        "erlang",
-        "start_timer",
-        3,
-        &caller,
-        &[Term::from(10_000_i64), dest, atom_term("z")],
-        &mut pt,
-    )
-    .expect("start_timer/3 must return a ref");
-    let r_id = ref_identity(&r);
-
-    let opts = Term::cons(
-        Term::tuple(vec![atom_term("async"), atom_term("true")]),
-        Term::cons(
-            Term::tuple(vec![atom_term("info"), atom_term("true")]),
-            Term::nil(),
-        ),
-    );
-    let sync = dispatch(
-        &table,
-        "erlang",
-        "cancel_timer",
-        2,
-        &caller,
-        &[r, opts],
-        &mut pt,
-    )
-    .expect("cancel_timer/2 async+info must not raise");
-    assert!(
-        matches!(sync.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
-        "async cancel returns `ok` synchronously, got {:?}",
-        sync.view()
-    );
-
-    let msgs = mailbox_msgs(&pt, &caller);
-    assert_eq!(
-        msgs.len(),
-        1,
-        "async+info must deliver exactly one info message"
-    );
-    let ReprView::Tuple(elems) = msgs[0].view() else {
-        panic!("info message must be a 3-tuple, got {:?}", msgs[0].view());
-    };
-    assert_eq!(
-        elems.len(),
-        3,
-        "the info message is `{{cancel_timer, Ref, Result}}`"
-    );
-    assert!(
-        matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "cancel_timer"),
-        "tag must be the atom `cancel_timer`"
-    );
-    assert_eq!(
-        ref_identity(&elems[1]),
-        r_id,
-        "the info message carries the same ref"
-    );
-    assert!(
-        matches!(elems[2].view(), ReprView::Int(_)),
-        "Result is the remaining ms (the timer was live), got {:?}",
-        elems[2].view()
-    );
+    selected_case("timer", "async_info").expect_value(erly_etf::Term::Tuple(vec![
+        erly_etf::Term::Atom(erly_symbols::Atom::known("true")),
+        erly_etf::Term::Atom(erly_symbols::Atom::known("true")),
+    ]));
 }
 
 /// OTP `cancel_timer(Ref, [{async, true}, {info, false}])`: returns `ok`
@@ -1087,48 +972,8 @@ fn cancel_timer_async_info_returns_ok_and_delivers_info_message() {
 ///   async noinfo no message (correct)
 #[test]
 fn cancel_timer_async_no_info_returns_ok_with_no_message() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let dest = Term::pid(caller.clone());
-
-    let r = dispatch(
-        &table,
-        "erlang",
-        "start_timer",
-        3,
-        &caller,
-        &[Term::from(10_000_i64), dest, atom_term("q")],
-        &mut pt,
-    )
-    .expect("start_timer/3 must return a ref");
-
-    let opts = Term::cons(
-        Term::tuple(vec![atom_term("async"), atom_term("true")]),
-        Term::cons(
-            Term::tuple(vec![atom_term("info"), atom_term("false")]),
-            Term::nil(),
-        ),
-    );
-    let sync = dispatch(
-        &table,
-        "erlang",
-        "cancel_timer",
-        2,
-        &caller,
-        &[r, opts],
-        &mut pt,
-    )
-    .expect("cancel_timer/2 async+noinfo must not raise");
-    assert!(
-        matches!(sync.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
-        "async+noinfo returns `ok`, got {:?}",
-        sync.view()
-    );
-    assert!(
-        mailbox_msgs(&pt, &caller).is_empty(),
-        "async+{{info, false}} must deliver no message"
-    );
+    selected_case("timer", "async_no_info")
+        .expect_value(erly_etf::Term::Atom(erly_symbols::Atom::known("ok")));
 }
 
 /// OTP `cancel_timer(Ref, [{info, false}])` (synchronous): returns `ok`, no
@@ -1136,41 +981,8 @@ fn cancel_timer_async_no_info_returns_ok_with_no_message() {
 ///   cancel sync+info=false -> ok
 #[test]
 fn cancel_timer_sync_no_info_returns_ok() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let dest = Term::pid(caller.clone());
-
-    let r = dispatch(
-        &table,
-        "erlang",
-        "start_timer",
-        3,
-        &caller,
-        &[Term::from(10_000_i64), dest, atom_term("w")],
-        &mut pt,
-    )
-    .expect("start_timer/3 must return a ref");
-
-    let opts = Term::cons(
-        Term::tuple(vec![atom_term("info"), atom_term("false")]),
-        Term::nil(),
-    );
-    let res = dispatch(
-        &table,
-        "erlang",
-        "cancel_timer",
-        2,
-        &caller,
-        &[r, opts],
-        &mut pt,
-    )
-    .expect("cancel_timer/2 sync+noinfo must not raise");
-    assert!(
-        matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
-        "sync `{{info, false}}` returns `ok`, not the remaining ms, got {:?}",
-        res.view()
-    );
+    selected_case("timer", "sync_no_info")
+        .expect_value(erly_etf::Term::Atom(erly_symbols::Atom::known("ok")));
 }
 
 /// OTP: a malformed option list (`{info, notbool}`, an improper list, or an
@@ -1179,78 +991,13 @@ fn cancel_timer_sync_no_info_returns_ok() {
 ///   cancel unknown opt -> {error,badarg}
 #[test]
 fn cancel_timer_bad_options_raise_badarg() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let dest = Term::pid(caller.clone());
-
-    let r = dispatch(
-        &table,
-        "erlang",
-        "start_timer",
-        3,
-        &caller,
-        &[Term::from(10_000_i64), dest, atom_term("opt")],
-        &mut pt,
-    )
-    .expect("start_timer/3 must return a ref");
-
-    // {info, notbool} -- non-bool value.
-    let bad_val = Term::cons(
-        Term::tuple(vec![atom_term("info"), atom_term("notbool")]),
-        Term::nil(),
-    );
-    assert_badarg(
-        &dispatch(
-            &table,
-            "erlang",
-            "cancel_timer",
-            2,
-            &caller,
-            &[r.clone(), bad_val],
-            &mut pt,
-        )
-        .expect_err("non-bool option value must raise badarg"),
-        "cancel_timer {info, notbool}",
-    );
-
-    // Unknown option.
-    let unknown = Term::cons(
-        Term::tuple(vec![atom_term("bogus"), atom_term("true")]),
-        Term::nil(),
-    );
-    assert_badarg(
-        &dispatch(
-            &table,
-            "erlang",
-            "cancel_timer",
-            2,
-            &caller,
-            &[r.clone(), unknown],
-            &mut pt,
-        )
-        .expect_err("unknown option must raise badarg"),
-        "cancel_timer {bogus, true}",
-    );
-
-    // Improper list `[{async, true} | bad]`.
-    let improper = Term::cons(
-        Term::tuple(vec![atom_term("async"), atom_term("true")]),
-        atom_term("bad"),
-    );
-    assert_badarg(
-        &dispatch(
-            &table,
-            "erlang",
-            "cancel_timer",
-            2,
-            &caller,
-            &[r, improper],
-            &mut pt,
-        )
-        .expect_err("improper option list must raise badarg"),
-        "cancel_timer improper list",
-    );
+    for case in [
+        "cancel_bad_value",
+        "cancel_unknown_option",
+        "cancel_improper_options",
+    ] {
+        selected_badarg("timer", case);
+    }
 }
 
 /// OTP: `start_timer/4` with `{abs, true}` arms an ABSOLUTE monotonic
