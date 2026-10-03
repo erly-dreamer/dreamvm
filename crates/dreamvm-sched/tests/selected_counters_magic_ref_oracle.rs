@@ -651,7 +651,7 @@ fn selected_etf_recipe_recovers_only_while_exact_allocation_is_live() {
         vec![EtfTerm::Pid(observer.to_erly())],
         SpawnOpts::default(),
     );
-    let exported = scenario.drive_until_exits(&[observer.clone()]);
+    let exported = scenario.drive_until_exits(std::slice::from_ref(&observer));
     let reference = exit_value(&exported, &observer).clone();
     let EtfTerm::Tuple(fields) = &reference else {
         panic!("the selected counters value must retain its tagged tuple shell");
@@ -673,7 +673,7 @@ fn selected_etf_recipe_recovers_only_while_exact_allocation_is_live() {
         vec![reference.clone()],
         SpawnOpts::default(),
     );
-    let recovered_exit = scenario.drive_until_exits(&[recovered.clone()]);
+    let recovered_exit = scenario.drive_until_exits(std::slice::from_ref(&recovered));
     assert_eq!(
         exit_value(&recovered_exit, &recovered),
         &EtfTerm::SmallInteger(73),
@@ -696,7 +696,7 @@ fn selected_etf_recipe_recovers_only_while_exact_allocation_is_live() {
         vec![reference],
         SpawnOpts::default(),
     );
-    let expired_exit = scenario.drive_until_exits(&[expired.clone()]);
+    let expired_exit = scenario.drive_until_exits(std::slice::from_ref(&expired));
     assert_eq!(
         exit_value(&expired_exit, &expired),
         &atom("badarg"),
@@ -750,7 +750,7 @@ fn magic_ref_crosses_owner_and_survives_major_gc_before_exact_mutation() {
             ..SpawnOpts::default()
         },
     );
-    let collected = scenario.drive_until_exits(&[collector.clone()]);
+    let collected = scenario.drive_until_exits(std::slice::from_ref(&collector));
     assert_eq!(exit_value(&collected, &collector), &atom("ok"));
     assert!(
         scenario.schedulers[CALLER_HOME]

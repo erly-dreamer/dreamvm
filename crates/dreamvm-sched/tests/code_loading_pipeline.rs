@@ -189,7 +189,7 @@ fn drive_caller_with_bif_table(
                     panic!(
                         "entry raised {class:?}: {:?}; stack={}",
                         owned_to_etf(reason),
-                        &stack[..stack.len().min(600)]
+                        stack.chars().take(600).collect::<String>()
                     );
                 }
                 other => panic!("entry fault: {other:?}"),
@@ -1473,6 +1473,71 @@ fn code_atomic_load_success_promotes_staged_etf_entry_in_one_batch_flip() {
         _ => panic!("expected atomic_ok, got {value:?}"),
     }
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// OTP's atomic-load filename guard accepts a proper list of arbitrary terms.
+#[test]
+fn code_atomic_load_preserves_arbitrary_advisory_filename_list() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skip: pinned erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("atomic-advisory-filename");
+    compile(
+        &erlc,
+        &dir,
+        "al_advisory_target",
+        "-module(al_advisory_target).\n-export([value/0]).\nvalue() -> advisory_value.\n",
+    );
+    let bytes =
+        std::fs::read(dir.join("al_advisory_target.beam")).expect("read advisory target bytecode");
+    let byte_list = beam_binary_literal(&bytes);
+    let source = format!(
+        "-module(al_advisory_caller).\n\
+         -export([run/0]).\n\
+         available([{{\"al_advisory_target\", File, true}} | _]) -> File;\n\
+         available([_ | Rest]) -> available(Rest);\n\
+         available([]) -> missing.\n\
+         run() ->\n\
+             Ref = make_ref(),\n\
+             Shared = {{shared, Ref, [7]}},\n\
+             File = [{{tuple, Shared}}, #{{key => Shared}}, <<1,2>>, self(), Ref, Shared, Shared],\n\
+             ok = code:atomic_load([{{al_advisory_target, File, <<{byte_list}>>}}]),\n\
+             File = code:which(al_advisory_target),\n\
+             File = available(code:all_available()),\n\
+             advisory_value = al_advisory_target:value(),\n\
+             advisory_ok.\n"
+    );
+    compile(&erlc, &dir, "al_advisory_caller", &source);
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("the fixture compiler and oracle use the pinned OTP");
+    let erl = otp.executable("erl").expect("pinned erl");
+    let output = Command::new("timeout")
+        .arg("10s")
+        .arg(erl)
+        .args(["-noshell", "-pa"])
+        .arg(&dir)
+        .args([
+            "-eval",
+            "io:format(\"~p~n\", [al_advisory_caller:run()]), halt().",
+        ])
+        .output()
+        .expect("run pinned advisory filename oracle");
+    assert!(
+        output.status.success(),
+        "pinned OTP advisory filename failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "advisory_ok"
+    );
+    assert_eq!(
+        drive_caller(&dir, "al_advisory_caller"),
+        Term::Atom(erly_symbols::Atom::known("advisory_ok")),
+        "atomic load preserves arbitrary list elements and local identities through both readers"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
