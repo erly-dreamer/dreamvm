@@ -1953,7 +1953,8 @@ fn fiber_remote_registered_call_matches_name_target_down() {
 
 #[test]
 fn fiber_remote_call_uses_distribution_monitor_and_send_queues() {
-    let (mut sched, sibling_mod) = build_fiber_sched();
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("remote-call@host"));
+    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let remote = DreamPid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::known("peer@host"),
@@ -2373,7 +2374,8 @@ fn dropping_parked_remote_multi_call_cancels_unflushed_requests() {
 
 #[test]
 fn dropping_flushed_remote_multi_call_queues_every_demonitor() {
-    let (mut sched, sibling_mod) = build_fiber_sched();
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("remote-multi-drop@host"));
+    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let first = DreamPid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::known("peer@host"),
