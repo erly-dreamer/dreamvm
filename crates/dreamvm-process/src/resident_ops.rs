@@ -1339,6 +1339,16 @@ trait CurrentProcessHeapBackend {
     fn set_max_minor_gcs(&mut self, value: u16);
     fn set_min_bin_vheap_size(&mut self, value: usize) -> usize;
     fn with_atom_word(&mut self, atom: &AtomIndex, install: &mut dyn FnMut(ExecutionWord));
+    fn fun_metadata(
+        &mut self,
+        word: ExecutionWord,
+    ) -> Result<
+        Result<
+            Option<dreamvm_term::RegionSetFunMetadata>,
+            dreamvm_term::RegionSetTermProjectionRejection,
+        >,
+        RegionSetTermRefRejection,
+    >;
     fn with_term_ref(
         &mut self,
         word: ExecutionWord,
@@ -1738,6 +1748,19 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
             .atom(atom)
             .expect("an AtomIndex always fits the execution-word atom payload");
         install(word);
+    }
+
+    fn fun_metadata(
+        &mut self,
+        word: ExecutionWord,
+    ) -> Result<
+        Result<
+            Option<dreamvm_term::RegionSetFunMetadata>,
+            dreamvm_term::RegionSetTermProjectionRejection,
+        >,
+        RegionSetTermRefRejection,
+    > {
+        dreamvm_gc::ProcessTermScope::fun_metadata(self, word)
     }
 
     fn with_term_ref(
@@ -2583,6 +2606,24 @@ impl<'scope> ProcessTermContext<'scope> {
 
     fn with_atom_word(&self, atom: &AtomIndex, install: &mut dyn FnMut(ExecutionWord)) {
         self.heap.borrow_mut().with_atom_word(atom, install);
+    }
+
+    /// Read owned callable metadata through the current resident heap loan.
+    ///
+    /// # Errors
+    /// Root admission errors precede metadata projection errors.
+    #[doc(hidden)]
+    pub fn fun_metadata(
+        &self,
+        word: ExecutionWord,
+    ) -> Result<
+        Result<
+            Option<dreamvm_term::RegionSetFunMetadata>,
+            dreamvm_term::RegionSetTermProjectionRejection,
+        >,
+        RegionSetTermRefRejection,
+    > {
+        self.heap.borrow_mut().fun_metadata(word)
     }
 
     /// Lend one execution word through a non-escaping resident term view.

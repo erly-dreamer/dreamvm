@@ -12341,6 +12341,14 @@ impl RegionSetTermRef<'_> {
         };
         let source = LiveB5Source::open_region_set_detach(self.owner)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        self.fun_metadata_in_source(reference, &source)
+    }
+
+    fn fun_metadata_in_source(
+        &self,
+        reference: ExternalReference,
+        source: &LiveB5Source<'_>,
+    ) -> Result<Option<RegionSetFunMetadata>, RegionSetTermProjectionRejection> {
         source
             .validate_external(reference, RelocationWordLocation::Root(0))
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
@@ -12350,14 +12358,14 @@ impl RegionSetTermRef<'_> {
         // Its slot, record extent and payload remain checked at each projection.
         let qualified = self
             .owner
-            .descriptor_reference_in_source(one_based_slot, Some(&source))
+            .descriptor_reference_in_source(one_based_slot, Some(source))
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         if qualified.kind != DescriptorRecordKind::ResidentFun {
             return Ok(None);
         }
         let descriptor = self
             .owner
-            .project_fun_descriptor_in_source(qualified, Some(&source))
+            .project_fun_descriptor_in_source(qualified, Some(source))
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         Ok(Some(RegionSetFunMetadata {
             module: descriptor.module.clone(),
@@ -37559,6 +37567,41 @@ impl RegionSetOwner {
             word,
             _thread_bound: PhantomData,
         }))
+    }
+
+    /// Read rootless fun metadata under one immutable published-source loan.
+    ///
+    /// # Errors
+    /// Returns root admission errors before metadata projection errors. No
+    /// source view or captured environment escapes this call.
+    #[doc(hidden)]
+    pub fn owner_fun_metadata(
+        &self,
+        word: ExecutionWord,
+    ) -> Result<
+        Result<Option<RegionSetFunMetadata>, RegionSetTermProjectionRejection>,
+        RegionSetTermRefRejection,
+    > {
+        let decoded = word.decode().map_err(|error| {
+            RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
+        })?;
+        let DecodedExecutionWord::External(reference) = decoded else {
+            self.validate_owner_term_word(word)?;
+            return Ok(Ok(None));
+        };
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_root_storage_rejection)
+            .map_err(RegionSetTermRefRejection::Root)?;
+        source
+            .validate_external(reference, RelocationWordLocation::Root(0))
+            .map_err(map_root_storage_rejection)
+            .map_err(RegionSetTermRefRejection::Root)?;
+        Ok(RegionSetTermRef {
+            owner: self,
+            word,
+            _thread_bound: PhantomData,
+        }
+        .fun_metadata_in_source(reference, &source))
     }
 
     /// Observe whether one owner-local control slot holds non-value.

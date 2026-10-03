@@ -2128,6 +2128,24 @@ impl ProcessTermScope<'_> {
         self.heap.region_set.atom_word(atom)
     }
 
+    /// Read owned callable metadata without retaining an owner view.
+    ///
+    /// # Errors
+    /// Root admission precedes callable descriptor projection.
+    #[doc(hidden)]
+    pub fn fun_metadata(
+        &mut self,
+        word: ExecutionWord,
+    ) -> Result<
+        Result<
+            Option<dreamvm_term::RegionSetFunMetadata>,
+            dreamvm_term::RegionSetTermProjectionRejection,
+        >,
+        RegionSetTermRefRejection,
+    > {
+        self.heap.region_set.owner_fun_metadata(word)
+    }
+
     /// Lend one exact owner-joined term to a lexical read callback.
     ///
     /// Nested tuple and cons children remain inside this callback family. No

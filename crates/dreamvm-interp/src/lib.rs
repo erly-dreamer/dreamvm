@@ -65811,12 +65811,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .as_ref()
             .and_then(|context| context.term_context)
             .ok_or(InterpError::MissingLexicalTermLender)?;
-        let mut projected = None;
-        terms
-            .with_term_ref(fun_word, &mut |term| projected = Some(term.fun_metadata()))
-            .map_err(|_| InterpError::MalformedLexicalOperand)?;
-        let metadata = projected
-            .expect("one admitted CallFun source invokes its lexical reader")
+        let metadata = terms
+            .fun_metadata(fun_word)
+            .map_err(|_| InterpError::MalformedLexicalOperand)?
             .map_err(|_| InterpError::MalformedLexicalOperand)?
             .ok_or(InterpError::MalformedLexicalOperand)?;
         let metadata = resolve_selected_wire_local_fun(
