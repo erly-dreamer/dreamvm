@@ -1339,7 +1339,11 @@ fn erlang_statistics_other_keys_return_without_raising() {
     };
     let normal = term_to_i64(&elems[9]).expect("scheduler count must be integer");
     assert_eq!(queues.len(), usize::try_from(normal).unwrap() + 2);
-    assert!(queues.iter().all(|queue| term_to_i64(queue).is_some_and(|n| n >= 0)));
+    assert!(
+        queues
+            .iter()
+            .all(|queue| term_to_i64(queue).is_some_and(|n| n >= 0))
+    );
 
     assert_eq!(term_to_i64(&elems[10]), Some(10));
 

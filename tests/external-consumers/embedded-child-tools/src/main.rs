@@ -3,9 +3,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use dreamvm_cli::{ApplicationBundle, RuntimeBundle, RuntimeProfile};
-use dreamvm_native::embed::{
-    BeamEnvironment, ChildCommandPolicy, Vm, VmConfig, ShutdownOutcome,
-};
+use dreamvm_native::embed::{BeamEnvironment, ChildCommandPolicy, ShutdownOutcome, Vm, VmConfig};
 
 const PROBE: &str = r#"
 -module(child_tool_probe).
@@ -47,7 +45,10 @@ fn runtime_bundle() -> Result<RuntimeBundle, Box<dyn std::error::Error>> {
     )?)
 }
 
-fn start(bundle: RuntimeBundle, policy: ChildCommandPolicy) -> Result<Vm, Box<dyn std::error::Error>> {
+fn start(
+    bundle: RuntimeBundle,
+    policy: ChildCommandPolicy,
+) -> Result<Vm, Box<dyn std::error::Error>> {
     Ok(Vm::start_blocking(
         VmConfig::new()
             .runtime_bundle(bundle)
@@ -72,18 +73,14 @@ fn run(bundle: RuntimeBundle) -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(first_module.as_str(), "child_tool_probe");
     assert_eq!(second_module.as_str(), "child_tool_probe");
 
-    let (first_mix, first_rebar): (CommandResult, CommandResult) =
-        first
-            .node()
-            .eval_blocking("child_tool_probe", "run", &[] as &[u8], CHILD_EVAL_DEADLINE)
-            .map_err(|error| format!("first VM child_tool_probe:run/0 eval: {error}"))?;
-    let (second_mix, second_rebar): (CommandResult, CommandResult) = second.node().eval_blocking(
-        "child_tool_probe",
-        "run",
-        &[] as &[u8],
-        CHILD_EVAL_DEADLINE,
-    )
-    .map_err(|error| format!("second VM child_tool_probe:run/0 eval: {error}"))?;
+    let (first_mix, first_rebar): (CommandResult, CommandResult) = first
+        .node()
+        .eval_blocking("child_tool_probe", "run", &[] as &[u8], CHILD_EVAL_DEADLINE)
+        .map_err(|error| format!("first VM child_tool_probe:run/0 eval: {error}"))?;
+    let (second_mix, second_rebar): (CommandResult, CommandResult) = second
+        .node()
+        .eval_blocking("child_tool_probe", "run", &[] as &[u8], CHILD_EVAL_DEADLINE)
+        .map_err(|error| format!("second VM child_tool_probe:run/0 eval: {error}"))?;
 
     for (mix, rebar) in [(&first_mix, &first_rebar), (&second_mix, &second_rebar)] {
         assert_eq!(mix.1, 0, "mix failed: {}", mix.2);

@@ -116,9 +116,8 @@ fn record_selected_counters_retirement() {
 #[cfg(feature = "test-observability")]
 #[doc(hidden)]
 pub fn test_take_selected_counters_observation() -> ([u64; 6], [u64; 6], u64, u64) {
-    SELECTED_COUNTERS_TEST_OBSERVATION.with(|observation| {
-        std::mem::take(&mut *observation.borrow_mut())
-    })
+    SELECTED_COUNTERS_TEST_OBSERVATION
+        .with(|observation| std::mem::take(&mut *observation.borrow_mut()))
 }
 
 /// Exercise exact fixed-`ok` admission against every selected counters mutator.

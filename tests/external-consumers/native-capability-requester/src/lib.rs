@@ -227,12 +227,12 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    use sdk::process::raw::{Call, CallReply, CastReply, EtfTerm, GenServer, Hibernate, InfoReply};
     use sdk::process::{
         AtomTableError, CallError, Child, HibernateAfter, NodeDestError, RegisteredNameOwner,
         SpawnError, SpecError, SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
         SupervisorSpec, SupervisorStartError, TypedHibernate,
     };
-    use sdk::process::raw::{Call, CallReply, CastReply, EtfTerm, GenServer, Hibernate, InfoReply};
 
     use super::*;
 
@@ -253,8 +253,11 @@ mod tests {
             .expect("spawn async process through generic helper");
         spawn_process_blocking(node, ProcessSpec::thread(|_ctx| Ok(())))
             .expect("spawn thread process through generic helper");
-        spawn_process_blocking(node, ProcessSpec::fiber(|_fiber| Ok(())).stack_size(64 * 1024))
-            .expect("spawn fiber process through generic helper");
+        spawn_process_blocking(
+            node,
+            ProcessSpec::fiber(|_fiber| Ok(())).stack_size(64 * 1024),
+        )
+        .expect("spawn fiber process through generic helper");
 
         let _child = process_child(atom("generic_child"), || {
             ProcessSpec::async_task(|_ctx| async { Ok(()) })
@@ -273,7 +276,12 @@ mod tests {
                     let bare = fiber
                         .send_after(own.clone(), Duration::from_secs(60), 17_i64)
                         .expect("the local bare timer arms");
-                    assert!(fiber.read_timer(&bare).expect("timer read completes").is_some());
+                    assert!(
+                        fiber
+                            .read_timer(&bare)
+                            .expect("timer read completes")
+                            .is_some()
+                    );
                     assert!(
                         fiber
                             .cancel_timer(&bare)
@@ -302,7 +310,9 @@ mod tests {
                             .expect("wrapped timer cancellation completes")
                             .is_some()
                     );
-                    completed_tx.send(()).expect("report fiber timer completion");
+                    completed_tx
+                        .send(())
+                        .expect("report fiber timer completion");
                     Ok(())
                 })
                 .stack_size(64 * 1024),
@@ -406,20 +416,27 @@ mod tests {
             }
         }
 
-        fn handle_call(
-            state: Self::State,
-            call: Call,
-            _: &mut Ctx<'_>,
-        ) -> CallReply<Self::State> {
+        fn handle_call(state: Self::State, call: Call, _: &mut Ctx<'_>) -> CallReply<Self::State> {
             let next = state + 1;
-            call.reply(EtfTerm::Integer(i32::try_from(next).expect("test value fits in ETF")), next)
+            call.reply(
+                EtfTerm::Integer(i32::try_from(next).expect("test value fits in ETF")),
+                next,
+            )
         }
 
-        fn handle_cast(state: Self::State, _message: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
+        fn handle_cast(
+            state: Self::State,
+            _message: EtfTerm,
+            _: &mut Ctx<'_>,
+        ) -> CastReply<Self::State> {
             CastReply::Continue { state }
         }
 
-        fn handle_info(state: Self::State, _message: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
+        fn handle_info(
+            state: Self::State,
+            _message: EtfTerm,
+            _: &mut Ctx<'_>,
+        ) -> InfoReply<Self::State> {
             InfoReply::Continue { state }
         }
     }
@@ -578,21 +595,13 @@ mod tests {
 
         let first = running_child(&supervisor, &child_id);
         assert_eq!(
-            node.call_blocking(
-                service_name.clone(),
-                Generation,
-                Duration::from_secs(1)
-            )
-            .expect("call the initial service by its registered name"),
+            node.call_blocking(service_name.clone(), Generation, Duration::from_secs(1))
+                .expect("call the initial service by its registered name"),
             1
         );
         assert!(
-            node.call_blocking(
-                service_name.clone(),
-                Restart,
-                Duration::from_secs(1)
-            )
-            .expect("the stopping call still replies")
+            node.call_blocking(service_name.clone(), Restart, Duration::from_secs(1))
+                .expect("the stopping call still replies")
         );
 
         wait_until(Duration::from_secs(2), || {
@@ -618,23 +627,21 @@ mod tests {
         let child_id = atom("typed_child_slot");
         let factory_runs = Arc::new(AtomicUsize::new(0));
         let existing = node
-            .spawn_service_blocking(
-                ServiceSpec::typed(|| Echo).registered(service_name.clone()),
-            )
+            .spawn_service_blocking(ServiceSpec::typed(|| Echo).registered(service_name.clone()))
             .expect("occupy the registered name");
 
         let child_factory_runs = Arc::clone(&factory_runs);
         let error = node
-            .spawn_supervisor_blocking(SupervisorSpec::new().child(
-                Child::service(
+            .spawn_supervisor_blocking(
+                SupervisorSpec::new().child(Child::service(
                     child_id.clone(),
                     ServiceSpec::typed(move || {
                         child_factory_runs.fetch_add(1, Ordering::SeqCst);
                         Echo
                     })
                     .registered(service_name.clone()),
-                ),
-            ))
+                )),
+            )
             .expect_err("the supervised child cannot take an occupied name");
         assert!(matches!(
             error,
@@ -688,12 +695,8 @@ mod tests {
             hibernations.load(Ordering::SeqCst) >= 1
         });
         assert_eq!(
-            node.call_blocking(
-                service_name,
-                Ping { sequence: 9 },
-                Duration::from_secs(1)
-            )
-            .expect("the idle child resumes before dispatch"),
+            node.call_blocking(service_name, Ping { sequence: 9 }, Duration::from_secs(1))
+                .expect("the idle child resumes before dispatch"),
             Pong { sequence: 9 }
         );
         assert_eq!(resumes.load(Ordering::SeqCst), 1);
@@ -711,23 +714,25 @@ mod tests {
         let anonymous_id = atom("raw_sleeping_counter_slot");
         let named = atom("raw_named_counter");
         let supervisor = node
-            .spawn_supervisor_blocking(SupervisorSpec::new().children([
-                Child::service(
-                    anonymous_id.clone(),
-                    ServiceSpec::hibernating_gen_server::<RawHibernatingCounter>(
-                        EtfTerm::SmallInteger(0),
-                        HibernateAfter::After(Duration::from_millis(10)),
+            .spawn_supervisor_blocking(
+                SupervisorSpec::new().children([
+                    Child::service(
+                        anonymous_id.clone(),
+                        ServiceSpec::hibernating_gen_server::<RawHibernatingCounter>(
+                            EtfTerm::SmallInteger(0),
+                            HibernateAfter::After(Duration::from_millis(10)),
+                        ),
                     ),
-                ),
-                Child::service(
-                    named.clone(),
-                    ServiceSpec::hibernating_gen_server::<RawHibernatingCounter>(
-                        EtfTerm::SmallInteger(40),
-                        HibernateAfter::Never,
-                    )
-                    .registered(named.clone()),
-                ),
-            ]))
+                    Child::service(
+                        named.clone(),
+                        ServiceSpec::hibernating_gen_server::<RawHibernatingCounter>(
+                            EtfTerm::SmallInteger(40),
+                            HibernateAfter::Never,
+                        )
+                        .registered(named.clone()),
+                    ),
+                ]),
+            )
             .expect("start raw hibernating children");
 
         wait_until(Duration::from_secs(1), || {
@@ -798,11 +803,10 @@ mod tests {
             Pong { sequence: 2 }
         );
 
-        let cross_vm: Result<Pong, CallError> = second.node().call_blocking(
-            &first_echo,
-            Ping { sequence: 3 },
-            Duration::from_secs(2),
-        );
+        let cross_vm: Result<Pong, CallError> =
+            second
+                .node()
+                .call_blocking(&first_echo, Ping { sequence: 3 }, Duration::from_secs(2));
         assert!(matches!(
             cross_vm,
             Err(CallError::Destination(

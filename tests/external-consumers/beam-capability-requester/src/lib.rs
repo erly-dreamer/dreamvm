@@ -2,7 +2,6 @@
 
 /// Build the full configuration, proving feature unification adds capability.
 pub fn config() -> dreamvm_native::embed::VmConfig {
-    dreamvm_native::embed::VmConfig::new().atom_limit(
-        dreamvm_native::embed::AtomLimit::new(65_536).expect("valid SDK atom limit"),
-    )
+    dreamvm_native::embed::VmConfig::new()
+        .atom_limit(dreamvm_native::embed::AtomLimit::new(65_536).expect("valid SDK atom limit"))
 }

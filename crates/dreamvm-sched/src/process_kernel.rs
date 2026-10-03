@@ -33906,7 +33906,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .max(0) as u64;
         let queued = if matches!(
             query,
-            Query::RunQueue | Query::RunQueues | Query::RunQueueLengths { .. } | Query::TotalRunQueueLengths { .. }
+            Query::RunQueue
+                | Query::RunQueues
+                | Query::RunQueueLengths { .. }
+                | Query::TotalRunQueueLengths { .. }
         ) {
             let snapshot = vm.run_queue_snapshot().ok_or(Failure::Dispatch)?;
             let active = matches!(
@@ -33916,7 +33919,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             );
             let include_io = matches!(
                 query,
-                Query::RunQueues | Query::RunQueueLengths { all: true, .. }
+                Query::RunQueues
+                    | Query::RunQueueLengths { all: true, .. }
                     | Query::TotalRunQueueLengths { all: true, .. }
             );
             let dirty = vm.runtime_metrics.dirty_work_snapshot();

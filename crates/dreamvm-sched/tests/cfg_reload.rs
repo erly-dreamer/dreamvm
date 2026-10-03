@@ -71,7 +71,9 @@ fn report_process_exception(
              erts_internal dispatchable={}",
             dreamvm_etf::owned_to_etf(stacktrace),
             scheduler.is_module_dispatchable(&dreamvm_term::AtomIndex::pack(
-                Atom::known("erts_internal"), 0, 0,
+                Atom::known("erts_internal"),
+                0,
+                0,
             )),
         );
     }

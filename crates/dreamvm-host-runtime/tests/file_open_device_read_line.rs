@@ -315,13 +315,14 @@ fn park(sched: &mut Scheduler, pid: &Pid) {
 }
 
 fn send_request(sched: &Scheduler, target: &Pid, request: &EtfTerm) -> bool {
-    let subject = match sched
-        .process_services()
-        .whereis_name(&AtomIndex::pack(atom("file_server_2"), 0, 0))
-    {
-        Some(RegName::Pid(pid)) => pid,
-        other => panic!("file host must remain registered: {other:?}"),
-    };
+    let subject =
+        match sched
+            .process_services()
+            .whereis_name(&AtomIndex::pack(atom("file_server_2"), 0, 0))
+        {
+            Some(RegName::Pid(pid)) => pid,
+            other => panic!("file host must remain registered: {other:?}"),
+        };
     let source = dreamvm_node_substrate::SelectedHostSendSource::from_etf(
         request,
         sched.vm_identity_domain(),

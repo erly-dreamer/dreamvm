@@ -87945,7 +87945,8 @@ mod tests {
         let store = Arc::new(
             PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), Vec::new()).unwrap(),
         );
-        let mut owner = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
+        let mut owner =
+            RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
         let mut map = external_word(1);
         for number in 1..=3 {
             let proof = execution_word_proof();
@@ -87964,10 +87965,14 @@ mod tests {
                     proof.fragment_small(number).unwrap(),
                 ],
                 vec![
-                    proof
-                        .fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple),
-                    proof
-                        .fragment_object_start(WordOffset::new(2).unwrap(), FragmentObjectShape::Tuple),
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::Tuple,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(2).unwrap(),
+                        FragmentObjectShape::Tuple,
+                    ),
                 ],
             );
             let root = proof.fragment_root_location(
@@ -88183,17 +88188,18 @@ mod tests {
                 match progress {
                     PreparedResidentMapSnapshotProgress::Pending { work_charged: 1 } => {}
                     PreparedResidentMapSnapshotProgress::NeedPairCapacity {
-                        work_charged: 0, ..
+                        work_charged: 0,
+                        ..
                     } => workspace.try_reserve_pending_pair_capacity().unwrap(),
                     PreparedResidentMapSnapshotProgress::NeedBindingCapacity {
                         work_charged: 0,
                         ..
                     } => workspace.try_reserve_pending_binding_capacity().unwrap(),
-                    PreparedResidentMapSnapshotProgress::NeedScheduleCapacity { work_charged: 0 } => {
-                        workspace
-                            .try_reserve_pending_hybrid_schedule_capacity()
-                            .unwrap()
-                    }
+                    PreparedResidentMapSnapshotProgress::NeedScheduleCapacity {
+                        work_charged: 0,
+                    } => workspace
+                        .try_reserve_pending_hybrid_schedule_capacity()
+                        .unwrap(),
                     PreparedResidentMapSnapshotProgress::NeedResidentIdentityCapacity {
                         work_charged: 0,
                     } => workspace

@@ -1095,7 +1095,8 @@ static WAITING_SUSPEND_BEAM: &[u8] = include_bytes!("../fixtures/waiting_suspend
 static PROCESS_BIFS_SELECTED_BEAM: &[u8] = include_bytes!("../fixtures/process_bifs_selected.beam");
 
 /// Real selected profile, monitor and timer producers for scheduler routing tests.
-static RUNTIME_AUTHORITY_ROUTES_BEAM: &[u8] = include_bytes!("../fixtures/runtime_authority_routes.beam");
+static RUNTIME_AUTHORITY_ROUTES_BEAM: &[u8] =
+    include_bytes!("../fixtures/runtime_authority_routes.beam");
 
 /// Thin CallExt wrapper around the `unicode:characters_to_{binary,list}/{1,2,3}`
 /// chardata-conversion surface. Drives the conversions through the production
