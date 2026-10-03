@@ -33,11 +33,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{DreamModule, lower};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_sched::EntryPoint;
 use dreamvm_sched::{RunResult, Scheduler, SpawnOpts};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 
@@ -108,27 +104,16 @@ fn run_arm_result(
 
     let f = sched.atom_table().intern("f").expect("intern f");
     let arg = erly_symbols::Atom::from_utf8(arm.as_bytes()).expect("atom");
-    #[cfg(feature = "term-heap-kernel-migration")]
     let entry_point = sched
         .prepare_selected_direct_entry(f, &[EtfTerm::Atom(arg)])
         .expect("prepare selected code-loading arm");
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let entry_point = EntryPoint {
-        function: f,
-        args: vec![Term::atom(arg)],
-    };
     let entry = sched.spawn_activated_module(module, entry_point, SpawnOpts::default());
 
     let mut idle_parks = 0;
     for _ in 0..100_000 {
         match sched.run_one() {
-            #[cfg(feature = "term-heap-kernel-migration")]
             RunResult::Exited(pid, _, value) if pid == entry => {
                 return dreamvm_etf::owned_to_etf(value).expect("portable code-loading reply");
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            RunResult::Exited(pid, _, value) if pid == entry => {
-                return dreamvm_etf::dream_to_etf(&value).expect("portable code-loading reply");
             }
             RunResult::Exception(pid, exc) if pid == entry => {
                 panic!("arm {arm} raised unhandled exception: {exc:?}")
@@ -420,15 +405,9 @@ fn load_file_forces_reload_of_already_loaded_module() {
     // Spawn and run the process.
     let f = sched.atom_table().intern("f").expect("intern f");
     let arm_atom = erly_symbols::Atom::from_utf8("do_load_file".as_bytes()).expect("atom");
-    #[cfg(feature = "term-heap-kernel-migration")]
     let entry_point = sched
         .prepare_selected_direct_entry(f, &[EtfTerm::Atom(arm_atom)])
         .expect("prepare selected reload arm");
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let entry_point = EntryPoint {
-        function: f,
-        args: vec![Term::atom(arm_atom)],
-    };
     let entry = sched.spawn_activated_module(fixture_dm, entry_point, SpawnOpts::default());
 
     let mut result = None;
@@ -453,20 +432,11 @@ fn load_file_forces_reload_of_already_loaded_module() {
     let result = result.expect("process did not exit within budget");
 
     // force-reload should have picked up v2 (val() -> 99).
-    #[cfg(feature = "term-heap-kernel-migration")]
     assert_eq!(
         result.as_portable_small(),
         Some(99),
         "code:load_file must force-reload the already-loaded module and return v2's val() = 99"
     );
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    match result.view() {
-        ReprView::Int(n) => assert_eq!(
-            n, 99,
-            "code:load_file must force-reload the already-loaded module and return v2's val() = 99"
-        ),
-        other => panic!("load_file_forces_reload: expected integer 99 (v2), got {other:?}"),
-    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

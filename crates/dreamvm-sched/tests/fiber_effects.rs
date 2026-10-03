@@ -272,7 +272,7 @@ fn fiber_eval_runs_a_real_mfa_and_decodes_its_return() {
     );
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber, 20_000).expect("fiber completes");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
 }
 
 #[test]
@@ -305,7 +305,7 @@ fn fiber_eval_preserves_a_raised_beam_exception() {
     );
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber, 20_000).expect("fiber completes");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
 }
 
 #[test]
@@ -343,7 +343,7 @@ fn fiber_eval_timeout_cancels_a_stuck_runner() {
     };
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber, 20_000).expect("fiber completes");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
     assert!(
         !sched.test_contains_resident(&runner),
         "the timed-out eval runner must not remain alive"
@@ -456,11 +456,8 @@ fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
 
     let (reason, _val) =
         drive_until_exit(&mut sched, &client, 200_000).expect("the fiber must resume on its reply");
-    assert_eq!(
-        reason,
-        ExitReason::Normal,
-        "the fiber decoded Pong and returned normally"
-    );
+    assert!(matches!(reason, SchedulerExitReason::Normal),
+        "the fiber decoded Pong and returned normally");
 
     // The post-reply demonitor ran: no monitor lingers on the server.
     assert!(
@@ -623,7 +620,7 @@ fn fiber_send_and_self_pid_effect_verbs() {
 
     let (reason, _val) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the fiber must complete after its effects");
-    assert_eq!(reason, ExitReason::Normal, "self_pid + send both succeeded");
+    assert!(matches!(reason, SchedulerExitReason::Normal), "self_pid + send both succeeded");
 
     // The collector received the fiber's send.
     let got = sched
@@ -687,7 +684,7 @@ fn fiber_registered_send_routes_to_the_observed_pid_and_traces_the_name() {
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the registered send resumes its fiber");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
     let message = sched
         .test_with_resident(&collector, |process| {
             process.inbox.peek_all().first().cloned()
@@ -730,7 +727,7 @@ fn fiber_via_send_runs_the_real_resolver_before_common_delivery() {
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber, 200_000)
         .expect("the via send resumes after common delivery");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
     let message = sched
         .test_with_resident(&collector, |process| {
             process.inbox.peek_all().first().cloned()
@@ -785,7 +782,7 @@ fn fiber_global_call_runs_the_real_resolver_then_monitored_gen_call() {
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber, 200_000)
         .expect("the global call resumes on its typed reply");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
 }
 
 #[test]
@@ -806,7 +803,7 @@ fn fiber_resolver_failure_returns_the_purpose_error_once() {
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber, 200_000)
         .expect("the unavailable resolver resumes its fiber exactly once");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
 }
 
 #[test]
@@ -913,7 +910,7 @@ fn fiber_exit_queues_exact_reason_and_ignores_absent_pid() {
 
     let (reason, _) =
         drive_until_exit(&mut sched, &fiber_pid, 200_000).expect("the exit sender completes");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
     let message = sched
         .test_with_resident(&target, |process| process.inbox.peek_all().first().cloned())
         .flatten()
@@ -991,7 +988,7 @@ fn trapping_fiber_self_exit_returns_and_delivers_exit() {
 
     let (reason, _) =
         drive_until_exit(&mut sched, &fiber_pid, 200_000).expect("trapping fiber completes");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
 }
 
 #[test]
@@ -1110,7 +1107,7 @@ fn fiber_links_monitors_and_demonitors_processes() {
 
     let (reason, _) = drive_until_exit(&mut sched, &observer, 200_000)
         .expect("fiber receives linked EXIT and monitor DOWN");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
 }
 
 #[test]
@@ -1229,7 +1226,7 @@ fn fiber_remote_lifecycle_effects_use_an_embedded_wire_identity() {
 
     let (reason, _) = drive_until_exit(&mut sched, &observer, 200_000)
         .expect("fiber completes its remote lifecycle effects");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
 
     assert_eq!(
         sched.test_with_resident_ops(|residents| residents.local_node()),
@@ -1320,7 +1317,7 @@ fn fiber_treats_its_embedded_wire_pid_as_local() {
     assert!(sched.test_with_resident_ops(|residents| residents.send(&observer, Term::from(1i64))));
     let (reason, _) = drive_until_exit(&mut sched, &observer, 200_000)
         .expect("fiber completes local lifecycle cleanup");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
 
     {
         let mut outbox = sched.dist_outbox();
@@ -1379,7 +1376,7 @@ fn fiber_remote_lifecycle_effects_require_distribution() {
 
     let (reason, _) = drive_until_exit(&mut sched, &observer, 200_000)
         .expect("fiber receives typed distribution errors");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
 }
 
 #[test]
@@ -1428,7 +1425,7 @@ fn fiber_monitors_nodes_with_a_snapshot_and_typed_deliveries() {
     }]);
     let (reason, _) = drive_until_exit(&mut sched, &observer, 200_000)
         .expect("fiber receives a typed nodeup delivery");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
 }
 
 #[test]
@@ -1470,7 +1467,7 @@ fn fiber_traps_and_classifies_os_signals() {
     sched.vm_registries().os_signal_inbox.push("sigwinch");
     let (reason, _) = drive_until_exit(&mut sched, &observer, 200_000)
         .expect("fiber receives typed signal delivery");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
 }
 
 #[test]
@@ -1513,7 +1510,7 @@ fn fiber_remote_send_uses_the_distribution_queue() {
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the fiber resumes after queueing the send");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
 }
 
 #[test]
@@ -1557,7 +1554,7 @@ fn fiber_remote_registered_send_uses_the_distribution_queue() {
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the fiber resumes after queueing the registered send");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
 }
 
 #[test]
@@ -1608,7 +1605,7 @@ fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the registered-name call resumes on its reply");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
     let demonitors = sched.dist_outbox().take_demonitors();
     assert_eq!(demonitors.len(), 1, "reply cleanup queues DEMONITOR_P");
     assert_eq!(demonitors[0].ref_, monitor.ref_);
@@ -1647,7 +1644,7 @@ fn fiber_remote_registered_call_timeout_cancels_both_unflushed_halves() {
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the zero-deadline registered-name call must time out");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
     {
         let mut outbox = sched.dist_outbox();
         assert!(outbox.take_monitors().is_empty());
@@ -1764,7 +1761,7 @@ fn fiber_remote_registered_call_matches_name_target_down() {
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the name-target DOWN must resume the fiber");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
     assert!(sched.dist_outbox().take_demonitors().is_empty());
 }
 
@@ -1820,7 +1817,7 @@ fn fiber_remote_call_uses_distribution_monitor_and_send_queues() {
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the remote call must resume on its reply");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
     let demonitors = sched.dist_outbox().take_demonitors();
     assert_eq!(demonitors.len(), 1, "reply cleanup must queue DEMONITOR_P");
     assert_eq!(demonitors[0].target, DistMonitorTarget::Pid(remote));
@@ -1852,7 +1849,7 @@ fn fiber_remote_call_timeout_cancels_unflushed_monitor_and_request() {
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the zero-deadline call must time out");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
     assert!(
         sched.dist_outbox().take_monitors().is_empty(),
         "an unflushed monitor must be removed on timeout"
@@ -1975,7 +1972,7 @@ fn fiber_remote_call_noconnection_down_clears_without_redundant_demonitor() {
 
     let (reason, _) =
         drive_until_exit(&mut sched, &fiber_pid, 200_000).expect("the DOWN must resume the fiber");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
     assert!(
         sched.dist_outbox().take_demonitors().is_empty(),
         "a one-shot DOWN has already deactivated the remote monitor"
@@ -2021,7 +2018,7 @@ fn fiber_remote_call_surfaces_remote_exit_reason() {
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the remote exit DOWN must resume the fiber");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
 }
 
 #[test]
@@ -2319,11 +2316,8 @@ fn fiber_multi_call_scatters_and_gathers_typed_replies() {
 
     let (reason, _val) = drive_until_exit(&mut sched, &client, 200_000)
         .expect("the fiber must complete once both replies arrive");
-    assert_eq!(
-        reason,
-        ExitReason::Normal,
-        "multi_call gathered every typed reply in input order"
-    );
+    assert!(matches!(reason, SchedulerExitReason::Normal),
+        "multi_call gathered every typed reply in input order");
 }
 
 #[test]
@@ -2420,7 +2414,7 @@ fn fiber_multi_call_preserves_server_down_reasons_and_decode_errors() {
 
     let (reason, _) = drive_until_exit(&mut sched, &client, 200_000)
         .expect("every multi-call failure must complete its input slot");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
 }
 
 #[test]
@@ -2447,7 +2441,7 @@ fn fiber_multi_call_reports_timeout_for_each_unanswered_input() {
 
     let (reason, _) = drive_until_exit(&mut sched, &client, 200_000)
         .expect("the zero-deadline multi-call must complete");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
 }
 
 #[test]
@@ -2465,7 +2459,7 @@ fn fiber_multi_call_empty_input_completes_immediately() {
 
     let (reason, _) = drive_until_exit(&mut sched, &client, 20_000)
         .expect("an empty multi-call must not park indefinitely");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
 }
 
 #[test]
@@ -2519,7 +2513,7 @@ fn fiber_remote_multi_call_preserves_noconnection_as_server_down() {
 
     let (reason, _) = drive_until_exit(&mut sched, &client, 200_000)
         .expect("noconnection must complete the remote slot");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
 }
 
 fn atom_b(s: &[u8]) -> Term {
@@ -2671,11 +2665,8 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
 
     let (reason, _val) =
         drive_until_exit(&mut sched, &fiber, 200_000).expect("the fiber must complete");
-    assert_eq!(
-        reason,
-        ExitReason::Normal,
-        "pg_monitor snapshot + PgJoin classify both held"
-    );
+    assert!(matches!(reason, SchedulerExitReason::Normal),
+        "pg_monitor snapshot + PgJoin classify both held");
 }
 
 /// `start_timer_at` / `send_after_at` take an ABSOLUTE deadline on the same
@@ -2732,5 +2723,5 @@ fn fiber_absolute_deadline_timers_fire() {
 
     let (reason, _) =
         drive_until_exit(&mut sched, &fiber, 20_000).expect("fiber receives both absolute timers");
-    assert_eq!(reason, ExitReason::Normal);
+    assert!(matches!(reason, SchedulerExitReason::Normal));
 }

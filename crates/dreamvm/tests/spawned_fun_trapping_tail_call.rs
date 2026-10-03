@@ -142,6 +142,14 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Exi
                 return Err(format!("entry exited abnormally: {reason:?}"));
             }
             RunResult::Exception(pid, exc) if &pid == entry => {
+                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &exc {
+                    let reason = dreamvm_etf::owned_to_etf(exception.reason().clone());
+                    let stacktrace = dreamvm_etf::owned_to_etf(exception.stacktrace().clone());
+                    return Err(format!(
+                        "entry raised {:?}: reason={reason:?}, stacktrace={stacktrace:?}",
+                        exception.class()
+                    ));
+                }
                 return Err(format!("entry raised: {exc:?}"));
             }
             RunResult::Drained => {

@@ -70,16 +70,11 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::ExitReason;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_sched::SchedulerExitReason;
 use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -281,13 +276,8 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Etf
     let mut consecutive_drains = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {
-            #[cfg(feature = "term-heap-kernel-migration")]
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
                 return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return dreamvm_etf::dream_to_etf(&value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("entry exited abnormally: {reason:?}"));
@@ -316,20 +306,9 @@ fn encode_pdu(
     selector: &str,
 ) -> Result<Vec<u8>, String> {
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let sel_atom = sched
-        .atom_table()
-        .intern(selector)
-        .expect("intern selector");
-    #[cfg(feature = "term-heap-kernel-migration")]
     let entry_point = sched
         .prepare_selected_direct_entry(run_fn, &[EtfTerm::Atom(atom(selector))])
         .expect("prepare selected LDAP selector");
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let entry_point = EntryPoint {
-        function: run_fn,
-        args: vec![Term::atom_indexed(sel_atom)],
-    };
     let entry = sched.spawn_activated_module(module.clone(), entry_point, SpawnOpts::default());
     let result = drive_to_exit(sched, &entry)?;
     match &result {
@@ -387,7 +366,8 @@ fn eldap_request_pdus_ber_encode_byte_identical_to_otp() {
     let atoms = sched.arc_atom_table();
     let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on code path");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms)
+        .expect("pack kernel application descriptor");
     drop(atoms);
     let script = make_kernel_boot_script(packed_kernel);
     BootExecutor::new(&mut sched)
@@ -461,13 +441,8 @@ fn drive_to_exit_timed(
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match sched.run_one() {
-            #[cfg(feature = "term-heap-kernel-migration")]
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
                 return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return dreamvm_etf::dream_to_etf(&value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("probe exited abnormally: {reason:?}"));
@@ -531,7 +506,8 @@ fn eldap_open_to_closed_port_matches_otp() {
     let atoms = sched.arc_atom_table();
     let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on code path");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms)
+        .expect("pack kernel application descriptor");
     drop(atoms);
     let script = make_kernel_boot_script(packed_kernel);
     BootExecutor::new(&mut sched)
@@ -549,15 +525,9 @@ fn eldap_open_to_closed_port_matches_otp() {
 
     let port = closed_loopback_port();
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    #[cfg(feature = "term-heap-kernel-migration")]
     let entry_point = sched
         .prepare_selected_direct_entry(run_fn, &[EtfTerm::Integer(i32::from(port))])
         .expect("prepare selected LDAP port");
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let entry_point = EntryPoint {
-        function: run_fn,
-        args: vec![Term::from(i64::from(port))],
-    };
     let entry = sched.spawn_activated_module(module.clone(), entry_point, SpawnOpts::default());
 
     let result = drive_to_exit_timed(&mut sched, &entry)
@@ -694,7 +664,8 @@ fn eldap_simple_bind_roundtrip_over_gen_tcp() {
     let atoms = sched.arc_atom_table();
     let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on code path");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms)
+        .expect("pack kernel application descriptor");
     drop(atoms);
     let script = make_kernel_boot_script(packed_kernel);
     BootExecutor::new(&mut sched)
