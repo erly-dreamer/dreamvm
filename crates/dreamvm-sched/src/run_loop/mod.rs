@@ -86,6 +86,31 @@ pub(crate) fn thread_user_cpu_us() -> Option<u64> {
     }
 }
 
+/// Charge an admitted worker even when its caller dies or its callback unwinds.
+pub(crate) struct WorkerUserCpuAccounting {
+    metrics: Arc<dreamvm_resources::runtime_metrics::RuntimeMetrics>,
+    start_us: Option<u64>,
+}
+
+impl WorkerUserCpuAccounting {
+    pub(crate) fn new(metrics: Arc<dreamvm_resources::runtime_metrics::RuntimeMetrics>) -> Self {
+        let start_us = thread_user_cpu_us();
+        if start_us.is_none() {
+            metrics.mark_user_cpu_unavailable();
+        }
+        Self { metrics, start_us }
+    }
+}
+
+impl Drop for WorkerUserCpuAccounting {
+    fn drop(&mut self) {
+        match (self.start_us.take(), thread_user_cpu_us()) {
+            (Some(start), Some(end)) => self.metrics.add_user_cpu_us(end.saturating_sub(start)),
+            _ => self.metrics.mark_user_cpu_unavailable(),
+        }
+    }
+}
+
 /// One scheduler drive's exact reduction-accounting phase.
 ///
 /// A resident may finish before dispatch starts, or a selected service may
@@ -2235,20 +2260,20 @@ impl Scheduler {
             };
             match receiver {
                 SelectedSystemProfileTarget::Process(pid) => {
-                    let plan = match event.destination_plan() {
-                        Ok(plan) => plan,
-                        Err(
-                            dreamvm_term::RegionSetTermBuildRejection::Allocation
-                            | dreamvm_term::RegionSetTermBuildRejection::Capacity,
-                        ) => return false,
-                        Err(error) => panic!("valid profile event build failed: {error:?}"),
-                    };
-                    match self
-                        .kernel
-                        .publish_selected_message_build_plan(&pid, plan, true)
-                    {
-                        Ok(Some(_)) | Ok(None) => {}
-                        Err(_) => return false,
+                    let source = dreamvm_node_substrate::SelectedHostSendSource::from_typed(
+                        helpers::SelectedProfileMessage(event.clone()),
+                    );
+                    if let Err(source) = self.host_op_sender().send_selected_host_source(
+                        pid.clone(),
+                        dreamvm_node_substrate::SendDest::LocalPid(pid),
+                        source,
+                    ) {
+                        if source.retire_with_incident().is_some() {
+                            tracing::error!(target: "dreamvm_sched::system_profile",
+                                "profile source retirement contained a panic");
+                        }
+                        // The retained edge and its global sequence remain pending.
+                        return false;
                     }
                 }
                 SelectedSystemProfileTarget::Port(port) => {
@@ -3964,10 +3989,7 @@ impl Scheduler {
                         {
                             let metrics = &slot.env.vm_registries.runtime_metrics;
                             metrics.add_reductions(spent);
-                            match (task.slot_user_cpu_start_us.take(), thread_user_cpu_us()) {
-                                (Some(start), Some(end)) => metrics.add_user_cpu_us(end.saturating_sub(start)),
-                                _ => metrics.mark_user_cpu_unavailable(),
-                            }
+                            task.finish_slot_user_cpu(metrics);
                             let process = active_kernel.process_mut();
                             process.reductions = process.reductions.saturating_add(spent);
                         }

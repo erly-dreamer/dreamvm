@@ -50111,6 +50111,33 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             {
                 return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
             }
+        } else if !self
+            .process
+            .call_stack
+            .last()
+            .and_then(|frame| frame.return_trace.as_ref())
+            .is_some_and(|mark| {
+                mark.routes
+                    .iter()
+                    .any(|route| route.return_from || route.return_to)
+            })
+        {
+            return Ok(());
+        }
+        self.selected_return_trace_service()
+    }
+
+    // Keep the cold holder and emission frame out of ordinary untraced returns.
+    #[inline(never)]
+    fn selected_return_trace_service(&mut self) -> Result<(), InterpError> {
+        let depth = self.process.call_stack.len();
+        if let Some(holder) = self.process.selected_call_trace.as_ref() {
+            if !matches!(holder.purpose, SelectedCallTracePurpose::Return { frame_depth, .. }
+                if frame_depth == depth)
+                || holder.resume_ip != self.process.ip
+            {
+                return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
+            }
         } else {
             let Some(mark) = self
                 .process

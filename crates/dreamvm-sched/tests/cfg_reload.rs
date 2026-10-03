@@ -52,6 +52,24 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
 }
 
+fn report_process_exception(pid: dreamvm_term::Pid, error: dreamvm_interp::InterpError) {
+    if let dreamvm_interp::InterpError::OwnedUncaughtException(error) = error {
+        let (class, _, reason, stacktrace) = error.into_parts();
+        let reason = dreamvm_etf::owned_to_etf(reason).expect("portable exception reason");
+        // The application master's helper exits normally during stop.
+        if class == dreamvm_error::Class::Exit
+            && matches!(&reason, EtfTerm::Atom(atom) if atom.as_str() == "normal")
+        {
+            return;
+        }
+        panic!(
+            "config reload process {pid:?} raised: class={class:?} reason={reason:?} stack={:?}",
+            dreamvm_etf::owned_to_etf(stacktrace)
+        );
+    }
+    panic!("config reload process {pid:?} failed: {error:?}");
+}
+
 /// OTP 29.0.5 install root. Returns `None` when not installed -- the calling
 /// test prints a skip notice and returns cleanly.
 fn otp_root() -> Option<PathBuf> {
@@ -193,8 +211,8 @@ fn run_cfg_reload_driver(otp_root: &Path) -> EtfTerm {
             RunResult::Exited(pid, _, value) if pid == entry => {
                 return dreamvm_etf::owned_to_etf(value).expect("portable config reload result");
             }
-            RunResult::Exception(pid, err) if pid == entry => {
-                panic!("cfg_reload_driver raised: {err:?}");
+            RunResult::Exception(pid, err) => {
+                report_process_exception(pid, err);
             }
             RunResult::Drained => {
                 sched.park_for_io_public(10);
@@ -325,8 +343,8 @@ fn run_cfg_reload_driver_v2(otp_root: &Path) -> EtfTerm {
             RunResult::Exited(pid, _, value) if pid == entry => {
                 return dreamvm_etf::owned_to_etf(value).expect("portable config reload result");
             }
-            RunResult::Exception(pid, err) if pid == entry => {
-                panic!("cfg_reload_driver_v2 raised: {err:?}");
+            RunResult::Exception(pid, err) => {
+                report_process_exception(pid, err);
             }
             RunResult::Drained => {
                 sched.park_for_io_public(10);

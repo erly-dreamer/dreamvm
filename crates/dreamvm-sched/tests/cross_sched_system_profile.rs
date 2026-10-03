@@ -216,6 +216,36 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
         WORKER_SCHED,
     );
 
+    assert_eq!(schedulers[PROFILER_SCHED].scheduler_id().get(), 1);
+    assert_eq!(schedulers[WORKER_SCHED].scheduler_id().get(), 2);
+    let profiler_environment = schedulers[PROFILER_SCHED].arc_environment();
+    let worker_environment = schedulers[WORKER_SCHED].arc_environment();
+    assert!(Arc::ptr_eq(
+        &profiler_environment.vm_registries,
+        &worker_environment.vm_registries,
+    ));
+    assert!(
+        schedulers[WORKER_SCHED]
+            .test_with_resident(&worker, |_| ())
+            .is_some(),
+        "the profiled worker must be resident on scheduler 2"
+    );
+    assert!(
+        schedulers[PROFILER_SCHED]
+            .test_with_resident(&worker, |_| ())
+            .is_none(),
+        "the profiled worker must not reside on scheduler 1"
+    );
+    {
+        let config = worker_environment
+            .vm_registries
+            .system_profile
+            .read()
+            .unwrap();
+        let config = config.as_ref().expect("the profiler remains registered");
+        assert!(config.runnable_procs && config.scheduler);
+    }
+
     let mut worker_exited = false;
     let mut messages = Vec::new();
     for _ in 0..100_000 {

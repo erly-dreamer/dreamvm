@@ -225,6 +225,80 @@ pub(super) fn selected_profile_mfa_at_ip(
     })
 }
 
+/// The captured profile edge travels through the existing owner-routed lane.
+pub(super) struct SelectedProfileMessage(
+    pub dreamvm_bif_erlang::system_profile::SelectedProfileEvent,
+);
+
+impl Encode for SelectedProfileMessage {
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        use dreamvm_bif_erlang::system_profile::SelectedProfileKind;
+        use dreamvm_trace::message::TraceTimestampSnapshot;
+        let tag = context.atom(erly_symbols::Atom::known("profile"))?;
+        let timestamp = match self.0.timestamp {
+            TraceTimestampSnapshot::Now {
+                mega_seconds,
+                seconds,
+                microseconds,
+            } => {
+                let mega = context.signed(mega_seconds)?;
+                let seconds = context.signed(seconds)?;
+                let micro = context.signed(microseconds)?;
+                context.tuple(&[mega, seconds, micro])?
+            }
+            TraceTimestampSnapshot::Monotonic(time) => context.signed(time)?,
+            TraceTimestampSnapshot::StrictMonotonic { time, unique } => {
+                let time = context.signed(time)?;
+                let unique = context.signed(unique)?;
+                context.tuple(&[time, unique])?
+            }
+            TraceTimestampSnapshot::None => unreachable!("profile edges capture a timestamp"),
+        };
+        let activity = |context: &mut SelectedEncodeContext<'build, '_>, active| {
+            context.atom(erly_symbols::Atom::known(if active {
+                "active"
+            } else {
+                "inactive"
+            }))
+        };
+        match &self.0.kind {
+            SelectedProfileKind::RunnableProcess { pid, active, mfa } => {
+                let pid = context.pid(pid.clone())?;
+                let active = activity(context, *active)?;
+                let location = if let Some(mfa) = mfa {
+                    let module = context.atom(mfa.module.clone())?;
+                    let function = context.atom(mfa.function.clone())?;
+                    let arity = context.signed(i64::from(mfa.arity))?;
+                    context.tuple(&[module, function, arity])?
+                } else {
+                    context.signed(0)?
+                };
+                context.tuple(&[tag, pid, active, location, timestamp])
+            }
+            SelectedProfileKind::RunnablePort { port, active } => {
+                let port = context.port(port.clone())?;
+                let active = activity(context, *active)?;
+                let zero = context.signed(0)?;
+                context.tuple(&[tag, port, active, zero, timestamp])
+            }
+            SelectedProfileKind::Scheduler {
+                id,
+                active,
+                active_count,
+            } => {
+                let scheduler = context.atom(erly_symbols::Atom::known("scheduler"))?;
+                let id = context.signed(i64::from(*id))?;
+                let active = activity(context, *active)?;
+                let count = context.signed(i64::from(*active_count))?;
+                context.tuple(&[tag, scheduler, id, active, count, timestamp])
+            }
+        }
+    }
+}
+
 /// Queue one selected monitor event against the monitor's exact generation.
 ///
 /// Host ingress retains the semantic source through preparation and resident

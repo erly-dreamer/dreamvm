@@ -3489,11 +3489,13 @@ Current accounting limitations must stay visible:
 
 - A reduction snapshot can include the caller's in-flight slot but does not
   stop sibling schedulers for one simultaneous VM-wide instant.
-- Runtime statistics sample thread user CPU for BEAM execution slots. Dirty
-  worker and other off-slot CPU attribution is incomplete. Concurrent queries
-  can omit a sibling's in-flight contribution, and panic settlement does not
-  yet fold its final sample. These are closeout correctness defects, not an
-  accepted CPU-runtime contract. Hosts without sampling raise `notsup`.
+- Runtime statistics sample thread user CPU for BEAM execution slots and
+  dirty NIF callbacks. Queries publish the caller's sampled prefix into the
+  shared total; normal and panic settlement fold only the remaining suffix.
+  Dirty callbacks charge their exact VM even if the caller has died. Other
+  off-slot producers and ongoing sibling or worker prefixes remain uncovered,
+  so this is not yet a complete OTP CPU-runtime contract. Hosts without
+  sampling raise `notsup`.
 - Reclaimed-GC word accounting does not yet include every boxed payload.
 - Some system-monitor payload fields are approximations even where the event
   and tuple shape match OTP.

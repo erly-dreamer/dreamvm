@@ -2584,9 +2584,12 @@ elapsed milliseconds and folded reductions for the corresponding queries;
 `exact_reductions` includes the caller's current slot through its independent
 baseline. `context_switches` counts opened process slots and returns zero in
 the tuple's second element, as in OTP. CPU runtime samples actual thread user
-CPU on supported hosts, but currently omits dirty workers and work outside
-BEAM slots. Sibling in-flight observation and panic folding remain correctness
-defects; this partial producer is not accepted as complete OTP accounting.
+CPU on supported hosts. A runtime query folds its caller's sampled prefix
+into the sole total before observing the baseline, and normal or panic
+settlement folds only the suffix. Completed dirty NIF callbacks charge that
+same VM independently of caller survival. Ongoing sibling and worker prefixes
+and other off-slot work remain uncovered; this partial producer is not
+accepted as complete OTP accounting.
 Unsupported hosts raise `notsup` rather than substituting wall or system time.
 
 Selected scheduler binding readers use the calling VM's sole binding owner.

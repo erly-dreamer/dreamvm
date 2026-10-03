@@ -3057,6 +3057,35 @@ impl TaskDetachedRootAuthority {
 }
 
 impl<P: SchedulingPolicy> Task<P> {
+    /// Fold a sampled prefix into the sole VM total and retain only its suffix.
+    pub(crate) fn charge_slot_user_cpu_prefix(
+        &mut self,
+        metrics: &dreamvm_resources::runtime_metrics::RuntimeMetrics,
+    ) -> bool {
+        let Some(start) = self.slot_user_cpu_start_us else {
+            return false;
+        };
+        let Some(end) = crate::run_loop::thread_user_cpu_us() else {
+            self.slot_user_cpu_start_us = None;
+            metrics.mark_user_cpu_unavailable();
+            return false;
+        };
+        metrics.add_user_cpu_us(end.saturating_sub(start));
+        self.slot_user_cpu_start_us = Some(end);
+        metrics.user_cpu_available()
+    }
+
+    /// Finish accounting under the exact live Task loan, including unwind.
+    pub(crate) fn finish_slot_user_cpu(
+        &mut self,
+        metrics: &dreamvm_resources::runtime_metrics::RuntimeMetrics,
+    ) {
+        if self.slot_user_cpu_start_us.is_some() {
+            self.charge_slot_user_cpu_prefix(metrics);
+            self.slot_user_cpu_start_us = None;
+        }
+    }
+
     /// Create a new task.
     ///
     /// The caller must set `interp.ip` to the entry offset before admitting the

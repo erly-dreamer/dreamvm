@@ -20,7 +20,7 @@ enum Observation {
     WallClock,
     Reductions,
     ExactReductions(u64),
-    Runtime(u64),
+    Runtime,
 }
 
 /// VM-lifetime runtime statistics.
@@ -82,18 +82,17 @@ impl RuntimeMetrics {
         self.context_switches.load(Ordering::Relaxed)
     }
 
-    /// Prepare CPU milliseconds including current caller work, then commit its baseline.
+    /// Prepare sampled VM user CPU milliseconds, then commit its baseline.
     ///
     /// # Errors
     ///
     /// Returns either callback's error without committing the runtime baseline.
     pub fn observe_runtime<C, T, E>(
         &self,
-        in_flight_us: u64,
         prepare: impl FnMut((u64, u64)) -> Result<C, E>,
         install: impl FnOnce(C) -> Result<T, E>,
     ) -> Result<T, E> {
-        self.observe(Observation::Runtime(in_flight_us), prepare, install)
+        self.observe(Observation::Runtime, prepare, install)
     }
 
     /// Reductions folded into the VM total at completed accounting boundaries.
@@ -190,12 +189,9 @@ impl RuntimeMetrics {
                         self.started_at.elapsed().as_millis() as u64,
                     ),
                     Observation::Reductions => (last.reductions, self.reductions_total()),
-                    Observation::Runtime(in_flight) => (
+                    Observation::Runtime => (
                         last.runtime_ms,
-                        self.user_cpu_us
-                            .load(Ordering::Relaxed)
-                            .saturating_add(in_flight)
-                            / 1_000,
+                        self.user_cpu_us.load(Ordering::Relaxed) / 1_000,
                     ),
                     Observation::ExactReductions(in_flight) => (
                         last.exact_reductions,
@@ -209,7 +205,7 @@ impl RuntimeMetrics {
                 Observation::WallClock => &mut last.wall_clock_ms,
                 Observation::Reductions => &mut last.reductions,
                 Observation::ExactReductions(_) => &mut last.exact_reductions,
-                Observation::Runtime(_) => &mut last.runtime_ms,
+                Observation::Runtime => &mut last.runtime_ms,
             };
             if *current != baseline {
                 // Destroy the abandoned preparation outside the owner lock.
@@ -278,6 +274,34 @@ mod tests {
         assert_eq!(metrics.exact_reductions(4), (24, 24));
         assert_eq!(metrics.reductions(), (20, 0));
         assert_eq!(metrics.exact_reductions(7), (27, 3));
+    }
+
+    #[test]
+    fn sampled_runtime_prefixes_and_refused_results_share_one_total() {
+        let metrics = RuntimeMetrics::new();
+        // One home publishes its observed prefix before another home asks.
+        metrics.add_user_cpu_us(10_000);
+        assert_eq!(metrics.observe_runtime(Ok::<_, ()>, Ok).unwrap(), (10, 10));
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| metrics.add_user_cpu_us(1_000))
+                .join()
+                .unwrap();
+        });
+        assert_eq!(metrics.observe_runtime(Ok::<_, ()>, Ok).unwrap(), (11, 1));
+        metrics.add_user_cpu_us(2_000);
+        assert_eq!(
+            metrics.observe_runtime(|_| Ok(()), |_| Err::<(), _>("refusal")),
+            Err("refusal")
+        );
+        assert_eq!(metrics.observe_runtime(Ok::<_, ()>, Ok).unwrap(), (13, 2));
+        metrics.add_user_cpu_us(3_000); // The original home's remaining suffix.
+        assert_eq!(metrics.observe_runtime(Ok::<_, ()>, Ok).unwrap(), (16, 3));
+        metrics.add_context_switch();
+        assert_eq!(metrics.context_switches(), 1);
+        let other_vm = RuntimeMetrics::new();
+        assert_eq!(other_vm.observe_runtime(Ok::<_, ()>, Ok).unwrap(), (0, 0));
+        assert_eq!(other_vm.context_switches(), 0);
     }
 
     #[test]

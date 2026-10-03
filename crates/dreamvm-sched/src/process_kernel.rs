@@ -33829,15 +33829,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             None
         };
-        let runtime_in_flight = if matches!(query, Query::Runtime) {
-            task.slot_user_cpu_start_us
-                .zip(crate::run_loop::thread_user_cpu_us())
-                .filter(|_| vm.runtime_metrics.user_cpu_available())
-                .map(|(start, end)| end.saturating_sub(start))
-        } else {
-            None
-        };
-        if matches!(query, Query::Runtime) && runtime_in_flight.is_none() {
+        let runtime_available = !matches!(query, Query::Runtime)
+            || task.charge_slot_user_cpu_prefix(&vm.runtime_metrics);
+        if !runtime_available {
             // Unsupported host thread accounting is an explicit capability
             // refusal, not a fabricated zero or another kind of clock.
             let plan = PreparedTermBuildPlan::build(0, |builder, _| {
@@ -33948,11 +33942,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 |value| prepare(Some(value)),
                 install,
             ),
-            Query::Runtime => vm.runtime_metrics.observe_runtime(
-                runtime_in_flight.ok_or(Failure::Dispatch)?,
-                |value| prepare(Some(value)),
-                install,
-            ),
+            Query::Runtime => vm
+                .runtime_metrics
+                .observe_runtime(|value| prepare(Some(value)), install),
             Query::RunQueue | Query::ContextSwitches | Query::GarbageCollection | Query::Io => {
                 install(prepare(None)?)
             }
@@ -38734,10 +38726,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     wake: Arc::clone(self.query_wake),
                 };
                 let (reply, receipt) = std::sync::mpsc::channel();
+                let metrics = Arc::clone(
+                    &self
+                        .vm_registries
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?
+                        .runtime_metrics,
+                );
                 let worker = dreamvm_resources::native_trap::submit_blocking_with(
                     dreamvm_resources::blocking_pool::current(),
                     dreamvm_resources::cancel::CancelToken::never(),
                     move |_cancel| {
+                        let _cpu_accounting =
+                            crate::run_loop::WorkerUserCpuAccounting::new(metrics);
                         let _caught_dispatch = dreamvm_resources::CaughtDispatch::new();
                         let outcome =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -44822,6 +44822,29 @@ impl ProcessKernel {
             .test_selected_owner_exit_monitor_tag_reservation_failure_pending()
     }
 
+    // Keep the cold lease-scope projection out of the ordinary drive frame.
+    #[cfg(feature = "beam")]
+    #[inline(never)]
+    fn finish_panicking_slot_user_cpu(
+        lease: &mut RunLease<'_>,
+        metrics: &dreamvm_resources::runtime_metrics::RuntimeMetrics,
+    ) {
+        let accounting = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lease.with_active_beam(|scope| {
+                let (task, _, _, _) = scope.into_parts();
+                task.finish_slot_user_cpu(metrics);
+            })
+        }));
+        match accounting {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => metrics.mark_user_cpu_unavailable(),
+            Err(incident) => {
+                metrics.mark_user_cpu_unavailable();
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+    }
+
     /// Dequeue and drive one exact production BEAM resident lease.
     ///
     /// The Store owns both task selection and queue membership. The fresh
@@ -44935,6 +44958,9 @@ impl ProcessKernel {
                 )
             }
             Err(first_panic) => {
+                if let Some(vm) = vm_registries.as_deref() {
+                    Self::finish_panicking_slot_user_cpu(&mut lease, &vm.runtime_metrics);
+                }
                 match terminal {
                     Some(PreparedBeamTerminal::Selected(selected)) => {
                         park_selected_owner_exit_on_lease(lease, selected, false, None, 0, 0);
@@ -74789,22 +74815,34 @@ mod tests {
                 let promotion = dreamvm_term::PreparedMapUpdateFlatPromotion::new(
                     hashes, (0..33).collect(), 32,
                 ).unwrap();
-                let root_plan = RootCountPlan::rust_host(process);
-                let authorities = RustHostResidentRootAuthorities {
-                    state: state.gc_root_authorities(),
-                    store: store.reborrow(),
-                };
-                let scope = RootScope::split_rust_host(process, authorities, native_owner.reborrow());
-                let inventory = RustHostRootInventory::new(scope, root_plan);
-                let (retained, commit) = heap_scope.install_map_update_point(
+                let key = words[1];
+                let value = words[2];
+                let attempt = heap_scope.try_install_nonmoving_map_update_point(
                     state.term_domain_lease(),
                     1,
+                    &mut words[0],
+                    key,
+                    value,
                     incoming_hash,
                     dreamvm_term::PreparedMapUpdatePointRoute::FlatPromote {
                         insertion: 32, pair_count: 32,
                     },
                     Some(promotion),
-                    |admission| {
+                ).unwrap();
+                let commit = match attempt {
+                    dreamvm_gc::ProcessRegionMapUpdatePointAttempt::Committed(commit) => commit,
+                    dreamvm_gc::ProcessRegionMapUpdatePointAttempt::NeedsInventory(pending) => {
+                        let root_plan = RootCountPlan::rust_host(process);
+                        let authorities = RustHostResidentRootAuthorities {
+                            state: state.gc_root_authorities(),
+                            store: store.reborrow(),
+                        };
+                        let scope = RootScope::split_rust_host(
+                            process, authorities, native_owner.reborrow(),
+                        );
+                        let inventory = RustHostRootInventory::new(scope, root_plan);
+                        let (retained, commit) = heap_scope.install_prepared_map_update_point(
+                            state.term_domain_lease(), pending, |admission| {
                         for word in words {
                             admission.admit(word).unwrap();
                         }
@@ -74813,11 +74851,14 @@ mod tests {
                         let first = roots.len();
                         roots.extend(words.iter_mut());
                         Ok::<_, core::convert::Infallible>((roots, retained, first, first + 1, first + 2))
-                    },
-                ).unwrap();
+                            },
+                        ).unwrap();
+                        drop(retained);
+                        commit
+                    }
+                };
                 assert!(commit.changed);
                 assert!(!commit.retirement_incident);
-                drop(retained);
 
                 // Publish the promoted value through the ordinary selected
                 // result builder before attaching its real process token.

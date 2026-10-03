@@ -386,8 +386,9 @@ fn bif_system_info_selected<'call>(
 /// `statistics(run_queue)` observes queued normal-scheduler work.
 /// `statistics(context_switches)` returns `{OpenedProcessSlots, 0}`.
 /// `statistics(runtime)` reports user CPU milliseconds attributed to BEAM
-/// execution slots. Dirty workers and work outside those slots are currently
-/// omitted. Hosts without user-mode thread sampling raise `notsup`.
+/// execution slots and completed dirty NIF callbacks. Other work outside those
+/// boundaries is currently omitted. Hosts without user-mode thread sampling
+/// raise `notsup`.
 /// The current VM's accounting owners supply these observations.
 /// Terminal, file, and modern socket NIF traffic bypasses port accounting,
 /// matching OTP 29's `io.c` and `erl_bif_info.c::statistics_1`.
