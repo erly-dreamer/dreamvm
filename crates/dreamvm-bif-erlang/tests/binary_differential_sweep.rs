@@ -3,24 +3,25 @@
 //! match, matches, and split behavior is covered by real BEAM differentials.
 
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_error::NativeOutcome;
-use dreamvm_term::{ReprView, Term};
+use erly_etf::Term;
+#[path = "support/selected_bif.rs"]
+mod selected_bif;
 
 // ---------------------------------------------------------------------------
 // Term builders
 // ---------------------------------------------------------------------------
 
 fn atom(s: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"))
+    selected_bif::atom(s)
 }
 fn bin(s: &str) -> Term {
-    Term::binary(s.as_bytes().to_vec())
+    Term::Binary(s.as_bytes().to_vec().into())
 }
 fn binb(b: &[u8]) -> Term {
-    Term::binary(b.to_vec())
+    Term::Binary(b.to_vec().into())
 }
 fn int(n: i64) -> Term {
-    Term::int(n)
+    dreamvm_test_harness::parse_term_notation(&n.to_string()).expect("fixture integer")
 }
 
 // ---------------------------------------------------------------------------
@@ -33,25 +34,17 @@ enum Outcome {
 }
 
 fn call(t: &BifTable, m: &str, f: &str, ar: u32, args: &[Term]) -> Outcome {
-    let r = t
-        .lookup(m, f, ar)
-        .unwrap_or_else(|| panic!("{m}:{f}/{ar} in BifTable"));
-    match t.dispatch(r, args) {
-        NativeOutcome::Return(term) => Outcome::Term(term),
-        NativeOutcome::Except(e) => {
+    assert_eq!(args.len(), ar as usize);
+    match selected_bif::call(t, m, f, args) {
+        Ok(term) => Outcome::Term(term),
+        Err(exception) => {
             assert_eq!(
-                e.class.as_str(),
-                "error",
-                "{m}:{f}/{ar}: expected error-class exception"
-            );
-            assert!(
-                matches!(e.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
-                "{m}:{f}/{ar}: expected badarg, got {:?}",
-                e.value
+                exception,
+                dreamvm_bif_traits::ExceptionSpec::Badarg,
+                "{m}:{f}/{ar}: expected error:badarg"
             );
             Outcome::Badarg
         }
-        other => panic!("{m}:{f}/{ar} is synchronous; unexpected: {other:?}"),
     }
 }
 

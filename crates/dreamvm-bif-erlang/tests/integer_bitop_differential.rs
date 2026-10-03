@@ -36,83 +36,82 @@
 //! values are the differential oracle (ADR 0008); a `.beam` fixture would add
 //! an interpreter round-trip without changing what is being compared.
 
-mod mock_interner;
+#[path = "support/selected_bif.rs"]
+mod selected_bif;
 
-use dreamvm_bif_erlang::BIF_REGISTRY;
-use dreamvm_error::Class;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_bif_traits::ExceptionSpec;
+use erly_etf::Term;
 use num_bigint::BigInt;
-use std::str::FromStr;
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
 fn int(n: i64) -> Term {
-    Term::from(n)
+    dreamvm_test_harness::parse_term_notation(&n.to_string()).expect("fixture integer")
 }
 
 fn float(v: f64) -> Term {
-    Term::from(v)
+    Term::Float(erly_etf::EtfFloat::try_from(v).expect("finite fixture float"))
 }
 
 /// A bignum term from a decimal string (demoted to `Int` automatically when it
 /// fits, mirroring the BIF result path).
 fn big(decimal: &str) -> Term {
-    Term::bigint_or_int(BigInt::from_str(decimal).expect("valid decimal bignum"))
+    dreamvm_test_harness::parse_term_notation(decimal).expect("valid decimal bignum")
 }
 
 fn binary(bytes: &[u8]) -> Term {
-    Term::binary(bytes.to_vec())
+    Term::Binary(bytes.to_vec().into())
 }
 
 /// Build a charlist (list of byte codepoints) from an ASCII `&str`.
 fn charlist(s: &str) -> Term {
-    s.bytes()
-        .rev()
-        .fold(Term::nil(), |acc, b| Term::cons(int(b as i64), acc))
-}
-
-fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
-    *BIF_REGISTRY
-        .iter()
-        .find(|e| e.module == "erlang" && e.function == function && e.arity == arity)
-        .unwrap_or_else(|| panic!("BIF erlang:{function}/{arity} not in registry"))
-}
-
-fn call(function: &str, arity: u32, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
-    (find_bif(function, arity).func)(args).into_sync_result()
-}
-
-/// Decimal-string view of an integer term, so bignum assertions pin the value
-/// and not the `Int`/`BigInt` repr discriminant.
-fn as_decimal(t: &Term) -> String {
-    match t.view() {
-        ReprView::Int(n) => n.to_string(),
-        ReprView::BigInt(n) => n.to_string(),
-        other => panic!("expected an integer term, got {other:?}"),
+    Term::List {
+        elements: s.bytes().map(|byte| Term::SmallInteger(byte)).collect(),
+        tail: Box::new(Term::Nil),
     }
 }
 
-/// Assert an integer BIF call yields a value equal (numerically) to `expected`.
-fn assert_int(got: Result<Term, dreamvm_error::Exception>, expected: &str) {
-    let term = got.expect("must not raise");
-    assert_eq!(as_decimal(&term), expected);
+fn call(function: &str, arity: u32, args: &[Term]) -> Result<Term, ExceptionSpec> {
+    assert_eq!(args.len(), arity as usize);
+    selected_bif::call(
+        &dreamvm_bif_erlang::BifTable::new(),
+        "erlang",
+        function,
+        args,
+    )
 }
 
-fn reason(exc: &dreamvm_error::Exception) -> String {
-    match exc.value.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
-        other => panic!("expected an atom reason, got {other:?}"),
+fn as_decimal(term: &Term) -> String {
+    match term {
+        Term::SmallInteger(value) => value.to_string(),
+        Term::Integer(value) => value.to_string(),
+        Term::BigInt(value) => BigInt::from_bytes_le(
+            if value.sign == erly_etf::Sign::Negative {
+                num_bigint::Sign::Minus
+            } else {
+                num_bigint::Sign::Plus
+            },
+            &value.digits,
+        )
+        .to_string(),
+        other => panic!("expected integer, got {other:?}"),
     }
 }
 
-/// Assert the call raised `error:<reason>` (class Error -- `badarg`/`badarith`
-/// are both `Class::Error`; the reason atom distinguishes them).
-fn assert_error(got: Result<Term, dreamvm_error::Exception>, expected_reason: &str) {
-    let exc = got.expect_err("must raise");
-    assert_eq!(exc.class, Class::Error, "exception class");
-    assert_eq!(reason(&exc), expected_reason, "exception reason");
+fn assert_int(got: Result<Term, ExceptionSpec>, expected: &str) {
+    assert_eq!(as_decimal(&got.expect("must not raise")), expected);
+}
+
+fn assert_error(got: Result<Term, ExceptionSpec>, expected_reason: &str) {
+    let expected = match expected_reason {
+        "badarg" => ExceptionSpec::Badarg,
+        "badarith" => ExceptionSpec::Badarith,
+        "system_limit" => ExceptionSpec::SystemLimit,
+        other => panic!("unexpected fixture reason {other}"),
+    };
+    assert_eq!(got.expect_err("must raise"), expected, "error-class reason");
 }
 
 // Common bignum operands, captured once for readability.
@@ -383,7 +382,7 @@ fn band_huge_with_minus_one_is_identity() {
 #[test]
 fn bitwise_non_integer_is_badarith() {
     // OTP: band/bor/bxor/bnot on a non-integer raise error:badarith.
-    let atom = Term::atom(erly_symbols::Atom::from_utf8(b"oops").unwrap());
+    let atom = selected_bif::atom("oops");
     assert_error(call("band", 2, &[int(1), atom.clone()]), "badarith");
     assert_error(call("bor", 2, &[int(1), atom.clone()]), "badarith");
     assert_error(call("bxor", 2, &[int(1), atom.clone()]), "badarith");
@@ -422,7 +421,7 @@ fn bsr_of_negative_is_arithmetic() {
 fn bsl_then_bsr_demotes_back_to_small() {
     // OTP: (1 bsl 100) bsr 100 -> 1 (the result fits i64; must demote).
     let result = call("bsr", 2, &[big(P100), int(100)]).unwrap();
-    assert!(matches!(result.view(), ReprView::Int(1)));
+    assert!(matches!(result, Term::SmallInteger(1) | Term::Integer(1)));
 }
 
 // ===========================================================================
@@ -434,7 +433,7 @@ fn negate_i64_min_promotes_to_bignum() {
     // OTP: -(-9223372036854775808) -> 9223372036854775808 (one past i64::MAX).
     let result = call("-", 1, &[int(i64::MIN)]).unwrap();
     assert_eq!(as_decimal(&result), "9223372036854775808");
-    assert!(matches!(result.view(), ReprView::BigInt(_)));
+    assert!(matches!(result, Term::BigInt(_)));
 }
 
 #[test]
@@ -442,7 +441,7 @@ fn abs_i64_min_promotes_to_bignum() {
     // OTP: abs(-9223372036854775808) -> 9223372036854775808.
     let result = call("abs", 1, &[int(i64::MIN)]).unwrap();
     assert_eq!(as_decimal(&result), "9223372036854775808");
-    assert!(matches!(result.view(), ReprView::BigInt(_)));
+    assert!(matches!(result, Term::BigInt(_)));
 }
 
 #[test]
