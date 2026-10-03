@@ -29205,15 +29205,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             };
             let nil = heap_scope.nil();
-            let mut roles = [nil; 4];
+            let mut roles = [nil; 2];
             let settled = heap_scope
                 .unpack_built_tuple_into_slice(built.built, &mut roles)
                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
                 .and_then(|()| {
                     let mut installed = [nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
-                    installed[..4].copy_from_slice(&roles);
+                    installed[..2].copy_from_slice(&roles);
                     let exception =
-                        ResidentExceptionInstallMetadata::function_clause_with_synthetic_frame()
+                        ResidentExceptionInstallMetadata::function_clause_with_prebuilt_frame()
                             .finish_installed(installed, nil);
                     task.interp
                         .finish_resident_stateless_bif_exception(target, exception)

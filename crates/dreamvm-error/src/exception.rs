@@ -448,22 +448,22 @@ impl ResidentExceptionInstallMetadata {
 
     /// Prepare an Erlang `function_clause` with an explicit callee frame.
     ///
-    /// The transaction supplies the reason, module, function, and original
-    /// argument list. The frame has no BIF error-info. The live caller remains
-    /// behind it in the stacktrace.
+    /// The transaction supplies the reason and complete callee frame,
+    /// including its original arguments and executable source location.
+    /// The frame has no BIF error-info. The live caller remains behind it.
     ///
     /// # Panics
     ///
     /// Panics only if the fixed exception role layout violates its construction invariant.
     #[must_use]
-    pub fn function_clause_with_synthetic_frame() -> Self {
+    pub fn function_clause_with_prebuilt_frame() -> Self {
         Self {
             class: Class::Error,
             flags: ExceptionFlags::generic_error().with_reason_code(6),
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame: false,
-            layout: OwnedExceptionTermLayout::new(false, true, false, false, false, false)
-                .expect("a synthetic Erlang function-clause frame has a valid role layout"),
+            layout: OwnedExceptionTermLayout::new(false, false, true, false, false, false)
+                .expect("a prebuilt Erlang function-clause frame has a valid role layout"),
         }
     }
 

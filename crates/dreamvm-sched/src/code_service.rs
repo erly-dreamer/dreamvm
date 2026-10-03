@@ -657,6 +657,7 @@ pub(super) enum CodeServiceValue {
     IntegerList(Vec<num_bigint::BigInt>),
     Tuple2Atoms { first: Atom, second: Atom },
     AllAvailable(Vec<CodeAvailableEntry>),
+    LoadedFile(CodeFilename),
     ModuleStatuses(Vec<(Atom, Atom)>),
     AtomList(Vec<Atom>),
     ReleaseInstallCheck { decision: Atom, vsn: Vec<u32> },
@@ -903,6 +904,7 @@ fn is_concurrent_query(operation: &CodeServiceOperation) -> bool {
         CodeServiceOperation::AllAvailable
             | CodeServiceOperation::ModuleStatus(_)
             | CodeServiceOperation::ModifiedModules
+            | CodeServiceOperation::IsLoaded(_)
             | CodeServiceOperation::Which(_)
             | CodeServiceOperation::WhereIsFile(_)
             | CodeServiceOperation::ReleaseInstallCheck { .. }
@@ -1050,6 +1052,11 @@ impl CodeServiceValue {
                 let second = builder.atom(second)?;
                 builder.tuple(&[first, second])
             }
+            Self::LoadedFile(filename) => {
+                let tag = builder.atom(code_atom("file"))?;
+                let filename = filename.build_with_roots(builder, roots)?;
+                builder.tuple(&[tag, filename])
+            }
             Self::AllAvailable(entries) => {
                 let mut tail = builder.nil()?;
                 for entry in entries.into_iter().rev() {
@@ -1125,29 +1132,41 @@ impl dreamvm_error::ResumeRecipe for OwnedCodeCompletion {
         if let CodeServiceValue::Owned(value) = value {
             return context.return_owned_term(value);
         }
-        let CodeServiceValue::AllAvailable(entries) = &mut value else {
-            return Err(dreamvm_error::ResumeFailure::new(
-                dreamvm_error::ResumeFailureKind::Build,
-                false,
-            ));
-        };
-        let count = entries
-            .iter()
-            .filter(|entry| matches!(entry.filename, CodeFilename::Owned(_)))
-            .count();
         let mut sources = Vec::new();
+        let count = match &value {
+            CodeServiceValue::LoadedFile(CodeFilename::Owned(_)) => 1,
+            CodeServiceValue::AllAvailable(entries) => entries
+                .iter()
+                .filter(|entry| matches!(entry.filename, CodeFilename::Owned(_)))
+                .count(),
+            _ => {
+                return Err(dreamvm_error::ResumeFailure::new(
+                    dreamvm_error::ResumeFailureKind::Build,
+                    false,
+                ));
+            }
+        };
         sources.try_reserve_exact(count).map_err(|_| {
             dreamvm_error::ResumeFailure::new(dreamvm_error::ResumeFailureKind::Build, false)
         })?;
-        for entry in entries {
-            if matches!(entry.filename, CodeFilename::Owned(_)) {
+        let mut take_filename = |filename: &mut CodeFilename| {
+            if matches!(filename, CodeFilename::Owned(_)) {
                 let CodeFilename::Owned(source) =
-                    std::mem::replace(&mut entry.filename, CodeFilename::OwnedRole(sources.len()))
+                    std::mem::replace(filename, CodeFilename::OwnedRole(sources.len()))
                 else {
                     unreachable!("the selected filename remains owned");
                 };
                 sources.push(source);
             }
+        };
+        match &mut value {
+            CodeServiceValue::LoadedFile(filename) => take_filename(filename),
+            CodeServiceValue::AllAvailable(entries) => {
+                for entry in entries {
+                    take_filename(&mut entry.filename);
+                }
+            }
+            _ => unreachable!("the selected completion contains owned filenames"),
         }
         context.return_owned_terms_build(sources, move |builder, roots| {
             let result = value.build_with_roots(builder, Some(&roots))?;
@@ -1159,8 +1178,10 @@ impl dreamvm_error::ResumeRecipe for OwnedCodeCompletion {
 fn selected_code_completion(outcome: CodeServiceOutcome) -> TrapCompletion {
     let recipe = match outcome {
         Ok(value)
-            if matches!(&value, CodeServiceValue::Owned(_))
-                || matches!(&value, CodeServiceValue::AllAvailable(entries)
+            if matches!(
+                &value,
+                CodeServiceValue::Owned(_) | CodeServiceValue::LoadedFile(CodeFilename::Owned(_))
+            ) || matches!(&value, CodeServiceValue::AllAvailable(entries)
                 if entries.iter().any(|entry| matches!(entry.filename, CodeFilename::Owned(_)))) =>
         {
             Box::new(OwnedCodeCompletion(value)) as Box<dyn dreamvm_error::ResumeRecipe + Send>
@@ -1579,6 +1600,27 @@ fn prepare_query(
             raw,
             reductions: 1,
         }),
+        CodeServiceOperation::IsLoaded(module) => {
+            let server = code_server_lock!(code_server, observation, observation_kind);
+            let result = if server.is_loaded(&module) {
+                let filename = server
+                    .source_path(&module)
+                    .cloned()
+                    .unwrap_or_else(|| LoadedFilename::Atom("preloaded".to_owned()));
+                let filename = match filename {
+                    LoadedFilename::Path(path) => CodeFilename::Charlist(
+                        path.to_string_lossy().chars().map(u32::from).collect(),
+                    ),
+                    LoadedFilename::IntegerList(items) => CodeFilename::IntegerList(items),
+                    LoadedFilename::Term(value) => CodeFilename::Owned(value),
+                    LoadedFilename::Atom(name) => CodeFilename::Atom(code_atom(&name)),
+                };
+                CodeServiceValue::LoadedFile(filename)
+            } else {
+                atom("false")
+            };
+            Some(PreparedCodeOperation::Reply(code_reply(Ok(result), 1)))
+        }
         CodeServiceOperation::Which(module) => {
             let loaded = {
                 let server = code_server_lock!(code_server, observation, observation_kind);
@@ -1650,6 +1692,7 @@ fn prepare_operation(
                 | CodeServiceOperation::DelPath(_)
                 | CodeServiceOperation::SetPath(_)
                 | CodeServiceOperation::Delete { .. }
+                | CodeServiceOperation::IsLoaded(_)
                 | CodeServiceOperation::Which(_)
                 | CodeServiceOperation::WhereIsFile(_)
                 | CodeServiceOperation::ReleaseInstallCheck { .. }
@@ -1788,7 +1831,7 @@ fn prepare_operation(
 }
 
 fn prepare_atomic_inputs(
-    inputs: Vec<AtomicLoadInput>,
+    mut inputs: Vec<AtomicLoadInput>,
     path: &CodePath,
     atom_table: &dreamvm_atom_table::AtomTable,
     bif_table: &dreamvm_bif_erlang::BifTable,
@@ -1816,6 +1859,10 @@ fn prepare_atomic_inputs(
         )));
     }
 
+    // OTP code:prepare_loading_2/2 combines load_bins errors and candidates
+    // before load_mods results. Preserve authored order within each group;
+    // interleaved module names must not precede binary preparation failures.
+    inputs.sort_by_key(|input| matches!(input, AtomicLoadInput::Module(_)));
     let mut candidates = Vec::new();
     let mut errors = Vec::new();
     for input in inputs {

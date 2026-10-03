@@ -31,6 +31,8 @@ pub(super) struct AtomicLoadInputs {
 }
 
 pub(super) struct AtomicLoadCall {
+    code: std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    error_location: Option<Option<dreamvm_ir::ResolvedLocation>>,
     pub(super) service: CodeServiceHandle,
     pub(super) caller: dreamvm_term::Pid,
     pub(super) inputs: AtomicLoadInputs,
@@ -55,6 +57,7 @@ impl AtomicLoadCallOwner {
         inputs: AtomicLoadInputs,
         cursor: dreamvm_term::ExecutionWord,
         nil: dreamvm_term::ExecutionWord,
+        code: std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule>,
     ) -> Result<Self, ResidentStatelessBifFailure> {
         let mut storage = Vec::new();
         storage
@@ -64,6 +67,8 @@ impl AtomicLoadCallOwner {
             return Err(ResidentStatelessBifFailure::HolderAllocation);
         }
         storage.push(AtomicLoadCall {
+            code,
+            error_location: None,
             service,
             caller,
             inputs,
@@ -100,6 +105,86 @@ impl std::ops::DerefMut for AtomicLoadCallOwner {
 }
 
 impl AtomicLoadCall {
+    pub(super) fn frame_scan_work(&self) -> usize {
+        if self.inputs.invalid.is_some() && self.error_location.is_none() {
+            self.code.module().instructions.len().saturating_mul(128)
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn prepare_frame_location(&mut self) -> Result<usize, ResidentStatelessBifFailure> {
+        if self.inputs.invalid.is_some() && self.error_location.is_none() {
+            let partition = matches!(
+                self.inputs.invalid,
+                Some(AtomicLoadInvalid::Partition { .. })
+            );
+            self.error_location = Some(self.error_location(partition)?);
+        }
+        Ok(self
+            .error_location
+            .as_ref()
+            .and_then(Option::as_ref)
+            .map_or(0, |location| location.file.len().saturating_mul(128)))
+    }
+
+    fn error_location(
+        &self,
+        partition: bool,
+    ) -> Result<Option<dreamvm_ir::ResolvedLocation>, ResidentStatelessBifFailure> {
+        let module = self.code.module();
+        let name = if partition {
+            "partition_load"
+        } else {
+            "atomic_load"
+        };
+        let arity = if partition { 3 } else { 1 };
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.arity == arity
+                    && self
+                        .code
+                        .atom(function.name)
+                        .is_some_and(|atom| atom.atom().as_str() == name)
+            })
+            .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+        let mut selected = None;
+        for (ip, instruction) in module.instructions.iter().enumerate() {
+            let matches = if partition {
+                matches!(instruction, dreamvm_ir::Instruction::FuncInfo {
+                    function: candidate, arity: 3, ..
+                } if *candidate == function.name)
+            } else {
+                module.function_at_ip(ip).is_some_and(|candidate| {
+                    candidate.name == function.name && candidate.arity == 1
+                }) && match instruction {
+                    dreamvm_ir::Instruction::CallExt { dest, .. }
+                    | dreamvm_ir::Instruction::CallExtOnly { dest, .. } => {
+                        dest.arity == 2
+                            && self
+                                .code
+                                .atom(dest.module)
+                                .is_some_and(|atom| atom.atom().as_str() == "erlang")
+                            && self
+                                .code
+                                .atom(dest.function)
+                                .is_some_and(|atom| atom.atom().as_str() == "error")
+                    }
+                    _ => false,
+                }
+            };
+            if matches {
+                if selected.replace(ip).is_some() {
+                    return Err(ResidentStatelessBifFailure::Dispatch);
+                }
+            }
+        }
+        let ip = selected.ok_or(ResidentStatelessBifFailure::Dispatch)?;
+        Ok(module.location_at_ip(ip))
+    }
+
     pub(super) fn root_count(&self) -> usize {
         self.detach.as_ref().map_or(2, |detach| {
             detach
@@ -297,6 +382,11 @@ impl AtomicLoadCall {
                     .iter()
                     .map(|part| matches!(part, AtomicLoadPart::Binary { .. })),
             );
+            let location = self
+                .error_location
+                .as_ref()
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?
+                .clone();
             let plan =
                 PreparedTermBuildPlan::build(count, move |builder, roots| {
                     let first =
@@ -333,7 +423,23 @@ impl AtomicLoadCall {
                         })
                         .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                     )?;
-                    let result = builder.tuple(&[reason, module, function, args])?;
+                    let mut location_term = builder.nil()?;
+                    if let Some(location) = location {
+                        let line_key = builder.atom(Atom::known("line"))?;
+                        let line = builder.small(i64::from(location.line))?;
+                        let line = builder.tuple(&[line_key, line])?;
+                        location_term = builder.cons(line, location_term)?;
+                        let file_key = builder.atom(Atom::known("file"))?;
+                        let mut file = builder.nil()?;
+                        for character in location.file.chars().rev() {
+                            let character = builder.small(i64::from(u32::from(character)))?;
+                            file = builder.cons(character, file)?;
+                        }
+                        let file = builder.tuple(&[file_key, file])?;
+                        location_term = builder.cons(file, location_term)?;
+                    }
+                    let frame = builder.tuple(&[module, function, args, location_term])?;
+                    let result = builder.tuple(&[reason, frame])?;
                     builder.select_result(result)
                 })
                 .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;

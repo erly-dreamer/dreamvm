@@ -24616,6 +24616,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         service: CodeServiceHandle,
         caller: Pid,
         inputs: Option<selected_atomic_load::AtomicLoadInputs>,
+        code: Arc<ActivatedExecutionModule>,
     ) -> Result<(), InterpError> {
         let target = ResidentBifTarget::CodeAtomicLoad;
         if let Some(holder) = self.resident_stateless_bif.as_ref() {
@@ -24659,6 +24660,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             inputs,
             self.x_regs[0],
             self.nil_word,
+            code,
         )?;
         let mut arguments = Vec::new();
         arguments
@@ -24839,9 +24841,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let count = self.code_atomic_load_call_mut(target)?.inputs.parts.len();
         let work = count
             .saturating_add(2)
-            .saturating_mul(count.saturating_add(2));
+            .saturating_mul(count.saturating_add(2))
+            .saturating_add(self.code_atomic_load_call_mut(target)?.frame_scan_work());
         self.charge_resident_yielding_reductions(
             u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
+        );
+        let frame_work = self
+            .code_atomic_load_call_mut(target)?
+            .prepare_frame_location()?;
+        self.charge_resident_yielding_reductions(
+            u32::try_from(frame_work.div_ceil(32)).unwrap_or(u32::MAX),
         );
         self.code_atomic_load_call_mut(target)?.prepare_completion()
     }
@@ -52211,6 +52220,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let ctx = self.proc_ctx.as_deref()?;
             let service = ctx.code_service.clone()?;
             let caller = ctx.resident_ops.current_pid()?.clone();
+            let code_index = ctx.atom_table.intern("code").ok()?;
+            let code = ctx.module_table.as_ref()?.get(&code_index).cloned();
+            let Some(code) = code else {
+                let function = ctx.atom_table.intern("atomic_load").ok()?;
+                return Some(self.signal_autoload(
+                    "atomic-load-frame",
+                    code_index,
+                    function,
+                    1,
+                    true,
+                    is_tail,
+                ));
+            };
             let resident_site = if is_tail {
                 ResidentStatelessBifSite::CallExtOnly
             } else {
@@ -52239,6 +52261,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         service,
                         caller,
                         inputs,
+                        code,
                     )
                     .and_then(|()| self.finish_resident_stateless_bif_replay()),
             );
@@ -52602,6 +52625,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         let selected_delete = selected_delete_operation.is_some();
 
+        let selected_query_operation = match (module_name, func_name, arity) {
+            ("code", "all_available", 0) => Some(CodeServiceOperation::AllAvailable),
+            ("code", "is_loaded", 1) => {
+                let terms = self.proc_ctx.as_deref()?.term_context?;
+                let module = with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                    value.as_atom().map_err(|_| ())?.ok_or(())
+                })
+                .ok()?;
+                Some(CodeServiceOperation::IsLoaded(module))
+            }
+            _ => None,
+        };
+
         let selected_which_operation =
             if module_name == "code" && func_name == "which" && arity == 1 {
                 let terms = self.proc_ctx.as_deref()?.term_context?;
@@ -52665,6 +52701,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             selected_modified_modules_operation
         } else if selected_delete {
             selected_delete_operation
+        } else if selected_query_operation.is_some() {
+            selected_query_operation
         } else if selected_which {
             selected_which_operation
         } else if selected_where_is_file {

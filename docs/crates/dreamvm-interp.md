@@ -1018,6 +1018,14 @@ sequential `on_load`, cancellation, and the caller's proportional reduction
 charge. Invalid arguments remain on the synchronous compatibility dispatcher so
 their exact OTP exception class is decided in one place.
 
+Selected `code:atomic_load/1` retains its authored input while scanning and
+copying binary windows within the caller's reduction budget. Its invalid-input
+terminal carries the original arguments and a complete Erlang callee frame.
+The frame location comes from the exact activated `code` generation's
+`FuncInfo` or error-call instruction, including an empty location for stripped
+line metadata. Source metadata scanning and filename construction are charged
+before that work; no source file or line number is inferred from Rust code.
+
 Only `dreamvm_boot_driver:load_modules/1` issues a script-position-qualified
 boot load request. Other calls from that driver, including static socket
 initialization, use ordinary `ensure_loaded` requests and do not consume the
@@ -1984,3 +1992,9 @@ its trapping wall-time branch aborts with `bad u bif`. The ordinary external
 and dynamic call forms use the preloaded wrapper; a direct guard-opcode
 misroute remains a typed framework refusal rather than acquiring a second
 wall-time counter authority or inventing a destination continuation.
+
+Selected `code:is_loaded/1` and `code:all_available/0` queries enter the same
+serialized code-service owner as loading and filename publication. Invalid
+`is_loaded/1` arguments remain in the authored OTP guard path. Loaded filenames
+retain their owned graph through query result construction, including improper
+advisory lists and local identities.

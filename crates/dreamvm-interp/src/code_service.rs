@@ -657,6 +657,8 @@ pub enum CodeServiceOperation {
         /// Preserve the raw primitive's `undefined` and `badarg` terminals.
         raw: bool,
     },
+    /// `code:is_loaded/1`.
+    IsLoaded(Atom),
     /// `code:which/1`.
     Which(Atom),
     /// `code:where_is_file/1`.

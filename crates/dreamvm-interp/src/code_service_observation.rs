@@ -59,6 +59,8 @@ pub enum CodeServiceOperationKind {
     SetPath,
     /// `code:delete/1` or `erlang:delete_module/1`.
     Delete,
+    /// `code:is_loaded/1`.
+    IsLoaded,
     /// `code:which/1`.
     Which,
     /// `code:where_is_file/1`.
@@ -71,7 +73,7 @@ pub enum CodeServiceOperationKind {
 
 impl CodeServiceOperationKind {
     /// Number of closed operation classes.
-    pub const COUNT: usize = 25;
+    pub const COUNT: usize = 26;
 
     /// Every operation class in stable report order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -96,6 +98,7 @@ impl CodeServiceOperationKind {
         Self::DelPath,
         Self::SetPath,
         Self::Delete,
+        Self::IsLoaded,
         Self::Which,
         Self::WhereIsFile,
         Self::ReleaseInstallCheck,
@@ -127,6 +130,7 @@ impl CodeServiceOperationKind {
             Self::DelPath => "del_path",
             Self::SetPath => "set_path",
             Self::Delete => "delete",
+            Self::IsLoaded => "is_loaded",
             Self::Which => "which",
             Self::WhereIsFile => "where_is_file",
             Self::ReleaseInstallCheck => "release_install_check",
@@ -952,6 +956,7 @@ impl CodeServiceOperation {
             Self::DelPath(_) => CodeServiceOperationKind::DelPath,
             Self::SetPath(_) => CodeServiceOperationKind::SetPath,
             Self::Delete { .. } => CodeServiceOperationKind::Delete,
+            Self::IsLoaded(_) => CodeServiceOperationKind::IsLoaded,
             Self::Which(_) => CodeServiceOperationKind::Which,
             Self::WhereIsFile(_) => CodeServiceOperationKind::WhereIsFile,
             Self::ReleaseInstallCheck { .. } => CodeServiceOperationKind::ReleaseInstallCheck,
@@ -983,6 +988,7 @@ impl CodeServiceOperation {
             | Self::DelPath(_)
             | Self::SetPath(_)
             | Self::Delete { .. }
+            | Self::IsLoaded(_)
             | Self::Which(_)
             | Self::WhereIsFile(_)
             | Self::ReleaseInstallCheck { .. } => 0,
