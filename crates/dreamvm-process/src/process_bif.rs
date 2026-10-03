@@ -2684,6 +2684,13 @@ impl<'resident> ProcessBifContext<'resident> {
                 SelectedNativeOutcome::TrapFuture(_),
             ) => true,
             (
+                Some(SelectedProcessBifEffect::Introspection {
+                    request: SelectedIntrospectRequest::TraceInfo { .. },
+                    ..
+                }),
+                SelectedNativeOutcome::YieldingBifStart(_),
+            ) => true,
+            (
                 Some(SelectedProcessBifEffect::DistSpawnRequest(_)),
                 SelectedNativeOutcome::YieldingBifStart(_),
             ) => true,
