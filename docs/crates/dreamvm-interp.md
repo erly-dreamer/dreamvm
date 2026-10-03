@@ -2025,3 +2025,12 @@ refunded as speculative instruction work. Capture remains synchronous under
 the canonical module writer, and budget exhaustion preserves captured rows.
 The final generation-qualified registry commit admits map storage before
 mutation and never yields while holding its write lock.
+
+Selected `ets:delete_object/2` checks write access before validating the authored
+tuple and configured key position. The existing complete-root detach transaction
+retains one independently owned object. Its exact survivor comparison shares
+the version-qualified hash and ordered mutation protocol with select-delete.
+Ordered keys use arithmetic routing while the entire object compares exactly;
+all equal bag copies are removed. Missing or unequal objects return `true`
+without changing the table. Result preparation precedes publication, and stale
+versions requery without exposing a partial mutation.

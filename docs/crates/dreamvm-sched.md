@@ -3918,3 +3918,12 @@ commit observe liveness, so an earlier fatal exit produces the existing linked
 `noproc` result. OTP's `erl_proc_sig_queue.c`
 handles links in the ordered incoming loop and retires links in its exiting
 signal loop; staging does not grant a later link permission to pass that exit.
+
+Selected `ets:delete_object/2` checks write access before validating the authored
+tuple and configured key position. The existing complete-root detach transaction
+retains one independently owned object. Its exact survivor comparison shares
+the version-qualified hash and ordered mutation protocol with select-delete.
+Ordered keys use arithmetic routing while the entire object compares exactly;
+all equal bag copies are removed. Missing or unequal objects return `true`
+without changing the table. Result preparation precedes publication, and stale
+versions requery without exposing a partial mutation.

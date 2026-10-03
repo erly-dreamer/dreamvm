@@ -52,6 +52,36 @@ fn storage(rejection: dreamvm_term::ResidentEtsSetStoreRejection) -> ResidentEts
 }
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
+    pub(super) fn install_ets_delete_object_source(
+        &mut self,
+        request: &ResidentEtsRequest,
+        object: dreamvm_term::OwnedTerm,
+    ) -> Result<(), (ResidentEtsFailure, dreamvm_term::OwnedTerm)> {
+        if let Err(failure) = self.validate_ets_request(request) {
+            return Err((failure, object));
+        }
+        let holder = self.resident_ets.as_mut().expect("ETS holder");
+        let ResidentEtsStage::DeleteObjectDetach { table } = &holder.stage else {
+            return Err((ResidentEtsFailure::StaleRequest, object));
+        };
+        let mut matched = Vec::new();
+        if matched.try_reserve_exact(1).is_err() {
+            return Err((ResidentEtsFailure::Allocation, object));
+        }
+        matched.push(object);
+        holder.select_delete = Some(Publication {
+            table: Arc::clone(table),
+            matched,
+            next: 0,
+            total: 0,
+            key: None,
+            bucket: None,
+            phase: Phase::Query,
+        });
+        holder.stage = ResidentEtsStage::SelectDeleteDrive;
+        Ok(())
+    }
+
     pub(super) fn begin_ets_select_delete_publication(
         &mut self,
         request: &ResidentEtsRequest,

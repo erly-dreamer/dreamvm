@@ -3737,6 +3737,7 @@ pub enum ResidentEtsOperation {
     Member,
     Take,
     DeleteKey,
+    DeleteObject,
     Insert,
     InsertNew,
     FoldLeft,
@@ -3800,6 +3801,12 @@ impl core::fmt::Debug for ResidentEtsRequest {
 }
 
 enum ResidentEtsStage {
+    DeleteObjectValidate {
+        table: Arc<ResidentEtsTable>,
+    },
+    DeleteObjectDetach {
+        table: Arc<ResidentEtsTable>,
+    },
     ResolveTable,
     RawStart {
         table: Arc<ResidentEtsTable>,
@@ -4114,6 +4121,7 @@ pub enum ResidentEtsDetachSource {
     HeirData,
     InsertKey,
     InsertObject,
+    DeleteObject,
 }
 
 struct ResidentEtsHolder {
@@ -4207,6 +4215,10 @@ pub enum ResidentEtsAction {
     AdvanceMatchResultPlan,
     /// Project the configured tuple key into an inventoried holder slot.
     ProjectInsertKey,
+    /// Validate the authored tuple at the configured key position.
+    ValidateDeleteObject,
+    /// Detach the validated authored object for exact comparison.
+    DetachDeleteObject,
     /// Import one table-owned collision candidate for exact comparison.
     ImportCandidate,
     /// Import and build the final lookup result.
@@ -19291,6 +19303,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_ref().expect("validated holder");
         if matches!(holder.stage, ResidentEtsStage::SelectDeleteCount) {
+            if holder.operation == ResidentEtsOperation::DeleteObject {
+                return Self::ets_info_plan(&ResidentEtsInfoValue::Atom(
+                    erly_symbols::Atom::known("true"),
+                ));
+            }
             return Self::ets_info_plan(&ResidentEtsInfoValue::Unsigned(
                 self.ets_select_delete_pending_count()?,
             ));
@@ -19898,6 +19915,49 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    /// Return the authored object and configured key position after write access checks.
+    #[doc(hidden)]
+    pub fn ets_delete_object_projection(
+        &self,
+        request: &ResidentEtsRequest,
+    ) -> Result<(ProcessWord, usize), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        let ResidentEtsStage::DeleteObjectValidate { table } =
+            &self.resident_ets.as_ref().expect("ETS holder").stage
+        else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        Ok((
+            self.x_regs[1],
+            table
+                .keypos()
+                .checked_sub(1)
+                .ok_or(ResidentEtsFailure::Table)?,
+        ))
+    }
+
+    /// Admit detachment only after validating the complete authored tuple.
+    #[doc(hidden)]
+    pub fn finish_ets_delete_object_projection(
+        &mut self,
+        request: &ResidentEtsRequest,
+        valid: bool,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        let holder = self.resident_ets.as_mut().expect("ETS holder");
+        let ResidentEtsStage::DeleteObjectValidate { table } = &holder.stage else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        holder.stage = if valid {
+            ResidentEtsStage::DeleteObjectDetach {
+                table: Arc::clone(table),
+            }
+        } else {
+            ResidentEtsStage::Badarg
+        };
+        Ok(())
+    }
+
     /// Return the live source tuple and configured zero-based key field.
     #[doc(hidden)]
     pub fn ets_insert_key_projection(
@@ -20305,6 +20365,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             request.operation
         };
         match &holder.stage {
+            ResidentEtsStage::DeleteObjectValidate { .. } => {
+                Ok(ResidentEtsAction::ValidateDeleteObject)
+            }
+            ResidentEtsStage::DeleteObjectDetach { .. } => {
+                Ok(ResidentEtsAction::DetachDeleteObject)
+            }
             ResidentEtsStage::AllStart => Ok(ResidentEtsAction::BeginAll),
             ResidentEtsStage::AllBuild { next: 0, .. } => Ok(ResidentEtsAction::FinishAll),
             ResidentEtsStage::AllBuild { .. } => Ok(ResidentEtsAction::BuildAllItem),
@@ -20657,7 +20723,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsStage::SelectedHash { .. }
             | ResidentEtsStage::SelectedOrdered { .. }
             | ResidentEtsStage::Missing { .. }
-                if operation == ResidentEtsOperation::SelectDelete =>
+                if matches!(
+                    operation,
+                    ResidentEtsOperation::SelectDelete | ResidentEtsOperation::DeleteObject
+                ) =>
             {
                 self.install_ets_select_delete_bucket(request)?;
                 Ok(ResidentEtsAction::AdvanceSelectDelete)
@@ -21039,6 +21108,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsDetachSource::HeirData => self.ets_heir_data_source(request)?,
             ResidentEtsDetachSource::InsertKey => self.ets_insert_source_word(request, true)?,
             ResidentEtsDetachSource::InsertObject => self.ets_insert_source_word(request, false)?,
+            ResidentEtsDetachSource::DeleteObject => {
+                if !matches!(
+                    self.resident_ets.as_ref().map(|holder| &holder.stage),
+                    Some(ResidentEtsStage::DeleteObjectDetach { .. })
+                ) {
+                    return Err(ResidentEtsFailure::StaleRequest);
+                }
+                self.x_regs[1]
+            }
         };
         let detach = match heap_scope.start_owned_term_cohort_detach(lease, &[word]) {
             Ok(detach) => detach,
@@ -21106,6 +21184,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
             ResidentEtsDetachSource::InsertObject => {
                 self.install_ets_insert_source(request, false, owned)
+            }
+            ResidentEtsDetachSource::DeleteObject => {
+                self.install_ets_delete_object_source(request, owned)
             }
         };
         result.map_err(|(failure, owned)| {
@@ -58316,6 +58397,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("member", 2) => (ResidentEtsOperation::Member, "member"),
                 ("take", 2) => (ResidentEtsOperation::Take, "take"),
                 ("delete", 2) => (ResidentEtsOperation::DeleteKey, "delete"),
+                ("delete_object", 2) => (ResidentEtsOperation::DeleteObject, "delete_object"),
                 ("insert", 2) => (ResidentEtsOperation::Insert, "insert"),
                 ("insert_new", 2) => (ResidentEtsOperation::InsertNew, "insert_new"),
                 ("foldl", 3) => (ResidentEtsOperation::FoldLeft, "foldl"),
@@ -58766,6 +58848,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .as_mut()
                             .expect("an ETS holder was admitted")
                             .stage = ResidentEtsStage::FoldStart { table };
+                    } else if operation == ResidentEtsOperation::DeleteObject {
+                        self.process
+                            .resident_ets
+                            .as_mut()
+                            .expect("ETS holder")
+                            .stage = ResidentEtsStage::DeleteObjectValidate { table };
                     } else if inserting {
                         self.process
                             .resident_ets
@@ -59369,6 +59457,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     | ResidentEtsStage::Missing { .. }
                     | ResidentEtsStage::InsertNoop
                     | ResidentEtsStage::ProjectInsertKey { .. }
+                    | ResidentEtsStage::DeleteObjectValidate { .. }
+                    | ResidentEtsStage::DeleteObjectDetach { .. }
                     | ResidentEtsStage::MissingHashInsert { .. }
                     | ResidentEtsStage::MissingOrderedInsert { .. }
                     | ResidentEtsStage::InsertSources { .. }

@@ -135,3 +135,12 @@ process heap. Direct selected tests cover directory publication, immutable
 versions, heir transfer, binary-info traversal, and trace compilation. The
 real `.beam` ETS differentials exercise observable OTP behavior after the
 scheduler and interpreter are linked.
+
+Selected `ets:delete_object/2` checks write access before validating the authored
+tuple and configured key position. The existing complete-root detach transaction
+retains one independently owned object. Its exact survivor comparison shares
+the version-qualified hash and ordered mutation protocol with select-delete.
+Ordered keys use arithmetic routing while the entire object compares exactly;
+all equal bag copies are removed. Missing or unequal objects return `true`
+without changing the table. Result preparation precedes publication, and stale
+versions requery without exposing a partial mutation.

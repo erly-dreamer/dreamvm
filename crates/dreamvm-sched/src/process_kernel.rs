@@ -27335,13 +27335,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Ok(projection) => projection,
                     Err(failure) => return abort(task, request, failure),
                 };
+                task.interp.charge_reductions(1);
                 let mut key = heap_scope.nil();
                 let valid = match heap_scope.project_tuple_element_into(object, index, &mut key) {
                     Ok(valid) => valid,
                     Err(_) => return abort(task, request, Failure::Projection),
                 };
                 match task.interp.finish_ets_delete_object_projection(&request, valid) {
-                    Ok(()) => { task.interp.charge_reductions(1); RunningResidentMaterialization::Installed }
+                    Ok(()) => RunningResidentMaterialization::Installed
                     Err(failure) => abort(task, request, failure),
                 }
             }
