@@ -269,35 +269,6 @@ pub(crate) fn writable_initial_capacity_within_system_limit(capacity: usize) -> 
         .is_some_and(BinaryBuilder::bit_capacity_within_system_limit)
 }
 
-#[cfg(test)]
-mod writable_initial_capacity_tests {
-    use super::{
-        DEFAULT_WRITABLE_BYTES, OTP_SMALL_MAX, writable_initial_capacity,
-        writable_initial_capacity_within_system_limit,
-    };
-
-    #[test]
-    fn accepts_only_nonnegative_otp_i60_hints() {
-        assert_eq!(writable_initial_capacity(Some(0)), 0);
-        assert_eq!(
-            writable_initial_capacity(Some(OTP_SMALL_MAX)),
-            usize::try_from(OTP_SMALL_MAX).expect("OTP small max fits usize")
-        );
-        assert_eq!(writable_initial_capacity(Some(-1)), DEFAULT_WRITABLE_BYTES);
-        assert_eq!(
-            writable_initial_capacity(Some(OTP_SMALL_MAX + 1)),
-            DEFAULT_WRITABLE_BYTES
-        );
-        assert_eq!(writable_initial_capacity(None), DEFAULT_WRITABLE_BYTES);
-        assert!(writable_initial_capacity_within_system_limit(
-            DEFAULT_WRITABLE_BYTES
-        ));
-        assert!(!writable_initial_capacity_within_system_limit(
-            (1_usize << 45) + 1
-        ));
-    }
-}
-
 /// Charge a `bs_create_bin` for the bitstring payload it copied.
 ///
 /// Without this a process could copy an unbounded number of megabytes inside a
@@ -1612,5 +1583,34 @@ fn segment_type_atom(seg: &BsConstructSegment) -> &'static str {
         BsConstructSegment::Utf8 { .. } => "utf8",
         BsConstructSegment::Utf16 { .. } => "utf16",
         BsConstructSegment::Utf32 { .. } => "utf32",
+    }
+}
+
+#[cfg(test)]
+mod writable_initial_capacity_tests {
+    use super::{
+        DEFAULT_WRITABLE_BYTES, OTP_SMALL_MAX, writable_initial_capacity,
+        writable_initial_capacity_within_system_limit,
+    };
+
+    #[test]
+    fn accepts_only_nonnegative_otp_i60_hints() {
+        assert_eq!(writable_initial_capacity(Some(0)), 0);
+        assert_eq!(
+            writable_initial_capacity(Some(OTP_SMALL_MAX)),
+            usize::try_from(OTP_SMALL_MAX).expect("OTP small max fits usize")
+        );
+        assert_eq!(writable_initial_capacity(Some(-1)), DEFAULT_WRITABLE_BYTES);
+        assert_eq!(
+            writable_initial_capacity(Some(OTP_SMALL_MAX + 1)),
+            DEFAULT_WRITABLE_BYTES
+        );
+        assert_eq!(writable_initial_capacity(None), DEFAULT_WRITABLE_BYTES);
+        assert!(writable_initial_capacity_within_system_limit(
+            DEFAULT_WRITABLE_BYTES
+        ));
+        assert!(!writable_initial_capacity_within_system_limit(
+            (1_usize << 45) + 1
+        ));
     }
 }
