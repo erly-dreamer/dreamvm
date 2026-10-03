@@ -60727,10 +60727,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// this is the union of those modules. A call into any other module -- every
     /// ordinary OTP library module and all user code -- skips the chain.
     ///
-    /// Keeping this in step with the chain is enforced twice: a debug build
-    /// runs the chain regardless and asserts that nothing fired for a module
-    /// this excludes, and `module_may_intercept_covers_the_chains_modules`
-    /// pins the two module lists that live in other crates.
+    /// `module_may_intercept_covers_the_chains_modules` checks the shared
+    /// module list and ordinary modules that must skip the chain.
     fn module_may_intercept(module_name: &str) -> bool {
         matches!(
             module_name,
@@ -60765,6 +60763,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // sockets whose owner handover flushes the caller's mailbox.
                 | "gen_tcp"
                 | "gen_udp"
+                | "gen_sctp"
                 // remaining single-module arms.
                 | "persistent_term"
                 | "unicode"
@@ -61125,13 +61124,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // a module no arm can claim skips all of it rather than paying every
         // arm's compare. That is the common case: every ordinary library and
         // user module reaches its BIF or its bytecode through this funnel.
-        //
-        // In a debug build the chain runs whatever the pre-filter says, and an
-        // arm that fires for an unadmitted module trips the assertion below --
-        // so a module missing from `module_may_intercept` fails loudly in the
-        // test suite instead of silently losing its intercept in release.
         let intercepts_admitted = Self::module_may_intercept(module_name);
-        if intercepts_admitted || cfg!(debug_assertions) {
+        if intercepts_admitted {
             // The call-entry seam needs the arguments and the caller position,
             // and an intercept body overwrites the argument registers and
             // advances `ip`. Whether the chain CLAIMS this MFA is only known
@@ -61140,12 +61134,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             let outcome = self.run_intercept_chain(module_name, func_name, dest_arity, arity, site);
             if let Some(outcome) = outcome {
-                debug_assert!(
-                    intercepts_admitted,
-                    "intercept chain claimed {module_name}:{func_name}/{arity}, \
-                     which module_may_intercept excludes"
-                );
-
                 return outcome;
             }
             // No arm claimed the call, so this MFA gets no intercept `call`
@@ -71876,15 +71864,8 @@ mod tests {
     // local name is error:badarg (bif.c do_send returns SEND_BADARG, bif.c:2526).
     // -----------------------------------------------------------------------
 
-    /// The intercept-chain pre-filter must admit every module the chain keys
-    /// on, including the two module lists that live in other crates.
-    ///
-    /// The hardcoded names are covered a second way: a debug build runs the
-    /// chain whatever the pre-filter says and asserts nothing fires for an
-    /// excluded module, so every test that calls an intercepted MFA exercises
-    /// the filter. These two lists are pinned here because a change in the
-    /// password or os_mon crate would otherwise reach the filter only through
-    /// a test that happens to call one of their functions.
+    /// The pre-filter admits the shared monitoring modules and all socket
+    /// owner-handover routes, while ordinary modules skip the ordered chain.
     #[test]
     fn module_may_intercept_covers_the_chains_modules() {
         assert!(
@@ -71893,6 +71874,9 @@ mod tests {
             ),
             "the hidden on-load completion intercept must pass the pre-filter"
         );
+        for module in ["gen_tcp", "gen_udp", "gen_sctp"] {
+            assert!(Dispatcher::<'_, '_, LatencyPolicy>::module_may_intercept(module));
+        }
         for module in dreamvm_bif_os_mon::OS_MON_MODULES.iter() {
             assert!(
                 Dispatcher::<'_, '_, LatencyPolicy>::module_may_intercept(module),

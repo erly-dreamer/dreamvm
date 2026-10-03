@@ -312,6 +312,12 @@ the ordered routes and their exact registry generation, downcasts each
 immutable program to the selected ETS implementation, and drives its evaluator
 under the process reduction budget.
 
+The ordered intercept chain uses the same module prefilter in debug and
+release builds. Ordinary library calls skip its reject-only predicates;
+selected modules retain the existing intercept order. Debugger rerouting and
+call preflight remain ahead of that filter. Socket owner handover admits
+`gen_tcp`, `gen_udp`, and `gen_sctp`.
+
 Selected BEAM-frame return tracing retains every session's immutable call
 snapshot. Return admission precedes the frame pop, and the same counted trace
 source role detaches X0 once for all return-from destinations. The existing
