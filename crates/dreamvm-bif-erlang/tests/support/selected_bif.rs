@@ -271,13 +271,13 @@ pub fn dispatch(
     args: &[Term],
 ) -> (Resident, Dispatch) {
     let resident = RefCell::new(Resident::new(args));
-    let backend = Arguments(&resident);
     let brand = NativeCallBrand::new();
     let mut terminal = Terminal {
         pins: Vec::new(),
         pending: None,
     };
     let outcome = {
+        let backend = Arguments(&resident);
         let mut call = NativeCall::from_backend(&brand, &mut terminal);
         let arguments = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
         let bif = table
@@ -292,7 +292,6 @@ pub fn dispatch(
             other => panic!("unexpected selected terminal: {other:?}"),
         }
     };
-    drop(backend);
     let mut resident = resident.into_inner();
     let result = match outcome {
         Some(start) => {

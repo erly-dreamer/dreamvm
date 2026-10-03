@@ -60,13 +60,13 @@ fn big(decimal: &str) -> Term {
 }
 
 fn binary(bytes: &[u8]) -> Term {
-    Term::Binary(bytes.to_vec().into())
+    Term::Binary(bytes.to_vec())
 }
 
 /// Build a charlist (list of byte codepoints) from an ASCII `&str`.
 fn charlist(s: &str) -> Term {
     Term::List {
-        elements: s.bytes().map(|byte| Term::SmallInteger(byte)).collect(),
+        elements: s.bytes().map(Term::SmallInteger).collect(),
         tail: Box::new(Term::Nil),
     }
 }

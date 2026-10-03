@@ -15,10 +15,10 @@ fn atom(s: &str) -> Term {
     selected_bif::atom(s)
 }
 fn bin(s: &str) -> Term {
-    Term::Binary(s.as_bytes().to_vec().into())
+    Term::Binary(s.as_bytes().to_vec())
 }
 fn binb(b: &[u8]) -> Term {
-    Term::Binary(b.to_vec().into())
+    Term::Binary(b.to_vec())
 }
 fn int(n: i64) -> Term {
     dreamvm_test_harness::parse_term_notation(&n.to_string()).expect("fixture integer")

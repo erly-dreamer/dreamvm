@@ -15,38 +15,58 @@
 //! - `lib/kernel/src/os.erl` `perf_counter/0` stub and clock contract
 
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_term::{ReprOwned, Term};
+use erly_etf::Term;
+#[path = "support/selected_bif.rs"]
+mod selected_bif;
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn call_os(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
-    let bif_ref = table
-        .lookup("os", func, args.len() as u32)
-        .unwrap_or_else(|| panic!("os:{func}/{} not registered", args.len()));
-    table.dispatch(bif_ref, args).into_sync_result()
+fn call_os(
+    table: &BifTable,
+    func: &str,
+    args: &[Term],
+) -> Result<Term, dreamvm_bif_traits::ExceptionSpec> {
+    selected_bif::call(table, "os", func, args)
 }
 
-/// Flatten a proper charlist into a Rust String. Returns None if the term
-/// is not a proper charlist of non-negative integer codepoints.
-fn flatten_charlist(t: &Term) -> Option<String> {
-    let mut out = String::new();
-    let mut cur = t.clone();
-    loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => return Some(out),
-            ReprOwned::Cons(cell_h, cell_t) => {
-                let (head, tail) = (cell_h, cell_t);
-                let n = match head.into_repr_owned() {
-                    ReprOwned::Int(n) => n,
+fn flatten_charlist(term: &Term) -> Option<String> {
+    match term {
+        Term::Nil => Some(String::new()),
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements
+            .iter()
+            .map(|value| {
+                let code = match value {
+                    Term::SmallInteger(n) => u32::from(*n),
+                    Term::Integer(n) => u32::try_from(*n).ok()?,
                     _ => return None,
                 };
-                out.push(char::from_u32(n as u32)?);
-                cur = tail;
+                char::from_u32(code)
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+fn integer(term: &Term) -> i64 {
+    match term {
+        Term::SmallInteger(n) => i64::from(*n),
+        Term::Integer(n) => i64::from(*n),
+        Term::BigInt(big) => {
+            let magnitude = big
+                .digits
+                .iter()
+                .rev()
+                .fold(0_u64, |value, byte| (value << 8) | u64::from(*byte));
+            let value = i64::try_from(magnitude).expect("host counter fits i64");
+            if big.sign == erly_etf::Sign::Negative {
+                -value
+            } else {
+                value
             }
-            _ => return None,
         }
+        other => panic!("expected integer, got {other:?}"),
     }
 }
 
@@ -60,14 +80,14 @@ fn flatten_charlist(t: &Term) -> Option<String> {
 fn type_0_returns_unix_linux_on_linux() {
     let t = BifTable::new();
     let got = call_os(&t, "type", &[]).expect("type/0");
-    match got.into_repr_owned() {
-        ReprOwned::Tuple(elems) if elems.len() == 2 => {
-            let family = match elems[0].clone().into_repr_owned() {
-                ReprOwned::Atom(a) => a.atom().as_str().to_owned(),
+    match &got {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            let family = match &elems[0] {
+                Term::Atom(a) => a.as_str().to_owned(),
                 other => panic!("expected atom for family, got {other:?}"),
             };
-            let name = match elems[1].clone().into_repr_owned() {
-                ReprOwned::Atom(a) => a.atom().as_str().to_owned(),
+            let name = match &elems[1] {
+                Term::Atom(a) => a.as_str().to_owned(),
                 other => panic!("expected atom for name, got {other:?}"),
             };
             assert_eq!(family, "unix");
@@ -83,14 +103,14 @@ fn type_0_returns_unix_linux_on_linux() {
 fn type_0_returns_unix_darwin_on_macos() {
     let t = BifTable::new();
     let got = call_os(&t, "type", &[]).expect("type/0");
-    match got.into_repr_owned() {
-        ReprOwned::Tuple(elems) if elems.len() == 2 => {
-            let family = match elems[0].clone().into_repr_owned() {
-                ReprOwned::Atom(a) => a.atom().as_str().to_owned(),
+    match &got {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            let family = match &elems[0] {
+                Term::Atom(a) => a.as_str().to_owned(),
                 other => panic!("expected atom for family, got {other:?}"),
             };
-            let name = match elems[1].clone().into_repr_owned() {
-                ReprOwned::Atom(a) => a.atom().as_str().to_owned(),
+            let name = match &elems[1] {
+                Term::Atom(a) => a.as_str().to_owned(),
                 other => panic!("expected atom for name, got {other:?}"),
             };
             assert_eq!(family, "unix");
@@ -107,14 +127,14 @@ fn type_0_returns_unix_darwin_on_macos() {
 fn type_0_returns_unix_family_tuple_on_unix() {
     let t = BifTable::new();
     let got = call_os(&t, "type", &[]).expect("type/0");
-    match got.into_repr_owned() {
-        ReprOwned::Tuple(elems) if elems.len() == 2 => {
-            let family = match elems[0].clone().into_repr_owned() {
-                ReprOwned::Atom(a) => a.atom().as_str().to_owned(),
+    match &got {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            let family = match &elems[0] {
+                Term::Atom(a) => a.as_str().to_owned(),
                 other => panic!("expected atom for family, got {other:?}"),
             };
-            let name = match elems[1].clone().into_repr_owned() {
-                ReprOwned::Atom(a) => a.atom().as_str().to_owned(),
+            let name = match &elems[1] {
+                Term::Atom(a) => a.as_str().to_owned(),
                 other => panic!("expected atom for name, got {other:?}"),
             };
             // On all unix variants, family must be "unix".
@@ -181,18 +201,14 @@ fn getpid_0_matches_std_process_id() {
 fn version_0_is_a_non_negative_integer_triple() {
     let t = BifTable::new();
     let got = call_os(&t, "version", &[]).expect("os:version/0");
-    match got.into_repr_owned() {
-        ReprOwned::Tuple(elems) if elems.len() == 3 => {
+    match &got {
+        Term::Tuple(elems) if elems.len() == 3 => {
             for (idx, elem) in elems.iter().enumerate() {
-                match elem.clone().into_repr_owned() {
-                    ReprOwned::Int(n) => assert!(
-                        n >= 0,
-                        "os:version/0 component {idx} must be non-negative, got {n}"
-                    ),
-                    other => {
-                        panic!("os:version/0 component {idx} must be an integer, got {other:?}")
-                    }
-                }
+                let n = integer(elem);
+                assert!(
+                    n >= 0,
+                    "os:version/0 component {idx} must be non-negative, got {n}"
+                );
             }
         }
         other => panic!("os:version/0 must return a 3-tuple, got {other:?}"),
@@ -212,20 +228,11 @@ fn version_0_is_a_non_negative_integer_triple() {
 fn version_0_matches_proc_osrelease_parse_on_linux() {
     let t = BifTable::new();
     let got = call_os(&t, "version", &[]).expect("os:version/0");
-    let (major, minor, patch) = match got.into_repr_owned() {
-        ReprOwned::Tuple(elems) if elems.len() == 3 => {
-            let m = match elems[0].clone().into_repr_owned() {
-                ReprOwned::Int(n) => n,
-                o => panic!("{o:?}"),
-            };
-            let n = match elems[1].clone().into_repr_owned() {
-                ReprOwned::Int(n) => n,
-                o => panic!("{o:?}"),
-            };
-            let p = match elems[2].clone().into_repr_owned() {
-                ReprOwned::Int(n) => n,
-                o => panic!("{o:?}"),
-            };
+    let (major, minor, patch) = match &got {
+        Term::Tuple(elems) if elems.len() == 3 => {
+            let m = integer(&elems[0]);
+            let n = integer(&elems[1]);
+            let p = integer(&elems[2]);
             (m, n, p)
         }
         other => panic!("expected 3-tuple, got {other:?}"),
@@ -283,10 +290,8 @@ fn version_0_matches_proc_osrelease_parse_on_linux() {
 fn perf_counter_0_is_a_positive_integer() {
     let t = BifTable::new();
     let got = call_os(&t, "perf_counter", &[]).expect("os:perf_counter/0");
-    match got.into_repr_owned() {
-        ReprOwned::Int(n) => assert!(n > 0, "os:perf_counter/0 must be positive, got {n}"),
-        other => panic!("os:perf_counter/0 must return an integer, got {other:?}"),
-    }
+    let n = integer(&got);
+    assert!(n > 0, "os:perf_counter/0 must be positive, got {n}");
 }
 
 /// Two successive `os:perf_counter/0` calls return non-decreasing values
@@ -296,20 +301,8 @@ fn perf_counter_0_is_a_positive_integer() {
 #[test]
 fn perf_counter_0_is_monotonically_non_decreasing() {
     let t = BifTable::new();
-    let c1 = match call_os(&t, "perf_counter", &[])
-        .expect("first call")
-        .into_repr_owned()
-    {
-        ReprOwned::Int(n) => n,
-        other => panic!("expected integer, got {other:?}"),
-    };
-    let c2 = match call_os(&t, "perf_counter", &[])
-        .expect("second call")
-        .into_repr_owned()
-    {
-        ReprOwned::Int(n) => n,
-        other => panic!("expected integer, got {other:?}"),
-    };
+    let c1 = integer(&call_os(&t, "perf_counter", &[]).expect("first call"));
+    let c2 = integer(&call_os(&t, "perf_counter", &[]).expect("second call"));
     assert!(
         c2 >= c1,
         "os:perf_counter/0 must be non-decreasing: first={c1}, second={c2}"
