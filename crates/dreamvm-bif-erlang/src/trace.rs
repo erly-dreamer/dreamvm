@@ -775,11 +775,12 @@ pub fn publish_selected_call_pattern_options_if_generation(
     vm: &crate::vm_registries::VmRegistries,
     expected_generation: u64,
     session_id: u64,
-    key: MfaKey,
-    options: SelectedTraceCallPatternOptions,
+    selection: (MfaKey, SelectedTraceCallPatternOptions),
     functions: &[(Atom, Atom, u32)],
     publication: SelectedTracePatternPublication,
+    mut charge: impl FnMut(usize),
 ) -> Result<u64, SelectedTracePatternPublicationConflict> {
+    let (key, options) = selection;
     fn key_for(module: &str, function: &str, arity: u32) -> Option<MfaKey> {
         let mut m = String::new();
         let mut f = String::new();
@@ -795,9 +796,11 @@ pub fn publish_selected_call_pattern_options_if_generation(
     ) -> Option<&'patterns T> {
         covering.iter().find_map(|key| patterns.get(key))
     }
+    charge(functions.len().saturating_mul(core::mem::size_of::<(MfaKey, MfaKey, MfaKey, [MfaKey; 4])>()));
     let mut keys = Vec::new();
     let admitted = keys.try_reserve_exact(functions.len()).is_ok()
         && functions.iter().all(|(m, f, a)| {
+            charge(m.as_str().len().saturating_add(f.as_str().len()).saturating_mul(7).saturating_add(32));
             let (Some(count), Some(global), Some(local), Some(exact), Some(any_arity), Some(any_function), Some(any_module)) = (
                 key_for(m.as_str(), f.as_str(), *a),
                 key_for(m.as_str(), f.as_str(), *a),
@@ -817,6 +820,8 @@ pub fn publish_selected_call_pattern_options_if_generation(
         return Err(SelectedTracePatternPublicationConflict { publication, current_generation, missing_session, storage_refused: !admitted });
     }
     let registry = sessions.get_or_default_mut(session_id);
+    let registry_work = registry.patterns.len().saturating_add(registry.local_patterns.len()).saturating_add(registry.call_count_patterns.len()).saturating_mul(2);
+    charge(registry_work.saturating_add(functions.len().saturating_mul(16)));
     if registry.patterns.try_reserve(functions.len() + 1).is_err()
         || registry.local_patterns.try_reserve(functions.len() + 1).is_err()
         || registry.call_count_patterns.try_reserve(functions.len()).is_err()

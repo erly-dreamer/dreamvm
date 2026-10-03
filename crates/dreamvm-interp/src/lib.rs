@@ -16581,11 +16581,13 @@ fn decode_selected_trace_pattern_subject(
 fn decode_selected_trace_pattern_flags(
     context: &dreamvm_process::ProcessTermContext<'_>,
     word: ExecutionWord,
+    mut charge: impl FnMut(usize),
 ) -> Result<dreamvm_bif_erlang::trace::SelectedTraceCallPatternOptions, ()> {
     with_selected_resident_term(context, word, |flags| {
         let mut options = dreamvm_bif_erlang::trace::SelectedTraceCallPatternOptions::default();
         let mut invalid = false;
         let visit = flags.visit_list(usize::MAX, |item| {
+            charge(1);
             let RegionSetListItem::Element(value) = item else { invalid = true; return false; };
             if value.atom_name_is("local").unwrap_or(false) && !options.global { options.local = true; }
             else if value.atom_name_is("call_count").unwrap_or(false) && !options.global {
@@ -56487,6 +56489,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         vm: &dreamvm_bif_erlang::VmRegistries,
         plan: &SelectedTracePatternPlan,
         publication: dreamvm_bif_erlang::trace::SelectedTracePatternPublication,
+        mut charge: impl FnMut(usize),
     ) -> Result<u64, dreamvm_bif_erlang::trace::SelectedTracePatternPublicationConflict> {
         let session_id = plan
             .session_handle
@@ -56496,14 +56499,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             });
         match &plan.subject {
             SelectedTracePatternSubject::Call(call) => {
+                charge(call.key.module.len().saturating_add(call.key.function.len()));
                 dreamvm_bif_erlang::trace::publish_selected_call_pattern_options_if_generation(
                     vm,
                     plan.expected_vm_generation,
                     session_id,
-                    call.key.clone(),
-                    plan.options,
+                    (call.key.clone(), plan.options),
                     &plan.functions,
                     publication,
+                    charge,
                 )
             }
             SelectedTracePatternSubject::Message(class) => {
@@ -56559,7 +56563,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let mut options = if arity == 2 {
                 dreamvm_bif_erlang::trace::SelectedTraceCallPatternOptions::default()
             } else {
-                match decode_selected_trace_pattern_flags(terms, self.process.x_regs[offset + 2]) {
+                match decode_selected_trace_pattern_flags(terms, self.process.x_regs[offset + 2], |work| self.process.charge_reductions(u32::try_from(work).unwrap_or(u32::MAX))) {
                     Ok(options) => options,
                     Err(()) => return Err(self.selected_trace_pattern_badarg(module, arity)),
                 }
@@ -56589,7 +56593,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let expected_vm_generation = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
             let functions = match &subject {
                 SelectedTracePatternSubject::Call(call) => match ctx.resident_ops.export_lookup() {
-                    Some(exports) => exports.matching_trace_functions(call.module.as_ref(), call.function.as_ref(), call.arity, options.local || options.call_count.is_some()).map_err(|_| InterpError::SelectedTraceSemanticService { resume_ip: self.process.ip, allocation_retry: true })?,
+                    Some(exports) => exports.matching_trace_functions(call.module.as_ref(), call.function.as_ref(), call.arity, options.local || options.call_count.is_some(), &mut |work| self.process.charge_reductions(u32::try_from(work).unwrap_or(u32::MAX))).map_err(|_| InterpError::SelectedTraceSemanticService { resume_ip: self.process.ip, allocation_retry: true })?,
                     None => Vec::new(),
                 },
                 SelectedTracePatternSubject::Message(_) => Vec::new(),
@@ -56631,7 +56635,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         SelectedTracePatternSourceKind::Compile => unreachable!(),
                     };
                     if let Err(conflict) =
-                        Self::publish_selected_trace_pattern(vm, &plan, publication)
+                        Self::publish_selected_trace_pattern(vm, &plan, publication, |work| self.process.charge_reductions(u32::try_from(work).unwrap_or(u32::MAX)))
                     {
                         if conflict.missing_session {
                             return Err(self.selected_trace_pattern_session_error());
@@ -56764,9 +56768,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let current_generation = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
         let plan = &self.process.selected_trace_pattern_compile.as_ref().expect("ready trace plan").plan;
         if plan.expected_vm_generation != current_generation {
+            let fcalls = &mut self.process.fcalls;
             let functions = match &plan.subject {
                 SelectedTracePatternSubject::Call(call) => match ctx.resident_ops.export_lookup() {
-                    Some(exports) => exports.matching_trace_functions(call.module.as_ref(), call.function.as_ref(), call.arity, plan.options.local || plan.options.call_count.is_some()).map_err(|_| InterpError::SelectedTraceSemanticService { resume_ip: self.process.ip, allocation_retry: true })?,
+                    Some(exports) => exports.matching_trace_functions(call.module.as_ref(), call.function.as_ref(), call.arity, plan.options.local || plan.options.call_count.is_some(), &mut |work| *fcalls = fcalls.saturating_sub(i32::try_from(work).unwrap_or(i32::MAX))).map_err(|_| InterpError::SelectedTraceSemanticService { resume_ip: self.process.ip, allocation_retry: true })?,
                     None => Vec::new(),
                 },
                 SelectedTracePatternSubject::Message(_) => Vec::new(),
@@ -56790,7 +56795,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let publication = dreamvm_bif_erlang::trace::SelectedTracePatternPublication::Program(
             dreamvm_trace::registry::SelectedTraceMatchProgramRef::new(program),
         );
-        match Self::publish_selected_trace_pattern(vm, &holder.plan, publication) {
+        match Self::publish_selected_trace_pattern(vm, &holder.plan, publication, |work| self.process.charge_reductions(u32::try_from(work).unwrap_or(u32::MAX))) {
             Ok(_) => {
                 if let Some(barrier) = ctx.resident_ops.trace_code_barrier() {
                     barrier();

@@ -2708,3 +2708,10 @@ Canonical code publication retires concrete call-count states and values for
 the replaced module and advances the trace publication generation even when
 only profiling breakpoints are enabled. Retained trace plans therefore rederive
 matched functions after a code snapshot changes.
+
+Selected trace preparation debits visited flag cells, canonical function
+snapshot extents, concrete key storage, and final registry scans against the
+running slot before performing that work. Publication still holds one trace
+write lock through its generation-qualified commit; it never yields while
+locked. Retaining budget-limited preparation across service turns remains
+unfinished.

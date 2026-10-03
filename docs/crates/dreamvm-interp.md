@@ -2005,3 +2005,10 @@ serialized code-service owner as loading and filename publication. Invalid
 `is_loaded/1` arguments remain in the authored OTP guard path. Loaded filenames
 retain their owned graph through query result construction, including improper
 advisory lists and local identities.
+
+Selected trace preparation debits visited flag cells, canonical function
+snapshot extents, concrete key storage, and final registry scans against the
+running slot before performing that work. Publication still holds one trace
+write lock through its generation-qualified commit; it never yields while
+locked. Retaining budget-limited preparation across service turns remains
+unfinished.

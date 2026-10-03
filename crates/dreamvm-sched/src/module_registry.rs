@@ -206,6 +206,7 @@ impl ExportLookup for ModuleRegistryExportLookup {
         function: Option<&Atom>,
         arity: Option<u32>,
         include_locals: bool,
+        charge: &mut dyn FnMut(usize),
     ) -> Result<Vec<(Atom, Atom, u32)>, dreamvm_bif_traits::TraceFunctionSnapshotRejection> {
         // The canonical code publisher prunes trace state while holding this
         // writer, then swaps its callable snapshot before releasing it.
@@ -217,6 +218,7 @@ impl ExportLookup for ModuleRegistryExportLookup {
                 && function.is_none_or(|wanted| *f == *wanted)
                 && arity.is_none_or(|wanted| *a == wanted)
         };
+        charge(entries.len().saturating_mul(2usize.saturating_add(core::mem::size_of::<ExportEntry>()))));
         let count = entries.iter().filter(matches).count();
         let mut result = Vec::new();
         result.try_reserve_exact(count).map_err(|_| dreamvm_bif_traits::TraceFunctionSnapshotRejection::Allocation)?;

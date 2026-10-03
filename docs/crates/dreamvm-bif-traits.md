@@ -147,3 +147,10 @@ function identities for a trace operation. It reads the same callable snapshot
 as dispatch and export membership; it neither installs breakpoints nor retains
 a second registry. The runtime caller validates its publication generation
 around that snapshot and handles allocation refusal before trace mutation.
+
+Selected trace preparation debits visited flag cells, canonical function
+snapshot extents, concrete key storage, and final registry scans against the
+running slot before performing that work. Publication still holds one trace
+write lock through its generation-qualified commit; it never yields while
+locked. Retaining budget-limited preparation across service turns remains
+unfinished.

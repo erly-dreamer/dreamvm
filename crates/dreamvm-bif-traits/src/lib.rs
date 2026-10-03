@@ -169,7 +169,8 @@ pub trait ExportLookup: Send + Sync {
     /// breakpoint operations include non-exported functions. A caller must
     /// validate its trace publication generation around this snapshot before
     /// publishing; this method does not install breakpoints or retain a reader.
-    /// Empty registries return an empty snapshot.
+    /// Empty registries return an empty snapshot. The callback debits the
+    /// selected running slot before snapshot traversal and result admission.
     ///
     /// # Errors
     ///
@@ -180,6 +181,7 @@ pub trait ExportLookup: Send + Sync {
         _function: Option<&Atom>,
         _arity: Option<u32>,
         _include_locals: bool,
+        _charge: &mut dyn FnMut(usize),
     ) -> Result<Vec<(Atom, Atom, u32)>, TraceFunctionSnapshotRejection> {
         Ok(Vec::new())
     }
