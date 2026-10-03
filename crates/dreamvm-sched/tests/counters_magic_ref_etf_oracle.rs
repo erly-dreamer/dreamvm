@@ -21,7 +21,7 @@ use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, 
 
 use dreamvm_code_server::ActivatedExecutionModule;
 
-use dreamvm_error::BifVisibility;
+use dreamvm_bif_traits::BifVisibility;
 use dreamvm_ir::{DreamModule, Instruction, lower};
 
 use dreamvm_process::ProcessStatus;
@@ -102,7 +102,7 @@ fn fixture_bif_table() -> BifTable {
                 arity,
                 cost_model: BifCostModel::Constant(1),
                 func: unexpected_fixture_bif,
-                cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+                cost_metadata: dreamvm_bif_traits::BifCostMetadata::legacy(),
                 capability: None,
                 visibility: BifVisibility::Public,
                 native_impl: env!("CARGO_PKG_NAME"),
@@ -154,7 +154,8 @@ fn assert_external_call_shape(
                     .atom(dest.function)
                     .is_some_and(|atom| atom.as_str() == target)
                 && dest.arity == arity
-                && { { dest.bif_ref().is_some() && dest.process_bif_index().is_none() } }
+                && dest.bif_ref().is_some()
+                && dest.process_bif_index().is_none()
         })
         .count();
     assert_eq!(
