@@ -1276,6 +1276,7 @@ fn module_status(record: Option<&StatusRecord>, path: &CodePath) -> &'static str
         }
         Some(LoadedFilename::Atom(_)) => "loaded",
         Some(LoadedFilename::IntegerList(items)) if items.is_empty() => "loaded",
+        Some(LoadedFilename::Term(value)) if value.is_portable_nil() => "loaded",
         Some(LoadedFilename::Path(source)) if source.as_os_str().is_empty() => "loaded",
         Some(
             LoadedFilename::Path(_) | LoadedFilename::IntegerList(_) | LoadedFilename::Term(_),

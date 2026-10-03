@@ -4303,6 +4303,17 @@ impl OwnedTerm {
         }
     }
 
+    /// Whether this owned value is the canonical empty-list immediate.
+    ///
+    /// This observation does not project or traverse a compound Fragment.
+    #[must_use]
+    pub fn is_portable_nil(&self) -> bool {
+        match &self.storage {
+            OwnedTermStorage::Inline(value) => value.is_nil(),
+            OwnedTermStorage::FragmentRoot(_) => false,
+        }
+    }
+
     /// Borrow the canonical identity of a portable atom.
     ///
     /// Compound values and the other portable immediate families return
