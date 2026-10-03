@@ -3815,8 +3815,9 @@ entry folds and pauses the outer sample, then resumes it after the inner
 suffix settles on return or unwind. The same sampled boundary partitions
 the intervals without charging nested work to both VMs.
 
-An abnormal incoming port exit retains its terminal purpose through owner-exit
-preparation and cleanup retries. A selected BEAM terminal keeps its Task and
+An abnormal incoming port exit selects its terminal purpose before any new
+owner-exit park and retains it through preparation and cleanup retries. A
+previously selected terminal keeps its original purpose. A selected BEAM terminal keeps its Task and
 root authority until physical close. Once the exact exit reason is detached,
 that purpose seeds the existing completion carrier only if none is present.
 The scheduler publishes its exit-class result after cleanup and close, with

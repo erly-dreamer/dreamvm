@@ -20461,8 +20461,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if self_signal_drain {
             self.context.residents.request_self_signal_drain();
         }
-        #[cfg(feature = "test-observability")]
-        eprintln!("selected send finish: selfdrain={self_signal_drain} action={}", self.has_current_resident_action());
         if containment.terminal.holder_drop_panic.is_some() {
             let completion = crate::run_loop::PendingActiveBeamCompletion::new(
                 self.process().pid.clone(),
@@ -20493,11 +20491,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ActiveSelectedStagingDrain::Drained {
                 preclose_panic: None,
             } => {
-                #[cfg(feature = "test-observability")]
-                if self_signal_drain {
-                    let process = self.process();
-                    eprintln!("selected signal staged: pid={:?} pending={} fold={} fatal={} trap={}", process.pid, process.pending_signal_len(), process.resident_signal_fold_request().is_some(), process.has_pending_fatal_exit(), process.flags.trap_exit);
-                }
                 drop(containment);
                 RunningResidentSendSettlement::Installed(
                     if self_signal_drain {
@@ -20572,8 +20565,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         use dreamvm_interp::SelectedSendFailure as Failure;
 
-        #[cfg(feature = "test-observability")]
-        eprintln!("selected port send: caller={:?} port={port:?} operation={operation:?}", self.process().pid);
         let owner = match port_table.owner_snapshot(&port) {
             Ok(owner) => owner,
             Err(dreamvm_port::PortIdentityError::Storage) => {
@@ -20653,8 +20644,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dreamvm_port::ResidentPortBang::BadSignal => None,
         };
         if connected.is_none_or(|connected| connected != &owner) {
-            #[cfg(feature = "test-observability")]
-            eprintln!("selected port badsig: caller={:?} owner={owner:?}", self.process().pid);
             let badsig = OwnedTerm::portable_atom(erly_symbols::Atom::known("badsig"));
             let caller = self.process().pid.clone();
             let delivery = match self.context.state.prepare_resident_port_exit(
@@ -20721,14 +20710,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     delivery,
                 ) {
                     Ok(commit) if commit.must_drain_self() => {
-                        #[cfg(feature = "test-observability")]
-                        eprintln!("selected port badsig: published self drain");
                         self.context.residents.request_self_signal_drain();
                     }
-                    Ok(commit) => {
-                        #[cfg(feature = "test-observability")]
-                        eprintln!("selected port badsig: published={} nonself", commit.published());
-                    }
+                    Ok(_) => {}
                     Err(incident) => retain_first_panic(
                         Err(incident),
                         &mut containment.terminal.holder_drop_panic,
@@ -20793,8 +20777,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     match self.prepare_running_process_bif_postpublication_containment() {
                         Ok(containment) => containment,
                         Err(_) => {
-                            #[cfg(feature = "test-observability")]
-                            eprintln!("selected port command refusal: containment");
                             drop((data, ordinary, seq_trace, return_message));
                             let failure = task
                                 .interp
@@ -20841,9 +20823,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         );
                     }
                     Ok(None) => {}
-                    Err(error) => {
-                        #[cfg(feature = "test-observability")]
-                        eprintln!("selected port command refusal: ram preparation {error:?}");
+                    Err(_) => {
                         drop((data, ordinary, seq_trace, return_message));
                         let failure = task
                             .interp
@@ -20989,9 +20969,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             crate::task::PendingResidentSendOutcome::BeamYield,
                         )
                     }
-                    Err(error) => {
-                        #[cfg(feature = "test-observability")]
-                        eprintln!("selected port command refusal: command preparation {error:?}");
+                    Err(_) => {
                         drop((ordinary, seq_trace, return_message));
                         let failure = task
                             .interp
@@ -52834,6 +52812,20 @@ impl ProcessKernel {
         preclose_panic: Option<crate::host_attachment::HostPanic>,
         pending_work_overflow: Option<PendingWorkOverflowReason>,
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
+        self.select_resident_exit_with_terminal_purpose(
+            pid, reason, mode, preclose_panic, pending_work_overflow, false,
+        )
+    }
+
+    fn select_resident_exit_with_terminal_purpose(
+        &mut self,
+        pid: &DreamPid,
+        reason: ExitReason,
+        mode: ResidentExitMode<'_>,
+        preclose_panic: Option<crate::host_attachment::HostPanic>,
+        pending_work_overflow: Option<PendingWorkOverflowReason>,
+        port_signal_terminal: bool,
+    ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
         let mut preclose_panic = preclose_panic;
         let Self {
             state: _,
@@ -52919,6 +52911,12 @@ impl ProcessKernel {
             }
         };
 
+        #[cfg(feature = "beam")]
+        {
+            prepared.port_signal_terminal = port_signal_terminal;
+        }
+        #[cfg(not(feature = "beam"))]
+        let _ = port_signal_terminal;
         if prepared.holder_drop_panic.is_none() {
             prepared.holder_drop_panic = preclose_panic;
         }
@@ -54861,10 +54859,6 @@ impl ProcessKernel {
                     }
                 }
                 ClaimedSelectedOwnerExitAdvance::Rejected(disposition) => {
-                    #[cfg(feature = "test-observability")]
-                    eprintln!(
-                        "selected owner exit rejection: pid={due_pid:?} disposition={disposition:?}"
-                    );
                     let attempt = match claim
                         .work
                         .as_ref()
@@ -55627,31 +55621,15 @@ impl ProcessKernel {
 
     fn exit_process_from_port_signal(&mut self, pid: &DreamPid, reason: ExitReason) {
         match self
-            .select_resident_exit(pid, reason)
+            .select_resident_exit_with_terminal_purpose(
+                pid, reason, ResidentExitMode::Ordinary, None, None, true,
+            )
             .expect("a port signal terminal retains exact owner authority")
         {
-            ResidentTerminalStart::Ready(mut selected) => {
-                #[cfg(feature = "beam")]
-                {
-                    selected.prepared.port_signal_terminal = true;
-                }
+            ResidentTerminalStart::Ready(selected) => {
                 self.finish_selected_resident_terminal(selected);
             }
-            ResidentTerminalStart::Prepared(mut prepared) => {
-                #[cfg(feature = "beam")]
-                {
-                    prepared.prepared.port_signal_terminal = true;
-                    if self.resident_execution_kind(pid) == Some(ResidentExecutionKind::Beam)
-                        && prepared.prepared.active_completion.is_none()
-                    {
-                        prepared.prepared.active_completion = Some(
-                            crate::run_loop::PendingActiveBeamCompletion::port_signal_exit(
-                                prepared.pid().clone(),
-                                prepared.reason().clone(),
-                            ),
-                        );
-                    }
-                }
+            ResidentTerminalStart::Prepared(prepared) => {
                 self.finish_prepared_selected_resident_terminal(prepared);
             }
             ResidentTerminalStart::Missing | ResidentTerminalStart::Deferred => {}
@@ -62644,8 +62622,6 @@ impl ProcessKernel {
                 }
             }
             ResidentSignalFoldSnapshot::PortExit { reason, .. } => {
-                #[cfg(feature = "test-observability")]
-                eprintln!("selected port exit fold: pid={resident_pid:?} reason={reason:?}");
                 let trapping = self
                     .with_resident(pid, |process| process.flags.trap_exit)
                     .unwrap_or(false);
@@ -62679,13 +62655,6 @@ impl ProcessKernel {
                         return SelectedSignalFoldService::Retry;
                     };
                     self.exit_process_from_port_signal(resident_pid, reason);
-                    #[cfg(feature = "test-observability")]
-                    eprintln!(
-                        "selected port exit terminal: pid={resident_pid:?} alive={} ownerexit={} status={:?}",
-                        self.resident_is_alive(resident_pid),
-                        self.resident_has_pending_owner_exit(resident_pid),
-                        self.with_resident(pid, |process| process.status.clone())
-                    );
                     SelectedSignalFoldService::Exited
                 }
             }

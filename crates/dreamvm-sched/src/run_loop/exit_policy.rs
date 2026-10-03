@@ -688,8 +688,6 @@ impl Scheduler {
         }
         let mut prepared = self.gate_selected_physical_close(prepared)?;
         let completion = prepared.take_active_completion();
-        #[cfg(feature = "test-observability")]
-        let completion_present = completion.is_some();
         let mut external_reason =
             (node_down || completion.is_some()).then(|| prepared.take_reason());
         let node_reason = node_down.then(|| {
@@ -724,12 +722,6 @@ impl Scheduler {
             self.kernel
                 .finish_prepared_selected_resident_terminal(prepared);
         }));
-        #[cfg(feature = "test-observability")]
-        eprintln!(
-            "selected physical close: pid={pid:?} completion={} resident={}",
-            completion_present,
-            self.kernel.resident_pid(&pid).is_some()
-        );
         if self.io.pending_node_termination.is_none() {
             self.io.pending_node_termination = node_reason;
         }
@@ -920,10 +912,6 @@ impl Scheduler {
     ) -> Option<(Option<RunResult>, super::PostBeamSlotEffect)> {
         let now = dreamvm_timer::now_ms();
         let candidates = self.kernel.pending_owner_exit_retry_len();
-        #[cfg(feature = "test-observability")]
-        if candidates != 0 {
-            eprintln!("selected owner exit due: candidates={candidates} now={now}");
-        }
         let mut active_completion = None;
         for _ in 0..candidates {
             let Some((pid, generation, entry_published, cleanup_complete)) =
@@ -931,10 +919,6 @@ impl Scheduler {
             else {
                 break;
             };
-            #[cfg(feature = "test-observability")]
-            eprintln!(
-                "selected owner exit entry: pid={pid:?} published={entry_published} cleanup={cleanup_complete}"
-            );
             // A cleanup-complete close is only retrying its final edge. It
             // does not enter another exiting execution slice.
             if !cleanup_complete {
@@ -984,16 +968,6 @@ impl Scheduler {
             let Some(work) = self.kernel.drive_due_pending_owner_exit(now) else {
                 break;
             };
-            #[cfg(feature = "test-observability")]
-            eprintln!(
-                "selected owner exit advance: pid={pid:?} outcome={}",
-                match &work {
-                    crate::process_kernel::PendingSelectedOwnerExitDrive::Prepared(_) => "Prepared",
-                    crate::process_kernel::PendingSelectedOwnerExitDrive::Contained(_) => "Contained",
-                    crate::process_kernel::PendingSelectedOwnerExitDrive::Deferred => "Deferred",
-                    crate::process_kernel::PendingSelectedOwnerExitDrive::Reparked => "Reparked",
-                }
-            );
             match work {
                 crate::process_kernel::PendingSelectedOwnerExitDrive::Prepared(prepared) => {
                     active_completion = self.finish_prepared_selected_process_immediately(prepared);

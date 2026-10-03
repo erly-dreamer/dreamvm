@@ -4143,10 +4143,6 @@ impl Scheduler {
             {
                 let terminal_signal_pending = {
                     let process = active_kernel.process();
-                    #[cfg(feature = "test-observability")]
-                    if process.pending_signal_len() != 0 || process.resident_signal_fold_request().is_some() {
-                        eprintln!("selected signal entry: pid={:?} pending={} fold={} fatal={} trap={}", process.pid, process.pending_signal_len(), process.resident_signal_fold_request().is_some(), process.has_pending_fatal_exit(), process.flags.trap_exit);
-                    }
                     process.has_high_priority_signal()
                         || process.has_pending_fatal_exit()
                 };

@@ -45372,23 +45372,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Some(PendingLoadBinaryPurge::Initial(_))
                 ));
 
-        #[cfg(feature = "test-observability")]
-        if self
-            .proc_ctx
-            .as_ref()
-            .and_then(|context| context.running_slot)
-            .is_some_and(|slot| slot.drain_high_priority_signals_before_dispatch)
-        {
-            let pending = self.proc_ctx.as_ref().is_some_and(|context| {
-                context
-                    .resident_ops
-                    .exact_current_has_pending_signal(&self.process.pid)
-            });
-            eprintln!(
-                "selected signal dispatch: pid={:?} deferred={} qualified_pending={}",
-                self.process.pid, defer_load_binary_hard_signals, pending
-            );
-        }
 
         if !defer_load_binary_hard_signals
             && self
