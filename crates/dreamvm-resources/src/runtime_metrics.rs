@@ -181,12 +181,45 @@ pub struct DirtyWorkCounts {
     pub executing: u64,
 }
 
+#[derive(Debug, Default)]
+struct DirtyWorkOwner {
+    counts: [DirtyWorkCounts; 2],
+    seats: [Vec<DirtySeat>; 2],
+    cpu_online: usize,
+    initialized: bool,
+    wall_enabled: bool,
+    wall_epoch: Option<Instant>,
+}
+
+#[derive(Debug, Default)]
+struct DirtySeat {
+    occupied: bool,
+    running: Option<Instant>,
+    active_ns: u64,
+}
+
+impl DirtySeat {
+    fn settle(&mut self, now: Instant, enabled: bool) {
+        if let Some(start) = self.running {
+            if enabled {
+                self.active_ns = self.active_ns.saturating_add(
+                    u64::try_from(now.saturating_duration_since(start).as_nanos())
+                        .unwrap_or(u64::MAX),
+                );
+            }
+            self.running = Some(now);
+        }
+    }
+}
+
 /// One exact dirty-call admission, retired on refusal, completion, or unwind.
 #[doc(hidden)]
 pub struct DirtyWorkScope {
     metrics: Arc<RuntimeMetrics>,
     index: usize,
     executing: bool,
+    seat: Option<usize>,
+    admission: Option<crate::blocking_pool::BlockingAdmission>,
 }
 
 impl DirtyWorkScope {
@@ -202,7 +235,17 @@ impl DirtyWorkScope {
             .dirty_work
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let count = &mut counts[self.index];
+        let seat = self
+            .seat
+            .expect("a dirty callback owns an execution seat before submission");
+        let now = Instant::now();
+        assert!(
+            counts.seats[self.index][seat].occupied
+                && counts.seats[self.index][seat].running.is_none(),
+            "one reserved dirty seat starts one callback"
+        );
+        counts.seats[self.index][seat].running = Some(now);
+        let count = &mut counts.counts[self.index];
         let queued = count
             .queued
             .checked_sub(1)
@@ -215,6 +258,83 @@ impl DirtyWorkScope {
         count.executing = executing;
         self.executing = true;
     }
+    /// Bind the existing bounded submission credit before waiting for a seat.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this admission already carries a submission credit.
+    pub fn with_admission(mut self, admission: crate::blocking_pool::BlockingAdmission) -> Self {
+        assert!(
+            self.admission.is_none(),
+            "one dirty call has one bounded submission credit"
+        );
+        self.admission = Some(admission);
+        self
+    }
+
+    /// Transfer the exact pre-wait submission credit to the blocking backend.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this call did not reserve its backend credit.
+    pub fn take_admission(&mut self) -> crate::blocking_pool::BlockingAdmission {
+        self.admission
+            .take()
+            .expect("an admitted dirty call retains its backend credit")
+    }
+
+    /// Claim one idle online seat without parking a physical worker.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the VM has not prepared its fixed execution seats.
+    pub fn try_acquire_seat(&mut self) -> bool {
+        if self.seat.is_some() {
+            return true;
+        }
+        let mut owner = self
+            .metrics
+            .dirty_work
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(
+            owner.initialized,
+            "dirty seats are admitted before callback publication"
+        );
+        let limit = if self.index == 0 {
+            owner.cpu_online
+        } else {
+            owner.seats[1].len()
+        };
+        if let Some(index) = owner.seats[self.index]
+            .iter()
+            .take(limit)
+            .position(|seat| !seat.occupied)
+        {
+            owner.seats[self.index][index].occupied = true;
+            self.seat = Some(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Await a logical seat while retaining bounded credit and no resident words.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the VM has not prepared its fixed execution seats.
+    pub async fn acquire_seat(&mut self) {
+        loop {
+            let notified = Arc::clone(&self.metrics.dirty_notify).notified_owned();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.try_acquire_seat() {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
 impl Drop for DirtyWorkScope {
@@ -224,7 +344,14 @@ impl Drop for DirtyWorkScope {
             .dirty_work
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let count = &mut counts[self.index];
+        if let Some(index) = self.seat {
+            let enabled = counts.wall_enabled;
+            let seat = &mut counts.seats[self.index][index];
+            seat.settle(Instant::now(), enabled);
+            seat.running = None;
+            seat.occupied = false;
+        }
+        let count = &mut counts.counts[self.index];
         let occupied = if self.executing {
             &mut count.executing
         } else {
@@ -233,6 +360,8 @@ impl Drop for DirtyWorkScope {
         *occupied = occupied
             .checked_sub(1)
             .expect("one exact dirty admission retires once");
+        drop(counts);
+        self.metrics.dirty_notify.notify_waiters();
     }
 }
 
@@ -245,7 +374,8 @@ pub struct RuntimeMetrics {
     user_cpu_available: AtomicBool,
     context_switches: AtomicU64,
     last: Mutex<LastCalls>,
-    dirty_work: Mutex<[DirtyWorkCounts; 2]>,
+    dirty_work: Mutex<DirtyWorkOwner>,
+    dirty_notify: Arc<tokio::sync::Notify>,
 }
 
 impl RuntimeMetrics {
@@ -258,7 +388,8 @@ impl RuntimeMetrics {
             user_cpu_available: AtomicBool::new(true),
             context_switches: AtomicU64::new(0),
             last: Mutex::new(LastCalls::default()),
-            dirty_work: Mutex::new([DirtyWorkCounts::default(); 2]),
+            dirty_work: Mutex::new(DirtyWorkOwner::default()),
+            dirty_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -276,7 +407,7 @@ impl RuntimeMetrics {
             .dirty_work
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        counts[index].queued = counts[index]
+        counts.counts[index].queued = counts.counts[index]
             .queued
             .checked_add(1)
             .expect("dirty queue count overflow");
@@ -284,15 +415,146 @@ impl RuntimeMetrics {
             metrics: Arc::clone(self),
             index,
             executing: false,
+            seat: None,
+            admission: None,
         }
     }
 
     /// Read CPU and IO queue and execution counts from their sole VM owner.
     pub fn dirty_work_snapshot(&self) -> [DirtyWorkCounts; 2] {
-        *self
-            .dirty_work
+        self.dirty_work
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .counts
+    }
+
+    /// Prepare fixed per-kind logical execution seats before native admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns allocation failure without publishing a partial seat set.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a configured VM changes its fixed dirty seat composition.
+    pub fn prepare_dirty_seats(
+        &self,
+        cpu: usize,
+        cpu_online: usize,
+        io: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        let mut owner = self.dirty_work.lock().unwrap_or_else(|e| e.into_inner());
+        if owner.initialized {
+            assert_eq!(
+                (owner.seats[0].len(), owner.seats[1].len()),
+                (cpu, io),
+                "fixed VM dirty execution identities cannot change after admission"
+            );
+            return Ok(());
+        }
+        let mut cpu_seats = Vec::new();
+        let mut io_seats = Vec::new();
+        cpu_seats.try_reserve_exact(cpu)?;
+        io_seats.try_reserve_exact(io)?;
+        cpu_seats.resize_with(cpu, DirtySeat::default);
+        io_seats.resize_with(io, DirtySeat::default);
+        owner.seats = [cpu_seats, io_seats];
+        owner.cpu_online = cpu_online;
+        owner.initialized = true;
+        Ok(())
+    }
+
+    /// Gate future CPU admissions without interrupting already executing calls.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the online count exceeds initialized CPU seats.
+    pub fn set_dirty_cpu_online(&self, online: usize) {
+        let mut owner = self.dirty_work.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !owner.initialized || online <= owner.seats[0].len(),
+            "valid dirty online count"
+        );
+        owner.cpu_online = online;
+        drop(owner);
+        self.dirty_notify.notify_waiters();
+    }
+
+    /// Settle normal and dirty owners under one locked transition instant.
+    ///
+    /// The caller holds its normal-home owner before entering this boundary.
+    /// The callback must not reenter the dirty owner.
+    pub fn set_dirty_wall_time(&self, enable: bool, settle_normal: impl FnOnce(Instant)) {
+        let mut owner = self.dirty_work.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        settle_normal(now);
+        let previous = owner.wall_enabled;
+        if previous == enable {
+            return;
+        }
+        for seats in &mut owner.seats {
+            for seat in seats {
+                seat.settle(now, previous);
+                if enable {
+                    seat.active_ns = 0;
+                }
+            }
+        }
+        if enable {
+            owner.wall_epoch = Some(now);
+        }
+        owner.wall_enabled = enable;
+    }
+
+    /// Gather normal and dirty rows under one locked snapshot instant.
+    ///
+    /// The caller holds its normal-home owner. The normal-row callback must
+    /// not reenter this dirty owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns allocation failure without partial row publication.
+    ///
+    /// # Panics
+    ///
+    /// Panics if enabled seats are unprepared or configured IDs exceed u32.
+    pub fn dirty_wall_time_snapshot(
+        &self,
+        include_io: bool,
+        normal_rows: impl FnOnce(
+            Instant,
+        )
+            -> Result<Vec<(u32, u64, u64)>, std::collections::TryReserveError>,
+    ) -> Result<Vec<(u32, u64, u64)>, std::collections::TryReserveError> {
+        let mut owner = self.dirty_work.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let mut rows = normal_rows(now)?;
+        assert!(
+            owner.initialized && owner.wall_enabled,
+            "enabled dirty wall seats are prepared"
+        );
+        let total = u64::try_from(
+            now.saturating_duration_since(owner.wall_epoch.expect("dirty wall epoch"))
+                .as_micros(),
+        )
+        .unwrap_or(u64::MAX);
+        let count =
+            owner.seats[0]
+                .len()
+                .saturating_add(if include_io { owner.seats[1].len() } else { 0 });
+        rows.try_reserve_exact(count)?;
+        let enabled = owner.wall_enabled;
+        let mut id = u32::try_from(rows.len()).expect("configured home identities fit u32");
+        for seats in owner.seats.iter_mut().take(if include_io { 2 } else { 1 }) {
+            for seat in seats {
+                seat.settle(now, enabled);
+                id = id
+                    .checked_add(1)
+                    .expect("configured dirty identity fits u32");
+                rows.push((id, seat.active_ns / 1_000, total));
+            }
+        }
+        Ok(rows)
     }
 
     /// Add reductions completed by interpreter/JIT, GC, or native scheduling.
@@ -555,13 +817,22 @@ mod tests {
         // Queue ownership is independent of CPU sampling and host pool jobs.
         let queued_vm = Arc::new(RuntimeMetrics::new());
         let isolated_vm = Arc::new(RuntimeMetrics::new());
-        let cpu = queued_vm.admit_dirty_work(super::DirtyWorkKind::Cpu);
-        assert_eq!(queued_vm.dirty_work_snapshot()[0].queued, 1);
+        queued_vm.prepare_dirty_seats(1, 1, 1).unwrap();
+        let mut cpu = queued_vm.admit_dirty_work(super::DirtyWorkKind::Cpu);
+        assert!(cpu.try_acquire_seat());
+        let mut waiting = queued_vm.admit_dirty_work(super::DirtyWorkKind::Cpu);
+        assert!(!waiting.try_acquire_seat());
+        assert_eq!(queued_vm.dirty_work_snapshot()[0].queued, 2);
+        drop(waiting); // Cancelling a queued call never releases its sibling seat.
+        let mut replacement = queued_vm.admit_dirty_work(super::DirtyWorkKind::Cpu);
+        assert!(!replacement.try_acquire_seat());
+        drop(replacement);
         assert_eq!(isolated_vm.dirty_work_snapshot()[0].queued, 0);
         drop(cpu); // Submission refusal or cancellation before execution.
         assert_eq!(queued_vm.dirty_work_snapshot()[0].queued, 0);
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut io = queued_vm.admit_dirty_work(super::DirtyWorkKind::Io);
+            assert!(io.try_acquire_seat());
             io.start();
             let snapshot = queued_vm.dirty_work_snapshot();
             assert_eq!(snapshot[1].queued, 0);
@@ -570,6 +841,9 @@ mod tests {
         }));
         assert!(unwind.is_err());
         assert_eq!(queued_vm.dirty_work_snapshot()[1].executing, 0);
+        let mut after_unwind = queued_vm.admit_dirty_work(super::DirtyWorkKind::Io);
+        assert!(after_unwind.try_acquire_seat());
+        drop(after_unwind);
 
         // Constructed scalar-clock evidence for ownership partitioning. This
         // is not a physical CPU or OTP timing oracle.

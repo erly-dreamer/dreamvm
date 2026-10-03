@@ -33,6 +33,14 @@ pub(super) enum ResidentRustlerCallStage {
     CallbackReady {
         arguments: Vec<std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>>,
     },
+    DirtySeatWaiting {
+        arguments: Vec<std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>>,
+        receiver: std::sync::mpsc::Receiver<dreamvm_resources::runtime_metrics::DirtyWorkScope>,
+    },
+    DirtySeatReady {
+        arguments: Vec<std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>>,
+        work: dreamvm_resources::runtime_metrics::DirtyWorkScope,
+    },
     CallbackRunning,
     DirtyWaiting {
         receiver: std::sync::mpsc::Receiver<Option<ResidentRustlerCallCompletion>>,
@@ -282,6 +290,7 @@ pub struct ResidentRustlerCallInvocation {
     pub capability: dreamvm_resources::LoadedResourceCallCapability,
     pub arguments: Vec<std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>>,
     argument_sources: Vec<OwnedTerm>,
+    pub dirty_work: Option<dreamvm_resources::runtime_metrics::DirtyWorkScope>,
 }
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
@@ -306,7 +315,57 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(matches!(
             self.resident_rustler_call_mut(call)?.stage,
             ResidentRustlerCallStage::CallbackReady { .. }
+                | ResidentRustlerCallStage::DirtySeatReady { .. }
         ))
+    }
+
+    /// Identify an unadmitted dirty callback while its detached sources stay owned.
+    #[doc(hidden)]
+    pub fn resident_rustler_call_dirty_admission(
+        &mut self,
+        call: &ResidentProcessBifCall,
+    ) -> Result<
+        Option<(core::num::NonZeroU64, dreamvm_bif_traits::BifSchedule)>,
+        ResidentStatelessBifFailure,
+    > {
+        let holder = self.resident_rustler_call_mut(call)?;
+        Ok(
+            (matches!(holder.stage, ResidentRustlerCallStage::CallbackReady { .. })
+                && holder.selected.schedule != dreamvm_bif_traits::BifSchedule::Normal)
+                .then_some((holder.generation, holder.selected.schedule)),
+        )
+    }
+
+    /// Retain the exact dirty seat receipt without withdrawing callback sources.
+    #[doc(hidden)]
+    pub fn retain_resident_rustler_call_seat(
+        &mut self,
+        call: &ResidentProcessBifCall,
+        generation: core::num::NonZeroU64,
+        receipt: Result<
+            dreamvm_resources::runtime_metrics::DirtyWorkScope,
+            std::sync::mpsc::Receiver<dreamvm_resources::runtime_metrics::DirtyWorkScope>,
+        >,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let holder = self.resident_rustler_call_mut(call)?;
+        if holder.generation != generation
+            || !matches!(holder.stage, ResidentRustlerCallStage::CallbackReady { .. })
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let ResidentRustlerCallStage::CallbackReady { arguments } =
+            core::mem::replace(&mut holder.stage, ResidentRustlerCallStage::CallbackRunning)
+        else {
+            unreachable!()
+        };
+        holder.stage = match receipt {
+            Ok(work) => ResidentRustlerCallStage::DirtySeatReady { arguments, work },
+            Err(receiver) => ResidentRustlerCallStage::DirtySeatWaiting {
+                arguments,
+                receiver,
+            },
+        };
+        Ok(())
     }
 
     /// Advance one bounded source-document slice without repeating the callback.
@@ -447,13 +506,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         call: &ResidentProcessBifCall,
     ) -> Result<ResidentRustlerCallInvocation, ResidentStatelessBifFailure> {
         let holder = self.resident_rustler_call_mut(call)?;
-        if !matches!(holder.stage, ResidentRustlerCallStage::CallbackReady { .. }) {
+        if !matches!(
+            holder.stage,
+            ResidentRustlerCallStage::CallbackReady { .. }
+                | ResidentRustlerCallStage::DirtySeatReady { .. }
+        ) {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
-        let ResidentRustlerCallStage::CallbackReady { arguments } =
-            core::mem::replace(&mut holder.stage, ResidentRustlerCallStage::CallbackRunning)
-        else {
-            unreachable!("the callback phase is checked before withdrawal")
+        let (arguments, dirty_work) = match core::mem::replace(
+            &mut holder.stage,
+            ResidentRustlerCallStage::CallbackRunning,
+        ) {
+            ResidentRustlerCallStage::CallbackReady { arguments } => (arguments, None),
+            ResidentRustlerCallStage::DirtySeatReady { arguments, work } => (arguments, Some(work)),
+            _ => unreachable!("the callback phase is checked before withdrawal"),
         };
         Ok(ResidentRustlerCallInvocation {
             generation: holder.generation,
@@ -461,6 +527,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             capability: holder.capability.clone(),
             arguments,
             argument_sources: core::mem::take(&mut holder.argument_sources),
+            dirty_work,
         })
     }
 
@@ -512,7 +579,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self.resident_rustler_call_mut(call)?;
         if holder.generation != generation
-            || !matches!(holder.stage, ResidentRustlerCallStage::CallbackRunning)
+            || !matches!(
+                holder.stage,
+                ResidentRustlerCallStage::CallbackRunning
+                    | ResidentRustlerCallStage::CallbackReady { .. }
+            )
         {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
@@ -561,6 +632,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 holder.generation == request.generation() && holder.matches(&parked.call)
             })
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if let ResidentRustlerCallStage::DirtySeatWaiting { receiver, .. } = &holder.stage {
+            let work = receiver
+                .try_recv()
+                .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+            let ResidentRustlerCallStage::DirtySeatWaiting { arguments, .. } =
+                core::mem::replace(&mut holder.stage, ResidentRustlerCallStage::CallbackRunning)
+            else {
+                unreachable!()
+            };
+            holder.stage = ResidentRustlerCallStage::DirtySeatReady { arguments, work };
+            self.parked_direct_process_bif_trap
+                .as_mut()
+                .expect("a validated seat receipt retains its parked call")
+                .stage = ParkedResidentProcessBifTrapStage::RustlerReady;
+            return Ok(());
+        }
         let ResidentRustlerCallStage::DirtyWaiting { receiver } = &holder.stage else {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         };
@@ -606,6 +693,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     && matches!(
                         holder.stage,
                         ResidentRustlerCallStage::CallbackComplete { .. }
+                            | ResidentRustlerCallStage::DirtySeatReady { .. }
                     )
             })
     }

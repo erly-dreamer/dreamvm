@@ -438,6 +438,12 @@ pub struct BlockingAdmission {
     accounting: Arc<BlockingPoolAccounting>,
 }
 
+impl BlockingAdmission {
+    pub(crate) fn belongs_to(&self, accounting: &Arc<BlockingPoolAccounting>) -> bool {
+        Arc::ptr_eq(&self.accounting, accounting)
+    }
+}
+
 impl Drop for BlockingAdmission {
     fn drop(&mut self) {
         let previous = self.accounting.admitted.fetch_sub(1, Ordering::AcqRel);

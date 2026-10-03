@@ -343,20 +343,21 @@ pub fn set_wall_time_enabled(vm: &crate::vm_registries::VmRegistries, enable: bo
     if previous == enable {
         return previous;
     }
-    let now = std::time::Instant::now();
-    let msacc_enabled = vm.msacc_enabled.load(Ordering::Relaxed);
-    for home in homes.values_mut() {
-        home.settle_live_span(now, msacc_enabled, previous);
-        if enable {
-            home.wall_active_ns = 0;
+    vm.runtime_metrics.set_dirty_wall_time(enable, |now| {
+        let msacc_enabled = vm.msacc_enabled.load(Ordering::Relaxed);
+        for home in homes.values_mut() {
+            home.settle_live_span(now, msacc_enabled, previous);
+            if enable {
+                home.wall_active_ns = 0;
+            }
         }
-    }
-    if enable {
-        *vm.sched_wall_enabled_at
-            .lock()
-            .expect("wall epoch poisoned") = Some(now);
-    }
-    vm.wall_time_enabled.store(enable, Ordering::Relaxed);
+        if enable {
+            *vm.sched_wall_enabled_at
+                .lock()
+                .expect("wall epoch poisoned") = Some(now);
+        }
+        vm.wall_time_enabled.store(enable, Ordering::Relaxed);
+    });
     previous
 }
 
@@ -375,31 +376,76 @@ pub fn set_wall_time_enabled(vm: &crate::vm_registries::VmRegistries, enable: bo
 pub fn normal_wall_time_snapshot(
     vm: &crate::vm_registries::VmRegistries,
 ) -> Result<Option<Vec<(u32, u64, u64)>>, std::collections::TryReserveError> {
+    wall_time_snapshot_inner(vm, None)
+}
+
+/// Gather the actual configured normal and dirty execution-seat clocks.
+///
+/// # Errors
+///
+/// Returns allocation failure without publishing partial rows.
+///
+/// # Panics
+///
+/// Panics if the configured fixed seat composition changes after admission.
+pub fn wall_time_snapshot(
+    vm: &crate::vm_registries::VmRegistries,
+    include_io: bool,
+) -> Result<Option<Vec<(u32, u64, u64)>>, std::collections::TryReserveError> {
+    let _setter = vm.system_flags.lock_selected_setter();
+    if !vm
+        .wall_time_enabled
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Ok(None);
+    }
+    vm.runtime_metrics.prepare_dirty_seats(
+        vm.dirty_cpu_schedulers
+            .load(std::sync::atomic::Ordering::Relaxed),
+        vm.dirty_cpu_schedulers_online
+            .load(std::sync::atomic::Ordering::Relaxed),
+        10,
+    )?;
+    wall_time_snapshot_inner(vm, Some(include_io))
+}
+
+fn wall_time_snapshot_inner(
+    vm: &crate::vm_registries::VmRegistries,
+    include_io: Option<bool>,
+) -> Result<Option<Vec<(u32, u64, u64)>>, std::collections::TryReserveError> {
     use std::sync::atomic::Ordering;
     let mut homes = vm.msacc_counters.lock().expect("msacc_counters poisoned");
     if !vm.wall_time_enabled.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    let now = std::time::Instant::now();
-    let epoch = vm
-        .sched_wall_enabled_at
-        .lock()
-        .expect("wall epoch poisoned");
-    let elapsed =
-        now.saturating_duration_since(epoch.expect("enabled wall accounting has its epoch"));
-    let total = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-    let msacc_enabled = vm.msacc_enabled.load(Ordering::Relaxed);
-    for home in homes.values_mut() {
-        home.settle_live_span(now, msacc_enabled, true);
-    }
-    let count = vm.total_schedulers.load(Ordering::Relaxed);
-    let mut rows = Vec::new();
-    rows.try_reserve_exact(count)?;
-    for id in 1..=count {
-        let id = u32::try_from(id).expect("configured scheduler identity fits u32");
-        let active = homes.get(&id).map_or(0, |home| home.wall_active_ns / 1_000);
-        rows.push((id, active, total));
-    }
+    let mut normal_rows = |now: std::time::Instant| {
+        let epoch = vm
+            .sched_wall_enabled_at
+            .lock()
+            .expect("wall epoch poisoned");
+        let elapsed =
+            now.saturating_duration_since(epoch.expect("enabled wall accounting has its epoch"));
+        let total = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        let msacc_enabled = vm.msacc_enabled.load(Ordering::Relaxed);
+        for home in homes.values_mut() {
+            home.settle_live_span(now, msacc_enabled, true);
+        }
+        let count = vm.total_schedulers.load(Ordering::Relaxed);
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(count)?;
+        for id in 1..=count {
+            let id = u32::try_from(id).expect("configured scheduler identity fits u32");
+            let active = homes.get(&id).map_or(0, |home| home.wall_active_ns / 1_000);
+            rows.push((id, active, total));
+        }
+        Ok(rows)
+    };
+    let rows = match include_io {
+        Some(include_io) => vm
+            .runtime_metrics
+            .dirty_wall_time_snapshot(include_io, normal_rows)?,
+        None => normal_rows(std::time::Instant::now())?,
+    };
     Ok(Some(rows))
 }
 

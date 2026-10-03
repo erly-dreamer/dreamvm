@@ -201,12 +201,55 @@ where
     T: Send + 'static,
     OP: FnOnce(CancelToken) -> T + Send + 'static,
 {
+    submit_blocking_inner(accounting, None, cancel, op)
+}
+
+/// Submit work with the exact bounded credit reserved before an asynchronous wait.
+///
+/// # Errors
+///
+/// Returns the existing backend saturation or closure refusal.
+///
+/// # Panics
+///
+/// Panics if the credit belongs to another blocking accounting owner.
+#[doc(hidden)]
+pub fn submit_pre_admitted_blocking_with<T, OP>(
+    accounting: Arc<crate::blocking_pool::BlockingPoolAccounting>,
+    admission: crate::blocking_pool::BlockingAdmission,
+    cancel: CancelToken,
+    op: OP,
+) -> Result<BlockingTask<T>, BlockingSubmitError>
+where
+    T: Send + 'static,
+    OP: FnOnce(CancelToken) -> T + Send + 'static,
+{
+    assert!(
+        admission.belongs_to(&accounting),
+        "blocking credit belongs to its VM owner"
+    );
+    submit_blocking_inner(Some(accounting), Some(admission), cancel, op)
+}
+
+fn submit_blocking_inner<T, OP>(
+    accounting: Option<Arc<crate::blocking_pool::BlockingPoolAccounting>>,
+    admission: Option<crate::blocking_pool::BlockingAdmission>,
+    cancel: CancelToken,
+    op: OP,
+) -> Result<BlockingTask<T>, BlockingSubmitError>
+where
+    T: Send + 'static,
+    OP: FnOnce(CancelToken) -> T + Send + 'static,
+{
     let wake = socket_delivery::waker();
     let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
     let producer = match tokio::runtime::Handle::try_current() {
         Ok(handle) => {
-            let admission = crate::blocking_pool::admit_tokio(accounting.clone())
-                .map_err(|_| BlockingSubmitError::Saturated)?;
+            let admission = match admission {
+                Some(admission) => admission,
+                None => crate::blocking_pool::admit_tokio(accounting.clone())
+                    .map_err(|_| BlockingSubmitError::Saturated)?,
+            };
             let store = Arc::clone(&slot);
             let worker_wake = wake.clone();
             let worker_cancel = cancel.clone();
@@ -229,6 +272,7 @@ where
             let op_cancel = cancel.clone();
             let task =
                 crate::blocking_pool::spawn_fallback(accounting.as_deref(), cancel, move || {
+                    let _admission = admission;
                     let result = op(op_cancel);
                     store_and_wake(&store, &worker_wake, result)
                 })

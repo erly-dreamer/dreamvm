@@ -1506,11 +1506,18 @@ transfer exists. An offline sibling therefore retains and services its local
 residents, ingress, timers, finalizers, and control work rather than evacuating
 split records.
 
-The same shared environment owns dirty-CPU scheduler compatibility counts.
-DREAM initializes their total/online pair from the configured normal
-scheduler pair, isolates them between VMs, and shares mutations across sibling
-schedulers. These cells provide OTP `system_info` / `system_flag` behavior;
-they do not represent or control a separate dirty worker pool.
+The same shared environment owns stable logical dirty-CPU execution seats.
+DREAM initializes their total/online pair from the finalized normal scheduler
+pair, isolates them between VMs, and shares mutations across sibling homes.
+The online count gates future callback admission on the existing blocking
+backend, without creating a separate physical pool or interrupting active
+callbacks. Dirty IO uses the pinned OTP default seat composition. Before seat
+waiting, selected Rustler dispatch reserves the existing bounded backend
+credit and retains detached sources in its current holder. Its source-free
+receipt restores the exact generation before callback withdrawal; submission
+transfers the same credit rather than reserving twice. No physical worker waits
+for a logical seat. Normal and dirty wall clocks gather under the same effective
+instant, with actual callback entry and drop governing dirty active spans.
 
 Selected system flag settlement serializes setters through the owning VM's
 `SystemFlagState`. It validates scheduler bounds and local tracer liveness,

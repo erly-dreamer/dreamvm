@@ -1,4 +1,4 @@
-//! Normal scheduler wall clocks owned by the actual live home phases.
+//! Scheduler wall clocks owned by actual home phases and dirty execution seats.
 //!
 //! Active time includes scheduler work and dispatch, excluding Sleep and
 //! paused outer invocations. Enabling starts a fresh wall epoch; disabling
@@ -6,8 +6,10 @@
 //! public per-caller enable reference counts. This module is its low-level
 //! writer, not a replacement for that BEAM ownership protocol.
 //!
-//! Complete statistics also require stable dirty scheduler execution seats.
-//! Normal-home component records are not exposed as a complete BEAM result.
+//! Enabled statistics include normal homes and stable logical dirty-CPU seats;
+//! the all-family query also includes dirty IO. Actual callback execution starts
+//! dirty active spans on the existing blocking backend. Idle seats retain their
+//! elapsed total clock. All records settle at the same snapshot instant.
 
 use crate::vm_registries::{VmRegistries, current_or_fallback};
 

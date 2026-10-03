@@ -1629,14 +1629,15 @@ work must capture an explicit `Arc`; it must not rely on scheduler-thread
 context. Independent `Vm` instances therefore receive independent mutable
 BIF state even when they share one OS process.
 
-Dirty-CPU scheduler counts use that same ownership. DREAM has no distinct
-dirty-CPU worker pool, so the fixed count is compatibility state initialized
-from the configured normal-scheduler total and the online count starts from
-the configured normal online count. `system_flag(dirty_cpu_schedulers_online,
-N)` accepts `1..=min(dirty_cpu_schedulers, schedulers_online)`, returns the
-prior count, and changes the value read by `system_info`; normal-scheduler
-online changes apply OTP's proportional adjustment. These transitions do not
-claim or alter a dirty execution topology.
+Dirty-CPU scheduler counts use that same ownership. Stable logical execution
+seats are initialized from the finalized normal-scheduler total, with the
+configured normal online count as their initial admission limit. The existing
+blocking backend runs their callbacks; no distinct physical worker pool is
+created. `system_flag(dirty_cpu_schedulers_online, N)` accepts
+`1..=min(dirty_cpu_schedulers, schedulers_online)`, returns the prior count,
+and gates future seat admission without interrupting executing callbacks.
+Normal-scheduler online changes apply OTP's proportional adjustment. IO has
+its own stable seats using the pinned OTP default of ten.
 
 Selected `exit/2,3` and `exit_signal/2,3` producers validate priority options
 before the lexical target, then stage one direct-exit settlement. PID and
@@ -2600,14 +2601,17 @@ CPU queue; all-family queries also include IO. Active-task queries include
 currently executing work. Lists and totals follow
 `erl_bif_info.c::statistics_1` and `erl_process.c::erts_run_queues_len`.
 Scheduler wall-time statistics return `undefined` while disabled. Enabled
-queries raise `notsup` until stable dirty scheduler execution seats supply
-those records. Normal-home wall clocks share actual live phase boundaries,
-settle ongoing prefixes, and include scheduler work while excluding sleep and
-paused outer invocations. Enabling resets wall counters independently of
-microstate counters; disabling settles and freezes them. The preloaded public
-wrapper and `kernel_refc` own per-caller enable counts and monitor cleanup;
-only the low-level mode writer is native. Normal component records are not
-exposed as complete statistics.
+queries gather configured normal-home and stable dirty-CPU seat records;
+the all-family query also includes dirty-IO seats. Normal homes and dirty seats
+settle at one effective transition and snapshot instant. Normal active time
+includes scheduler work, excluding sleep and paused outer invocations; dirty
+active time covers actual callback execution. Reserved or idle dirty seats
+contribute elapsed total time without fabricated active time. Enabling resets
+wall counters independently of microstate counters; disabling settles and
+freezes them. The preloaded public wrapper and `kernel_refc` own per-caller
+enable counts and monitor cleanup; only the low-level mode writer is native.
+Seat storage is fallibly prepared before callback admission or an enabled
+snapshot, using the finalized VM composition.
 
 The selected microstate reader settles live normal-home phase prefixes under
 its per-VM counter lock and emits canonical state maps, including pristine

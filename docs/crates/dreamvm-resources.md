@@ -525,9 +525,16 @@ Independent or recreated VMs receive independent instances:
   and blocking callbacks share one thread-bound CPU scope. Nested entry pauses
   the outer interval and resumes it after inner return or unwind. The same VM
   metrics owner counts declared dirty CPU and IO native calls separately.
-  Admission opens one queued seat, actual callback entry transfers it to
-  executing, and refusal, completion, or unwind retires that exact seat.
-  Generic blocking-pool work is not classified as dirty native work;
+  Stable logical CPU and IO execution seats govern actual callback concurrency
+  on the existing blocking backend. Admission reserves its existing bounded
+  blocking credit before asynchronously waiting for an online seat; submission
+  transfers that exact credit under accounting-Arc qualification without a
+  second reservation. The existing Rustler holder retains detached arguments
+  during the wait. Cancellation drops the queued admission and credit without
+  occupying a worker. Actual callback entry starts the seat clock; completion
+  or unwind releases the seat exactly once. Idle seats retain their stable
+  identity and elapsed wall epoch. Generic blocking-pool work is not classified
+  as dirty native work;
 - `blocking_pool`: configured DREAM blocking-pool ceiling, active offload
   count, bounded per-VM Tokio admission, and the bounded standard-worker
   fallback for drives without Tokio. Both worker paths charge completed user

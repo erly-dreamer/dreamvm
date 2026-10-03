@@ -33902,9 +33902,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .max(0) as u64;
         let queued = if matches!(
             query,
-            Query::RunQueue
-                | Query::RunQueueLengths { .. }
-                | Query::TotalRunQueueLengths { .. }
+            Query::RunQueue | Query::RunQueueLengths { .. } | Query::TotalRunQueueLengths { .. }
         ) {
             let snapshot = vm.run_queue_snapshot().ok_or(Failure::Dispatch)?;
             let active = matches!(
@@ -33964,9 +33962,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             || dreamvm_resources::runtime_metrics::UserCpuScope::charge_current_prefix(
                 &vm.runtime_metrics,
             );
-        let wall_time_available = !matches!(query, Query::SchedulerWallTime { .. })
-            || !dreamvm_bif_erlang::scheduler_wall_time::is_enabled_on(vm);
-        if !runtime_available || !wall_time_available {
+        let wall_times = if let Query::SchedulerWallTime { all } = query {
+            let rows = dreamvm_bif_erlang::msacc::wall_time_snapshot(vm, all)
+                .map_err(|_| Failure::HolderAllocation)?;
+            if let Some(rows) = &rows {
+                task.interp.charge_resident_yielding_reductions(
+                    u32::try_from(rows.len()).unwrap_or(u32::MAX),
+                );
+            }
+            rows
+        } else {
+            None
+        };
+        if !runtime_available {
             // Unsupported host thread accounting is an explicit capability
             // refusal, not a fabricated zero or another kind of clock.
             let plan = PreparedTermBuildPlan::build(0, |builder, _| {
@@ -34044,7 +34052,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         list
                     }
                     Query::SchedulerWallTime { .. } => {
-                        builder.atom(erly_symbols::Atom::known("undefined"))?
+                        if let Some(rows) = &wall_times {
+                            let mut list = builder.nil()?;
+                            for &(id, active, total) in rows.iter().rev() {
+                                let id = builder.unsigned_integer(u64::from(id))?;
+                                let active = builder.unsigned_integer(active)?;
+                                let total = builder.unsigned_integer(total)?;
+                                let row = builder.tuple(&[id, active, total])?;
+                                list = builder.cons(row, list)?;
+                            }
+                            list
+                        } else {
+                            builder.atom(erly_symbols::Atom::known("undefined"))?
+                        }
                     }
                     Query::MicrostateAccounting => {
                         let records = microstates
@@ -34918,6 +34938,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 | Flag::MaxHeapSize { .. } => unreachable!("spawn defaults have already settled"),
                 Flag::DirtyCpuSchedulersOnline(n) => {
                     vm.dirty_cpu_schedulers_online.store(n, Ordering::Relaxed);
+                    vm.runtime_metrics.set_dirty_cpu_online(n);
                 }
                 Flag::OutstandingSystemRequestsLimit(n) => {
                     vm.system_flags.swap_outstanding_system_requests_limit(n);
@@ -34933,6 +34954,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     vm.online_schedulers.store(n, Ordering::Relaxed);
                     vm.dirty_cpu_schedulers_online
                         .store(adjusted, Ordering::Relaxed);
+                    vm.runtime_metrics.set_dirty_cpu_online(adjusted);
                 }
                 Flag::SchedulerBindType(_) => {
                     unreachable!("binding policy settles through exact home controls")
@@ -38928,8 +38950,82 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
             });
         }
+        if let Some((generation, schedule)) =
+            task.interp.resident_rustler_call_dirty_admission(&call)?
+        {
+            let vm = self
+                .vm_registries
+                .expect("an active native call has its VM owner");
+            let prepared = {
+                let _setter = vm.system_flags.lock_selected_setter();
+                vm.runtime_metrics.prepare_dirty_seats(
+                    vm.dirty_cpu_schedulers.load(Ordering::Relaxed),
+                    vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed),
+                    10,
+                )
+            };
+            let accounting = dreamvm_resources::blocking_pool::current()
+                .expect("an active native call has its blocking owner");
+            let admission = prepared.ok().and_then(|()| {
+                dreamvm_resources::blocking_pool::admit_tokio(Some(Arc::clone(&accounting))).ok()
+            });
+            let Some(admission) = admission else {
+                task.interp
+                    .retire_unadmitted_resident_rustler_call(&call, generation)?;
+                return self.settle_running_direct_process_bif(
+                    task,
+                    heap_scope,
+                    process_table,
+                    port_table,
+                    call,
+                    dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
+                        terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
+                            spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit,
+                            value: None,
+                        },
+                        retained_pins: Vec::new(),
+                    },
+                    None,
+                );
+            };
+            let kind = match schedule {
+                dreamvm_bif_traits::BifSchedule::DirtyCpu => {
+                    dreamvm_resources::runtime_metrics::DirtyWorkKind::Cpu
+                }
+                dreamvm_bif_traits::BifSchedule::DirtyIo => {
+                    dreamvm_resources::runtime_metrics::DirtyWorkKind::Io
+                }
+                dreamvm_bif_traits::BifSchedule::Normal => {
+                    unreachable!("only dirty callbacks request seats")
+                }
+            };
+            let mut work = vm
+                .runtime_metrics
+                .admit_dirty_work(kind)
+                .with_admission(admission);
+            if work.try_acquire_seat() {
+                task.interp
+                    .retain_resident_rustler_call_seat(&call, generation, Ok(work))?;
+            } else {
+                let (reply, receipt) = std::sync::mpsc::channel();
+                task.interp
+                    .retain_resident_rustler_call_seat(&call, generation, Err(receipt))?;
+                let future = Box::pin(async move {
+                    work.acquire_seat().await;
+                    let _ = reply.send(work);
+                    dreamvm_error::TrapCompletion::Resume(Box::new(RustlerWorkerResume(
+                        dreamvm_error::RustlerCallResumeRequest::new(generation),
+                    )))
+                });
+                return Ok(RunningSelectedProcessBifSettlement::Trap {
+                    call,
+                    future,
+                    publication: None,
+                });
+            }
+        }
         if task.interp.resident_rustler_call_callback_ready(&call)? {
-            let invocation = task.interp.take_resident_rustler_call_invocation(&call)?;
+            let mut invocation = task.interp.take_resident_rustler_call_invocation(&call)?;
             if invocation.selected.schedule != dreamvm_bif_traits::BifSchedule::Normal {
                 let generation = invocation.generation;
                 let mut env = RustlerWorkerProcessEnv {
@@ -38941,24 +39037,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     wake: Arc::clone(self.query_wake),
                 };
                 let (reply, receipt) = std::sync::mpsc::channel();
-                let kind = match invocation.selected.schedule {
-                    dreamvm_bif_traits::BifSchedule::DirtyCpu => {
-                        dreamvm_resources::runtime_metrics::DirtyWorkKind::Cpu
-                    }
-                    dreamvm_bif_traits::BifSchedule::DirtyIo => {
-                        dreamvm_resources::runtime_metrics::DirtyWorkKind::Io
-                    }
-                    dreamvm_bif_traits::BifSchedule::Normal => {
-                        unreachable!("normal callbacks stay on their owner")
-                    }
-                };
-                let mut dirty_work = self
-                    .vm_registries
-                    .expect("an active native call has its VM owner")
-                    .runtime_metrics
-                    .admit_dirty_work(kind);
-                let worker = dreamvm_resources::native_trap::submit_blocking_with(
-                    dreamvm_resources::blocking_pool::current(),
+                let mut dirty_work = invocation
+                    .dirty_work
+                    .take()
+                    .expect("an admitted dirty callback owns its exact seat");
+                let admission = dirty_work.take_admission();
+                let worker = dreamvm_resources::native_trap::submit_pre_admitted_blocking_with(
+                    dreamvm_resources::blocking_pool::current()
+                        .expect("an active native call has its blocking owner"),
+                    admission,
                     dreamvm_resources::cancel::CancelToken::never(),
                     move |_cancel| {
                         dirty_work.start();
