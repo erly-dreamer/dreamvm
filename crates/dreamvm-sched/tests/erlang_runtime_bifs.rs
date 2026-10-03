@@ -3234,6 +3234,10 @@ fn scheduler_wall_time_public_references_and_caller_death_match_otp() {
         r#"-module(swt_public_references).
 -export([run/0]).
 run() ->
+    case whereis(logger) of
+        undefined -> {ok, _} = logger_server:start_link();
+        _ -> ok
+    end,
     case whereis(kernel_refc) of
         undefined -> {ok, _} = kernel_refc:start_link();
         _ -> ok
@@ -3290,6 +3294,7 @@ await_disabled(N) ->
     );
     let oracle = std::fs::read(&oracle_path).expect("read wall-time oracle ETF");
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP owner");
+    let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
     let mut scheduler = runtime_scheduler();
     for path in otp.ebin_dirs().expect("installed OTP application paths") {
         scheduler.code_path_mut().add_pathz(path);
@@ -3308,11 +3313,17 @@ await_disabled(N) ->
                 result = Some(dreamvm_etf::owned_to_etf(value).expect("export reference law"));
                 break;
             }
-            RunResult::Exception(entry, error) if entry == pid => entry_exception(error),
+            RunResult::Exception(_, error) => entry_exception(error),
+            RunResult::NodeTerminated(reason) => panic!("reference service terminated: {reason:?}"),
             RunResult::Drained => {
                 scheduler.park_for_io_public(10);
                 idle_parks += 1;
-                assert!(idle_parks <= 500, "scheduler stayed idle for five seconds");
+                if idle_parks > 500 {
+                    panic!(
+                        "scheduler stayed idle for five seconds:\n{}",
+                        scheduler.render_process_snapshot()
+                    );
+                }
             }
             _ => idle_parks = 0,
         }
