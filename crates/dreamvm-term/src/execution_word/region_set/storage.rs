@@ -8909,6 +8909,25 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
         target: PreparedMapUpdateSemanticTaskTarget,
     ) -> Result<PreparedRootedSemanticChildPreflight, PreparedMapUpdateSemanticPlanRejection> {
+        self.preflight_rooted_pair_child_in_source(
+            owner,
+            roots,
+            update_generation,
+            capability,
+            target,
+            None,
+        )
+    }
+
+    fn preflight_rooted_pair_child_in_source(
+        &mut self,
+        owner: &RegionSetOwner,
+        roots: PreparedMapUpdateResidentRootSet<'_>,
+        update_generation: u64,
+        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        target: PreparedMapUpdateSemanticTaskTarget,
+        source: Option<&LiveB5Source<'_>>,
+    ) -> Result<PreparedRootedSemanticChildPreflight, PreparedMapUpdateSemanticPlanRejection> {
         loop {
             if let Some(family) = self.preflight_hybrid_base_bindings(owner, roots, target)? {
                 return Ok(PreparedRootedSemanticChildPreflight::NeedBindingCapacity(
@@ -8927,8 +8946,13 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 let parent_word = roots
                     .word(parent_role)
                     .ok_or(PreparedMapUpdateSemanticPlanRejection::RoleMismatch)?;
-                let source = LiveRegionSemanticSource::new(owner, parent_word)
-                    .map_err(map_map_update_plan_rejection)?;
+                let source = match source {
+                    Some(source) => {
+                        LiveRegionSemanticSource::from_open_source(owner, source, parent_word)
+                    }
+                    None => LiveRegionSemanticSource::new(owner, parent_word),
+                }
+                .map_err(map_map_update_plan_rejection)?;
                 let SemanticValue::Object(parent) =
                     source.root_value().map_err(map_map_update_plan_rejection)?
                 else {
@@ -36148,12 +36172,13 @@ impl RegionSetOwner {
                 );
             }
 
-            match workspace.preflight_rooted_pair_child(
+            match workspace.preflight_rooted_pair_child_in_source(
                 self,
                 roots,
                 update_generation,
                 capability,
                 PreparedMapUpdateSemanticTaskTarget::Main,
+                open_source.as_ref(),
             ) {
                 Ok(PreparedRootedSemanticChildPreflight::Ready) => {}
                 Ok(PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule) => {
