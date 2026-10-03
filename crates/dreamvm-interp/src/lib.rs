@@ -5416,6 +5416,11 @@ enum SelectedTracePatternCompileState {
     Detaching(dreamvm_gc::ProcessOwnedTermCohortDetachSession),
     Compiling(SelectedTraceMatchCompileWorkspace),
     Ready(Arc<SelectedTraceMatchProgram>),
+    Flags {
+        cursor: ExecutionWord,
+        options: dreamvm_bif_erlang::trace::SelectedTraceCallPatternOptions,
+        ready: bool,
+    },
     Publication(dreamvm_bif_erlang::trace::SelectedTracePatternPublication),
 }
 
@@ -16580,42 +16585,26 @@ fn decode_selected_trace_pattern_subject(
     })
 }
 
-fn decode_selected_trace_pattern_flags(
+fn decode_selected_trace_pattern_flag(
     context: &dreamvm_process::ProcessTermContext<'_>,
     word: ExecutionWord,
-    mut charge: impl FnMut(usize),
-) -> Result<dreamvm_bif_erlang::trace::SelectedTraceCallPatternOptions, ()> {
-    with_selected_resident_term(context, word, |flags| {
-        let mut options = dreamvm_bif_erlang::trace::SelectedTraceCallPatternOptions::default();
-        let mut invalid = false;
-        let visit = flags
-            .visit_list(usize::MAX, |item| {
-                charge(1);
-                let RegionSetListItem::Element(value) = item else {
-                    invalid = true;
-                    return false;
-                };
-                if value.atom_name_is("local").unwrap_or(false) && !options.global {
-                    options.local = true;
-                } else if value.atom_name_is("call_count").unwrap_or(false) && !options.global {
-                    options.call_count =
-                        Some(dreamvm_bif_erlang::trace::SelectedCallCountOperation::Enable);
-                } else if value.atom_name_is("global").unwrap_or(false)
-                    && !options.local
-                    && options.call_count.is_none()
-                {
-                    options.global = true;
-                } else {
-                    invalid = true;
-                    return false;
-                }
-                true
-            })
-            .map_err(|_| ())?;
-        if invalid || !matches!(visit, RegionSetListVisit::Proper { .. }) {
+    options: &mut dreamvm_bif_erlang::trace::SelectedTraceCallPatternOptions,
+) -> Result<(), ()> {
+    with_selected_resident_term(context, word, |value| {
+        if value.atom_name_is("local").unwrap_or(false) && !options.global {
+            options.local = true;
+        } else if value.atom_name_is("call_count").unwrap_or(false) && !options.global {
+            options.call_count =
+                Some(dreamvm_bif_erlang::trace::SelectedCallCountOperation::Enable);
+        } else if value.atom_name_is("global").unwrap_or(false)
+            && !options.local
+            && options.call_count.is_none()
+        {
+            options.global = true;
+        } else {
             return Err(());
         }
-        Ok(options)
+        Ok(())
     })
 }
 
@@ -43921,6 +43910,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     });
                 }
 
+                if let Some(SelectedTracePatternCompileState::Flags { cursor, .. }) = self
+                    .selected_trace_pattern_compile
+                    .as_mut()
+                    .map(|holder| &mut holder.state)
+                {
+                    visit(
+                        InterpreterExecutionRootRole::ResidentTracePatternDetach,
+                        cursor,
+                    );
+                }
+
                 if let Some(SelectedTracePatternCompileState::Detaching(detach)) = self
                     .selected_trace_pattern_compile
                     .as_mut()
@@ -44348,6 +44348,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 SelectedTracePatternCompileState::Detaching(detach) => {
                                     detach.root_count()
                                 }
+                                SelectedTracePatternCompileState::Flags { .. } => 1,
                                 _ => 0,
                             });
                     counts[InterpreterExecutionRootRole::ResidentCallTraceSource as usize] = self
@@ -47282,9 +47283,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         match instr {
             // --- trivial straight-line handlers: pure local `*ip += 1` ---
             Instruction::Label { .. } => {
-                let _ = module;
-                *ip += 1;
-                Ok(())
+                if self
+                    .process
+                    .resident_stateless_bif
+                    .as_ref()
+                    .is_some_and(|holder| {
+                        holder.resume_ip == *ip
+                            && holder.site == ResidentStatelessBifSite::NifStartBifIntercept
+                    })
+                {
+                    self.with_canonical_dispatch(ip, fcalls, |s| s.op_marker(module))
+                } else {
+                    *ip += 1;
+                    Ok(())
+                }
             }
 
             // `line` markers are trivial `*ip += 1` UNLESS a debugger is
@@ -50265,13 +50277,33 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
-    /// Opcode helper for [`Instruction::Label`] and [`Instruction::Line`].
-    ///
-    /// Metadata-only markers: advance the IP. Iter 43 will hang the `Line`
-    /// debug-info trace on this method without needing to grow the dispatch
-    /// table.
+    /// Advance a metadata marker, or settle the exact retained local provider
+    /// at its callee entry before executing the bytecode fallback.
     fn op_marker(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        if let Some(holder) = self.process.resident_stateless_bif.as_ref()
+            && holder.resume_ip == self.process.ip
+            && holder.site == ResidentStatelessBifSite::NifStartBifIntercept
+        {
+            let ResidentBifTarget::Stateless(bif) = holder.target else {
+                return Err(ResidentStatelessBifFailure::StaleRequest.into());
+            };
+            let owner = self.cur_module.owner().dispatch_borrow();
+            if !holder.owner.same_dispatch_owner(&owner) {
+                return Err(ResidentStatelessBifFailure::StaleRequest.into());
+            }
+            let function = owner
+                .function_at_ip(self.process.ip)
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            let arity = function.arity;
+            let entry = function.entry;
+            if resolve_label(&self.cur_module, entry)? != self.process.ip
+                || self.local_public_bif(arity, entry, self.process.ip) != Some(bif)
+            {
+                return Err(ResidentStatelessBifFailure::StaleRequest.into());
+            }
+            return self.op_nif_start_bif_intercept(bif, arity);
+        }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
@@ -56557,6 +56589,82 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             destination_arity,
         };
 
+        let mut completed_flags = None;
+        if self
+            .process
+            .selected_trace_pattern_compile
+            .as_ref()
+            .is_some_and(|holder| {
+                matches!(holder.state, SelectedTracePatternCompileState::Flags { .. })
+            })
+        {
+            let terms = self
+                .proc_ctx
+                .as_deref()
+                .and_then(|ctx| ctx.term_context)
+                .ok_or(SelectedTracePatternSourceFailure::StaleRequest)?;
+            let holder = self
+                .process
+                .selected_trace_pattern_compile
+                .as_mut()
+                .expect("retained trace flags");
+            if holder.resume_ip != self.process.ip || holder.plan.dispatch != dispatch {
+                return Err(SelectedTracePatternSourceFailure::StaleRequest.into());
+            }
+            let SelectedTracePatternCompileState::Flags {
+                cursor,
+                options,
+                ready,
+            } = &mut holder.state
+            else {
+                unreachable!()
+            };
+            let budget = usize::try_from(self.process.fcalls.max(0))
+                .unwrap_or(0)
+                .min(64);
+            let mut complete = *ready;
+            let mut invalid = false;
+            for _ in 0..if *ready { 0 } else { budget } {
+                self.process.fcalls = self.process.fcalls.saturating_sub(1);
+                let mut head = self.process.nil_word;
+                let shape = match terms.project_list_cell_into(cursor, &mut head) {
+                    Ok(shape) => shape,
+                    Err(_) => {
+                        invalid = true;
+                        break;
+                    }
+                };
+                match shape {
+                    dreamvm_term::RegionSetResidentListCell::Nil => {
+                        complete = true;
+                        break;
+                    }
+                    dreamvm_term::RegionSetResidentListCell::Improper => {
+                        invalid = true;
+                        break;
+                    }
+                    dreamvm_term::RegionSetResidentListCell::Cons => {}
+                }
+                if decode_selected_trace_pattern_flag(terms, head, options).is_err() {
+                    invalid = true;
+                    break;
+                }
+            }
+            if invalid {
+                self.process.selected_trace_pattern_compile = None;
+                return Err(self.selected_trace_pattern_badarg(module, arity));
+            }
+            if !complete || !*ready {
+                *ready = complete;
+                return Err(InterpError::SelectedTraceSemanticService {
+                    resume_ip: self.process.ip,
+                    allocation_retry: false,
+                });
+            }
+            completed_flags = Some(*options);
+            self.process.selected_trace_pattern_compile = None;
+        }
+
         if self.process.selected_trace_pattern_compile.is_none() {
             let Some(ctx) = self.proc_ctx.as_deref() else {
                 return Err(self.selected_trace_pattern_badarg(module, arity));
@@ -56583,20 +56691,47 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Ok(subject) => subject,
                     Err(()) => return Err(self.selected_trace_pattern_badarg(module, arity)),
                 };
-            let mut options = if arity == 2 {
+            let flags_call_cost_paid = completed_flags.is_some();
+            let mut options = if let Some(options) = completed_flags {
+                options
+            } else if arity == 2 {
                 dreamvm_bif_erlang::trace::SelectedTraceCallPatternOptions::default()
             } else {
-                match decode_selected_trace_pattern_flags(
-                    terms,
-                    self.process.x_regs[offset + 2],
-                    |work| {
-                        self.process
-                            .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX))
-                    },
-                ) {
-                    Ok(options) => options,
-                    Err(()) => return Err(self.selected_trace_pattern_badarg(module, arity)),
-                }
+                let generation = self
+                    .process
+                    .next_selected_trace_pattern_generation
+                    .ok_or(SelectedTracePatternSourceFailure::StaleRequest)?;
+                self.process.next_selected_trace_pattern_generation = generation
+                    .get()
+                    .checked_add(1)
+                    .and_then(core::num::NonZeroU64::new);
+                self.process.selected_trace_pattern_compile =
+                    Some(SelectedTracePatternCompileHolder {
+                        generation,
+                        resume_ip: self.process.ip,
+                        plan: SelectedTracePatternPlan {
+                            session_handle,
+                            subject,
+                            source_index: offset + 1,
+                            options: Default::default(),
+                            functions: Vec::new(),
+                            preparation: Default::default(),
+                            expected_vm_generation:
+                                dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm),
+                            match_count: 0,
+                            dispatch,
+                        },
+                        call_cost_paid: true,
+                        state: SelectedTracePatternCompileState::Flags {
+                            cursor: self.process.x_regs[offset + 2],
+                            options: Default::default(),
+                            ready: false,
+                        },
+                    });
+                return Err(InterpError::SelectedTraceSemanticService {
+                    resume_ip: self.process.ip,
+                    allocation_retry: false,
+                });
             };
             if matches!(&subject, SelectedTracePatternSubject::Message(_))
                 && (options.global || options.local || options.call_count.is_some())
@@ -56674,10 +56809,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
             match source {
                 SelectedTracePatternSourceKind::Compile => {
-                    return self
-                        .process
-                        .request_selected_trace_pattern_source(plan)
-                        .map(|()| DispatchStep::Continue);
+                    let handoff = self.process.request_selected_trace_pattern_source(plan);
+                    if flags_call_cost_paid {
+                        self.process
+                            .selected_trace_pattern_compile
+                            .as_mut()
+                            .expect("trace source holder installed")
+                            .call_cost_paid = true;
+                    }
+                    return handoff.map(|()| DispatchStep::Continue);
                 }
                 SelectedTracePatternSourceKind::Enable
                 | SelectedTracePatternSourceKind::Disable
@@ -56739,7 +56879,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .expect("selected trace-pattern holder remains installed");
                 match &mut holder.state {
                     SelectedTracePatternCompileState::AwaitingDetach
-                    | SelectedTracePatternCompileState::Detaching(_) => {
+                    | SelectedTracePatternCompileState::Detaching(_)
+                    | SelectedTracePatternCompileState::Flags { .. } => {
                         return Err(SelectedTracePatternSourceFailure::StaleRequest.into());
                     }
                     SelectedTracePatternCompileState::Ready(_)

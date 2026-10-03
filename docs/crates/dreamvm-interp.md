@@ -672,6 +672,12 @@ ordinary handles dispatch through `BifTable`, while resolver sentinels decode
 to their `ProcessBifTable` slot so Env-holding Rustler NIFs receive the live
 process context instead of entering the stateless dispatcher.
 
+A local call into an ordinary registered public provider retains its selected
+call at the exact callee entry. On replay that entry marker validates the same
+activated owner, function, arity and provider before consuming the completed
+holder. It does not advance into the preloaded bytecode fallback or repeat the
+local call's frame and trace admission.
+
 Linked Rustler process-BIF calls also receive the exact committed resource set
 for their callable generation. Before constructing the mutable call `Env`, the
 interpreter verifies that the process-BIF entry's native owner matches the
@@ -2008,18 +2014,11 @@ serialized code-service owner as loading and filename publication. Invalid
 retain their owned graph through query result construction, including improper
 advisory lists and local identities.
 
-Selected trace preparation debits visited flag cells, canonical function
-snapshot extents, concrete key storage, and final registry scans against the
-running slot before performing that work. Publication still holds one trace
-write lock through its generation-qualified commit; it never yields while
-locked. Retaining budget-limited preparation across service turns remains
-unfinished.
-
-Concrete trace publication keys now remain in the existing selected trace
-holder across charged semantic-service turns. Immediate enable, disable,
-pause, and restart publications use the same holder as compiled programs.
-A generation change discards only derived keys and rederives the canonical
-function rows; allocation refusal preserves completed scratch and the exact
-unpublished value. The final registry commit consumes scratch only after
-all map storage is admitted. Snapshot and flag traversal remain synchronous
-charged prerequisites; further budget-limited preparation is unfinished.
+Selected trace flag traversal retains a current cursor in the existing trace
+holder and root inventory. Each service turn debits bounded list-cell work
+before projection; completion settles that debit before source detachment can
+refund its speculative opcode cost. Concrete publication keys use the same
+holder for charged preparation turns and preserve completed scratch on
+allocation refusal. Canonical function capture remains synchronous and charged.
+The final generation-qualified registry commit admits map storage before
+mutation and never yields while holding its write lock.
