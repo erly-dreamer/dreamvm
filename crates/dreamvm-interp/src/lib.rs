@@ -11683,6 +11683,128 @@ mod selected_resident_yielding_snapshot_tests {
                 .unwrap()
                 .publish_into(&mut nested_map);
         });
+        // Publish nested direct keys as actual resident overlays. Frozen
+        // Store keys alone do not require a resident descendant admission.
+        heap.with_term_scope(|mut scope| {
+            for number in 40..42 {
+                let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                    let number = builder.small(number)?;
+                    let inner = builder.tuple(&[number])?;
+                    let key = builder.tuple(&[inner])?;
+                    builder.select_result(key)
+                })
+                .unwrap();
+                let built = scope
+                    .prepare_term_build(
+                        &lease,
+                        plan,
+                        TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([]))
+                            .unwrap(),
+                        |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+                        |admission| {
+                            admission.admit(nested_map).unwrap();
+                            let mut roots = dreamvm_gc::Rootset::with_capacity(1);
+                            roots.push(&mut nested_map);
+                            Ok::<_, Infallible>(roots)
+                        },
+                    )
+                    .unwrap()
+                    .build()
+                    .unwrap()
+                    .into_parts()
+                    .0;
+                let mut key = scope.nil();
+                built.publish_into(&mut key);
+                let mut hash_roots = vec![key];
+                let mut semantics =
+                    dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace::new();
+                let mut hash = None;
+                for _ in 0..128 {
+                    use dreamvm_term::PreparedMapUpdateCandidateSemanticProgress as Progress;
+                    match scope
+                        .start_or_resume_map_update_rooted_hash(
+                            &lease,
+                            3,
+                            0,
+                            dreamvm_term::PreparedMapUpdateResidentRootSet::new(&hash_roots, &[]),
+                            &mut semantics,
+                            &capability,
+                            64,
+                        )
+                        .unwrap()
+                    {
+                        Progress::Pending { .. } => {}
+                        Progress::NeedHashCapacity { .. } => {
+                            semantics.try_reserve_pending_hash_capacity().unwrap()
+                        }
+                        Progress::NeedBindingCapacity { .. } => {
+                            semantics.try_reserve_pending_binding_capacity().unwrap()
+                        }
+                        Progress::NeedResidentIdentityCapacity { .. } => semantics
+                            .try_reserve_pending_resident_identity_capacity()
+                            .unwrap(),
+                        Progress::NeedResidentSemanticRoot { need, .. } => {
+                            let mut child = scope.nil();
+                            scope
+                                .fulfill_nonmoving_lexical_map_update_resident_semantic_root(
+                                    &lease,
+                                    &capability,
+                                    hash_roots[need.source_role()],
+                                    3,
+                                    need.source_role(),
+                                    &need,
+                                    &mut child,
+                                )
+                                .unwrap();
+                            let role = hash_roots.len();
+                            hash_roots.push(child);
+                            semantics.bind_resident_semantic_root(&need, role).unwrap();
+                        }
+                        Progress::RetireDuplicateResidentRoot { duplicate_role, .. } => {
+                            assert_eq!(duplicate_role + 1, hash_roots.len());
+                            hash_roots.pop();
+                        }
+                        Progress::ReadyHash { hash: ready, .. } => {
+                            hash = Some(ready);
+                            break;
+                        }
+                        other => panic!("nested overlay key hash must remain bounded: {other:?}"),
+                    }
+                }
+                let mut value = proof.small(number).unwrap();
+                let attempt = scope
+                    .try_install_nonmoving_map_update_point(
+                        &lease,
+                        3,
+                        &mut nested_map,
+                        key,
+                        value,
+                        hash.unwrap(),
+                        dreamvm_term::PreparedMapUpdatePointRoute::Missing { insertion: 0 },
+                        None,
+                    )
+                    .unwrap();
+                let commit = match attempt {
+                    dreamvm_gc::ProcessRegionMapUpdatePointAttempt::Committed(commit) => commit,
+                    dreamvm_gc::ProcessRegionMapUpdatePointAttempt::NeedsInventory(pending) => {
+                        scope
+                            .install_prepared_map_update_point(&lease, pending, |admission| {
+                                for word in [nested_map, key, value] {
+                                    admission.admit(word).unwrap();
+                                }
+                                let mut roots = dreamvm_gc::Rootset::with_capacity(3);
+                                roots.push(&mut nested_map);
+                                roots.push(&mut key);
+                                roots.push(&mut value);
+                                Ok::<_, Infallible>((roots, (), 0, 1, 2))
+                            })
+                            .unwrap()
+                            .1
+                    }
+                };
+                assert!(commit.changed);
+            }
+        });
         wrapper.roots.slots[2].value = Some(nested_map);
         wrapper.map_snapshots.slots[0].semantic_roots.clear();
         let mut nested_process =

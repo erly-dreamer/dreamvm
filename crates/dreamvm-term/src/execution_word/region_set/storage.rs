@@ -87883,7 +87883,7 @@ mod tests {
     }
 
     #[test]
-    fn lexical_flat_snapshot_crosses_same_vm_term_domains_and_collection() {
+    fn lexical_hybrid_snapshot_crosses_same_vm_term_domains_and_collection() {
         let domain = Domain::new();
         let foreign = Domain::new_term_domain_in(domain.vm.clone());
         let cross_vm = Domain::new();
@@ -87903,11 +87903,56 @@ mod tests {
         let mut owner = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
         let mut map = external_word(1);
         for number in 1..=3 {
-            let (frozen_key, _) = fragments.tuple_root(&[number]);
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(4).unwrap(),
+                vec![
+                    proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+                    proof.fragment_local(
+                        crate::FragmentReferenceKind::Boxed,
+                        segment,
+                        WordOffset::new(2).unwrap(),
+                    ),
+                    proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+                    proof.fragment_small(number).unwrap(),
+                ],
+                vec![
+                    proof
+                        .fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple),
+                    proof
+                        .fragment_object_start(WordOffset::new(2).unwrap(), FragmentObjectShape::Tuple),
+                ],
+            );
+            let root = proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment,
+                WordOffset::new(0).unwrap(),
+            );
+            let (storage, _) = proof
+                .fragment_storage_seal_candidate(vec![structural], vec![root])
+                .seal()
+                .unwrap()
+                .into_parts();
+            let shared = fragments
+                .fragment_domain
+                .begin_local(
+                    storage,
+                    fragments.fragment_domain.empty_local_manifest().unwrap(),
+                )
+                .unwrap()
+                .seal()
+                .unwrap()
+                .into_shared()
+                .unwrap();
+            let group = shared.publish_roots().unwrap();
+            let frozen_key = PersistentRoot::from_fragment_group(group, 0).unwrap();
             let hash = store.map_update_hash_for_test(&frozen_key).unwrap();
             let plan = PreparedTermBuildPlan::build(0, |builder, _| {
                 let element = builder.small(number)?;
-                let tuple = builder.tuple(&[element])?;
+                let inner = builder.tuple(&[element])?;
+                let tuple = builder.tuple(&[inner])?;
                 builder.select_result(tuple)
             })
             .unwrap()
@@ -87965,6 +88010,19 @@ mod tests {
             let source = LiveB5Source::open_region_set_detach(owner).unwrap();
             let (space, start, _) = source
                 .direct_coordinate(key, RelocationWordLocation::Root(0))
+                .unwrap();
+            let DecodedExecutionWord::Direct(inner) = source
+                .word(space, start + 1)
+                .unwrap()
+                .decode_execution()
+                .unwrap()
+                .decode()
+                .unwrap()
+            else {
+                panic!("the outer tuple must retain its compound child")
+            };
+            let (space, start, _) = source
+                .direct_coordinate(inner, RelocationWordLocation::Root(0))
                 .unwrap();
             source
                 .word(space, start + 1)
@@ -88086,6 +88144,11 @@ mod tests {
                         work_charged: 0,
                         ..
                     } => workspace.try_reserve_pending_binding_capacity().unwrap(),
+                    PreparedResidentMapSnapshotProgress::NeedScheduleCapacity { work_charged: 0 } => {
+                        workspace
+                            .try_reserve_pending_hybrid_schedule_capacity()
+                            .unwrap()
+                    }
                     PreparedResidentMapSnapshotProgress::NeedResidentIdentityCapacity {
                         work_charged: 0,
                     } => workspace
@@ -88152,7 +88215,7 @@ mod tests {
                         assert_eq!(has_more, position < 2);
                         break entry;
                     }
-                    progress => panic!("flat snapshot returned {progress:?}"),
+                    progress => panic!("hybrid snapshot returned {progress:?}"),
                 }
             };
             assert_eq!(entry.base_checkpoint(), None);
@@ -88237,7 +88300,7 @@ mod tests {
             &mut skip_hybrid_collection,
         )
         else {
-            panic!("the reverse representation snapshot must expose its last Flat key")
+            panic!("the reverse representation snapshot must expose a resident overlay key")
         };
         assert_eq!(entry.base_checkpoint(), None);
         assert_eq!(entry.value_role(), None);
