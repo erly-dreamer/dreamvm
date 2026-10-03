@@ -644,6 +644,27 @@ fn deferred_local_link_commit_does_not_overtake_an_older_fatal_exit() {
     let mut scheduler = Scheduler::new(AtomTable::default(), selected_bif_table());
     let source = spawn_parked(&mut scheduler, "ordered_link_source");
     let target = spawn_parked(&mut scheduler, "ordered_link_target");
+    let watcher = spawn_parked(&mut scheduler, "ordered_link_watcher");
+    let reference = scheduler
+        .vm_identity_domain()
+        .mint_ref([97, 0, 0])
+        .expect("mint exact local monitor identity");
+    let (monitor_ack, mut monitor_reply) = ProcessEffectAck::channel();
+    queue_and_drain(
+        &mut scheduler,
+        HostOp::Monitor {
+            from: watcher.clone(),
+            target: dreamvm_node_substrate::HostMonitorTarget::Pid(source.clone()),
+            ref_: reference.clone(),
+            deferred: false,
+            ack: Some(monitor_ack),
+        },
+    );
+    drain(&mut scheduler);
+    assert!(matches!(
+        monitor_reply.try_recv(),
+        Ok(Ok(dreamvm_node_substrate::ProcessEffectOutcome::Done))
+    ));
     let (ack, rx) = ProcessEffectAck::channel();
     queue_and_drain(
         &mut scheduler,
@@ -677,27 +698,30 @@ fn deferred_local_link_commit_does_not_overtake_an_older_fatal_exit() {
             to: target.clone(),
         })
         .expect("scheduler holds the host-operation receiver");
-    // Selected exit publication can stage its source before a resident signal
-    // exists. Observe the exact terminal, including the first dispatch result,
-    // rather than peeking through that destination-owned staging boundary.
-    let mut first = Some(scheduler.run_one());
-    let reason = (0..64)
-        .find_map(|_| {
-            let outcome = first.take().unwrap_or_else(|| scheduler.run_one());
-            match outcome {
-                RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Abnormal(reason), _)
-                    if pid == source =>
-                {
-                    Some(dreamvm_etf::owned_to_etf(reason).unwrap())
-                }
-                RunResult::Exception(pid, error) if pid == source => {
-                    panic!("ordered link source raised: {error:?}")
-                }
-                _ => None,
-            }
-        })
-        .expect("the earlier fatal exit settles the exact linked source");
-    assert_eq!(reason, Term::Atom(Atom::known("noproc")));
+    // Owner service can finish the exit without a bytecode-slot Exited result.
+    // The watcher observes the same public terminal reason through DOWN.
+    drain(&mut scheduler);
+    assert!(
+        !scheduler.test_contains_resident(&source),
+        "linked source is physically retired"
+    );
+    assert!(
+        !scheduler.test_contains_resident(&target),
+        "older fatal target is physically retired"
+    );
+    let messages = delivered_messages(&mut scheduler, &watcher);
+    let expected = Term::Tuple(vec![
+        Term::Atom(Atom::known("DOWN")),
+        Term::Reference(reference.to_erly()),
+        Term::Atom(Atom::known("process")),
+        Term::Pid(source.to_erly()),
+        Term::Atom(Atom::known("noproc")),
+    ]);
+    assert_eq!(
+        messages,
+        vec![expected],
+        "the exact linked noproc is delivered once"
+    );
 }
 
 #[test]
