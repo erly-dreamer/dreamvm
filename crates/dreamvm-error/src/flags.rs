@@ -46,6 +46,17 @@ impl ExceptionFlags {
         Self(Self::FLAG_SAVETRACE | Self::FLAG_LOG)
     }
 
+    /// Construct metadata for an incoming signal that terminates its owner.
+    ///
+    /// Signal termination skips catches and exception unwind. The caller
+    /// retains the exact exit reason separately and uses the exit class.
+    /// OTP's `erts_set_self_exiting` selects `EXTAG_EXIT | EXF_PANIC`, kills
+    /// catches, and enters `beam_exit` (`erts/emulator/beam/erl_process.c`).
+    #[must_use]
+    pub const fn signal_exit() -> Self {
+        Self(Self::FLAG_PANIC)
+    }
+
     // -----------------------------------------------------------------------
     // Class bits (lowest two bits of freason) -- managed by Class, not here.
     // Exposed as a mask constant for completeness.

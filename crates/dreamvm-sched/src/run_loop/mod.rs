@@ -877,6 +877,21 @@ impl PendingActiveBeamCompletion {
         }
     }
 
+    pub(crate) fn port_signal_exit(pid: DreamPid, reason: OwnedTerm) -> Self {
+        // An incoming port exit selects a terminal without exception unwind.
+        // Its exact reason is owned; no interpreter stack was raised.
+        Self::uncaught(
+            pid,
+            dreamvm_interp::OwnedUncaughtException::new(
+                dreamvm_error::Class::Exit,
+                dreamvm_error::ExceptionFlags::signal_exit(),
+                reason,
+                OwnedTerm::portable_nil(),
+            ),
+            PostBeamSlotEffect::None,
+        )
+    }
+
     pub(crate) fn preserves_transient_route(&self) -> bool {
         matches!(
             self.post_effect,

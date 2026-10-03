@@ -3814,3 +3814,13 @@ use one thread-bound scalar scope in the VM metrics owner. Synchronous nested
 entry folds and pauses the outer sample, then resumes it after the inner
 suffix settles on return or unwind. The same sampled boundary partitions
 the intervals without charging nested work to both VMs.
+
+An abnormal incoming port exit retains its terminal purpose through owner-exit
+preparation and cleanup retries. A selected BEAM terminal keeps its Task and
+root authority until physical close. Once the exact exit reason is detached,
+that purpose seeds the existing completion carrier only if none is present.
+The scheduler publishes its exit-class result after cleanup and close, with
+an empty signal stack rather than an invented exception-unwind frame. OTP's
+`erl_proc_sig_queue.c` forwards the reason to `erts_set_self_exiting`, which
+sets exit/panic metadata and enters `beam_exit` without exception unwind
+(`erl_process.c`).

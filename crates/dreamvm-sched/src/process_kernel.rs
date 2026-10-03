@@ -6492,6 +6492,8 @@ pub(crate) struct PreparedResidentTerminal {
     #[cfg(feature = "beam")]
     active_completion: Option<crate::run_loop::PendingActiveBeamCompletion>,
     #[cfg(feature = "beam")]
+    port_signal_terminal: bool,
+    #[cfg(feature = "beam")]
     active_reason_replacement: Option<OwnedTerm>,
     #[cfg(feature = "beam")]
     active_status_replacement: Option<ExitStatusReason>,
@@ -9920,6 +9922,17 @@ fn advance_claimed_selected_owner_exit(
         {
             Err(())
         } else if preserve_beam {
+            #[cfg(feature = "beam")]
+            if prepared.prepared.port_signal_terminal
+                && prepared.prepared.active_completion.is_none()
+            {
+                prepared.prepared.active_completion = Some(
+                    crate::run_loop::PendingActiveBeamCompletion::port_signal_exit(
+                        prepared.pid().clone(),
+                        prepared.reason().clone(),
+                    ),
+                );
+            }
             // A BEAM terminal keeps its Task and roots until physical close.
             // Only external execution attachments need taskless reprojection.
             Ok(())
@@ -10642,6 +10655,8 @@ fn prepare_resident_terminal(
         #[cfg(feature = "beam")]
         active_completion: None,
         #[cfg(feature = "beam")]
+        port_signal_terminal: false,
+        #[cfg(feature = "beam")]
         active_reason_replacement: None,
         #[cfg(feature = "beam")]
         active_status_replacement: None,
@@ -10715,6 +10730,8 @@ fn prepare_active_resident_terminal(
         absorb_holder_drop_panic: false,
         #[cfg(feature = "beam")]
         active_completion: None,
+        #[cfg(feature = "beam")]
+        port_signal_terminal: false,
         #[cfg(feature = "beam")]
         active_reason_replacement: None,
         #[cfg(feature = "beam")]
@@ -54844,6 +54861,10 @@ impl ProcessKernel {
                     }
                 }
                 ClaimedSelectedOwnerExitAdvance::Rejected(disposition) => {
+                    #[cfg(feature = "test-observability")]
+                    eprintln!(
+                        "selected owner exit rejection: pid={due_pid:?} disposition={disposition:?}"
+                    );
                     let attempt = match claim
                         .work
                         .as_ref()
@@ -55599,6 +55620,39 @@ impl ProcessKernel {
 
             ResidentTerminalStart::Prepared(prepared) => {
                 self.finish_prepared_selected_resident_terminal(prepared)
+            }
+            ResidentTerminalStart::Missing | ResidentTerminalStart::Deferred => {}
+        }
+    }
+
+    fn exit_process_from_port_signal(&mut self, pid: &DreamPid, reason: ExitReason) {
+        match self
+            .select_resident_exit(pid, reason)
+            .expect("a port signal terminal retains exact owner authority")
+        {
+            ResidentTerminalStart::Ready(mut selected) => {
+                #[cfg(feature = "beam")]
+                {
+                    selected.prepared.port_signal_terminal = true;
+                }
+                self.finish_selected_resident_terminal(selected);
+            }
+            ResidentTerminalStart::Prepared(mut prepared) => {
+                #[cfg(feature = "beam")]
+                {
+                    prepared.prepared.port_signal_terminal = true;
+                    if self.resident_execution_kind(pid) == Some(ResidentExecutionKind::Beam)
+                        && prepared.prepared.active_completion.is_none()
+                    {
+                        prepared.prepared.active_completion = Some(
+                            crate::run_loop::PendingActiveBeamCompletion::port_signal_exit(
+                                prepared.pid().clone(),
+                                prepared.reason().clone(),
+                            ),
+                        );
+                    }
+                }
+                self.finish_prepared_selected_resident_terminal(prepared);
             }
             ResidentTerminalStart::Missing | ResidentTerminalStart::Deferred => {}
         }
@@ -62624,7 +62678,7 @@ impl ProcessKernel {
                     let Some(Signal::PortExit { reason, .. }) = source else {
                         return SelectedSignalFoldService::Retry;
                     };
-                    self.exit_process(resident_pid, reason);
+                    self.exit_process_from_port_signal(resident_pid, reason);
                     #[cfg(feature = "test-observability")]
                     eprintln!(
                         "selected port exit terminal: pid={resident_pid:?} alive={} ownerexit={} status={:?}",
