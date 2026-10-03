@@ -5,24 +5,21 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_port::{PortConfig, PortMessage};
+use dreamvm_port::PortConfig;
+use dreamvm_process::SpawnOpts;
 use dreamvm_resources::env_store::EnvStore;
 use dreamvm_sched::{Scheduler, SchedulerId};
 
 const KEY: &str = "DREAMVM_TEST_PORT_VM_ENV_604f";
 
-fn owner(scheduler: &Scheduler, id: u32) -> dreamvm_term::Pid {
-    scheduler
-        .vm_identity_domain()
-        .mint_pid(id, 0)
-        .expect("test port owner belongs to the scheduler VM")
-}
-
 fn scheduler(environment: Arc<EnvStore>) -> Scheduler {
     Scheduler::with_environment(AtomTable::default(), BifTable::new(), environment)
 }
 
-fn open_env_reader(scheduler: &mut Scheduler, owner_id: u32, handle: &tokio::runtime::Handle) {
+fn open_env_reader(
+    scheduler: &mut Scheduler,
+    handle: &tokio::runtime::Handle,
+) -> (dreamvm_term::Pid, dreamvm_term::Port) {
     let config = PortConfig {
         program: "/bin/sh".to_string(),
         args: vec!["-c".to_string(), format!("printf %s \"${KEY}\"")],
@@ -30,20 +27,42 @@ fn open_env_reader(scheduler: &mut Scheduler, owner_id: u32, handle: &tokio::run
         eof: true,
         ..Default::default()
     };
-    let owner = owner(scheduler, owner_id);
-    scheduler
+    let owner = scheduler.test_admit_resident(SpawnOpts::default());
+    let port = scheduler
         .port_table_mut()
-        .open_port(&config, owner, handle)
+        .open_port(&config, owner.clone(), handle)
         .expect("open environment reader child");
+    (owner, port)
 }
 
-async fn read_child_output(scheduler: &mut Scheduler) -> Vec<u8> {
+async fn read_child_output(
+    scheduler: &mut Scheduler,
+    owner: &dreamvm_term::Pid,
+    port: &dreamvm_term::Port,
+) -> Vec<u8> {
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
             tokio::time::sleep(Duration::from_millis(10)).await;
-            for (_, _, message) in scheduler.port_table_mut().drain_port_messages() {
-                if let PortMessage::Data(bytes) = message {
-                    return bytes;
+            let _ = scheduler.run_one();
+            for _ in 0..64 {
+                let message = match scheduler.test_take_mailbox_message(owner) {
+                    Ok(Some(message)) => message,
+                    Ok(None) => break,
+                    Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                        dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                    )) => continue,
+                    Err(failure) => panic!("child output detach failed: {failure:?}"),
+                };
+                let message = dreamvm_etf::owned_to_etf(message).expect("project child output");
+                if let dreamvm_etf::Term::Tuple(fields) = &message
+                    && fields.len() == 2
+                    && fields[0] == dreamvm_etf::Term::Port(port.to_erly())
+                    && let dreamvm_etf::Term::Tuple(payload) = &fields[1]
+                    && payload.len() == 2
+                    && payload[0] == dreamvm_etf::Term::Atom(erly_symbols::Atom::known("data"))
+                    && let dreamvm_etf::Term::Binary(bytes) = &payload[1]
+                {
+                    return bytes.clone();
                 }
             }
         }
@@ -79,10 +98,14 @@ fn curated_environments_are_isolated_and_inherited_by_real_children() {
     assert!(Arc::ptr_eq(&a.environment(), &sibling.environment()));
     drop(sibling);
 
-    open_env_reader(&mut a, 1, &handle);
-    open_env_reader(&mut b, 2, &handle);
-    let (a_output, b_output) = runtime
-        .block_on(async { tokio::join!(read_child_output(&mut a), read_child_output(&mut b)) });
+    let (a_owner, a_port) = open_env_reader(&mut a, &handle);
+    let (b_owner, b_port) = open_env_reader(&mut b, &handle);
+    let (a_output, b_output) = runtime.block_on(async {
+        tokio::join!(
+            read_child_output(&mut a, &a_owner, &a_port),
+            read_child_output(&mut b, &b_owner, &b_port)
+        )
+    });
     assert_eq!(a_output, b"alpha");
     assert_eq!(b_output, b"beta");
 

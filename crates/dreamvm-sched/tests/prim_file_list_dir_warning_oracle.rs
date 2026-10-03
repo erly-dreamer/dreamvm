@@ -20,11 +20,8 @@ use std::sync::mpsc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 
-use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
 use dreamvm_code_server::ActivatedExecutionModule;
-use dreamvm_error::BifCostMetadata;
 
-use dreamvm_error::BifVisibility;
 use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_process::SpawnOpts;
 #[cfg(feature = "test-observability")]
@@ -33,7 +30,7 @@ use dreamvm_resources::vm_settings::{FilenameWarningMode, NativeNameEncoding};
 
 use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
 
-use dreamvm_term::{BifResolver, Pid as DreamPid};
+use dreamvm_term::Pid as DreamPid;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -45,51 +42,11 @@ fn atom(name: &str) -> EtfTerm {
     EtfTerm::Atom(Atom::from_utf8(name.as_bytes()).expect("fixture atom is UTF-8"))
 }
 
-fn unexpected_fixture_bif<'call>(
-    call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
-) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    call.raise(ExceptionSpec::Badarg)
-        .expect("fixture-only selected terminal installs")
-}
-
 fn fixture_bif_table() -> BifTable {
-    // Naming this selected export also anchors the crate's lexical inventory.
+    // Link the real file provider's lexical inventory into this executable.
     let _encoding_anchor = dreamvm_bif_file::NativeNameEncoding::Utf8;
     let mut table = BifTable::new();
     table.extend_process_bif_resolver();
-
-    // Scheduler construction lowers embedded support modules too. Any
-    // canonical erlang row absent from both real providers gets a closed test
-    // stub. The fixture's file and process operations remain production rows.
-
-    {
-        let missing = dreamvm_bif_erlang::CANONICAL_BIFS
-            .iter()
-            .copied()
-            .filter(|&(module, function, arity)| {
-                let module = Atom::from_utf8(module.as_bytes()).unwrap();
-                let function = Atom::from_utf8(function.as_bytes()).unwrap();
-                table.resolve_bif(&module, &function, arity).is_none()
-                    && table
-                        .resolve_process_bif_index(&module, &function, arity)
-                        .is_none()
-            })
-            .map(|(module, function, arity)| BifRegistration {
-                module,
-                function,
-                arity,
-                cost_model: BifCostModel::Constant(1),
-                func: unexpected_fixture_bif,
-                cost_metadata: BifCostMetadata::legacy(),
-                capability: None,
-                visibility: BifVisibility::Public,
-                native_impl: env!("CARGO_PKG_NAME"),
-                origin: module_path!(),
-            })
-            .collect::<Vec<_>>();
-        table.extend_entries(missing);
-    }
     table
 }
 
@@ -127,7 +84,8 @@ fn assert_list_dir_call_shape(module: &DreamModule, wrapper: &str, arity: u32, t
                     .atom(dest.function)
                     .is_some_and(|value| value.as_str() == "list_dir")
                 && dest.arity == 1
-                && { { dest.bif_ref().is_none() && dest.process_bif_index().is_some() } }
+                && dest.bif_ref().is_none()
+                && dest.process_bif_index().is_some()
         })
         .count();
     assert_eq!(
