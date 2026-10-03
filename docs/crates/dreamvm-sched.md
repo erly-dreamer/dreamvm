@@ -2235,8 +2235,12 @@ that caller's exact trap through the old-generation scan and the code service's
 final publication result because the service already owns the validated
 candidate independently. An exit signal remains queued across both phases and
 is drained immediately after the final result, before a pending exception or
-post-load BEAM instruction. Ordinary purge traps and other retained operations
-keep the interrupt behavior above.
+post-load BEAM instruction. A nonfatal exit during an ordinary purge keeps its
+trap and services an accepted process-liveness reply through the FIFO signal
+prefix. Converting the earlier trapped exit does not resume bytecode or cancel
+the scan; folding its following reply releases the existing purge barrier.
+Fatal signals retain the hard-load candidate barrier above without this fold.
+Other retained operations keep the interrupt behavior above.
 
 OTP authority: `erl_proc_sig_queue.c` `erts_proc_sig_handle_incoming` folds
 every signal it reaches and stops at the one that starts the exit;

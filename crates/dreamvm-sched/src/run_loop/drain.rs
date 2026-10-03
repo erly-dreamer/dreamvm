@@ -11767,6 +11767,16 @@ impl Scheduler {
             })
             .unwrap_or(false);
         if surviving_purge_in_flight || surviving_load_binary_final {
+            if surviving_purge_in_flight
+                && self
+                    .kernel
+                    .with_resident(pid, |process| !process.has_pending_fatal_exit())
+                    .unwrap_or(false)
+            {
+                // A trapped exit cannot strand the FIFO reply completing this purge.
+                // Fold the accepted prefix without resuming or cancelling its trap.
+                self.service_parked_process_liveness(pid);
+            }
             self.kernel
                 .with_resident_ops(|residents| residents.publish_pending_trap(pid));
             return;
