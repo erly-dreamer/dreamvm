@@ -1919,6 +1919,7 @@ dependencies = [
  "dreamvm-port",
  "dreamvm-process",
  "dreamvm-resources",
+ "dreamvm-sched",
  "dreamvm-term",
  "dreamvm-test-fixtures",
  "dreamvm-test-harness",
