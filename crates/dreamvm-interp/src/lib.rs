@@ -53585,10 +53585,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let terms = ctx
                 .term_context
                 .expect("selected net-kernel dispatch retains term context");
-            let result = ctx
-                .atom_table
-                .existing(result.as_str())
-                .expect("the VM atom table retains net-kernel result atoms");
+            let result = match ctx.atom_table.intern(result.as_str()) {
+                Ok(result) => result,
+                Err(_) => {
+                    return Some(Err(self
+                        .process
+                        .request_system_limit_materialization()
+                        .unwrap_or_else(
+                            InterpError::ResidentExceptionMaterializationFailed,
+                        )));
+                }
+            };
             let result = terms
                 .atom_word(&result)
                 .expect("the exact process term context retains admitted atoms");

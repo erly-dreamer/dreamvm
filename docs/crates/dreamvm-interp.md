@@ -631,6 +631,9 @@ classified synchronously before trapping: an alive static owner returns
 The same init snapshot retains the CLI-resolved long/short naming mode outside
 the public flag table, allowing `net_kernel:longnames/0` to remain correct when
 native distribution deliberately withholds `-name` or `-sname` from OTP boot.
+Scalar net-kernel results admit their atom through the calling VM table before
+register publication. Atom capacity refusal requests the existing catchable
+`system_limit` materialization; a bare VM needs no result-atom preseed.
 
 The start intercept validates the whole option set before it queues anything,
 against the same guards `net_kernel:start/2` applies, and declines the call
