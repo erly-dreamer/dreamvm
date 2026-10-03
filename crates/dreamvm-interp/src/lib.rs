@@ -55170,6 +55170,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         if module_name == "erlang" && func_name == "system_flag" && arity == 2 {
+            if let Some(result) = self.try_intercept_selected_scheduler_wall_time(site) {
+                return Some(result);
+            }
             let error_logger = {
                 let ctx = self.proc_ctx.as_deref()?;
                 let terms = ctx.term_context?;
@@ -56343,6 +56346,95 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Err(InterpError::MalformedLexicalOperand);
         }
         Ok(())
+    }
+
+    // Resolve the preloaded trap target before changing X0 so autoload retries
+    // retain the original public arguments. kernel_refc owns enable references.
+    fn try_intercept_selected_scheduler_wall_time(
+        &mut self,
+        site: DispatchSite,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        let context = self.proc_ctx.as_deref()?;
+        let terms = context.term_context?;
+        let key = *self.process.x_regs.first()?;
+        if !with_selected_resident_term(terms, key, |value| {
+            value.atom_name_is("scheduler_wall_time").map_err(|_| ())
+        })
+        .ok()?
+        {
+            return None;
+        }
+        let value = *self.process.x_regs.get(1)?;
+        let boolean = with_selected_resident_term(terms, value, |value| {
+            value
+                .as_atom()
+                .map(|atom| atom.is_some_and(|atom| matches!(atom.as_str(), "true" | "false")))
+                .map_err(|_| ())
+        })
+        .ok()?;
+        if !boolean {
+            return Some(Err(self
+                .process
+                .request_bif_badarg_materialization("erlang", "system_flag", 2)
+                .unwrap_or_else(
+                    InterpError::ResidentExceptionMaterializationFailed,
+                )));
+        }
+        let module = AtomIndex::pack(Atom::known("erts_internal"), 0, 0);
+        let function = AtomIndex::pack(Atom::known("system_flag_scheduler_wall_time"), 0, 0);
+        let resolution = resolve_dynamic_mfa_target(
+            self.cur_module.owner(),
+            context
+                .module_table
+                .as_ref()
+                .or(self.process.module_table.as_ref()),
+            context.code_server.as_deref(),
+            &module,
+            &function,
+            1,
+        );
+        let (owner, entry_ip) = match resolution {
+            DirectMfaTargetResolution::CurrentExport { owner, entry_ip } => (owner, entry_ip),
+            DirectMfaTargetResolution::Absent
+                if context.code_server.is_some()
+                    && !self.process.autoload_already_failed(&module) =>
+            {
+                self.save_dispatch_module();
+                return Some(Err(InterpError::ModuleNotLoaded {
+                    module,
+                    resume_ip: self.process.ip,
+                }));
+            }
+            _ => {
+                return Some(Err(InterpError::ProcessBifPrepublicationFailed {
+                    failure: ResidentStatelessBifFailure::Dispatch,
+                }));
+            }
+        };
+        if !site.is_tail() && self.process.call_stack.try_reserve(1).is_err() {
+            return Some(Err(InterpError::SelectedTraceSemanticService {
+                resume_ip: self.process.ip,
+                allocation_retry: true,
+            }));
+        }
+        // Keep the public call's already admitted trace frame underneath the
+        // helper frame. The helper does not emit a second public entry event.
+        self.process.x_regs[0] = value;
+        if site.is_tail() {
+            self.enter_tail_module(owner);
+        } else {
+            let caller = self.cur_module.replace(owner);
+            self.process.call_stack.push(ReturnFrame {
+                return_ip: self.process.ip + 1,
+                return_module: Some(caller),
+                caller_y_top: self.process.y_top,
+                caller_stack_words: self.process.stack_words,
+                return_trace: None,
+                resident_ets_fold: None,
+            });
+        }
+        self.process.ip = entry_ip;
+        Some(Ok(DispatchStep::Continue))
     }
 
     fn dispatch_selected_apply_mfa(

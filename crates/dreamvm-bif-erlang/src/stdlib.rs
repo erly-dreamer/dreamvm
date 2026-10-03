@@ -2628,11 +2628,6 @@ fn selected_system_flag_plan(
             Some(n) if n >= 0 => Ok(n as usize),
             _ => Err(ExceptionSpec::Badarg),
         };
-        let boolean = || match atom()?.as_str() {
-            "true" => Ok(true),
-            "false" => Ok(false),
-            _ => Err(ExceptionSpec::Badarg),
-        };
         Ok(match name.as_str() {
             "fullsweep_after" => Flag::FullsweepAfter(small()?.min(u16::MAX as usize) as u32),
             "min_heap_size" => Flag::MinHeapSize(small()?),
@@ -2701,7 +2696,9 @@ fn selected_system_flag_plan(
                 "reset" => None,
                 _ => return Err(ExceptionSpec::Badarg),
             }),
-            "scheduler_wall_time" => Flag::SchedulerWallTime { enable: boolean()? },
+            // The interpreter enters the preloaded kernel_refc wrapper. A
+            // reached native body cannot replace its reference ownership.
+            "scheduler_wall_time" => return Err(ExceptionSpec::RustPanic),
             "sequential_tracer" => {
                 let pid = selected_system_flag_projection(value.with_pid(Clone::clone))?;
                 match pid {

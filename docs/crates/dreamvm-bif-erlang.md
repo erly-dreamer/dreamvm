@@ -2668,3 +2668,10 @@ The selected `erts_internal:process_display/2` leaf validates the display type
 before the PID, matching `erl_bif_info.c::erts_internal_process_display_2`.
 It requests the existing ordered introspection lane and returns the owner
 response without borrowing or printing another process from the caller.
+
+Public scheduler-wall-time flag calls enter the interpreter's preloaded
+`erts_internal:system_flag_scheduler_wall_time/1` trap target. The selected
+native `system_flag/2` registration refuses a reached wall-time body with its
+typed framework exception; only the internal low-level writer selects the
+wall-time effect. Public enable references and caller death remain owned by
+`kernel_refc`.

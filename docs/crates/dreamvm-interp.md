@@ -1967,3 +1967,17 @@ branch in `lib/kernel/src/logger_h_common.erl:cancel_repeated_filesync/1`.
 The process-display introspection purpose parses as the existing backtrace
 key, so its execution snapshot retains the same Task qualification and root
 partition. The scheduler owns diagnostic output and the selected response.
+
+Public `erlang:system_flag(scheduler_wall_time, Boolean)` external calls and
+dynamic apply/fun calls enter the preloaded
+`erts_internal:system_flag_scheduler_wall_time/1` body. The interpreter
+qualifies its current module owner before replacing the argument prefix;
+autoload keeps the original call arguments and instruction for retry.
+The existing normal or tail return boundary retains the public call trace,
+while `kernel_refc` owns enable references and caller-death cleanup.
+
+The pinned OTP loader accepts a `bif2` import of `system_flag/2`, but executing
+its trapping wall-time branch aborts with `bad u bif`. The ordinary external
+and dynamic call forms use the preloaded wrapper; a direct guard-opcode
+misroute remains a typed framework refusal rather than acquiring a second
+wall-time counter authority or inventing a destination continuation.
