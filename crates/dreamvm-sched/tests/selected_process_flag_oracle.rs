@@ -673,6 +673,41 @@ fn selected_process_flag_matches_supported_otp_surface() {
     );
     assert_eq!(scenario.run("tail"), Value::atom("false"));
 
+    // The same real flag producer clamps against this VM's configured floor,
+    // rather than a global default. The consecutive calls return each prior
+    // value, exposing both the below-floor clamp and the rounded higher floor.
+    let mut custom_floor = Scenario::new();
+    custom_floor
+        .scheduler
+        .spawn_defaults_store()
+        .with_mut(|defaults| {
+            defaults.min_bin_vheap_size = 376;
+        });
+    let Value::Tuple(fields) = custom_floor.run("run") else {
+        panic!("real process_flag fixture must return its observations");
+    };
+    assert_eq!(fields[13], Value::small(376));
+    assert_eq!(fields[14], Value::small(376));
+    assert_eq!(fields[15], Value::small(75113));
+
+    let mut limits = Scenario::new();
+    limits
+        .scheduler
+        .spawn_defaults_store()
+        .with_mut(|defaults| {
+            defaults.min_heap_size = 100_000;
+        });
+    assert_eq!(
+        limits.run("min_bin_limits"),
+        Value::tuple([
+            Value::small(46422),
+            Value::small(75113),
+            Value::atom("true"),
+            Value::atom("true"),
+        ]),
+        "changing the binary heap floor must preserve both current limits",
+    );
+
     let Some(otp) = run_pinned_otp() else {
         eprintln!("pinned OTP unavailable; process_flag differential excluded precisely");
         return;

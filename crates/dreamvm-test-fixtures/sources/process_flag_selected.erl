@@ -1,7 +1,7 @@
 %% Selected erlang:process_flag/2 lexical CallExt and OTP differential oracle.
 %% Compiled with the OTP version pinned in mise.toml.
 -module(process_flag_selected).
--export([run/0, invalid/0, invalid_nonmutation/0,
+-export([run/0, invalid/0, invalid_nonmutation/0, min_bin_limits/0,
          tail/0, tail_target/0,
          trap_exit_consumer/0, trap_exit_reason_consumer/0,
          priority_consumer/0, priority_peer/0,
@@ -249,3 +249,19 @@ async_dist_consumer() ->
 async_dist_plain() ->
     true = erlang:yield(),
     receive stop -> ok end.
+
+%% Changing the configured floor does not resize either current binary limit.
+min_bin_limits() ->
+    {garbage_collection_info, Before} = process_info(self(), garbage_collection_info),
+    Prior = process_flag(min_bin_vheap_size, 50000),
+    {min_bin_vheap_size, Current} = process_info(self(), min_bin_vheap_size),
+    {garbage_collection_info, After} = process_info(self(), garbage_collection_info),
+    {bin_vheap_block_size, YoungBefore} = gc_info_entry(bin_vheap_block_size, Before),
+    {bin_vheap_block_size, YoungAfter} = gc_info_entry(bin_vheap_block_size, After),
+    {bin_old_vheap_block_size, OldBefore} = gc_info_entry(bin_old_vheap_block_size, Before),
+    {bin_old_vheap_block_size, OldAfter} = gc_info_entry(bin_old_vheap_block_size, After),
+    {Prior, Current, YoungBefore =:= YoungAfter, OldBefore =:= OldAfter}.
+
+gc_info_entry(Key, [{Key, Value} | _]) -> {Key, Value};
+gc_info_entry(Key, [_ | Rest]) -> gc_info_entry(Key, Rest);
+gc_info_entry(Key, []) -> erlang:error({missing_gc_info, Key}).
