@@ -714,6 +714,8 @@ struct SelectRegistration {
     handle: dreamvm_term::Ref,
     owner: Pid,
     inbox: Arc<NativeMessageInbox>,
+    // Readiness completes off-slot, where the scheduler's VM TLS is absent.
+    wake: socket_delivery::SocketDeliveryWaker,
     state: Mutex<SelectRegistrationState>,
     abort: Mutex<Option<AbortHandle>>,
 }
@@ -1366,6 +1368,7 @@ fn new_select_registration_ref(
         handle,
         owner,
         inbox: native_message_inbox::current_or_fallback(),
+        wake: socket_delivery::waker(),
         state: Mutex::new(if active {
             SelectRegistrationState::Armed
         } else {
@@ -1407,7 +1410,7 @@ fn publish_select_notification(
 ) {
     let message = select_notification_message(registration, socket, notification);
     registration.inbox.push(registration.owner.clone(), message);
-    socket_delivery::waker().wake();
+    registration.wake.wake();
 }
 
 fn queue_select_notification(
@@ -1426,7 +1429,7 @@ fn queue_select_notification(
                 .inbox
                 .push(registration.owner.clone(), detached.clone());
             *state = SelectRegistrationState::NotificationQueued(detached);
-            socket_delivery::waker().wake();
+            registration.wake.wake();
         }
         SelectRegistrationState::Waiting => {
             *state = SelectRegistrationState::WaitingReady(detached);
@@ -1455,7 +1458,7 @@ fn activate_select_registration(registration: &SelectRegistration) {
                 .inbox
                 .push(registration.owner.clone(), message.clone());
             *state = SelectRegistrationState::NotificationQueued(message);
-            socket_delivery::waker().wake();
+            registration.wake.wake();
         }
         other => *state = other,
     }

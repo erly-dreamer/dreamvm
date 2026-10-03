@@ -546,7 +546,7 @@ fn signal_drain_at_reduction_boundary_kills_non_receiving_loop() {
         died,
         "a non-trap process in a non-receiving loop must die on a queued \
          abnormal Exit signal (A.15 reduction-boundary signal check); {}",
-        sched.format_process_snapshot()
+        sched.render_process_snapshot()
     );
     assert_terminal_reason(&mut sched, &pid, &observer, &reference, "die");
     assert!(
