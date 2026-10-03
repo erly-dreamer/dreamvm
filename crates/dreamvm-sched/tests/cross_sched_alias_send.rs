@@ -55,6 +55,7 @@ use dreamvm_term::Pid as DreamPid;
 use erly_etf::Term;
 
 type LocalPidKey = (u32, u32);
+type Placement = Arc<Mutex<HashMap<LocalPidKey, usize>>>;
 
 fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> LocalPidKey {
     pid.local_parts(domain)
@@ -103,12 +104,7 @@ fn spawn_parked_receiver(sched: &mut Scheduler, _suffix: &str) -> DreamPid {
 
 /// Build a two-scheduler set with P fixed on scheduler 0 and Q fixed on
 /// scheduler 1. Returns the schedulers plus P and Q.
-fn two_scheds_with_pinned_pair() -> (
-    Vec<Scheduler>,
-    DreamPid,
-    DreamPid,
-    Arc<Mutex<HashMap<LocalPidKey, usize>>>,
-) {
+fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid, Placement) {
     const N: usize = 2;
     let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
