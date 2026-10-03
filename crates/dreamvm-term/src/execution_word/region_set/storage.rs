@@ -33427,7 +33427,8 @@ impl RegionSetOwner {
             old_len: source.descriptor.old_len,
             old_capacity: source.descriptor.old_capacity,
             cold_len: new_cold_len,
-            cold_capacity: source.descriptor.cold_capacity.max(new_cold_len),
+            cold_capacity: Self::term_build_cold_capacity(source.descriptor, new_cold_len)
+                .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?,
         };
         validate_canonical_descriptor_for_build(descriptor_layout)
             .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
@@ -39758,9 +39759,14 @@ impl RegionSetOwner {
         if cold_len <= descriptor.cold_capacity {
             return Ok(descriptor.cold_capacity);
         }
-        cold_len
+        let rounded = cold_len
             .checked_next_power_of_two()
-            .ok_or(RegionSetTermBuildRejection::Capacity)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        Ok(if rounded > MAX_EXECUTION_EXTERNAL_OWNER_SLOT as usize {
+            cold_len
+        } else {
+            rounded
+        })
     }
 
     fn prepare_term_build_candidate(
@@ -75624,6 +75630,23 @@ mod tests {
         reason = "source-preserving refusals return the exact unboxed prepared cohort"
     )]
     fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
+        let boundary_descriptor = CanonicalDescriptor {
+            young_len: 0,
+            young_capacity: 0,
+            old_len: 0,
+            old_capacity: 0,
+            cold_len: 0,
+            cold_capacity: 0,
+        };
+        let needed = (1usize << 27) + 1;
+        let capacity = RegionSetOwner::term_build_cold_capacity(boundary_descriptor, needed)
+            .expect("valid encoded cold geometry remains representable");
+        assert!(capacity >= needed);
+        assert!(capacity <= MAX_EXECUTION_EXTERNAL_OWNER_SLOT as usize);
+        assert!(matches!(
+            RegionSetOwner::term_build_cold_capacity(boundary_descriptor, usize::MAX),
+            Err(RegionSetTermBuildRejection::Capacity)
+        ));
         // Exhausted Flat replacement must back the next geometric spare slot.
         let exhausted_domain = Domain::new();
         let flat = || {

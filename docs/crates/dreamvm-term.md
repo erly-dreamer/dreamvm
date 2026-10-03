@@ -522,11 +522,14 @@ before assigning that slot last. It performs no heap mutation or movement and
 therefore enumerates no complete root inventory. Other semantic consumers keep
 their existing complete-root transactions; refusal restores the same admission.
 
-Flat-map point replacement and promotion preserve the remaining native typed-record
-tail after charging their added records against it, and back the destination's
-already selected vacant descriptor slots through the same resident reserve helper.
-Cold capacity and growth choices remain unchanged. The unpublished B5 layout and
-its existing allocation accounting include the reserve before publication.
+Flat-map point replacement and promotion preserve the remaining native
+typed-record tail after charging their added records against it, and back the
+destination's vacant descriptor slots through the same resident reserve helper.
+Flat point replacement uses the ordinary term-build cold-slot growth rule:
+fitting capacity stays unchanged, and an exhausted directory selects checked
+power-of-two capacity, falling back to the exact required capacity when rounding
+would exceed the encoded slot limit. The unpublished B5 layout and its allocation
+accounting include backing for those spare slots before publication.
 
 An empty owner contains only its B5 header. A fully qualified literal or generic
 import with no new physical words, starts, records or origin metadata publishes
