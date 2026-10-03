@@ -8,46 +8,51 @@
 //! contains).
 
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_term::{ReprOwned, Term};
+use erly_etf::Term;
+
+#[path = "support/selected_bif.rs"]
+mod selected_bif;
 use erly_symbols::Atom;
 use std::sync::Arc;
 
 fn atom_term(name: &str) -> Term {
-    Term::atom(Atom::from_utf8(name.as_bytes()).expect("valid atom"))
+    Term::Atom(Atom::from_utf8(name.as_bytes()).expect("valid atom"))
 }
 
 fn nil() -> Term {
-    Term::nil()
+    Term::Nil
 }
 
 fn charlist(s: &str) -> Term {
-    let mut acc = nil();
-    for ch in s.chars().rev() {
-        acc = Term::cons(Term::from(ch as i64), acc);
+    Term::List {
+        elements: s.chars().map(|ch| Term::Integer(ch as i32)).collect(),
+        tail: Box::new(Term::Nil),
     }
-    acc
 }
 
-fn call_os(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
-    let bif_ref = table
-        .lookup("os", func, args.len() as u32)
-        .unwrap_or_else(|| panic!("os:{func}/{} not registered", args.len()));
-    table.dispatch(bif_ref, args).into_sync_result()
+fn call_os(
+    table: &BifTable,
+    func: &str,
+    args: &[Term],
+) -> Result<Term, dreamvm_bif_traits::ExceptionSpec> {
+    selected_bif::call(table, "os", func, args)
 }
 
 fn flatten_charlist(t: &Term) -> Option<String> {
     let mut out = String::new();
-    let mut cur = t.clone();
+    let mut cur = t;
     loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => return Some(out),
-            ReprOwned::Cons(cell_h, cell_t) => {
-                let (head, tail) = (cell_h, cell_t);
-                let n = match head.into_repr_owned() {
-                    ReprOwned::Int(n) => n,
-                    _ => return None,
-                };
-                out.push(char::from_u32(n as u32)?);
+        match cur {
+            Term::Nil => return Some(out),
+            Term::List { elements, tail } => {
+                for head in elements {
+                    let n = match head {
+                        Term::SmallInteger(n) => u32::from(*n),
+                        Term::Integer(n) => u32::try_from(*n).ok()?,
+                        _ => return None,
+                    };
+                    out.push(char::from_u32(n)?);
+                }
                 cur = tail;
             }
             _ => return None,
@@ -95,9 +100,9 @@ fn getenv_1_rejects_a_binary_var_name() {
     // enumeration. DREAM used to accept one, on a since-removed rustdoc claim
     // that release config layers pass binary names; they do not.
     let t = BifTable::new();
-    let arg = Term::binary(b"PATH".to_vec());
+    let arg = Term::Binary(b"PATH".to_vec());
     let err = call_os(&t, "getenv", &[arg]).expect_err("a binary name must be badarg");
-    assert_eq!(err.class, dreamvm_error::Class::Error);
+    assert_eq!(err, dreamvm_bif_traits::ExceptionSpec::Badarg);
 }
 
 #[test]
@@ -114,8 +119,9 @@ fn getenv_1_empty_charlist_is_false() {
 #[test]
 fn getenv_1_non_string_arg_is_badarg() {
     let t = BifTable::new();
-    let err = call_os(&t, "getenv", &[Term::from(42i64)]).expect_err("integer name must be badarg");
-    assert_eq!(err.class, dreamvm_error::Class::Error);
+    let err =
+        call_os(&t, "getenv", &[Term::SmallInteger(42)]).expect_err("integer name must be badarg");
+    assert_eq!(err, dreamvm_bif_traits::ExceptionSpec::Badarg);
 }
 
 // ---------------------------------------------------------------------------
@@ -133,20 +139,21 @@ fn getenv_1_non_string_arg_is_badarg() {
 /// Walk a term list; call `f({key, value})` for each entry.
 /// Panics if the list shape is wrong or a pair is not a 2-tuple.
 fn walk_env_list(list: Term, mut f: impl FnMut(String, String)) {
-    let mut cur = list;
+    let mut cur = &list;
     loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => break,
-            ReprOwned::Cons(cell_h, cell_t) => {
-                let (head, tail) = (cell_h, cell_t);
-                // Each element must be a 2-tuple {KeyCharlist, ValueCharlist}.
-                let pair = match head.into_repr_owned() {
-                    ReprOwned::Tuple(v) if v.len() == 2 => v,
-                    other => panic!("os:env/0 entry must be a 2-tuple, got {other:?}"),
-                };
-                let key = flatten_charlist(&pair[0]).expect("os:env/0 key must be a charlist");
-                let val = flatten_charlist(&pair[1]).expect("os:env/0 value must be a charlist");
-                f(key, val);
+        match cur {
+            Term::Nil => break,
+            Term::List { elements, tail } => {
+                for head in elements {
+                    let Term::Tuple(pair) = head else {
+                        panic!("os:env/0 entry must be a tuple: {head:?}");
+                    };
+                    assert_eq!(pair.len(), 2, "os:env/0 pair arity");
+                    let key = flatten_charlist(&pair[0]).expect("os:env/0 key must be a charlist");
+                    let val =
+                        flatten_charlist(&pair[1]).expect("os:env/0 value must be a charlist");
+                    f(key, val);
+                }
                 cur = tail;
             }
             other => panic!("os:env/0 must return a proper list, got {other:?}"),
@@ -265,26 +272,19 @@ fn env_and_children_preserve_non_utf8_host_bytes() {
 #[test]
 fn pre_loaded_returns_full_otp_29_preloaded_set() {
     let t = BifTable::new();
-    let bif_ref = t
-        .lookup("erlang", "pre_loaded", 0)
-        .expect("erlang:pre_loaded/0 registered");
-    let result_br = t.dispatch(bif_ref, &[]);
-    let result = match result_br {
-        dreamvm_error::NativeOutcome::Return(t) => t,
-        _ => panic!("expected NativeOutcome::Return"),
-    };
-
-    // Walk the list, collect the atom names.
+    let result =
+        selected_bif::call(&t, "erlang", "pre_loaded", &[]).expect("canonical preloaded result");
     let mut names: Vec<String> = Vec::new();
-    let mut cur = result;
+    let mut cur = &result;
     loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => break,
-            ReprOwned::Cons(cell_h, cell_t) => {
-                let (head, tail) = (cell_h, cell_t);
-                match head.into_repr_owned() {
-                    ReprOwned::Atom(a) => names.push(a.atom().as_str().to_owned()),
-                    other => panic!("pre_loaded entries must be atoms, got {other:?}"),
+        match cur {
+            Term::Nil => break,
+            Term::List { elements, tail } => {
+                for head in elements {
+                    match head {
+                        Term::Atom(atom) => names.push(atom.as_str().to_owned()),
+                        other => panic!("pre_loaded entries must be atoms, got {other:?}"),
+                    }
                 }
                 cur = tail;
             }
