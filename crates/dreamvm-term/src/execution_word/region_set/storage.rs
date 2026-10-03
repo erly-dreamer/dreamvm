@@ -88809,6 +88809,10 @@ mod tests {
             let child_right = builder.tuple(&[two])?;
             let nested_left = builder.tuple(&[child_left])?;
             let nested_right = builder.tuple(&[child_right])?;
+            let stored_map = builder.canonical_map(
+                &[(fields_right, one)],
+                CanonicalMapBuildBudget::new(1, 1, 100_000, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES),
+            )?;
             let output = builder.tuple(&[
                 arity_left,
                 arity_right,
@@ -88819,6 +88823,7 @@ mod tests {
                 nested_left,
                 nested_right,
                 fields_equal,
+                stored_map,
             ])?;
             builder.select_result(output)
         })
@@ -88839,7 +88844,7 @@ mod tests {
             .unwrap();
         let tuple_roots = tuple_owner
             .with_term_ref(&domain.lease, commit.exported_root, |term| {
-                (0..9)
+                (0..10)
                     .map(|index| term.tuple_element_word(index).unwrap().unwrap())
                     .collect::<Vec<_>>()
             })
@@ -88886,6 +88891,119 @@ mod tests {
                 }
             }
         }
+        let mut direct = PreparedMapUpdateCandidateSemanticWorkspace::new();
+        match tuple_owner
+            .prepare_map_update_flat_key_order(
+                &domain.lease,
+                53,
+                9,
+                0,
+                2,
+                PreparedMapUpdateResidentRootSet::new(&tuple_roots, &[]),
+                &capability,
+                &mut direct,
+                64,
+            )
+            .unwrap()
+        {
+            PreparedMapUpdateCandidateSemanticProgress::ReadyOrder {
+                order,
+                work_charged,
+            } => {
+                assert_eq!(order, core::cmp::Ordering::Less);
+                assert!(work_charged <= 64);
+            }
+            other => panic!("fitting scoped candidate order returned {other:?}"),
+        }
+        assert!(direct.is_clear());
+        assert_eq!(tuple_roots.len(), 10);
+
+        let mut fallback = PreparedMapUpdateCandidateSemanticWorkspace::new();
+        let need = match tuple_owner
+            .prepare_map_update_flat_key_order(
+                &domain.lease,
+                53,
+                9,
+                0,
+                2,
+                PreparedMapUpdateResidentRootSet::new(&tuple_roots, &[]),
+                &capability,
+                &mut fallback,
+                1,
+            )
+            .unwrap()
+        {
+            PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
+                need,
+                work_charged,
+            } => {
+                assert!(work_charged <= 1);
+                need
+            }
+            other => panic!("small scoped candidate budget returned {other:?}"),
+        };
+        assert_eq!(need.source_role(), 9);
+        assert!(matches!(
+            need.locus,
+            PreparedMapUpdateResidentSemanticRootLocus::FlatEntry {
+                parent_role: 9,
+                pair: 0,
+                pair_count: 1,
+            }
+        ));
+        let rejection = tuple_owner
+            .prepare_map_update_flat_key_order(
+                &domain.lease,
+                53,
+                9,
+                0,
+                2,
+                PreparedMapUpdateResidentRootSet::new(&tuple_roots, &[]),
+                &capability,
+                &mut fallback,
+                64,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            rejection.rejection,
+            PreparedMapUpdateCandidateSemanticRejection::Plan(
+                PreparedMapUpdateSemanticPlanRejection::Candidate
+            )
+        ));
+        assert!(fallback.expects_resident_semantic_root(&need));
+        let mut candidate = ExecutionWord::nil();
+        tuple_owner
+            .fulfill_lexical_map_update_resident_semantic_root(
+                &domain.lease,
+                &capability,
+                tuple_roots[9],
+                53,
+                9,
+                &need,
+                &mut candidate,
+            )
+            .unwrap();
+        let mut roots = tuple_roots.clone();
+        let candidate_role = roots.len();
+        roots.push(candidate);
+        fallback.accept_flat_point_candidate_root(&need).unwrap();
+        assert_eq!(
+            try_finish_map_update_semantic_pair_for_test(
+                &tuple_owner,
+                &domain.lease,
+                &capability,
+                53,
+                &mut fallback,
+                &mut roots,
+                PreparedLexicalSemanticPurpose::FlatMapKeyOrder,
+                2,
+                candidate_role,
+                None,
+                1,
+            )
+            .unwrap(),
+            PreparedLexicalSemanticResult::Ordering(core::cmp::Ordering::Less)
+        );
         tuple_owner.close();
         owner.close();
     }

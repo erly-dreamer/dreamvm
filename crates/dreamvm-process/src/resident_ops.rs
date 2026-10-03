@@ -1417,6 +1417,22 @@ trait CurrentProcessHeapBackend {
         dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
         dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
     >;
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_map_update_flat_key_order(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        source_role: usize,
+        pair: usize,
+        incoming_role: usize,
+        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    >;
     fn map_update_candidate_count(
         &mut self,
         lease: &SchedulerTermLease,
@@ -1866,6 +1882,35 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
             source,
             pair,
             workspace,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_map_update_flat_key_order(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        source_role: usize,
+        pair: usize,
+        incoming_role: usize,
+        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        self.prepare_map_update_flat_key_order(
+            lease,
+            update_generation,
+            source_role,
+            pair,
+            incoming_role,
+            roots,
+            capability,
+            workspace,
+            work_budget,
         )
     }
 
@@ -2812,6 +2857,40 @@ impl<'scope> ProcessTermContext<'scope> {
                 pair,
                 workspace,
             )
+    }
+
+    /// Compare a Flat insertion candidate or request its ordinary key root.
+    ///
+    /// The heap loan ends before either scalar ordering or root admission is
+    /// returned. No candidate word is retained by this context.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn prepare_map_update_flat_key_order(
+        &self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        source_role: usize,
+        pair: usize,
+        incoming_role: usize,
+        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        self.heap.borrow_mut().prepare_map_update_flat_key_order(
+            lease,
+            update_generation,
+            source_role,
+            pair,
+            incoming_role,
+            roots,
+            capability,
+            workspace,
+            work_budget,
+        )
     }
 
     /// Count one exact overlay-first candidate route.

@@ -5,6 +5,11 @@ heap authority.
 
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
+The process term context forwards Flat insertion ordering through its existing
+scoped heap loan. A decided comparison returns only scalar order and charged
+work; unsupported candidates retain the ordinary root-admission need. No child
+word or immutable reader escapes that loan.
+
 ADR 0049 selects the C1 resident-message target in this scope. Slice 5b stores
 only `Heap(ExecutionWord)` and has no dormant attachment arm. Slice 5c may
 later select and introduce a heap-or-attached schema after its independent
