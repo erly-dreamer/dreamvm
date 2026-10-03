@@ -37,7 +37,7 @@
 //! over one shared `Environment`, P pinned to scheduler 0 and Q to scheduler 1
 //! by the explicit resolver. Fixed residency keeps both processes on those
 //! owners. The alias is created for P (owner on scheduler 0); the send runs on
-//! scheduler 1 through Q's exact resident callback context;
+//! scheduler 1 through a real BEAM sender on Q's exact owner;
 //! the cross-scheduler arm enqueues onto scheduler 0's inbox; scheduler 0's
 //! `run_one` drains it into P's Store-owned mailbox. Every step is explicit, with no thread
 //! races. At N=1 the same primitives take the local fast path (covered by the
@@ -51,7 +51,8 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
+use dreamvm_term::{AtomIndex, Pid as DreamPid};
+use erly_etf::Term;
 
 type LocalPidKey = (u32, u32);
 
@@ -129,12 +130,20 @@ fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> DreamPid {
 
 /// Build a two-scheduler set with P fixed on scheduler 0 and Q fixed on
 /// scheduler 1. Returns the schedulers plus P and Q.
-fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
+fn two_scheds_with_pinned_pair() -> (
+    Vec<Scheduler>,
+    DreamPid,
+    DreamPid,
+    Arc<Mutex<HashMap<LocalPidKey, usize>>>,
+) {
     const N: usize = 2;
     let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
 
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let primary = Scheduler::new(AtomTable::default(), bifs);
     let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
@@ -165,7 +174,7 @@ fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
     assert!(scheds[SCHED_Q].test_contains_resident(&q));
     assert!(!scheds[SCHED_Q].test_contains_resident(&p));
 
-    (scheds, p, q)
+    (scheds, p, q, placement)
 }
 
 /// Drive a scheduler a few slots so a freshly-enqueued cross-sched inbox signal
@@ -174,17 +183,6 @@ fn settle(sched: &mut Scheduler) {
     for _ in 0..8 {
         let _ = sched.run_one();
     }
-}
-
-/// Whether `msg` is the `{tag, payload}` 2-tuple this test sends as a reply.
-fn is_reply_tuple(msg: &Term, tag: &str) -> bool {
-    let ReprView::Tuple(t) = msg.view() else {
-        return false;
-    };
-    if t.len() != 2 {
-        return false;
-    }
-    matches!(t.first().map(|e| e.view()), Some(ReprView::Atom(a)) if a.atom().as_str() == tag)
 }
 
 // ---------------------------------------------------------------------------
@@ -196,7 +194,7 @@ fn is_reply_tuple(msg: &Term, tag: &str) -> bool {
 /// return `None`.
 #[test]
 fn alias_registered_on_sched0_resolves_on_sched1() {
-    let (mut scheds, p, _q) = two_scheds_with_pinned_pair();
+    let (mut scheds, p, _q, _) = two_scheds_with_pinned_pair();
 
     // P creates an alias for itself through scheduler 0's shared registry
     // handle.
@@ -227,8 +225,7 @@ fn alias_registered_on_sched0_resolves_on_sched1() {
 ///
 /// This is exactly the Elixir `Task.async`/`Task.await` reply shape: the owner P
 /// (on scheduler 0) holds an alias; a worker Q (on scheduler 1) replies with
-/// `send(Alias, {reply, Value})`. The send runs through scheduler 1's resident
-/// operations, resolves the alias to P via the node-global registry, and routes
+/// `send(Alias, {reply, Value})`. The real send opcode runs on scheduler 1, resolves the alias to P via the node-global registry, and routes
 /// the message to P's home scheduler (0) via the chunk-5d seam. After scheduler
 /// 0 drains its inbox the reply is in P's mailbox.
 ///
@@ -237,7 +234,7 @@ fn alias_registered_on_sched0_resolves_on_sched1() {
 /// the `(EXIT) normal` crash.
 #[test]
 fn alias_send_from_sibling_reaches_owner_mailbox() {
-    let (mut scheds, p, q) = two_scheds_with_pinned_pair();
+    let (mut scheds, p, _parked_q, placement) = two_scheds_with_pinned_pair();
 
     // P registers an alias for itself.
     let alias = scheds[SCHED_P]
@@ -247,21 +244,38 @@ fn alias_send_from_sibling_reaches_owner_mailbox() {
     scheds[SCHED_P]
         .test_with_resident_ops(|residents| residents.insert_alias(alias.clone(), p.clone()));
 
-    // Q (on scheduler 1) sends `{reply, ok}` to P's alias. P is not resident in
-    // scheduler 1's Store.
-    let alias_term = Term::reference(alias.clone());
-    let reply = Term::tuple(vec![
-        Term::atom_indexed(scheds[SCHED_Q].atom_table().intern("reply").unwrap()),
-        Term::atom_indexed(scheds[SCHED_Q].atom_table().intern("ok").unwrap()),
+    // A real BEAM sender on scheduler 1 sends the exact reply to P's alias.
+    let reply = Term::Tuple(vec![
+        Term::Atom(erly_symbols::Atom::known("reply")),
+        Term::Atom(erly_symbols::Atom::known("ok")),
     ]);
-    let delivered = scheds[SCHED_Q]
-        .test_with_resident_ops(|residents| residents.deliver_send(&q, &alias_term, &reply, true))
-        .expect("alias send must not be a shape error");
-    assert_eq!(
-        delivered,
-        Some(p.clone()),
-        "the alias send must resolve to P and route to its home (not drop, not \
-         badarg) -- the alias is node-global and the owner is sibling-owned"
+    let scheduler = &mut scheds[SCHED_Q];
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+        "selected_send_destinations",
+    ))
+    .expect("parse real alias sender");
+    let portable = dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower real alias sender");
+    let module = scheduler
+        .activate_portable_module(Arc::new(portable))
+        .expect("activate exact alias sender");
+    let function = scheduler.atom_table().intern("bang_wait").unwrap();
+    let entry = scheduler
+        .prepare_selected_direct_entry(function, &[Term::Reference(alias.to_erly()), reply.clone()])
+        .expect("prepare canonical alias and reply arguments");
+    let q = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
+    placement
+        .lock()
+        .unwrap()
+        .insert(local_pid_key(&q, scheduler.vm_identity_domain()), SCHED_Q);
+    settle(scheduler);
+    assert!(
+        scheduler.test_contains_resident(&q),
+        "the exact sender remains parked after sending"
+    );
+    assert!(
+        !scheds[SCHED_P].cross_sched_inbox_is_empty(),
+        "the alias send reaches P's exact home ingress"
     );
 
     // P's mailbox is still empty: the message is on scheduler 0's cross-sched
@@ -277,21 +291,20 @@ fn alias_send_from_sibling_reaches_owner_mailbox() {
     // Drain scheduler 0's inbox: the reply lands in P's mailbox.
     settle(&mut scheds[SCHED_P]);
 
-    scheds[SCHED_P]
-        .test_with_resident(&p, |p_proc| {
-            assert_eq!(
-                p_proc.inbox.message_len(),
-                1,
-                "P must have received exactly the routed alias reply"
-            );
-            assert!(
-                p_proc
-                    .inbox
-                    .message_iter()
-                    .any(|m| is_reply_tuple(m, "reply")),
-                "P's mailbox must hold the {{reply, ok}} message routed from the sibling \
-                 scheduler via P's alias (the 5e Task.async reply that was dropped)"
-            );
-        })
-        .expect("P still on sched 0");
+    assert_eq!(
+        scheds[SCHED_P].test_with_resident(&p, |process| process.inbox.message_len()),
+        Some(1),
+        "P receives exactly one routed alias reply",
+    );
+    let message = loop {
+        match scheds[SCHED_P].test_take_mailbox_message(&p) {
+            Ok(Some(message)) => break message,
+            Ok(None) => panic!("the routed alias reply is absent"),
+            Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            )) => continue,
+            Err(error) => panic!("exact alias mailbox observation failed: {error:?}"),
+        }
+    };
+    assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(), reply);
 }
