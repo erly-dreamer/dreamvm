@@ -131,7 +131,7 @@ fn sender_pid(scheduler: &Scheduler, id: u32) -> Pid {
 fn park_a_victim(trap_exit: bool) -> (Scheduler, Pid, Pid) {
     let mut sched = Scheduler::new(AtomTable::default(), bif_table_with_park());
 
-    dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
     for fixture in ["otp/erlang", "otp/erts_internal"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
             .expect("parse pinned signal wrapper");
@@ -269,10 +269,42 @@ fn mint_ref(sched: &Scheduler, id: u32) -> Ref {
         .expect("valid local reference")
 }
 
+fn await_relationship_admission(
+    sched: &mut Scheduler,
+    mut reply: tokio::sync::oneshot::Receiver<
+        Result<dreamvm_node_substrate::ProcessEffectOutcome, dreamvm_node_substrate::ProcessEffectError>,
+    >,
+) {
+    for _ in 0..400 {
+        match reply.try_recv() {
+            Ok(outcome) => {
+                outcome.expect("admit the complete relationship before appending fatal");
+                return;
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+            Err(error) => panic!("relationship acknowledgement closed: {error:?}"),
+        }
+        if matches!(sched.run_one(), RunResult::Drained) {
+            sched.park_for_io_public(1);
+        }
+    }
+    panic!("relationship admission exceeded the existing drive bound");
+}
+
+fn take_observed_message(sched: &mut Scheduler, pid: &Pid) -> Option<dreamvm_term::OwnedTerm> {
+    match sched.test_take_mailbox_message(pid) {
+        Ok(message) => message,
+        Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+            dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+        )) => None,
+        Err(failure) => panic!("mailbox observation failed: {failure:?}"),
+    }
+}
+
 /// Observe the actual DOWN after the receiver's canonical signal service.
 fn queued_down_reason(sched: &mut Scheduler, observer: &Pid, mref: &Ref) -> Option<erly_etf::Term> {
     for _ in 0..400 {
-        if let Ok(Some(message)) = sched.test_take_mailbox_message(observer) {
+        if let Some(message) = take_observed_message(sched, observer) {
             let message = dreamvm_etf::owned_to_etf(message).expect("project monitor reply");
             if let erly_etf::Term::Tuple(fields) = &message {
                 if fields.len() == 5
@@ -302,7 +334,7 @@ fn atom_name(term: &erly_etf::Term) -> String {
 /// it ever received the victim's continuation message.
 fn drive_and_watch(sched: &mut Scheduler, watcher: &Pid) -> bool {
     for _ in 0..400 {
-        if let Ok(Some(message)) = sched.test_take_mailbox_message(watcher) {
+        if let Some(message) = take_observed_message(sched, watcher) {
             let message = dreamvm_etf::owned_to_etf(message).expect("watcher continuation payload");
             assert!(matches!(&message, erly_etf::Term::Atom(atom) if atom.as_str() == "done"), "unexpected watcher message: {message:?}");
             return true;
@@ -328,6 +360,13 @@ fn a_monitor_queued_ahead_of_a_fatal_exit_still_answers_its_observer() {
     let observer = quiet_peer(&mut sched);
     let mref = mint_ref(&sched, 41);
 
+    // The origin half exists before its identity-only signal is queued.
+    sched.test_with_resident_mut_preserving_membership(&observer, |process| {
+        process.rare_mut().monitors_out.insert(
+            mref.clone(),
+            dreamvm_process::OutgoingMonitorTarget::Pid(victim.clone()),
+        );
+    });
     sched.test_with_resident_mut_preserving_membership(&victim, |process| {
         process.push_signal(Signal::Monitor {
             ref_id: mref.clone(),
@@ -391,6 +430,10 @@ fn a_link_queued_ahead_of_a_fatal_exit_still_reaches_the_linker() {
         process.flags.trap_exit = true;
     });
 
+    // Retain the producer's origin half while the target half remains queued.
+    sched.test_with_resident_mut_preserving_membership(&linker, |process| {
+        process.rare_mut().links.insert(victim.clone());
+    });
     sched.test_with_resident_mut_preserving_membership(&victim, |process| {
         process.push_signal(Signal::link(linker.clone()));
     });
@@ -399,7 +442,7 @@ fn a_link_queued_ahead_of_a_fatal_exit_still_reaches_the_linker() {
 
     let mut reason = None;
     for _ in 0..400 {
-        if let Ok(Some(message)) = sched.test_take_mailbox_message(&linker) {
+        if let Some(message) = take_observed_message(&mut sched, &linker) {
             let message = dreamvm_etf::owned_to_etf(message).expect("project linked EXIT");
             let erly_etf::Term::Tuple(fields) = &message else {
                 panic!("linked EXIT must be a tuple");
@@ -475,6 +518,11 @@ fn an_unlink_queued_ahead_of_a_fatal_exit_is_still_acknowledged() {
 /// continuation, not survive with its parked operation quietly abandoned.
 #[test]
 fn a_port_exit_to_a_parked_non_trapping_owner_is_fatal() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("port settlement runtime");
+    let _runtime = runtime.enter();
     let (mut sched, victim, watcher) = park_a_victim(false);
     exit_owned_port(&mut sched, &victim);
 
@@ -506,16 +554,26 @@ fn a_port_exit_to_a_parked_non_trapping_owner_is_fatal() {
 /// `normal` a resumed owner would report on falling out of its function.
 #[test]
 fn a_port_exit_reports_its_own_reason_to_the_owners_monitor() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("port settlement runtime");
+    let _runtime = runtime.enter();
     let (mut sched, victim, _watcher) = park_a_victim(false);
     let observer = quiet_peer(&mut sched);
     let mref = mint_ref(&sched, 43);
-    sched.test_with_resident_mut_preserving_membership(&victim, |process| {
-        process.push_signal(Signal::Monitor {
-            ref_id: mref.clone(),
-            by: observer.clone(),
-            registered_name: None,
-        });
-    });
+    let (ack, reply) = dreamvm_node_substrate::ProcessEffectAck::channel();
+    sched
+        .host_op_sender()
+        .send(dreamvm_node_substrate::HostOp::Monitor {
+            from: observer.clone(),
+            target: dreamvm_node_substrate::HostMonitorTarget::Pid(victim.clone()),
+            ref_: mref.clone(),
+            deferred: false,
+            ack: Some(ack),
+        })
+        .expect("admit the complete monitor before the fatal signal");
+    await_relationship_admission(&mut sched, reply);
     exit_owned_port(&mut sched, &victim);
 
     let reason = queued_down_reason(&mut sched, &observer, &mref)
@@ -533,6 +591,11 @@ fn a_port_exit_reports_its_own_reason_to_the_owners_monitor() {
 /// waits its turn in the queue.
 #[test]
 fn a_port_exit_to_a_parked_trapping_owner_leaves_it_parked() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("port settlement runtime");
+    let _runtime = runtime.enter();
     let (mut sched, victim, watcher) = park_a_victim(true);
     exit_owned_port(&mut sched, &victim);
 
@@ -625,9 +688,7 @@ fn a_system_task_queued_ahead_of_a_fatal_exit_still_answers_its_requester() {
     sched.wake_for_signal(victim.clone());
     let mut reply = None;
     for _ in 0..400 {
-        if let Some(message) = sched
-            .test_take_mailbox_message(&requester)
-            .expect("read the actual requester mailbox")
+        if let Some(message) = take_observed_message(&mut sched, &requester)
         {
             reply = Some(dreamvm_etf::owned_to_etf(message).expect("system-task reply"));
             break;

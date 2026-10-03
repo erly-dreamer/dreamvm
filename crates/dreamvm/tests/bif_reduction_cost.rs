@@ -69,7 +69,7 @@ fn run_terms(
             };
             let reason = dreamvm_etf::owned_to_etf(exception.reason().clone());
             eprintln!("{module}:{fun}/{} exception reason: {reason:?}", args.len());
-            if let Ok(EtfTerm::List { elements, .. }) =
+            if let Ok(EtfTerm::List { ref elements, .. }) =
                 dreamvm_etf::owned_to_etf(exception.stacktrace().clone())
             {
                 if let Some(EtfTerm::Tuple(frame)) = elements.first() {
