@@ -1,8 +1,8 @@
 //! Real-BEAM oracle for `dreamvm_native:get_state/1,2` mailbox settlement.
 //!
-//! `dreamvm_native:get_state` is a DREAM extension, so the compatibility
-//! oracle is the same committed BEAM fixture over the default and selected
-//! runtime profiles. A pinned-OTP companion separately proves the inherited
+//! `dreamvm_native:get_state` is a DREAM extension. The committed BEAM
+//! fixture exercises mailbox settlement through the ordinary selected runtime.
+//! A pinned-OTP companion separately proves the inherited
 //! `sys:get_state` request and reply protocol without treating OTP as an
 //! oracle for DREAM's softened timeout and target-exit results.
 

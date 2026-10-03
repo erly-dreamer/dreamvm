@@ -237,14 +237,10 @@ fn run_probe(
     let module = scheds[SCHED_P]
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("activate process-info probe module");
-    let p = scheds[SCHED_P].spawn_activated_module(
-        module,
-        EntryPoint {
-            function: func,
-            args: vec![Term::Pid(target.to_erly()), key],
-        },
-        SpawnOpts::default(),
-    );
+    let entry = scheds[SCHED_P]
+        .prepare_selected_direct_entry(func, &[Term::Pid(target.to_erly()), key])
+        .expect("prepare process-info probe arguments in the shared VM");
+    let p = scheds[SCHED_P].spawn_activated_module(module, entry, SpawnOpts::default());
     placement.lock().unwrap().insert(
         local_pid_key(&p, scheds[SCHED_P].vm_identity_domain()),
         SCHED_P,
@@ -286,14 +282,13 @@ fn sibling_reply_resumes_the_requester_in_the_same_slot() {
     let module = scheds[SCHED_P]
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("activate same-slot process-info probe");
-    let p = scheds[SCHED_P].spawn_activated_module(
-        module,
-        EntryPoint {
+    let entry = scheds[SCHED_P]
+        .prepare_selected_direct_entry(
             function,
-            args: vec![Term::Pid(q.to_erly()), atom_term("registered_name")],
-        },
-        SpawnOpts::default(),
-    );
+            &[Term::Pid(q.to_erly()), atom_term("registered_name")],
+        )
+        .expect("prepare same-slot probe arguments in the shared VM");
+    let p = scheds[SCHED_P].spawn_activated_module(module, entry, SpawnOpts::default());
     placement.lock().unwrap().insert(
         local_pid_key(&p, scheds[SCHED_P].vm_identity_domain()),
         SCHED_P,
