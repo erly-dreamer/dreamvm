@@ -28208,7 +28208,8 @@ impl RegionSetOwner {
     // either. Every miss restores the original move-only literal sources.
     #[allow(
         clippy::type_complexity,
-        reason = "refusal retains the exact prepared cohort"
+        clippy::result_large_err,
+        reason = "refusal returns the original move-only cohort without allocating"
     )]
     fn try_install_shared_literal_record_build(
         &mut self,
@@ -28658,9 +28659,10 @@ impl RegionSetOwner {
                     },
                     literal_origins,
                 );
-                let retirement_incident = sources.into_iter().fold(false, |incident, source| {
-                    source.retire_contained() || incident
-                });
+                let mut retirement_incident = false;
+                for source in sources {
+                    retirement_incident |= source.retire_contained();
+                }
                 Ok(Ok(RegionSetTermBuildCommit {
                     rewritten_existing_roots: None,
                     exported_root,
@@ -62221,6 +62223,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::result_large_err,
+        reason = "source-preserving refusals return the exact unboxed prepared cohort"
+    )]
     fn fused_tuple_update_relocates_existing_compound_roots_once() {
         let domain = Domain::new();
         let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
@@ -74485,6 +74491,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::result_large_err,
+        reason = "source-preserving refusals return the exact unboxed prepared cohort"
+    )]
     fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
         let domain = Domain::new();
         let descriptor = ResidentFlatMapDescriptor::new(
@@ -79671,6 +79681,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::result_large_err,
+        reason = "source-preserving refusals return the exact unboxed prepared cohort"
+    )]
     fn transaction_local_pin_rewrites_nested_aliases_without_publishing_a_root() {
         let domain = Domain::new();
         let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
