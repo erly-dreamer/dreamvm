@@ -91974,7 +91974,12 @@ mod tests {
                 ]
             })
             .unwrap();
-        for budget in [64, 1] {
+        for (purpose, budget) in [
+            (PreparedLexicalSemanticPurpose::GetMapElements, 64),
+            (PreparedLexicalSemanticPurpose::GetMapElements, 1),
+            (PreparedLexicalSemanticPurpose::MapMembership, 64),
+            (PreparedLexicalSemanticPurpose::MapMembership, 1),
+        ] {
             let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
             let mut semantic_roots = Vec::new();
             let mut admitted = 0;
@@ -91988,7 +91993,7 @@ mod tests {
                         &mut workspace,
                         PreparedMapUpdateResidentRootSet::new(&roots, &semantic_roots),
                         &capability,
-                        PreparedLexicalSemanticPurpose::GetMapElements,
+                        purpose,
                         PreparedLexicalSemanticOperandRef::Resident(roots[0]),
                         Some(0),
                         None,
@@ -92048,6 +92053,9 @@ mod tests {
                 assert_eq!(admitted, 0);
             } else {
                 assert!(admitted > 0);
+            }
+            if purpose == PreparedLexicalSemanticPurpose::MapMembership {
+                continue;
             }
             let selected = owner
                 .finish_map_update_get_map_elements_selection(
