@@ -9,8 +9,11 @@
 //! - Cost assertions: all five BIFs are registered with cost = 1.
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
-use dreamvm_error::Class;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_bif_traits::ExceptionSpec;
+use erly_etf::Term;
+
+#[path = "support/selected_bif.rs"]
+mod selected_bif;
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -18,32 +21,45 @@ use erly_symbols::Atom;
 // ---------------------------------------------------------------------------
 
 fn int(n: i64) -> Term {
-    Term::from(n)
+    if let Ok(n) = u8::try_from(n) {
+        Term::SmallInteger(n)
+    } else {
+        Term::Integer(i32::try_from(n).expect("fixture integer fits ETF"))
+    }
 }
 
 fn float(v: f64) -> Term {
-    Term::from(v)
+    Term::Float(v)
 }
 
 fn atom_term(name: &str) -> Term {
     let a = Atom::from_utf8(name.as_bytes()).expect("valid ASCII atom");
-    Term::atom(a)
+    Term::Atom(a)
 }
 
 fn nil() -> Term {
-    Term::nil()
+    Term::Nil
 }
 
 fn cons(head: Term, tail: Term) -> Term {
-    Term::cons(head, tail)
+    match tail {
+        Term::List { mut elements, tail } => {
+            elements.insert(0, head);
+            Term::List { elements, tail }
+        }
+        tail => Term::List {
+            elements: vec![head],
+            tail: Box::new(tail),
+        },
+    }
 }
 
 fn tuple(elems: Vec<Term>) -> Term {
-    Term::tuple(elems)
+    Term::Tuple(elems)
 }
 
 fn binary(bytes: Vec<u8>) -> Term {
-    Term::binary(bytes)
+    Term::Binary(bytes)
 }
 
 /// Build a proper list from a slice of Terms.
@@ -62,8 +78,14 @@ fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
         .unwrap_or_else(|| panic!("BIF erlang:{function}/{arity} not in registry"))
 }
 
-fn call(function: &str, arity: u32, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
-    (find_bif(function, arity).func)(args).into_sync_result()
+fn call(function: &str, arity: u32, args: &[Term]) -> Result<Term, ExceptionSpec> {
+    assert_eq!(args.len(), arity as usize);
+    selected_bif::call(
+        &dreamvm_bif_erlang::BifTable::new(),
+        "erlang",
+        function,
+        args,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -103,25 +125,25 @@ fn tuple_to_list_mixed_element_types() {
 #[test]
 fn tuple_to_list_badarg_on_integer() {
     let err = call("tuple_to_list", 1, &[int(5)]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn tuple_to_list_badarg_on_nil() {
     let err = call("tuple_to_list", 1, &[nil()]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn tuple_to_list_badarg_on_atom() {
     let err = call("tuple_to_list", 1, &[atom_term("foo")]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn tuple_to_list_badarg_on_binary() {
     let err = call("tuple_to_list", 1, &[binary(vec![1, 2])]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
@@ -168,26 +190,26 @@ fn list_to_tuple_badarg_on_improper_list() {
     // OTP: list_to_tuple([1 | 2]) -> badarg  (improper list: non-Nil tail)
     let improper = cons(int(1), int(2));
     let err = call("list_to_tuple", 1, &[improper]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn list_to_tuple_badarg_on_integer() {
     let err = call("list_to_tuple", 1, &[int(5)]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn list_to_tuple_badarg_on_atom() {
     let err = call("list_to_tuple", 1, &[atom_term("foo")]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn list_to_tuple_badarg_on_tuple() {
     // A tuple is not a list.
     let err = call("list_to_tuple", 1, &[tuple(vec![int(1)])]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
@@ -241,33 +263,33 @@ fn size_of_four_byte_binary_is_four() {
 fn size_badarg_on_integer() {
     // OTP: size(42) -> badarg
     let err = call("size", 1, &[int(42)]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn size_badarg_on_atom() {
     let err = call("size", 1, &[atom_term("hello")]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn size_badarg_on_list() {
     // Lists are not tuples or binaries.
     let err = call("size", 1, &[cons(int(1), nil())]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn size_badarg_on_nil() {
     // [] is not a tuple or binary.
     let err = call("size", 1, &[nil()]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn size_badarg_on_float() {
     let err = call("size", 1, &[float(1.5)]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
@@ -303,25 +325,25 @@ fn byte_size_of_three_byte_binary_is_three() {
 #[test]
 fn byte_size_badarg_on_tuple() {
     let err = call("byte_size", 1, &[tuple(vec![int(1)])]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn byte_size_badarg_on_integer() {
     let err = call("byte_size", 1, &[int(10)]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn byte_size_badarg_on_atom() {
     let err = call("byte_size", 1, &[atom_term("bin")]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn byte_size_badarg_on_list() {
     let err = call("byte_size", 1, &[cons(int(1), nil())]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
@@ -364,25 +386,25 @@ fn bit_size_of_ten_byte_binary_is_eighty() {
 #[test]
 fn bit_size_badarg_on_tuple() {
     let err = call("bit_size", 1, &[tuple(vec![int(1)])]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn bit_size_badarg_on_integer() {
     let err = call("bit_size", 1, &[int(8)]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn bit_size_badarg_on_atom() {
     let err = call("bit_size", 1, &[atom_term("bits")]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
 fn bit_size_badarg_on_nil() {
     let err = call("bit_size", 1, &[nil()]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
+    assert_eq!(err, ExceptionSpec::Badarg);
 }
 
 #[test]
@@ -395,22 +417,29 @@ fn bit_size_cost_is_1() {
 // ---------------------------------------------------------------------------
 
 fn map_term(pairs: Vec<(Term, Term)>) -> Term {
-    Term::map_from_pairs(pairs)
+    Term::Map(pairs)
 }
 
 /// Assert an exception is `error:{badmap, Expected}`.
-fn assert_badmap(ex: &dreamvm_error::Exception, expected: &Term) {
-    assert_eq!(ex.class, Class::Error, "badmap is the error class");
-    match ex.value.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => {
-            match elems[0].view() {
-                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "badmap", "tag must be badmap"),
-                other => panic!("expected badmap tag atom, got {other:?}"),
-            }
-            assert_eq!(&elems[1], expected, "badmap must carry the offending term");
-        }
-        other => panic!("expected {{badmap, _}} tuple, got {other:?}"),
-    }
+fn assert_badmap(ex: &(ExceptionSpec, Option<Term>), expected: &Term) {
+    assert_eq!(ex.0, ExceptionSpec::Badmap, "selected error spec is badmap");
+    assert_eq!(
+        ex.1.as_ref(),
+        Some(expected),
+        "badmap retains the exact offending value"
+    );
+}
+
+fn call_with_exception_value(
+    function: &str,
+    args: &[Term],
+) -> Result<Term, (ExceptionSpec, Option<Term>)> {
+    selected_bif::call_with_exception_value(
+        &dreamvm_bif_erlang::BifTable::new(),
+        "erlang",
+        function,
+        args,
+    )
 }
 
 // erlang:map_size/1 on a non-map raises {badmap, Map}.
@@ -418,7 +447,7 @@ fn assert_badmap(ex: &dreamvm_error::Exception, expected: &Term) {
 #[test]
 fn map_size_badmap_on_non_map() {
     let arg = int(42);
-    let err = call("map_size", 1, std::slice::from_ref(&arg)).unwrap_err();
+    let err = call_with_exception_value("map_size", std::slice::from_ref(&arg)).unwrap_err();
     assert_badmap(&err, &arg);
 }
 
@@ -434,7 +463,7 @@ fn map_size_ok_on_map() {
 #[test]
 fn map_get_badmap_on_non_map() {
     let arg = atom_term("not_a_map");
-    let err = call("map_get", 2, &[atom_term("k"), arg.clone()]).unwrap_err();
+    let err = call_with_exception_value("map_get", &[atom_term("k"), arg.clone()]).unwrap_err();
     assert_badmap(&err, &arg);
 }
 
@@ -443,6 +472,6 @@ fn map_get_badmap_on_non_map() {
 #[test]
 fn is_map_key_badmap_on_non_map() {
     let arg = nil();
-    let err = call("is_map_key", 2, &[atom_term("k"), arg.clone()]).unwrap_err();
+    let err = call_with_exception_value("is_map_key", &[atom_term("k"), arg.clone()]).unwrap_err();
     assert_badmap(&err, &arg);
 }

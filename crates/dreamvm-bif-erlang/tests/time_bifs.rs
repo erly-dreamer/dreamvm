@@ -85,10 +85,48 @@ fn as_int(term: &Term) -> i64 {
 
 #[test]
 fn make_ref_values_are_unique() {
-    let harness = new_harness();
+    // Keep one real scheduler and activated wrapper for the whole identity
+    // sequence, so this probes one VM counter rather than rebuilding a VM
+    // for every reference.
+    let mut bifs = dreamvm_bif_erlang::BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut scheduler =
+        dreamvm_sched::Scheduler::new(dreamvm_atom_table::AtomTable::default(), bifs);
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("fun_call_test"))
+        .expect("parse real apply wrapper");
+    let module = dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower real apply wrapper");
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate one exact wrapper owner");
+    let function = scheduler
+        .atom_table()
+        .intern("apply_local")
+        .expect("wrapper entry");
+    let args = [
+        Term::Export(erly_etf::Export {
+            module: "erlang".parse().expect("module atom"),
+            function: "make_ref".parse().expect("function atom"),
+            arity: 0,
+        }),
+        Term::Nil,
+    ];
     let mut seen = HashSet::new();
     for _ in 0..100_000 {
-        let reference = call(&harness, "make_ref", &[]).expect("make_ref/0 must not error");
+        let entry = scheduler
+            .prepare_selected_direct_entry(function.clone(), &args)
+            .expect("prepare exact reference call");
+        let pid = scheduler.spawn_activated_module(
+            module.clone(),
+            entry,
+            dreamvm_process::SpawnOpts::default(),
+        );
+        let reference = dreamvm_etf::owned_to_etf(
+            scheduler
+                .run_entry(&pid)
+                .expect("make_ref/0 must not error"),
+        )
+        .expect("project actual reference result");
         let Term::Reference(identity) = &reference else {
             panic!("make_ref returned non-reference");
         };

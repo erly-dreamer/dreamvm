@@ -160,6 +160,16 @@ fn normal_completion() -> TrapCompletion {
     ))
 }
 
+fn take_message(sched: &mut Scheduler, pid: &DreamPid) -> Option<dreamvm_term::OwnedTerm> {
+    match sched.test_take_mailbox_message(pid) {
+        Ok(message) => message,
+        Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+            dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+        )) => None,
+        Err(error) => panic!("selected mailbox take failed: {error:?}"),
+    }
+}
+
 fn classify_owned<T: Decode>(source: dreamvm_term::OwnedTerm) -> Delivery<T> {
     use dreamvm_messaging::SelectedDeliveryProgress;
     let mut session = classify::<T>(source, KernelMask::EMPTY);
@@ -566,31 +576,25 @@ fn fiber_call_routes_to_a_registered_server_on_a_sibling_scheduler() {
         .find_map(|_| {
             let _ = scheds[CALLER_SCHED].run_one();
             let _ = scheds[SERVER_SCHED].run_one();
-            scheds[SERVER_SCHED]
-                .test_with_resident(&server, |process| process.inbox.peek_all().first().cloned())
-                .flatten()
+            take_message(&mut scheds[SERVER_SCHED], &server)
         })
         .expect("the fiber's call reaches the sibling server");
 
-    let from = match classify::<Ping>(OwnedTerm::from_raw(&envelope), KernelMask::EMPTY) {
+    let from = match classify_owned::<Ping>(envelope) {
         Delivery::Call { msg, from } => {
             assert_eq!(msg, Ping { seq: 11 });
             from
         }
         _ => panic!("the sibling server receives a $gen_call"),
     };
-    let (target, reply) = from
-        .into_unscoped_reply_message(&Pong { seq: 11 })
-        .expect("the server can encode the reply");
-    assert_eq!(
-        target.as_pid().map(DreamPid::to_erly),
-        Some(fiber.to_erly())
-    );
-    assert!(
-        scheds[SERVER_SCHED]
-            .test_with_resident_ops(|residents| residents.deliver_routed(&fiber, reply)),
-        "the sibling server routes its reply to the calling fiber"
-    );
+    let (target, source) = from
+        .into_unscoped_node_reply_source(Pong { seq: 11 })
+        .unwrap_or_else(|_| panic!("the selected server reply is unscoped"));
+    assert_eq!(target.as_pid().map(DreamPid::to_erly), Some(fiber.to_erly()));
+    scheds[SERVER_SCHED]
+        .host_op_sender()
+        .send_selected_reply_source(server.clone(), target, source)
+        .unwrap_or_else(|_| panic!("the exact server generation admits its reply"));
 
     for _ in 0..20_000 {
         let _ = scheds[CALLER_SCHED].run_one();
@@ -794,22 +798,24 @@ fn fiber_global_call_runs_the_real_resolver_then_monitored_gen_call() {
     let envelope = (0..40_000)
         .find_map(|_| {
             let _ = sched.run_one();
-            sched
-                .test_with_resident(&server, |process| process.inbox.peek_all().first().cloned())
-                .flatten()
+            take_message(&mut sched, &server)
         })
         .expect("the resolved gen_call reaches the server");
-    let from = match classify::<Ping>(OwnedTerm::from_raw(&envelope), KernelMask::EMPTY) {
+    let from = match classify_owned::<Ping>(envelope) {
         Delivery::Call { msg, from } => {
             assert_eq!(msg, Ping { seq: 19 });
             from
         }
         other => panic!("expected the resolved gen_call envelope, got {other:?}"),
     };
-    let (_target, reply) = from
-        .into_unscoped_reply_message(&Pong { seq: 19 })
-        .expect("the test reply remains destination scoped");
-    assert!(sched.test_with_resident_ops(|residents| residents.deliver_routed(&fiber, reply)));
+    let (target, source) = from
+        .into_unscoped_node_reply_source(Pong { seq: 19 })
+        .unwrap_or_else(|_| panic!("the selected server reply is unscoped"));
+    assert_eq!(target.as_pid().map(DreamPid::to_erly), Some(fiber.to_erly()));
+    sched
+        .host_op_sender()
+        .send_selected_reply_source(server.clone(), target, source)
+        .unwrap_or_else(|_| panic!("the exact server generation admits its reply"));
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber, 200_000)
         .expect("the global call resumes on its typed reply");

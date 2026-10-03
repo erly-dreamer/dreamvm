@@ -8,15 +8,21 @@
 //! - All registry entries are reachable.
 
 use dreamvm_bif_erlang::{BIF_REGISTRY, BifTable};
-use dreamvm_error::{BifCostMetadata, BifRegistration, NativeOutcome};
-use dreamvm_term::Term;
+use dreamvm_bif_traits::{
+    BifArgs, BifCostMetadata, BifCostModel, BifRegistration, BifVisibility, NativeCall,
+    NativeOutcome,
+};
+use erly_etf::Term;
+
+#[path = "support/selected_bif.rs"]
+mod selected_bif;
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
 fn int(n: i64) -> Term {
-    Term::from(n)
+    Term::Integer(i32::try_from(n).expect("test integer fits ETF"))
 }
 
 // ---------------------------------------------------------------------------
@@ -74,33 +80,24 @@ fn lookup_add_returns_consistent_bif_ref() {
 
 #[test]
 fn wrapper_requirement_is_attached_to_registered_bif_refs() {
-    fn answer(_args: &[Term]) -> NativeOutcome {
-        NativeOutcome::Return(Term::int(42))
+    fn answer<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutcome<'call> {
+        call.return_small(args, 42)
+            .expect("selected answer terminal")
     }
 
     let mut table = BifTable::new();
-    table.extend_entries([
-        BifRegistration::manual(
-            "wrapper",
-            "answer",
-            0,
-            1,
-            answer as dreamvm_error::BifFn,
-            BifCostMetadata::legacy(),
-            env!("CARGO_PKG_NAME"),
-            module_path!(),
-        ),
-        BifRegistration::manual(
-            "native_only",
-            "answer",
-            0,
-            1,
-            answer as dreamvm_error::BifFn,
-            BifCostMetadata::legacy(),
-            env!("CARGO_PKG_NAME"),
-            module_path!(),
-        ),
-    ]);
+    table.extend_entries(["wrapper", "native_only"].map(|module| BifRegistration {
+        module,
+        function: "answer",
+        arity: 0,
+        cost_model: BifCostModel::Constant(1),
+        func: answer,
+        cost_metadata: BifCostMetadata::legacy(),
+        capability: None,
+        visibility: BifVisibility::Public,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: module_path!(),
+    }));
     table.require_wrapper_module("wrapper");
 
     let wrapped = table.lookup("wrapper", "answer", 0).unwrap();
@@ -150,47 +147,17 @@ fn entry_for_out_of_range_bif_ref_returns_none() {
 #[test]
 fn dispatch_add_returns_correct_result() {
     let table = BifTable::new();
-    let bif_ref = table.lookup("erlang", "+", 2).unwrap();
-    let result = match table.dispatch(bif_ref, &[int(3), int(4)]) {
-        NativeOutcome::Return(t) => t,
-        NativeOutcome::Except(_) => {
-            unreachable!("Except is surfaced via the outer Err, not this arm")
-        }
-        NativeOutcome::AwaitMailbox(_) => {
-            unreachable!("AwaitMailbox unexpected in this test helper")
-        }
-        NativeOutcome::Trap(_) => unreachable!(
-            "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
-        ),
-        NativeOutcome::Yielding(_) => unreachable!("arithmetic BIFs do not yield CPU work"),
-        NativeOutcome::ApplyFunCall { .. } => {
-            unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
-        }
-    };
-    assert_eq!(result, int(7));
+    let result = selected_bif::call(&table, "erlang", "+", &[int(3), int(4)])
+        .expect("selected addition returns");
+    assert_eq!(result, Term::SmallInteger(7));
 }
 
 #[test]
 fn dispatch_sub_returns_correct_result() {
     let table = BifTable::new();
-    let bif_ref = table.lookup("erlang", "-", 2).unwrap();
-    let result = match table.dispatch(bif_ref, &[int(10), int(3)]) {
-        NativeOutcome::Return(t) => t,
-        NativeOutcome::Except(_) => {
-            unreachable!("Except is surfaced via the outer Err, not this arm")
-        }
-        NativeOutcome::AwaitMailbox(_) => {
-            unreachable!("AwaitMailbox unexpected in this test helper")
-        }
-        NativeOutcome::Trap(_) => unreachable!(
-            "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
-        ),
-        NativeOutcome::Yielding(_) => unreachable!("arithmetic BIFs do not yield CPU work"),
-        NativeOutcome::ApplyFunCall { .. } => {
-            unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
-        }
-    };
-    assert_eq!(result, int(7));
+    let result = selected_bif::call(&table, "erlang", "-", &[int(10), int(3)])
+        .expect("selected subtraction returns");
+    assert_eq!(result, Term::SmallInteger(7));
 }
 
 // ---------------------------------------------------------------------------
@@ -261,6 +228,7 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
             matches!(
                 entry.module,
                 "erlang"
+                    | "dreamvm_user_io"
                     | "io"
                     | "counters"
                     | "os"

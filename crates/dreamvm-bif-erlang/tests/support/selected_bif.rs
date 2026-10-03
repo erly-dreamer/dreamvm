@@ -169,7 +169,7 @@ enum PendingTerminal {
         pins: Vec<usize>,
         plan: PreparedTermBuildPlan,
     },
-    Exception(ExceptionSpec),
+    Exception(ExceptionSpec, Option<RegionSetPinnedTerm>),
 }
 struct Terminal {
     pins: Vec<RegionSetPinnedTerm>,
@@ -214,16 +214,37 @@ impl NativeCallBackend for Terminal {
     fn install_exception(
         &mut self,
         exception: ExceptionSpec,
-        _value: Option<RegionSetPinnedTerm>,
+        value: Option<RegionSetPinnedTerm>,
     ) -> bool {
-        self.pending = Some(PendingTerminal::Exception(exception));
+        self.pending = Some(PendingTerminal::Exception(exception, value));
         true
     }
 }
 impl Terminal {
-    fn finish(mut self, resident: &mut Resident) -> Result<Term, ExceptionSpec> {
-        match self.pending.take().expect("one installed terminal") {
-            PendingTerminal::Exception(exception) => Err(exception),
+    fn finish(mut self, resident: &mut Resident) -> (Result<Term, ExceptionSpec>, Option<Term>) {
+        let result = match self.pending.take().expect("one installed terminal") {
+            PendingTerminal::Exception(exception, value) => {
+                let value = value.map(|value| {
+                    let identity = resident
+                        .owner
+                        .root_scan_identity(&resident.lease)
+                        .expect("same lease");
+                    let old_count = resident.words.len();
+                    self.pins.push(value);
+                    let roots = resident
+                        .owner
+                        .combine_complete_roots_and_pins(
+                            &identity,
+                            old_count,
+                            resident.words.iter().copied(),
+                            self.pins,
+                        )
+                        .expect("exception pin belongs to the exact resident owner");
+                    resident.words = roots.into_vec();
+                    resident.project(*resident.words.last().expect("exception value retained"))
+                });
+                return (Err(exception), value);
+            }
             PendingTerminal::Argument(index) => {
                 let word = resident.words[index];
                 Ok(resident.project(word))
@@ -255,7 +276,8 @@ impl Terminal {
                 let word = resident.install(plan, &ordinals);
                 Ok(resident.project(word))
             }
-        }
+        };
+        (result, None)
     }
 }
 
@@ -270,6 +292,16 @@ pub fn dispatch(
     function: &str,
     args: &[Term],
 ) -> (Resident, Dispatch) {
+    let (resident, dispatch, _) = dispatch_with_exception_value(table, module, function, args);
+    (resident, dispatch)
+}
+
+fn dispatch_with_exception_value(
+    table: &dreamvm_bif_erlang::BifTable,
+    module: &str,
+    function: &str,
+    args: &[Term],
+) -> (Resident, Dispatch, Option<Term>) {
     let resident = RefCell::new(Resident::new(args));
     let brand = NativeCallBrand::new();
     let mut terminal = Terminal {
@@ -293,14 +325,33 @@ pub fn dispatch(
         }
     };
     let mut resident = resident.into_inner();
-    let result = match outcome {
+    let (result, exception_value) = match outcome {
         Some(start) => {
             assert!(terminal.pending.is_none());
-            Dispatch::Yielding(start)
+            (Dispatch::Yielding(start), None)
         }
-        None => Dispatch::Complete(terminal.finish(&mut resident)),
+        None => {
+            let (result, value) = terminal.finish(&mut resident);
+            (Dispatch::Complete(result), value)
+        }
     };
-    (resident, result)
+    (resident, result, exception_value)
+}
+
+/// Preserve the selected exception's qualified offending value after the loan ends.
+pub fn call_with_exception_value(
+    table: &dreamvm_bif_erlang::BifTable,
+    module: &str,
+    function: &str,
+    args: &[Term],
+) -> Result<Term, (ExceptionSpec, Option<Term>)> {
+    let (resident, dispatch, value) = dispatch_with_exception_value(table, module, function, args);
+    match dispatch {
+        Dispatch::Complete(result) => result.map_err(|exception| (exception, value)),
+        Dispatch::Yielding(start) => {
+            drive_unsigned(resident, start).map_err(|exception| (exception, None))
+        }
+    }
 }
 
 pub fn call(
