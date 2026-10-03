@@ -206,12 +206,13 @@ fn queue_and_drain(scheduler: &mut Scheduler, op: HostOp) {
 }
 
 fn drain(scheduler: &mut Scheduler) {
+    // Drained can precede completion of a retained selected owner service.
+    // Drive the existing bounded slots rather than treating it as a fence.
+    let mut drained = false;
     for _ in 0..64 {
-        if matches!(scheduler.run_one(), RunResult::Drained) {
-            return;
-        }
+        drained |= matches!(scheduler.run_one(), RunResult::Drained);
     }
-    panic!("scheduler did not drain within the test budget");
+    assert!(drained, "scheduler did not drain within the test budget");
 }
 
 fn queue_send(scheduler: &mut Scheduler, from: DreamPid, dest: SendDest, value: &Term) {
@@ -507,6 +508,11 @@ fn traced_host_send_installs_the_senders_token_on_a_sibling_receiver() {
 fn link_to_an_already_closed_sibling_reports_no_process_without_a_stale_half() {
     let (mut schedulers, sender, receiver) = pinned_pair();
     schedulers[RECEIVER_SCHED].terminate_process(&receiver, dreamvm_process::ExitReason::Normal);
+    drain(&mut schedulers[RECEIVER_SCHED]);
+    assert!(
+        !schedulers[RECEIVER_SCHED].test_contains_resident(&receiver),
+        "the target close completes before link preparation"
+    );
 
     let (ack, rx) = ProcessEffectAck::channel();
     queue_and_drain(
