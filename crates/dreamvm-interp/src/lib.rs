@@ -15484,6 +15484,7 @@ fn code_module_status(
     let empty_filename = match recorded {
         dreamvm_code_server::LoadedFilename::Path(p) => p.as_os_str().is_empty(),
         dreamvm_code_server::LoadedFilename::IntegerList(items) => items.is_empty(),
+        dreamvm_code_server::LoadedFilename::Term(_) => false,
         dreamvm_code_server::LoadedFilename::Atom(a) if a == "cover_compiled" => {
             // Rule 3: cover-compiled -- no .beam is written, so any file found
             // on the path is necessarily a different version (`modified`);

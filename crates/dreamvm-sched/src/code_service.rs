@@ -651,6 +651,7 @@ pub(super) type CodeServiceOutcome = Result<CodeServiceValue, CodeServiceFailure
 
 #[derive(Debug)]
 pub(super) enum CodeServiceValue {
+    Owned(OwnedTerm),
     Atom(Atom),
     Charlist(Vec<u32>),
     IntegerList(Vec<num_bigint::BigInt>),
@@ -673,6 +674,8 @@ pub(super) struct CodeAvailableEntry {
 
 #[derive(Debug)]
 pub(super) enum CodeFilename {
+    Owned(OwnedTerm),
+    OwnedRole(usize),
     Atom(Atom),
     Charlist(Vec<u32>),
     IntegerList(Vec<num_bigint::BigInt>),
@@ -940,6 +943,7 @@ fn all_available_value(entries: Vec<(String, LoadedFilename, bool)>) -> CodeServ
                             .collect(),
                     ),
                     LoadedFilename::IntegerList(items) => CodeFilename::IntegerList(items),
+                    LoadedFilename::Term(value) => CodeFilename::Owned(value),
                     LoadedFilename::Atom(name) => CodeFilename::Atom(code_atom(&name)),
                 },
                 loaded,
@@ -1004,11 +1008,18 @@ fn build_code_atom_list<'build>(
 }
 
 impl CodeFilename {
-    fn build<'build>(
+    fn build_with_roots<'build>(
         self,
         builder: &mut dreamvm_term::TermBuilder<'build>,
+        roots: Option<&dreamvm_term::TermBuildRootCohort<'build>>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         match self {
+            Self::Owned(_) => Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm),
+            Self::OwnedRole(ordinal) => builder.existing(
+                roots
+                    .and_then(|roots| roots.get(ordinal))
+                    .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            ),
             Self::Atom(atom) => builder.atom(atom),
             Self::Charlist(codepoints) => build_code_charlist(builder, codepoints),
             Self::IntegerList(integers) => build_code_integer_list(builder, integers),
@@ -1021,7 +1032,16 @@ impl CodeServiceValue {
         self,
         builder: &mut dreamvm_term::TermBuilder<'build>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        self.build_with_roots(builder, None)
+    }
+
+    fn build_with_roots<'build>(
+        self,
+        builder: &mut dreamvm_term::TermBuilder<'build>,
+        roots: Option<&dreamvm_term::TermBuildRootCohort<'build>>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         match self {
+            Self::Owned(_) => Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm),
             Self::Atom(atom) => builder.atom(atom),
             Self::Charlist(codepoints) => build_code_charlist(builder, codepoints),
             Self::IntegerList(integers) => build_code_integer_list(builder, integers),
@@ -1035,7 +1055,7 @@ impl CodeServiceValue {
                 for entry in entries.into_iter().rev() {
                     let name =
                         build_code_charlist(builder, entry.name.bytes().map(u32::from).collect())?;
-                    let filename = entry.filename.build(builder)?;
+                    let filename = entry.filename.build_with_roots(builder, roots)?;
                     let loaded =
                         builder.atom(code_atom(if entry.loaded { "true" } else { "false" }))?;
                     let record = builder.tuple(&[name, filename, loaded])?;
@@ -1094,8 +1114,57 @@ impl CodeServiceValue {
     }
 }
 
+struct OwnedCodeCompletion(CodeServiceValue);
+
+impl dreamvm_error::ResumeRecipe for OwnedCodeCompletion {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        let Self(mut value) = *self;
+        if let CodeServiceValue::Owned(value) = value {
+            return context.return_owned_term(value);
+        }
+        let CodeServiceValue::AllAvailable(entries) = &mut value else {
+            return Err(dreamvm_error::ResumeFailure::new(
+                dreamvm_error::ResumeFailureKind::Build,
+                false,
+            ));
+        };
+        let count = entries
+            .iter()
+            .filter(|entry| matches!(entry.filename, CodeFilename::Owned(_)))
+            .count();
+        let mut sources = Vec::new();
+        sources.try_reserve_exact(count).map_err(|_| {
+            dreamvm_error::ResumeFailure::new(dreamvm_error::ResumeFailureKind::Build, false)
+        })?;
+        for entry in entries {
+            if matches!(entry.filename, CodeFilename::Owned(_)) {
+                let CodeFilename::Owned(source) =
+                    std::mem::replace(&mut entry.filename, CodeFilename::OwnedRole(sources.len()))
+                else {
+                    unreachable!("the selected filename remains owned");
+                };
+                sources.push(source);
+            }
+        }
+        context.return_owned_terms_build(sources, move |builder, roots| {
+            let result = value.build_with_roots(builder, Some(&roots))?;
+            builder.select_result(result)
+        })
+    }
+}
+
 fn selected_code_completion(outcome: CodeServiceOutcome) -> TrapCompletion {
     let recipe = match outcome {
+        Ok(value)
+            if matches!(&value, CodeServiceValue::Owned(_))
+                || matches!(&value, CodeServiceValue::AllAvailable(entries)
+                if entries.iter().any(|entry| matches!(entry.filename, CodeFilename::Owned(_)))) =>
+        {
+            Box::new(OwnedCodeCompletion(value)) as Box<dyn dreamvm_error::ResumeRecipe + Send>
+        }
         Ok(value) => dreamvm_error::resume::return_build(move |builder| {
             let value = value.build(builder)?;
             builder.select_result(value)
@@ -1208,7 +1277,9 @@ fn module_status(record: Option<&StatusRecord>, path: &CodePath) -> &'static str
         Some(LoadedFilename::Atom(_)) => "loaded",
         Some(LoadedFilename::IntegerList(items)) if items.is_empty() => "loaded",
         Some(LoadedFilename::Path(source)) if source.as_os_str().is_empty() => "loaded",
-        Some(LoadedFilename::Path(_) | LoadedFilename::IntegerList(_)) => {
+        Some(
+            LoadedFilename::Path(_) | LoadedFilename::IntegerList(_) | LoadedFilename::Term(_),
+        ) => {
             if path.which(&record.module).is_none() {
                 return "removed";
             }
@@ -1520,6 +1591,7 @@ fn prepare_query(
             let result = match loaded {
                 Some(LoadedFilename::Path(path)) => charlist(&path.to_string_lossy()),
                 Some(LoadedFilename::IntegerList(items)) => integer_list(items),
+                Some(LoadedFilename::Term(value)) => CodeServiceValue::Owned(value),
                 Some(LoadedFilename::Atom(name)) => {
                     atom_value(Atom::from_utf8(name.as_bytes()).expect("stored atom filename"))
                 }
