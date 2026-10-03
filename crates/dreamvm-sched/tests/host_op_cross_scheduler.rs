@@ -21,7 +21,7 @@ use dreamvm_node_substrate::{
     HostOp, ProcessEffectAck, ProcessEffectError, QuiescenceAck, SendDest, SubstrateQuery,
 };
 use dreamvm_node_substrate::{SelectedHostSendSource, SelectedNativeExitSource};
-use dreamvm_process::{SpawnOpts, signal_queue::Signal};
+use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, HaltKind, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{AtomIndex, OwnedTerm, Pid as DreamPid};
 use erly_etf::Term;
@@ -269,7 +269,9 @@ fn exit_ack(
 }
 
 fn delivered_messages(scheduler: &mut Scheduler, receiver: &DreamPid) -> Vec<Term> {
-    scheduler.test_drain_scheduler_inbox();
+    // Routed intake nominates the destination owner service. That service
+    // imports the retained arrival before a mailbox observation can take it.
+    drain(scheduler);
     let mut messages = Vec::new();
     for _ in 0..64 {
         match scheduler.test_take_mailbox_message(receiver) {
@@ -445,13 +447,10 @@ fn host_alias_send_reaches_a_sibling_owned_process() {
     assert!(
         schedulers[RECEIVER_SCHED]
             .test_with_resident(&receiver, |process| {
-                process
-                    .inbox
-                    .signal_iter()
-                    .any(|signal| matches!(signal, Signal::AliasMsg { .. }))
+                process.pending_signal_len() > 0
             })
             .unwrap(),
-        "the alias remains an ordered signal before selected consumption"
+        "the alias remains an ordered staged signal before owner consumption"
     );
     assert_eq!(
         delivered_messages(&mut schedulers[RECEIVER_SCHED], &receiver),

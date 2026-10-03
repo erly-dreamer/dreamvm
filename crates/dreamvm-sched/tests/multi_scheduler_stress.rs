@@ -238,7 +238,13 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
                     let before = inbox_backlog(&sched);
                     let _ = sched.run_one();
                     let after = inbox_backlog(&sched);
-                    if before == 0 && after == 0 {
+                    let arrivals_settled = local_receivers.iter().all(|pid| {
+                        sched.test_with_resident(pid, |process| {
+                            !process.has_staged_arrival()
+                                && !process.has_deferred_message_builders()
+                        }) == Some(true)
+                    });
+                    if before == 0 && after == 0 && arrivals_settled {
                         empty_streak += 1;
                     } else {
                         empty_streak = 0;
