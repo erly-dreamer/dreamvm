@@ -29082,6 +29082,152 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ResidentStatelessBifOnceTerminal, ResidentStatelessBifStagedTerminal,
         };
 
+        if request.target() == dreamvm_interp::ResidentBifTarget::CodeAtomicLoad {
+            let target = match task.interp.prepare_resident_stateless_bif(&request) {
+                Ok(target) => target,
+                Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+            };
+            match task
+                .interp
+                .advance_code_atomic_load_input(target, heap_scope)
+            {
+                Ok(false) => return RunningResidentMaterialization::Retry(request),
+                Err(ResidentStatelessBifFailure::HolderAllocation) => {
+                    return RunningResidentMaterialization::Retry(request);
+                }
+                Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+                Ok(true) => {}
+            }
+            let ready = match task.interp.code_atomic_load_source_ready(target) {
+                Ok(ready) => ready,
+                Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+            };
+            if !ready {
+                use crate::root_inventory::{
+                    ResidentCallSourceDetachPurpose,
+                    RunningResidentCallSourceDetachFailure as Failure,
+                    RunningResidentCallSourceDetachOutcome as Outcome,
+                };
+                let (x, y) = task.interp.suspended_execution_root_extents();
+                let plan = RootCountPlan::running(self.process(), &task.interp, x, y);
+                let progress =
+                    self.with_running_root_inventory(task, x, y, plan, |lease, inventory| {
+                        inventory.advance_resident_call_source_detach(
+                            heap_scope,
+                            lease,
+                            target,
+                            ResidentCallSourceDetachPurpose::CodeAtomicLoad,
+                        )
+                    });
+                return match progress {
+                    Ok(Ok(
+                        Outcome::Retry { work_charged } | Outcome::SourcesReady { work_charged },
+                    )) => {
+                        task.interp.charge_resident_yielding_reductions(
+                            u32::try_from(work_charged.div_ceil(32)).unwrap_or(u32::MAX),
+                        );
+                        RunningResidentMaterialization::Retry(request)
+                    }
+                    Ok(Err(Failure::Request(failure))) => {
+                        RunningResidentMaterialization::Fatal(failure)
+                    }
+                    Ok(Err(Failure::Source {
+                        work_charged,
+                        retry_safe,
+                        ..
+                    })) => {
+                        task.interp.charge_resident_yielding_reductions(
+                            u32::try_from(work_charged.div_ceil(32)).unwrap_or(u32::MAX),
+                        );
+                        if retry_safe {
+                            RunningResidentMaterialization::Retry(request)
+                        } else {
+                            RunningResidentMaterialization::Fatal(
+                                ResidentStatelessBifFailure::Dispatch,
+                            )
+                        }
+                    }
+                    Err(_) => RunningResidentMaterialization::Retry(request),
+                };
+            }
+            match task.interp.prepare_code_atomic_load_completion(target) {
+                Ok(Some(future)) => {
+                    return match task
+                        .interp
+                        .finish_resident_stateless_bif_trap(target, future)
+                    {
+                        Ok(()) => RunningResidentMaterialization::Installed,
+                        Err(failure) => RunningResidentMaterialization::Fatal(failure),
+                    };
+                }
+                Err(ResidentStatelessBifFailure::HolderAllocation) => {
+                    return RunningResidentMaterialization::Retry(request);
+                }
+                Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+                Ok(None) => {}
+            }
+            let (sources, recipe) = match task.interp.take_code_atomic_load_error_build(target) {
+                Ok(Some(recipe)) => recipe,
+                Ok(None) => {
+                    return RunningResidentMaterialization::Fatal(
+                        ResidentStatelessBifFailure::StaleRequest,
+                    );
+                }
+                Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+            };
+            let mut sources = Some(sources);
+            let mut recipe = Some(recipe);
+            let built = match self.build_running_retained_owned_plan(
+                task,
+                heap_scope,
+                &mut sources,
+                &mut recipe,
+            ) {
+                Ok(built) => built,
+                Err(failure) => {
+                    if let (Some(sources), Some(recipe)) = (sources, recipe) {
+                        if let Err(failure) = task
+                            .interp
+                            .restore_code_atomic_load_error_build(target, (sources, recipe))
+                        {
+                            return RunningResidentMaterialization::Fatal(failure);
+                        }
+                    }
+                    return if matches!(
+                        failure,
+                        ResidentStatelessBifFailure::HolderAllocation
+                            | ResidentStatelessBifFailure::RootInventory
+                    ) {
+                        RunningResidentMaterialization::Retry(request)
+                    } else {
+                        RunningResidentMaterialization::Fatal(failure)
+                    };
+                }
+            };
+            let nil = heap_scope.nil();
+            let mut roles = [nil; 4];
+            let settled = heap_scope
+                .unpack_built_tuple_into_slice(built.built, &mut roles)
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
+                .and_then(|()| {
+                    let mut installed = [nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
+                    installed[..4].copy_from_slice(&roles);
+                    let exception =
+                        ResidentExceptionInstallMetadata::function_clause_with_synthetic_frame()
+                            .finish_installed(installed, nil);
+                    task.interp
+                        .finish_resident_stateless_bif_exception(target, exception)
+                });
+            report_running_resident_stateless_build_retirement(
+                built.retirement_incident,
+                "atomic-load-exception",
+            );
+            return match settled {
+                Ok(()) => RunningResidentMaterialization::Installed,
+                Err(failure) => RunningResidentMaterialization::Fatal(failure),
+            };
+        }
+
         if matches!(
             request.target(),
             dreamvm_interp::ResidentBifTarget::InitConfigFd { .. }
@@ -29375,8 +29521,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     | dreamvm_interp::InitConfigFdStatus::UpdatedMapDetach
             ) {
                 use crate::root_inventory::{
-                    RunningResidentConfigFdDetachFailure as Failure,
-                    RunningResidentConfigFdDetachOutcome as Outcome,
+                    RunningResidentCallSourceDetachFailure as Failure,
+                    RunningResidentCallSourceDetachOutcome as Outcome,
                 };
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
@@ -29386,11 +29532,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     y_extent,
                     plan,
                     |lease, inventory| {
-                        inventory.advance_resident_init_config_fd_detach(
+                        inventory.advance_resident_call_source_detach(
                             heap_scope,
                             lease,
                             target,
-                            matches!(status, dreamvm_interp::InitConfigFdStatus::UpdatedMapDetach),
+                            crate::root_inventory::ResidentCallSourceDetachPurpose::ConfigFd {
+                                updated_map: matches!(
+                                    status,
+                                    dreamvm_interp::InitConfigFdStatus::UpdatedMapDetach
+                                ),
+                            },
                         )
                     },
                 );

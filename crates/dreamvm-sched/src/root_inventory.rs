@@ -3044,8 +3044,15 @@ pub(crate) enum RunningResidentRustlerCallDetachOutcome {
     SourcesReady { work_charged: usize },
 }
 
+/// The exact authored call whose bounded source session is being advanced.
+#[derive(Clone, Copy)]
+pub(crate) enum ResidentCallSourceDetachPurpose {
+    ConfigFd { updated_map: bool },
+    CodeAtomicLoad,
+}
+
 /// Why the exact running inventory could not detach configuration sources.
-pub(crate) enum RunningResidentConfigFdDetachFailure {
+pub(crate) enum RunningResidentCallSourceDetachFailure {
     Request(dreamvm_interp::ResidentStatelessBifFailure),
     Source {
         failure: dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
@@ -3055,7 +3062,7 @@ pub(crate) enum RunningResidentConfigFdDetachFailure {
 }
 
 /// One bounded configuration source detach under its current holder.
-pub(crate) enum RunningResidentConfigFdDetachOutcome {
+pub(crate) enum RunningResidentCallSourceDetachOutcome {
     Retry { work_charged: usize },
     SourcesReady { work_charged: usize },
 }
@@ -4094,13 +4101,14 @@ impl<'roots> RunningRootInventory<'roots> {
     }
 
     /// Advance one configuration-cache source cohort without argument replay.
-    pub(crate) fn advance_resident_init_config_fd_detach(
+    pub(crate) fn advance_resident_call_source_detach(
         self,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         term_lease: &dreamvm_term::SchedulerTermLease,
         target: dreamvm_interp::PreparedResidentStatelessBifTarget,
-        updated_map: bool,
-    ) -> Result<RunningResidentConfigFdDetachOutcome, RunningResidentConfigFdDetachFailure> {
+        purpose: ResidentCallSourceDetachPurpose,
+    ) -> Result<RunningResidentCallSourceDetachOutcome, RunningResidentCallSourceDetachFailure>
+    {
         let Self { scope, plan } = self;
         let RootScope {
             process,
@@ -4115,82 +4123,114 @@ impl<'roots> RunningRootInventory<'roots> {
             zero,
         } = execution
         else {
-            unreachable!("a configuration-cache detach requires a running inventory")
+            unreachable!("a authored-call detach requires a running inventory")
         };
         assert_eq!(
             plan,
             RootCountPlan::running(process, interp, x_extent, y_extent),
-            "a configuration-cache detach retains its complete running root plan"
+            "a authored-call detach retains its complete running root plan"
         );
 
-        if !interp
-            .init_config_fd_detach_installed(target)
-            .map_err(RunningResidentConfigFdDetachFailure::Request)?
-        {
-            let start = if updated_map {
-                interp.start_init_config_fd_result_detach(target, heap_scope, term_lease)
-            } else {
-                interp.start_init_config_fd_detach(target, heap_scope, term_lease)
+        let installed = match purpose {
+            ResidentCallSourceDetachPurpose::ConfigFd { .. } => {
+                interp.init_config_fd_detach_installed(target)
+            }
+            ResidentCallSourceDetachPurpose::CodeAtomicLoad => {
+                interp.code_atomic_load_detach_installed(target)
+            }
+        }
+        .map_err(RunningResidentCallSourceDetachFailure::Request)?;
+        if !installed {
+            let start = match purpose {
+                ResidentCallSourceDetachPurpose::ConfigFd { updated_map: true } => {
+                    interp.start_init_config_fd_result_detach(target, heap_scope, term_lease)
+                }
+                ResidentCallSourceDetachPurpose::ConfigFd { updated_map: false } => {
+                    interp.start_init_config_fd_detach(target, heap_scope, term_lease)
+                }
+                ResidentCallSourceDetachPurpose::CodeAtomicLoad => {
+                    interp.start_code_atomic_load_detach(target, heap_scope, term_lease)
+                }
             };
             start
-                .map_err(RunningResidentConfigFdDetachFailure::Request)?
-                .map_err(|failure| RunningResidentConfigFdDetachFailure::Source {
+                .map_err(RunningResidentCallSourceDetachFailure::Request)?
+                .map_err(|failure| RunningResidentCallSourceDetachFailure::Source {
                     retry_safe: cohort_detach_allocation_failure(&failure),
                     failure,
                     work_charged: 0,
                 })?;
             // Consume the lexical proofs before resuming access to their owners.
             let _ = (process, zero, table);
-            return Ok(RunningResidentConfigFdDetachOutcome::Retry { work_charged: 0 });
+            return Ok(RunningResidentCallSourceDetachOutcome::Retry { work_charged: 0 });
         }
 
-        let refresh_work = interp
-            .with_init_config_fd_detach_mut(target, |detach| {
-                heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
-            })
-            .map_err(RunningResidentConfigFdDetachFailure::Request)?
-            .map_err(|failure| RunningResidentConfigFdDetachFailure::Source {
-                retry_safe: cohort_detach_allocation_failure(&failure),
-                failure,
-                work_charged: 0,
-            })?;
-        let progress = interp
-            .with_init_config_fd_detach_mut(target, |detach| {
-                heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
-            })
-            .map_err(RunningResidentConfigFdDetachFailure::Request)?
-            .map_err(|failure| RunningResidentConfigFdDetachFailure::Source {
-                retry_safe: cohort_detach_allocation_failure(&failure),
-                failure,
-                work_charged: refresh_work,
-            })?;
+        let refresh_work = match purpose {
+            ResidentCallSourceDetachPurpose::ConfigFd { .. } => interp
+                .with_init_config_fd_detach_mut(target, |detach| {
+                    heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
+                }),
+            ResidentCallSourceDetachPurpose::CodeAtomicLoad => interp
+                .with_code_atomic_load_detach_mut(target, |detach| {
+                    heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
+                }),
+        }
+        .map_err(RunningResidentCallSourceDetachFailure::Request)?
+        .map_err(|failure| RunningResidentCallSourceDetachFailure::Source {
+            retry_safe: cohort_detach_allocation_failure(&failure),
+            failure,
+            work_charged: 0,
+        })?;
+        let progress = match purpose {
+            ResidentCallSourceDetachPurpose::ConfigFd { .. } => interp
+                .with_init_config_fd_detach_mut(target, |detach| {
+                    heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+                }),
+            ResidentCallSourceDetachPurpose::CodeAtomicLoad => interp
+                .with_code_atomic_load_detach_mut(target, |detach| {
+                    heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+                }),
+        }
+        .map_err(RunningResidentCallSourceDetachFailure::Request)?
+        .map_err(|failure| RunningResidentCallSourceDetachFailure::Source {
+            retry_safe: cohort_detach_allocation_failure(&failure),
+            failure,
+            work_charged: refresh_work,
+        })?;
         let charged = |work| {
             refresh_work
                 .checked_add(work)
-                .expect("configuration-cache detach charge fits usize")
+                .expect("authored-call detach charge fits usize")
         };
         let outcome = match progress {
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending { work_charged }
             | dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedEntryAllocation {
                 work_charged,
-            } => RunningResidentConfigFdDetachOutcome::Retry {
+            } => RunningResidentCallSourceDetachOutcome::Retry {
                 work_charged: charged(work_charged),
             },
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedCapacity {
                 work_charged,
                 need,
             } => {
-                interp
-                    .with_init_config_fd_detach_mut(target, |detach| {
-                        heap_scope.reserve_owned_term_cohort_detach_capacity(detach, need)
-                    })
-                    .map_err(RunningResidentConfigFdDetachFailure::Request)?
-                    .map_err(|failure| RunningResidentConfigFdDetachFailure::Source {
+                match purpose {
+                    ResidentCallSourceDetachPurpose::ConfigFd { .. } => interp
+                        .with_init_config_fd_detach_mut(target, |detach| {
+                            heap_scope.reserve_owned_term_cohort_detach_capacity(detach, need)
+                        }),
+                    ResidentCallSourceDetachPurpose::CodeAtomicLoad => interp
+                        .with_code_atomic_load_detach_mut(target, |detach| {
+                            heap_scope.reserve_owned_term_cohort_detach_capacity(detach, need)
+                        }),
+                }
+                .map_err(RunningResidentCallSourceDetachFailure::Request)?
+                .map_err(|failure| {
+                    RunningResidentCallSourceDetachFailure::Source {
                         retry_safe: cohort_detach_allocation_failure(&failure),
                         failure,
                         work_charged: charged(work_charged),
-                    })?;
-                RunningResidentConfigFdDetachOutcome::Retry {
+                    }
+                })?;
+                RunningResidentCallSourceDetachOutcome::Retry {
                     work_charged: charged(work_charged),
                 }
             }
@@ -4199,8 +4239,8 @@ impl<'roots> RunningRootInventory<'roots> {
                 need,
                 placeholder_prepared,
             } => {
-                interp
-                    .with_init_config_fd_detach_mut(target, |detach| {
+                let mut semantic =
+                    |detach: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession| {
                         if placeholder_prepared {
                             heap_scope.fulfill_owned_term_cohort_detach_semantic_root(
                                 term_lease, detach, &need,
@@ -4208,24 +4248,40 @@ impl<'roots> RunningRootInventory<'roots> {
                         } else {
                             heap_scope.prepare_owned_term_cohort_detach_semantic_root(detach, &need)
                         }
-                    })
-                    .map_err(RunningResidentConfigFdDetachFailure::Request)?
-                    .map_err(|failure| RunningResidentConfigFdDetachFailure::Source {
+                    };
+                match purpose {
+                    ResidentCallSourceDetachPurpose::ConfigFd { .. } => {
+                        interp.with_init_config_fd_detach_mut(target, &mut semantic)
+                    }
+                    ResidentCallSourceDetachPurpose::CodeAtomicLoad => {
+                        interp.with_code_atomic_load_detach_mut(target, &mut semantic)
+                    }
+                }
+                .map_err(RunningResidentCallSourceDetachFailure::Request)?
+                .map_err(|failure| {
+                    RunningResidentCallSourceDetachFailure::Source {
                         retry_safe: cohort_detach_allocation_failure(&failure),
                         failure,
                         work_charged: charged(work_charged),
-                    })?;
-                RunningResidentConfigFdDetachOutcome::Retry {
+                    }
+                })?;
+                RunningResidentCallSourceDetachOutcome::Retry {
                     work_charged: charged(work_charged),
                 }
             }
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready { work_charged } => {
-                let detach = interp
-                    .take_init_config_fd_detach(target)
-                    .map_err(RunningResidentConfigFdDetachFailure::Request)?;
+                let detach = match purpose {
+                    ResidentCallSourceDetachPurpose::ConfigFd { .. } => {
+                        interp.take_init_config_fd_detach(target)
+                    }
+                    ResidentCallSourceDetachPurpose::CodeAtomicLoad => {
+                        interp.take_code_atomic_load_detach(target)
+                    }
+                }
+                .map_err(RunningResidentCallSourceDetachFailure::Request)?;
                 let cohort = heap_scope
                     .finish_owned_term_cohort_detach(term_lease, detach)
-                    .map_err(|failure| RunningResidentConfigFdDetachFailure::Source {
+                    .map_err(|failure| RunningResidentCallSourceDetachFailure::Source {
                         // The lower finish consumes its session. Its receipt
                         // proves that every allocation need was already
                         // satisfied, so any failure here is terminal.
@@ -4233,16 +4289,22 @@ impl<'roots> RunningRootInventory<'roots> {
                         failure,
                         work_charged: charged(work_charged),
                     })?;
-                let finish = if updated_map {
-                    interp.finish_init_config_fd_result_detach(target, cohort)
-                } else {
-                    interp.finish_init_config_fd_detach(target, cohort)
+                let finish = match purpose {
+                    ResidentCallSourceDetachPurpose::ConfigFd { updated_map: true } => {
+                        interp.finish_init_config_fd_result_detach(target, cohort)
+                    }
+                    ResidentCallSourceDetachPurpose::ConfigFd { updated_map: false } => {
+                        interp.finish_init_config_fd_detach(target, cohort)
+                    }
+                    ResidentCallSourceDetachPurpose::CodeAtomicLoad => {
+                        interp.finish_code_atomic_load_detach(target, cohort)
+                    }
                 };
                 if let Err((failure, cohort)) = finish {
                     drop(cohort);
-                    return Err(RunningResidentConfigFdDetachFailure::Request(failure));
+                    return Err(RunningResidentCallSourceDetachFailure::Request(failure));
                 }
-                RunningResidentConfigFdDetachOutcome::SourcesReady {
+                RunningResidentCallSourceDetachOutcome::SourcesReady {
                     work_charged: charged(work_charged),
                 }
             }

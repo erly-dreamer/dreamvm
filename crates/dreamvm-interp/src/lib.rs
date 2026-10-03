@@ -24653,7 +24653,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             });
         }
         let inputs = inputs.ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        let call = selected_atomic_load::AtomicLoadCallOwner::prepare(service, caller, inputs)?;
+        let call = selected_atomic_load::AtomicLoadCallOwner::prepare(
+            service,
+            caller,
+            inputs,
+            self.x_regs[0],
+            self.nil_word,
+        )?;
         let mut arguments = Vec::new();
         arguments
             .try_reserve_exact(1)
@@ -24702,6 +24708,26 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .code_atomic_load
             .as_deref_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)
+    }
+
+    /// Advance one retained authored input or a budgeted binary-byte window.
+    #[doc(hidden)]
+    pub fn advance_code_atomic_load_input(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    ) -> Result<bool, ResidentStatelessBifFailure> {
+        let budget = usize::try_from(self.fcalls.max(1))
+            .unwrap_or(usize::MAX)
+            .saturating_mul(32);
+        let mut work = 0usize;
+        let result = self
+            .code_atomic_load_call_mut(target)?
+            .advance_input(scope, budget, &mut work);
+        self.charge_resident_yielding_reductions(
+            u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
+        );
+        result
     }
 
     /// Whether the exact atomic load has detached its authored batch.
@@ -52197,17 +52223,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let inputs = if installed {
                 None
             } else {
-                let terms = ctx.term_context?;
-                let word = self.process.x_regs[0];
-                let process = &mut self.process;
-                match selected_atomic_load_input::decode(terms, word, |work| {
-                    process.charge_resident_yielding_reductions(
-                        u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
-                    );
-                }) {
-                    Ok(inputs) => Some(inputs),
-                    Err(failure) => return Some(Err(failure.into())),
-                }
+                Some(selected_atomic_load::AtomicLoadInputs {
+                    parts: Vec::new(),
+                    invalid: None,
+                })
             };
             trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(

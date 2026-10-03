@@ -1,80 +1,26 @@
 //! Scoped validation of authored atomic-loading entries.
 
-use super::selected_atomic_load::{AtomicLoadInputs, AtomicLoadInvalid, AtomicLoadPart};
+use super::selected_atomic_load::AtomicLoadPart;
 use super::{ResidentStatelessBifFailure, with_selected_resident_term};
 use dreamvm_process::ProcessTermContext;
-use dreamvm_term::{
-    ExecutionWord, LexicalTermClass, OwnedTermRolePath, RegionSetListItem, RegionSetTermRef,
-};
+use dreamvm_term::{ExecutionWord, LexicalTermClass, OwnedTermRolePath, RegionSetTermRef};
 
 type Failure = ResidentStatelessBifFailure;
 
-pub(super) fn decode(
+pub(super) fn decode_part(
     context: &ProcessTermContext<'_>,
     word: ExecutionWord,
+    path: OwnedTermRolePath,
     mut charge: impl FnMut(usize),
-) -> Result<AtomicLoadInputs, Failure> {
+) -> Result<Option<AtomicLoadPart>, Failure> {
     charge(1);
-    with_selected_resident_term(context, word, |list| Ok(decode_list(list, &mut charge)))
-        .map_err(|_| Failure::ForeignOperand)?
-}
-
-fn decode_list(
-    list: RegionSetTermRef<'_>,
-    charge: &mut impl FnMut(usize),
-) -> Result<AtomicLoadInputs, Failure> {
-    let mut inputs = AtomicLoadInputs {
-        parts: Vec::new(),
-        invalid: None,
-    };
-    let mut tail = Some(OwnedTermRolePath::root());
-    let mut depth = 0usize;
-    let mut failure = None;
-    list.visit_list(usize::MAX, |item| {
-        // Each path extension copies its existing spine coordinates.
-        charge(depth.saturating_add(1).saturating_mul(4));
-        let path = tail
-            .take()
-            .expect("one list position retains its exact tail path");
-        let RegionSetListItem::Element(item) = item else {
-            inputs.invalid = Some(AtomicLoadInvalid::Partition { tail: path });
-            return false;
-        };
-        let prepared = (|| {
-            let head = path.cons_head().map_err(|_| Failure::HolderAllocation)?;
-            let next = path.cons_tail().map_err(|_| Failure::HolderAllocation)?;
-            let part = decode_part(item, head, charge)?;
-            Ok::<_, Failure>((part, next))
-        })();
-        match prepared {
-            Ok((Some(part), next)) => {
-                if inputs.parts.try_reserve(1).is_err() {
-                    failure = Some(Failure::HolderAllocation);
-                    return false;
-                }
-                inputs.parts.push(part);
-                tail = Some(next);
-                depth = depth.saturating_add(1);
-                true
-            }
-            Ok((None, _)) => {
-                inputs.invalid = Some(AtomicLoadInvalid::Element);
-                false
-            }
-            Err(error) => {
-                failure = Some(error);
-                false
-            }
-        }
+    with_selected_resident_term(context, word, |item| {
+        Ok(decode_part_ref(item, path, &mut charge))
     })
-    .map_err(|_| Failure::ForeignOperand)?;
-    if let Some(error) = failure {
-        return Err(error);
-    }
-    Ok(inputs)
+    .map_err(|_| Failure::ForeignOperand)?
 }
 
-fn decode_part(
+fn decode_part_ref(
     item: RegionSetTermRef<'_>,
     path: OwnedTermRolePath,
     charge: &mut impl FnMut(usize),
@@ -105,7 +51,7 @@ fn decode_part(
     ) {
         return Ok(None);
     }
-    let bytes = item
+    let binary_len = item
         .with_tuple_element(2, |binary| {
             let class = binary.class().map_err(|_| Failure::ForeignOperand)?;
             let LexicalTermClass::Binary { bit_len } = class else {
@@ -114,30 +60,26 @@ fn decode_part(
             if bit_len % 8 != 0 {
                 return Ok(None);
             }
-            let len = usize::try_from(bit_len / 8).map_err(|_| Failure::HolderAllocation)?;
-            charge(len.saturating_add(1).saturating_mul(128));
-            binary
-                .with_binary_bytes(|bytes| {
-                    let mut copied = Vec::new();
-                    copied
-                        .try_reserve_exact(bytes.len())
-                        .map_err(|_| Failure::HolderAllocation)?;
-                    copied.extend_from_slice(bytes);
-                    Ok::<_, Failure>(copied)
-                })
-                .map_err(|_| Failure::ForeignOperand)?
-                .transpose()
+            usize::try_from(bit_len / 8)
+                .map(Some)
+                .map_err(|_| Failure::HolderAllocation)
         })
         .map_err(|_| Failure::ForeignOperand)?
         .ok_or(Failure::ForeignOperand)??;
-    let Some(bytes) = bytes else {
+    let Some(binary_len) = binary_len else {
         return Ok(None);
     };
+    charge(binary_len.saturating_add(1));
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(binary_len)
+        .map_err(|_| Failure::HolderAllocation)?;
     let filename = path.tuple_field(1).map_err(|_| Failure::HolderAllocation)?;
     Ok(Some(AtomicLoadPart::Binary {
         module,
         path,
         filename,
+        binary_len,
         bytes,
     }))
 }

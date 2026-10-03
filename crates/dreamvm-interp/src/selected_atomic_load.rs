@@ -16,6 +16,7 @@ pub(super) enum AtomicLoadPart {
         path: OwnedTermRolePath,
         filename: OwnedTermRolePath,
         bytes: Vec<u8>,
+        binary_len: usize,
     },
 }
 
@@ -33,6 +34,13 @@ pub(super) struct AtomicLoadCall {
     pub(super) service: CodeServiceHandle,
     pub(super) caller: dreamvm_term::Pid,
     pub(super) inputs: AtomicLoadInputs,
+    pub(super) cursor: dreamvm_term::ExecutionWord,
+    pub(super) head: dreamvm_term::ExecutionWord,
+    pub(super) tail_path: OwnedTermRolePath,
+    pub(super) depth: usize,
+    pub(super) head_pending: bool,
+    pub(super) pending_part: Option<AtomicLoadPart>,
+    pub(super) scan_done: bool,
     pub(super) detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession>,
     pub(super) source: Option<OwnedTerm>,
     pub(super) error_build: Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)>,
@@ -45,6 +53,8 @@ impl AtomicLoadCallOwner {
         service: CodeServiceHandle,
         caller: dreamvm_term::Pid,
         inputs: AtomicLoadInputs,
+        cursor: dreamvm_term::ExecutionWord,
+        nil: dreamvm_term::ExecutionWord,
     ) -> Result<Self, ResidentStatelessBifFailure> {
         let mut storage = Vec::new();
         storage
@@ -57,6 +67,13 @@ impl AtomicLoadCallOwner {
             service,
             caller,
             inputs,
+            cursor,
+            head: nil,
+            tail_path: OwnedTermRolePath::root(),
+            depth: 0,
+            head_pending: false,
+            pending_part: None,
+            scan_done: false,
             detach: None,
             source: None,
             error_build: None,
@@ -84,16 +101,126 @@ impl std::ops::DerefMut for AtomicLoadCallOwner {
 
 impl AtomicLoadCall {
     pub(super) fn root_count(&self) -> usize {
-        self.detach.as_ref().map_or(0, |detach| detach.root_count())
+        self.detach.as_ref().map_or(2, |detach| {
+            detach
+                .root_count()
+                .checked_add(2)
+                .expect("atomic-load root count fits usize")
+        })
     }
 
     pub(super) fn visit_roots_mut<'roots>(
         &'roots mut self,
-        visit: impl FnMut(&'roots mut dreamvm_term::ExecutionWord),
+        mut visit: impl FnMut(&'roots mut dreamvm_term::ExecutionWord),
     ) {
+        visit(&mut self.cursor);
+        visit(&mut self.head);
         if let Some(detach) = self.detach.as_mut() {
             detach.visit_roots_mut(visit);
         }
+    }
+
+    pub(super) fn advance_input(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        byte_budget: usize,
+        charged: &mut usize,
+    ) -> Result<bool, ResidentStatelessBifFailure> {
+        use dreamvm_term::RegionSetResidentListCell;
+        if self.scan_done {
+            return Ok(true);
+        }
+        *charged = charged.saturating_add(self.depth.saturating_add(1).saturating_mul(4));
+        if !self.head_pending {
+            match scope
+                .project_list_cell_into(&mut self.cursor, &mut self.head)
+                .map_err(|_| ResidentStatelessBifFailure::ForeignOperand)?
+            {
+                RegionSetResidentListCell::Nil => {
+                    self.scan_done = true;
+                    return Ok(true);
+                }
+                RegionSetResidentListCell::Improper => {
+                    self.inputs.invalid = Some(AtomicLoadInvalid::Partition {
+                        tail: self
+                            .tail_path
+                            .try_clone()
+                            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?,
+                    });
+                    self.scan_done = true;
+                    return Ok(true);
+                }
+                RegionSetResidentListCell::Cons => self.head_pending = true,
+            }
+        }
+        if self.pending_part.is_none() {
+            let path = self
+                .tail_path
+                .cons_head()
+                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+            let context = dreamvm_process::ProcessTermContext::new(scope);
+            self.pending_part = super::selected_atomic_load_input::decode_part(
+                &context,
+                self.head,
+                path,
+                |work| *charged = charged.saturating_add(work),
+            )?;
+            if self.pending_part.is_none() {
+                self.inputs.invalid = Some(AtomicLoadInvalid::Element);
+                self.scan_done = true;
+                return Ok(true);
+            }
+        }
+        if let Some(AtomicLoadPart::Binary {
+            bytes, binary_len, ..
+        }) = self.pending_part.as_mut()
+        {
+            let remaining = binary_len
+                .checked_sub(bytes.len())
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            let len = remaining.min(byte_budget.max(1));
+            if len != 0 {
+                *charged = charged.saturating_add(len);
+                let context = dreamvm_process::ProcessTermContext::new(scope);
+                super::with_selected_resident_term(&context, self.head, |item| {
+                    item.with_tuple_element(2, |binary| {
+                        binary
+                            .with_binary_window(bytes.len(), len, |chunk| {
+                                bytes.extend_from_slice(chunk)
+                            })
+                            .map_err(|_| ())?
+                            .ok_or(())
+                    })
+                    .map_err(|_| ())?
+                    .ok_or(())?
+                })
+                .map_err(|_| ResidentStatelessBifFailure::ForeignOperand)?;
+            }
+            if bytes.len() != *binary_len {
+                return Ok(false);
+            }
+        }
+        self.inputs
+            .parts
+            .try_reserve(1)
+            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        let next = self
+            .tail_path
+            .cons_tail()
+            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        self.inputs.parts.push(
+            self.pending_part
+                .take()
+                .expect("the current item remains prepared"),
+        );
+        self.tail_path = next;
+        self.depth = self
+            .depth
+            .checked_add(1)
+            .ok_or(ResidentStatelessBifFailure::HolderAllocation)?;
+        self.head = scope.nil();
+        self.head_pending = false;
+        Ok(false)
     }
 
     pub(super) fn prepare_completion(
