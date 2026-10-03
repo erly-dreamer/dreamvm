@@ -1562,7 +1562,6 @@ mod selected_tests {
             table.dispatch(bif, &mut call, args).unwrap(),
             NativeOutcome::Except(_)
         ));
-        drop(call);
         assert_eq!(backend.exception, Some(ExceptionSpec::Badarg));
     }
 
@@ -1595,7 +1594,6 @@ mod selected_tests {
             table.dispatch(panic_bif, &mut call, args).unwrap(),
             NativeOutcome::Except(_)
         ));
-        drop(call);
         assert_eq!(backend.exception, Some(ExceptionSpec::RustPanic));
 
         let brand = NativeCallBrand::new();
@@ -1608,7 +1606,6 @@ mod selected_tests {
             table.dispatch(terminal_bif, &mut call, args),
             Err(StatelessDispatchFault::PanicAfterTerminal { .. })
         ));
-        drop(call);
 
         let cost_bif = table
             .lookup("selected_dispatch_probe", "cost_panic", 0)

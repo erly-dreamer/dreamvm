@@ -8166,6 +8166,7 @@ enum SelectedDeviceApplyInstallFailure {
 }
 
 #[cfg(feature = "beam")]
+#[cfg_attr(test, allow(clippy::too_many_arguments, reason = "fault injection adds one argument to the complete production install boundary"))]
 fn install_selected_device_apply_mailbox_message<'roots>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
