@@ -35,7 +35,87 @@ fn call_os(
     func: &str,
     args: &[Term],
 ) -> Result<Term, dreamvm_bif_traits::ExceptionSpec> {
-    selected_bif::call(table, "os", func, args)
+    use dreamvm_bif_erlang::vm_registries::{
+        VmRegistries, restore_current_vm, set_current_vm, snapshot_current_vm,
+    };
+    struct RegistryRestore(Option<Arc<VmRegistries>>);
+    impl Drop for RegistryRestore {
+        fn drop(&mut self) {
+            restore_current_vm(self.0.take());
+        }
+    }
+    let prior = snapshot_current_vm();
+    let vm = prior
+        .clone()
+        .unwrap_or_else(|| Arc::new(VmRegistries::new()));
+    let _restore = RegistryRestore(prior);
+    set_current_vm(Arc::clone(&vm));
+    if func != "cmd" {
+        return selected_bif::call(table, "os", func, args);
+    }
+
+    // The command wrapper needs the real execution and host-worker service.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("command worker runtime");
+    let _entered = runtime.enter();
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut scheduler = dreamvm_sched::Scheduler::with_environment(
+        dreamvm_atom_table::AtomTable::default(),
+        bifs,
+        Arc::clone(&vm.environment),
+    );
+    for name in ["otp/erlang", "otp/erts_internal", "otp/lists", "otp/os"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse actual command dependency");
+        let portable =
+            dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+                .expect("lower actual command dependency");
+        scheduler
+            .activate_portable_module(Arc::new(portable))
+            .expect("activate exact command dependency");
+    }
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("fun_call_test"))
+        .expect("parse actual command apply wrapper");
+    let portable = dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower command wrapper");
+    let module = scheduler
+        .activate_portable_module(Arc::new(portable))
+        .expect("activate exact command wrapper");
+    let function = scheduler.atom_table().intern("apply_local").unwrap();
+    let entry = scheduler
+        .prepare_selected_direct_entry(
+            function,
+            &[
+                Term::Export(erly_etf::Export {
+                    module: Atom::known("os"),
+                    function: Atom::known("cmd"),
+                    arity: u8::try_from(args.len()).unwrap(),
+                }),
+                Term::List {
+                    elements: args.to_vec(),
+                    tail: Box::new(Term::Nil),
+                },
+            ],
+        )
+        .expect("prepare command arguments");
+    let pid =
+        scheduler.spawn_activated_module(module, entry, dreamvm_process::SpawnOpts::default());
+    let result = scheduler.run_entry(&pid).unwrap_or_else(|error| {
+        if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error {
+            let (class, _, reason, stack) = exception.into_parts();
+            panic!(
+                "actual command raises {class:?}: {:?}, stack={:?}",
+                dreamvm_etf::owned_to_etf(reason),
+                dreamvm_etf::owned_to_etf(stack)
+            );
+        }
+        panic!("actual command faults: {error:?}");
+    });
+    Ok(dreamvm_etf::owned_to_etf(result).expect("project actual command output"))
 }
 
 fn flatten_charlist(t: &Term) -> Option<String> {
