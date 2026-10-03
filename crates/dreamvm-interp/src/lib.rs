@@ -36074,6 +36074,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
                 ResidentBifTarget::Stateless(_)
                 | ResidentBifTarget::InitConfigFd { .. }
+                | ResidentBifTarget::CodeAtomicLoad
                 | ResidentBifTarget::ProcessDictionary { .. }
                 | ResidentBifTarget::SystemLoggerSwap
                 | ResidentBifTarget::InlineProcessBif(_) => {
