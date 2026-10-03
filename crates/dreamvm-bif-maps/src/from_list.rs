@@ -252,7 +252,8 @@ impl YieldingBifContinuation for Construction {
                             });
                         }
                         YieldingMapSnapshotStep::Advanced { has_more: true } => {
-                            reductions = reductions.saturating_add(4)
+                            reductions = reductions.saturating_add(4);
+                            self.phase = Phase::Read;
                         }
                         YieldingMapSnapshotStep::End
                         | YieldingMapSnapshotStep::Advanced { has_more: false } => {
@@ -268,7 +269,9 @@ impl YieldingBifContinuation for Construction {
                     if self.item.is_none() {
                         match context.pop_list_root(self.list)? {
                             YieldingListCell::Nil => {
-                                self.phase = if self.maps.is_some() && self.next_map < 2 {
+                                self.phase = if self.snapshot.is_some() {
+                                    Phase::Snapshot
+                                } else if self.maps.is_some() && self.next_map < 2 {
                                     Phase::OpenMerge
                                 } else {
                                     Phase::Sort
