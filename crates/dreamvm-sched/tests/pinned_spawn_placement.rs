@@ -99,6 +99,19 @@ fn spawn_burst_children_stay_local_with_coherent_routing() {
 
     let departing = departing_child.expect("the burst includes a non-base child");
     owner.terminate_process(&departing, ExitReason::Kill);
+    // The retained owner-exit service commits physical close before routing
+    // cleanup becomes observable.
+    while owner.test_contains_resident(&departing) && std::time::Instant::now() < deadline {
+        match owner.run_one() {
+            RunResult::Drained => owner.park_for_io_public(1),
+            RunResult::HaltRequested(_) | RunResult::NodeTerminated(_) => break,
+            _ => {}
+        }
+    }
+    assert!(
+        !owner.test_contains_resident(&departing),
+        "the exact departing child physically retires within the original deadline"
+    );
     assert_eq!(
         placement.get(&departing),
         None,

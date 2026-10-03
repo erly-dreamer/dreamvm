@@ -793,6 +793,11 @@ impl SelectedTraceCallPatternPreparation {
     ///
     /// Returns whether all rows are ready. Allocation refusal leaves the next
     /// row unpublished and retryable; work is debited before each row admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SelectedTracePatternPreparationRejection::Allocation`] when
+    /// row scratch cannot be reserved. Completed rows remain retained for retry.
     pub fn resume(
         &mut self,
         functions: &[(Atom, Atom, u32)],
