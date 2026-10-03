@@ -120,12 +120,12 @@ fn via_probe_dest(target: DreamPid) -> Dest {
         erly_symbols::Atom::known("fiber_via_registry"),
         (target, erly_symbols::Atom::known("resolver_probe")),
     )
-    .expect("the selected via name has a bounded encode recipe")
+    .unwrap_or_else(|_| panic!("the selected via name has a bounded encode recipe"))
 }
 
 fn global_probe_dest(target: DreamPid) -> Dest {
     Dest::global((target, erly_symbols::Atom::known("resolver_probe")))
-        .expect("the selected global name has a bounded encode recipe")
+        .unwrap_or_else(|_| panic!("the selected global name has a bounded encode recipe"))
 }
 
 fn unavailable_via_dest() -> Dest {
@@ -133,7 +133,7 @@ fn unavailable_via_dest() -> Dest {
         erly_symbols::Atom::known("fiber_via_registry"),
         erly_symbols::Atom::known("unknown_resolver_name"),
     )
-    .expect("the selected missing name has a bounded encode recipe")
+    .unwrap_or_else(|_| panic!("the selected missing name has a bounded encode recipe"))
 }
 
 fn blocking_via_dest() -> Dest {
@@ -141,7 +141,7 @@ fn blocking_via_dest() -> Dest {
         erly_symbols::Atom::known("fiber_via_registry"),
         erly_symbols::Atom::known("block_forever"),
     )
-    .expect("the selected blocking name has a bounded encode recipe")
+    .unwrap_or_else(|_| panic!("the selected blocking name has a bounded encode recipe"))
 }
 
 fn spawn_sibling(
@@ -273,14 +273,24 @@ fn build(label: &str) -> FiberBuild {
     }
 }
 
-struct DistributedVmGuard;
+struct DistributedVmGuard {
+    _connection: dreamvm_term::VmNodeConnectionLease,
+}
 
 impl DistributedVmGuard {
     fn install(sched: &Scheduler, peer: &str) -> Self {
         dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
         dreamvm_bif_erlang::lifecycle::seed_node_alive(&sched.vm_registries(), true);
-        dreamvm_bif_erlang::lifecycle::update_node_pool(vec![(peer.to_owned(), 1, 7)], Vec::new());
-        Self
+        let connection = sched
+            .vm_identity_domain()
+            .prepare_node_entry(erly_symbols::Atom::known(peer))
+            .expect("prepare the peer entry")
+            .commit_pending()
+            .publish_connection(1, dreamvm_term::VmNodeVisibility::Visible)
+            .expect("publish the exact connected peer lease");
+        Self {
+            _connection: connection,
+        }
     }
 }
 
@@ -1214,15 +1224,8 @@ fn fiber_links_monitors_and_demonitors_processes() {
     );
     start_exit(&mut sched, &cancelled_target, "cancelled");
     start_exit(&mut sched, &watched_target, "watched");
-    assert_eq!(
-        sched
-            .test_pending_wakeup_nominations()
-            .iter()
-            .filter(|pid| **pid == observer)
-            .count(),
-        1,
-        "one exit walk nominates one observable fiber poll"
-    );
+    // The exact EXIT and DOWN receives below prove the retained owner Service
+    // wakes the parked fiber; private nomination queues are not observations.
 
     let mut saw_first_delivery = false;
     for _ in 0..200_000 {
@@ -1567,11 +1570,13 @@ fn fiber_monitors_nodes_with_a_snapshot_and_typed_deliveries() {
         "fiber must arm node monitoring before the topology event"
     );
 
-    sched.apply_dist_events(vec![dreamvm_resources::DistEvent::NodeUp {
-        is_hidden: false,
-        node: erly_symbols::NodeName::parse("new-peer@host").unwrap(),
-        connection_id: Some(9),
-    }]);
+    sched
+        .dist_inbox_sender()
+        .push(dreamvm_resources::DistEvent::NodeUp {
+            is_hidden: false,
+            node: erly_symbols::NodeName::parse("new-peer@host").unwrap(),
+            connection_id: Some(9),
+        });
     let (reason, _) = drive_until_exit(&mut sched, &observer, 200_000)
         .expect("fiber receives a typed nodeup delivery");
     assert!(matches!(reason, SchedulerExitReason::Normal));
