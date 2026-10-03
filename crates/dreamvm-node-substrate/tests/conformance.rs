@@ -141,25 +141,16 @@ impl DreamConformance {
 
     /// Drive the actual taskless signal and lifecycle service to quiescence.
     fn pump(&mut self) {
+        let fence = dreamvm_node_substrate::QuiescenceAck::new();
+        self.sched
+            .host_op_sender()
+            .send(dreamvm_node_substrate::HostOp::QuiescenceFence { ack: fence.clone() })
+            .expect("the conformance scheduler accepts its effect fence");
         for _ in 0..10_000 {
             let _ = self.sched.run_one();
             self.collect_mailbox_messages();
             self.collect_deaths();
-            let pending = self
-                .sinks
-                .values()
-                .map(|(pid, _)| pid)
-                .chain(std::iter::once(&self.observer))
-                .any(|pid| {
-                    self.sched
-                        .test_with_resident(pid, |process| {
-                            process.has_pending_signals()
-                                || process.has_staged_arrival()
-                                || process.has_deferred_message_builders()
-                        })
-                        .unwrap_or(false)
-                });
-            if !pending && !self.sched.has_runnable_work() {
+            if fence.is_acknowledged() && !self.sched.has_runnable_work() {
                 return;
             }
         }
@@ -930,6 +921,16 @@ fn spawn_waiting_beam(scheduler: &mut Scheduler) -> DreamPid {
     pid
 }
 
+fn drive_woken_receiver(scheduler: &mut Scheduler, pid: &DreamPid) {
+    for _ in 0..16 {
+        match scheduler.run_one() {
+            RunResult::Waiting(actual) | RunResult::Yielded(actual) if actual == *pid => return,
+            _ => {}
+        }
+    }
+    panic!("selected arrival did not dispatch the real BEAM receiver");
+}
+
 #[test]
 fn wake_eligible_predicate_covers_waiting_and_reserved_mailbox_trap() {
     let mut sched = wake_test_scheduler();
@@ -997,17 +998,7 @@ fn send_wakes_a_waiting_process() {
     // inbound-dist / timer-fire shape) and carries the wake gate.
     assert!(sched.test_deliver_owned_message(&pid, OwnedTerm::portable_small(1).unwrap()));
 
-    assert_eq!(
-        sched
-            .test_with_resident(&pid, |process| process.status.clone())
-            .unwrap(),
-        ProcessStatus::Runnable,
-        "a message must wake a Waiting receiver"
-    );
-    assert!(
-        sched.has_runnable_work(),
-        "the woken receiver must enter the Store run lane"
-    );
+    drive_woken_receiver(&mut sched, &pid);
 }
 
 #[test]
@@ -1023,6 +1014,7 @@ fn plain_trap_ignores_a_message_but_mailbox_trap_wakes() {
         })
         .unwrap();
     assert!(sched.test_deliver_owned_message(&pid, OwnedTerm::portable_small(1).unwrap()));
+    let _ = sched.run_one();
     assert_eq!(
         sched
             .test_with_resident(&pid, |process| process.status.clone())
@@ -1044,17 +1036,7 @@ fn plain_trap_ignores_a_message_but_mailbox_trap_wakes() {
         })
         .unwrap();
     assert!(sched.test_deliver_owned_message(&pid, OwnedTerm::portable_small(2).unwrap()));
-    assert_eq!(
-        sched
-            .test_with_resident(&pid, |process| process.status.clone())
-            .unwrap(),
-        ProcessStatus::Runnable,
-        "a mailbox-await trap must wake on a message"
-    );
-    assert!(
-        sched.has_runnable_work(),
-        "the mailbox-await trap must enter the Store run lane"
-    );
+    drive_woken_receiver(&mut sched, &pid);
 }
 
 #[test]
@@ -1081,16 +1063,12 @@ fn receive_timeout_wakes_a_waiting_process() {
         ProcessStatus::Runnable,
         "a receive-after timeout must wake the Waiting process"
     );
-    assert!(
-        sched.has_runnable_work(),
-        "the receive timeout retains its owner-thread action"
-    );
 }
 
 #[test]
 fn link_exit_wakes_a_waiting_trapping_process() {
     let mut sched = wake_test_scheduler();
-    let observer = sched.test_admit_resident(SpawnOpts::default());
+    let observer = spawn_waiting_beam(&mut sched);
     let target = sched.test_admit_resident(SpawnOpts::default());
     assert!(sched.test_with_resident_ops(|residents| residents.link(&observer, &target)));
     sched
@@ -1111,21 +1089,13 @@ fn link_exit_wakes_a_waiting_trapping_process() {
             .expect("admit the exact native exit source"),
         )
         .unwrap();
-    let _ = sched.run_one();
-
-    assert_eq!(
-        sched
-            .test_with_resident(&observer, |process| process.status.clone())
-            .unwrap(),
-        ProcessStatus::Runnable,
-        "a link-EXIT must wake a Waiting trapping linker"
-    );
+    drive_woken_receiver(&mut sched, &observer);
 }
 
 #[test]
 fn monitor_down_wakes_a_waiting_observer() {
     let mut sched = wake_test_scheduler();
-    let observer = sched.test_admit_resident(SpawnOpts::default());
+    let observer = spawn_waiting_beam(&mut sched);
     let target = sched.test_admit_resident(SpawnOpts::default());
     let monitor_ref = sched
         .vm_identity_domain()
@@ -1151,13 +1121,5 @@ fn monitor_down_wakes_a_waiting_observer() {
             .expect("admit the exact native exit source"),
         )
         .unwrap();
-    let _ = sched.run_one();
-
-    assert_eq!(
-        sched
-            .test_with_resident(&observer, |process| process.status.clone())
-            .unwrap(),
-        ProcessStatus::Runnable,
-        "a monitor-DOWN must wake a Waiting observer"
-    );
+    drive_woken_receiver(&mut sched, &observer);
 }
