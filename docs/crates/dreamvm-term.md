@@ -56,6 +56,10 @@ payload, and no borrowed projection survives owner mutation.
 Term classification reuses that same immutable reader when present,
 while checking current domain liveness before scalar validation and current
 VM wire identity before compound semantic projection.
+Sibling and pinned sibling term loans share one lazy reader after admitting
+the left word before the right. Pin publication checks precede both words,
+and immediate-only pairs do not open a source. The reader remains inside
+the immutable higher-ranked callback loan.
 Dynamic BIF costing uses that same immutable source for its bounded list
 spine, tuple header, binary range and selected map descriptor. Structural
 length reads preserve their original limits and fallback values without

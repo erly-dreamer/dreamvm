@@ -38709,19 +38709,36 @@ impl RegionSetOwner {
         right: ExecutionWord,
         read: impl for<'view> FnOnce(RegionSetTermRef<'view>, RegionSetTermRef<'view>) -> R,
     ) -> Result<R, RegionSetTermRefRejection> {
-        self.validate_owner_term_word(left)?;
-        self.validate_owner_term_word(right)?;
+        let mut source = None;
+        for word in [left, right] {
+            let decoded = word.decode().map_err(|error| {
+                RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
+            })?;
+            if source.is_none()
+                && matches!(
+                    decoded,
+                    DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_)
+                )
+            {
+                source = Some(
+                    LiveB5Source::open_region_set_detach(self)
+                        .map_err(map_root_storage_rejection)
+                        .map_err(RegionSetTermRefRejection::Root)?,
+                );
+            }
+            self.validate_owner_term_word_in_source(word, source.as_ref())?;
+        }
         Ok(read(
             RegionSetTermRef {
                 owner: self,
                 word: left,
-                source: None,
+                source: source.as_ref(),
                 _thread_bound: PhantomData,
             },
             RegionSetTermRef {
                 owner: self,
                 word: right,
-                source: None,
+                source: source.as_ref(),
                 _thread_bound: PhantomData,
             },
         ))
@@ -38751,22 +38768,7 @@ impl RegionSetOwner {
                 RegionRootValidationRejection::OwnerStorageMalformed,
             ));
         }
-        self.validate_owner_term_word(pinned.word)?;
-        self.validate_owner_term_word(sibling)?;
-        Ok(read(
-            RegionSetTermRef {
-                owner: self,
-                word: pinned.word,
-                source: None,
-                _thread_bound: PhantomData,
-            },
-            RegionSetTermRef {
-                owner: self,
-                word: sibling,
-                source: None,
-                _thread_bound: PhantomData,
-            },
-        ))
+        self.with_owner_term_ref_pair(pinned.word, sibling, read)
     }
 
     // Validate captured pins against the current publication before extraction.
