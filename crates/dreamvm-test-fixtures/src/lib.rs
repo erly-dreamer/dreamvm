@@ -1091,6 +1091,9 @@ static MAX_HEAP_SIZE_MAILBOX_ACCOUNTING_BEAM: &[u8] =
 /// after the last matching resume.
 static WAITING_SUSPEND_BEAM: &[u8] = include_bytes!("../fixtures/waiting_suspend.beam");
 
+/// Real selected profile, monitor and timer producers for scheduler routing tests.
+static RUNTIME_AUTHORITY_ROUTES_BEAM: &[u8] = include_bytes!("../fixtures/runtime_authority_routes.beam");
+
 /// Thin CallExt wrapper around the `unicode:characters_to_{binary,list}/{1,2,3}`
 /// chardata-conversion surface. Drives the conversions through the production
 /// dispatch path so DREAM's native BIFs shadow the loaded `unicode.beam` as they
@@ -2404,6 +2407,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "pending_spawn_suspend" => PENDING_SPAWN_SUSPEND_BEAM,
         "max_heap_size_mailbox_accounting" => MAX_HEAP_SIZE_MAILBOX_ACCOUNTING_BEAM,
         "waiting_suspend" => WAITING_SUSPEND_BEAM,
+        "runtime_authority_routes" => RUNTIME_AUTHORITY_ROUTES_BEAM,
         "unicode_conv_wrapper" => UNICODE_CONV_WRAPPER_BEAM,
         "unlink_ack_protocol" => UNLINK_ACK_PROTOCOL_BEAM,
         "unlink_kill_sever" => UNLINK_KILL_SEVER_BEAM,
@@ -3211,6 +3215,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "trivial_SUITE",
         "try_after_reraise_class",
         "try_catch_test",
+        "runtime_authority_routes",
         "unicode_conv_wrapper",
         "unlink_ack_protocol",
         "unlink_kill_sever",

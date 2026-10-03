@@ -35,7 +35,7 @@ use dreamvm_config::BootMode;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use erly_etf::Term as EtfTerm;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -115,14 +115,18 @@ fn setup(dir: &Path, caller_name: &str, mode: BootMode) -> (Scheduler, dreamvm_t
 /// Drive the scheduler until the entry process reaches a terminal state.
 /// Bounded to catch infinite-retry regressions.
 enum Outcome {
-    Exited(Term),
+    Exited(EtfTerm),
     Raised,
 }
 
 fn drive(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Outcome {
     for _ in 0..200 {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if &pid == entry => return Outcome::Exited(value),
+            RunResult::Exited(pid, _, value) if &pid == entry => {
+                return Outcome::Exited(
+                    dreamvm_etf::owned_to_etf(value).expect("portable boot-mode result"),
+                );
+            }
             RunResult::Exception(pid, _) if &pid == entry => return Outcome::Raised,
             RunResult::Drained => sched.park_for_io_public(10),
             _ => {}
@@ -192,9 +196,9 @@ fn embedded_missing_module_raises_undef() {
     );
 
     match outcome {
-        Outcome::Exited(v) => match v.view() {
-            ReprView::Atom(a) => assert_eq!(
-                a.atom().as_str(),
+        Outcome::Exited(v) => match &v {
+            EtfTerm::Atom(a) => assert_eq!(
+                a.as_str(),
                 "caught",
                 "embedded mode: undef must be catchable; caller must return `caught`"
             ),
@@ -254,9 +258,9 @@ fn interactive_missing_module_lazy_loads() {
     );
 
     match outcome {
-        Outcome::Exited(v) => match v.view() {
-            ReprView::Int(n) => assert_eq!(
-                n, 42,
+        Outcome::Exited(v) => match &v {
+            EtfTerm::Integer(n) => assert_eq!(
+                *n, 42,
                 "interactive mode: callee must have loaded and returned 42"
             ),
             other => panic!("expected integer 42, got {other:?}"),

@@ -21,7 +21,8 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::{Pid as DreamPid, ReprView, Term};
+use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Pid as DreamPid};
+use erly_etf::Term as EtfTerm;
 
 type LocalPidKey = (u32, u32);
 
@@ -29,14 +30,9 @@ fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> Loc
     pid.local_parts(domain)
         .expect("the placement directory only tracks pids owned by this VM")
 }
-use erly_symbols::Atom;
 
 const PROFILER_SCHED: usize = 0;
 const WORKER_SCHED: usize = 1;
-
-fn atom(name: &str) -> Term {
-    Term::atom(Atom::from_utf8(name.as_bytes()).expect("static profile atom"))
-}
 
 fn lower_fixture(name: &str, bifs: &BifTable) -> DreamModule {
     let beam = dreamvm_test_fixtures::fixture_bytes(name);
@@ -44,36 +40,109 @@ fn lower_fixture(name: &str, bifs: &BifTable) -> DreamModule {
     lower(&repr, bifs).expect("lower fixture beam")
 }
 
-fn profile_options() -> Term {
-    Term::cons(
-        atom("runnable_procs"),
-        Term::cons(atom("scheduler"), Term::nil()),
-    )
+#[derive(Default)]
+struct PidVisitor(Vec<DreamPid>);
+impl OwnedTermVisitor for PidVisitor {
+    type Error = core::convert::Infallible;
+    fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
+        if let OwnedTermVisitEvent::Pid(pid) = event {
+            self.0.push(pid);
+        }
+        Ok(())
+    }
 }
-
-fn is_worker_profile(message: &Term, worker: &DreamPid) -> bool {
-    let ReprView::Tuple(elements) = message.view() else {
-        return false;
-    };
-    elements.len() == 5
-        && matches!(elements[0].view(), ReprView::Atom(a) if a.atom().as_str() == "profile")
-        && matches!(elements[1].view(), ReprView::Pid(p) if p == worker)
+fn is_worker_profile(message: &OwnedTerm, worker: &DreamPid) -> bool {
+    let mut visitor = PidVisitor::default();
+    message
+        .clone()
+        .visit_consuming(&mut visitor)
+        .unwrap_or_else(|_| panic!("profile identity projection"));
+    let value = dreamvm_etf::owned_to_etf(message.clone()).unwrap();
+    matches!(&value, EtfTerm::Tuple(elements) if elements.len()==5 && matches!(&elements[0],EtfTerm::Atom(a) if a.as_str()=="profile") && matches!(&elements[1], EtfTerm::Pid(_)))
+        && visitor.0.first() == Some(worker)
 }
-
-fn is_sibling_scheduler_profile(message: &Term) -> bool {
-    let ReprView::Tuple(elements) = message.view() else {
-        return false;
-    };
-    elements.len() == 6
-        && matches!(elements[0].view(), ReprView::Atom(a) if a.atom().as_str() == "profile")
-        && matches!(elements[1].view(), ReprView::Atom(a) if a.atom().as_str() == "scheduler")
-        && matches!(elements[2].view(), ReprView::Int(2))
+fn is_sibling_scheduler_profile(message: &OwnedTerm) -> bool {
+    let value = dreamvm_etf::owned_to_etf(message.clone()).unwrap();
+    matches!(&value, EtfTerm::Tuple(e) if e.len()==6 && matches!(&e[0],EtfTerm::Atom(a) if a.as_str()=="profile") && matches!(&e[1],EtfTerm::Atom(a) if a.as_str()=="scheduler") && matches!(&e[2],EtfTerm::SmallInteger(2)|EtfTerm::Integer(2)))
+}
+fn owned_pid(sched: &mut Scheduler, identity: DreamPid) -> OwnedTerm {
+    let coroutine = dreamvm_fiber::TestCoroutine::new(move |_yielder, ()| {
+        dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(move |builder| {
+            let value = builder.pid(identity)?;
+            builder.select_result(value)
+        }))
+    });
+    let pid = dreamvm_sched::fiber::spawn_fiber(
+        sched,
+        dreamvm_fiber::FiberFuture::new(coroutine, "route-pid-input".to_owned()),
+    );
+    for _ in 0..2_000 {
+        match sched.run_one() {
+            RunResult::Exited(exited, dreamvm_sched::SchedulerExitReason::Normal, value)
+                if exited == pid =>
+            {
+                return value;
+            }
+            RunResult::Exception(exited, error) if exited == pid => {
+                panic!("PID producer raised: {error:?}")
+            }
+            _ => {}
+        }
+    }
+    panic!("PID producer exceeded 2000 slots")
+}
+fn route_call(sched: &mut Scheduler, name: &str, args: Vec<OwnedTerm>) -> OwnedTerm {
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+        "runtime_authority_routes",
+    ))
+    .unwrap();
+    let module = dreamvm_ir::lower(&repr, sched.arc_environment().bifs.bif_table.as_ref()).unwrap();
+    let module = sched.activate_portable_module(Arc::new(module)).unwrap();
+    let function = sched.atom_table().intern(name).unwrap();
+    let pid =
+        sched.spawn_activated_module(module, EntryPoint { function, args }, SpawnOpts::default());
+    for _ in 0..2_000 {
+        match sched.run_one() {
+            RunResult::Exited(exited, dreamvm_sched::SchedulerExitReason::Normal, value)
+                if exited == pid =>
+            {
+                return value;
+            }
+            RunResult::Exception(exited, error) if exited == pid => {
+                panic!("{name} raised: {error:?}")
+            }
+            _ => {}
+        }
+    }
+    panic!("route producer {name} exceeded 2000 slots")
+}
+fn take_messages(sched: &mut Scheduler, pid: &DreamPid) -> Vec<OwnedTerm> {
+    assert!(sched.test_with_resident_ops(|ops| ops.reset_receive_save(pid)));
+    let mut messages = Vec::new();
+    for _ in 0..50_000 {
+        match sched.test_take_mailbox_message(pid) {
+            Ok(Some(message)) => messages.push(message),
+            Ok(None) => return messages,
+            Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            )) => {}
+            Err(failure) => panic!("mailbox detach failed: {failure:?}"),
+        }
+    }
+    panic!("mailbox detach exceeded 50000 steps")
+}
+fn load_erlang(sched: &mut Scheduler) {
+    let repr =
+        dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang")).unwrap();
+    let module = dreamvm_ir::lower(&repr, sched.arc_environment().bifs.bif_table.as_ref()).unwrap();
+    sched.activate_portable_module(Arc::new(module)).unwrap();
 }
 
 #[test]
 fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
     let atoms = AtomTable::default();
-    let bifs = BifTable::new();
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
     let profiler_module = lower_fixture("node_eval_probe", &bifs);
     let worker_module = lower_fixture("fairness_balanced", &bifs);
 
@@ -119,17 +188,13 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
         }
     }
 
-    dreamvm_bif_erlang::vm_registries::set_current_vm(schedulers[PROFILER_SCHED].vm_registries());
-    schedulers[PROFILER_SCHED].test_with_resident_ops(|resident_ops| {
-        dreamvm_bif_erlang::trace::bif_system_profile_2_inner(
-            &profiler,
-            Term::pid(profiler.clone()),
-            profile_options(),
-            resident_ops,
-        )
-        .expect("register the system profiler");
-    });
-    dreamvm_bif_erlang::vm_registries::clear_current_vm();
+    load_erlang(&mut schedulers[PROFILER_SCHED]);
+    let target = owned_pid(&mut schedulers[PROFILER_SCHED], profiler.clone());
+    drop(route_call(
+        &mut schedulers[PROFILER_SCHED],
+        "profile",
+        vec![target],
+    ));
 
     let spin = schedulers[WORKER_SCHED]
         .atom_table()
@@ -142,7 +207,7 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
         worker_module,
         EntryPoint {
             function: spin,
-            args: vec![Term::int(20_000)],
+            args: vec![OwnedTerm::portable_small(20_000).unwrap()],
         },
         SpawnOpts::default(),
     );
@@ -164,17 +229,11 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
     }
     assert!(worker_exited, "the real-BEAM profile worker must exit");
 
-    dreamvm_bif_erlang::vm_registries::set_current_vm(schedulers[PROFILER_SCHED].vm_registries());
-    schedulers[PROFILER_SCHED].test_with_resident_ops(|resident_ops| {
-        dreamvm_bif_erlang::trace::bif_system_profile_2_inner(
-            &profiler,
-            atom("undefined"),
-            Term::nil(),
-            resident_ops,
-        )
-        .expect("clear the system profiler");
-    });
-    dreamvm_bif_erlang::vm_registries::clear_current_vm();
+    drop(route_call(
+        &mut schedulers[PROFILER_SCHED],
+        "clear_profile",
+        vec![],
+    ));
 
     // Drain scheduler 1's cross-scheduler inbox. `stuck/0` has no receive
     // clauses, so it parks again without consuming the profile messages.
@@ -184,9 +243,7 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
         }
     }
 
-    let messages = schedulers[PROFILER_SCHED]
-        .test_with_resident(&profiler, |process| process.inbox.peek_all())
-        .expect("profiler remains parked");
+    let messages = take_messages(&mut schedulers[PROFILER_SCHED], &profiler);
     assert!(
         messages
             .iter()

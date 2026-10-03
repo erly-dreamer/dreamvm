@@ -31,14 +31,14 @@ fn load_fixture(scheduler: &mut Scheduler, name: &str) -> Arc<ActivatedExecution
 fn spawn_parked(scheduler: &mut Scheduler) -> DreamPid {
     use dreamvm_ir::{FunctionIr, Instruction, Label, LabelOffsets, Register};
 
-    let module_name = scheduler
-        .atom_table()
-        .intern("selected_exit_trace_observer")
-        .expect("intern module");
-    let function_name = scheduler
-        .atom_table()
-        .intern("run")
-        .expect("intern function");
+    let module_atom = erly_symbols::Atom::known("selected_exit_trace_observer");
+    let function_atom = erly_symbols::Atom::known("run");
+    let atom_image =
+        dreamvm_ir::PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+            .expect("portable tracer atoms");
+    let module_name = atom_image.locus_of(&module_atom).expect("module locus");
+    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
+    let function_name = scheduler.atom_table().intern("run").expect("entry atom");
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::LoopRec {
@@ -55,9 +55,10 @@ fn spawn_parked(scheduler: &mut Scheduler) -> DreamPid {
         }
     }
     let module = DreamModule::with_defaults(
+        atom_image,
         module_name,
         vec![FunctionIr {
-            name: function_name.clone(),
+            name: function_locus,
             arity: 0,
             entry: Label(1),
         }],

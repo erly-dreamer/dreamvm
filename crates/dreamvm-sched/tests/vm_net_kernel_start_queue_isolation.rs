@@ -6,16 +6,19 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, PortableModuleAtomImage};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerId, SchedulerSet};
-use dreamvm_term::{Pid as DreamPid, ReprView, Term};
+use dreamvm_sched::{RunResult, Scheduler, SchedulerId, SchedulerSet};
+use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Pid as DreamPid};
+use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
-fn atom(name: &str) -> Term {
-    Term::atom(Atom::from_utf8(name.as_bytes()).expect("atom"))
-}
-
-fn start_arg(name: &str) -> Term {
-    Term::cons(atom(name), Term::cons(atom("shortnames"), Term::nil()))
+fn start_arg(name: &str) -> EtfTerm {
+    EtfTerm::List {
+        elements: vec![
+            EtfTerm::Atom(Atom::from_utf8(name.as_bytes()).expect("atom")),
+            EtfTerm::Atom(Atom::known("shortnames")),
+        ],
+        tail: Box::new(EtfTerm::Nil),
+    }
 }
 
 fn spawn_start_caller(scheduler: &mut Scheduler, name: &str) -> DreamPid {
@@ -65,14 +68,10 @@ fn spawn_start_caller(scheduler: &mut Scheduler, name: &str) -> DreamPid {
     let module = scheduler
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("activate net-kernel start caller");
-    scheduler.spawn_activated_module(
-        module,
-        EntryPoint {
-            function,
-            args: vec![start_arg(name)],
-        },
-        SpawnOpts::default(),
-    )
+    let entry = scheduler
+        .prepare_selected_direct_entry(function, &[start_arg(name)])
+        .expect("prepare start arguments in the exact VM");
+    scheduler.spawn_activated_module(module, entry, SpawnOpts::default())
 }
 
 fn scheduler_with_start(name: &str) -> (Scheduler, DreamPid) {
@@ -93,7 +92,7 @@ fn drive_until_trapped(scheduler: &mut Scheduler, pid: &DreamPid) {
     panic!("net_kernel:start caller did not trap");
 }
 
-fn drive_until_exit(scheduler: &mut Scheduler, pid: &DreamPid) -> Term {
+fn drive_until_exit(scheduler: &mut Scheduler, pid: &DreamPid) -> OwnedTerm {
     for _ in 0..20 {
         if let RunResult::Exited(exited, _, value) = scheduler.run_one()
             && &exited == pid
@@ -104,13 +103,34 @@ fn drive_until_exit(scheduler: &mut Scheduler, pid: &DreamPid) -> Term {
     panic!("net_kernel:start caller did not resume");
 }
 
-fn assert_ok_pid(result: &Term, expected: &DreamPid) {
-    let ReprView::Tuple(parts) = result.view() else {
-        panic!("expected {{ok, Pid}}, got {result:?}");
-    };
-    assert_eq!(parts.len(), 2);
-    assert!(matches!(parts[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"));
-    assert!(matches!(parts[1].view(), ReprView::Pid(pid) if pid == expected));
+fn assert_ok_pid(result: &OwnedTerm, expected: &DreamPid) {
+    struct OkPid<'a> {
+        expected: &'a DreamPid,
+        next: usize,
+    }
+    impl OwnedTermVisitor for OkPid<'_> {
+        type Error = ();
+        fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), ()> {
+            let valid = match (self.next, event) {
+                (0, OwnedTermVisitEvent::BeginTuple { arity: 2 }) => true,
+                (1, OwnedTermVisitEvent::Atom(atom)) => atom.as_str() == "ok",
+                (2, OwnedTermVisitEvent::Pid(pid)) => &pid == self.expected,
+                (3, OwnedTermVisitEvent::End) => true,
+                _ => false,
+            };
+            if !valid {
+                return Err(());
+            }
+            self.next += 1;
+            Ok(())
+        }
+    }
+    let mut visitor = OkPid { expected, next: 0 };
+    result
+        .clone()
+        .visit_consuming(&mut visitor)
+        .unwrap_or_else(|_| panic!("expected exact {{ok, Pid}} result"));
+    assert_eq!(visitor.next, 4);
 }
 
 #[test]

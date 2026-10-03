@@ -45,7 +45,7 @@ use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
+use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
 fn atom(s: &str) -> Atom {
@@ -92,7 +92,7 @@ fn fixture_bif_table() -> BifTable {
 ///
 /// Returns `pass` when every step succeeds or a `{fail, Step, Got}` tuple when
 /// any step fails.
-fn run_cfg_reload_driver(otp_root: &Path) -> Term {
+fn run_cfg_reload_driver(otp_root: &Path) -> EtfTerm {
     let ebins = collect_otp_ebin_dirs(otp_root);
     assert!(
         !ebins.is_empty(),
@@ -115,7 +115,8 @@ fn run_cfg_reload_driver(otp_root: &Path) -> Term {
     let atoms = sched.arc_atom_table();
     let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on the code path");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+    let packed_kernel =
+        pack_app_descriptor_etf("kernel", &kernel_keys, &atoms).expect("pack kernel descriptor");
 
     // Boot script: start the real OTP AC gen_server then the logger server.
     // The `logger_server` kernel process is required so that `logger_config`'s
@@ -188,7 +189,7 @@ fn run_cfg_reload_driver(otp_root: &Path) -> Term {
     for _ in 0..500_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry => {
-                return value;
+                return dreamvm_etf::owned_to_etf(value).expect("portable config reload result");
             }
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("cfg_reload_driver raised: {err:?}");
@@ -228,7 +229,7 @@ fn cfg_reload_driver_returns_pass() {
     let result = run_cfg_reload_driver(&otp_root);
 
     assert!(
-        matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "pass"),
+        matches!(&result, EtfTerm::Atom(a) if a.as_str() == "pass"),
         "cfg_reload_driver:run/0 must return `pass`, got: {result:?}"
     );
 }
@@ -239,7 +240,7 @@ fn cfg_reload_driver_returns_pass() {
 /// The v2 path exercises OTP's `do_config_change` invoking the callback
 /// directly (application_controller.erl:1823).  The callback stores its args
 /// in `persistent_term`; the driver reads them back and verifies the diff.
-fn run_cfg_reload_driver_v2(otp_root: &Path) -> Term {
+fn run_cfg_reload_driver_v2(otp_root: &Path) -> EtfTerm {
     let ebins = collect_otp_ebin_dirs(otp_root);
     assert!(
         !ebins.is_empty(),
@@ -259,7 +260,8 @@ fn run_cfg_reload_driver_v2(otp_root: &Path) -> Term {
     let atoms = sched.arc_atom_table();
     let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on the code path");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+    let packed_kernel =
+        pack_app_descriptor_etf("kernel", &kernel_keys, &atoms).expect("pack kernel descriptor");
 
     let boot_script = BootScript {
         name: "cfg_reload_v2_ac_boot".into(),
@@ -315,7 +317,7 @@ fn run_cfg_reload_driver_v2(otp_root: &Path) -> Term {
     for _ in 0..500_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry => {
-                return value;
+                return dreamvm_etf::owned_to_etf(value).expect("portable config reload result");
             }
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("cfg_reload_driver_v2 raised: {err:?}");
@@ -368,7 +370,7 @@ fn cfg_reload_callback_invoked_with_correct_diff() {
     let result = run_cfg_reload_driver_v2(&otp_root);
 
     assert!(
-        matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "pass"),
+        matches!(&result, EtfTerm::Atom(a) if a.as_str() == "pass"),
         "cfg_reload_driver_v2:run/0 must return `pass`, got: {result:?}"
     );
 }

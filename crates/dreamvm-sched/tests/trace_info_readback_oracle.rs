@@ -50,12 +50,12 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::{ExitReason, SpawnOpts};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
+use erly_etf::Term as EtfTerm;
 
 /// Load `trace_info_readback.beam`, run `run/0`, return its value term.
-fn run_fixture() -> Term {
+fn run_fixture() -> EtfTerm {
     let bytes = dreamvm_test_fixtures::fixture_bytes("trace_info_readback");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
     let atom_table = AtomTable::default();
@@ -78,8 +78,8 @@ fn run_fixture() -> Term {
 
     for _ in 0..1_000_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if pid == entry => {
-                return value;
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).expect("portable trace info result");
             }
             RunResult::Exited(pid, reason, _) if pid == entry => {
                 panic!("trace_info_readback:run/0 exited abnormally: {reason:?}");
@@ -98,41 +98,25 @@ fn run_fixture() -> Term {
 /// tuples `{..}`, lists `[..]`, no spaces. The fixture's result carries no
 /// pids/refs (it traces an MFA, not a process), so the rendering is fully
 /// value-stable -- byte-identical to the OTP capture.
-fn render(t: &Term) -> String {
-    match t.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
-        ReprView::Int(n) => n.to_string(),
-        ReprView::Nil => "[]".to_string(),
-        ReprView::Tuple(elems) => {
-            let inner = elems.iter().map(render).collect::<Vec<_>>().join(",");
+fn render(t: &EtfTerm) -> String {
+    match t {
+        EtfTerm::Atom(a) => a.as_str().to_owned(),
+        EtfTerm::Integer(n) => n.to_string(),
+        EtfTerm::Nil => "[]".to_owned(),
+        EtfTerm::Tuple(elements) => {
+            let inner = elements.iter().map(render).collect::<Vec<_>>().join(",");
             format!("{{{inner}}}")
         }
-        ReprView::Cons(_, _) => {
-            let inner = list_elems(t)
-                .iter()
-                .map(render)
-                .collect::<Vec<_>>()
-                .join(",");
+        EtfTerm::List { elements, tail } => {
+            assert!(
+                matches!(tail.as_ref(), EtfTerm::Nil),
+                "proper trace info list"
+            );
+            let inner = elements.iter().map(render).collect::<Vec<_>>().join(",");
             format!("[{inner}]")
         }
         other => panic!("unsupported term in trace_info result: {other:?}"),
     }
-}
-
-fn list_elems(t: &Term) -> Vec<Term> {
-    let mut out = Vec::new();
-    let mut cur = t.clone();
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(h, tl) => {
-                out.push(h.clone());
-                cur = tl.clone();
-            }
-            other => panic!("improper list in trace_info result: {other:?}"),
-        }
-    }
-    out
 }
 
 /// The whole `run/0` result canonicalises to OTP 29.0.5's exact output.
