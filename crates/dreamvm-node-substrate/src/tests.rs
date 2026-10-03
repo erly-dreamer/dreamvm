@@ -1059,7 +1059,6 @@ fn rejected_effect_retains_its_move_only_source() {
     let source = sub
         .tx
         .send_host_source(subject, SendDest::LocalName(atom("svc")), source)
-        .err()
-        .expect("closed lane returns the original source");
+        .expect_err("closed lane returns the original source");
     assert_eq!(wire(sub.materialize(source)), EtfTerm::Atom(atom("ok")));
 }
