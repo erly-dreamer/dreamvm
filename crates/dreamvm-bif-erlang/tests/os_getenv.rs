@@ -93,6 +93,32 @@ fn call_os(
         .activate_portable_module(Arc::new(portable))
         .expect("activate exact command wrapper");
     let function = scheduler.atom_table().intern("apply_local").unwrap();
+    // Kernel startup performs this exact public initializer before os:cmd.
+    let init = scheduler
+        .prepare_selected_direct_entry(
+            function.clone(),
+            &[
+                Term::Export(erly_etf::Export {
+                    module: Atom::known("os"),
+                    function: Atom::known("internal_init_cmd_shell"),
+                    arity: 0,
+                }),
+                Term::Nil,
+            ],
+        )
+        .expect("prepare actual command shell initialization");
+    let init_pid = scheduler.spawn_activated_module(
+        Arc::clone(&module),
+        init,
+        dreamvm_process::SpawnOpts::default(),
+    );
+    let initialized = scheduler
+        .run_entry(&init_pid)
+        .expect("actual kernel shell initialization");
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(initialized).unwrap(),
+        atom_term("ok")
+    );
     let entry = scheduler
         .prepare_selected_direct_entry(
             function,
