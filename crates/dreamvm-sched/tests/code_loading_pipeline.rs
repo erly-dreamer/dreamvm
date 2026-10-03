@@ -118,6 +118,32 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
     p
 }
 
+fn pinned_caller_result(dir: &Path, caller: &str) -> Term {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP oracle");
+    let erl = otp.executable("erl").expect("pinned erl");
+    let result_path = dir.join(format!("{caller}-otp-result.etf"));
+    let path = result_path
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let eval = format!("ok=file:write_file(\"{path}\",term_to_binary({caller}:run())), halt().");
+    let output = Command::new("timeout")
+        .arg("10s")
+        .arg(erl)
+        .args(["-noshell", "-pa"])
+        .arg(dir)
+        .args(["-eval", &eval])
+        .output()
+        .expect("run exact compiled caller on pinned OTP");
+    assert!(
+        output.status.success(),
+        "pinned caller failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bytes = std::fs::read(&result_path).expect("read pinned caller ETF result");
+    erly_etf::decode_with_prefix(&bytes).expect("pinned caller emits its exact ETF result")
+}
+
 fn integer(value: &Term) -> Option<i64> {
     match value {
         Term::SmallInteger(value) => Some(i64::from(*value)),
@@ -1978,25 +2004,26 @@ fn code_atomic_load_malformed_element_raises_function_clause() {
              Bin = <<\"x\">>,\n\
              A = try code:atomic_load([{1, \"f.beam\", Bin}]) of\n\
                      R1 -> {unexpected, R1}\n\
-                 catch error:function_clause -> fc1\n\
+                 catch error:function_clause:Stack1 -> [Frame1|_] = Stack1, {fc1, Frame1}\n\
                  end,\n\
              B = try code:atomic_load([{al_be_m, <<\"f.beam\">>, Bin}]) of\n\
                      R2 -> {unexpected, R2}\n\
-                 catch error:function_clause -> fc2\n\
+                 catch error:function_clause:Stack2 -> [Frame2|_] = Stack2, {fc2, Frame2}\n\
                  end,\n\
              {A, B}.\n",
     );
 
+    let expected = pinned_caller_result(&dir, "al_be_caller");
     let value = drive_caller(&dir, "al_be_caller");
-    match &value {
-        Term::Tuple(elems) if elems.len() == 2 => match (&elems[0], &elems[1]) {
-            (Term::Atom(a), Term::Atom(b)) => {
-                assert_eq!(a.as_str(), "fc1", "non-atom module must raise");
-                assert_eq!(b.as_str(), "fc2", "binary filename must raise");
-            }
-            _ => panic!("expected {{fc1, fc2}}, got {value:?}"),
-        },
-        _ => panic!("expected {{fc1, fc2}}, got {value:?}"),
+    assert_eq!(
+        value, expected,
+        "malformed atomic inputs preserve the full first error frame"
+    );
+    let fields = tuple(&value).expect("two malformed-input outcomes");
+    assert_eq!(fields.len(), 2);
+    for (outcome, expected_tag) in fields.iter().zip(["fc1", "fc2"]) {
+        let fields = tuple(outcome).expect("caught error and full first frame");
+        assert!(matches!(&fields[0], Term::Atom(tag) if tag.as_str() == expected_tag));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2022,19 +2049,21 @@ fn code_atomic_load_non_list_raises_function_clause() {
              try code:atomic_load(not_a_list) of\n\
                  R -> {unexpected_return, R}\n\
              catch\n\
-                 error:function_clause -> fc_ok\n\
+                 error:function_clause:Stack -> [Frame|_] = Stack, {fc_ok, Frame}\n\
              end.\n",
     );
 
+    let expected = pinned_caller_result(&dir, "al_nonlist_caller");
     let value = drive_caller(&dir, "al_nonlist_caller");
-    match &value {
-        Term::Atom(a) => assert_eq!(
-            a.as_str(),
-            "fc_ok",
-            "a non-list argument must raise function_clause, not return a tuple"
-        ),
-        _ => panic!("expected fc_ok, got {value:?}"),
-    }
+    assert_eq!(
+        value, expected,
+        "non-list atomic input preserves the full partition error frame"
+    );
+    let fields = tuple(&value).expect("caught function_clause and full first frame");
+    assert!(
+        matches!(&fields[0], Term::Atom(tag) if tag.as_str() == "fc_ok"),
+        "a non-list argument raises function_clause rather than returning an error tuple"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
