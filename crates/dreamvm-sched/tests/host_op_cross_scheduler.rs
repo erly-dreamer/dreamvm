@@ -73,9 +73,14 @@ fn spawn_actor(scheduler: &mut Scheduler, function: &str) -> DreamPid {
         .atom_table()
         .intern(function)
         .expect("intern receiver");
+    let name = scheduler.atom_table().intern("waiting_suspend").unwrap();
     let module = scheduler
-        .activate_portable_module(Arc::new(module))
-        .expect("activate exact receive owner");
+        .acquire_current_dispatch_module(&name)
+        .unwrap_or_else(|| {
+            scheduler
+                .activate_portable_module(Arc::new(module))
+                .expect("activate exact receive owner")
+        });
     let pid = scheduler.spawn_activated_module(
         module,
         EntryPoint {
@@ -141,9 +146,14 @@ fn seed_host_token(scheduler: &mut Scheduler, host: &DreamPid) {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("waiting_suspend"))
         .unwrap();
     let module = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
+    let name = scheduler.atom_table().intern("waiting_suspend").unwrap();
     let module = scheduler
-        .activate_portable_module(Arc::new(module))
-        .unwrap();
+        .acquire_current_dispatch_module(&name)
+        .unwrap_or_else(|| {
+            scheduler
+                .activate_portable_module(Arc::new(module))
+                .unwrap()
+        });
     let function = scheduler.atom_table().intern("traced_wait").unwrap();
     let entry = scheduler
         .prepare_selected_direct_entry(function, &[Term::Pid(host.to_erly())])

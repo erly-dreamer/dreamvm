@@ -169,6 +169,15 @@ fn drive(
     let atom_table = AtomTable::default();
     let bif_table = fixture_bif_table();
     let mut sched = Scheduler::new(atom_table, bif_table);
+    for name in ["otp/erlang", "otp/erts_internal"] {
+        let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse actual OTP spawn wrapper");
+        let module = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower actual OTP spawn wrapper");
+        sched
+            .activate_portable_module(Arc::new(module))
+            .expect("activate exact OTP spawn wrapper");
+    }
 
     // Pre-seed the logger ETS table so proc_lib:crash_report ->
     // logger:log_allowed -> logger_config:get(ets:whereis(logger), primary)
