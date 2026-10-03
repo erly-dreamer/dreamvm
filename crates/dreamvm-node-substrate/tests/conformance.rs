@@ -488,9 +488,37 @@ impl NodeSubstrate for DreamConformance {
                 })
                 .unwrap_or(false)
         });
+        let linked_terminals =
+            if terminal_expected && reason != EtfTerm::Atom(Atom::known("normal")) {
+                recipient
+                    .as_ref()
+                    .and_then(|pid| {
+                        self.sched.test_with_resident(pid, |process| {
+                            process
+                                .rare_opt()
+                                .map(|rare| rare.links.iter().cloned().collect::<Vec<_>>())
+                                .unwrap_or_default()
+                        })
+                    })
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|pid| {
+                        self.sched
+                            .test_with_resident(pid, |process| !process.flags.trap_exit)
+                            .unwrap_or(false)
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
         self.tx.exit(to, reason).map_err(SubjectError::Tx)?;
         self.pump();
         if terminal_expected && let Some(pid) = recipient {
+            self.drive_observation(|subject| {
+                !subject.death_monitors.values().any(|target| *target == pid)
+            });
+        }
+        for pid in linked_terminals {
             self.drive_observation(|subject| {
                 !subject.death_monitors.values().any(|target| *target == pid)
             });
