@@ -599,7 +599,7 @@ fn badarity_reason_tag_and_args() {
         panic!("expected {{Fun, Args}}, got {:?}", reason[1]);
     };
     assert_eq!(inner.len(), 2, "badarity inner is {{Fun, Args}}");
-    assert!(inner[0].is_function(), "first element must be the Fun");
+    assert!(matches!(inner[0], Term::NewFun(_)), "first element must be the local Fun");
     assert_eq!(inner[1], list(vec![int(1), int(2)]), "Args must be [1, 2]");
     // Top frame: {exc_sweep, badarity_boom, 0}
     assert_eq!(elems[2], frame("exc_sweep", "badarity_boom", int(0)));

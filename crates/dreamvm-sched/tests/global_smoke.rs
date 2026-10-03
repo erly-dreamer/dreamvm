@@ -86,7 +86,7 @@ use dreamvm_ir::{DreamModule, lower};
 use dreamvm_loader::parse_beam;
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use erly_etf::Term as EtfTerm;
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -157,13 +157,13 @@ fn compile_erl(erlc: &Path, dir: &Path, name: &str, src: &str) {
 }
 
 /// Drive a scheduler running `<name>:run/0` up to `max_slots` steps.
-/// Returns `Some(Term)` on clean exit, `None` on exception or drain.
+/// Returns the owned result projected to ETF, or the exact execution error.
 fn drive(
     dir: &Path,
     name: &str,
     extra_paths: &[PathBuf],
     max_slots: usize,
-) -> Result<Term, String> {
+) -> Result<EtfTerm, String> {
     let atom_table = AtomTable::default();
     let bif_table = fixture_bif_table();
     let mut sched = Scheduler::new(atom_table, bif_table);
@@ -214,7 +214,8 @@ fn drive(
     for _ in 0..max_slots {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry => {
-                return Ok(value);
+                return dreamvm_etf::owned_to_etf(value)
+                    .map_err(|error| format!("owned result projection: {error:?}"));
             }
             RunResult::Exception(pid, err) if pid == entry => {
                 return Err(format!("{err:?}"));
@@ -316,8 +317,8 @@ fn global_start_link_single_node() {
 
     let paths = vec![kernel_ebin(), stdlib_ebin()];
     match drive(&dir, "global_start_link_probe", &paths, 50_000) {
-        Ok(v) => match v.view() {
-            ReprView::Atom(a) if a.atom().as_str() == "ok" => {}
+        Ok(v) => match &v {
+            EtfTerm::Atom(a) if a.as_str() == "ok" => {}
             other => panic!("global:start_link expected `ok`, got {other:?}"),
         },
         Err(e) => panic!("global:start_link raised: {e}"),
@@ -372,8 +373,8 @@ fn global_register_and_whereis_single_node() {
 
     let paths = vec![kernel_ebin(), stdlib_ebin()];
     match drive(&dir, "global_register_probe", &paths, 100_000) {
-        Ok(v) => match v.view() {
-            ReprView::Atom(a) if a.atom().as_str() == "ok" => {}
+        Ok(v) => match &v {
+            EtfTerm::Atom(a) if a.as_str() == "ok" => {}
             other => panic!("global register probe expected `ok`, got {other:?}"),
         },
         Err(e) => panic!("global register probe raised: {e}"),

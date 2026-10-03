@@ -2,17 +2,17 @@
 //! against OTP 29.0.5 (the `mise.toml` reference).
 //!
 //! Every expected value here was captured from the live pinned emulator via
-//! `mise exec erlang -- escript` (see the lane sweep notes). The battery is
+//! `mise exec erlang, escript` (see the lane sweep notes). The battery is
 //! organised by BIF family:
 //!
 //!   - iolist size / iovec (`iolist_size/1`,
-//!     `iolist_to_iovec/1`, `list_to_binary/1`) -- deep nesting, the
+//!     `iolist_to_iovec/1`, `list_to_binary/1`), deep nesting, the
 //!     `0..=255` integer-range rule, the bitstring-element / bitstring-tail
 //!     `badarg` rules.
 //!   - tuple builders (`make_tuple/{2,3}`, `append_element/2`,
-//!     `insert_element/3`, `list_to_tuple/1`) -- the `ERTS_MAX_TUPLE_SIZE`
+//!     `insert_element/3`, `list_to_tuple/1`), the `ERTS_MAX_TUPLE_SIZE`
 //!     arity cap and the `make_tuple/3` init-list form.
-//!   - atom conversions (`atom_to_binary/{1,2}`, `atom_to_list/1`) -- the
+//!   - atom conversions (`atom_to_binary/{1,2}`, `atom_to_list/1`), the
 //!     latin1 rejection of non-latin1 codepoints.
 //!
 //! `list_to_atom` / `binary_to_atom` are served by the interp atom-table
@@ -20,92 +20,78 @@
 //! scope for a `dreamvm-bif-erlang` unit battery and exercised in the interp
 //! tests instead.
 
-
-use dreamvm_bif_erlang::BIF_REGISTRY;
 use dreamvm_error::Class;
-use dreamvm_term::Term;
+use erly_etf::{BitBinary, Term};
 use erly_symbols::Atom;
-use std::sync::Arc;
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 fn int(n: i64) -> Term {
-    Term::from(n)
+    if let Ok(n) = u8::try_from(n) {
+        Term::SmallInteger(n)
+    } else if let Ok(n) = i32::try_from(n) {
+        Term::Integer(n)
+    } else {
+        Term::BigInteger(n.into())
+    }
 }
 
 fn atom_term(name: &str) -> Term {
-    Term::atom(Atom::from_utf8(name.as_bytes()).expect("valid atom"))
+    Term::Atom(Atom::from_utf8(name.as_bytes()).expect("valid atom"))
 }
 
 fn binary(bytes: &[u8]) -> Term {
-    Term::binary(bytes.to_vec())
+    Term::Binary(bytes.to_vec())
 }
 
-/// A sub-byte bitstring `<<value:bit_len>>` (`bit_len` in `1..=8`): the low
-/// `bit_len` bits of `value`, packed MSB-first into the top of a single byte,
-/// exactly as the BEAM bit syntax stores `<<Value:Size>>`.
 fn bits(value: u8, bit_len: u64) -> Term {
     debug_assert!((1..=8).contains(&bit_len));
     let byte = value << (8 - bit_len);
-    Term::bitstring(Arc::from(vec![byte]), 0, bit_len)
+    Term::BitBinary(BitBinary::new(vec![byte], bit_len as u8).expect("valid bit count"))
 }
 
 fn nil() -> Term {
-    Term::nil()
+    Term::Nil
 }
-
 fn cons(head: Term, tail: Term) -> Term {
-    Term::cons(head, tail)
+    Term::List {
+        elements: vec![head],
+        tail: Box::new(tail),
+    }
 }
-
 fn list_of(elems: &[Term]) -> Term {
-    elems
-        .iter()
-        .rev()
-        .cloned()
-        .fold(nil(), |acc, e| cons(e, acc))
+    if elems.is_empty() {
+        nil()
+    } else {
+        Term::List {
+            elements: elems.to_vec(),
+            tail: Box::new(nil()),
+        }
+    }
 }
-
 fn tuple(elems: Vec<Term>) -> Term {
-    Term::tuple(elems)
+    Term::Tuple(elems)
 }
 
-fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
-    *BIF_REGISTRY
-        .iter()
-        .find(|e| e.module == "erlang" && e.function == function && e.arity == arity)
-        .unwrap_or_else(|| panic!("BIF erlang:{function}/{arity} not in registry"))
-}
-
-fn call(function: &str, arity: u32, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
-    (find_bif(function, arity).func)(args).into_sync_result()
+fn call(function: &str, arity: u32, args: &[Term]) -> Result<Term, Class> {
+    assert_eq!(args.len(), arity as usize);
+    let harness = dreamvm_test_harness::Harness::new();
+    let result = harness.call("erlang", function, args);
+    if result.result.is_err() {
+        let (class, _, reason, _) = result.expect_exception().into_parts();
+        let reason = dreamvm_etf::owned_to_etf(reason).expect("project exception reason");
+        assert_eq!(
+            reason,
+            atom_term("badarg"),
+            "erlang:{function}/{arity} reason"
+        );
+        Err(class)
+    } else {
+        Ok(dreamvm_etf::owned_to_etf(result.expect_ok()).expect("project selected result"))
+    }
 }
 
 fn assert_badarg(function: &str, arity: u32, args: &[Term]) {
-    let err = call(function, arity, args)
-        .unwrap_err_or_else(|| panic!("expected badarg from erlang:{function}/{arity}"));
-    assert_eq!(err.class, Class::Error, "erlang:{function}/{arity} class");
-}
-
-// Small ergonomic shim so the assert reads cleanly.
-trait ResultExt<T> {
-    fn unwrap_err_or_else(
-        self,
-        f: impl FnOnce() -> dreamvm_error::Exception,
-    ) -> dreamvm_error::Exception;
-}
-impl<T> ResultExt<T> for Result<T, dreamvm_error::Exception> {
-    fn unwrap_err_or_else(
-        self,
-        f: impl FnOnce() -> dreamvm_error::Exception,
-    ) -> dreamvm_error::Exception {
-        match self {
-            Ok(_) => f(),
-            Err(e) => e,
-        }
-    }
+    let class = call(function, arity, args).expect_err("expected badarg");
+    assert_eq!(class, Class::Error, "erlang:{function}/{arity} class");
 }
 
 // ===========================================================================
@@ -128,7 +114,7 @@ fn iolist_size_counts_and_rejects() {
 }
 
 // ===========================================================================
-// tuple builders -- the ERTS_MAX_TUPLE_SIZE arity cap + make_tuple/3 init form
+// tuple builders, the ERTS_MAX_TUPLE_SIZE arity cap + make_tuple/3 init form
 // ===========================================================================
 
 /// OTP `ERTS_MAX_TUPLE_SIZE` (`erl_term.h`: `(1 << 24) - 1`).
@@ -259,7 +245,7 @@ fn tuple_arity_cap_is_exact() {
 }
 
 // ===========================================================================
-// element / setelement / delete_element  -- out-of-range badarg shapes
+// element / setelement / delete_element , out-of-range badarg shapes
 // ===========================================================================
 
 #[test]
@@ -292,7 +278,7 @@ fn delete_element_only_element_gives_empty() {
 }
 
 // ===========================================================================
-// atom_to_binary / atom_to_list -- the latin1 rejection
+// atom_to_binary / atom_to_list, the latin1 rejection
 // ===========================================================================
 
 #[test]

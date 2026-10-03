@@ -20,12 +20,12 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use erly_etf::Term as EtfTerm;
 
 /// Load a `.beam` fixture, optionally arm the mailbox cap, spawn `Module:run/0`,
 /// drive to completion, and return the result term. `cap == 0` leaves the cap
 /// OFF (the default); `cap > 0` arms it.
-fn run_fixture_with_cap(fixture_name: &str, cap: u64) -> Term {
+fn run_fixture_with_cap(fixture_name: &str, cap: u64) -> EtfTerm {
     let bytes = dreamvm_test_fixtures::fixture_bytes(fixture_name);
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
 
@@ -57,7 +57,9 @@ fn run_fixture_with_cap(fixture_name: &str, cap: u64) -> Term {
     let mut consecutive_drains = 0;
     for _ in 0..10_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if pid == entry_pid => return value,
+            RunResult::Exited(pid, _, value) if pid == entry_pid => {
+                return dreamvm_etf::owned_to_etf(value).expect("project owned fixture result");
+            }
             RunResult::Exception(pid, err) if pid == entry_pid => {
                 panic!("fixture {fixture_name}: entry pid raised: {err:?}")
             }
@@ -80,21 +82,20 @@ fn run_fixture_with_cap(fixture_name: &str, cap: u64) -> Term {
 }
 
 /// Assert the result is a 2-tuple `{Atom, Int}` and return `(atom_name, int)`.
-fn expect_tagged_int(result: &Term) -> (String, i64) {
-    match result.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => {
-            let tag = match elems[0].view() {
-                ReprView::Atom(a) => a.atom().as_str().to_string(),
-                other => panic!("expected atom tag, got {other:?}"),
-            };
-            let n = match elems[1].view() {
-                ReprView::Int(n) => n,
-                other => panic!("expected int, got {other:?}"),
-            };
-            (tag, n)
-        }
-        other => panic!("expected 2-tuple result, got {other:?}"),
-    }
+fn expect_tagged_int(result: &EtfTerm) -> (String, i64) {
+    let EtfTerm::Tuple(tuple) = result else {
+        panic!("expected 2-tuple result, got {result:?}");
+    };
+    assert_eq!(tuple.elements.len(), 2);
+    let EtfTerm::Atom(tag) = &tuple.elements[0] else {
+        panic!("expected atom tag, got {:?}", tuple.elements[0]);
+    };
+    let n = match &tuple.elements[1] {
+        EtfTerm::SmallInteger(n) => i64::from(*n),
+        EtfTerm::Integer(n) => i64::from(*n),
+        other => panic!("expected int, got {other:?}"),
+    };
+    (tag.to_string(), n)
 }
 
 /// A configured cap terminates the flooded consumer and propagates its reason
@@ -127,8 +128,8 @@ fn mailbox_cap_disabled_matches_otp() {
 #[test]
 fn mailbox_cap_below_threshold_preserves_fifo_and_selective_receive() {
     let result = run_fixture_with_cap("mailbox_cap_fifo_intact", 50);
-    match result.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "pass" => {}
+    match &result {
+        EtfTerm::Atom(a) if a.as_str() == "pass" => {}
         other => panic!("expected `pass` (FIFO + selective receive intact), got {other:?}"),
     }
 }

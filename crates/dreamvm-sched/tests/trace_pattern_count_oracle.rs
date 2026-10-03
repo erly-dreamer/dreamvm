@@ -40,13 +40,13 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::{ExitReason, SpawnOpts};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
+use erly_etf::Term as EtfTerm;
 
 /// Load `trace_pattern_count.beam`, run `run/0`, and return the 7-tuple of
 /// counts the fixture observed.
-fn run_counts() -> Vec<Term> {
+fn run_counts() -> Vec<EtfTerm> {
     let bytes = dreamvm_test_fixtures::fixture_bytes("trace_pattern_count");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
     let atom_table = AtomTable::default();
@@ -69,11 +69,11 @@ fn run_counts() -> Vec<Term> {
         SpawnOpts::default(),
     );
 
-    let mut result: Option<Term> = None;
+    let mut result: Option<EtfTerm> = None;
     for _ in 0..1_000_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if pid == entry => {
-                result = Some(value);
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
+                result = Some(dreamvm_etf::owned_to_etf(value).expect("project owned counts"));
                 break;
             }
             RunResult::Exited(pid, reason, _) if pid == entry => {
@@ -88,15 +88,16 @@ fn run_counts() -> Vec<Term> {
     }
 
     let value = result.unwrap_or_else(|| panic!("trace_pattern_count:run/0 never returned"));
-    match value.view() {
-        ReprView::Tuple(elems) => elems.to_vec(),
+    match &value {
+        EtfTerm::Tuple(tuple) => tuple.elements.clone(),
         other => panic!("run/0 must return a tuple of counts; got {other:?}"),
     }
 }
 
-fn int_at(counts: &[Term], idx: usize) -> i64 {
-    match counts[idx].view() {
-        ReprView::Int(n) => n,
+fn int_at(counts: &[EtfTerm], idx: usize) -> i64 {
+    match &counts[idx] {
+        EtfTerm::SmallInteger(n) => i64::from(*n),
+        EtfTerm::Integer(n) => i64::from(*n),
         other => panic!("count field {idx} must be an integer; got {other:?}"),
     }
 }
