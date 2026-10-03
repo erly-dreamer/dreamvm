@@ -13,6 +13,17 @@ fn seed_application_master(scheduler: &mut Scheduler, master: &DreamPid) {
     scheduler.test_seed_application_master(master.clone());
 }
 
+fn drive_selected_close(scheduler: &mut Scheduler, pid: &DreamPid) {
+    // Ordinary selected termination prepares its due owner-exit holder before
+    // the next scheduler turn retires it. Created processes need no BEAM slot.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while scheduler.test_contains_resident(pid) {
+        assert!(std::time::Instant::now() < deadline, "selected close did not retire its resident; {}", scheduler.render_process_snapshot());
+        let _ = scheduler.run_one();
+        scheduler.park_for_io_public(1);
+    }
+}
+
 fn assert_shutdown_idle(scheduler: &mut Scheduler) {
     if !scheduler.graceful_shutdown_pending() {
         return;
@@ -64,6 +75,7 @@ fn graceful_shutdown_tracks_exact_live_set_publication() {
         Some(ProcessStatus::Created)
     );
     scheduler.terminate_process(&taskless_pid, ExitReason::Normal);
+    drive_selected_close(&mut scheduler, &taskless_pid);
     assert_shutdown_idle(&mut scheduler);
 
     // Exercise the runnable case with a real BEAM Task rather than fabricating
@@ -94,6 +106,7 @@ fn graceful_shutdown_tracks_exact_live_set_publication() {
     );
     assert!(scheduler.graceful_shutdown_pending());
     scheduler.terminate_process(&runnable_pid, ExitReason::Normal);
+    drive_selected_close(&mut scheduler, &runnable_pid);
     assert_shutdown_idle(&mut scheduler);
 
     let unpublished_pid = scheduler
