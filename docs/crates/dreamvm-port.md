@@ -18,9 +18,10 @@ The crate covers these public Erlang operations:
   `port_set_data/2` and `port_get_data/1`; and
 - the `Port ! Message` command, close, and connect protocol.
 
-Port BIF calls need a mutable VM-owned table and, for I/O, the current Tokio
-runtime. The interpreter therefore routes them through its scheduler-aware port
-intercept. The ordinary term authority uses the lexical BIF inventory and
+Port BIF calls need a mutable VM-owned table. Host-backed open, close, and
+exit work requires the current Tokio runtime; table observations and monitor
+cleanup remain synchronous without one. The interpreter therefore routes
+them through its scheduler-aware port intercept. The ordinary term authority uses the lexical BIF inventory and
 purpose-specific resident calls. The retired context-free BifFn registry,
 owning Term adapters and OffHeapTerm delivery carriers are deleted. Port tests
 exercise canonical identity, source-owned open, command, exit and framing

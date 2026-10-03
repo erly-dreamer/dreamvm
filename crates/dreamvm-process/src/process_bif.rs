@@ -666,6 +666,8 @@ pub enum SelectedStatisticsQuery {
     ContextSwitches,
     /// Queued processes in the normal scheduler lanes, excluding executing work.
     RunQueue,
+    /// Existing normal-scheduler microstate counters.
+    MicrostateAccounting,
     /// Completed collections and reclaimed process-heap words.
     GarbageCollection,
     /// Port-driver and classic socket byte totals.

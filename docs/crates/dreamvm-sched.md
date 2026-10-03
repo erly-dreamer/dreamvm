@@ -3476,7 +3476,12 @@ entry across publication refusal. A slice that parks before cleanup completes
 emits `out_exiting`; a final-edge retry emits only `out_exited`.
 
 Per-scheduler microstate accounting records `aux`, `emulator`, `gc`, `sleep`,
-and the unclassified `other` remainder. Scheduler and runnable-process profile
+and the unclassified `other` remainder. The selected reader publishes the
+caller's pending cycle before gathering configured normal homes, including
+offline homes. Prefix publication advances the local cycle; the final
+epilogue folds only the emulator suffix. Enable and reset transitions within
+a live slot still need explicit local-epoch reconciliation.
+Scheduler and runnable-process profile
 events are edge-triggered; a process that merely exhausts its reductions stays
 runnable and must not emit a false inactive/active pair.
 
@@ -3487,6 +3492,12 @@ arrival ingress for sibling homes. A prepublication refusal retains the edge
 and its VM-wide sequence; accepted publication and contained retirement never
 replay it. This route does not require a Rust-host sender attachment or a
 local resident lookup at the producing home.
+
+Synchronous port table and delivered-monitor cleanup transactions do not
+require an entered Tokio runtime. Host-backed open, close, and exit recipes
+check runtime availability before source detachment or lower publication.
+An unavailable runtime retires the retained request through its existing
+contained owner, without publishing the operation.
 
 The retired inverse native-tracer callback path and its cross-slot owning-term
 payload are deleted. Current trace producers retain their canonical source

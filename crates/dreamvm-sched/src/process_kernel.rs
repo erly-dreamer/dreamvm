@@ -33829,6 +33829,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             None
         };
+        let microstates = if matches!(query, Query::MicrostateAccounting) {
+            let count = vm.total_schedulers.load(std::sync::atomic::Ordering::Relaxed);
+            let counters = vm.msacc_counters.lock().expect("msacc_counters poisoned");
+            let mut records = Vec::new();
+            records.try_reserve_exact(count).map_err(|_| Failure::HolderAllocation)?;
+            for id in 1..=count {
+                let id = u32::try_from(id).map_err(|_| Failure::Dispatch)?;
+                records.push((id, counters.get(&id).copied().unwrap_or_default()));
+            }
+            task.interp.charge_resident_yielding_reductions(
+                u32::try_from(count).unwrap_or(u32::MAX),
+            );
+            Some(records)
+        } else {
+            None
+        };
         let runtime_available = !matches!(query, Query::Runtime)
             || task.charge_slot_user_cpu_prefix(&vm.runtime_metrics);
         if !runtime_available {
@@ -33886,6 +33902,34 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Query::RunQueue => builder.unsigned_integer(
                         queued.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                     )?,
+                    Query::MicrostateAccounting => {
+                        let records = microstates.as_ref()
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        let mut list = builder.nil()?;
+                        for (id, counters) in records.iter().rev() {
+                            let aux = builder.unsigned_integer(counters.aux_ns)?;
+                            let emulator = builder.unsigned_integer(counters.emulator_ns)?;
+                            let gc = builder.unsigned_integer(counters.gc_ns)?;
+                            let other = builder.unsigned_integer(counters.other_ns)?;
+                            let sleep = builder.unsigned_integer(counters.sleep_ns)?;
+                            let counters = builder.ordered_atom_map(&[
+                                (erly_symbols::Atom::known("aux"), aux),
+                                (erly_symbols::Atom::known("emulator"), emulator),
+                                (erly_symbols::Atom::known("gc"), gc),
+                                (erly_symbols::Atom::known("other"), other),
+                                (erly_symbols::Atom::known("sleep"), sleep),
+                            ])?;
+                            let id = builder.unsigned_integer(u64::from(*id))?;
+                            let kind = builder.atom(erly_symbols::Atom::known("scheduler"))?;
+                            let record = builder.ordered_atom_map(&[
+                                (erly_symbols::Atom::known("counters"), counters),
+                                (erly_symbols::Atom::known("id"), id),
+                                (erly_symbols::Atom::known("type"), kind),
+                            ])?;
+                            list = builder.cons(record, list)?;
+                        }
+                        list
+                    }
                     Query::GarbageCollection => {
                         let (collections, words) = vm.gc_accounting.totals();
                         let collections = builder.unsigned_integer(collections)?;
@@ -33945,7 +33989,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Query::Runtime => vm
                 .runtime_metrics
                 .observe_runtime(|value| prepare(Some(value)), install),
-            Query::RunQueue | Query::ContextSwitches | Query::GarbageCollection | Query::Io => {
+            Query::RunQueue | Query::ContextSwitches | Query::MicrostateAccounting
+            | Query::GarbageCollection | Query::Io => {
                 install(prepare(None)?)
             }
         }?;
@@ -35990,7 +36035,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
-        handle: &tokio::runtime::Handle,
+        handle: Option<&tokio::runtime::Handle>,
         vm: &dreamvm_bif_erlang::VmRegistries,
         profile_events: &mut crate::PendingSelectedSystemProfiles,
         profile_mfa: Option<dreamvm_bif_erlang::system_profile::SelectedProfileMfa>,
@@ -36004,6 +36049,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let (request, recipe) = request.into_recipe();
         let mut pending_request = PendingSelectedPortRequest::new(request);
+        // Host-backed operations require the caller runtime before detaching
+        // sources or admitting any lower effect. Table-only recipes do not.
+        if matches!(
+            &recipe,
+            ResidentPortCallRecipe::OpenOwned { .. }
+                | ResidentPortCallRecipe::Close { .. }
+                | ResidentPortCallRecipe::Exit { .. }
+        ) && handle.is_none()
+        {
+            return Err(ResidentStatelessBifFailure::Dispatch);
+        }
         let source_argument = match &recipe {
             ResidentPortCallRecipe::SetData {
                 source_argument, ..
@@ -36097,6 +36153,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 name_argument,
                 options_argument,
             } => {
+                let handle = handle.ok_or(ResidentStatelessBifFailure::Dispatch)?;
                 use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
 
                 let atom_table = self.context.state.arc_atom_table();
@@ -37088,6 +37145,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 })?
             }
             ResidentPortCallRecipe::Close { target } => {
+                let handle = handle.ok_or(ResidentStatelessBifFailure::Dispatch)?;
                 let port = match target {
                     dreamvm_interp::ResidentPortTarget::Port(port) => port,
                     dreamvm_interp::ResidentPortTarget::Registered(name) => {
@@ -37250,6 +37308,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 port,
                 reason_argument: _,
             } => {
+                let handle = handle.ok_or(ResidentStatelessBifFailure::Dispatch)?;
                 let reason = task
                     .interp
                     .take_direct_port_source(pending_request.as_ref())?

@@ -22,7 +22,7 @@ use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_resources::{NifResource, OnOwnerDown, Resource, ResourceOwnerError};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use erly_etf::Term;
 
 static LIVE_BADSIG_OWNER_PROBES: AtomicUsize = AtomicUsize::new(0);
 
@@ -113,7 +113,9 @@ fn drive_with_tokio(dir: &Path, caller: &str) -> Term {
     let mut drained_retries = 0u32;
     for _ in 0..50_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if pid == entry => return value,
+            RunResult::Exited(pid, _, value) if pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).expect("owned port result ETF projection");
+            }
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("entry raised: {err:?}")
             }
@@ -167,9 +169,9 @@ fn open_port_spawn_executable_returns_port() {
     );
 
     let value = drive_with_tokio(&dir, "port_open_test");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
+    match &value {
+        Term::Atom(a) => assert_eq!(
+            a.as_str(),
             "true",
             "open_port must return a Port; is_port must return true"
         ),
@@ -202,10 +204,10 @@ fn crc32_1_matches_otp_reference_value() {
     );
 
     let value = drive_with_tokio(&dir, "crc32_test");
-    match value.view() {
+    match &value {
         // OTP: erlang:crc32(<<"hello">>) =:= 907060870
-        ReprView::Int(n) => assert_eq!(
-            n, 907_060_870,
+        Term::Integer(n) => assert_eq!(
+            *n, 907_060_870,
             "crc32(<<\"hello\">>) must equal 907060870 (OTP 29.0.5 reference)"
         ),
         _ => panic!("expected integer, got {value:?}"),
@@ -236,9 +238,9 @@ fn crc32_2_with_initial_zero_matches_crc32_1() {
     );
 
     let value = drive_with_tokio(&dir, "crc32_2_test");
-    match value.view() {
-        ReprView::Int(n) => assert_eq!(
-            n, 907_060_870,
+    match &value {
+        Term::Integer(n) => assert_eq!(
+            *n, 907_060_870,
             "crc32(0, <<\"hello\">>) must equal 907060870 (same as crc32/1)"
         ),
         _ => panic!("expected integer, got {value:?}"),
@@ -282,9 +284,9 @@ fn port_info_1_returns_proplist_for_open_port() {
     );
 
     let value = drive_with_tokio(&dir, "port_info_test");
-    match value.view() {
-        ReprView::Atom(a) => {
-            assert_eq!(a.atom().as_str(), "true", "port_info/1 must return a list")
+    match &value {
+        Term::Atom(a) => {
+            assert_eq!(a.as_str(), "true", "port_info/1 must return a list")
         }
         _ => panic!("expected 'true' atom, got {value:?}"),
     }
@@ -332,8 +334,8 @@ fn port_info_distinguishes_unknown_item_from_missing_name() {
     );
 
     let value = drive_with_tokio(&dir, "port_info_unknown_test");
-    match value.view() {
-        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "ok"),
+    match &value {
+        Term::Atom(atom) => assert_eq!(atom.as_str(), "ok"),
         other => panic!("port_info error taxonomy must match OTP, got {other:?}"),
     }
 
@@ -386,12 +388,16 @@ fn port_info_2_charges_the_port_operation_reductions() {
     );
 
     let value = drive_with_tokio(&dir, "port_info_reductions_test");
-    let ReprView::Tuple(parts) = value.view() else {
+    let Term::Tuple(parts) = &value else {
         panic!("expected {{InfoReductions, BaselineReductions}}, got {value:?}");
     };
-    let (ReprView::Int(info), ReprView::Int(baseline)) = (parts[0].view(), parts[1].view()) else {
-        panic!("reduction deltas must be integers, got {value:?}");
+    let integer = |value: &Term| match value {
+        Term::SmallInteger(value) => i64::from(*value),
+        Term::Integer(value) => i64::from(*value),
+        _ => panic!("reduction delta must be an integer, got {value:?}"),
     };
+    let info = integer(&parts[0]);
+    let baseline = integer(&parts[1]);
     assert!(
         info - baseline >= 3_500,
         "100 successful port_info calls must carry the 40-reduction OTP slope: \
@@ -441,9 +447,9 @@ fn send_2_to_port_command_reaches_port_like_bang() {
     );
 
     let value = drive_with_tokio(&dir, "send2_port_cmd_test");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
+    match &value {
+        Term::Atom(a) => assert_eq!(
+            a.as_str(),
             "true",
             "erlang:send(Port, {{self(), {{command, _}}}}) must reach the port \
              and return the message (no badarg); got {value:?}"
@@ -504,9 +510,9 @@ fn tail_position_port_command_trap_resumes_into_caller() {
     );
 
     let value = drive_with_tokio(&dir, "tail_port_cmd_test");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
+    match &value {
+        Term::Atom(a) => assert_eq!(
+            a.as_str(),
             "true",
             "a tail-position port_command/2 trap must resume into the caller; \
              got {value:?}"
@@ -562,19 +568,19 @@ fn send_2_to_port_malformed_surfaces_badsig_exit_to_trapping_owner() {
     );
 
     let value = drive_with_tokio(&dir, "send2_port_badsig_test");
-    match value.view() {
-        ReprView::Tuple(t) if t.len() == 2 => {
-            match t[0].view() {
-                ReprView::Atom(a) => assert_eq!(
-                    a.atom().as_str(),
+    match &value {
+        Term::Tuple(t) if t.len() == 2 => {
+            match &t[0] {
+                Term::Atom(a) => assert_eq!(
+                    a.as_str(),
                     "true",
                     "the EXIT `From` must be a port (is_port(Port) =:= true)"
                 ),
                 other => panic!("expected is_port boolean, got {other:?}"),
             }
-            match t[1].view() {
-                ReprView::Atom(a) => assert_eq!(
-                    a.atom().as_str(),
+            match &t[1] {
+                Term::Atom(a) => assert_eq!(
+                    a.as_str(),
                     "badsig",
                     "malformed erlang:send/2 to a port must surface reason `badsig` \
                      (OTP 29.0.5 reference)"
@@ -582,7 +588,7 @@ fn send_2_to_port_malformed_surfaces_badsig_exit_to_trapping_owner() {
                 other => panic!("expected `badsig` atom, got {other:?}"),
             }
         }
-        ReprView::Atom(a) if a.atom().as_str() == "timeout" => {
+        Term::Atom(a) if a.as_str() == "timeout" => {
             panic!("no `{{'EXIT', Port, badsig}}` arrived -- badsig was dropped, not surfaced")
         }
         _ => panic!("expected {{IsPort, Reason}} 2-tuple, got {value:?}"),
@@ -737,37 +743,37 @@ fn bang_operator_to_port_malformed_surfaces_badsig_exit_to_trapping_owner() {
     );
 
     let value = drive_with_tokio(&dir, "bang_port_badsig_test");
-    match value.view() {
-        ReprView::Tuple(t) if t.len() == 4 => {
-            match t[0].view() {
-                ReprView::Atom(a) => assert_eq!(
-                    a.atom().as_str(),
+    match &value {
+        Term::Tuple(t) if t.len() == 4 => {
+            match &t[0] {
+                Term::Atom(a) => assert_eq!(
+                    a.as_str(),
                     "true",
                     "the EXIT `From` must be a port (is_port(Port) =:= true)"
                 ),
                 other => panic!("expected is_port boolean, got {other:?}"),
             }
-            match t[1].view() {
-                ReprView::Atom(a) => assert_eq!(
-                    a.atom().as_str(),
+            match &t[1] {
+                Term::Atom(a) => assert_eq!(
+                    a.as_str(),
                     "badsig",
                     "malformed `Port ! Msg` must surface reason `badsig` (OTP 29.0.5)"
                 ),
                 other => panic!("expected `badsig` atom, got {other:?}"),
             }
             // `!` returns its RHS unchanged.
-            match t[2].view() {
-                ReprView::Atom(a) => assert_eq!(
-                    a.atom().as_str(),
+            match &t[2] {
+                Term::Atom(a) => assert_eq!(
+                    a.as_str(),
                     "not_a_valid_port_message",
                     "`Port ! Msg` must return Msg unchanged (OTP `!` semantics)"
                 ),
                 other => panic!("expected the sent message returned, got {other:?}"),
             }
             // The port survives the badsig (only the owner is signalled).
-            match t[3].view() {
-                ReprView::Atom(a) => assert_eq!(
-                    a.atom().as_str(),
+            match &t[3] {
+                Term::Atom(a) => assert_eq!(
+                    a.as_str(),
                     "true",
                     "the port must stay alive after a malformed send (badsig hits \
                      the owner, not the port; OTP io.c:1246-1254)"
@@ -775,7 +781,7 @@ fn bang_operator_to_port_malformed_surfaces_badsig_exit_to_trapping_owner() {
                 other => panic!("expected port-alive boolean, got {other:?}"),
             }
         }
-        ReprView::Atom(a) if a.atom().as_str() == "timeout" => {
+        Term::Atom(a) if a.as_str() == "timeout" => {
             panic!("no `{{'EXIT', Port, badsig}}` arrived -- badsig dropped on the `!` path")
         }
         _ => panic!("expected {{IsPort, Reason, Ret, Alive}} 4-tuple, got {value:?}"),

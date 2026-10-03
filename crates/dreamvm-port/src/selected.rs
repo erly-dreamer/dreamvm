@@ -1401,12 +1401,13 @@ impl ResidentPortSettlementPlan {
 /// Calls whose visible mutation must be paired with a prepared process route
 /// are returned as [`ResidentPortSettlementPlan::Effect`]. The scheduler owns
 /// that commit frame. Synchronous table reads and write admission complete
-/// here and return only host-valued terminal recipes.
+/// here and return only host-valued terminal recipes. The runtime handle is
+/// required for host-backed open; synchronous table operations accept `None`.
 #[doc(hidden)]
 pub fn invoke_resident_port_call(
     call: ResidentPortCall,
     table: &mut crate::PortTable,
-    handle: &tokio::runtime::Handle,
+    handle: Option<&tokio::runtime::Handle>,
 ) -> Result<ResidentPortSettlementPlan, ResidentPortCallError> {
     let identity_error = |error| match error {
         crate::PortIdentityError::Storage => ResidentPortCallError::SystemLimit,
@@ -1420,6 +1421,7 @@ pub fn invoke_resident_port_call(
             .map(ResidentPortSettlementPlan::Build)
             .map_err(identity_error),
         ResidentPortCall::Open { owner, target } => {
+            let handle = handle.ok_or(ResidentPortCallError::SystemLimit)?;
             crate::open_port_selected(target, owner, table, handle)
                 .map(ResidentPortSettlementPlan::Port)
                 .map_err(|error| match error {

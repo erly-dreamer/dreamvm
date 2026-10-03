@@ -2592,6 +2592,13 @@ and other off-slot work remain uncovered; this partial producer is not
 accepted as complete OTP accounting.
 Unsupported hosts raise `notsup` rather than substituting wall or system time.
 
+The selected microstate reader snapshots the existing per-VM normal-home
+counters and emits their canonical state maps, including pristine offline
+records. Each gathered record charges interpreter work. A query publishes
+the caller's pending cycle first and excludes that prefix from its final
+emulator fold. Enable and reset still require local-epoch reconciliation
+within the same slot before this timing contract is complete.
+
 Selected scheduler binding readers use the calling VM's sole binding owner.
 The setter probes OS support before policy validation, normalizes
 `default_bind`, and admits all home notifications before publishing the policy.

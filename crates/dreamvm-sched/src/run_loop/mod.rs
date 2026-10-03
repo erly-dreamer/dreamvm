@@ -702,6 +702,7 @@ struct BeamSlotDriver<'slot> {
     #[cfg(feature = "test-observability")]
     authority_observation: &'slot mut crate::authority_observation::SchedulerAuthorityCounters,
     msacc_acc: &'slot mut dreamvm_bif_erlang::msacc::SlotAccumulator,
+    msacc_cycle_start: &'slot mut Option<std::time::Instant>,
     async_bif_vm_state: &'slot Arc<dreamvm_resources::async_bif::AsyncBifVmState>,
     pending_fiber_bootstraps: &'slot mut HashMap<(u32, u32), i64>,
 }
@@ -2354,7 +2355,7 @@ impl Scheduler {
             #[cfg(feature = "test-observability")]
                 trap_result_observation: _,
             msacc_acc,
-            msacc_cycle_start: _,
+            msacc_cycle_start,
             async_bif_vm_state,
             pending_fiber_bootstraps,
             drive_ledger: _,
@@ -2381,6 +2382,7 @@ impl Scheduler {
                 #[cfg(feature = "test-observability")]
                 authority_observation,
                 msacc_acc,
+                msacc_cycle_start,
                 async_bif_vm_state,
                 pending_fiber_bootstraps,
             },
@@ -4480,6 +4482,7 @@ impl Scheduler {
             // owner-aware process-exit calls below.
 
             let mut operand_materialization_elapsed = std::time::Duration::ZERO;
+            let mut msacc_emulator_flushed = std::time::Duration::ZERO;
 
             gc_retry_seat = Some(match task.pending_post_dispatch_gc.take() {
                 Some(seat) => seat,
@@ -6412,6 +6415,29 @@ impl Scheduler {
                             operand_materialization_elapsed += elapsed;
                         }
                         let (call, invocation, effect) = completion.into_parts();
+                        if matches!(
+                            effect.as_ref(),
+                            Some(dreamvm_process::SelectedProcessBifEffect::Statistics(
+                                dreamvm_process::process_bif::SelectedStatisticsQuery::MicrostateAccounting
+                            ))
+                        ) && dreamvm_bif_erlang::msacc::is_enabled_on(&slot.env.vm_registries) {
+                            let now = std::time::Instant::now();
+                            if let Some(start) = slot.msacc_cycle_start.take() {
+                                let prefix = operand_materialization_elapsed
+                                    .saturating_sub(msacc_emulator_flushed);
+                                slot.msacc_acc.record(
+                                    dreamvm_bif_erlang::msacc::MsaccState::Emulator,
+                                    prefix.as_nanos() as u64,
+                                );
+                                msacc_emulator_flushed = operand_materialization_elapsed;
+                                slot.msacc_acc.flush_cycle(
+                                    &slot.env.vm_registries,
+                                    slot.id.get(),
+                                    now.duration_since(start).as_nanos() as u64,
+                                );
+                            }
+                            *slot.msacc_cycle_start = Some(now);
+                        }
                         match active_kernel.settle_running_process_bif_with_services(
                             task,
                             &mut heap_scope,
@@ -6572,16 +6598,7 @@ impl Scheduler {
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
                         }
-                        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-                            if let Err(payload) = request.retire() {
-                                crate::host_attachment::retire_panic_contained(payload);
-                            }
-                            active_kernel.install_running_resident_transaction_failure(
-                                task,
-                                &mut heap_scope,
-                            );
-                            continue;
-                        };
+                        let handle = tokio::runtime::Handle::try_current().ok();
                         // A selected port trap may now be installed and its
                         // dormant lower effect committed inside the borrowed
                         // settlement frame. Retire any bootstrap marker before
@@ -6602,7 +6619,7 @@ impl Scheduler {
                                 task,
                                 &mut heap_scope,
                                 &mut slot.io.port_table,
-                                &handle,
+                                handle.as_ref(),
                                 &slot.env.vm_registries,
                                 &mut *slot.pending_profile_events,
                                 profile_mfa,
@@ -7015,7 +7032,7 @@ impl Scheduler {
             if msacc_on && let Some(slot_elapsed) = slot_elapsed {
                 slot.msacc_acc.record(
                     dreamvm_bif_erlang::msacc::MsaccState::Emulator,
-                    slot_elapsed.as_nanos() as u64,
+                    slot_elapsed.saturating_sub(msacc_emulator_flushed).as_nanos() as u64,
                 );
             }
 

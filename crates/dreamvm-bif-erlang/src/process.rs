@@ -385,6 +385,8 @@ fn bif_system_info_selected<'call>(
 /// also include the caller's current slot work, with an independent baseline.
 /// `statistics(run_queue)` observes queued normal-scheduler work.
 /// `statistics(context_switches)` returns `{OpenedProcessSlots, 0}`.
+/// `statistics(microstate_accounting)` returns maps for normal scheduler homes
+/// with measured `aux`, `emulator`, `gc`, `other`, and `sleep` counters.
 /// `statistics(runtime)` reports user CPU milliseconds attributed to BEAM
 /// execution slots and completed dirty NIF callbacks. Other work outside those
 /// boundaries is currently omitted. Hosts without user-mode thread sampling
@@ -419,6 +421,7 @@ fn bif_statistics_selected<'call>(
             "run_queue" => Query::RunQueue,
             "runtime" => Query::Runtime,
             "context_switches" => Query::ContextSwitches,
+            "microstate_accounting" => Query::MicrostateAccounting,
             // These valid queries still require their selected owner joins.
             "run_queue_lengths"
             | "run_queue_lengths_all"
@@ -428,8 +431,7 @@ fn bif_statistics_selected<'call>(
             | "total_active_tasks"
             | "run_queues"
             | "scheduler_wall_time"
-            | "scheduler_wall_time_all"
-            | "microstate_accounting" => {
+            | "scheduler_wall_time_all" => {
                 return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
             }
             _ => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
