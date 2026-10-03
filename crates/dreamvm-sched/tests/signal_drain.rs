@@ -273,16 +273,33 @@ fn monitor_target(scheduler: &mut Scheduler, target: &Pid) -> (Pid, dreamvm_term
         .vm_identity_domain()
         .mint_ref([1234, 0, 0])
         .expect("exact local monitor reference");
+    let (ack, mut reply) = dreamvm_node_substrate::ProcessEffectAck::channel();
     scheduler
-        .test_with_resident_mut_preserving_membership(target, |process| {
-            process.push_signal(Signal::Monitor {
-                ref_id: reference.clone(),
-                by: observer.clone(),
-                registered_name: None,
-            });
+        .host_op_sender()
+        .send(dreamvm_node_substrate::HostOp::Monitor {
+            from: observer.clone(),
+            target: dreamvm_node_substrate::HostMonitorTarget::Pid(target.clone()),
+            ref_: reference.clone(),
+            deferred: false,
+            ack: Some(ack),
         })
-        .expect("live monitor target");
-    (observer, reference)
+        .expect("admit both monitor relationship halves through canonical ingress");
+    for _ in 0..200 {
+        match reply.try_recv() {
+            Ok(Ok(dreamvm_node_substrate::ProcessEffectOutcome::Done)) => {
+                return (observer, reference);
+            }
+            Ok(other) => panic!("monitor admission failed: {other:?}"),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                panic!("monitor admission acknowledgement closed")
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+        }
+        if matches!(scheduler.run_one(), RunResult::Drained) {
+            scheduler.park_for_io_public(1);
+        }
+    }
+    panic!("monitor admission did not finish within the existing setup bound")
 }
 
 fn assert_terminal_reason(
@@ -517,7 +534,8 @@ fn signal_drain_at_reduction_boundary_kills_non_receiving_loop() {
                 break;
             }
             RunResult::Yielded(ref p) if p == &pid => continue,
-            RunResult::Waiting(ref other) | RunResult::Yielded(ref other) if other != &pid => {}
+            RunResult::Waiting(_) => {}
+            RunResult::Yielded(ref other) if other != &pid => {}
             RunResult::Drained => sched.park_for_io_public(1),
             other => panic!("unexpected run result: {other:?}"),
         }
@@ -586,10 +604,12 @@ fn signal_drain_at_reduction_boundary_normal_exit_is_noop() {
         .expect("target must be resident");
 
     // The process must keep yielding, never dying.
+    let mut victim_yielded = false;
     for _ in 0..4 {
         match sched.run_one() {
-            RunResult::Yielded(ref p) if p == &pid => continue,
-            RunResult::Waiting(ref other) | RunResult::Yielded(ref other) if other != &pid => {}
+            RunResult::Yielded(ref p) if p == &pid => victim_yielded = true,
+            RunResult::Waiting(_) => {}
+            RunResult::Yielded(ref other) if other != &pid => {}
             other => panic!(
                 "normal-reason exit must be a no-op; process must keep \
                  yielding, got: {:?}",
@@ -598,6 +618,10 @@ fn signal_drain_at_reduction_boundary_normal_exit_is_noop() {
         }
     }
 
+    assert!(
+        victim_yielded,
+        "the victim must resume yielding within the original four turns"
+    );
     assert!(
         sched.test_contains_resident(&pid),
         "process must still be alive after a normal-reason exit signal"

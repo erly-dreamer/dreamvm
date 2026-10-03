@@ -27345,6 +27345,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let mut key = heap_scope.nil();
                 let valid = match heap_scope.project_tuple_element_into(object, index, &mut key) {
                     Ok(valid) => valid,
+                    Err(dreamvm_term::RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
+                        ..
+                    }) => false,
                     Err(_) => return abort(task, request, Failure::Projection),
                 };
                 match task
