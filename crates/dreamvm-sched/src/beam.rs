@@ -5924,6 +5924,104 @@ impl Scheduler {
         }
     }
 
+    /// Seed one application-master row without executing the named target.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the isolated fixture cannot build or publish its fixed row,
+    /// or an unrelated key collides with its fixed lexical hash.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_seed_application_master(&mut self, master: dreamvm_term::Pid) {
+        use dreamvm_term::{PreparedTermBuildPlan, Rootset, TermBuildRootMap};
+        self.init_otp_ac_tab_ets();
+        let lease = self.kernel.state().term_domain_lease();
+        let atoms = &self.env.atom_table;
+        let plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+            let tag = builder.atom(erly_symbols::Atom::known("application_master"))?;
+            let name = builder.atom(erly_symbols::Atom::known("shutdown_liveness_test"))?;
+            let key = builder.tuple(&[tag, name])?;
+            let master = builder.pid(master)?;
+            let row = builder.tuple(&[key, master])?;
+            builder.select_result(row)
+        })
+        .unwrap();
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).unwrap();
+        let (hash, key, row) = heap.with_term_scope(|mut scope| {
+            let commit = scope
+                .prepare_term_build(
+                    lease,
+                    plan,
+                    TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                    |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                    |_| Ok::<_, core::convert::Infallible>(Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap();
+            let (built, _, _, incident) = commit.into_parts();
+            assert!(!incident);
+            let mut row_word = scope.nil();
+            built.publish_into(&mut row_word);
+            let hash = scope
+                .with_term_ref(row_word, |row| {
+                    row.with_tuple_element(0, |key| key.try_exact_hash_atom_pair(64))
+                })
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .0;
+            let row = scope.detach_owned_term(lease, row_word).unwrap();
+            let path = dreamvm_term::OwnedTermRolePath::root()
+                .tuple_field(0)
+                .unwrap();
+            let key = row
+                .clone()
+                .select_same_backing_roles(Box::new([path]))
+                .unwrap_or_else(|_| panic!("application-master key projection"))
+                .into_roles()
+                .into_iter()
+                .next()
+                .unwrap();
+            (hash, key, row)
+        });
+        let dreamvm_ets::ResidentEtsTableLookup::Live(table) = self
+            .env
+            .resident_ets_registry
+            .resolve_name(&erly_symbols::Atom::known("ac_tab"))
+        else {
+            panic!("isolated application table exists");
+        };
+        let table = table.hash().expect("ac_tab is a set");
+        let route = table.snapshot().query(hash).unwrap();
+        let mut selected = None;
+        for index in 0..route.candidate_count() {
+            let candidate = route.candidate(index).unwrap().unwrap();
+            let actual = dreamvm_etf::owned_to_etf(candidate.key).unwrap();
+            let expected = dreamvm_etf::owned_to_etf(key.clone()).unwrap();
+            if actual == expected {
+                selected = Some(index);
+                break;
+            }
+        }
+        let mutation = match selected {
+            Some(index) => route.select(index).unwrap().prepare_replace(key, vec![row]),
+            None => {
+                assert_eq!(
+                    route.candidate_count(),
+                    0,
+                    "the fixed fixture key has no unrelated collision"
+                );
+                route.prepare_missing_insert(key, vec![row], 0)
+            }
+        }
+        .unwrap_or_else(|_| panic!("application-master row preparation"));
+        table
+            .commit(mutation)
+            .unwrap_or_else(|_| panic!("application-master row publication"));
+    }
     /// Publish the isolated-boot `ac_tab` through one unpublished resident
     /// table draft. OTP's application controller creates its own table during
     /// full boot, so an existing name is left untouched.

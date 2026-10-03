@@ -7,39 +7,10 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::lower;
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, Scheduler};
-use dreamvm_term::{Pid as DreamPid, Term};
+use dreamvm_term::Pid as DreamPid;
 
 fn seed_application_master(scheduler: &mut Scheduler, master: &DreamPid) {
-    scheduler.init_otp_ac_tab_ets();
-    let atoms = scheduler.arc_atom_table();
-    let caller = scheduler
-        .test_resident_pids()
-        .into_iter()
-        .next()
-        .expect("runtime helper pid");
-    let table = Term::atom_indexed(atoms.intern("ac_tab").expect("intern ac_tab"));
-    let row_key = Term::tuple2(
-        Term::atom_indexed(
-            atoms
-                .intern("application_master")
-                .expect("intern application_master"),
-        ),
-        Term::atom_indexed(
-            atoms
-                .intern("shutdown_liveness_test")
-                .expect("intern application name"),
-        ),
-    );
-    scheduler
-        .ets_registry()
-        .read()
-        .expect("ETS registry lock")
-        .insert(
-            &table,
-            &caller,
-            Term::tuple2(row_key, Term::pid(master.clone())),
-        )
-        .expect("insert application master row");
+    scheduler.test_seed_application_master(master.clone());
 }
 
 #[test]
