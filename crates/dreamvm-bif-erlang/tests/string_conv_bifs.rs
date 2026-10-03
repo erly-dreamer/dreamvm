@@ -151,38 +151,27 @@ fn atom_to_list_cost_is_1() {
 // erlang:list_to_atom/1 -- registration contract only
 // ---------------------------------------------------------------------------
 //
-// `list_to_atom/1`'s real work moved to the interp intercept
-// (`dreamvm-interp::dispatch::runtime_atom`) so it interns into the node-global
-// atom table (DREAM's `erts_atom_table` analogue) -- the prerequisite for
-// `list_to_existing_atom/1` raising `badarg` on an absent atom. The `#[bif]`
-// registration is KEPT as a misroute stub: the BEAM compiler emits a `bif1`
-// opcode for `list_to_atom`, and the IR lowerer resolves that opcode to a
-// `BifRef` at LOAD time -- without the registration, every module that calls
-// `list_to_atom` (e.g. `erl_scan`) fails to load with `UnknownBif`. We assert
-// the registration exists here (the load-time contract); the conversion
-// BEHAVIOUR is covered by `dispatch::runtime_atom`'s unit tests against a real
-// node `AtomTable`. Calling the stub body directly would raise
-// `dream_atom_misroute`, by design -- so this file no longer exercises results.
+// Atom conversion uses the canonical process-scoped provider so newly
+// interned names and existing-atom checks share the VM atom table.
 
 #[test]
 fn list_to_atom_registration_exists() {
-    // The load-time BifRef-resolution contract: a `bif1 list_to_atom` opcode
-    // must resolve, or modules like erl_scan fail to load.
-    assert_eq!(find_bif("list_to_atom", 1).cost_model.constant(), Some(1));
-    assert_eq!(
-        find_bif("list_to_existing_atom", 1).cost_model.constant(),
-        Some(1)
-    );
-    assert_eq!(find_bif("binary_to_atom", 1).cost_model.constant(), Some(1));
-    assert_eq!(find_bif("binary_to_atom", 2).cost_model.constant(), Some(1));
-    assert_eq!(
-        find_bif("binary_to_existing_atom", 1).cost_model.constant(),
-        Some(1)
-    );
-    assert_eq!(
-        find_bif("binary_to_existing_atom", 2).cost_model.constant(),
-        Some(1)
-    );
+    for (function, arity) in [
+        ("list_to_atom", 1),
+        ("list_to_existing_atom", 1),
+        ("binary_to_atom", 1),
+        ("binary_to_atom", 2),
+        ("binary_to_existing_atom", 1),
+        ("binary_to_existing_atom", 2),
+    ] {
+        let entry = dreamvm_bif_erlang::SELECTED_PROCESS_BIF_REGISTRY
+            .iter()
+            .find(|entry| {
+                entry.module == "erlang" && entry.function == function && entry.arity == arity
+            })
+            .expect("canonical atom conversion registration");
+        assert_eq!(entry.cost_model.constant(), Some(1));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -340,6 +329,32 @@ fn integer_to_list_2_cost_is_1() {
     );
 }
 
+fn display(args: &[Term]) -> Result<Term, String> {
+    let mut harness = dreamvm_test_harness::Harness::new();
+    harness
+        .load_fixture("fun_call_test")
+        .expect("real selected apply wrapper");
+    let value = harness
+        .call(
+            "fun_call_test",
+            "apply_local",
+            &[
+                Term::Export(erly_etf::Export {
+                    module: "erlang".parse().unwrap(),
+                    function: "display".parse().unwrap(),
+                    arity: 1,
+                }),
+                Term::List {
+                    elements: args.to_vec(),
+                    tail: Box::new(Term::Nil),
+                },
+            ],
+        )
+        .result
+        .map_err(|error| error.to_string())?;
+    dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string())
+}
+
 // ---------------------------------------------------------------------------
 // erlang:display/1
 // ---------------------------------------------------------------------------
@@ -349,25 +364,25 @@ fn display_returns_true_for_any_term() {
     // OTP: display(_) always returns true.
     // We can't easily capture stdout in a unit test, but we can verify
     // the return value is `true`.
-    let result = call("display", 1, &[int(42)]).unwrap();
+    let result = display(&[int(42)]).unwrap();
     assert_eq!(result, atom_term("true"));
 }
 
 #[test]
 fn display_returns_true_for_atom() {
-    let result = call("display", 1, &[atom_term("hello")]).unwrap();
+    let result = display(&[atom_term("hello")]).unwrap();
     assert_eq!(result, atom_term("true"));
 }
 
 #[test]
 fn display_returns_true_for_empty_list() {
-    let result = call("display", 1, &[nil()]).unwrap();
+    let result = display(&[nil()]).unwrap();
     assert_eq!(result, atom_term("true"));
 }
 
 #[test]
 fn display_returns_true_for_binary() {
-    let result = call("display", 1, &[binary(vec![1, 2, 3])]).unwrap();
+    let result = display(&[binary(vec![1, 2, 3])]).unwrap();
     assert_eq!(result, atom_term("true"));
 }
 

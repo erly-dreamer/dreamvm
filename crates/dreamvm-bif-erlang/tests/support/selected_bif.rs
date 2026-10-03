@@ -546,6 +546,56 @@ impl YieldingResumeDestination for UnsignedDestination {
     ) -> Result<bool, YieldingResumeFailure> {
         Err(YieldingResumeFailure::BackendInvariant)
     }
+    fn advance_semantic_pair(
+        &mut self,
+        left: YieldingRootId,
+        right: YieldingRootId,
+        purpose: dreamvm_error::YieldingSemanticPurpose,
+        work_budget: u32,
+    ) -> Result<dreamvm_error::YieldingSemanticStep, YieldingResumeFailure> {
+        if purpose == dreamvm_error::YieldingSemanticPurpose::ExactHash {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        }
+        if work_budget == 0 {
+            return Ok(dreamvm_error::YieldingSemanticStep::Pending { reductions: 0 });
+        }
+        let left = self.resident.words[self.root_index(left)?];
+        let right = self.resident.words[self.root_index(right)?];
+        let result = self
+            .resident
+            .owner
+            .with_term_ref(&self.resident.lease, left, |left| {
+                self.resident
+                    .owner
+                    .with_term_ref(&self.resident.lease, right, |right| {
+                        use dreamvm_error::{
+                            YieldingSemanticPurpose as P, YieldingSemanticResult as R,
+                        };
+                        match purpose {
+                            P::ExactEquality => left.exact_equal(&right).map(R::Equality),
+                            P::EquivalentEquality => left.equivalent_equal(&right).map(R::Equality),
+                            P::ArithmeticOrder => {
+                                if left.equivalent_equal(&right)? {
+                                    Ok(R::Ordering(std::cmp::Ordering::Equal))
+                                } else {
+                                    left.total_cmp(&right).map(R::Ordering)
+                                }
+                            }
+                            P::TotalOrder => left.total_cmp(&right).map(R::Ordering),
+                            P::ExactHash => {
+                                unreachable!("rejected unsupported hash before source loans")
+                            }
+                        }
+                    })
+            })
+            .map_err(|_| YieldingResumeFailure::Projection)?
+            .map_err(|_| YieldingResumeFailure::Projection)?
+            .map_err(|_| YieldingResumeFailure::Projection)?;
+        Ok(dreamvm_error::YieldingSemanticStep::Ready {
+            result,
+            reductions: 0,
+        })
+    }
     fn root_hash(&mut self, _root: YieldingRootId) -> Result<u64, YieldingResumeFailure> {
         Err(YieldingResumeFailure::BackendInvariant)
     }

@@ -8,6 +8,7 @@
 //! Exact committed counter increment/reset laws remain in gc_accounting_oracle.
 //! The lower alloc_pressure_trigger suite covers the pressure mechanism.
 
+use dreamvm_test_harness::Harness;
 use erly_etf::Term;
 
 /// Run `alloc_pressure_probe:run/0` through the scheduler and return
