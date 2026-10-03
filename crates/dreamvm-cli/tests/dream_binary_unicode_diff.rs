@@ -50,17 +50,13 @@
 //! - `characters_to_nfc_binary/1`, `characters_to_nfd_binary/1`,
 //!   `characters_to_nfkc_binary/1`, `characters_to_nfkd_binary/1`.
 //!
-//! ## Findings
+//! ## Running the differential
 //!
-//! (Filled in after the first run -- see the test output comment below.)
-//!
-//! ## Why `#[ignore]`
-//!
-//! Each run boots DREAM's full OTP runtime and the pinned OTP oracle.  Too slow
-//! for the default inner loop.  Run explicitly with:
+//! These tests run in ordinary workspace nextest. Each run boots DREAM's full
+//! OTP runtime and the pinned OTP oracle. Run this battery directly with:
 //!
 //! ```text
-//! cargo test -p dreamvm-cli --test dream_binary_unicode_diff -- --ignored
+//! cargo nextest run -p dreamvm-cli --test dream_binary_unicode_diff
 //! ```
 
 mod support;
