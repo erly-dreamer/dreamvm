@@ -35,6 +35,27 @@ enum Outcome {
 
 fn call(t: &BifTable, m: &str, f: &str, ar: u32, args: &[Term]) -> Outcome {
     assert_eq!(args.len(), ar as usize);
+    if m == "binary" && matches!(f, "encode_hex" | "decode_hex") {
+        let mut harness = dreamvm_test_harness::Harness::new();
+        harness
+            .load_fixture("otp/binary")
+            .expect("committed OTP binary wrapper");
+        let result = harness.call(m, f, args);
+        if result.result.is_ok() {
+            return Outcome::Term(
+                dreamvm_etf::owned_to_etf(result.expect_ok())
+                    .expect("hex wrapper result projection"),
+            );
+        }
+        let (class, _, reason, _) = result.expect_exception().into_parts();
+        assert_eq!(class, dreamvm_error::Class::Error);
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(reason).expect("hex wrapper reason projection"),
+            selected_bif::atom("badarg"),
+            "{m}:{f}/{ar}: expected error:badarg"
+        );
+        return Outcome::Badarg;
+    }
     match selected_bif::call(t, m, f, args) {
         Ok(term) => Outcome::Term(term),
         Err(exception) => {
@@ -90,7 +111,7 @@ fn erlang_binary_part_negative() {
 }
 
 // ===========================================================================
-// encode_hex / decode_hex (newly native)
+// encode_hex / decode_hex (committed OTP wrappers)
 // ===========================================================================
 
 /// `encode_hex/1` defaults to UPPERCASE.
