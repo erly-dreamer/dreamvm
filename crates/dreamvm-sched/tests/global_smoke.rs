@@ -232,6 +232,29 @@ fn drive(
                     other => format!("{other:?}"),
                 });
             }
+            RunResult::Exception(pid, error) => {
+                let detail = match error {
+                    dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                        let (class, _, reason, stack) = exception.into_parts();
+                        format!(
+                            "{class:?}: {:?}; stack={:?}",
+                            dreamvm_etf::owned_to_etf(reason),
+                            dreamvm_etf::owned_to_etf(stack)
+                        )
+                    }
+                    other => format!("{other:?}"),
+                };
+                return Err(format!("peer {pid:?} raised: {detail}"));
+            }
+            RunResult::NodeTerminated(reason) => {
+                return Err(format!(
+                    "node terminated: {:?}",
+                    dreamvm_etf::owned_to_etf(reason)
+                ));
+            }
+            RunResult::HaltRequested(status) => {
+                return Err(format!("node requested halt: {status}"));
+            }
             RunResult::Drained => {
                 sched.park_for_io_public(10);
                 idle_parks += 1;

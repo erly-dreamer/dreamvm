@@ -31,6 +31,7 @@ use erly_etf::Term;
 fn run_entry(entry_name: &str) -> Vec<Term> {
     let atom_table = AtomTable::default();
     let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let mut bif_table = BifTable::new();
     bif_table.extend_process_bif_resolver();
 
@@ -88,7 +89,19 @@ fn run_entry(entry_name: &str) -> Vec<Term> {
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("tpl_xmod_driver:{entry_name}/0 raised: {err:?}");
             }
-            RunResult::Drained => break,
+            RunResult::Exception(pid, error) => {
+                panic!("trace peer {pid:?} raised: {error:?}");
+            }
+            RunResult::NodeTerminated(reason) => {
+                panic!(
+                    "trace node terminated: {:?}",
+                    dreamvm_etf::owned_to_etf(reason)
+                );
+            }
+            RunResult::HaltRequested(status) => panic!("trace node requested halt: {status}"),
+            // An empty runnable queue can precede selected service completion.
+            // Keep the original slot bound and wait for the entry's terminal.
+            RunResult::Drained => {}
             _ => {}
         }
     }

@@ -238,6 +238,25 @@ fn queue_exit(
     drain(scheduler);
 }
 
+fn exit_ack(
+    schedulers: &mut [Scheduler],
+    mut reply: tokio::sync::oneshot::Receiver<
+        Result<dreamvm_node_substrate::ProcessEffectOutcome, ProcessEffectError>,
+    >,
+) -> Result<dreamvm_node_substrate::ProcessEffectOutcome, ProcessEffectError> {
+    for _ in 0..64 {
+        match reply.try_recv() {
+            Ok(outcome) => return outcome,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+            Err(error) => panic!("exit acknowledgement closed: {error:?}"),
+        }
+        for scheduler in schedulers.iter_mut() {
+            scheduler.run_one();
+        }
+    }
+    panic!("exit acknowledgement did not settle within the existing drain bound");
+}
+
 fn delivered_messages(scheduler: &mut Scheduler, receiver: &DreamPid) -> Vec<Term> {
     scheduler.test_drain_scheduler_inbox();
     let mut messages = Vec::new();
@@ -311,7 +330,7 @@ fn host_exit_reaches_a_sibling_owned_process() {
         Some(ack),
     );
     assert!(matches!(
-        rx.blocking_recv().expect("exit acknowledgement"),
+        exit_ack(&mut schedulers, rx),
         Ok(dreamvm_node_substrate::ProcessEffectOutcome::ExitAccepted { fatal_self: false })
     ));
 
@@ -356,7 +375,7 @@ fn host_exit_to_remote_pid_queues_exit2() {
         Some(ack),
     );
     assert!(matches!(
-        rx.blocking_recv().expect("exit acknowledgement"),
+        exit_ack(std::slice::from_mut(&mut scheduler), rx),
         Ok(dreamvm_node_substrate::ProcessEffectOutcome::ExitAccepted { fatal_self: false })
     ));
 
@@ -397,11 +416,11 @@ fn host_name_send_reaches_a_sibling_owned_process() {
 fn host_alias_send_reaches_a_sibling_owned_process() {
     let (mut schedulers, sender, receiver) = pinned_pair();
     let alias = schedulers[SENDER_SCHED]
-        .eval_handle()
-        .mint_alias()
-        .expect("mint live eval alias");
+        .vm_identity_domain()
+        .mint_ref([126, 0, 0])
+        .expect("mint exact VM process alias identity");
     schedulers[SENDER_SCHED].test_with_resident_ops(|residents| {
-        residents.insert_alias(alias.clone(), receiver.clone());
+        assert!(residents.insert_alias(alias.clone(), receiver.clone()));
     });
 
     queue_send(
@@ -574,6 +593,11 @@ fn deferred_sibling_link_turns_post_prepare_exit_into_noproc_link_exit() {
     );
 
     schedulers[RECEIVER_SCHED].terminate_process(&receiver, dreamvm_process::ExitReason::Normal);
+    drain(&mut schedulers[RECEIVER_SCHED]);
+    assert!(
+        !schedulers[RECEIVER_SCHED].test_contains_resident(&receiver),
+        "the post-prepare target close completes before link commit"
+    );
     queue_and_drain(
         &mut schedulers[SENDER_SCHED],
         HostOp::CommitLink {
@@ -627,29 +651,24 @@ fn deferred_local_link_commit_does_not_overtake_an_older_fatal_exit() {
             to: target.clone(),
         })
         .expect("scheduler holds the host-operation receiver");
-    let _ = scheduler.run_one();
-
-    scheduler
-        .test_with_resident(&source, |source_process| {
-            assert!(matches!(
-                source_process.inbox.signal_iter().next(),
-                Some(Signal::Exit {
-                    from,
-                    reason: dreamvm_process::ExitReason::Abnormal(_),
-                    link_exit: true,
-                    ..
-                }) if from == &target
-            ));
-        })
-        .expect("source has not drained the linked exit yet");
+    // Selected exit publication can stage its source before a resident signal
+    // exists. Observe the exact terminal, including the first dispatch result,
+    // rather than peeking through that destination-owned staging boundary.
+    let mut first = Some(scheduler.run_one());
     let reason = (0..64)
-        .find_map(|_| match scheduler.run_one() {
-            RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Abnormal(reason), _)
-                if pid == source =>
-            {
-                Some(dreamvm_etf::owned_to_etf(reason).unwrap())
+        .find_map(|_| {
+            let outcome = first.take().unwrap_or_else(|| scheduler.run_one());
+            match outcome {
+                RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Abnormal(reason), _)
+                    if pid == source =>
+                {
+                    Some(dreamvm_etf::owned_to_etf(reason).unwrap())
+                }
+                RunResult::Exception(pid, error) if pid == source => {
+                    panic!("ordered link source raised: {error:?}")
+                }
+                _ => None,
             }
-            _ => None,
         })
         .expect("the earlier fatal exit settles the exact linked source");
     assert_eq!(reason, Term::Atom(Atom::known("noproc")));
