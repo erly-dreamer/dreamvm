@@ -60155,6 +60155,18 @@ impl ProcessKernel {
             })));
     }
 
+    /// Retain the original monitor operation, including its acknowledgement.
+    #[cfg(feature = "beam")]
+    pub(crate) fn retain_pending_host_monitor(&mut self, operation: HostOp) {
+        assert!(matches!(
+            &operation,
+            HostOp::Monitor { deferred: false, .. } | HostOp::CommitMonitor { .. }
+        ));
+        assert!(self.pending_selected_host_relationship.is_none());
+        self.pending_selected_host_relationship =
+            Some(PendingSelectedHostRelationship(Some(operation)));
+    }
+
     #[cfg(feature = "beam")]
     fn prepare_rust_host_selected_send_preflight_for(
         &mut self,

@@ -4070,14 +4070,31 @@ impl Scheduler {
                         ack.complete(outcome);
                     }
                 } else {
+                    if self.host_monitor_older_prefix_pending(&target) {
+                        self.kernel.retain_pending_host_monitor(HostOp::Monitor {
+                            from,
+                            target,
+                            ref_,
+                            deferred,
+                            ack,
+                        });
+                        return;
+                    }
                     self.apply_host_monitor(from, target, ref_, ack);
                 }
             }
 
             HostOp::CommitMonitor { from, target, ref_ } => {
+                if self.host_monitor_older_prefix_pending(&target) {
+                    self.kernel.retain_pending_host_monitor(HostOp::CommitMonitor {
+                        from,
+                        target,
+                        ref_,
+                    });
+                    return;
+                }
                 self.apply_host_monitor(from, target, ref_, None)
             }
-
             HostOp::Demonitor { from, ref_, ack } => self.apply_host_demonitor(from, ref_, ack),
 
             // Link and unlink use the same local, cross-scheduler, and
@@ -7077,6 +7094,39 @@ impl Scheduler {
                 Ok(ProcessEffectOutcome::Done)
             }
         }
+    }
+
+    /// Settle the older selected prefix before admitting a local monitor.
+    fn host_monitor_older_prefix_pending(&mut self, target: &HostMonitorTarget) -> bool {
+        let HostMonitorTarget::Pid(target_pid) = target else {
+            return false;
+        };
+        if !self.kernel.home_is_local(target_pid) || !self.kernel.contains_resident(target_pid) {
+            return false;
+        }
+        self.kernel.drain_selected_process_signals_with_ports(
+            target_pid,
+            None,
+            &mut self.io.port_table,
+        );
+        let older_prefix_pending = self
+            .kernel
+            .with_resident(target_pid, |process| {
+                process.has_staged_arrival()
+                    || process.has_deferred_message_builders()
+                    || process.has_pending_signals()
+            })
+            .unwrap_or(false)
+            || self.kernel.resident_has_pending_service(target_pid);
+        if older_prefix_pending && self.kernel.resident_is_alive(target_pid) {
+            let _ = self.kernel.nominate_pending_resident_service(
+                target_pid,
+                0,
+                dreamvm_timer::now_ms(),
+            );
+            return true;
+        }
+        false
     }
 
     /// Apply a [`HostOp::Monitor`] (local primitive or remote dist queue).
@@ -12569,9 +12619,18 @@ mod selected_apply_route_fail_close_tests {
     }
 
     fn take_mailbox_messages(scheduler: &mut Scheduler, pid: &DreamPid) -> Vec<erly_etf::Term> {
-        std::iter::from_fn(|| scheduler.test_take_mailbox_message(pid).unwrap())
-            .map(|message| dreamvm_etf::owned_to_etf(message).unwrap())
-            .collect()
+        let mut messages = Vec::new();
+        for _ in 0..64 {
+            match scheduler.test_take_mailbox_message(pid) {
+                Ok(Some(message)) => messages.push(dreamvm_etf::owned_to_etf(message).unwrap()),
+                Ok(None) => return messages,
+                Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
+                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                )) => {}
+                Err(error) => panic!("selected mailbox take failed: {error:?}"),
+            }
+        }
+        panic!("mailbox observation exceeded the existing drain bound");
     }
 
     fn assert_device_apply_message(

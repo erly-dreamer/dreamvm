@@ -3919,6 +3919,14 @@ commit observe liveness, so an earlier fatal exit produces the existing linked
 handles links in the ordered incoming loop and retires links in its exiting
 signal loop; staging does not grant a later link permission to pass that exit.
 
+Ordinary nondeferred monitors and deferred monitor commits use the same
+retained relationship FIFO head.
+It settles the exact target's older selected prefix before attaching either
+monitor half. A bounded drain miss retains the original watcher, target and
+reference, operation kind and acknowledgement, and nominates the owner
+service. An earlier fatal exit therefore
+produces `noproc` rather than attaching a monitor to its unfinished exit.
+
 Selected `ets:delete_object/2` checks write access before validating the authored
 tuple and configured key position. The existing complete-root detach transaction
 retains one independently owned object. Its exact survivor comparison shares

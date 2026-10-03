@@ -605,37 +605,39 @@ fn a_fatal_exit_still_kills_the_parked_victim_without_a_continuation() {
 /// queued RPC signal rather than releasing it.
 #[test]
 fn a_system_task_queued_ahead_of_a_fatal_exit_still_answers_its_requester() {
-    let (mut sched, victim, _watcher) = park_a_victim(false);
-    let request_id = mint_ref(&sched, 44);
-    let (module, function) = fixture_entry(&mut sched, "request_then_exit");
-    let atom =
-        |name: &str| erly_etf::Term::Atom(Atom::from_utf8(name.as_bytes()).expect("request atom"));
-    let entry = sched
-        .prepare_selected_direct_entry(
-            function,
-            &[
-                erly_etf::Term::Pid(victim.to_erly()),
-                atom("normal"),
-                erly_etf::Term::Tuple(vec![
-                    atom("garbage_collect"),
-                    erly_etf::Term::Reference(request_id.to_erly()),
-                    atom("major"),
-                ]),
-                atom("die"),
-            ],
-        )
-        .expect("admit the real ordered request and exit caller");
-    let requester = sched.spawn_activated_module(module, entry, SpawnOpts::default());
+    let (mut sched, victim, watcher) = park_a_victim(false);
+    let requester = quiet_peer(&mut sched);
+    let collections_before = sched.vm_registries().gc_accounting.totals().0;
+    assert!(sched.test_request_major_gc(&victim, &requester, 44));
+    // Append an ordinary fatal scalar before any driver turn. Unlike kill,
+    // system_limit preserves the arrival-ordered prefix under test.
+    sched.test_with_resident_mut_preserving_membership(&victim, |process| {
+        process.push_signal(Signal::Exit {
+            origin: ResidentSignalExitOrigin::LocalSource,
+            from: watcher,
+            reason: ExitReason::SystemLimit,
+            link_exit: false,
+            normal_kills: false,
+            trace_token: None,
+            priority: false,
+        });
+    });
+    sched.wake_for_signal(victim.clone());
     let mut reply = None;
     for _ in 0..400 {
+        if let Some(message) = sched
+            .test_take_mailbox_message(&requester)
+            .expect("read the actual requester mailbox")
+        {
+            reply = Some(dreamvm_etf::owned_to_etf(message).expect("system-task reply"));
+            break;
+        }
         match sched.run_one() {
-            RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, result)
-                if pid == requester =>
-            {
-                reply = Some(
-                    dreamvm_etf::owned_to_etf(result).expect("project actual system-task reply"),
-                );
-                break;
+            RunResult::Exception(pid, error) if pid == requester => {
+                panic!("requester raised before its reply: {error:?}");
+            }
+            RunResult::Exited(pid, reason, _) if pid == requester => {
+                panic!("requester exited before its reply: {reason:?}");
             }
             RunResult::Drained => sched.park_for_io_public(1),
             _ => {}
@@ -646,7 +648,17 @@ fn a_system_task_queued_ahead_of_a_fatal_exit_still_answers_its_requester() {
         panic!("system-task reply must be a tuple: {reply:?}");
     };
     assert_eq!(fields.len(), 3);
-    assert_eq!(fields[0], atom("garbage_collect"));
-    assert_eq!(fields[1], erly_etf::Term::Reference(request_id.to_erly()));
-    assert_eq!(fields[2], atom("false"));
+    assert_eq!(atom_name(&fields[0]), "garbage_collect");
+    let request_id = match &fields[1] {
+        erly_etf::Term::SmallInteger(value) => i64::from(*value),
+        erly_etf::Term::Integer(value) => i64::from(*value),
+        other => panic!("unexpected system-task request identity: {other:?}"),
+    };
+    assert_eq!(request_id, 44);
+    assert_eq!(atom_name(&fields[2]), "false");
+    assert_eq!(
+        sched.vm_registries().gc_accounting.totals().0,
+        collections_before,
+        "the queued request must not complete a collection before the fatal exit"
+    );
 }
