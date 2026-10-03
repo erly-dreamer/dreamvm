@@ -3044,7 +3044,9 @@ impl PreparedResidentBinaryMatchSource {
             )));
         }
         let magnitude = self.unsigned_at(self.bit_position, bit_len, flags);
-        let value = if flags.signed && self.bit_at(self.bit_position) != 0 {
+        // OTP erl_bits.c reads the sign from the decoded most-significant
+        // bit after endian conversion, not the first source bit.
+        let value = if flags.signed && magnitude.bit(bit_len - 1) {
             magnitude - (NumBigInt::from(1_u8) << usize::try_from(bit_len).ok()?)
         } else {
             magnitude
