@@ -53,6 +53,8 @@ extent, owner identity, generation, kind and payload; unrelated cold prefixes
 need no second traversal. Ordinary descriptor projection retains its complete
 canonical-prefix validation. A source from another owner cannot qualify a
 payload, and no borrowed projection survives owner mutation.
+Immediate classification reuses that same immutable reader when present,
+while checking current domain liveness before scalar validation.
 Dynamic BIF costing uses that same immutable source for its bounded list
 spine, tuple header, binary range and selected map descriptor. Structural
 length reads preserve their original limits and fallback values without

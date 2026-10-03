@@ -7905,7 +7905,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 LiveResidentSemanticObject::Descriptor(reference),
             )));
         }
-        if qualified_immediate_term_class(owner, word)
+        if qualified_immediate_term_class(owner, word, open_source.as_ref())
             .map_err(map_map_update_plan_rejection)?
             .is_some()
         {
@@ -11690,7 +11690,7 @@ impl RegionSetTermRef<'_> {
     /// Returns a projection rejection if the owner-joined source is malformed
     /// or semantic projection scratch cannot be allocated.
     pub fn class(&self) -> Result<LexicalTermClass, RegionSetTermProjectionRejection> {
-        if let Some(class) = qualified_immediate_term_class(self.owner, self.word)
+        if let Some(class) = qualified_immediate_term_class(self.owner, self.word, self.source)
             .map_err(map_live_semantic_rejection)?
         {
             return Ok(class);
@@ -42909,6 +42909,7 @@ enum LiveSemanticObject {
 fn qualified_immediate_term_class(
     owner: &RegionSetOwner,
     word: ExecutionWord,
+    published: Option<&LiveB5Source<'_>>,
 ) -> Result<Option<LexicalTermClass>, PersistentMapRejection> {
     let Ok(
         decoded @ (DecodedExecutionWord::Small(_)
@@ -42919,8 +42920,15 @@ fn qualified_immediate_term_class(
     else {
         return Ok(None);
     };
-    let source = LiveB5Source::open_region_set_detach(owner)
-        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+    let opened;
+    let source = match published {
+        Some(source) => source,
+        None => {
+            opened = LiveB5Source::open_region_set_detach(owner)
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+            &opened
+        }
+    };
     source
         .marker()
         .validate_domain_liveness()
