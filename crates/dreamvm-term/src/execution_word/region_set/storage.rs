@@ -43649,7 +43649,7 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                 let ResidentDescriptorView::FlatMap(flat) = self
                     .source
                     .owner
-                    .project_descriptor(reference)
+                    .project_descriptor_in_source(reference, Some(&self.source.source))
                     .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
                 else {
                     return Err(PersistentMapRejection::InvalidFragmentProjection);

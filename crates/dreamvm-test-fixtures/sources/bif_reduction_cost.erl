@@ -65,6 +65,9 @@
 -define(LARGE, 10000).
 -define(REPEAT, 30).
 
+%% Inputs are built before the brackets. Each bracket runs in a fresh owner
+%% so prior result garbage and source-payload build charges cannot skew the
+%% next comparison, matching slope_trapping/0 below.
 slope() ->
     SmallList = lists:seq(1, ?SMALL),
     LargeList = lists:seq(1, ?LARGE),
@@ -75,14 +78,14 @@ slope() ->
     SmallBin = list_to_binary(SmallBytes),
     LargeBin = list_to_binary(LargeBytes),
     {
-        reds(fun() -> loop_length(?REPEAT, SmallList) end),
-        reds(fun() -> loop_length(?REPEAT, LargeList) end),
-        reds(fun() -> loop_append(?REPEAT, SmallList) end),
-        reds(fun() -> loop_append(?REPEAT, LargeList) end),
-        reds(fun() -> loop_b2l(?REPEAT, SmallBin) end),
-        reds(fun() -> loop_b2l(?REPEAT, LargeBin) end),
-        reds(fun() -> loop_l2b(?REPEAT, SmallBytes) end),
-        reds(fun() -> loop_l2b(?REPEAT, LargeBytes) end)
+        reds_fresh(fun() -> loop_length(?REPEAT, SmallList) end),
+        reds_fresh(fun() -> loop_length(?REPEAT, LargeList) end),
+        reds_fresh(fun() -> loop_append(?REPEAT, SmallList) end),
+        reds_fresh(fun() -> loop_append(?REPEAT, LargeList) end),
+        reds_fresh(fun() -> loop_b2l(?REPEAT, SmallBin) end),
+        reds_fresh(fun() -> loop_b2l(?REPEAT, LargeBin) end),
+        reds_fresh(fun() -> loop_l2b(?REPEAT, SmallBytes) end),
+        reds_fresh(fun() -> loop_l2b(?REPEAT, LargeBytes) end)
     }.
 
 %% Measure the process_info(reductions) delta across running Fun once.

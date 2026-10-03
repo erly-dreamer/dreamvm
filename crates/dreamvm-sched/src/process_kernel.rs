@@ -5871,6 +5871,19 @@ impl FileDeviceServiceContext<'_, '_> {
         Option<(OwnedTerm, Option<dreamvm_process::OwnedSeqTraceToken>)>,
         SelectedFileDeviceMailboxTakeFailure,
     > {
+        self.take_mailbox_message_with_disposition(pid, false)
+    }
+
+    // Test observation borrows an existing BEAM mailbox without changing its
+    // execution membership. File-device drivers retain their parked disposition.
+    fn take_mailbox_message_with_disposition(
+        &mut self,
+        pid: &DreamPid,
+        restore_origin: bool,
+    ) -> Result<
+        Option<(OwnedTerm, Option<dreamvm_process::OwnedSeqTraceToken>)>,
+        SelectedFileDeviceMailboxTakeFailure,
+    > {
         let identity_domain = self.state.identity_domain().clone();
         let current_key = LocalPidKey::validated(&identity_domain, pid)
             .ok_or(SelectedFileDeviceMailboxTakeFailure::AuthorityUnavailable)?;
@@ -5899,7 +5912,13 @@ impl FileDeviceServiceContext<'_, '_> {
                 },
             )
         });
-        lease.finish_parked();
+        if restore_origin {
+            lease
+                .restore_origin()
+                .expect("mailbox observation preserves its exact lease origin");
+        } else {
+            lease.finish_parked();
+        }
         result.map_err(SelectedFileDeviceMailboxTakeFailure::Source)
     }
 }
@@ -44989,7 +45008,7 @@ impl ProcessKernel {
             residents: &mut self.residents,
             _scope: std::marker::PhantomData,
         }
-        .take_mailbox_message(pid)
+        .take_mailbox_message_with_disposition(pid, true)
         .map(|message| message.map(|(term, _)| term))
     }
 
