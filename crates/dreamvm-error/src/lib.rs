@@ -1582,7 +1582,8 @@ impl<'resume> ResumeContext<'resume> {
         let plan = dreamvm_term::PreparedTermBuildPlan::build(values.len(), build)
             .map_err(|_| ResumeFailure::new(ResumeFailureKind::Build, false))?;
         self.begin_attempt()?;
-        self.destination.install_return_owned_terms_build(values, plan)?;
+        self.destination
+            .install_return_owned_terms_build(values, plan)?;
         self.terminal = ResumeContextTerminal::Returned;
         Ok(ResumeDisposition::committed_return())
     }
@@ -2717,6 +2718,16 @@ pub enum YieldingMapSnapshotDirection {
     Reverse,
 }
 
+/// Internal traversal order requested by a retained map consumer.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingMapSnapshotOrder {
+    /// Follow the current representation without preparing semantic key order.
+    Representation,
+    /// Visit keys in the existing exact-key snapshot order.
+    ExactKey,
+}
+
 /// Exact list element requested from one resident map snapshot step.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3274,8 +3285,9 @@ pub trait YieldingResumeDestination {
         map: YieldingRootId,
         direction: YieldingMapSnapshotDirection,
         role: YieldingMapSnapshotRole,
+        order: YieldingMapSnapshotOrder,
     ) -> Result<Option<YieldingMapSnapshotId>, YieldingResumeFailure> {
-        let _ = (map, direction, role);
+        let _ = (map, direction, role, order);
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
@@ -4154,9 +4166,11 @@ impl<'resume> YieldingResumeContext<'resume> {
         map: YieldingRootId,
         direction: YieldingMapSnapshotDirection,
         role: YieldingMapSnapshotRole,
+        order: YieldingMapSnapshotOrder,
     ) -> Result<Option<YieldingMapSnapshotId>, YieldingResumeFailure> {
         self.require_active()?;
-        self.destination.open_map_snapshot(map, direction, role)
+        self.destination
+            .open_map_snapshot(map, direction, role, order)
     }
 
     /// Replace one retained target with a canonical map.
@@ -5506,6 +5520,7 @@ mod selected_yielding_resume_tests {
             map: YieldingRootId,
             _direction: YieldingMapSnapshotDirection,
             _role: YieldingMapSnapshotRole,
+            _order: YieldingMapSnapshotOrder,
         ) -> Result<Option<YieldingMapSnapshotId>, YieldingResumeFailure> {
             if map != self.root {
                 return Err(YieldingResumeFailure::InvalidRoot);

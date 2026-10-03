@@ -86,6 +86,11 @@ state, host buffers, and root IDs, then operates through one nonescaping
 returns, and raises are purpose-bound operations on that context. A CPU-only
 yield stays runnable; a completed projection may transfer host-owned work to
 one cancellable asynchronous trap.
+An opened map snapshot retains its consumer's order contract in the existing
+resident snapshot holder. Observable enumeration requests exact-key order;
+canonical merge construction requests representation order and performs its
+own final key ordering. The order survives yielding and collection without
+adding a map owner or changing root retirement.
 An owned return envelope imports one canonical `OwnedTerm` as its sole
 `ExistingRoot` role. Refusal restores the active context so the continuation
 can retry from a retained immutable source without redoing its prior effect.

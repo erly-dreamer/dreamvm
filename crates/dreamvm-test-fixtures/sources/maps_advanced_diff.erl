@@ -25,6 +25,17 @@ run() ->
     Mb = #{2 => 200, 3 => 300, 4 => 400},
     [
         {iterator_contract, iterator_contract()},
+        %% Representation-order merge must keep Map2 precedence for compound keys.
+        {merge_compound_large,
+         begin
+             Left = maps:from_list([{{key, I}, {left, [I]}} || I <- lists:seq(1, 40)]),
+             Right = maps:from_list([{{key, I}, {right, [I]}} || I <- lists:seq(20, 60)]),
+             Merged = maps:merge(Left, Right),
+             maps:size(Merged) =:= 60 andalso
+                 maps:get({key, 1}, Merged) =:= {left, [1]} andalso
+                 maps:get({key, 20}, Merged) =:= {right, [20]} andalso
+                 maps:get({key, 60}, Merged) =:= {right, [60]}
+         end},
         %% --- groups_from_list/2: group by key fun ----------------------------
         {g2_even_odd,
          norm(maps:groups_from_list(fun(X) -> X rem 2 end, [1, 2, 3, 4, 5, 6, 7]))},

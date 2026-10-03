@@ -455,6 +455,7 @@ impl SelectedEtfContinuation {
                             snapshot_root,
                             dreamvm_error::YieldingMapSnapshotDirection::Reverse,
                             dreamvm_error::YieldingMapSnapshotRole::Association,
+                            dreamvm_error::YieldingMapSnapshotOrder::ExactKey,
                         ) {
                             Ok(Some(snapshot)) => snapshot,
                             Ok(None) => {

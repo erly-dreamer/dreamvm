@@ -708,6 +708,7 @@ impl Printer {
                                 source,
                                 YieldingMapSnapshotDirection::Reverse,
                                 YieldingMapSnapshotRole::Association,
+                                dreamvm_error::YieldingMapSnapshotOrder::ExactKey,
                             )?
                             .ok_or(YieldingResumeFailure::Projection)?;
                         map.snapshot = Some(snapshot);

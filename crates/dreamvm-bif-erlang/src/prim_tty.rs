@@ -602,6 +602,7 @@ impl YieldingBifContinuation for TtyInitContinuation {
                 self.options,
                 YieldingMapSnapshotDirection::Forward,
                 YieldingMapSnapshotRole::Association,
+                dreamvm_error::YieldingMapSnapshotOrder::ExactKey,
             ) {
                 Ok(Some(snapshot)) => self.snapshot = Some(snapshot),
                 Ok(None) => return Self::badarg(context, 0),

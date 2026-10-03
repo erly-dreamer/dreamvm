@@ -44095,11 +44095,16 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         map: dreamvm_error::YieldingRootId,
         direction: dreamvm_error::YieldingMapSnapshotDirection,
         role: dreamvm_error::YieldingMapSnapshotRole,
+        order: dreamvm_error::YieldingMapSnapshotOrder,
     ) -> Result<Option<dreamvm_error::YieldingMapSnapshotId>, dreamvm_error::YieldingResumeFailure>
     {
-        self.task
-            .interp
-            .open_resident_yielding_map_snapshot(self.heap_scope, map, direction, role)
+        self.task.interp.open_resident_yielding_map_snapshot(
+            self.heap_scope,
+            map,
+            direction,
+            role,
+            order,
+        )
     }
 
     fn install_canonical_map(

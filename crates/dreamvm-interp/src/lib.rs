@@ -11438,7 +11438,16 @@ impl ResidentYieldingMapSnapshotSlab {
         map: dreamvm_error::YieldingRootId,
         direction: dreamvm_error::YieldingMapSnapshotDirection,
         role: dreamvm_error::YieldingMapSnapshotRole,
+        order: dreamvm_error::YieldingMapSnapshotOrder,
     ) -> Result<dreamvm_error::YieldingMapSnapshotId, dreamvm_error::YieldingResumeFailure> {
+        let order = match order {
+            dreamvm_error::YieldingMapSnapshotOrder::Representation => {
+                dreamvm_term::PreparedResidentMapSnapshotOrder::Representation
+            }
+            dreamvm_error::YieldingMapSnapshotOrder::ExactKey => {
+                dreamvm_term::PreparedResidentMapSnapshotOrder::ExactKey
+            }
+        };
         if self.slots.iter().any(|slot| slot.map == Some(map)) {
             return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
         }
@@ -11459,7 +11468,7 @@ impl ResidentYieldingMapSnapshotSlab {
                 role,
                 checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint::initial(),
                 position: 0,
-                order: dreamvm_term::PreparedResidentMapSnapshotOrder::ExactKey,
+                order,
                 semantic_roots: Vec::new(),
                 semantic_root_admission: None,
                 semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
@@ -11485,7 +11494,7 @@ impl ResidentYieldingMapSnapshotSlab {
             role,
             checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint::initial(),
             position: 0,
-            order: dreamvm_term::PreparedResidentMapSnapshotOrder::ExactKey,
+            order,
             semantic_roots: Vec::new(),
             semantic_root_admission: None,
             semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
@@ -11550,6 +11559,7 @@ mod selected_resident_yielding_snapshot_tests {
                 root(0),
                 YieldingMapSnapshotDirection::Reverse,
                 YieldingMapSnapshotRole::Association,
+                dreamvm_error::YieldingMapSnapshotOrder::ExactKey,
             )
             .unwrap();
         assert_eq!(
@@ -11557,6 +11567,7 @@ mod selected_resident_yielding_snapshot_tests {
                 root(0),
                 YieldingMapSnapshotDirection::Forward,
                 YieldingMapSnapshotRole::Key,
+                dreamvm_error::YieldingMapSnapshotOrder::ExactKey,
             ),
             Err(YieldingResumeFailure::InvalidRoot)
         );
@@ -11568,6 +11579,7 @@ mod selected_resident_yielding_snapshot_tests {
                 root(1),
                 YieldingMapSnapshotDirection::Forward,
                 YieldingMapSnapshotRole::Value,
+                dreamvm_error::YieldingMapSnapshotOrder::ExactKey,
             )
             .unwrap();
         assert_ne!(first, second);
@@ -42559,6 +42571,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         map: dreamvm_error::YieldingRootId,
         direction: dreamvm_error::YieldingMapSnapshotDirection,
         role: dreamvm_error::YieldingMapSnapshotRole,
+        order: dreamvm_error::YieldingMapSnapshotOrder,
     ) -> Result<Option<dreamvm_error::YieldingMapSnapshotId>, dreamvm_error::YieldingResumeFailure>
     {
         let wrapper = self
@@ -42576,7 +42589,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if !is_map {
             return Ok(None);
         }
-        wrapper.map_snapshots.open(map, direction, role).map(Some)
+        wrapper
+            .map_snapshots
+            .open(map, direction, role, order)
+            .map(Some)
     }
 
     /// Advance the source-free schedule for one resident yielding snapshot.

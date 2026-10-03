@@ -620,6 +620,7 @@ impl EncodeContinuation {
                     root,
                     YieldingMapSnapshotDirection::Reverse,
                     YieldingMapSnapshotRole::Association,
+                    dreamvm_error::YieldingMapSnapshotOrder::ExactKey,
                 )? {
                     let accumulator = context.retain_root(self.nil_factory)?;
                     self.out.push(b'{');
@@ -1699,6 +1700,7 @@ mod tests {
             map: YieldingRootId,
             direction: YieldingMapSnapshotDirection,
             role: YieldingMapSnapshotRole,
+            _order: dreamvm_error::YieldingMapSnapshotOrder,
         ) -> Result<Option<YieldingMapSnapshotId>, YieldingResumeFailure> {
             if !matches!(self.value(map)?, MockValue::Map) {
                 return Ok(None);

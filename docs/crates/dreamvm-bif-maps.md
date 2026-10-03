@@ -4,9 +4,11 @@ Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## Purpose
 
-`dreamvm-bif-maps` registers the selected lexical `maps:*` BIF admissions
-and owns the bounded continuation for `maps:merge/2` validates its two map operands in OTP argument order, then
-streams each through the existing bounded association snapshot service.
+`dreamvm-bif-maps` registers the selected lexical `maps:*` BIF admissions.
+Its bounded `maps:merge/2` continuation validates its map operands in OTP
+argument order, then streams each through the existing association snapshot
+service in representation order. Each source contains unique exact keys, so
+merge needs no source-key sort before its canonical construction sort.
 It shares the canonical construction continuation: Map1 associations precede
 Map2, so retained source ordinals select Map2's value for duplicate exact
 keys. Snapshots, comparisons, list cursors, and result publication retain the

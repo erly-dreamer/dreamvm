@@ -3,7 +3,8 @@
 use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
-    YieldingMapSnapshotDirection, YieldingMapSnapshotId, YieldingMapSnapshotRole,
+    YieldingMapSnapshotDirection, YieldingMapSnapshotId, YieldingMapSnapshotOrder,
+    YieldingMapSnapshotRole,
     YieldingMapSnapshotStep, YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
     YieldingRootSeed, YieldingSemanticPurpose, YieldingSemanticResult, YieldingSemanticStep,
 };
@@ -370,6 +371,7 @@ impl YieldingBifContinuation for Next {
                         self.map,
                         direction,
                         YieldingMapSnapshotRole::Association,
+                        YieldingMapSnapshotOrder::ExactKey,
                     )?;
                     if self.snapshot.is_none() {
                         return Err(YieldingResumeFailure::BackendInvariant);

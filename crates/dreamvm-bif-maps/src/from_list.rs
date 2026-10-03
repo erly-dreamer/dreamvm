@@ -4,7 +4,8 @@ use core::cmp::Ordering;
 use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
-    YieldingMapSnapshotDirection, YieldingMapSnapshotId, YieldingMapSnapshotRole,
+    YieldingMapSnapshotDirection, YieldingMapSnapshotId, YieldingMapSnapshotOrder,
+    YieldingMapSnapshotRole,
     YieldingMapSnapshotStep, YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
     YieldingRootSeed, YieldingSemanticPurpose, YieldingSemanticResult, YieldingSemanticStep,
 };
@@ -234,6 +235,7 @@ impl YieldingBifContinuation for Construction {
                         self.maps.unwrap()[self.next_map],
                         YieldingMapSnapshotDirection::Reverse,
                         YieldingMapSnapshotRole::Association,
+                        YieldingMapSnapshotOrder::Representation,
                     )?;
                     if self.snapshot.is_none() {
                         return Err(YieldingResumeFailure::BackendInvariant);
