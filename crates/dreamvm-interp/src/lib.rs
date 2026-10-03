@@ -5404,6 +5404,7 @@ struct SelectedTracePatternPlan {
     options: dreamvm_bif_erlang::trace::SelectedTraceCallPatternOptions,
     functions: Vec<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
     preparation: dreamvm_bif_erlang::trace::SelectedTraceCallPatternPreparation,
+    snapshot_ready: bool,
     expected_vm_generation: u64,
     match_count: usize,
     dispatch: SelectedTracePatternDispatch,
@@ -43910,28 +43911,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     });
                 }
 
-                if let Some(SelectedTracePatternCompileState::Flags { cursor, .. }) = self
-                    .selected_trace_pattern_compile
-                    .as_mut()
-                    .map(|holder| &mut holder.state)
-                {
-                    visit(
-                        InterpreterExecutionRootRole::ResidentTracePatternDetach,
-                        cursor,
-                    );
-                }
-
-                if let Some(SelectedTracePatternCompileState::Detaching(detach)) = self
-                    .selected_trace_pattern_compile
-                    .as_mut()
-                    .map(|holder| &mut holder.state)
-                {
-                    detach.visit_roots_mut(|root| {
-                        visit(
+                if let Some(holder) = self.selected_trace_pattern_compile.as_mut() {
+                    match &mut holder.state {
+                        SelectedTracePatternCompileState::Flags { cursor, .. } => visit(
                             InterpreterExecutionRootRole::ResidentTracePatternDetach,
-                            root,
-                        );
-                    });
+                            cursor,
+                        ),
+                        SelectedTracePatternCompileState::Detaching(detach) => detach
+                            .visit_roots_mut(|root| {
+                                visit(
+                                    InterpreterExecutionRootRole::ResidentTracePatternDetach,
+                                    root,
+                                );
+                            }),
+                        _ => {}
+                    }
                 }
 
                 if let Some(holder) = self.selected_call_trace.as_mut() {
@@ -56716,6 +56710,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             options: Default::default(),
                             functions: Vec::new(),
                             preparation: Default::default(),
+                            snapshot_ready: false,
                             expected_vm_generation:
                                 dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm),
                             match_count: 0,
@@ -56763,39 +56758,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             let expected_vm_generation =
                 dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
-            let functions = match &subject {
-                SelectedTracePatternSubject::Call(call) => match ctx.resident_ops.export_lookup() {
-                    Some(exports) => exports
-                        .matching_trace_functions(
-                            call.module.as_ref(),
-                            call.function.as_ref(),
-                            call.arity,
-                            options.local || options.call_count.is_some(),
-                            &mut |work| {
-                                self.process
-                                    .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX))
-                            },
-                        )
-                        .map_err(|_| InterpError::SelectedTraceSemanticService {
-                            resume_ip: self.process.ip,
-                            allocation_retry: true,
-                        })?,
-                    None => Vec::new(),
-                },
-                SelectedTracePatternSubject::Message(_) => Vec::new(),
-            };
-            if dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm)
-                != expected_vm_generation
-            {
-                return Err(InterpError::SelectedTraceSemanticService {
-                    resume_ip: self.process.ip,
-                    allocation_retry: false,
-                });
-            }
-            let match_count = match &subject {
-                SelectedTracePatternSubject::Call(_) => functions.len(),
-                SelectedTracePatternSubject::Message(_) => 1,
-            };
+            // Capture callable rows only after source preparation has settled.
+            // The source handoff refunds speculative instruction work.
+            let functions = Vec::new();
+            let match_count = 0;
             let plan = SelectedTracePatternPlan {
                 session_handle,
                 subject,
@@ -56803,6 +56769,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 options,
                 functions,
                 preparation: Default::default(),
+                snapshot_ready: false,
                 expected_vm_generation,
                 match_count,
                 dispatch,
@@ -56984,6 +56951,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.selected_trace_pattern_compile = None;
             return Err(self.selected_trace_pattern_badarg(module, arity));
         };
+        if self.process.fcalls <= 0 {
+            return Err(InterpError::SelectedTraceSemanticService {
+                resume_ip: self.process.ip,
+                allocation_retry: false,
+            });
+        }
         let current_generation = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
         let plan = &self
             .process
@@ -56991,7 +56964,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .as_ref()
             .expect("ready trace plan")
             .plan;
-        if plan.expected_vm_generation != current_generation {
+        if !plan.snapshot_ready || plan.expected_vm_generation != current_generation {
             let fcalls = &mut self.process.fcalls;
             let functions = match &plan.subject {
                 SelectedTracePatternSubject::Call(call) => match ctx.resident_ops.export_lookup() {
@@ -57034,6 +57007,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
             plan.functions = functions;
             plan.preparation = Default::default();
+            plan.snapshot_ready = true;
             plan.expected_vm_generation = current_generation;
         }
         if self.process.fcalls <= 0 {

@@ -2019,6 +2019,9 @@ holder and root inventory. Each service turn debits bounded list-cell work
 before projection; completion settles that debit before source detachment can
 refund its speculative opcode cost. Concrete publication keys use the same
 holder for charged preparation turns and preserve completed scratch on
-allocation refusal. Canonical function capture remains synchronous and charged.
+allocation refusal. Canonical function capture runs only in retained publication preparation,
+after source handoff has settled, so its actual extent charge cannot be
+refunded as speculative instruction work. Capture remains synchronous under
+the canonical module writer, and budget exhaustion preserves captured rows.
 The final generation-qualified registry commit admits map storage before
 mutation and never yields while holding its write lock.
