@@ -68,8 +68,9 @@ fn bif_table_with_park() -> BifTable {
     table
 }
 
-fn fixture_entry(
+fn named_fixture_entry(
     scheduler: &mut Scheduler,
+    fixture: &str,
     function: &str,
 ) -> (
     std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule>,
@@ -77,7 +78,7 @@ fn fixture_entry(
 ) {
     let name = scheduler
         .atom_table()
-        .intern("signal_drain_sites")
+        .intern(fixture)
         .expect("fixture atom");
     if let Some(owner) = scheduler.acquire_current_dispatch_module(&name) {
         return (
@@ -86,7 +87,7 @@ fn fixture_entry(
         );
     }
     let repr =
-        dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("signal_drain_sites"))
+        dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
             .expect("parse signal fixture");
     let module = dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
         .expect("lower signal fixture");
@@ -96,6 +97,13 @@ fn fixture_entry(
     let function = scheduler.atom_table().intern(function).expect("entry atom");
     (owner, function)
 }
+fn fixture_entry(
+    scheduler: &mut Scheduler,
+    function: &str,
+) -> (std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule>, AtomIndex) {
+    named_fixture_entry(scheduler, "signal_drain_sites", function)
+}
+
 fn victim_module(
     scheduler: &mut Scheduler,
 ) -> (
@@ -110,7 +118,7 @@ fn watcher_module(
     std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule>,
     AtomIndex,
 ) {
-    fixture_entry(scheduler, "receive_any")
+    named_fixture_entry(scheduler, "waiting_suspend", "watched")
 }
 fn sender_pid(scheduler: &Scheduler, id: u32) -> Pid {
     scheduler
@@ -134,15 +142,7 @@ fn park_a_victim(trap_exit: bool) -> (Scheduler, Pid, Pid) {
             .expect("activate pinned signal wrapper");
     }
 
-    let (w_mod, w_fun) = watcher_module(&mut sched);
-    let watcher = sched.spawn_activated_module(
-        w_mod,
-        EntryPoint {
-            function: w_fun,
-            args: vec![],
-        },
-        SpawnOpts::default(),
-    );
+    let watcher = quiet_peer(&mut sched);
 
     let (v_mod, v_fun) = victim_module(&mut sched);
     let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
@@ -192,10 +192,22 @@ fn park_a_victim(trap_exit: bool) -> (Scheduler, Pid, Pid) {
     (sched, victim, watcher)
 }
 
-/// A table-resident peer with no interpreter task: it never runs, so anything
-/// delivered to it stays in its signal queue where the test can read it.
+/// A real parked selective receiver leaves DOWN and EXIT messages observable.
 fn quiet_peer(sched: &mut Scheduler) -> Pid {
-    sched.test_admit_resident(SpawnOpts::default())
+    let (module, function) = watcher_module(sched);
+    let peer = sched.spawn_activated_module(module, EntryPoint { function, args: vec![] }, SpawnOpts::default());
+    for _ in 0..200 {
+        if sched.test_with_resident(&peer, |process| process.status == ProcessStatus::Waiting).unwrap_or(false) {
+            return peer;
+        }
+        match sched.run_one() {
+            RunResult::Exception(pid, error) if pid == peer => panic!("watcher raised: {error:?}"),
+            RunResult::Exited(pid, reason, _) if pid == peer => panic!("watcher exited before observation: {reason:?}"),
+            RunResult::Drained => sched.park_for_io_public(1),
+            _ => {}
+        }
+    }
+    panic!("real watcher did not reach its selective receive within the drive bound");
 }
 
 fn queue_fatal_exit(sched: &Scheduler, from: &Pid, target: &Pid, reason: &str) {
@@ -237,7 +249,11 @@ fn exit_owned_port(scheduler: &mut Scheduler, owner: &Pid) {
                 return;
             }
             RunResult::Exception(pid, error) if pid == caller => {
-                panic!("port-exit caller raised: {error:?}")
+                let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error else { panic!("port-exit framework failure: {error:?}") };
+                let (class, _, reason, stack) = exception.into_parts();
+                let reason = dreamvm_etf::owned_to_etf(reason).expect("port-exit owned reason");
+                let stack = dreamvm_etf::owned_to_etf(stack).expect("port-exit owned stack");
+                panic!("port-exit caller raised {class:?}: {reason:?}, {stack:?}")
             }
             RunResult::Drained => scheduler.park_for_io_public(1),
             _ => {}
@@ -286,23 +302,19 @@ fn atom_name(term: &erly_etf::Term) -> String {
 /// it ever received the victim's continuation message.
 fn drive_and_watch(sched: &mut Scheduler, watcher: &Pid) -> bool {
     for _ in 0..400 {
-        if sched
-            .test_with_resident(watcher, |process| {
-                process.inbox.message_len() > 0 || !matches!(process.status, ProcessStatus::Waiting)
-            })
-            .unwrap_or(false)
-        {
+        if let Ok(Some(message)) = sched.test_take_mailbox_message(watcher) {
+            let message = dreamvm_etf::owned_to_etf(message).expect("watcher continuation payload");
+            assert!(matches!(&message, erly_etf::Term::Atom(atom) if atom.as_str() == "done"), "unexpected watcher message: {message:?}");
             return true;
         }
-        if let RunResult::Drained = sched.run_one() {
-            break;
+        match sched.run_one() {
+            RunResult::Exception(pid, error) if pid == *watcher => panic!("watcher raised: {error:?}"),
+            RunResult::Exited(pid, reason, _) if pid == *watcher => panic!("watcher exited before observation: {reason:?}"),
+            RunResult::Drained => sched.park_for_io_public(1),
+            _ => {}
         }
     }
-    sched
-        .test_with_resident(watcher, |process| {
-            process.inbox.message_len() > 0 || !matches!(process.status, ProcessStatus::Waiting)
-        })
-        .unwrap_or(false)
+    false
 }
 
 /// A `Signal::Monitor` that arrives BEFORE the fatal exit is a real monitor by

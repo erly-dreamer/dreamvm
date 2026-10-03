@@ -12358,6 +12358,18 @@ mod selected_apply_route_fail_close_tests {
 
     #[test]
     fn deferred_host_link_retains_fifo_behind_a_yielded_http_front() {
+        struct HttpSocketResource(std::sync::atomic::AtomicBool);
+        impl dreamvm_term::ErasedResource for HttpSocketResource {
+            fn is_closed(&self) -> bool {
+                self.0.load(Ordering::Acquire)
+            }
+            fn force_close(&self) {
+                self.0.store(true, Ordering::Release);
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
         let mut scheduler = scheduler();
         scheduler.kernel.claim_resident_home().unwrap();
         let source = scheduler.test_admit_resident(Default::default());
@@ -12369,7 +12381,10 @@ mod selected_apply_route_fail_close_tests {
             scheduler.kernel.install_selected_http_delivery(
                 &target,
                 dreamvm_resources::http_delivery::HttpParsed::Error(vec![b'x'; 300]),
-                dreamvm_term::ResourceRef::from_erased(Arc::new(()), "http_link_fifo_probe"),
+                dreamvm_term::ResourceRef::from_erased(
+                    Arc::new(HttpSocketResource(std::sync::atomic::AtomicBool::new(false))),
+                    "http_link_fifo_probe",
+                ),
                 dreamvm_resources::socket_delivery::SocketKind::Tcp,
                 true,
             ),

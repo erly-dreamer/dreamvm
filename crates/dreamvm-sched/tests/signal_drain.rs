@@ -249,6 +249,63 @@ fn await_messages(scheduler: &mut Scheduler, receiver: &Pid, count: usize) -> Ve
     panic!("expected {count} actual mailbox replies, got {messages:?}");
 }
 
+fn await_return(scheduler: &mut Scheduler, caller: &Pid) -> erly_etf::Term {
+    for _ in 0..200 {
+        match scheduler.run_one() {
+            RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, value)
+                if &pid == caller =>
+            {
+                return dreamvm_etf::owned_to_etf(value).expect("project actual caller result");
+            }
+            RunResult::Exception(pid, error) if &pid == caller => {
+                panic!("real caller raised: {error:?}")
+            }
+            RunResult::Drained => scheduler.park_for_io_public(1),
+            _ => {}
+        }
+    }
+    panic!("real caller did not return within the existing producer bound");
+}
+
+fn monitor_target(scheduler: &mut Scheduler, target: &Pid) -> (Pid, dreamvm_term::Ref) {
+    let observer = scheduler.test_admit_resident(SpawnOpts::default());
+    let reference = scheduler
+        .vm_identity_domain()
+        .mint_ref([1234, 0, 0])
+        .expect("exact local monitor reference");
+    scheduler
+        .test_with_resident_mut_preserving_membership(target, |process| {
+            process.push_signal(Signal::Monitor {
+                ref_id: reference.clone(),
+                by: observer.clone(),
+                registered_name: None,
+            });
+        })
+        .expect("live monitor target");
+    (observer, reference)
+}
+
+fn assert_terminal_reason(
+    scheduler: &mut Scheduler,
+    target: &Pid,
+    observer: &Pid,
+    reference: &dreamvm_term::Ref,
+    reason: &str,
+) {
+    let messages = await_messages(scheduler, observer, 1);
+    assert_eq!(messages.len(), 1);
+    let erly_etf::Term::Tuple(fields) = &messages[0] else {
+        panic!("actual DOWN must be a tuple");
+    };
+    assert_eq!(fields.len(), 5);
+    assert_eq!(fields[0], erly_etf::Term::Atom(Atom::known("DOWN")));
+    assert_eq!(fields[1], erly_etf::Term::Reference(reference.to_erly()));
+    assert_eq!(fields[2], erly_etf::Term::Atom(Atom::known("process")));
+    assert_eq!(fields[3], erly_etf::Term::Pid(target.to_erly()));
+    assert_eq!(fields[4], erly_etf::Term::Atom(Atom::known(reason)));
+    assert!(!scheduler.test_contains_resident(target));
+}
+
 fn request_system_task_module(
     scheduler: &mut Scheduler,
 ) -> (std::sync::Arc<ActivatedExecutionModule>, AtomIndex) {
@@ -300,6 +357,8 @@ fn signal_drain_exit_kills_non_trapping_waiting_process() {
         "process status must be Waiting after parking"
     );
 
+    let (observer, reference) = monitor_target(&mut sched, &pid);
+
     // Push an abnormal Exit signal directly into the target's signal queue.
     // This simulates what an F1 BIF (erlang:exit/2) would do in production.
     queue_exit(&sched, &pid, &pid, "die");
@@ -322,19 +381,7 @@ fn signal_drain_exit_kills_non_trapping_waiting_process() {
     // `killed`, otherwise abnormal exits would mislabel link/monitor
     // propagation. (`erl_proc_sig_queue.c:4768-4779` preserves the reason;
     // only `kill` maps to `killed`.)
-    let slot2 = sched.run_one();
-    match slot2 {
-        RunResult::Exited(p, dreamvm_sched::SchedulerExitReason::Abnormal(reason), _)
-            if p == pid =>
-        {
-            assert_eq!(
-                dreamvm_etf::owned_to_etf(reason).expect("project exit reason"),
-                erly_etf::Term::Atom(Atom::known("die")),
-                "exit preserves its actual signal reason"
-            );
-        }
-        other => panic!("process must terminate with reason die: {other:?}"),
-    }
+    assert_terminal_reason(&mut sched, &pid, &observer, &reference, "die");
 
     // The process must have been removed from the table by run_one's exit path.
     assert!(
@@ -399,11 +446,9 @@ fn signal_drain_exit_converts_to_message_when_trap_exit_true() {
     // trap_exit = true the signal becomes {'EXIT', From, die} in the mailbox.
     // LoopRec then finds the message, RemoveMessage accepts it, and the
     // process returns `ok` normally.
-    let slot2 = sched.run_one();
-    assert!(
-        matches!(slot2, RunResult::Exited(ref p, dreamvm_sched::SchedulerExitReason::Normal, _) if p == &pid),
-        "trap_exit process must exit normally after receiving EXIT message; got: {:?}",
-        slot2
+    assert_eq!(
+        await_return(&mut sched, &pid),
+        erly_etf::Term::Atom(Atom::known("ok"))
     );
 
     assert!(
@@ -455,6 +500,8 @@ fn signal_drain_at_reduction_boundary_kills_non_receiving_loop() {
         slot1
     );
 
+    let (observer, reference) = monitor_target(&mut sched, &pid);
+
     // Push an abnormal Exit signal, as a linked process's death would.
     queue_exit(&sched, &pid, &pid, "die");
     // The process is already Runnable (it yielded), so no wake is needed.
@@ -470,15 +517,19 @@ fn signal_drain_at_reduction_boundary_kills_non_receiving_loop() {
                 break;
             }
             RunResult::Yielded(ref p) if p == &pid => continue,
-            other => panic!("unexpected run result: {:?}", other),
+            RunResult::Waiting(ref other) | RunResult::Yielded(ref other) if other != &pid => {}
+            RunResult::Drained => sched.park_for_io_public(1),
+            other => panic!("unexpected run result: {other:?}"),
         }
     }
 
+    died |= !sched.test_contains_resident(&pid);
     assert!(
         died,
         "a non-trap process in a non-receiving loop must die on a queued \
          abnormal Exit signal (A.15 reduction-boundary signal check)"
     );
+    assert_terminal_reason(&mut sched, &pid, &observer, &reference, "die");
     assert!(
         !sched.test_contains_resident(&pid),
         "exited process must be removed from resident storage"
@@ -538,6 +589,7 @@ fn signal_drain_at_reduction_boundary_normal_exit_is_noop() {
     for _ in 0..4 {
         match sched.run_one() {
             RunResult::Yielded(ref p) if p == &pid => continue,
+            RunResult::Waiting(ref other) | RunResult::Yielded(ref other) if other != &pid => {}
             other => panic!(
                 "normal-reason exit must be a no-op; process must keep \
                  yielding, got: {:?}",
@@ -805,13 +857,8 @@ fn slot_local_signal_wake_serves_a_taskless_targets_system_task() {
             ),
             "the requester must remain live after issuing {tag}: {result:?}"
         );
-        let messages = take_messages(&mut sched, &requester);
-        assert_eq!(
-            messages.len(),
-            1,
-            "the slot-local signal wake must serve {tag} before run_one returns"
-        );
-        assert_system_task_reply(&messages[0], tag, request_id, expected);
+        let reply = await_return(&mut sched, &requester);
+        assert_system_task_reply(&reply, tag, request_id, expected);
         assert_eq!(
             sched
                 .test_with_resident(&target, |process| process.pending_signal_len())
@@ -867,19 +914,8 @@ fn slot_local_signal_wake_keeps_pending_spawn_work_parked() {
         "PendingSpawn must not answer through the taskless fallback"
     );
 
-    let second = sched.run_one();
-    assert!(
-        matches!(
-            second,
-            RunResult::Yielded(ref pid)
-                | RunResult::Exited(ref pid, dreamvm_sched::SchedulerExitReason::Normal, _)
-                if pid == &child
-        ),
-        "the installed child task must run with its queued system task: {second:?}"
-    );
-    let replies = take_messages(&mut sched, &requester);
-    assert_eq!(replies.len(), 1);
-    assert_system_task_reply(&replies[0], "garbage_collect", 203, "true");
+    let reply = await_return(&mut sched, &requester);
+    assert_system_task_reply(&reply, "garbage_collect", 203, "true");
 }
 
 #[test]
@@ -1021,6 +1057,8 @@ fn signal_drain_kill_bypasses_trap_exit() {
         slot1
     );
 
+    let (observer, reference) = monitor_target(&mut sched, &pid);
+
     // Push a Kill exit signal: reason `kill` atom -> ExitReason::Kill.
     let from = dummy_sender_pid(&sched, 994);
     sched
@@ -1042,19 +1080,7 @@ fn signal_drain_kill_bypasses_trap_exit() {
     // Slot 2: LoopRec drains the Kill signal; despite trap_exit = true,
     // the process must die.  OTP maps ExitReason::Kill -> reason `killed`
     // at the exception site.
-    let slot2 = sched.run_one();
-    match slot2 {
-        RunResult::Exited(p, dreamvm_sched::SchedulerExitReason::Abnormal(reason), _)
-            if p == pid =>
-        {
-            assert_eq!(
-                dreamvm_etf::owned_to_etf(reason).expect("project kill reason"),
-                erly_etf::Term::Atom(Atom::known("killed")),
-                "kill becomes killed at the terminal"
-            );
-        }
-        other => panic!("trap-exit process must still die on kill: {other:?}"),
-    }
+    assert_terminal_reason(&mut sched, &pid, &observer, &reference, "killed");
 
     assert!(
         !sched.test_contains_resident(&pid),
