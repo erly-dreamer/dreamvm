@@ -47,8 +47,8 @@
 //! `crates/dreamvm-test-fixtures/sources/alloc_pressure_probe.erl` against the
 //! `mise.toml`-pinned OTP 29.0.5. No mocks.
 
-use dreamvm_term::{ReprView, Term};
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 /// Run `alloc_pressure_probe:run/0` through the scheduler and return
 /// `(minor_gcs_before, minor_gcs_after, list_len)`.
@@ -59,10 +59,11 @@ fn run_alloc_pressure_probe() -> (i64, i64, i64) {
         .expect("alloc_pressure_probe fixture must load cleanly");
 
     let call_result = harness.run_scheduled("alloc_pressure_probe", "run", &[]);
-    let result = call_result.expect_ok();
+    let result = dreamvm_etf::owned_to_etf(call_result.expect_ok())
+        .expect("project actual selected allocation result");
 
-    match result.view() {
-        ReprView::Tuple(elems) if elems.len() == 3 => {
+    match &result {
+        Term::Tuple(elems) if elems.len() == 3 => {
             let before = extract_int(&elems[0], "MinorGcsBefore");
             let after = extract_int(&elems[1], "MinorGcsAfter");
             let len = extract_int(&elems[2], "ListLen");
@@ -73,8 +74,9 @@ fn run_alloc_pressure_probe() -> (i64, i64, i64) {
 }
 
 fn extract_int(term: &Term, label: &str) -> i64 {
-    match term.view() {
-        ReprView::Int(n) => n,
+    match term {
+        Term::SmallInteger(n) => i64::from(*n),
+        Term::Integer(n) => i64::from(*n),
         other => panic!("{label} must be an integer, got: {other:?}"),
     }
 }

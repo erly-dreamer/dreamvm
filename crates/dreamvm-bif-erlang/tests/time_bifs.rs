@@ -56,7 +56,7 @@ fn call(harness: &Harness, func: &str, args: &[Term]) -> Result<Term, ()> {
         let (class, _, reason, _) = result.expect_exception().into_parts();
         assert_eq!(class, dreamvm_error::Class::Error);
         let reason = dreamvm_etf::owned_to_etf(reason).expect("project reason");
-        assert!(matches!(reason, Term::Atom(atom) if atom.as_str()=="badarg"));
+        assert!(matches!(&reason, Term::Atom(atom) if atom.as_str()=="badarg"));
         Err(())
     } else {
         Ok(dreamvm_etf::owned_to_etf(result.expect_ok()).expect("project selected result"))
@@ -89,11 +89,11 @@ fn make_ref_values_are_unique() {
     let mut seen = HashSet::new();
     for _ in 0..100_000 {
         let reference = call(&harness, "make_ref", &[]).expect("make_ref/0 must not error");
-        let Term::Reference(reference) = reference else {
+        let Term::Reference(identity) = &reference else {
             panic!("make_ref returned non-reference");
         };
         assert!(
-            seen.insert(reference),
+            seen.insert(identity.clone()),
             "make_ref returned duplicate identity"
         );
     }

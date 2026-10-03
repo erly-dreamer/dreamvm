@@ -420,7 +420,13 @@ fn active_multi_emits_passive_after_n_messages() {
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "active:2 deferred deliveries did not settle within arrival budget"
+            "active:2 deferred deliveries did not settle within arrival budget: {:?}",
+            sched.test_with_resident(&owner, |process| (
+                process.status.clone(),
+                process.inbox.message_len(),
+                process.has_pending_signals(),
+                process.has_deferred_message_builders()
+            ))
         );
     }
     let msgs = take_messages_until(&mut sched, &owner, deadline);

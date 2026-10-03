@@ -1006,14 +1006,18 @@ impl Scheduler {
             self.drain_taskless_process_work_with_service(pid, may_service_selected_tasks);
             let _ = self.route_fiber_trap_wake(pid);
 
-            return !may_service_selected_tasks
-                || !self
-                    .kernel
-                    .with_resident(
-                        pid,
-                        dreamvm_process::Process::has_pending_selected_system_tasks,
-                    )
-                    .unwrap_or(false);
+            // One taskless fold advances at most one deferred builder slice.
+            // Keep the exact Service marker until the remaining FIFO builders
+            // settle, including when this slice already published a message.
+            let pending = self.kernel.with_resident(pid, |process| {
+                (
+                    process.has_deferred_message_builders(),
+                    process.has_pending_selected_system_tasks(),
+                )
+            });
+            return !pending.is_some_and(|(builders, system_tasks)| {
+                builders || (may_service_selected_tasks && system_tasks)
+            });
         }
 
         // A fiber remains trap-parked while it waits. Message, DOWN, and

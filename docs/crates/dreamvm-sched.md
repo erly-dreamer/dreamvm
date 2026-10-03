@@ -1991,6 +1991,9 @@ is:
   backoff. Once ingress drains, the ordinary holder and status policy decides
   whether to service a taskless or parked owner immediately, retain suspension
   or trap state, or publish an ordinary runnable token.
+  A taskless fold advances one deferred-message builder slice. Its existing
+  Service remains pending while FIFO builders remain, even after that slice
+  publishes a message, so later builders retain their owner drive authority.
 - A selected resident `Action` drain that exposes an ordinary `SystemTask`
   signal nominates `Service` even when the target was already runnable. The
   service fold accepts and completes that task before the scheduler dequeues
