@@ -881,6 +881,10 @@ their already published X0 result in a separate inventoried process root while
 that replay reconstructs the target call, then publish the result before its
 return path. An exception terminal or inline abort retires both the frames
 and any ready result without replay.
+The real persistent-term fixture exercises external-fun `apply/2`, dynamic MFA
+`apply/3`, and nested apply around compound put/get settlements. Its unchanged
+result is compared with pinned OTP, alongside the existing detach and major
+collection boundary.
 
 Both compositions configure the process handler through the caller's real
 `process_flag(error_handler, Module)` call. In the selected composition that

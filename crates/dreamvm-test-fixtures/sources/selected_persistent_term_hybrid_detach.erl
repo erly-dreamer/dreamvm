@@ -28,6 +28,10 @@ run() ->
     true = Count > 0,
     true = Memory > 0,
     {Hybrid, Hybrid} = persistent_term:get(Hybrid),
+    ok = apply3(id(persistent_term), id(put), [Hybrid, SharedValue]),
+    {Hybrid, Hybrid} = apply2(id(fun persistent_term:get/1), [Hybrid]),
+    {Hybrid, Hybrid} = apply3(id(erlang), id(apply),
+                             [id(fun persistent_term:get/1), [Hybrid]]),
     true = persistent_term:erase(Hybrid),
     missing = persistent_term:get(Hybrid, missing),
     {hybrid, 34, true, missing}.
@@ -48,3 +52,7 @@ contains(Key, Value, [_ | Tail]) -> contains(Key, Value, Tail);
 contains(_, _, []) -> false.
 
 id(Value) -> Value.
+
+apply2(Fun, Args) -> erlang:apply(Fun, Args).
+
+apply3(Module, Function, Args) -> apply(Module, Function, Args).

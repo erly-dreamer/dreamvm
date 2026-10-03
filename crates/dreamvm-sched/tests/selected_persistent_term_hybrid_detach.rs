@@ -52,11 +52,15 @@ fn fixture_bif_table() -> BifTable {
     table
 }
 
-fn function_body<'module>(module: &'module DreamModule, name: &str) -> &'module [Instruction] {
+fn function_body<'module>(
+    module: &'module DreamModule,
+    name: &str,
+    arity: u32,
+) -> &'module [Instruction] {
     let name = Atom::from_utf8(name.as_bytes()).expect("fixture function name is a valid atom");
     let start = module
-        .resolve_function(&name, 0)
-        .unwrap_or_else(|| panic!("fixture must define {name}/0"));
+        .resolve_function(&name, arity)
+        .unwrap_or_else(|| panic!("fixture must define {name}/{arity}"));
     let end = module.instructions[start..]
         .iter()
         .position(|instruction| matches!(instruction, Instruction::FuncInfo { .. }))
@@ -174,7 +178,24 @@ impl Scenario {
             )
             .expect("selected process-BIF resolver links erts_internal:request_system_task/3");
         let module: DreamModule = lower(&repr, &table).expect("lower persistent-term fixture");
-        let body = function_body(&module, "run");
+        assert!(
+            function_body(&module, "apply2", 2).iter().any(|instruction| {
+                matches!(instruction, Instruction::CallExtOnly { arity: 2, dest }
+                    if module.atom(dest.module).is_some_and(|atom| atom.as_str() == "erlang")
+                        && module.atom(dest.function).is_some_and(|atom| atom.as_str() == "apply"))
+            }),
+            "apply2/2 must retain the external-fun apply intercept",
+        );
+        assert!(
+            function_body(&module, "apply3", 3).iter().any(|instruction| {
+                matches!(instruction, Instruction::ApplyLast { arity: 3, .. })
+                    || matches!(instruction, Instruction::CallExtOnly { arity: 3, dest }
+                        if module.atom(dest.module).is_some_and(|atom| atom.as_str() == "erlang")
+                            && module.atom(dest.function).is_some_and(|atom| atom.as_str() == "apply"))
+            }),
+            "apply3/3 must retain dynamic MFA dispatch",
+        );
+        let body = function_body(&module, "run", 0);
         let assoc = body
             .iter()
             .position(|instruction| matches!(instruction, Instruction::PutMapAssoc { .. }))
@@ -233,7 +254,7 @@ impl Scenario {
             );
         }
         assert_eq!(
-            function_body(&module, "gc_requester")
+            function_body(&module, "gc_requester", 0)
                 .iter()
                 .filter(|instruction| {
                     is_process_bif_call(

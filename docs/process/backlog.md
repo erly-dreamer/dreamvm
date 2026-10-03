@@ -526,17 +526,6 @@ first, and then rebuild DREAM against the result.
   alone does not accept file 02. Do not turn proven selected verticals into
   separate migration arcs or reopen later process-home and generated execution
   work.
-- **Retain outer selected dynamic-apply inputs across source-detaching
-  settlements.** Module, stateless, callable-purge, call-trace, trace-semantic,
-  and runtime-debugger services can replay `apply/2,3` from source-free state or
-  a process-owned holder. Persistent-term settlement, ETS settlement, lexical
-  semantic workspace, root, and service stages, and initial trace-pattern
-  source requests instead borrow the expanded target X prefix until their
-  scheduler holder accepts it. Retain
-  `{Fun, Args}` or `{Module, Function, Args}` in each owning settlement, or
-  transfer those outer inputs with the source, before restoring the dynamic
-  instruction. Cover retry, collection, close, and terminal exception without
-  replaying a committed settlement.
 - **Implement selected `process_flag(scheduler, N)` at scheduler ownership.**
   The selected process-owned BIF row handles the current-process flags whose
   effects live in process and heap state. OTP's `scheduler` flag instead binds
