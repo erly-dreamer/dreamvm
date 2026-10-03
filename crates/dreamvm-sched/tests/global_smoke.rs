@@ -218,7 +218,18 @@ fn drive(
                     .map_err(|error| format!("owned result projection: {error:?}"));
             }
             RunResult::Exception(pid, err) if pid == entry => {
-                return Err(format!("{err:?}"));
+                return Err(match err {
+                    dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                        let (class, _, reason, stack) = exception.into_parts();
+                        let stack = format!("{:?}", dreamvm_etf::owned_to_etf(stack));
+                        format!(
+                            "{class:?}: {:?}; stack={}",
+                            dreamvm_etf::owned_to_etf(reason),
+                            stack.chars().take(1200).collect::<String>()
+                        )
+                    }
+                    other => format!("{other:?}"),
+                });
             }
             RunResult::Drained => {
                 sched.park_for_io_public(10);

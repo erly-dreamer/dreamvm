@@ -131,9 +131,18 @@ fn run_dream_two_home() -> EtfTerm {
                 RunResult::Exited(pid, _, value) if pid == watcher => {
                     return dreamvm_etf::owned_to_etf(value).expect("project exact fixture result");
                 }
-                RunResult::Exception(pid, error) if pid == watcher => {
-                    panic!("registered-name monitor fixture raised: {error:?}")
-                }
+                RunResult::Exception(pid, error) if pid == watcher => match error {
+                    dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                        let (class, _, reason, stack) = exception.into_parts();
+                        let stack = format!("{:?}", dreamvm_etf::owned_to_etf(stack));
+                        panic!(
+                            "registered-name monitor raised {class:?}: {:?}; stack={}",
+                            dreamvm_etf::owned_to_etf(reason),
+                            stack.chars().take(1200).collect::<String>()
+                        );
+                    }
+                    other => panic!("registered-name monitor fault: {other:?}"),
+                },
                 RunResult::NodeTerminated(reason) => {
                     panic!("registered-name monitor fixture terminated the node: {reason:?}")
                 }

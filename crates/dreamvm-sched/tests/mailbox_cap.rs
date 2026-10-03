@@ -30,10 +30,20 @@ fn run_fixture_with_cap(fixture_name: &str, cap: u64) -> EtfTerm {
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
 
     let atom_table = AtomTable::default();
-    let bif_table = BifTable::new();
+    let mut bif_table = BifTable::new();
+    bif_table.extend_process_bif_resolver();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
 
     let mut sched = Scheduler::new(atom_table, bif_table);
+    for name in ["otp/erlang", "otp/erts_internal"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse pinned wrapper");
+        let module = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower pinned wrapper");
+        sched
+            .activate_portable_module(Arc::new(module))
+            .expect("activate exact wrapper owner");
+    }
     if cap > 0 {
         sched.set_max_message_queue_len(cap).unwrap();
         assert_eq!(sched.max_message_queue_len(), cap, "cap wired through");

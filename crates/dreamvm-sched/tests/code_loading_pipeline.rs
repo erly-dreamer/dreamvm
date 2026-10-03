@@ -227,13 +227,6 @@ fn drive_caller_with_bif_table(
     panic!("entry did not reach a terminal state in 4000 slots")
 }
 
-fn selected_code_path_shape_bif_table() -> BifTable {
-    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
-    let mut bif_table = BifTable::new();
-    bif_table.extend_process_bif_resolver();
-    bif_table
-}
-
 #[test]
 fn code_path_mutations_validate_directories_off_thread() {
     let Some(erlc) = erlc_path() else {
@@ -371,12 +364,8 @@ fn code_path_service_rejects_non_otp_argument_shapes() {
               classify(fun() -> code:replace_path(sample, <<\"path\">>) end)}.\n",
     );
 
-    let result = drive_caller_with_bif_table(
-        &dir,
-        "code_path_argument_caller",
-        selected_code_path_shape_bif_table(),
-        |_| {},
-    );
+    let result =
+        drive_caller_with_bif_table(&dir, "code_path_argument_caller", BifTable::new(), |_| {});
     let fields = tuple(&result).expect("argument classification tuple");
     assert_eq!(fields.len(), 7);
     assert!(fields.iter().all(|field| {
