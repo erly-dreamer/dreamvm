@@ -55,9 +55,17 @@ fn run_entry() -> Vec<Term> {
     let bytes = dreamvm_test_fixtures::fixture_bytes("tpl_whitelist");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
     let atom_table = AtomTable::default();
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let bif_table = BifTable::new();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
+    let lists = dreamvm_test_fixtures::otp_fixture_bytes("lists")
+        .expect("committed pinned OTP lists fixture");
+    let lists = dreamvm_loader::parse_beam(lists).expect("parse pinned lists.beam");
+    let lists = lower(&lists, &bif_table).expect("lower the tracer's lists reverse dependency");
     let mut sched = Scheduler::new(atom_table, bif_table);
+    sched
+        .activate_portable_module(Arc::new(lists))
+        .expect("activate the tracer's pinned lists owner");
     let module = sched
         .activate_portable_module(Arc::new(module))
         .expect("tpl whitelist fixture activates");
@@ -96,6 +104,14 @@ fn run_entry() -> Vec<Term> {
                 panic!("tpl whitelist peer {pid:?} exited abnormally: {reason:?}");
             }
             RunResult::Exception(pid, err) => {
+                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &err {
+                    panic!(
+                        "tpl whitelist peer {pid:?} raised {:?}, reason {:?}, stacktrace {:?}",
+                        exception.class(),
+                        dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                        dreamvm_etf::owned_to_etf(exception.stacktrace().clone()),
+                    );
+                }
                 panic!("tpl whitelist peer {pid:?} raised: {err:?}");
             }
             RunResult::Drained => sched.park_for_io_public(1),
