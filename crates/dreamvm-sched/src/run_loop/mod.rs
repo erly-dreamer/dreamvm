@@ -3642,7 +3642,7 @@ impl Scheduler {
             if self.msacc_acc.synchronize_epoch(&self.env.vm_registries) {
                 self.msacc_cycle_start = None;
             }
-            let msacc_on = dreamvm_bif_erlang::msacc::is_enabled_on(&self.env.vm_registries);
+            let mut msacc_on = dreamvm_bif_erlang::msacc::is_enabled_on(&self.env.vm_registries);
             let msacc_aux_start = if msacc_on {
                 let now = std::time::Instant::now();
                 if let Some(start) = self.msacc_cycle_start.take() {
@@ -4474,7 +4474,7 @@ impl Scheduler {
                 dreamvm_bif_erlang::trace::system_monitor_long_schedule_on(
                     &slot.env.vm_registries,
                 );
-            let slot_timing_on = msacc_on || sched_wall_time_on || long_schedule_timing_on;
+            let mut slot_timing_on;
 
             // Drive the process for one slot via the dispatcher.
             #[cfg(feature = "test-observability")]
@@ -4533,6 +4533,11 @@ impl Scheduler {
                     ).then(std::time::Instant::now);
                     msacc_emulator_flushed = operand_materialization_elapsed;
                 }
+                // A selected flag setter may enable timing within this same
+                // withdrawn slot. Resume with fresh gates after its committed
+                // transition rather than retaining the slot-entry flag.
+                msacc_on = dreamvm_bif_erlang::msacc::is_enabled_on(&slot.env.vm_registries);
+                slot_timing_on = msacc_on || sched_wall_time_on || long_schedule_timing_on;
 
                 if let Some(pending) = task.pending_fiber_relationship.take() {
                     let resume_start = slot_timing_on.then(std::time::Instant::now);
@@ -7046,6 +7051,7 @@ impl Scheduler {
                 ).then(std::time::Instant::now);
                 msacc_emulator_flushed = slot_elapsed.unwrap_or_default();
             }
+            msacc_on = dreamvm_bif_erlang::msacc::is_enabled_on(&slot.env.vm_registries);
             // msacc: the dispatch span (`slot_elapsed`, the `Dispatcher::run` call
             // bracketed by `slot_start`/`slot_start.elapsed()` above) is time
             // running BEAM code -- the `emulator` state.
