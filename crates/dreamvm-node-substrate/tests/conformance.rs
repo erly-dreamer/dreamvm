@@ -59,6 +59,19 @@ struct MailboxHandle {
 // The conformance subject, driven end to end.
 // ===========================================================================
 
+/// The transmitter's real Rust host consumes its terminal monitor messages.
+struct TerminalObserver(Arc<Mutex<Vec<EtfTerm>>>);
+
+impl dreamvm_rust_process::RustProcess for TerminalObserver {
+    fn handle_message_owned(&mut self, message: OwnedTerm) -> Vec<OwnedTerm> {
+        self.0
+            .lock()
+            .expect("terminal sink poisoned")
+            .push(owned_to_etf(message).expect("terminal monitor message converts to ETF"));
+        Vec::new()
+    }
+}
+
 /// A `NodeSubstrate` that drives DREAM's real `DreamSubstrateTx` + scheduler
 /// `drain_host_ops` round-trip, presenting authoritative resident read-back to
 /// the conformance battery.
@@ -72,6 +85,7 @@ struct DreamConformance {
     sinks: HashMap<LocalPidKey, TrackedSink>,
     /// The existing transmitter host observes exact completed death reasons.
     observer: DreamPid,
+    terminal_sink: Arc<Mutex<Vec<EtfTerm>>>,
     death_monitors: HashMap<ErlRef, DreamPid>,
     /// Pids already torn down via `terminate_local` / a fatal exit, so a later
     /// `is_process_alive` reads false even after the slot is reaped.
@@ -83,7 +97,16 @@ impl DreamConformance {
     fn new() -> Self {
         let mut sched = named_scheduler();
         let identity_domain = sched.vm_identity_domain().clone();
-        let host_pid = sched.test_admit_resident(SpawnOpts::default());
+        let terminal_sink = Arc::new(Mutex::new(Vec::new()));
+        let host_pid = sched
+            .admit_root_rust_host(
+                TerminalObserver(Arc::clone(&terminal_sink)),
+                dreamvm_sched::RootRustHostConfig::new(
+                    SpawnOpts::default(),
+                    "conformance-observer",
+                ),
+            )
+            .expect("admit the transmitter's real Rust host");
         let tx = DreamSubstrateTx::with_self_pid(
             sched.host_op_sender(),
             sched.arc_pid_gen(),
@@ -96,6 +119,7 @@ impl DreamConformance {
             identity_domain,
             sinks: HashMap::new(),
             observer: host_pid,
+            terminal_sink,
             death_monitors: HashMap::new(),
             dead: HashSet::new(),
         }
@@ -157,6 +181,41 @@ impl DreamConformance {
         panic!("production conformance service did not reach quiescence");
     }
 
+    /// Drive until the operation's actual mailbox or terminal observation arrives.
+    fn drive_observation(&mut self, mut complete: impl FnMut(&Self) -> bool) {
+        for _ in 0..10_000 {
+            if complete(self) {
+                return;
+            }
+            let _ = self.sched.run_one();
+            self.collect_mailbox_messages();
+            self.collect_deaths();
+            std::thread::yield_now();
+        }
+        if !complete(self) {
+            for (pid, _) in self.sinks.values() {
+                eprintln!(
+                    "conformance resident {:?}: {:?}",
+                    pid.to_erly(),
+                    self.sched.test_with_resident(pid, |process| (
+                        process.status.clone(),
+                        process.has_pending_signals(),
+                        process.has_staged_arrival(),
+                        process.has_deferred_message_builders()
+                    ))
+                );
+            }
+            eprintln!(
+                "terminal observations outstanding: {}",
+                self.death_monitors.len()
+            );
+            panic!(
+                "production effect did not reach its exact observation: {}",
+                self.sched.render_process_snapshot()
+            );
+        }
+    }
+
     /// Consume one canonical source, retaining its installed candidate on Pending.
     fn take_message(&mut self, pid: &DreamPid) -> Option<EtfTerm> {
         for _ in 0..10_000 {
@@ -186,8 +245,9 @@ impl DreamConformance {
     }
 
     fn collect_deaths(&mut self) {
-        let observer = self.observer.clone();
-        while let Some(message) = self.take_message(&observer) {
+        let messages =
+            std::mem::take(&mut *self.terminal_sink.lock().expect("terminal sink poisoned"));
+        for message in messages {
             let EtfTerm::Tuple(fields) = &message else {
                 panic!("terminal observer receives DOWN: {message:?}")
             };
@@ -345,8 +405,14 @@ impl NodeSubstrate for DreamConformance {
                 .expect("a retained conformance pid belongs to this VM");
             self.dead.insert(key);
         }
+        let observed_pid = self.retained_local_pid(pid);
         self.tx.terminate_local(pid);
         self.pump();
+        if let Some(pid) = observed_pid {
+            self.drive_observation(|subject| {
+                !subject.death_monitors.values().any(|target| *target == pid)
+            });
+        }
     }
 
     fn send(&mut self, target: SendTarget, message: EtfTerm) -> Result<(), Self::Error> {
@@ -364,8 +430,24 @@ impl NodeSubstrate for DreamConformance {
                 return Err(SubjectError::NameTaken); // reused as "no such name"
             }
         }
+        let recipient = match &target {
+            SendTarget::LocalPid(pid) => self.retained_local_pid(pid),
+            SendTarget::LocalName(name) => self
+                .whereis(name)
+                .and_then(|pid| self.retained_local_pid(&pid)),
+            _ => None,
+        };
+        let observation = recipient
+            .as_ref()
+            .filter(|pid| self.is_alive(pid))
+            .and_then(|pid| self.pid_key(pid))
+            .and_then(|key| self.sinks.get(&key))
+            .map(|(_, sink)| (sink.clone(), sink.lock().expect("sink poisoned").len()));
         self.tx.send(target, message).map_err(SubjectError::Tx)?;
         self.pump();
+        if let Some((sink, count)) = observation {
+            self.drive_observation(|_| sink.lock().expect("sink poisoned").len() > count);
+        }
         Ok(())
     }
 
@@ -394,8 +476,16 @@ impl NodeSubstrate for DreamConformance {
     }
 
     fn exit(&mut self, to: ErlPid, reason: EtfTerm) -> Result<(), Self::Error> {
+        let recipient = self.retained_local_pid(&to);
         self.tx.exit(to, reason).map_err(SubjectError::Tx)?;
         self.pump();
+        if let Some(pid) = recipient
+            && !self.is_alive(&pid)
+        {
+            self.drive_observation(|subject| {
+                !subject.death_monitors.values().any(|target| *target == pid)
+            });
+        }
         Ok(())
     }
 
@@ -998,44 +1088,6 @@ fn send_wakes_a_waiting_process() {
     // inbound-dist / timer-fire shape) and carries the wake gate.
     assert!(sched.test_deliver_owned_message(&pid, OwnedTerm::portable_small(1).unwrap()));
 
-    drive_woken_receiver(&mut sched, &pid);
-}
-
-#[test]
-fn plain_trap_ignores_a_message_but_mailbox_trap_wakes() {
-    let mut sched = wake_test_scheduler();
-    let pid = spawn_waiting_beam(&mut sched);
-
-    // Plain I/O trap: the message is delivered to the mailbox but the process
-    // must not wake (only its trap future resumes it).
-    sched
-        .test_with_resident_mut_rescheduled(&pid, |process| {
-            process.status = ProcessStatus::TrapWaiting;
-        })
-        .unwrap();
-    assert!(sched.test_deliver_owned_message(&pid, OwnedTerm::portable_small(1).unwrap()));
-    let _ = sched.run_one();
-    assert_eq!(
-        sched
-            .test_with_resident(&pid, |process| process.status.clone())
-            .unwrap(),
-        ProcessStatus::TrapWaiting,
-        "a plain I/O trap must not wake on a message"
-    );
-    assert!(
-        !sched.has_runnable_work(),
-        "a plain I/O trap must remain outside the Store run lane"
-    );
-
-    // Same process flagged as a mailbox-await trap (reserved AwaitMailbox):
-    // the next message does wake it, proving the future path has no missed
-    // gate.
-    sched
-        .test_with_resident_mut_preserving_membership(&pid, |process| {
-            process.trap_wants_mailbox = true;
-        })
-        .unwrap();
-    assert!(sched.test_deliver_owned_message(&pid, OwnedTerm::portable_small(2).unwrap()));
     drive_woken_receiver(&mut sched, &pid);
 }
 

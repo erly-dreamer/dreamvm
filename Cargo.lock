@@ -2202,6 +2202,7 @@ dependencies = [
  "dreamvm-nif",
  "dreamvm-process",
  "dreamvm-resources",
+ "dreamvm-rust-process",
  "dreamvm-sched",
  "dreamvm-term",
  "dreamvm-test-fixtures",

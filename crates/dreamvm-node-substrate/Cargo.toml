@@ -33,6 +33,8 @@ erly-node-substrate-conformance = { workspace = true }
 # This dev-dependency is exempt from check-layers per ADR 0001; the scheduler is
 # the HostOp channel's consumer and never enters this crate's production graph.
 dreamvm-sched      = { path = "../dreamvm-sched", features = ["test-observability"] }
+# Exercise host effects through an actual scheduler-owned Rust host attachment.
+dreamvm-rust-process = { path = "../dreamvm-rust-process" }
 # The Scheduler::with_node constructor needs a BifTable input.
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 # DistEvent values exercise node-up/down forwarding in the distribution
