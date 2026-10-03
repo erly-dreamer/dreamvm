@@ -27,7 +27,7 @@ use dreamvm_process::{
 };
 use dreamvm_sched::fiber::spawn_fiber as spawn_dream_fiber;
 use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason, SchedulerSet};
-use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Term};
+use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 use erly_symbols::Mfa;
 
 // --- the protocol -----------------------------------------------------------
@@ -1121,8 +1121,10 @@ fn trapping_fiber_self_exit_returns_and_delivers_exit() {
             match fiber.recv::<i64>() {
                 Delivery::Exit { pid, reason } => {
                     assert_eq!(pid, own);
-                    let reason: erly_symbols::Atom = reason.decode().expect("decode normal reason");
-                    assert_eq!(reason.as_str(), "normal");
+                    assert_eq!(
+                        dreamvm_etf::owned_to_etf(reason).unwrap(),
+                        erly_etf::Term::Atom(erly_symbols::Atom::known("normal"))
+                    );
                 }
                 other => panic!("expected trapped self EXIT, got {other:?}"),
             }
@@ -1210,14 +1212,8 @@ fn fiber_links_monitors_and_demonitors_processes() {
             .unwrap_or(false),
         "fiber lifecycle effects must be armed before targets exit"
     );
-    sched.terminate_process(
-        &cancelled_target,
-        ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("cancelled"))),
-    );
-    sched.terminate_process(
-        &watched_target,
-        ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("watched"))),
-    );
+    start_exit(&mut sched, &cancelled_target, "cancelled");
+    start_exit(&mut sched, &watched_target, "watched");
     assert_eq!(
         sched
             .test_pending_wakeup_nominations()
