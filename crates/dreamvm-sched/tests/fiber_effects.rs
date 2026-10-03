@@ -852,13 +852,12 @@ fn fiber_via_send_runs_the_real_resolver_before_common_delivery() {
     let (reason, _) = drive_until_exit(&mut sched, &fiber, 200_000)
         .expect("the via send resumes after common delivery");
     assert!(matches!(reason, SchedulerExitReason::Normal));
-    let message = sched
-        .test_with_resident(&collector, |process| {
-            process.inbox.peek_all().first().cloned()
-        })
-        .flatten()
-        .expect("the resolved collector receives the message");
-    assert!(matches!(message.view(), ReprView::Int(47)));
+    let message =
+        take_message(&mut sched, &collector).expect("the resolved collector receives the message");
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(message).unwrap(),
+        erly_etf::Term::SmallInteger(47)
+    );
 }
 
 #[test]
@@ -1040,14 +1039,14 @@ fn fiber_exit_queues_exact_reason_and_ignores_absent_pid() {
     let (reason, _) =
         drive_until_exit(&mut sched, &fiber_pid, 200_000).expect("the exit sender completes");
     assert!(matches!(reason, SchedulerExitReason::Normal));
-    let message = sched
-        .test_with_resident(&target, |process| process.inbox.peek_all().first().cloned())
-        .flatten()
-        .expect("trapping target receives EXIT");
-    match classify::<i64>(OwnedTerm::from_raw(&message), KernelMask::EMPTY) {
+    let message = take_message(&mut sched, &target).expect("trapping target receives EXIT");
+    match classify_owned::<i64>(message) {
         Delivery::Exit { pid, reason } => {
             assert_eq!(pid, fiber_pid);
-            assert_eq!(reason.decode::<i64>().expect("decode exit reason"), 42);
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(reason).unwrap(),
+                erly_etf::Term::SmallInteger(42)
+            );
         }
         other => panic!("expected exact direct EXIT, got {other:?}"),
     }
@@ -1443,7 +1442,10 @@ fn fiber_treats_its_embedded_wire_pid_as_local() {
         "local bookkeeping stores the canonical internal pid"
     );
 
-    assert!(sched.test_with_resident_ops(|residents| residents.send(&observer, Term::from(1i64))));
+    assert!(sched.test_deliver_owned_message(
+        &observer,
+        dreamvm_term::OwnedTerm::portable_small(1).unwrap()
+    ));
     let (reason, _) = drive_until_exit(&mut sched, &observer, 200_000)
         .expect("fiber completes local lifecycle cleanup");
     assert!(matches!(reason, SchedulerExitReason::Normal));
