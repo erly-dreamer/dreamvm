@@ -27,7 +27,7 @@ use dreamvm_process::{
 };
 use dreamvm_sched::fiber::spawn_fiber as spawn_dream_fiber;
 use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason, SchedulerSet};
-use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
+use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Term};
 use erly_symbols::Mfa;
 
 // --- the protocol -----------------------------------------------------------
@@ -2705,22 +2705,6 @@ fn fiber_remote_multi_call_preserves_noconnection_as_server_down() {
     assert!(matches!(reason, SchedulerExitReason::Normal));
 }
 
-fn atom_b(s: &[u8]) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(s).expect("ascii atom"))
-}
-
-fn fresh_ref(sched: &Scheduler, n: u32) -> (Term, DreamRef) {
-    let r = sched
-        .vm_identity_domain()
-        .mint_ref([n, 0, 0])
-        .expect("the reference fits this scheduler VM");
-    (Term::reference(r.clone()), r)
-}
-
-fn pid_list(sched: &Scheduler, pid: &DreamPid) -> Term {
-    Term::cons(Term::pid(local_pid(sched, pid)), Term::nil())
-}
-
 #[test]
 fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
     let (mut sched, sibling_mod) = build_fiber_sched();
@@ -2730,10 +2714,12 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
     // registered under the scope name so pg_monitor resolves it by whereis.
     let scope_name = erly_symbols::Atom::from_utf8(b"pg").expect("atom");
     let scope = sched.test_admit_resident(SpawnOpts::default());
+    let scope_index = sched
+        .atom_table()
+        .intern(scope_name.as_str())
+        .expect("intern scope name");
     sched
-        .test_with_resident_ops(|residents| {
-            residents.register_name(AtomIndex::pack(scope_name.clone(), 0, 0), scope.clone())
-        })
+        .test_with_resident_ops(|residents| residents.register_name(scope_index, scope.clone()))
         .expect("register the scope name");
 
     // One current member (in the snapshot) + a later joiner.
@@ -2780,46 +2766,41 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
     let mut envelope = None;
     for _ in 0..40_000 {
         let _ = sched.run_one();
-        if let Some(t) = sched
-            .test_with_resident(&scope, |process| process.inbox.peek_all().first().cloned())
-            .flatten()
-        {
+        if let Some(t) = take_message(&mut sched, &scope) {
             envelope = Some(t);
             break;
         }
     }
     let envelope = envelope.expect("pg_monitor's subscribe never reached the scope");
 
-    // Assert the EXACT OTP-29 request wire: {'$gen_call', {Fiber, Mref},
-    // {subscribe, {group, workers}}} -- NOT the pre-OTP-25 {monitor, Group}.
-    let ReprView::Tuple(e) = envelope.view() else {
-        panic!("gen_call envelope tuple")
+    // Decode the exact OTP request while preserving its admitted reply tag.
+    let from = match classify_owned::<(erly_symbols::Atom, (erly_symbols::Atom, erly_symbols::Atom))>(
+        envelope,
+    ) {
+        Delivery::Call { msg, from } => {
+            assert_eq!(
+                msg,
+                (
+                    erly_symbols::Atom::known("subscribe"),
+                    (erly_symbols::Atom::known("group"), group.clone())
+                )
+            );
+            from
+        }
+        _ => panic!("pg sends the exact subscribe gen_call"),
     };
-    assert_eq!(e.len(), 3);
-    assert!(matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "$gen_call"));
-    let ReprView::Tuple(req) = e[2].view() else {
-        panic!("request must be a tuple")
-    };
-    assert!(matches!(req[0].view(), ReprView::Atom(a) if a.atom().as_str() == "subscribe"));
-    let ReprView::Tuple(inner) = req[1].view() else {
-        panic!("subscription must be {{group, Group}}")
-    };
-    assert!(matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "group"));
-    assert!(matches!(inner[1].view(), ReprView::Atom(a) if a.atom().as_str() == "workers"));
-    // Mref = From (e[1]) element 1.
-    let ReprView::Tuple(from) = e[1].view() else {
-        panic!("From tuple")
-    };
-    let mref = from[1].clone();
-
-    // Answer the gen_call: {Mref, {SubRef, [member]}} (the data_publisher reply).
-    let (sub_ref_term, sub_ref) = fresh_ref(&sched, 7);
-    let snapshot = Term::tuple2(sub_ref_term, pid_list(&sched, &member));
-    let reply_wire = Term::tuple2(mref, snapshot);
-    assert!(
-        sched.test_with_resident_ops(|residents| residents.deliver_routed(&fiber, reply_wire)),
-        "the subscribe reply must reach the fiber"
-    );
+    let sub_ref = sched
+        .vm_identity_domain()
+        .mint_ref([7, 0, 0])
+        .expect("the subscription reference belongs to this VM");
+    let (target, source) = from
+        .into_unscoped_node_reply_source((sub_ref.clone(), vec![member.clone()]))
+        .unwrap_or_else(|_| panic!("the selected subscribe reply is unscoped"));
+    assert_eq!(target.as_pid(), Some(&fiber));
+    sched
+        .host_op_sender()
+        .send_selected_reply_source(scope.clone(), target, source)
+        .unwrap_or_else(|_| panic!("the exact scope generation admits its reply"));
 
     // Drive until pg_monitor returned and the fiber parked on recv-any.
     let mut parked = false;
@@ -2840,16 +2821,32 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
     }
     assert!(parked, "the fiber never parked on recv after pg_monitor");
 
-    // A join delta {SubRef, join, workers, [joiner]} -- an ordinary send.
-    let delta = Term::tuple(vec![
-        Term::reference(local_ref(&sched, &sub_ref)),
-        atom_b(b"join"),
-        atom_b(b"workers"),
-        pid_list(&sched, &joiner),
-    ]);
+    // Build the ordinary delta at an actual selected fiber destination.
+    let delta_group = group.clone();
+    let delta_joiner = joiner.clone();
+    let delta_ref = sub_ref;
+    let delta_producer = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("pg-delta-input"), move |_| {
+            TrapCompletion::Resume(dreamvm_error::resume::return_build(move |builder| {
+                let reference = builder.reference(delta_ref)?;
+                let join = builder.atom(erly_symbols::Atom::known("join"))?;
+                let group = builder.atom(delta_group)?;
+                let pid = builder.pid(delta_joiner)?;
+                let nil = builder.nil()?;
+                let members = builder.cons(pid, nil)?;
+                let delta = builder.tuple(&[reference, join, group, members])?;
+                builder.select_result(delta)
+            }))
+        })
+        .expect("allocate actual delta producer"),
+    );
+    let (delta_reason, delta) =
+        drive_until_exit(&mut sched, &delta_producer, 20_000).expect("the exact delta is built");
+    assert!(matches!(delta_reason, SchedulerExitReason::Normal));
     assert!(
-        sched.test_with_resident_ops(|residents| residents.deliver_routed(&fiber, delta)),
-        "the join delta must reach the fiber"
+        sched.test_deliver_owned_message(&fiber, delta),
+        "the join delta reaches the fiber"
     );
 
     let (reason, _val) =
