@@ -523,7 +523,11 @@ Independent or recreated VMs receive independent instances:
 - `runtime_metrics`: reductions, VM epoch, attributed user CPU, opened process
   slots, and independent destructive statistics baselines. Scheduler steps
   and blocking callbacks share one thread-bound CPU scope. Nested entry pauses
-  the outer interval and resumes it after inner return or unwind;
+  the outer interval and resumes it after inner return or unwind. The same VM
+  metrics owner counts declared dirty CPU and IO native calls separately.
+  Admission opens one queued seat, actual callback entry transfers it to
+  executing, and refusal, completion, or unwind retires that exact seat.
+  Generic blocking-pool work is not classified as dirty native work;
 - `blocking_pool`: configured DREAM blocking-pool ceiling, active offload
   count, bounded per-VM Tokio admission, and the bounded standard-worker
   fallback for drives without Tokio. Both worker paths charge completed user

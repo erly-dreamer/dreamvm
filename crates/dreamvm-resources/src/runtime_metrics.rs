@@ -165,6 +165,77 @@ impl Drop for UserCpuScope {
     }
 }
 
+/// The declared kind of an admitted off-scheduler native call.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub enum DirtyWorkKind {
+    Cpu,
+    Io,
+}
+
+/// Queued and executing native work for one declared dirty kind.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DirtyWorkCounts {
+    pub queued: u64,
+    pub executing: u64,
+}
+
+/// One exact dirty-call admission, retired on refusal, completion, or unwind.
+#[doc(hidden)]
+pub struct DirtyWorkScope {
+    metrics: Arc<RuntimeMetrics>,
+    index: usize,
+    executing: bool,
+}
+
+impl DirtyWorkScope {
+    /// Transfer this admitted call from its queue to actual worker execution.
+    ///
+    /// # Panics
+    ///
+    /// Panics if invoked twice or the executing count overflows.
+    pub fn start(&mut self) {
+        assert!(!self.executing, "one admitted dirty call starts once");
+        let mut counts = self
+            .metrics
+            .dirty_work
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = &mut counts[self.index];
+        let queued = count
+            .queued
+            .checked_sub(1)
+            .expect("an admitted dirty queue seat");
+        let executing = count
+            .executing
+            .checked_add(1)
+            .expect("dirty active count overflow");
+        count.queued = queued;
+        count.executing = executing;
+        self.executing = true;
+    }
+}
+
+impl Drop for DirtyWorkScope {
+    fn drop(&mut self) {
+        let mut counts = self
+            .metrics
+            .dirty_work
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = &mut counts[self.index];
+        let occupied = if self.executing {
+            &mut count.executing
+        } else {
+            &mut count.queued
+        };
+        *occupied = occupied
+            .checked_sub(1)
+            .expect("one exact dirty admission retires once");
+    }
+}
+
 /// VM-lifetime runtime statistics.
 #[derive(Debug)]
 pub struct RuntimeMetrics {
@@ -174,6 +245,7 @@ pub struct RuntimeMetrics {
     user_cpu_available: AtomicBool,
     context_switches: AtomicU64,
     last: Mutex<LastCalls>,
+    dirty_work: Mutex<[DirtyWorkCounts; 2]>,
 }
 
 impl RuntimeMetrics {
@@ -186,7 +258,41 @@ impl RuntimeMetrics {
             user_cpu_available: AtomicBool::new(true),
             context_switches: AtomicU64::new(0),
             last: Mutex::new(LastCalls::default()),
+            dirty_work: Mutex::new([DirtyWorkCounts::default(); 2]),
         }
+    }
+
+    /// Reserve the actual kind-tagged native queue seat before submission.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the count overflows.
+    pub fn admit_dirty_work(self: &Arc<Self>, kind: DirtyWorkKind) -> DirtyWorkScope {
+        let index = match kind {
+            DirtyWorkKind::Cpu => 0,
+            DirtyWorkKind::Io => 1,
+        };
+        let mut counts = self
+            .dirty_work
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        counts[index].queued = counts[index]
+            .queued
+            .checked_add(1)
+            .expect("dirty queue count overflow");
+        DirtyWorkScope {
+            metrics: Arc::clone(self),
+            index,
+            executing: false,
+        }
+    }
+
+    /// Read CPU and IO queue and execution counts from their sole VM owner.
+    pub fn dirty_work_snapshot(&self) -> [DirtyWorkCounts; 2] {
+        *self
+            .dirty_work
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Add reductions completed by interpreter/JIT, GC, or native scheduling.
@@ -445,6 +551,25 @@ mod tests {
         let other_vm = RuntimeMetrics::new();
         assert_eq!(other_vm.observe_runtime(Ok::<_, ()>, Ok).unwrap(), (0, 0));
         assert_eq!(other_vm.context_switches(), 0);
+
+        // Queue ownership is independent of CPU sampling and host pool jobs.
+        let queued_vm = Arc::new(RuntimeMetrics::new());
+        let isolated_vm = Arc::new(RuntimeMetrics::new());
+        let cpu = queued_vm.admit_dirty_work(super::DirtyWorkKind::Cpu);
+        assert_eq!(queued_vm.dirty_work_snapshot()[0].queued, 1);
+        assert_eq!(isolated_vm.dirty_work_snapshot()[0].queued, 0);
+        drop(cpu); // Submission refusal or cancellation before execution.
+        assert_eq!(queued_vm.dirty_work_snapshot()[0].queued, 0);
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut io = queued_vm.admit_dirty_work(super::DirtyWorkKind::Io);
+            io.start();
+            let snapshot = queued_vm.dirty_work_snapshot();
+            assert_eq!(snapshot[1].queued, 0);
+            assert_eq!(snapshot[1].executing, 1);
+            panic!("exercise dirty callback retirement");
+        }));
+        assert!(unwind.is_err());
+        assert_eq!(queued_vm.dirty_work_snapshot()[1].executing, 0);
 
         // Constructed scalar-clock evidence for ownership partitioning. This
         // is not a physical CPU or OTP timing oracle.

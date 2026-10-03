@@ -665,8 +665,14 @@ pub enum SelectedStatisticsQuery {
     Runtime,
     /// Actual scheduling context switches, followed by zero as OTP specifies.
     ContextSwitches,
-    /// Queued processes in the normal scheduler lanes, excluding executing work.
+    /// Queued normal and dirty CPU work, excluding executing work.
     RunQueue,
+    /// Normal and dirty CPU queue lengths, optionally including dirty IO.
+    RunQueueLengths { active: bool, all: bool },
+    /// Sum the selected queue families, optionally including executing calls.
+    TotalRunQueueLengths { active: bool, all: bool },
+    /// Scheduler wall-time observation, including dirty IO when requested.
+    SchedulerWallTime { all: bool },
     /// Existing normal-scheduler microstate counters.
     MicrostateAccounting,
     /// Completed collections and reclaimed process-heap words.

@@ -422,18 +422,40 @@ fn bif_statistics_selected<'call>(
             "runtime" => Query::Runtime,
             "context_switches" => Query::ContextSwitches,
             "microstate_accounting" => Query::MicrostateAccounting,
-            // These valid queries still require their selected owner joins.
-            "run_queue_lengths"
-            | "run_queue_lengths_all"
-            | "active_tasks"
-            | "active_tasks_all"
-            | "total_run_queue_lengths"
-            | "total_active_tasks"
-            | "run_queues"
-            | "scheduler_wall_time"
-            | "scheduler_wall_time_all" => {
-                return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
-            }
+            "run_queue_lengths" => Query::RunQueueLengths {
+                active: false,
+                all: false,
+            },
+            "run_queue_lengths_all" => Query::RunQueueLengths {
+                active: false,
+                all: true,
+            },
+            "active_tasks" => Query::RunQueueLengths {
+                active: true,
+                all: false,
+            },
+            "active_tasks_all" => Query::RunQueueLengths {
+                active: true,
+                all: true,
+            },
+            "total_run_queue_lengths" => Query::TotalRunQueueLengths {
+                active: false,
+                all: false,
+            },
+            "total_run_queue_lengths_all" => Query::TotalRunQueueLengths {
+                active: false,
+                all: true,
+            },
+            "total_active_tasks" => Query::TotalRunQueueLengths {
+                active: true,
+                all: false,
+            },
+            "total_active_tasks_all" => Query::TotalRunQueueLengths {
+                active: true,
+                all: true,
+            },
+            "scheduler_wall_time" => Query::SchedulerWallTime { all: false },
+            "scheduler_wall_time_all" => Query::SchedulerWallTime { all: true },
             _ => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
         },
         Ok(Ok(None)) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),

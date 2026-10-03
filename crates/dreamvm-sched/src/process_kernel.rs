@@ -33900,13 +33900,44 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 as i64
                 - i64::from(task.interp.fcalls))
             .max(0) as u64;
-        let queued = if matches!(query, Query::RunQueue) {
+        let queued = if matches!(
+            query,
+            Query::RunQueue
+                | Query::RunQueueLengths { .. }
+                | Query::TotalRunQueueLengths { .. }
+        ) {
             let snapshot = vm.run_queue_snapshot().ok_or(Failure::Dispatch)?;
-            Some(
-                snapshot
-                    .iter()
-                    .fold(0_u64, |total, (length, _)| total.saturating_add(*length)),
-            )
+            let active = matches!(
+                query,
+                Query::RunQueueLengths { active: true, .. }
+                    | Query::TotalRunQueueLengths { active: true, .. }
+            );
+            let include_io = matches!(
+                query,
+                Query::RunQueueLengths { all: true, .. }
+                    | Query::TotalRunQueueLengths { all: true, .. }
+            );
+            let dirty = vm.runtime_metrics.dirty_work_snapshot();
+            let mut lengths = Vec::new();
+            lengths
+                .try_reserve_exact(snapshot.len().saturating_add(2))
+                .map_err(|_| Failure::HolderAllocation)?;
+            for (length, executing) in snapshot {
+                lengths.push(length.saturating_add(u64::from(active && executing)));
+            }
+            let dirty_len = |count: dreamvm_resources::runtime_metrics::DirtyWorkCounts| {
+                count
+                    .queued
+                    .saturating_add(if active { count.executing } else { 0 })
+            };
+            lengths.push(dirty_len(dirty[0]));
+            if include_io {
+                lengths.push(dirty_len(dirty[1]));
+            }
+            task.interp.charge_resident_yielding_reductions(
+                u32::try_from(lengths.len()).unwrap_or(u32::MAX),
+            );
+            Some(lengths)
         } else {
             None
         };
@@ -33933,7 +33964,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             || dreamvm_resources::runtime_metrics::UserCpuScope::charge_current_prefix(
                 &vm.runtime_metrics,
             );
-        if !runtime_available {
+        let wall_time_available = !matches!(query, Query::SchedulerWallTime { .. })
+            || !dreamvm_bif_erlang::scheduler_wall_time::is_enabled_on(vm);
+        if !runtime_available || !wall_time_available {
             // Unsupported host thread accounting is an explicit capability
             // refusal, not a fabricated zero or another kind of clock.
             let plan = PreparedTermBuildPlan::build(0, |builder, _| {
@@ -33985,9 +34018,34 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let zero = builder.small(0)?;
                         builder.tuple(&[count, zero])?
                     }
-                    Query::RunQueue => builder.unsigned_integer(
-                        queued.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                    )?,
+                    Query::RunQueue | Query::TotalRunQueueLengths { .. } => {
+                        let total = queued
+                            .as_ref()
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                            .iter()
+                            .fold(0_u64, |sum, value| sum.saturating_add(*value));
+                        builder.unsigned_integer(total)?
+                    }
+                    Query::RunQueueLengths { .. } => {
+                        let lengths = queued
+                            .as_ref()
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        let mut fields = Vec::new();
+                        fields
+                            .try_reserve_exact(lengths.len())
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                        for length in lengths {
+                            fields.push(builder.unsigned_integer(*length)?);
+                        }
+                        let mut list = builder.nil()?;
+                        for field in fields.into_iter().rev() {
+                            list = builder.cons(field, list)?;
+                        }
+                        list
+                    }
+                    Query::SchedulerWallTime { .. } => {
+                        builder.atom(erly_symbols::Atom::known("undefined"))?
+                    }
                     Query::MicrostateAccounting => {
                         let records = microstates
                             .as_ref()
@@ -34077,6 +34135,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .runtime_metrics
                 .observe_runtime(|value| prepare(Some(value)), install),
             Query::RunQueue
+            | Query::RunQueueLengths { .. }
+            | Query::TotalRunQueueLengths { .. }
+            | Query::SchedulerWallTime { .. }
             | Query::ContextSwitches
             | Query::MicrostateAccounting
             | Query::GarbageCollection
@@ -38880,10 +38941,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     wake: Arc::clone(self.query_wake),
                 };
                 let (reply, receipt) = std::sync::mpsc::channel();
+                let kind = match invocation.selected.schedule {
+                    dreamvm_bif_traits::BifSchedule::DirtyCpu => {
+                        dreamvm_resources::runtime_metrics::DirtyWorkKind::Cpu
+                    }
+                    dreamvm_bif_traits::BifSchedule::DirtyIo => {
+                        dreamvm_resources::runtime_metrics::DirtyWorkKind::Io
+                    }
+                    dreamvm_bif_traits::BifSchedule::Normal => {
+                        unreachable!("normal callbacks stay on their owner")
+                    }
+                };
+                let mut dirty_work = self
+                    .vm_registries
+                    .expect("an active native call has its VM owner")
+                    .runtime_metrics
+                    .admit_dirty_work(kind);
                 let worker = dreamvm_resources::native_trap::submit_blocking_with(
                     dreamvm_resources::blocking_pool::current(),
                     dreamvm_resources::cancel::CancelToken::never(),
                     move |_cancel| {
+                        dirty_work.start();
                         let _caught_dispatch = dreamvm_resources::CaughtDispatch::new();
                         let outcome =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

@@ -2594,6 +2594,16 @@ and other off-slot work remain uncovered; this partial producer is not
 accepted as complete OTP accounting.
 Unsupported hosts raise `notsup` rather than substituting wall or system time.
 
+Selected queue statistics combine the actual normal-home queue observer with
+kind-tagged dirty CPU and IO native admissions. Normal entries precede the
+CPU queue; all-family queries also include IO. Active-task queries include
+currently executing work. Lists and totals follow
+`erl_bif_info.c::statistics_1` and `erl_process.c::erts_run_queues_len`.
+Scheduler wall-time statistics return `undefined` while disabled. Enabled
+queries raise `notsup`: the retained wall-time producer measures normal dispatch
+only and lacks exact active scheduler and dirty-thread spans. Its partial
+records are not exposed as complete statistics.
+
 The selected microstate reader settles live normal-home phase prefixes under
 its per-VM counter lock and emits canonical state maps, including pristine
 offline records. Each gathered record charges interpreter work. Actual phase
