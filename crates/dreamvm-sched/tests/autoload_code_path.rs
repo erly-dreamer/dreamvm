@@ -34,9 +34,9 @@ use dreamvm_bif_erlang::BifTable;
 
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
 
-use dreamvm_bif_traits::{BifCostModel, BifRegistration, NativeOutcome};
-
-use dreamvm_error::BifVisibility;
+use dreamvm_bif_traits::{
+    BifCostMetadata, BifCostModel, BifRegistration, BifVisibility, NativeOutcome,
+};
 
 use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_process::SpawnOpts;
@@ -316,7 +316,7 @@ fn fixture_bif_table() -> BifTable {
         arity: 2,
         cost_model: BifCostModel::Constant(1),
         func: record_external_comparator,
-        cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+        cost_metadata: BifCostMetadata::legacy(),
         capability: None,
         visibility: BifVisibility::Public,
         native_impl: env!("CARGO_PKG_NAME"),
@@ -346,7 +346,7 @@ fn fixture_bif_table() -> BifTable {
                 arity,
                 cost_model: BifCostModel::Constant(1),
                 func,
-                cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+                cost_metadata: BifCostMetadata::legacy(),
                 capability: None,
                 visibility: BifVisibility::Public,
                 native_impl: env!("CARGO_PKG_NAME"),
@@ -469,16 +469,7 @@ fn drive_observing_waits(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Dr
                      drained={drained_waits}, resident_action_waits={}, \
                      entry_status={entry_status}, last={last_result}, \
                      last_productive={last_productive}",
-                    {
-                        #[cfg(feature = "term-heap-kernel-migration")]
-                        {
-                            resident_action_waits
-                        }
-                        #[cfg(not(feature = "term-heap-kernel-migration"))]
-                        {
-                            0
-                        }
-                    }
+                    resident_action_waits
                 )),
                 waiting_slots,
             };
@@ -556,7 +547,6 @@ fn drive_observing_waits(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Dr
 fn expect_int(outcome: Outcome, want: i64, what: &str) {
     match outcome {
         Outcome::Exited(v) => {
-            #[cfg(feature = "term-heap-kernel-migration")]
             assert_eq!(
                 v.as_portable_small(),
                 Some(want),
@@ -573,7 +563,6 @@ fn expect_int(outcome: Outcome, want: i64, what: &str) {
 fn expect_atom(outcome: Outcome, want: &str, what: &str) {
     match outcome {
         Outcome::Exited(value) => {
-            #[cfg(feature = "term-heap-kernel-migration")]
             assert_eq!(
                 value.as_portable_atom().map(|atom| atom.as_str()),
                 Some(want),
@@ -697,7 +686,6 @@ fn assert_apply3_entry_route(
 /// a non-tail call (a return frame is pushed). 21 -> 43.
 #[test]
 fn call_ext_resolves_unloaded_callee() {
-    #[cfg(feature = "term-heap-kernel-migration")]
     assert!(
         tokio::runtime::Handle::try_current().is_err(),
         "the selected autoload and normal-exit path is exercised without Tokio"
@@ -1022,11 +1010,6 @@ fn apply_2_loaded_missing_export_uses_current_target_handler_in_both_positions()
             .expect("apply/2 target is current before dispatch");
         let observed = drive_observing_waits(&mut sched, &entry);
         expect_int(observed.outcome, expected, "apply/2 current target handler");
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        assert_eq!(
-            observed.waiting_slots, 0,
-            "a current missing export must not enter autoload"
-        );
         let current_after = sched
             .code_server()
             .acquire_current_for_dispatch(&target)
@@ -1387,13 +1370,14 @@ fn apply_2_loaded_missing_export_prefers_the_custom_process_handler() {
         .expect("custom-handler apply/2 caller is current");
     assert_apply2_route(&caller_owner, false, "custom-handler invoke/2");
     drop(caller_owner);
-    let observed = drive_observing_waits(&mut sched, &entry);
-    expect_int(observed.outcome, 82, "apply/2 custom handler precedence");
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    assert_eq!(
-        observed.waiting_slots, 0,
-        "a current target under a custom handler must not enter autoload"
+    let (observed, dispatches) = capture_dispatches(|| drive_observing_waits(&mut sched, &entry));
+    assert!(
+        !dispatches
+            .iter()
+            .any(|dispatch| dispatch.outcome.as_deref() == Some("autoload")),
+        "the current custom handler must not enter stock autoload: {dispatches:?}"
     );
+    expect_int(observed.outcome, 82, "apply/2 custom handler precedence");
     if let Some(otp) = run_pinned_otp_integer(
         &dir,
         "code:ensure_loaded(d1b_apply2_custom_caller), \
@@ -1473,16 +1457,17 @@ fn apply_2_tail_custom_missing_is_exact_undef_without_helper_frame() {
         .expect("tail apply/2 caller is current");
     assert_apply2_route(&caller_owner, true, "custom-missing invoke/2");
     drop(caller_owner);
-    let observed = drive_observing_waits(&mut sched, &entry);
+    let (observed, dispatches) = capture_dispatches(|| drive_observing_waits(&mut sched, &entry));
+    assert!(
+        !dispatches
+            .iter()
+            .any(|dispatch| dispatch.outcome.as_deref() == Some("autoload")),
+        "the current custom handler must not enter stock autoload: {dispatches:?}"
+    );
     expect_int(
         observed.outcome,
         89,
         "tail apply/2 custom-missing exact undef",
-    );
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    assert_eq!(
-        observed.waiting_slots, 0,
-        "custom-missing apply/2 must not enter stock autoload"
     );
     if let Some(otp) = run_pinned_otp_integer(
         &dir,
@@ -1590,7 +1575,6 @@ fn custom_error_handler_wins_before_target_autoload() {
         !sched.code_server().is_loaded(&target),
         "a custom handler must prevent the stock handler from loading the target"
     );
-    #[cfg(feature = "term-heap-kernel-migration")]
     assert!(
         !dispatches.iter().any(|dispatch| {
             dispatch.module.as_deref() == Some("d1b_handler_target")
@@ -1681,7 +1665,6 @@ fn missing_custom_error_handler_export_is_exact_undef_without_autoload() {
         sched.code_server().is_loaded(&target),
         "a missing custom callback must retain the same loaded target"
     );
-    #[cfg(feature = "term-heap-kernel-migration")]
     assert!(
         !dispatches.iter().any(|dispatch| {
             dispatch.module.as_deref() == Some("d1b_handler_target")
@@ -1724,15 +1707,6 @@ fn external_fun_comparator_autoload_parks_then_resumes_once() {
     );
     let comparator = erly_symbols::Atom::from_utf8(b"d1b_external_order").unwrap();
     let (mut sched, entry) = setup(&dir, "d1b_external_sort", 0);
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    assert!(
-        sched
-            .test_with_resident_mut_preserving_membership(&entry, |process| {
-                process.flags.trace_flags |= dreamvm_trace::flags::TRACE_CALLS;
-            })
-            .is_some(),
-        "the trace-enabled comparator caller remains resident"
-    );
     assert!(
         !sched.code_server().is_loaded(&comparator),
         "external comparator must begin unloaded"
@@ -1905,11 +1879,6 @@ fn loaded_external_comparator_missing_export_raises_undef_without_reloading() {
             "the loaded missing export must not signal another auto-load"
         );
     }
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    assert_eq!(
-        observed.waiting_slots, 0,
-        "a current owner with a missing export must not enter autoload"
-    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2043,7 +2012,6 @@ fn external_fun_tail_custom_missing_is_exact_undef_without_raise_site() {
     let (outcome, dispatches) = capture_dispatches(|| drive(&mut sched, &entry));
 
     expect_int(outcome, 131, "tail custom-missing exact target undef");
-    #[cfg(feature = "term-heap-kernel-migration")]
     assert!(
         !dispatches.iter().any(|dispatch| {
             dispatch.module.as_deref() == Some("d1b_tail_missing_target")
@@ -2104,7 +2072,6 @@ fn external_fun_tail_miss_preserves_module_handler_tail_position() {
 
     let handler = activate_disk_module(&mut sched, &dir, "d1b_tail_module_handler");
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     assert!(
         handler.module().instructions.iter().any(|instruction| {
             matches!(
