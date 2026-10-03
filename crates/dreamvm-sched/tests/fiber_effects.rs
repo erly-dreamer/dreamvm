@@ -20,7 +20,7 @@ use dreamvm_fiber::{
 };
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_messaging::{Delivery, Dest, KernelMask, ProcessEffectError, Request, Sig, classify};
-use dreamvm_nif::{Decode, Encode, OwnedTerm};
+use dreamvm_nif::{Decode, Encode};
 use dreamvm_process::{
     DistMonitorTarget, DistSendTarget, ExitReason, FiberPark, PendingDistMonitor,
     PendingOwnedDistSend, ProcessStatus, SpawnOpts,
@@ -443,14 +443,18 @@ fn fiber_eval_preserves_a_raised_beam_exception() {
             Duration::from_secs(5),
         );
         match outcome {
-            Err(FiberEvalError::Raised(exception)) => {
-                assert_eq!(exception.class, dreamvm_nif::ExceptionClass::Error);
+            Err(FiberEvalError::Raised {
+                class,
+                reason,
+                stacktrace,
+            }) => {
+                assert_eq!(class, dreamvm_nif::ExceptionClass::Error);
                 assert_eq!(
-                    dreamvm_etf::owned_to_etf(exception.reason).expect("project raised reason"),
+                    dreamvm_etf::owned_to_etf(reason).expect("project raised reason"),
                     erly_etf::Term::Atom(erly_symbols::Atom::known("byebye")),
                 );
-                let stack = dreamvm_etf::owned_to_etf(exception.stacktrace)
-                    .expect("project raised stacktrace");
+                let stack =
+                    dreamvm_etf::owned_to_etf(stacktrace).expect("project raised stacktrace");
                 assert!(matches!(&stack, erly_etf::Term::List { elements, tail }
                     if !elements.is_empty() && matches!(tail.as_ref(), erly_etf::Term::Nil)));
             }
@@ -608,7 +612,10 @@ fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
         .into_unscoped_node_reply_source(Pong { seq: 7 })
         .unwrap_or_else(|_| panic!("the selected envelope produces an unbound reply"));
     assert_eq!(
-        target.as_pid().map(DreamPid::to_erly),
+        match &target {
+            dreamvm_messaging::runtime::ReplyTarget::Pid(pid) => Some(pid.to_erly()),
+            _ => None,
+        },
         Some(client.to_erly()),
         "the envelope From carries the fiber's own pid (the poller's self)"
     );
@@ -715,7 +722,10 @@ fn fiber_call_routes_to_a_registered_server_on_a_sibling_scheduler() {
         .into_unscoped_node_reply_source(Pong { seq: 11 })
         .unwrap_or_else(|_| panic!("the selected server reply is unscoped"));
     assert_eq!(
-        target.as_pid().map(DreamPid::to_erly),
+        match &target {
+            dreamvm_messaging::runtime::ReplyTarget::Pid(pid) => Some(pid.to_erly()),
+            _ => None,
+        },
         Some(fiber.to_erly())
     );
     scheds[SERVER_SCHED]
@@ -932,7 +942,10 @@ fn fiber_global_call_runs_the_real_resolver_then_monitored_gen_call() {
         .into_unscoped_node_reply_source(Pong { seq: 19 })
         .unwrap_or_else(|_| panic!("the selected server reply is unscoped"));
     assert_eq!(
-        target.as_pid().map(DreamPid::to_erly),
+        match &target {
+            dreamvm_messaging::runtime::ReplyTarget::Pid(pid) => Some(pid.to_erly()),
+            _ => None,
+        },
         Some(fiber.to_erly())
     );
     sched
@@ -1654,17 +1667,17 @@ fn fiber_remote_send_uses_the_distribution_queue() {
         }
     };
     assert_eq!(pending.len(), 1, "one remote send must be queued");
-    assert_eq!(pending[0].from, local_pid(&sched, &fiber_pid));
-    assert!(
-        matches!(&pending[0].target,
-            DistSendTarget::Pid { pid, priority: false } if pid == &remote),
-        "the distribution target must preserve the remote pid"
-    );
-    let (_, _, payload) = pending
+    let (target, from, payload) = pending
         .into_iter()
         .next()
         .expect("the exact send")
         .into_parts();
+    assert_eq!(from, local_pid(&sched, &fiber_pid));
+    assert!(
+        matches!(&target,
+            DistSendTarget::Pid { pid, priority: false } if pid == &remote),
+        "the distribution target must preserve the remote pid"
+    );
     let (message, token) = payload.into_owned_parts();
     assert!(
         token.is_none(),
@@ -1710,18 +1723,18 @@ fn fiber_remote_registered_send_uses_the_distribution_queue() {
         1,
         "one registered remote send must be queued"
     );
-    assert_eq!(pending[0].from, local_pid(&sched, &fiber_pid));
-    assert!(
-        matches!(&pending[0].target,
-            DistSendTarget::RegName { name, node, priority: false }
-                if name.atom() == &service && node.atom().as_str() == remote_node.as_str()),
-        "the distribution target must preserve the registered name and node"
-    );
-    let (_, _, payload) = pending
+    let (target, from, payload) = pending
         .into_iter()
         .next()
         .expect("the exact send")
         .into_parts();
+    assert_eq!(from, local_pid(&sched, &fiber_pid));
+    assert!(
+        matches!(&target,
+            DistSendTarget::RegName { name, node, priority: false }
+                if name.atom() == &service && node.atom().as_str() == remote_node.as_str()),
+        "the distribution target must preserve the registered name and node"
+    );
     let (message, token) = payload.into_owned_parts();
     assert!(
         token.is_none(),
@@ -1772,7 +1785,7 @@ fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
     );
 
     assert!(matches!(
-        &send.target,
+        send.target(),
         DistSendTarget::RegName { name, node, priority: false }
             if name.atom() == &service && node.atom().as_str() == remote_node.as_str()
     ));
@@ -1972,12 +1985,19 @@ fn fiber_remote_call_uses_distribution_monitor_and_send_queues() {
         1,
         "one distributed request send must be queued"
     );
-    assert_eq!(sends[0].from, local_pid(&sched, &fiber_pid));
+    let (target, from, request_payload) = sends
+        .into_iter()
+        .next()
+        .expect("exact request")
+        .into_parts();
+    assert_eq!(from, local_pid(&sched, &fiber_pid));
     assert!(
-        matches!(&sends[0].target,
+        matches!(&target,
             DistSendTarget::Pid { pid, priority: false } if pid == &remote),
         "the request must target the monitored remote pid"
     );
+
+    drop(request_payload);
 
     inject_remote_pong(&mut sched, &fiber_pid, &monitors[0].ref_, 7);
 
@@ -2412,7 +2432,7 @@ fn answer_envelope<T: Encode + Send + 'static>(
     let (target, source) = from
         .into_unscoped_node_reply_source(reply)
         .unwrap_or_else(|_| panic!("the selected scattered reply is unscoped"));
-    assert_eq!(target.as_pid(), Some(client));
+    assert!(matches!(&target, dreamvm_messaging::runtime::ReplyTarget::Pid(pid) if pid == client));
     sched
         .host_op_sender()
         .send_selected_reply_source(server.clone(), target, source)
@@ -2797,7 +2817,7 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
     let (target, source) = from
         .into_unscoped_node_reply_source((sub_ref.clone(), vec![member.clone()]))
         .unwrap_or_else(|_| panic!("the selected subscribe reply is unscoped"));
-    assert_eq!(target.as_pid(), Some(&fiber));
+    assert!(matches!(&target, dreamvm_messaging::runtime::ReplyTarget::Pid(pid) if pid == &fiber));
     sched
         .host_op_sender()
         .send_selected_reply_source(scope.clone(), target, source)
