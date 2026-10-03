@@ -8320,7 +8320,7 @@ mod tests {
             erly_etf::Term::Integer(41),
         ]);
         let entry = scheduler
-            .prepare_selected_direct_entry(function, &[argument.clone()])
+            .prepare_selected_direct_entry(function, std::slice::from_ref(&argument))
             .expect("portable argument preparation succeeds");
         let pid = scheduler
             .try_spawn(module, entry, SpawnOpts::default())

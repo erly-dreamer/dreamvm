@@ -54,13 +54,13 @@ async fn read_child_output(
                     Err(failure) => panic!("child output detach failed: {failure:?}"),
                 };
                 let message = dreamvm_etf::owned_to_etf(message).expect("project child output");
-                if let dreamvm_etf::Term::Tuple(fields) = &message
+                if let erly_etf::Term::Tuple(fields) = &message
                     && fields.len() == 2
-                    && fields[0] == dreamvm_etf::Term::Port(port.to_erly())
-                    && let dreamvm_etf::Term::Tuple(payload) = &fields[1]
+                    && fields[0] == erly_etf::Term::Port(port.to_erly())
+                    && let erly_etf::Term::Tuple(payload) = &fields[1]
                     && payload.len() == 2
-                    && payload[0] == dreamvm_etf::Term::Atom(erly_symbols::Atom::known("data"))
-                    && let dreamvm_etf::Term::Binary(bytes) = &payload[1]
+                    && payload[0] == erly_etf::Term::Atom(erly_symbols::Atom::known("data"))
+                    && let erly_etf::Term::Binary(bytes) = &payload[1]
                 {
                     return bytes.clone();
                 }

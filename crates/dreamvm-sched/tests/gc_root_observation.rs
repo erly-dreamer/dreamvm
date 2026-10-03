@@ -119,8 +119,8 @@ fn explicit_running_process_gc_records_exact_x_y_and_other_slots() {
             && exited == pid
         {
             assert!(
-                matches!(dreamvm_etf::owned_to_etf(value).expect("project returned list"),
-                dreamvm_etf::Term::List { elements, tail } if elements == vec![dreamvm_etf::Term::SmallInteger(42)] && matches!(*tail, dreamvm_etf::Term::Nil))
+                matches!(&dreamvm_etf::owned_to_etf(value).expect("project returned list"),
+                erly_etf::Term::List { elements, tail } if elements == &vec![erly_etf::Term::SmallInteger(42)] && matches!(tail.as_ref(), erly_etf::Term::Nil))
             );
             break;
         }

@@ -86,7 +86,7 @@ fn fixture_bif_table() -> BifTable {
     table
 }
 
-fn function_body<'module>(module: &'module DreamModule) -> &'module [Instruction] {
+fn function_body(module: &DreamModule) -> &[Instruction] {
     let name = Atom::known("common_suffix_tail");
     let start = module
         .resolve_function(&name, 1)

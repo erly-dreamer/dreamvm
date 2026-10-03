@@ -3250,7 +3250,7 @@ mod tests {
     fn rustler_nif_reply_drop_rejects_exactly_once() {
         let (reply, result) = std::sync::mpsc::channel();
         drop(PendingRustlerNifReply(Some(reply)));
-        assert_eq!(result.recv().expect("drop completion"), false);
+        assert!(!result.recv().expect("drop completion"));
         assert!(result.recv().is_err());
     }
 
@@ -3260,7 +3260,7 @@ mod tests {
         let mut pending = PendingRustlerNifReply(Some(reply));
         pending.complete(true);
         drop(pending);
-        assert_eq!(result.recv().expect("terminal completion"), true);
+        assert!(result.recv().expect("terminal completion"));
         assert!(result.recv().is_err());
     }
 
