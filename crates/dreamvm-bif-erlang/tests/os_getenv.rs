@@ -68,7 +68,14 @@ fn call_os(
         bifs,
         Arc::clone(&vm.environment),
     );
-    for name in ["otp/erlang", "otp/erts_internal", "otp/lists", "otp/os"] {
+    let otp =
+        dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP command code path");
+    otp.require_canonical_beam()
+        .expect("command dependencies match pinned OTP");
+    for path in otp.ebin_dirs().expect("actual OTP code paths") {
+        scheduler.code_path_mut().add_pathz(path);
+    }
+    for name in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("parse actual command dependency");
         let portable =
