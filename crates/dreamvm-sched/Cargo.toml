@@ -185,9 +185,17 @@ toml = { workspace = true }
 zip = { workspace = true }
 proptest = { workspace = true }
 trybuild = { workspace = true }
-# R3 drive-pass diagnostic bench (benches/drive_pass.rs).
 criterion = { workspace = true }
 
+[[test]]
+name = "cross_sched_process_info_resume"
+required-features = ["test-observability"]
+
+[[test]]
+name = "dreamvm_native_get_state_mailbox_oracle"
+required-features = ["test-observability"]
+
+# R3 drive-pass diagnostic bench (benches/drive_pass.rs).
 [[bench]]
 name = "drive_pass"
 required-features = ["test-observability"]

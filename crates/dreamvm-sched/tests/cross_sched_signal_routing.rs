@@ -30,7 +30,7 @@
 //! Two real `Scheduler`s built by `SchedulerSet::build_with_home_of`
 //! over one shared `Environment`, with an explicit placement resolver that pins
 //! P to scheduler 0 and Q to scheduler 1. Fixed residency keeps both on those
-//! owners. The signal-producing primitive (`do_exit_2` / `exit_process`) runs
+//! owners. Real BEAM exit/send producers and canonical owner termination run
 //! under scheduler 0's exact resident authority; the cross-scheduler arm enqueues onto
 //! scheduler 1's inbox; scheduler 1's `run_one` drains it and applies it under
 //! its own Store authority. Every step is explicit and has no thread races.
@@ -44,10 +44,12 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
 use dreamvm_process::{ExitReason, OutgoingMonitorTarget, ProcessStatus, Signal, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term, VmIdentityDomain};
+use dreamvm_term::{
+    OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Pid as DreamPid, VmIdentityDomain,
+};
+use erly_etf::Term;
 use erly_symbols::Atom;
 
 const SCHED_P: usize = 0;
@@ -58,67 +60,45 @@ fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> (u32, u32) {
         .expect("placement only tracks pids owned by this VM")
 }
 
-/// A module whose single 0-arity function parks forever in `receive`, leaving a
-/// live resident with a mailbox and signal queue that never self-consumes.
-fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
-    let module_atom: erly_symbols::Atom =
-        format!("xsig_recv_{suffix}").parse().expect("module atom");
-    let function_atom: erly_symbols::Atom = "loop".parse().expect("function atom");
-    let atom_image =
-        dreamvm_ir::PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
-            .expect("portable atom image");
-    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
-    let func_locus = atom_image.locus_of(&function_atom).expect("function locus");
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::LoopRec {
-            fail: Label(2),
-            dst: Register::X(0),
-        },
-        Instruction::Wait { start: Label(2) },
-        Instruction::Label { n: 2 },
-        Instruction::Wait { start: Label(1) },
-    ];
-    let mut label_offsets = LabelOffsets::new();
-    for (i, instr) in instructions.iter().enumerate() {
-        if let Instruction::Label { n } = instr {
-            label_offsets.insert(Label(*n), i);
-        }
+fn fixture_module(
+    sched: &mut Scheduler,
+    name: &str,
+) -> Arc<dreamvm_code_server::ActivatedExecutionModule> {
+    let atom = sched.atom_table().intern(name).unwrap();
+    if let Some(module) = sched.acquire_current_dispatch_module(&atom) {
+        return module;
     }
-    let module = DreamModule::with_defaults(
-        atom_image,
-        mod_name,
-        vec![FunctionIr {
-            name: func_locus,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-    (module, atoms.intern("loop").expect("entry atom"))
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
+    let module = dreamvm_ir::lower(&repr, sched.arc_environment().bifs.bif_table.as_ref()).unwrap();
+    sched.activate_portable_module(Arc::new(module)).unwrap()
 }
 
-/// Spawn a parked receiver on `sched` and drive until it parks (Waiting).
-fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> DreamPid {
-    let (module, func) = recv_loop_module(sched.atom_table(), suffix);
-    let module = sched
-        .activate_portable_module(std::sync::Arc::new(module))
-        .expect("activate parked receiver module");
+/// The real receiver matches only stop, leaving routed test messages queued.
+fn spawn_parked_receiver(sched: &mut Scheduler, _suffix: &str) -> DreamPid {
+    let module = fixture_module(sched, "waiting_suspend");
+    let function = sched.atom_table().intern("watched").unwrap();
     let pid = sched.spawn_activated_module(
         module,
         EntryPoint {
-            function: func,
+            function,
             args: vec![],
         },
         SpawnOpts::default(),
     );
     for _ in 0..16 {
-        if let RunResult::Drained = sched.run_one() {
-            break;
+        if matches!(sched.run_one(), RunResult::Waiting(ref waiting) if waiting == &pid) {
+            return pid;
         }
     }
-    pid
+    panic!("real receiver did not park within the original bound");
+}
+
+/// Invoke the committed selected producer on this scheduler's owner.
+fn start_call(sched: &mut Scheduler, fixture: &str, function: &str, args: &[Term]) -> DreamPid {
+    let module = fixture_module(sched, fixture);
+    let function = sched.atom_table().intern(function).unwrap();
+    let entry = sched.prepare_selected_direct_entry(function, args).unwrap();
+    sched.spawn_activated_module(module, entry, SpawnOpts::default())
 }
 
 /// Build a two-scheduler set with P fixed on scheduler 0 and Q fixed on
@@ -128,7 +108,10 @@ fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
     let placement: Arc<Mutex<HashMap<(u32, u32), usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
 
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let primary = Scheduler::new(AtomTable::default(), bifs);
     let resolver_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
@@ -163,36 +146,61 @@ fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
     (scheds, p, q)
 }
 
-fn atom(s: &str) -> AtomIndex {
-    AtomIndex::pack(Atom::from_utf8(s.as_bytes()).expect("ascii atom"), 0, 0)
+fn atom(s: &str) -> Term {
+    Term::Atom(Atom::from_utf8(s.as_bytes()).unwrap())
 }
 
-/// Whether `msg` is a `{'EXIT', From, _Reason}` tuple (the trap_exit message
-/// form an EXIT signal is converted to).
-fn is_exit_msg_from(msg: &Term, from: &DreamPid) -> bool {
-    let ReprView::Tuple(t) = msg.view() else {
-        return false;
-    };
-    if t.len() != 3 {
-        return false;
+#[derive(Default)]
+struct PidVisitor(Vec<DreamPid>);
+impl OwnedTermVisitor for PidVisitor {
+    type Error = core::convert::Infallible;
+    fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
+        if let OwnedTermVisitEvent::Pid(pid) = event {
+            self.0.push(pid);
+        }
+        Ok(())
     }
-    let is_exit_tag = matches!(t.first().map(|e| e.view()), Some(ReprView::Atom(a)) if a.atom().as_str() == "EXIT");
-    let is_from = matches!(t.get(1).map(|e| e.view()), Some(ReprView::Pid(p)) if p == from);
-    is_exit_tag && is_from
 }
 
-/// Whether `msg` is a `{'DOWN', _Ref, process, Pid, _Reason}` tuple (the monitor
-/// DOWN message form).
-fn is_down_msg_for(msg: &Term, watched: &DreamPid) -> bool {
-    let ReprView::Tuple(t) = msg.view() else {
+fn is_signal_message(
+    msg: &OwnedTerm,
+    tag: &str,
+    subject: &DreamPid,
+    reference: Option<&erly_symbols::Ref>,
+) -> bool {
+    let mut visitor = PidVisitor::default();
+    msg.clone()
+        .visit_consuming(&mut visitor)
+        .unwrap_or_else(|_| panic!("qualified signal PID"));
+    let value = dreamvm_etf::owned_to_etf(msg.clone()).unwrap();
+    let Term::Tuple(fields) = &value else {
         return false;
     };
-    if t.len() != 5 {
-        return false;
+    let shape = if tag == "EXIT" {
+        fields.len() == 3 && fields[1] == Term::Pid(subject.to_erly()) && fields[2] == atom("boom")
+    } else {
+        fields.len() == 5
+            && fields[2] == atom("process")
+            && fields[3] == Term::Pid(subject.to_erly())
+            && fields[4] == atom("boom")
+            && reference.is_some_and(|reference| fields[1] == Term::Reference(reference.clone()))
+    };
+    shape && fields[0] == atom(tag) && visitor.0.first() == Some(subject)
+}
+
+fn messages(sched: &mut Scheduler, pid: &DreamPid) -> Vec<OwnedTerm> {
+    let mut messages = Vec::new();
+    for _ in 0..8 {
+        match sched.test_take_mailbox_message(pid) {
+            Ok(Some(message)) => messages.push(message),
+            Ok(None) => return messages,
+            Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            )) => {}
+            Err(error) => panic!("selected mailbox projection failed: {error:?}"),
+        }
     }
-    let is_down_tag = matches!(t.first().map(|e| e.view()), Some(ReprView::Atom(a)) if a.atom().as_str() == "DOWN");
-    let is_watched = matches!(t.get(3).map(|e| e.view()), Some(ReprView::Pid(p)) if p == watched);
-    is_down_tag && is_watched
+    panic!("signal mailbox projection exceeded the original settle bound");
 }
 
 /// Drive a scheduler a few slots so a freshly-enqueued cross-sched inbox signal
@@ -215,21 +223,25 @@ fn settle(sched: &mut Scheduler) {
 fn exit_2_kill_reaches_sibling_scheduler_target() {
     let (mut scheds, p, q) = two_scheds_with_pinned_pair();
 
-    // Run the exit/2 primitive through scheduler 0's resident callback. Q is
-    // sibling-owned and absent from scheduler 0's Store.
-    let mut signal_wakeups: Vec<DreamPid> = Vec::new();
-    let p_pid = p.clone();
-    scheds[SCHED_P].test_with_resident_ops(|resident_ops| {
-        dreamvm_bif_erlang::do_exit_2(
-            &p_pid,
-            &q,
-            Term::atom_indexed(atom("kill")),
-            false,
-            resident_ops,
-            &mut signal_wakeups,
-        )
-        .expect("exit/2 returns true");
-    });
+    let producer = start_call(
+        &mut scheds[SCHED_P],
+        "signal_drain_sites",
+        "exit_port",
+        &[Term::Pid(q.to_erly()), atom("kill")],
+    );
+    let mut returned = false;
+    for _ in 0..8 {
+        if let RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, value) =
+            scheds[SCHED_P].run_one()
+            && pid == producer
+        {
+            assert_eq!(dreamvm_etf::owned_to_etf(value).unwrap(), atom("true"));
+            returned = true;
+            break;
+        }
+    }
+    assert!(returned, "real exit/2 producer must return true");
+    let _ = p;
 
     // The cross-sched arm must have routed onto scheduler 1's inbox (NOT a bare
     // owner-local miss that silently dropped the signal).
@@ -285,34 +297,22 @@ fn link_exit_cascade_reaches_sibling_scheduler_partner() {
         .expect("Q on sched 1");
 
     // Q crashes. The cascade runs under scheduler 1's Store authority.
-    scheds[SCHED_Q].terminate_process(&q, ExitReason::Abnormal(Term::atom_indexed(atom("boom"))));
+    scheds[SCHED_Q].terminate_process(
+        &q,
+        ExitReason::Abnormal(OwnedTerm::portable_atom(Atom::known("boom"))),
+    );
 
     // The link-exit must have routed onto scheduler 0's inbox; drain + apply it.
     settle(&mut scheds[SCHED_P]);
 
-    // P (trapping) must observe the EXIT from Q: either as a still-queued
-    // `Signal::Exit` (not yet drained) or, once P ran its slot and converted the
-    // trapped exit, as a `{'EXIT', Q, boom}` mailbox message. Accept both so the
-    // test asserts the observable outcome regardless of how many slots P ran.
-    let (signal_present, exit_msg_present) = scheds[SCHED_P]
-        .test_with_resident(&p, |p_proc| {
-            (
-                p_proc.inbox.signal_iter().any(|s| {
-                    matches!(
-                        s,
-                        Signal::Exit { from, link_exit, .. }
-                            if from == &q && *link_exit
-                    )
-                }),
-                p_proc.inbox.message_iter().any(|m| is_exit_msg_from(m, &q)),
-            )
-        })
-        .expect("P still alive");
+    // P must observe the fully settled trap-exit message with Q's qualified
+    // identity and exact reason, rather than treating queued work as delivery.
+    let delivered = messages(&mut scheds[SCHED_P], &p);
     assert!(
-        signal_present || exit_msg_present,
-        "a crashing linked process on a sibling scheduler must propagate its \
-         {{'EXIT', Q, Reason}} to the trapping partner; the cross-scheduler \
-         link-exit cascade dropped it (signal_queue + mailbox both empty of it)"
+        delivered
+            .iter()
+            .any(|message| is_signal_message(message, "EXIT", &q, None)),
+        "sibling link exit must deliver exact current-VM Q and boom: {delivered:?}"
     );
 }
 
@@ -355,34 +355,23 @@ fn monitor_down_cascade_reaches_sibling_scheduler_watcher() {
         .expect("Q on sched 1");
 
     // Q exits. The monitor-DOWN cascade runs under scheduler 1's Store authority.
-    scheds[SCHED_Q].terminate_process(&q, ExitReason::Abnormal(Term::atom_indexed(atom("boom"))));
+    scheds[SCHED_Q].terminate_process(
+        &q,
+        ExitReason::Abnormal(OwnedTerm::portable_atom(Atom::known("boom"))),
+    );
 
     // The DOWN must have routed onto scheduler 0's inbox; drain + apply it.
     settle(&mut scheds[SCHED_P]);
 
-    let (signal_present, down_msg_present) = scheds[SCHED_P]
-        .test_with_resident(&p, |p_proc| {
-            (
-                p_proc.inbox.signal_iter().any(|s| {
-                    matches!(
-                        s,
-                        Signal::Down {
-                            ref_id,
-                            object: dreamvm_process::MonitorObject::Pid(pid),
-                            ..
-                        }
-                            if ref_id == &mref && pid == &q
-                    )
-                }),
-                p_proc.inbox.message_iter().any(|m| is_down_msg_for(m, &q)),
-            )
-        })
-        .expect("P still alive");
+    let delivered = messages(&mut scheds[SCHED_P], &p);
     assert!(
-        signal_present || down_msg_present,
-        "a monitored process dying on a sibling scheduler must propagate its \
-         {{'DOWN', Ref, process, Q, Reason}} to the watcher; the cross-scheduler \
-         monitor-DOWN cascade dropped it (signal_queue + mailbox both empty of it)"
+        delivered.iter().any(|message| is_signal_message(
+            message,
+            "DOWN",
+            &q,
+            Some(&mref.to_erly())
+        )),
+        "sibling monitor must deliver exact Ref, current-VM Q and boom: {delivered:?}"
     );
 }
 
@@ -417,31 +406,31 @@ fn send_to_registered_name_on_sibling_scheduler_routes_not_badarg() {
         .test_with_resident_ops(|residents| residents.register_name(name.clone(), q.clone()))
         .expect("register Q under a name on its home scheduler");
 
-    // From scheduler 0's resident callback, send to the registered name. Q is
-    // sibling-owned, so this must route cross-scheduler and must not return
-    // Ok(None) (which the BIF maps to badarg for an atom target).
-    let to_term = Term::atom_indexed(name);
-    let result = scheds[SCHED_P].test_with_resident_ops(|residents| {
-        residents.deliver_send(&p, &to_term, &Term::from(7i64), false)
-    });
-    assert!(
-        matches!(result, Ok(Some(_))),
-        "a send to a sibling-registered name must resolve + route (Ok(Some(pid))), \
-         not miss (Ok(None) -> badarg); got {result:?}"
+    let producer = start_call(
+        &mut scheds[SCHED_P],
+        "selected_send_destinations",
+        "bang",
+        &[Term::Atom(name.atom().clone()), Term::SmallInteger(7)],
     );
-
-    // The message must arrive in Q's mailbox after Q's scheduler drains its inbox.
+    let mut returned = false;
+    for _ in 0..8 {
+        if let RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, value) =
+            scheds[SCHED_P].run_one()
+            && pid == producer
+        {
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(value).unwrap(),
+                Term::SmallInteger(7)
+            );
+            returned = true;
+            break;
+        }
+    }
+    assert!(returned, "real registered send must return its payload");
+    let _ = p;
     settle(&mut scheds[SCHED_Q]);
-    let got = scheds[SCHED_Q]
-        .test_with_resident(&q, |q_proc| {
-            q_proc
-                .inbox
-                .message_iter()
-                .any(|m| matches!(m.view(), ReprView::Int(7)))
-        })
-        .expect("Q still alive on its scheduler");
-    assert!(
-        got,
-        "the registered-name send must reach Q's mailbox across schedulers"
-    );
+    let got = messages(&mut scheds[SCHED_Q], &q)
+        .into_iter()
+        .any(|message| dreamvm_etf::owned_to_etf(message).unwrap() == Term::SmallInteger(7));
+    assert!(got, "registered-name send must reach the sibling mailbox");
 }
