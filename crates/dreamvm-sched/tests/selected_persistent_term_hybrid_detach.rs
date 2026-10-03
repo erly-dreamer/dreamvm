@@ -179,11 +179,13 @@ impl Scenario {
             .expect("selected process-BIF resolver links erts_internal:request_system_task/3");
         let module: DreamModule = lower(&repr, &table).expect("lower persistent-term fixture");
         assert!(
-            function_body(&module, "apply2", 2).iter().any(|instruction| {
-                matches!(instruction, Instruction::CallExtOnly { arity: 2, dest }
+            function_body(&module, "apply2", 2)
+                .iter()
+                .any(|instruction| {
+                    matches!(instruction, Instruction::CallExtOnly { arity: 2, dest }
                     if module.atom(dest.module).is_some_and(|atom| atom.as_str() == "erlang")
                         && module.atom(dest.function).is_some_and(|atom| atom.as_str() == "apply"))
-            }),
+                }),
             "apply2/2 must retain the external-fun apply intercept",
         );
         assert!(
