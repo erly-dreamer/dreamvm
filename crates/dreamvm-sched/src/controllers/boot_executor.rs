@@ -1379,6 +1379,12 @@ mod tests {
     /// reply; a self-led driver would strand the I/O request and wedge the boot.
     #[test]
     fn boot_process_child_io_format_does_not_wedge_under_user_gl() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("I/O test runtime");
+        let _runtime_context = runtime.enter();
         let Some(erlc) = erlc_path() else {
             eprintln!("skipping: mise OTP 29.0.5 not installed");
             return;
@@ -1404,6 +1410,8 @@ mod tests {
                  ok.\n",
         );
 
+        let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+        let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
         let mut sched = Scheduler::new(AtomTable::default(), bifs);
@@ -1442,6 +1450,12 @@ mod tests {
     /// stdout fallback.
     #[test]
     fn boot_io_format_tilde_s_codepoint_over_255_raises_badarg_under_user_gl() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("I/O test runtime");
+        let _runtime_context = runtime.enter();
         let Some(erlc) = erlc_path() else {
             eprintln!("skipping: mise OTP 29.0.5 not installed");
             return;
@@ -1474,6 +1488,8 @@ mod tests {
                  end.\n",
         );
 
+        let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+        let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
         let mut sched = Scheduler::new(AtomTable::default(), bifs);
@@ -1526,6 +1542,8 @@ mod tests {
                  end.\n",
         );
 
+        let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+        let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
         let mut sched = Scheduler::new(AtomTable::default(), bifs);
@@ -1547,6 +1565,8 @@ mod tests {
     /// the neither-`user`-nor-`init` branch of `BootDriverPreparation::snapshot`.
     #[test]
     fn kernel_io_bring_up_boot_succeeds_with_no_user_yet() {
+        let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+        let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
         let mut sched = Scheduler::new(AtomTable::default(), bifs);
