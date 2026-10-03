@@ -82088,7 +82088,56 @@ mod tests {
         );
         assert_eq!(
             active_writable_state(&fitting_owner, commit.exported_root),
-            (Some(2), 2, true, true, 256, expected)
+            (Some(2), 2, true, true, 256, expected.clone())
+        );
+        let prior_writer = commit.exported_root;
+        let prior_bytes = expected.clone();
+        let tail = vec![0x6b; 300];
+        let growth = fitting_owner
+            .install_active_writable_append(
+                &domain.lease,
+                Box::new([fitting_roots[0], fitting_roots[1], prior_writer]),
+                2,
+                OwnedBitstringBytes::try_from_vec(tail.clone(), 2400).unwrap(),
+                RegionSetWritableAppendMode::Private,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: commit.replacement_young_binary_words,
+                    old_binary_words: 0,
+                },
+            )
+            .unwrap();
+        assert!(growth.rewritten_existing_roots.is_none());
+        assert!(before.same_publication(
+            &fitting_owner.root_scan_identity(&domain.lease).unwrap()
+        ));
+        assert_eq!(growth.copied_bits, 528);
+        assert_eq!(growth.replacement_young_binary_words, 732 / BEAM_WORD_BYTES);
+        assert_eq!(growth.replacement_old_binary_words, 0);
+        assert!(!growth.retirement_incident);
+        for &root in fitting_roots.iter() {
+            assert_eq!(
+                fitting_owner
+                    .with_owner_term_ref(root, |binary| binary.as_binary_bytes().unwrap())
+                    .unwrap(),
+                Some(bytes.clone())
+            );
+        }
+        assert_eq!(
+            fitting_owner
+                .with_owner_term_ref(prior_writer, |binary| binary.as_binary_bytes().unwrap())
+                .unwrap(),
+            Some(prior_bytes.clone()),
+            "backing growth preserves the prior writer's published extent"
+        );
+        let mut grown_bytes = prior_bytes;
+        grown_bytes.extend(tail);
+        assert_eq!(
+            active_writable_state(&fitting_owner, prior_writer),
+            (Some(2), 3, true, false, 732, grown_bytes.clone())
+        );
+        assert_eq!(
+            active_writable_state(&fitting_owner, growth.exported_root),
+            (Some(3), 3, true, true, 732, grown_bytes)
         );
         fitting_owner.close();
 
