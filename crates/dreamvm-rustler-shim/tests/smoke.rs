@@ -988,6 +988,37 @@ async fn dropped_dirty_resource_completion_does_not_cancel_or_drop_early() {
         );
         tokio::task::yield_now().await;
     }
+    // This real caller reaches the same dirty entry while the existing held
+    // callback occupies the only CPU seat. Its body must await seat release.
+    let metrics = std::sync::Arc::clone(&scheduler.arc_environment().vm_registries.runtime_metrics);
+    let callbacks_before_waiter = CALLBACKS.load(std::sync::atomic::Ordering::SeqCst);
+    let waiter = spawn(&mut scheduler, &owner, "runtime_admission");
+    while metrics.dirty_work_snapshot()[0].queued == 0 {
+        match scheduler.run_one() {
+            dreamvm_sched::RunResult::Exception(done, error) if done == waiter => {
+                panic!("seat waiter raised: {}", exception_observation(error))
+            }
+            dreamvm_sched::RunResult::Exited(done, reason, _) if done == waiter => {
+                panic!("seat waiter exited before release: {reason:?}")
+            }
+            _ => {}
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "dirty caller did not reach its seat wait"
+        );
+        tokio::task::yield_now().await;
+    }
+    // Let the admitted trap poll its asynchronous seat notification.
+    tokio::task::yield_now().await;
+    let counts = metrics.dirty_work_snapshot()[0];
+    assert_eq!((counts.queued, counts.executing), (1, 1));
+    assert_eq!(
+        CALLBACKS.load(std::sync::atomic::Ordering::SeqCst),
+        callbacks_before_waiter,
+        "a queued logical-seat waiter cannot enter its native body"
+    );
+    let mut waiter_result = None;
     scheduler.terminate_process(&caller, dreamvm_process::ExitReason::Normal);
     assert_eq!(
         DIRTY_RESOURCE_COMPLETION_DROPS.load(std::sync::atomic::Ordering::SeqCst),
@@ -997,8 +1028,26 @@ async fn dropped_dirty_resource_completion_does_not_cancel_or_drop_early() {
     DIRTY_RESOURCE_BODY_RELEASE.store(true, std::sync::atomic::Ordering::Release);
     while !DIRTY_RESOURCE_BODY_FINISHED.load(std::sync::atomic::Ordering::Acquire)
         || DIRTY_RESOURCE_COMPLETION_DROPS.load(std::sync::atomic::Ordering::SeqCst) == 0
+        || waiter_result.is_none()
     {
-        let _ = scheduler.run_one();
+        match scheduler.run_one() {
+            dreamvm_sched::RunResult::Exited(
+                done,
+                dreamvm_sched::SchedulerExitReason::Normal,
+                value,
+            ) if done == waiter => {
+                assert!(waiter_result.is_none(), "the waiter returns once");
+                waiter_result = Some(tokens(value));
+            }
+            dreamvm_sched::RunResult::Exited(done, reason, _) if done == waiter => {
+                panic!("released seat waiter exits abnormally: {reason:?}")
+            }
+            dreamvm_sched::RunResult::Exception(done, error) if done == waiter => panic!(
+                "released seat waiter raised: {}",
+                exception_observation(error)
+            ),
+            _ => {}
+        }
         assert!(
             std::time::Instant::now() < deadline,
             "cancelled dirty callback did not retire its last owner"
@@ -1009,6 +1058,32 @@ async fn dropped_dirty_resource_completion_does_not_cancel_or_drop_early() {
         DIRTY_RESOURCE_COMPLETION_DROPS.load(std::sync::atomic::Ordering::SeqCst),
         1
     );
+    assert_eq!(
+        waiter_result.unwrap(),
+        vec![
+            Token::Tuple(2),
+            Token::Atom("ok".into()),
+            Token::Tuple(3),
+            Token::Atom("kept".into()),
+            Token::Cons,
+            Token::Small(1),
+            Token::Cons,
+            Token::Small(2),
+            Token::Nil,
+            Token::End,
+            Token::End,
+            Token::Small(41),
+            Token::End,
+            Token::End,
+        ]
+    );
+    assert_eq!(
+        CALLBACKS.load(std::sync::atomic::Ordering::SeqCst),
+        callbacks_before_waiter + 1,
+        "asynchronous seat reacquisition invokes the original body once"
+    );
+    let counts = metrics.dirty_work_snapshot()[0];
+    assert_eq!((counts.queued, counts.executing), (0, 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
