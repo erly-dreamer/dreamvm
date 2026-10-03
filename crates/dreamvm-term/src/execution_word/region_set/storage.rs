@@ -23224,7 +23224,9 @@ impl RegionSetOwner {
     /// match-context, fun, flat-map, pid and ordinary or magic reference graphs also append when their checked word and
     /// record tails fit. Other construction rewrites the complete root cohort
     /// and result into one replacement candidate,
-    /// visible after its single stopped swap. Immediate-only builds retain
+    /// visible after its single stopped swap. A young capacity miss uses the
+    /// same checked geometric reserve as bounded cons growth; fitting
+    /// candidates retain their existing capacity. Immediate-only builds retain
     /// the owner.
     ///
     /// # Errors
@@ -25959,7 +25961,7 @@ impl RegionSetOwner {
         let source = LiveB5Source::open_region_set_detach(self)
             .map_err(map_term_build_relocation_rejection)?;
         let descriptor = source.descriptor;
-        let capacity = Self::cons_build_growth_capacity(descriptor, plan.direct_words)?;
+        let capacity = Self::term_build_growth_capacity(descriptor, plan.direct_words)?;
         // Repeated validation, start initialization, copied words, root
         // rewrite, publication, and retirement share this conservative bound.
         let fixed = descriptor
@@ -26174,22 +26176,15 @@ impl RegionSetOwner {
             .map(|kind| kind.layout().size().saturating_add(kind.layout().align()))
             .max()
             .unwrap_or(0);
-        // Match the ordinary installer shape, whose complete source cohort
-        // has no local-root bound from the yielding fast path.
-        let cons_growth_words = if plan.nodes.len() <= 64
-            && plan.cold_descriptors == 0
-            && plan.young_binary_words == 0
-            && plan
-                .nodes
-                .iter()
-                .all(|node| matches!(node, TermBuildNode::Cons { .. }))
-            && source
-                .descriptor
-                .young_len
-                .checked_add(plan.direct_words)
-                .is_some_and(|needed| needed > source.descriptor.young_capacity)
+        // Every capacity-missed term candidate uses the same checked growth
+        // extent. Charge its vacant destination words before moving admission.
+        let growth_words = if source
+            .descriptor
+            .young_len
+            .checked_add(plan.direct_words)
+            .is_some_and(|needed| needed > source.descriptor.young_capacity)
         {
-            Self::cons_build_growth_capacity(source.descriptor, plan.direct_words)?
+            Self::term_build_growth_capacity(source.descriptor, plan.direct_words)?
                 .saturating_sub(source.descriptor.young_capacity)
         } else {
             0
@@ -26223,7 +26218,7 @@ impl RegionSetOwner {
             .saturating_mul(size_of::<(usize, usize)>());
         let added =
             reserve_bytes.saturating_add(magic_scratch).saturating_add(
-                cons_growth_words
+                growth_words
                     .saturating_mul(16)
                     .saturating_add(plan.direct_words.saturating_mul(16))
                     .saturating_add(plan.cold_descriptors.saturating_mul(
@@ -26286,7 +26281,7 @@ impl RegionSetOwner {
         Ok(())
     }
 
-    fn cons_build_growth_capacity(
+    fn term_build_growth_capacity(
         descriptor: CanonicalDescriptor,
         direct_words: usize,
     ) -> Result<usize, RegionSetTermBuildRejection> {
@@ -26328,7 +26323,7 @@ impl RegionSetOwner {
         let descriptor = LiveB5Source::open_region_set_detach(self)
             .map_err(map_term_build_relocation_rejection)?
             .descriptor;
-        let capacity = Self::cons_build_growth_capacity(descriptor, plan.direct_words)?;
+        let capacity = Self::term_build_growth_capacity(descriptor, plan.direct_words)?;
         let work = existing_roots
             .len()
             .saturating_add(descriptor.young_len)
@@ -38663,7 +38658,11 @@ impl RegionSetOwner {
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         let descriptor = CanonicalDescriptor {
             young_len,
-            young_capacity: source.descriptor.young_capacity.max(young_len),
+            young_capacity: if young_len > source.descriptor.young_capacity {
+                Self::term_build_growth_capacity(source.descriptor, plan.direct_words)?
+            } else {
+                source.descriptor.young_capacity
+            },
             old_len: source.descriptor.old_len,
             old_capacity: source.descriptor.old_capacity,
             cold_len,
@@ -77515,7 +77514,7 @@ mod tests {
         let identity = owner.root_scan_identity(&domain.lease).unwrap();
         let descriptor = owner.current_descriptor().unwrap();
         let capacity =
-            RegionSetOwner::cons_build_growth_capacity(descriptor, plan.direct_words).unwrap();
+            RegionSetOwner::term_build_growth_capacity(descriptor, plan.direct_words).unwrap();
         let mut charges = Vec::new();
         owner
             .charge_prepared_cons_growth_attempt(&domain.lease, 23, &plan, |work| {
@@ -77640,6 +77639,56 @@ mod tests {
                     })
                     .unwrap()
                     .unwrap();
+            })
+            .unwrap();
+        // The first compound capacity miss leaves a vacant tail for the
+        // next association append. The unrelated old root is not inventoried.
+        let before = owner.root_scan_identity(&domain.lease).unwrap();
+        let next = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let previous = builder.existing(roots.get(0).unwrap())?;
+            let value = builder.small(31)?;
+            let association = builder.tuple(&[value, previous])?;
+            let nil = builder.nil()?;
+            let list = builder.cons(association, nil)?;
+            builder.select_result(list)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+        )
+        .unwrap();
+        let appended = match owner.try_install_prepared_term_tail_build(
+            &domain.lease,
+            &[commit.exported_root],
+            next,
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: 71,
+                old_binary_words: 83,
+            },
+        ) {
+            Ok(Ok(commit)) => commit,
+            _ => panic!("compound growth leaves a fitting association tail"),
+        };
+        assert!(before.same_publication(&owner.root_scan_identity(&domain.lease).unwrap()));
+        assert!(appended.rewritten_existing_roots.is_none());
+        assert_eq!(appended.constructed_objects, 2);
+        assert_eq!(appended.constructed_words, 5);
+        assert_eq!(appended.replacement_young_binary_words, 71);
+        assert_eq!(appended.replacement_old_binary_words, 83);
+        for word in rewritten.iter().copied().chain([commit.exported_root]) {
+            owner.shallow_validate_root_word(&before, word).unwrap();
+        }
+        owner
+            .with_owner_term_ref(appended.exported_root, |list| {
+                list.with_cons(|head, tail| {
+                    assert!(tail.is_nil());
+                    head.with_tuple_element(0, |value| assert_eq!(value.as_small(), Some(31)))
+                        .unwrap()
+                        .unwrap();
+                })
+                .unwrap()
+                .unwrap();
             })
             .unwrap();
         owner.close();
