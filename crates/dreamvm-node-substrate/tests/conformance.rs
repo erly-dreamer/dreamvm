@@ -3,9 +3,9 @@
 //!
 //! [`DreamConformance`] owns a real scheduler and a `DreamSubstrateTx` wired to
 //! its host-effect channel. Mutations travel through the production `HostOp`
-//! drain. Read-back uses authoritative resident operations, and a small signal
-//! pump mirrors the interpreter work that a native test process cannot perform
-//! for itself. This exercises identity, registration, replies, sends, links,
+//! drain and native signal service. Read-back consumes canonical owned mailbox
+//! messages; a real monitor observes each tracked resident's terminal reason.
+//! This exercises identity, registration, replies, sends, links,
 //! monitors, exits, and distributed spawn replies without substituting a fake
 //! process runtime.
 
@@ -14,16 +14,12 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_etf::dream_to_etf;
+use dreamvm_etf::owned_to_etf;
 use dreamvm_ir::lower;
-use dreamvm_mailbox::RecvResult;
 use dreamvm_node_substrate::DreamSubstrateTx;
-use dreamvm_process::signal_queue::{MonitorObject, Signal, down_message_with_object};
-use dreamvm_process::{ExitReason, ProcessStatus, RegName, SignalDispatch, SpawnOpts};
+use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{
-    AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term as DreamTerm, VmIdentityDomain,
-};
+use dreamvm_term::{AtomIndex, OwnedTerm, Pid as DreamPid, VmIdentityDomain};
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{
     GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
@@ -50,12 +46,10 @@ type TrackedSink = (DreamPid, ObservationSink);
 /// The `NodeSubstrate::Mailbox` the battery receives from `spawn_local` and
 /// later drains with `ConformanceSubject::observe`.
 ///
-/// A substrate process runs no bytecode, so nothing drives its signal queue
-/// into its mailbox on its own. The harness's signal pump does that work through
-/// scoped resident projections (which `observe` does not have) and mirrors each
-/// resulting OTP-observable message into this shared sink. `observe` then
-/// drains the sink -- it never needs resident authority, satisfying the battery's
-/// `observe(&mut Mailbox)`-without-substrate-borrow contract.
+/// Production scheduler service folds native signals and builds their messages.
+/// The harness consumes those messages through the existing canonical mailbox
+/// transaction and projects them into the shared battery's observation sink.
+/// `observe` drains only this sink and holds no resident authority.
 #[derive(Clone)]
 struct MailboxHandle {
     sink: Arc<Mutex<Vec<Observed>>>,
@@ -74,15 +68,14 @@ struct DreamConformance {
     /// The single VM authority shared by the scheduler, transmitter, and every
     /// retained local identity in this harness.
     identity_domain: VmIdentityDomain,
-    /// Per-process observation sinks, keyed by pid. The signal pump appends to
-    /// these; `observe` drains them.
+    /// Per-process observations consumed after production signal service.
     sinks: HashMap<LocalPidKey, TrackedSink>,
+    /// The existing transmitter host observes exact completed death reasons.
+    observer: DreamPid,
+    death_monitors: HashMap<ErlRef, DreamPid>,
     /// Pids already torn down via `terminate_local` / a fatal exit, so a later
     /// `is_process_alive` reads false even after the slot is reaped.
     ///
-    /// (The trap_exit decision is not tracked here: it is read live from the
-    /// process's own `flags.trap_exit` in `deliver_exit_signal`, matching OTP's
-    /// late flag read at the receiver's signal drain -- A.15.)
     dead: HashSet<LocalPidKey>,
 }
 
@@ -95,13 +88,15 @@ impl DreamConformance {
             sched.host_op_sender(),
             sched.arc_pid_gen(),
             sched.arc_atom_table(),
-            host_pid,
+            host_pid.clone(),
         );
         Self {
             sched,
             tx,
             identity_domain,
             sinks: HashMap::new(),
+            observer: host_pid,
+            death_monitors: HashMap::new(),
             dead: HashSet::new(),
         }
     }
@@ -119,7 +114,7 @@ impl DreamConformance {
     /// runtime allocates the slot. The harness does both so monitor, send, and
     /// exit operations have a live target. The scheduler and transmitter share one
     /// `Arc<PidGenerator>`, so the
-    /// admitted pid is as node-valid as a Tx mint -- `is_local_pid`
+    /// admitted pid is as node-valid as a Tx mint, `is_local_pid`
     /// accepts it.
     fn spawn_slot(&mut self, trap_exit: bool) -> (DreamPid, MailboxHandle) {
         let pid = self.sched.test_admit_resident(SpawnOpts::default());
@@ -135,210 +130,101 @@ impl DreamConformance {
             .pid_key(&pid)
             .expect("a spawned conformance pid belongs to this VM");
         self.sinks.insert(key, (pid.clone(), sink.clone()));
+        let reference = self
+            .tx
+            .monitor(self.observer.to_erly(), MonitorTarget::Pid(pid.to_erly()))
+            .expect("the real observer monitors a newly admitted local resident");
+        self.death_monitors.insert(reference, pid.clone());
+        self.pump();
         (pid, MailboxHandle { sink })
     }
 
-    /// Run one scheduler slot (draining queued `HostOp`s through the resident
-    /// owner) then pump every known process's signal queue into its
-    /// mailbox + observation sink. This is the harness's stand-in for the
-    /// interpreter's `LoopRec` signal drain, which a real BEAM process would
-    /// run itself.
+    /// Drive the actual taskless signal and lifecycle service to quiescence.
     fn pump(&mut self) {
-        let _ = self.sched.run_one();
-        self.drain_all_signals();
-    }
-
-    /// Drain the queued signals for every tracked process into mailbox messages
-    /// and observations, mirroring `dreamvm_interp::drain_signals`. Repeats
-    /// until no process has a pending signal (an exit cascade can enqueue more).
-    fn drain_all_signals(&mut self) {
-        loop {
-            let pids: Vec<DreamPid> = self.sinks.values().map(|(pid, _)| pid.clone()).collect();
-            let mut progressed = false;
-            for pid in pids {
-                if self.drain_one_process(&pid) {
-                    progressed = true;
-                }
-            }
-            // Also fold any newly delivered plain mailbox messages (sends) into
-            // the sinks for every process.
+        for _ in 0..10_000 {
+            let _ = self.sched.run_one();
             self.collect_mailbox_messages();
-            if !progressed {
-                break;
-            }
-        }
-    }
-
-    /// Drain the next queued signal for `pid`. Returns `true` if it consumed
-    /// one (so the caller loops). Mirrors the interpreter's per-signal handling.
-    fn drain_one_process(&mut self, pid: &DreamPid) -> bool {
-        let signal = self
-            .sched
-            .test_with_resident_mut_preserving_membership(pid, |process| process.next_signal())
-            .flatten();
-        let Some(signal) = signal else {
-            return false;
-        };
-        match signal {
-            Signal::Exit {
-                from,
-                reason,
-                link_exit,
-                normal_kills,
-                ..
-            } => self.apply_exit_signal(pid, from, reason, link_exit, normal_kills),
-            Signal::Down {
-                ref_id,
-                object,
-                reason,
-            } => self.apply_down_signal(pid, ref_id, object, reason),
-            Signal::Monitor {
-                ref_id,
-                by,
-                registered_name,
-            } => {
-                self.sched
-                    .test_with_resident_mut_preserving_membership(pid, |process| {
-                        process.record_incoming_monitor(ref_id, by, registered_name);
-                    });
-            }
-            Signal::Link { from, .. } => {
-                self.sched
-                    .test_with_resident_mut_preserving_membership(pid, |process| {
-                        process.rare_mut().links.insert(from);
-                    });
-            }
-            // The remaining signal kinds (Unlink/UnlinkAck/SetGroupLeader/...)
-            // are not exercised by the conformance battery; consume + ignore.
-            _ => {}
-        }
-        true
-    }
-
-    /// Apply a queued `Signal::Exit` exactly as the interpreter would: read the
-    /// receiver's current `trap_exit` flag and either kill (cascading DOWN/EXIT
-    /// to its own observers/links via `exit_process`) or deliver an
-    /// `{'EXIT', From, Reason}` message.
-    fn apply_exit_signal(
-        &mut self,
-        pid: &DreamPid,
-        from: DreamPid,
-        reason: ExitReason,
-        link_exit: bool,
-        normal_kills: bool,
-    ) {
-        let at = self.sched.arc_atom_table();
-        // Capture the observer-visible reason term before `deliver_exit_signal`
-        // consumes `reason` (kill->killed only on a direct exit, never a
-        // link-propagated kill -- mirrors `drain_signals`).
-        let cascade_reason: ExitReason = if reason.is_kill() && !link_exit {
-            ExitReason::Abnormal(killed_atom(&at))
-        } else {
-            clone_reason(&reason, &at)
-        };
-        if link_exit {
-            let stale_link = self
-                .sched
-                .test_with_resident_mut_preserving_membership(pid, |process| {
-                    !process.rare_mut().links.remove(&from)
-                })
-                .unwrap_or(true);
-            if stale_link {
-                // Stale link: no effect (interp `drain_signals` continue arm).
+            self.collect_deaths();
+            let pending = self
+                .sinks
+                .values()
+                .map(|(pid, _)| pid)
+                .chain(std::iter::once(&self.observer))
+                .any(|pid| {
+                    self.sched
+                        .test_with_resident(pid, |process| {
+                            process.has_pending_signals()
+                                || process.has_staged_arrival()
+                                || process.has_deferred_message_builders()
+                        })
+                        .unwrap_or(false)
+                });
+            if !pending && !self.sched.has_runnable_work() {
                 return;
             }
         }
-        let Some(died) = self
-            .sched
-            .test_with_resident_mut_rescheduled(pid, |process| {
-                SignalDispatch::deliver_exit_signal(
-                    process,
-                    &from,
-                    reason,
-                    link_exit,
-                    normal_kills,
-                    &at,
-                )
-            })
-        else {
-            return;
-        };
-        if died {
-            // The process is dying: record the kill it observed (the battery
-            // normalizes a non-trapping process's own death as `Killed`), then
-            // cascade DOWN to its monitors + EXIT to its links and reap the slot
-            // -- exactly `exit_process`. Use the observer-visible
-            // (kill->killed-rewritten) reason throughout.
-            let reason_etf = exit_reason_to_etf(&cascade_reason, &at);
-            self.record(pid, Observed::Killed { reason: reason_etf });
-            self.dead.insert(
-                self.pid_key(pid)
-                    .expect("a dying conformance pid belongs to this VM"),
-            );
-            self.sched.terminate_process(pid, cascade_reason);
-        } else {
-            // Trapping process survived: the `{'EXIT', From, Reason}` message is
-            // now in its mailbox; fold it into the sink as Observed::Exit.
-            self.collect_mailbox_messages();
-        }
+        panic!("production conformance service did not reach quiescence");
     }
 
-    /// Convert a queued `Signal::Down` into a `{'DOWN', ...}` mailbox message
-    /// (gated on the monitor still being live) and record it as
-    /// an `Observed::Down`.
-    fn apply_down_signal(
-        &mut self,
-        pid: &DreamPid,
-        ref_id: DreamRef,
-        object: MonitorObject,
-        reason: DreamTerm,
-    ) {
-        let at = self.sched.arc_atom_table();
-        let still_subscribed = self
-            .sched
-            .test_with_resident(pid, |process| {
-                process
-                    .rare_opt()
-                    .is_some_and(|rare| rare.monitors_out.contains_key(&ref_id))
-            })
-            .unwrap_or(false);
-        if !still_subscribed {
-            return;
+    /// Consume one canonical source, retaining its installed candidate on Pending.
+    fn take_message(&mut self, pid: &DreamPid) -> Option<EtfTerm> {
+        for _ in 0..10_000 {
+            match self.sched.test_take_mailbox_message(pid) {
+                Ok(message) => {
+                    return message.map(|message| {
+                        owned_to_etf(message)
+                            .expect("canonical conformance message converts to ETF")
+                    });
+                }
+                Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                )) => continue,
+                Err(failure) => panic!("canonical conformance mailbox take failed: {failure:?}"),
+            }
         }
-        let msg = down_message_with_object(&ref_id, object.into_term(), reason, &at);
-        self.sched
-            .test_with_resident_mut_preserving_membership(pid, |process| {
-                process.push_with_token(msg, None);
-                process.rare_mut().monitors_out.remove(&ref_id);
-            });
-        // The DOWN is now a mailbox message; `collect_mailbox_messages` folds it
-        // into the sink as `Observed::Down` (classify recognizes the
-        // `{'DOWN', Ref, process, Object, Reason}` shape). This arm handles the
-        // Both pid and registered-name objects are carried explicitly by the
-        // signal producer, so classification observes the original monitor
-        // target without repeating a mutable name lookup.
-        self.collect_mailbox_messages();
+        panic!("canonical conformance mailbox take remained pending");
     }
 
-    /// Fold any plain (non-system) mailbox messages and trapped `{'EXIT', ...}`
-    /// messages that have arrived for every tracked process into its sink as
-    /// `Observed::Message` / `Observed::Exit`.
     fn collect_mailbox_messages(&mut self) {
         let pids: Vec<DreamPid> = self.sinks.values().map(|(pid, _)| pid.clone()).collect();
         for pid in pids {
-            loop {
-                let msg = self
-                    .sched
-                    .test_with_resident_mut_preserving_membership(&pid, |process| {
-                        match process.inbox.try_receive(|_| true) {
-                            RecvResult::Consumed(term) => Some(term),
-                            _ => None,
-                        }
-                    })
-                    .flatten();
-                let Some(msg) = msg else { break };
-                let observed = classify_message(&msg);
-                self.record(&pid, observed);
+            while let Some(message) = self.take_message(&pid) {
+                self.record(&pid, classify_message(message));
+            }
+        }
+    }
+
+    fn collect_deaths(&mut self) {
+        let observer = self.observer.clone();
+        while let Some(message) = self.take_message(&observer) {
+            let EtfTerm::Tuple(fields) = &message else {
+                panic!("terminal observer receives DOWN: {message:?}")
+            };
+            assert_eq!(
+                fields.len(),
+                5,
+                "terminal observer receives the complete DOWN"
+            );
+            assert_eq!(fields[0], EtfTerm::Atom(Atom::known("DOWN")));
+            let EtfTerm::Reference(reference) = &fields[1] else {
+                panic!("DOWN retains its monitor reference")
+            };
+            let pid = self
+                .death_monitors
+                .remove(reference)
+                .expect("DOWN names an admitted observer monitor");
+            let key = self
+                .pid_key(&pid)
+                .expect("the terminal observer retains the exact local pid");
+            assert_eq!(fields[3], EtfTerm::Pid(pid.to_erly()));
+            if !self.dead.contains(&key) {
+                self.record(
+                    &pid,
+                    Observed::Killed {
+                        reason: fields[4].clone(),
+                    },
+                );
+                self.dead.insert(key);
             }
         }
     }
@@ -391,32 +277,6 @@ impl DreamConformance {
         self.sinks
             .values()
             .find_map(|(retained, _)| (retained.to_erly() == *pid).then(|| retained.clone()))
-    }
-
-    /// Record taskless processes the production scheduler reaped while it
-    /// drained an exit signal.
-    ///
-    /// `run_one` now services lifecycle-only processes itself. That is the
-    /// production behavior this harness should exercise, but it means the
-    /// harness's later signal pump no longer sees the fatal signal from which
-    /// it used to synthesize `Observed::Killed`. The initiating exit supplies
-    /// the one reason shared by its link cascade, so reconcile only processes
-    /// that were live before the operation and disappeared during the pump.
-    fn record_taskless_deaths(&mut self, live_before: &[DreamPid], reason: EtfTerm) {
-        for pid in live_before {
-            let key = self
-                .pid_key(pid)
-                .expect("a tracked conformance pid belongs to this VM");
-            if !self.dead.contains(&key) && !self.sched.is_alive(pid) {
-                self.record(
-                    pid,
-                    Observed::Killed {
-                        reason: reason.clone(),
-                    },
-                );
-                self.dead.insert(key);
-            }
-        }
     }
 }
 
@@ -543,21 +403,8 @@ impl NodeSubstrate for DreamConformance {
     }
 
     fn exit(&mut self, to: ErlPid, reason: EtfTerm) -> Result<(), Self::Error> {
-        let live_before = self
-            .sinks
-            .values()
-            .map(|(pid, _)| pid)
-            .filter(|pid| self.is_alive(pid))
-            .cloned()
-            .collect::<Vec<_>>();
-        let observed_reason = if reason == EtfTerm::Atom(Atom::known("kill")) {
-            EtfTerm::Atom(Atom::known("killed"))
-        } else {
-            reason.clone()
-        };
         self.tx.exit(to, reason).map_err(SubjectError::Tx)?;
         self.pump();
-        self.record_taskless_deaths(&live_before, observed_reason);
         Ok(())
     }
 
@@ -663,73 +510,31 @@ impl ConformanceSubject for DreamConformance {
 // helpers
 // ===========================================================================
 
-/// The atom `killed` as a DREAM term -- the kill->killed rewrite reason.
-fn killed_atom(at: &AtomTable) -> DreamTerm {
-    DreamTerm::from(at.intern("killed").expect("atom cap"))
-}
-
-/// Render an `ExitReason` as an etf reason term for the `Observed` vocabulary.
-fn exit_reason_to_etf(reason: &ExitReason, at: &AtomTable) -> EtfTerm {
-    let term = match reason {
-        ExitReason::Normal => DreamTerm::from(at.intern("normal").expect("atom cap")),
-        ExitReason::Kill => killed_atom(at),
-        ExitReason::Abnormal(t) => t.clone(),
-    };
-    dream_to_etf(&term).expect("exit reason converts to etf")
-}
-
-/// Clone an `ExitReason` into a fresh one (the original is moved into
-/// `deliver_exit_signal`).
-fn clone_reason(reason: &ExitReason, at: &AtomTable) -> ExitReason {
-    if reason.is_normal() {
-        ExitReason::Normal
-    } else if reason.is_kill() {
-        ExitReason::Kill
-    } else {
-        ExitReason::Abnormal(reason.term_clone(at))
-    }
-}
-
-/// Classify a delivered mailbox term into the battery's `Observed` vocabulary:
-///
-/// - `{'EXIT', From, Reason}` (a trapped exit message) -> [`Observed::Exit`];
-/// - `{'DOWN', Ref, process, Object, Reason}` (a monitor down) -> [`Observed::Down`].
-///   `Object` is the monitored pid for a pid-target monitor ([`DownTarget::Pid`])
-///   or the `{Name, node()}` 2-tuple for a name-target monitor
-///   ([`DownTarget::Name`]); the name atom is preserved and the node half is
-///   omitted because it is the subject's own node;
-/// - anything else -> a plain [`Observed::Message`].
-fn classify_message(msg: &DreamTerm) -> Observed {
-    if let ReprView::Tuple(elems) = msg.view() {
-        if elems.len() == 3
-            && let ReprView::Atom(tag) = elems[0].view()
-            && tag.atom().as_str() == "EXIT"
-        {
-            let reason = dream_to_etf(&elems[2]).expect("exit reason converts to etf");
-            return Observed::Exit { reason };
+/// Preserve the production EXIT, DOWN, and ordinary message shapes.
+fn classify_message(message: EtfTerm) -> Observed {
+    if let EtfTerm::Tuple(fields) = &message {
+        if fields.len() == 3 && fields[0] == EtfTerm::Atom(Atom::known("EXIT")) {
+            return Observed::Exit {
+                reason: fields[2].clone(),
+            };
         }
-        if elems.len() == 5
-            && let ReprView::Atom(tag) = elems[0].view()
-            && tag.atom().as_str() == "DOWN"
-        {
-            let reason = dream_to_etf(&elems[4]).expect("down reason converts to etf");
-            // Classify the DOWN object's shape: a `{Name, Node}` 2-tuple is a
-            // name-target monitor (the registered name preserved, atom-stable);
-            // anything else (a pid) is pid-target.
-            let target = match elems[3].view() {
-                ReprView::Tuple(obj) if obj.len() == 2 => match (obj[0].view(), obj[1].view()) {
-                    (ReprView::Atom(name), ReprView::Atom(_node)) => DownTarget::Name {
-                        name: name.atom().clone(),
-                    },
+        if fields.len() == 5 && fields[0] == EtfTerm::Atom(Atom::known("DOWN")) {
+            let target = match &fields[3] {
+                EtfTerm::Tuple(object) if object.len() == 2 => match (&object[0], &object[1]) {
+                    (EtfTerm::Atom(name), EtfTerm::Atom(_)) => {
+                        DownTarget::Name { name: name.clone() }
+                    }
                     _ => DownTarget::Pid,
                 },
                 _ => DownTarget::Pid,
             };
-            return Observed::Down { reason, target };
+            return Observed::Down {
+                reason: fields[4].clone(),
+                target,
+            };
         }
     }
-    let term = dream_to_etf(msg).expect("message converts to etf");
-    Observed::Message(term)
+    Observed::Message(message)
 }
 
 // ===========================================================================
@@ -745,7 +550,7 @@ fn classify_message(msg: &DreamTerm) -> Observed {
 /// `stale_incarnation_classifies_not_local`: a same-node-name pid from a
 /// different incarnation (creation) must classify as non-local. `PidGenerator`
 /// stamps the live creation onto minted pids, and `is_local` compares both node
-/// and creation -- OTP's `(sysname, creation)`
+/// and creation, OTP's `(sysname, creation)`
 /// identity rule in `erl_node_tables.c`).
 #[test]
 fn dream_substrate_passes_identity_tier() {
@@ -773,8 +578,8 @@ fn dream_substrate_passes_reply_tier() {
 }
 
 /// The signal tier exercised through DREAM's real exit / link / monitor /
-/// send round-trip (Tx -> `HostOp` -> scheduler drain -> the harness signal
-/// pump that mirrors the interpreter's `LoopRec` drain).
+/// send round-trip (Tx -> `HostOp` -> scheduler drain -> production native
+/// signal service).
 ///
 /// Runs every signal scenario the substrate serves: the full pid-target exit /
 /// link / monitor / kill / send surface (the file / code / io host shape), the
@@ -866,7 +671,7 @@ fn name_target_down_object_carries_name_node() {
     );
 
     // Arm 2: a registered-name monitor fires, on the resolved pid's exit, a DOWN
-    // whose object is `{Name, node()}` -- not the resolved pid.
+    // whose object is `{Name, node()}`, not the resolved pid.
     let mut subject = DreamConformance::new();
     let (target, _tb) = subject
         .spawn_local(SpawnOptions::default())
@@ -908,25 +713,25 @@ use dreamvm_resources::{DistEvent, DistInboxNodeDownCause};
 /// |---|---|
 /// | `net_kernel:monitor_nodes(true)` (dist_ac.erl:181) | a `monitor_nodes`
 /// |   subscription; nodeup/nodedown forwarded into the subscriber mailbox by
-/// |   the scheduler's `apply_dist_events` -- the same
+/// |   the scheduler's `distribution inbox drain`, the same
 /// |   `Mailbox` the battery already drains via `observe`. |
 /// | `{nodeup, Node}` / `{nodedown, Node}` delivery | `SubstrateEvent::NodeUp`
 /// |   / `NodeDown` on the `NodeSubstrate::Mailbox` (erly `event.rs`), delivered as
-/// |   a mailbox message by `apply_dist_events`. |
+/// |   a mailbox message by `distribution inbox drain`. |
 /// | `?AC ! {ac_..._reply, ...}` (the AC reply, dist_ac.erl:245,268,272,361,402)
-/// |   | trait `send(SendTarget::LocalName)` -- battery
+/// |   | trait `send(SendTarget::LocalName)`, battery
 /// |   `send_to_registered_name_delivers_to_pid`. |
-/// | a `receive` on the dist_ac mailbox | the `Mailbox` drain -- battery
+/// | a `receive` on the dist_ac mailbox | the `Mailbox` drain, battery
 /// |   `observe`. |
 /// | `node()` / `nodes()` membership (dist_ac `is_reachable`, dist_ac.erl:495)
 /// |   | local node identity (`local_pid` / `is_local_pid`, battery identity
 /// |   tier) plus the `known` list dist_ac *reconstructs* from the nodeup/
-/// |   nodedown event stream above -- no extra seam read. |
+/// |   nodedown event stream above, no extra seam read. |
 ///
 /// The test below exercises node-up, node-down, and application-controller
 /// reply delivery through these mechanisms.
 const DIST_AC_SEAM_OPS: &[&str] = &[
-    "monitor_nodes (nodeup/nodedown via apply_dist_events -> Mailbox)",
+    "monitor_nodes (nodeup/nodedown via distribution inbox drain -> Mailbox)",
     "send(SendTarget::LocalName) (the ?AC reply)",
     "Mailbox observe (the dist_ac receive)",
     "local node identity (node()/is_local_pid)",
@@ -939,14 +744,14 @@ const DIST_AC_SEAM_OPS: &[&str] = &[
 ///
 /// 1. A `dist_ac` surrogate process subscribes to `monitor_nodes` (the
 ///    `net_kernel:monitor_nodes(true)` of `dreamvm_dist_ac:init/1`).
-/// 2. A peer joins: `apply_dist_events(NodeUp)` delivers `{nodeup, Node}` into
+/// 2. A peer joins: `distribution inbox drain(NodeUp)` delivers `{nodeup, Node}` into
 ///    the dist_ac mailbox, triggering takeover handling.
 /// 3. dist_ac makes its placement decision and replies to the
 ///    `application_controller` with `{ac_start_application_reply, App, start_it}`
 ///    via a registered-name send; the reply
 ///    lands in the real AC mailbox (authoritative read-back).
-/// 4. The peer fails: `apply_dist_events(NodeDown)` delivers `{nodedown, Node}`
-///    into the dist_ac mailbox -- the failover trigger
+/// 4. The peer fails: `distribution inbox drain(NodeDown)` delivers `{nodedown, Node}`
+///    into the dist_ac mailbox, the failover trigger
 ///    (`handle_info({nodedown, Node}, ...)`).
 ///
 /// Each step asserts that the message arrived through the substrate boundary;
@@ -977,8 +782,8 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
     // dist_ac subscribes to monitor_nodes. In the running node this is
     // `net_kernel:monitor_nodes(true)`; at the seam it is one bare
     // `MonitorNodesOpts` subscription on the subscriber, after which
-    // `apply_dist_events` forwards nodeup/nodedown into its mailbox. Set it
-    // directly through the authoritative resident projection -- the same state the
+    // `distribution inbox drain` forwards nodeup/nodedown into its mailbox. Set it
+    // directly through the authoritative resident projection, the same state the
     // `monitor_nodes` BIF sets.
     let dist_ac_local = subject
         .retained_local_pid(&dist_ac)
@@ -995,14 +800,14 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
 
     // (2) A peer joins. Drive the scheduler's nodeup forwarding path.
     let peer = "n2@127.0.0.1";
-    subject.sched.apply_dist_events(vec![DistEvent::NodeUp {
+    subject.sched.dist_inbox_sender().push(DistEvent::NodeUp {
         is_hidden: false,
         node: erly_symbols::NodeName::parse(peer).unwrap(),
         connection_id: None,
-    }]);
+    });
     // Fold the delivered mailbox message into the dist_ac sink (the harness's
-    // stand-in for the interpreter's mailbox drain -- the dist_ac `receive`).
-    subject.drain_all_signals();
+    // stand-in for the interpreter's mailbox drain, the dist_ac `receive`).
+    subject.pump();
     assert_eq!(
         DreamConformance::observe(&mut dist_ac_mb),
         vec![Observed::Message(EtfTerm::Tuple(vec![
@@ -1025,7 +830,7 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
     subject
         .send(SendTarget::LocalName(ac_name.clone()), reply.clone())
         .expect("dist_ac -> AC registered-name send");
-    subject.drain_all_signals();
+    subject.pump();
     assert_eq!(
         DreamConformance::observe(&mut ac_mb),
         vec![Observed::Message(reply)],
@@ -1035,17 +840,17 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
 
     // (4) The peer fails. Drive the scheduler's node-down forwarding path.
     // dist_ac holds no link/monitor to the peer (it only subscribes to
-    // monitor_nodes), so the link/monitor vecs are empty -- the failover trigger
+    // monitor_nodes), so the link/monitor vecs are empty, the failover trigger
     // is the `{nodedown, Node}` subscriber message alone.
-    subject.sched.apply_dist_events(vec![DistEvent::NodeDown {
+    subject.sched.dist_inbox_sender().push(DistEvent::NodeDown {
         is_hidden: false,
         node: erly_symbols::NodeName::parse(peer).unwrap(),
         cause: DistInboxNodeDownCause::ConnectionClosed,
         notify_node_observers: true,
         link_pairs: Vec::new(),
         local_monitors: Vec::new(),
-    }]);
-    subject.drain_all_signals();
+    });
+    subject.pump();
     assert_eq!(
         DreamConformance::observe(&mut dist_ac_mb),
         vec![Observed::Message(EtfTerm::Tuple(vec![
@@ -1188,11 +993,9 @@ fn send_wakes_a_waiting_process() {
     let mut sched = wake_test_scheduler();
     let pid = spawn_waiting_beam(&mut sched);
 
-    // `deliver_external` is the canonical outside-the-slot delivery path (the
+    // `selected owned ingress` is the canonical outside-the-slot delivery path (the
     // inbound-dist / timer-fire shape) and carries the wake gate.
-    assert!(sched.test_with_resident_ops(|residents| {
-        residents.deliver_external(&pid, DreamTerm::from(1_i64))
-    }));
+    assert!(sched.test_deliver_owned_message(&pid, OwnedTerm::portable_small(1).unwrap()));
 
     assert_eq!(
         sched
@@ -1219,9 +1022,7 @@ fn plain_trap_ignores_a_message_but_mailbox_trap_wakes() {
             process.status = ProcessStatus::TrapWaiting;
         })
         .unwrap();
-    assert!(sched.test_with_resident_ops(|residents| {
-        residents.deliver_external(&pid, DreamTerm::from(1_i64))
-    }));
+    assert!(sched.test_deliver_owned_message(&pid, OwnedTerm::portable_small(1).unwrap()));
     assert_eq!(
         sched
             .test_with_resident(&pid, |process| process.status.clone())
@@ -1242,9 +1043,7 @@ fn plain_trap_ignores_a_message_but_mailbox_trap_wakes() {
             process.trap_wants_mailbox = true;
         })
         .unwrap();
-    assert!(sched.test_with_resident_ops(|residents| {
-        residents.deliver_external(&pid, DreamTerm::from(2_i64))
-    }));
+    assert!(sched.test_deliver_owned_message(&pid, OwnedTerm::portable_small(2).unwrap()));
     assert_eq!(
         sched
             .test_with_resident(&pid, |process| process.status.clone())
@@ -1282,7 +1081,10 @@ fn receive_timeout_wakes_a_waiting_process() {
         ProcessStatus::Runnable,
         "a receive-after timeout must wake the Waiting process"
     );
-    assert!(sched.test_pending_wakeup_nominations().contains(&pid));
+    assert!(
+        sched.has_runnable_work(),
+        "the receive timeout retains its owner-thread action"
+    );
 }
 
 #[test]
@@ -1298,7 +1100,18 @@ fn link_exit_wakes_a_waiting_trapping_process() {
         })
         .unwrap();
 
-    sched.terminate_process(&target, ExitReason::Abnormal(DreamTerm::from(7_i64)));
+    sched
+        .host_op_sender()
+        .send_selected_native_exit_source(
+            target.clone(),
+            dreamvm_node_substrate::SelectedNativeExitSource::from_etf(
+                &EtfTerm::SmallInteger(7),
+                sched.vm_identity_domain(),
+            )
+            .expect("admit the exact native exit source"),
+        )
+        .unwrap();
+    let _ = sched.run_one();
 
     assert_eq!(
         sched
@@ -1327,7 +1140,18 @@ fn monitor_down_wakes_a_waiting_observer() {
         })
         .unwrap();
 
-    sched.terminate_process(&target, ExitReason::Abnormal(DreamTerm::from(9_i64)));
+    sched
+        .host_op_sender()
+        .send_selected_native_exit_source(
+            target.clone(),
+            dreamvm_node_substrate::SelectedNativeExitSource::from_etf(
+                &EtfTerm::SmallInteger(9),
+                sched.vm_identity_domain(),
+            )
+            .expect("admit the exact native exit source"),
+        )
+        .unwrap();
+    let _ = sched.run_one();
 
     assert_eq!(
         sched

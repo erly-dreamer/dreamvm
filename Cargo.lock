@@ -2198,7 +2198,6 @@ dependencies = [
  "dreamvm-gc",
  "dreamvm-ir",
  "dreamvm-loader",
- "dreamvm-mailbox",
  "dreamvm-messaging",
  "dreamvm-nif",
  "dreamvm-process",

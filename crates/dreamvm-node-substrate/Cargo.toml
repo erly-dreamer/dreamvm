@@ -35,9 +35,6 @@ erly-node-substrate-conformance = { workspace = true }
 dreamvm-sched      = { path = "../dreamvm-sched", features = ["test-observability"] }
 # The Scheduler::with_node constructor needs a BifTable input.
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
-# Reading delivered messages out of a process mailbox (RecvResult) when
-# normalizing the signal-tier observations.
-dreamvm-mailbox    = { path = "../dreamvm-mailbox" }
 # DistEvent values exercise node-up/down forwarding in the distribution
 # conformance scenario.
 dreamvm-resources  = { path = "../dreamvm-resources" }
