@@ -59,6 +59,7 @@ use erly_symbols::Atom;
 
 const SCHED_P: usize = 0;
 const SCHED_Q: usize = 1;
+const DRIVE_BUDGET: usize = 400;
 
 type Placement = Arc<Mutex<HashMap<(u32, u32), usize>>>;
 
@@ -250,7 +251,7 @@ fn run_probe(
     // target's scheduler serves it (off-slot for a parked receiver) + routes the
     // reply back, P resumes. Round-robin a bounded number of slots so the test
     // works at any N (the target may live on any sibling).
-    for _ in 0..400 {
+    for _ in 0..DRIVE_BUDGET {
         if let RunResult::Exited(pid, _, value) = scheds[SCHED_P].run_one()
             && pid == p
         {
@@ -306,17 +307,38 @@ fn sibling_reply_resumes_the_requester_in_the_same_slot() {
 
     let _ = scheds[SCHED_Q].run_one();
 
-    match scheds[SCHED_P].run_one() {
-        RunResult::Exited(pid, _, value) if pid == p => {
-            assert_eq!(
-                dreamvm_etf::owned_to_etf(value).expect("project same-slot reply"),
-                Term::Nil
-            );
+    let resumed = scheds[SCHED_P].run_one();
+    assert!(
+        matches!(resumed, RunResult::Yielded(ref pid) if pid == &p),
+        "the first requester slot after the reply must execute its tail return, got {resumed:?}"
+    );
+    assert!(
+        scheds[SCHED_P].test_has_completed_return(&p),
+        "the same slot must retain the executed tail return for canonical owned publication"
+    );
+    assert!(
+        !scheds[SCHED_P].test_has_parked_direct_process_bif_trap(&p),
+        "the answered direct trap must be consumed in the same slot"
+    );
+
+    // Exit publication detaches the completed resident result through its
+    // existing inventory transaction after execution has already returned.
+    for _ in 0..DRIVE_BUDGET {
+        match scheds[SCHED_P].run_one() {
+            RunResult::Exited(pid, _, value) if pid == p => {
+                assert_eq!(
+                    dreamvm_etf::owned_to_etf(value).expect("project same-slot reply"),
+                    Term::Nil
+                );
+                return;
+            }
+            RunResult::Exception(pid, error) if pid == p => {
+                panic!("same-slot reply publication raised {error:?}");
+            }
+            _ => {}
         }
-        other => panic!(
-            "the first requester slot after the reply must drain and resume the trap, got {other:?}"
-        ),
     }
+    panic!("same-slot reply did not publish its completed nil return within the driver budget");
 }
 
 /// `process_info(SiblingPid, status)` from sched 0 for a live receiver on sched 1
