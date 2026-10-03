@@ -177,22 +177,25 @@ fn inbound_name_monitor_disconnect_before_bind_cancels_worker_target() {
     let watcher = ErlPid::new(peer_atom.clone(), 17, 0, 1);
     let ref_ = ErlRef::new(peer_atom, 1, &[91]).unwrap();
     let monitor_ref = DreamRef::external(ref_.clone());
-    scheds[SCHED_0].apply_dist_events(vec![
-        DistEvent::MonitorPName {
-            name: "dist_worker_target".to_owned(),
-            ref_: monitor_ref.clone(),
-            by: DreamPid::external(watcher),
-            peer_node: peer.clone(),
-        },
-        DistEvent::NodeDown {
-            node: peer,
-            cause: DistInboxNodeDownCause::ConnectionClosed,
-            is_hidden: false,
-            notify_node_observers: false,
-            link_pairs: vec![],
-            local_monitors: vec![],
-        },
-    ]);
+    let ingress = scheds[SCHED_0].dist_inbox_sender();
+    ingress.push(DistEvent::MonitorPName {
+        name: "dist_worker_target".to_owned(),
+        ref_: monitor_ref.clone(),
+        by: DreamPid::external(watcher),
+        peer_node: peer.clone(),
+    });
+    ingress.push(DistEvent::NodeDown {
+        node: peer,
+        cause: DistInboxNodeDownCause::ConnectionClosed,
+        is_hidden: false,
+        notify_node_observers: false,
+        link_pairs: vec![],
+        local_monitors: vec![],
+    });
+    // Fold both coordinator events before the worker can bind the monitor.
+    // The ordinary inbox consumes one ordered event at each slot entry.
+    let _ = scheds[SCHED_0].run_one();
+    let _ = scheds[SCHED_0].run_one();
 
     assert!(
         scheds[SCHED_0]
