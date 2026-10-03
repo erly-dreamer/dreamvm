@@ -41678,7 +41678,6 @@ struct RunningYieldingResumeDestination<'resume, 'scope> {
     resident: &'resume mut ActiveBeamKernelResidentScope<'scope>,
     task: &'resume mut crate::Task<crate::LatencyPolicy>,
     heap_scope: &'resume mut dreamvm_gc::ProcessTermScope<'scope>,
-    port_table: &'resume dreamvm_port::PortTable,
 }
 
 #[cfg(feature = "beam")]
