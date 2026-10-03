@@ -232,7 +232,10 @@ fn to_integer_and_to_float() {
     check(
         &h,
         "to_float_rest",
-        Term::Tuple(vec![Term::Float((3.5_f64).into()), ints(&[120, 121, 122])]),
+        Term::Tuple(vec![
+            Term::Float(3.5_f64.try_into().expect("finite OTP float")),
+            ints(&[120, 121, 122]),
+        ]),
     );
     // A bare integer is not a float -> {error, no_float}.
     check(
@@ -244,7 +247,10 @@ fn to_integer_and_to_float() {
     check(
         &h,
         "to_float_neg",
-        Term::Tuple(vec![Term::Float((-2.5_f64).into()), Term::Nil]),
+        Term::Tuple(vec![
+            Term::Float((-2.5_f64).try_into().expect("finite OTP float")),
+            Term::Nil,
+        ]),
     );
 }
 
@@ -258,10 +264,22 @@ fn jaro_similarity_exact_float() {
     check(
         &h,
         "jaro_martha",
-        Term::Float((0.944_444_444_444_444_5_f64).into()),
+        Term::Float(
+            0.944_444_444_444_444_5_f64
+                .try_into()
+                .expect("finite OTP float"),
+        ),
     );
-    check(&h, "jaro_zero", Term::Float((0.0_f64).into()));
-    check(&h, "jaro_identical", Term::Float((1.0_f64).into()));
+    check(
+        &h,
+        "jaro_zero",
+        Term::Float(0.0_f64.try_into().expect("finite OTP float")),
+    );
+    check(
+        &h,
+        "jaro_identical",
+        Term::Float(1.0_f64.try_into().expect("finite OTP float")),
+    );
 }
 
 // ---------------------------------------------------------------------------
