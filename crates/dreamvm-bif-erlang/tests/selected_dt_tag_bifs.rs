@@ -1,7 +1,5 @@
 //! Direct selected-terminal evidence for OTP's no-probe dynamic-trace tags.
 
-#![cfg(feature = "term-heap-kernel-migration")]
-
 use core::convert::Infallible;
 
 use dreamvm_bif_traits::{
