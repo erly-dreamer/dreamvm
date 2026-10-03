@@ -9905,6 +9905,11 @@ fn advance_claimed_selected_owner_exit(
         let prepared = prepared
             .as_mut()
             .expect("holder settlement retains its prepared close");
+        #[cfg(feature = "beam")]
+        let preserve_beam = lease.execution_kind() == ResidentExecutionKind::Beam
+            && matches!(prepared.prepared.attachment, PreparedTerminalAttachment::None);
+        #[cfg(not(feature = "beam"))]
+        let preserve_beam = false;
         if matches!(
             prepared.prepared.attachment,
             PreparedTerminalAttachment::RustHost(_)
@@ -9914,6 +9919,10 @@ fn advance_claimed_selected_owner_exit(
             .is_err()
         {
             Err(())
+        } else if preserve_beam {
+            // A BEAM terminal keeps its Task and roots until physical close.
+            // Only external execution attachments need taskless reprojection.
+            Ok(())
         } else {
             prepared
                 .prepared
