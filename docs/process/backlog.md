@@ -538,17 +538,6 @@ first, and then rebuild DREAM against the result.
   signal, returning `badtype` for a non-local-pid shape and `badarg` when the
   target is exiting. Preserve that target-ordering and reply lifecycle rather
   than routing it through the current-process `process_flag/2` settlement.
-- **Retire physical Y slots for the inline tail-call opcodes.** Source
-  `call_last` and `call_ext_last` now carry lowering provenance that lets both
-  interpreter paths nil their retired physical Y range before lowering
-  `y_top`. The inline `CallFunLast`, `CallFun2Last`, and `ApplyLast`
-  instructions still lower only the logical watermark after synchronous BIF or
-  direct settlement, or when a user-module or error-handler entry commits.
-  Autoload, trap, and terminal-error paths retain the frame until their retry or
-  unwind terminal, so physical retirement belongs only at those exact commit
-  points. Under `unsafe-arena`, leaving the committed range populated lets the
-  collector's required full backing-store scan retain otherwise-dead cold
-  owners.
 - **Large-map enumeration order depends on insertion history.** DREAM now
   enumerates a large map in its `imbl` trie order, which is hash-distributed
   and stable for one map value, but `imbl` places an entry inside a node at the

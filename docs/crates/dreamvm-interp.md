@@ -37,6 +37,12 @@ is no migration selector or owning-term opcode backend. The retired extracted
 guard, data, map, and atom opcode modules are absent; current opcode execution
 and registered process providers own those boundaries.
 
+Committed inline tail calls retire their physical Y range before lowering the
+watermark. Autoload, callable admission, trace and terminal-error retries retain
+the frame until entry or unwind commits. Synchronous tail returns scrub only
+storage above every surviving caller or catch ceiling after restoring the
+caller. The complete root inventory still scans the retained backing extent.
+
 The interpreter is the sole executable semantic path. Offline JIT artifact
 inspection and compiler lowering remain available, but generated code does
 not enter the runtime. `fconv` delegates bignum coercion to `dreamvm-term`'s

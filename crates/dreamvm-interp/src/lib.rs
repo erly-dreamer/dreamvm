@@ -17410,8 +17410,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Retire Y slots consumed by one source-atomic tail call.
     ///
-    /// The lowering provenance proves that the following tail call and this
-    /// deallocation are one BEAM opcode. Its arguments have already moved to
+    /// Lowering provenance or a committed inline tail target proves that the
+    /// call and deallocation are one BEAM opcode. Its arguments already live in
     /// X registers, so the removed frame cannot be restored by a catch or
     /// return edge. Replacing the physical slots releases cold owners before a
     /// slot boundary can conservatively inspect the retained Y allocation.
@@ -50807,6 +50807,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         self.process
                             .finish_ets_fold_callback(sentinel.generation, self.process.x_regs[0])
                             .map_err(InterpError::EtsSettlementFailed)?;
+                        self.process.scrub_unrestorable_y_tail();
                         return Ok(DispatchStep::Continue);
                     }
                     // `apply_fun` barrier: closure body finished. Route through
@@ -50858,6 +50859,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // `caller_y_top` here gives DREAM the same semantic as OTP's CP unwind.
                 self.process.y_top = frame.caller_y_top;
                 self.process.restore_stack_words(frame.caller_stack_words);
+                self.process.scrub_unrestorable_y_tail();
 
                 // call_time: flush the per-pid timing cursor on return so the
                 // currently-open instrumented interval is bounded. Gated on the
@@ -65851,6 +65853,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 );
                 if site.is_tail() {
                     if let Some(words) = dealloc {
+                        self.process.retire_atomic_tail_y_slots(words as usize);
                         self.process.y_top = self.process.y_top.saturating_sub(words as usize);
                         self.process
                             .shrink_stack_words((words as usize).saturating_add(1));
@@ -65901,6 +65904,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
             if dispatched_to_handler {
                 if let Some(words) = dealloc {
+                    self.process.retire_atomic_tail_y_slots(words as usize);
                     self.process.y_top = self.process.y_top.saturating_sub(words as usize);
                     self.process
                         .shrink_stack_words((words as usize).saturating_add(1));
@@ -65991,6 +65995,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         if site.is_tail() {
             if let Some(words) = dealloc {
+                self.process.retire_atomic_tail_y_slots(words as usize);
                 self.process.y_top = self.process.y_top.saturating_sub(words as usize);
                 self.process
                     .shrink_stack_words((words as usize).saturating_add(1));
@@ -66407,6 +66412,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
                 }
 
+                self.process.retire_atomic_tail_y_slots(*dealloc as usize);
                 self.process.y_top = self.process.y_top.saturating_sub(*dealloc as usize);
                 self.process
                     .shrink_stack_words((*dealloc as usize).saturating_add(1));
@@ -69741,7 +69747,8 @@ mod tests {
     fn real_apply_last_retires_physical_y_roots_before_park() {
         let atoms = Arc::new(make_atom_table());
         let bifs = BifTable::new();
-        let portable = lower_test_module(dreamvm_test_fixtures::fixture_bytes("fun_call_test"), &bifs);
+        let portable =
+            lower_test_module(dreamvm_test_fixtures::fixture_bytes("fun_call_test"), &bifs);
         let domain = dreamvm_term::VmIdentityDomain::new();
         let mut table = ProcessTable::new_in_domain(Arc::clone(&atoms), domain.clone());
         let lease = table.term_domain_lease();
@@ -69796,8 +69803,11 @@ mod tests {
                 .prepare_term_build(
                     table.term_domain_lease(),
                     plan,
-                    dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
-                        .unwrap(),
+                    dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                        0,
+                        Box::new([]),
+                    )
+                    .unwrap(),
                     |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
                     |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
                 )
@@ -69820,15 +69830,15 @@ mod tests {
                 .module()
                 .resolve_function(&erly_symbols::Atom::known("tail_park"), 0)
                 .expect("real tail destination");
-            let mut dispatcher = test_dispatcher::<LatencyPolicy>(
-                &mut process, &module, &bifs, Some(&mut ctx),
-            );
+            let mut dispatcher =
+                test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut ctx));
             let mut ip = dispatcher.process.ip;
             let mut fcalls = 10_000;
             let mut entered = false;
             for _ in 0..128 {
                 let image = dispatcher.cur_module.owner().dispatch_borrow();
-                dispatcher.dispatch_instr(&image.instructions[ip], &image, &mut ip, &mut fcalls)
+                dispatcher
+                    .dispatch_instr(&image.instructions[ip], &image, &mut ip, &mut fcalls)
                     .unwrap_or_else(|_| panic!("real fixture instruction must continue"));
                 dispatcher.process.ip = ip;
                 dispatcher.process.fcalls = fcalls;
@@ -69848,7 +69858,10 @@ mod tests {
             "real fixture must contain inline deallocation"
         );
         let extent = process.y_stack.len();
-        assert!(extent > 0, "the real allocated frame retains physical storage");
+        assert!(
+            extent > 0,
+            "the real allocated frame retains physical storage"
+        );
         let nil = process.nil_word;
         process.visit_execution_roots_mut(
             InterpreterExecutionRootLifecycle::Running {
@@ -72007,7 +72020,9 @@ mod tests {
             "the hidden on-load completion intercept must pass the pre-filter"
         );
         for module in ["gen_tcp", "gen_udp", "gen_sctp"] {
-            assert!(Dispatcher::<'_, '_, LatencyPolicy>::module_may_intercept(module));
+            assert!(Dispatcher::<'_, '_, LatencyPolicy>::module_may_intercept(
+                module
+            ));
         }
         for module in dreamvm_bif_os_mon::OS_MON_MODULES.iter() {
             assert!(
