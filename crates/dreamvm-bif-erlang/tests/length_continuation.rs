@@ -285,6 +285,7 @@ fn length_charges_exactly_one_reduction_per_sixteen_cells_across_slices() {
                 charged += i64::from(reductions);
                 break;
             }
+            _ => panic!("length does not schedule an asynchronous trap"),
         }
         assert!(slices < 4, "bounded length continuation");
     }

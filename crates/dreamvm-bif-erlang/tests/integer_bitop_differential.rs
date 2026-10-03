@@ -28,13 +28,11 @@
 //! string so the assertion pins the VALUE, not the `Int`/`BigInt` repr
 //! discriminant (OTP's "normalize-to-small" demotion is repr-invisible).
 //!
-//! ## Why no `.beam` fixture
+//! ## Selected execution boundary
 //!
-//! These are leaf BIFs with no control flow: the registry entry IS the unit
-//! under test, and calling it through `BIF_REGISTRY` exercises the same
-//! function pointer the interpreter dispatches to. The OTP-pinned expected
-//! values are the differential oracle (ADR 0008); a `.beam` fixture would add
-//! an interpreter round-trip without changing what is being compared.
+//! Native arithmetic uses the current scoped BIF registry. Integer parsers
+//! execute the committed OTP erlang wrappers through the selected scheduler,
+//! including their internal parser protocol and public exception translation.
 
 #[path = "support/selected_bif.rs"]
 mod selected_bif;
@@ -75,6 +73,21 @@ fn charlist(s: &str) -> Term {
 
 fn call(function: &str, arity: u32, args: &[Term]) -> Result<Term, ExceptionSpec> {
     assert_eq!(args.len(), arity as usize);
+    if matches!(function, "list_to_integer" | "binary_to_integer") {
+        let result = dreamvm_test_harness::Harness::new().call("erlang", function, args);
+        if result.result.is_ok() {
+            return Ok(dreamvm_etf::owned_to_etf(result.expect_ok())
+                .expect("integer wrapper result projection"));
+        }
+        let (class, _, reason, _) = result.expect_exception().into_parts();
+        assert_eq!(class, dreamvm_error::Class::Error);
+        let reason = dreamvm_etf::owned_to_etf(reason).expect("integer wrapper reason projection");
+        return Err(match reason {
+            Term::Atom(ref name) if name.as_str() == "badarg" => ExceptionSpec::Badarg,
+            Term::Atom(ref name) if name.as_str() == "system_limit" => ExceptionSpec::SystemLimit,
+            other => panic!("unexpected integer wrapper reason: {other:?}"),
+        });
+    }
     selected_bif::call(
         &dreamvm_bif_erlang::BifTable::new(),
         "erlang",

@@ -158,7 +158,7 @@ impl TermScopeBackend for Arguments<'_> {
                 value.bounded_structural_len(64_000)
             })
             .map_err(BifArgAccessRejection::Resident)?
-            .map_err(BifArgAccessRejection::Resident)
+            .map_err(BifArgAccessRejection::Projection)
     }
 }
 
@@ -192,7 +192,7 @@ impl NativeCallBackend for Terminal {
         let index = self.pins.len();
         self.pins.push(value);
         let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
-            let value = builder.existing(roots[0])?;
+            let value = builder.existing(roots.get(0).expect("declared pin"))?;
             builder.select_result(value)
         })
         .expect("exact pin return plan");
@@ -219,6 +219,8 @@ impl NativeCallBackend for Terminal {
         self.pending = Some(PendingTerminal::Exception(exception));
         true
     }
+}
+impl Terminal {
     fn finish(mut self, resident: &mut Resident) -> Result<Term, ExceptionSpec> {
         match self.pending.take().expect("one installed terminal") {
             PendingTerminal::Exception(exception) => Err(exception),
@@ -308,8 +310,209 @@ pub fn call(
     function: &str,
     args: &[Term],
 ) -> Result<Term, ExceptionSpec> {
-    match dispatch(table, module, function, args).1 {
+    let (resident, dispatch) = dispatch(table, module, function, args);
+    match dispatch {
         Dispatch::Complete(result) => result,
-        Dispatch::Yielding(_) => panic!("{module}:{function} requires a continuation driver"),
+        Dispatch::Yielding(start) => drive_unsigned(resident, start),
     }
+}
+
+use dreamvm_error::{
+    YieldingBifStep, YieldingBuildTarget, YieldingEquality, YieldingListCell,
+    YieldingMapSnapshotId, YieldingMapSnapshotStep, YieldingResumeContext,
+    YieldingResumeDestination, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
+};
+use std::num::NonZeroU64;
+
+struct UnsignedDestination {
+    resident: Resident,
+    roots: Vec<usize>,
+    result: Option<Result<Term, ExceptionSpec>>,
+}
+impl UnsignedDestination {
+    fn root_index(&self, root: YieldingRootId) -> Result<usize, YieldingResumeFailure> {
+        let (wrapper, slot, generation) = root.resident_parts();
+        if wrapper != NonZeroU64::MIN || generation != NonZeroU64::MIN {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        self.roots
+            .get(slot)
+            .copied()
+            .ok_or(YieldingResumeFailure::InvalidRoot)
+    }
+    fn with_root<R>(
+        &self,
+        root: YieldingRootId,
+        read: impl for<'view> FnOnce(
+            dreamvm_term::RegionSetTermRef<'view>,
+        )
+            -> Result<R, dreamvm_term::RegionSetTermProjectionRejection>,
+    ) -> Result<R, YieldingResumeFailure> {
+        let index = self.root_index(root)?;
+        let word = self.resident.words[index];
+        self.resident
+            .owner
+            .with_term_ref(&self.resident.lease, word, read)
+            .map_err(|_| YieldingResumeFailure::InvalidRoot)?
+            .map_err(|_| YieldingResumeFailure::Projection)
+    }
+}
+impl YieldingResumeDestination for UnsignedDestination {
+    fn binary_len(&mut self, root: YieldingRootId) -> Result<Option<usize>, YieldingResumeFailure> {
+        self.with_root(root, |value| value.binary_len())
+    }
+    fn copy_binary_window(
+        &mut self,
+        root: YieldingRootId,
+        start: usize,
+        destination: &mut [u8],
+    ) -> Result<bool, YieldingResumeFailure> {
+        self.with_root(root, |value| value.copy_binary_window(start, destination))
+    }
+    fn integer_sign_magnitude(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<dreamvm_term::RegionSetIntegerSignMagnitude, YieldingResumeFailure> {
+        self.with_root(root, |value| value.integer_sign_magnitude())
+    }
+    fn copy_integer_limb_window(
+        &mut self,
+        root: YieldingRootId,
+        start: usize,
+        destination: &mut [u64],
+    ) -> Result<Option<usize>, YieldingResumeFailure> {
+        self.with_root(root, |value| {
+            value.copy_integer_limb_window(start, destination)
+        })
+    }
+    fn atom_identity(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<erly_symbols::Atom>, YieldingResumeFailure> {
+        self.with_root(root, |value| value.as_atom())
+    }
+    fn install_term_plan(
+        &mut self,
+        plan: PreparedTermBuildPlan,
+        local_roots: &[YieldingRootId],
+        target: YieldingBuildTarget,
+    ) -> Result<(), YieldingResumeFailure> {
+        assert!(
+            local_roots.is_empty(),
+            "unsigned codecs build a rootless scalar result"
+        );
+        assert_eq!(target, YieldingBuildTarget::Return);
+        let word = self.resident.install(plan, &[]);
+        self.result = Some(Ok(self.resident.project(word)));
+        Ok(())
+    }
+    fn install_badarg(&mut self) -> Result<(), YieldingResumeFailure> {
+        self.result = Some(Err(ExceptionSpec::Badarg));
+        Ok(())
+    }
+    fn install_system_limit(&mut self) -> Result<(), YieldingResumeFailure> {
+        self.result = Some(Err(ExceptionSpec::SystemLimit));
+        Ok(())
+    }
+    fn pop_list_root(
+        &mut self,
+        _source: YieldingRootId,
+    ) -> Result<YieldingListCell, YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+    fn tuple_arity(
+        &mut self,
+        _tuple: YieldingRootId,
+    ) -> Result<Option<usize>, YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+    fn retain_tuple_element(
+        &mut self,
+        _tuple: YieldingRootId,
+        _index: usize,
+    ) -> Result<YieldingRootId, YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+    fn retain_root(
+        &mut self,
+        _source: YieldingRootId,
+    ) -> Result<YieldingRootId, YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+    fn release_root(&mut self, _root: YieldingRootId) -> Result<(), YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+    fn roots_equal(
+        &mut self,
+        _left: YieldingRootId,
+        _right: YieldingRootId,
+        _relation: YieldingEquality,
+    ) -> Result<bool, YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+    fn root_hash(&mut self, _root: YieldingRootId) -> Result<u64, YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+    fn small_integer(
+        &mut self,
+        _root: YieldingRootId,
+    ) -> Result<Option<i64>, YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+    fn install_map_snapshot_step(
+        &mut self,
+        _snapshot: YieldingMapSnapshotId,
+        _accumulator: YieldingRootId,
+    ) -> Result<YieldingMapSnapshotStep, YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+    fn install_return_root(&mut self, _root: YieldingRootId) -> Result<(), YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+    fn install_length_badarg(
+        &mut self,
+        _original: YieldingRootId,
+    ) -> Result<(), YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+}
+fn drive_unsigned(
+    resident: Resident,
+    start: dreamvm_error::YieldingBifStart,
+) -> Result<Term, ExceptionSpec> {
+    assert_eq!(start.map_snapshot_seed_count(), 0);
+    let count = start.root_seed_count();
+    let roots = (0..count)
+        .map(|index| {
+            let YieldingRootSeed::Argument(argument) =
+                start.root_seed(index).expect("declared root")
+            else {
+                panic!("unsigned codecs retain only actual arguments");
+            };
+            assert!(argument < resident.words.len());
+            argument
+        })
+        .collect();
+    let ids = (0..count)
+        .map(|index| YieldingRootId::from_resident_parts(NonZeroU64::MIN, index, NonZeroU64::MIN))
+        .collect::<Vec<_>>();
+    let mut continuation = start.bind(&ids, &[]).expect("qualified root seed cohort");
+    let mut destination = UnsignedDestination {
+        resident,
+        roots,
+        result: None,
+    };
+    for _ in 0..256 {
+        match continuation
+            .resume(&mut YieldingResumeContext::new(&mut destination))
+            .expect("current resident codec sources")
+        {
+            YieldingBifStep::Yielded { .. } => assert!(destination.result.is_none()),
+            YieldingBifStep::Complete { .. } => {
+                return destination.result.expect("installed codec terminal");
+            }
+            _ => panic!("unsigned codecs do not install asynchronous traps"),
+        }
+    }
+    panic!("unsigned codec exceeded bounded test slices")
 }
