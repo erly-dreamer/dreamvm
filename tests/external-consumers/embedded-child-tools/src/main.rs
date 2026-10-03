@@ -63,21 +63,27 @@ fn run(bundle: RuntimeBundle) -> Result<(), Box<dyn std::error::Error>> {
 
     let first_module = first
         .node()
-        .compile_and_load_blocking(PROBE, Duration::from_secs(10))?;
+        .compile_and_load_blocking(PROBE, Duration::from_secs(10))
+        .map_err(|error| format!("first VM compile_and_load: {error}"))?;
     let second_module = second
         .node()
-        .compile_and_load_blocking(PROBE, Duration::from_secs(10))?;
+        .compile_and_load_blocking(PROBE, Duration::from_secs(10))
+        .map_err(|error| format!("second VM compile_and_load: {error}"))?;
     assert_eq!(first_module.as_str(), "child_tool_probe");
     assert_eq!(second_module.as_str(), "child_tool_probe");
 
     let (first_mix, first_rebar): (CommandResult, CommandResult) =
-        first.node().eval_blocking("child_tool_probe", "run", &[] as &[u8], CHILD_EVAL_DEADLINE)?;
+        first
+            .node()
+            .eval_blocking("child_tool_probe", "run", &[] as &[u8], CHILD_EVAL_DEADLINE)
+            .map_err(|error| format!("first VM child_tool_probe:run/0 eval: {error}"))?;
     let (second_mix, second_rebar): (CommandResult, CommandResult) = second.node().eval_blocking(
         "child_tool_probe",
         "run",
         &[] as &[u8],
         CHILD_EVAL_DEADLINE,
-    )?;
+    )
+    .map_err(|error| format!("second VM child_tool_probe:run/0 eval: {error}"))?;
 
     for (mix, rebar) in [(&first_mix, &first_rebar), (&second_mix, &second_rebar)] {
         assert_eq!(mix.1, 0, "mix failed: {}", mix.2);
