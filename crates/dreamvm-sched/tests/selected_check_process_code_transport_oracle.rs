@@ -20,7 +20,9 @@ use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::{ProcessExecutionRootKind, ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason, SchedulerSet};
-use dreamvm_term::{AtomIndex, OwnedTerm, Pid as DreamPid, Term, VmIdentityDomain};
+use dreamvm_term::{AtomIndex, OwnedTerm, Pid as DreamPid, VmIdentityDomain};
+
+use erly_etf::Term;
 
 const CALLER_HOME: usize = 0;
 const HOLDER_HOME: usize = 1;
@@ -34,7 +36,7 @@ fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> LocalPidKey {
         .expect("the CPC placement table contains only local pids")
 }
 
-fn lower_fixture(atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
+fn lower_fixture(bifs: &BifTable) -> DreamModule {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("purge_live_frame"))
         .expect("parse purge_live_frame.beam");
     lower(&repr, bifs).expect("lower purge live-frame fixture")
@@ -52,12 +54,17 @@ impl Scenario {
     fn new() -> Self {
         let atoms = AtomTable::default();
         let bifs = BifTable::new();
-        let module_v1 = lower_fixture(&atoms, &bifs);
-        let module_name = module_v1.name.clone();
+        let module_v1 = lower_fixture(&bifs);
+        let module_name_atom = module_v1.module_name().clone();
         let mut primary = Scheduler::new(atoms, bifs);
         let arc_v1 = primary
-            .activate_portable_module(Arc::new(module_v1.clone()))
+            .activate_portable_module(Arc::new(module_v1))
             .expect("publish fixture v1 through joined activation");
+
+        let module_name = primary
+            .atom_table()
+            .intern(module_name_atom.as_str())
+            .expect("intern module");
 
         let placement: Placement = Arc::new(Mutex::new(HashMap::new()));
         let resolver_placement = Arc::clone(&placement);
@@ -136,27 +143,28 @@ impl Scenario {
 
         // A distinct real lowering is the new generation. Exact Arc identity,
         // not source equality, defines the old frame held by the worker.
-        let module_v2 = lower_fixture(schedulers[CALLER_HOME].atom_table(), &BifTable::new());
+        let module_v2 = lower_fixture(&BifTable::new());
         let arc_v2 = schedulers[CALLER_HOME]
             .activate_portable_module(Arc::new(module_v2))
             .expect("publish fixture v2 and demote v1");
-        let code_entry = schedulers[CALLER_HOME]
-            .code_server()
+        let code_server = schedulers[CALLER_HOME].code_server();
+        let code_entry = code_server
             .entry(module_name.atom())
             .expect("fixture code entry");
-        assert!(Arc::ptr_eq(
-            code_entry.curr.as_ref().expect("current generation"),
-            &arc_v2
+        assert!(std::ptr::eq(
+            code_entry.current_module().expect("current generation"),
+            arc_v2.as_ref()
         ));
-        assert!(Arc::ptr_eq(
-            code_entry.old.as_ref().expect("old generation"),
-            &arc_v1
+        assert!(std::ptr::eq(
+            code_entry.old_module().expect("old generation"),
+            arc_v1.as_ref()
         ));
+        drop(code_server);
 
         Self {
             schedulers,
             placement,
-            module_v2,
+            module_v2: arc_v2,
             module_name,
             holder,
         }
@@ -167,9 +175,12 @@ impl Scenario {
             .atom_table()
             .intern(function)
             .expect("intern fixture driver");
+        let entry = self.schedulers[CALLER_HOME]
+            .prepare_selected_direct_entry(function, &args)
+            .expect("prepare CPC arguments");
         let driver = self.schedulers[CALLER_HOME].spawn_activated_module(
             Arc::clone(&self.module_v2),
-            EntryPoint { function, args },
+            entry,
             SpawnOpts::default(),
         );
         self.placement
@@ -229,8 +240,8 @@ fn assert_portable_atom(value: &OwnedTerm, expected: &str) {
 #[test]
 fn sibling_cpc_true_converges_to_dead_target_false_without_introspection_roots() {
     let mut scenario = Scenario::new();
-    let holder_term = Term::pid(scenario.holder.clone());
-    let module_term = Term::atom_indexed(scenario.module_name.clone());
+    let holder_term = Term::Pid(scenario.holder.to_erly());
+    let module_term = Term::Atom(scenario.module_name.atom().clone());
 
     let live = scenario.run_driver("check_cpc", vec![holder_term.clone(), module_term.clone()]);
     assert_portable_atom(&live, "true");

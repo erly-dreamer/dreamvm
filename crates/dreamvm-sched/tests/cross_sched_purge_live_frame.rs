@@ -18,7 +18,8 @@ use dreamvm_ir::{
 };
 use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason, SchedulerSet};
-use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
+use dreamvm_term::{AtomIndex, Pid as DreamPid};
+use erly_etf::Term;
 
 const PURGER_HOME: usize = 0;
 const HOLDER_HOME: usize = 1;
@@ -247,9 +248,12 @@ fn spawn_driver_from(
         .atom_table()
         .intern(function)
         .expect("intern driver function");
+    let entry = scenario.schedulers[PURGER_HOME]
+        .prepare_selected_direct_entry(function, &args)
+        .expect("prepare purge driver arguments");
     let driver = scenario.schedulers[PURGER_HOME].spawn_activated_module(
         module,
-        EntryPoint { function, args },
+        entry,
         SpawnOpts::default(),
     );
     scenario
@@ -283,7 +287,9 @@ fn run_driver(scenario: &mut Scenario, function: &str, args: Vec<Term>) -> Term 
 
     for _ in 0..5_000 {
         match scenario.schedulers[PURGER_HOME].run_one() {
-            RunResult::Exited(pid, _, value) if pid == driver => return value,
+            RunResult::Exited(pid, _, value) if pid == driver => {
+                return dreamvm_etf::owned_to_etf(value).expect("project purge result");
+            }
             RunResult::Exception(pid, error) if pid == driver => {
                 panic!("purge driver raised: {error:?}")
             }
@@ -298,8 +304,8 @@ fn run_driver(scenario: &mut Scenario, function: &str, args: Vec<Term>) -> Term 
 }
 
 fn atom_name(term: &Term) -> Option<&str> {
-    match term.view() {
-        ReprView::Atom(atom) => Some(atom.atom().as_str()),
+    match term {
+        Term::Atom(atom) => Some(atom.as_str()),
         _ => None,
     }
 }
@@ -307,7 +313,7 @@ fn atom_name(term: &Term) -> Option<&str> {
 #[test]
 fn soft_purge_refuses_an_old_frame_owned_by_a_sibling_scheduler() {
     let mut scenario = stage_old_frame_on_sibling();
-    let module = Term::atom_indexed(scenario.module_name.clone());
+    let module = Term::Atom(scenario.module_name.atom().clone());
 
     let verdict = run_driver(&mut scenario, "check", vec![module]);
 
@@ -328,8 +334,8 @@ fn soft_purge_refuses_an_old_frame_owned_by_a_sibling_scheduler() {
 #[test]
 fn check_process_code_detects_an_old_frame_on_a_sibling_scheduler() {
     let mut scenario = stage_old_frame_on_sibling();
-    let holder = Term::pid(scenario.holder.clone());
-    let module = Term::atom_indexed(scenario.module_name.clone());
+    let holder = Term::Pid(scenario.holder.to_erly());
+    let module = Term::Atom(scenario.module_name.atom().clone());
 
     let verdict = run_driver(&mut scenario, "check_cpc", vec![holder, module]);
 
@@ -344,7 +350,7 @@ fn check_process_code_detects_an_old_frame_on_a_sibling_scheduler() {
 #[test]
 fn hard_purge_kills_an_old_frame_holder_on_a_sibling_scheduler() {
     let mut scenario = stage_old_frame_on_sibling();
-    let module = Term::atom_indexed(scenario.module_name.clone());
+    let module = Term::Atom(scenario.module_name.atom().clone());
 
     let verdict = run_driver(&mut scenario, "do_purge", vec![module]);
 
@@ -372,7 +378,7 @@ fn hard_purge_kills_an_old_frame_holder_on_a_sibling_scheduler() {
 #[test]
 fn hard_purge_reaps_every_victim_across_bounded_kill_batches() {
     let mut scenario = stage_old_frames_on_sibling("bootstrap_many", 12);
-    let module = Term::atom_indexed(scenario.module_name.clone());
+    let module = Term::Atom(scenario.module_name.atom().clone());
     let victims = scenario.holders.clone();
     assert_eq!(
         victims.len(),
@@ -400,7 +406,7 @@ fn hard_purge_reaps_every_victim_across_bounded_kill_batches() {
 #[test]
 fn killing_the_purger_does_not_abandon_remaining_victim_batches() {
     let mut scenario = stage_old_frames_on_sibling("bootstrap_many", 12);
-    let module = Term::atom_indexed(scenario.module_name.clone());
+    let module = Term::Atom(scenario.module_name.atom().clone());
     let victims = scenario.holders.clone();
     let old_self_purger = Arc::clone(&scenario.old_self_purger_module);
     let driver = spawn_driver_from(&mut scenario, old_self_purger, "do_purge", vec![module]);
@@ -515,7 +521,10 @@ fn process_born_after_candidate_snapshot_enters_the_current_generation() {
         if let RunResult::Exited(pid, _, value) = schedulers[HOLDER_HOME].run_one()
             && pid == child
         {
-            assert_eq!(value.as_int(), Some(2));
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(value).expect("project version"),
+                Term::SmallInteger(2)
+            );
             return;
         }
     }

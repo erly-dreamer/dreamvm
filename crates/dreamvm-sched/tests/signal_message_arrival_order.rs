@@ -40,7 +40,7 @@
 //! 4. T runs: at `LoopRec` the drain folds the EXIT into the message queue at
 //!    its arrival slot (ahead of M), then matches the head -> sees the EXIT.
 //!
-//! OTP order: `{'EXIT', W, crashed}` then M. DREAM now matches; before the fix
+//! OTP order: `{'EXIT', W, system_limit}` then M. DREAM now matches; before the fix
 //! DREAM tail-appended the converted EXIT and saw M first (the pinned bug).
 //!
 //! # Status: GREEN (fixed)
@@ -54,64 +54,22 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Register};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use erly_etf::Term;
 
-/// Build a `DreamModule` that receives exactly one message and RETURNS it
-/// (so the scheduler's `Exited(_, _, value)` carries the first message the
-/// process actually consumed).
-///
-/// ```text
-/// Label(1)
-///   LoopRec { fail: Label(2), dst: X(0) }   <- peek; X(0) <- matched message
-///   RemoveMessage                            <- consume it
-///   Return                                   <- return X(0) (the message)
-/// Label(2)
-///   Wait { start: Label(1) }                 <- park if mailbox empty
-/// ```
+/// Lower the committed BEAM receiver without running it before signal arrival.
 fn receive_return_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let module_atom: erly_symbols::Atom = "recv_return".parse().expect("module atom");
-    let function_atom: erly_symbols::Atom = "run".parse().expect("function atom");
-    let atom_image =
-        dreamvm_ir::PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
-            .expect("portable atom image");
-    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
-    let func_locus = atom_image.locus_of(&function_atom).expect("function locus");
-
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::LoopRec {
-            fail: Label(2),
-            dst: Register::X(0),
-        },
-        Instruction::RemoveMessage,
-        Instruction::Return,
-        Instruction::Label { n: 2 },
-        Instruction::Wait { start: Label(1) },
-    ];
-
-    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
-    for (i, instr) in instructions.iter().enumerate() {
-        if let Instruction::Label { n } = instr {
-            label_offsets.insert(Label(*n), i);
-        }
-    }
-
-    let module = DreamModule::with_defaults(
-        atom_image,
-        mod_name,
-        vec![FunctionIr {
-            name: func_locus,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-
-    (module, atom_table.intern("run").expect("entry atom"))
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+        "selected_send_destinations",
+    ))
+    .expect("parse real receiver");
+    let module = lower(&repr, &BifTable::new()).expect("lower real receiver");
+    (
+        module,
+        atom_table.intern("receive_one").expect("receiver entry"),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -161,17 +119,22 @@ fn nonparked_link_exit_before_later_message() {
     // Step 1 (W exits): the link-EXIT lands in T's signal queue. Because T is
     // Runnable (not Waiting), exit_process takes the DEFERRED push_signal path
     // -- the residual bug's code path -- rather than the parked-case fix.
-    let crashed = {
-        let idx = sched.atom_table().intern("crashed").expect("intern");
-        ExitReason::Abnormal(Term::atom_indexed(idx))
-    };
-    sched.terminate_process(&w, crashed);
+    // This canonical scalar abnormal terminal needs no fabricated resident root.
+    sched.terminate_process(&w, ExitReason::SystemLimit);
 
-    // Step 2 (S sends T a message): M arrives in T's mailbox AFTER the EXIT.
-    let late_idx = sched.atom_table().intern("late_msg").expect("intern");
-    assert!(sched.test_with_resident_ops(|residents| {
-        residents.send(&t, Term::atom_indexed(late_idx.clone()))
-    }));
+    // Step 2: publish the later atom through the selected owned ingress.
+    let receiver_entry = sched
+        .atom_table()
+        .intern("receive_one")
+        .expect("entry atom");
+    let mut message_cohort = sched
+        .prepare_selected_direct_entry(
+            receiver_entry,
+            &[Term::Atom("late_msg".parse().expect("late atom"))],
+        )
+        .expect("prepare exact owned message cohort");
+    let late = message_cohort.args.pop().expect("one owned message");
+    assert!(sched.test_deliver_owned_message(&t, late));
 
     // Step 3 (T runs): the drain folds the EXIT into the message queue at its
     // arrival slot (ahead of M), then matches the head. The first message T
@@ -179,24 +142,17 @@ fn nonparked_link_exit_before_later_message() {
     let first = run_until_exit(&mut sched, &t);
 
     // OTP: the link-EXIT arrived first, so the first message is
-    // `{'EXIT', W, crashed}` -- and DREAM now matches (it returned `late_msg`
+    // `{'EXIT', W, system_limit}` -- and DREAM now matches (it returned `late_msg`
     // before the fix).
-    match first.view() {
-        ReprView::Tuple(elems) if elems.len() == 3 => match elems[0].view() {
-            ReprView::Atom(a) => assert_eq!(
-                a.atom().as_str(),
-                "EXIT",
-                "first message must be the link-EXIT tuple (arrival order), \
-                 not the later `late_msg`; got first element {:?}",
-                elems[0]
-            ),
-            other => panic!("expected EXIT atom as tuple head, got {other:?}"),
-        },
-        other => panic!(
-            "first message must be `{{'EXIT', W, crashed}}` (the earlier-arriving \
-             signal), but DREAM delivered the later message first: {other:?}"
-        ),
-    }
+    assert_eq!(
+        first,
+        Term::Tuple(vec![
+            Term::Atom("EXIT".parse().expect("EXIT atom")),
+            Term::Pid(w.to_erly()),
+            Term::Atom("system_limit".parse().expect("reason atom")),
+        ]),
+        "the earlier linked exit must precede late_msg",
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -213,7 +169,9 @@ fn make_scheduler() -> Scheduler {
 fn run_until_exit(sched: &mut Scheduler, pid: &dreamvm_term::Pid) -> Term {
     for _ in 0..64 {
         match sched.run_one() {
-            RunResult::Exited(ref p, _, ref value) if p == pid => return value.clone(),
+            RunResult::Exited(p, _, value) if &p == pid => {
+                return dreamvm_etf::owned_to_etf(value).expect("project first received message");
+            }
             RunResult::Drained => panic!("scheduler drained before {pid:?} exited"),
             _ => {}
         }

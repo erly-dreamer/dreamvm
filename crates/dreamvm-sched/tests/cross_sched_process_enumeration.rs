@@ -16,12 +16,11 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{
-    DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage,
-};
+use dreamvm_ir::lower;
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::{AtomIndex, Pid, ReprView, Term, VmIdentityDomain};
+use dreamvm_sched::{RunResult, Scheduler, SchedulerSet};
+use dreamvm_term::{Pid, VmIdentityDomain};
+use erly_etf::Term;
 
 type Placement = Arc<Mutex<HashMap<(u32, u32), usize>>>;
 
@@ -49,85 +48,37 @@ fn two_schedulers() -> (Vec<Scheduler>, Placement) {
     (set.into_schedulers(), placement)
 }
 
-fn call_module(
-    atoms: &AtomTable,
-    suffix: &str,
-    module: &str,
-    function: &str,
-    arity: u32,
-) -> (DreamModule, AtomIndex) {
-    let canonical = [
-        format!("cross_sched_enumeration_{suffix}"),
-        "run".into(),
-        module.into(),
-        function.into(),
-    ]
-    .map(|name| name.parse::<erly_symbols::Atom>().expect("canonical atom"));
-    let atom_image =
-        PortableModuleAtomImage::deduplicated(canonical.clone()).expect("portable atom image");
-    let [
-        module_atom,
-        entry_atom,
-        target_module_atom,
-        target_function_atom,
-    ] = &canonical;
-    let module_name = atom_image.locus_of(module_atom).expect("module locus");
-    let entry_locus = atom_image.locus_of(entry_atom).expect("entry locus");
-    let target_module = atom_image
-        .locus_of(target_module_atom)
-        .expect("target module locus");
-    let target_function = atom_image
-        .locus_of(target_function_atom)
-        .expect("target function locus");
-    let entry_name = atoms.intern("run").expect("intern entry name");
-    let mut label_offsets = LabelOffsets::new();
-    label_offsets.insert(Label(1), 0);
-    let module = DreamModule::with_defaults(
-        atom_image,
-        module_name,
-        vec![FunctionIr {
-            name: entry_locus,
-            arity,
-            entry: Label(1),
-        }],
-        vec![
-            Instruction::Label { n: 1 },
-            Instruction::CallExtOnly {
-                arity,
-                dest: ExtFunc {
-                    module: target_module,
-                    function: target_function,
-                    arity,
-                    bif_slot: None,
-                },
-            },
-        ],
-        label_offsets,
-    );
-    (module, entry_name)
-}
-
 fn run_call(
     scheduler: &mut Scheduler,
     placement: &Placement,
-    suffix: &str,
+    _suffix: &str,
     module: &str,
     function: &str,
     args: Vec<Term>,
 ) -> Term {
-    let arity = u32::try_from(args.len()).expect("test arity fits u32");
-    let (module_ir, entry) = call_module(scheduler.atom_table(), suffix, module, function, arity);
+    let bytes = dreamvm_test_fixtures::fixture_bytes("apply_intercept_dispatch_test");
+    let repr = dreamvm_loader::parse_beam(bytes).expect("parse actual dynamic apply fixture");
+    let module_ir = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower actual dynamic apply fixture");
     let module_ir = scheduler
         .activate_portable_module(Arc::new(module_ir))
         .expect("activate exact caller owner");
-    let caller = scheduler.spawn_activated_module(
-        module_ir,
-        EntryPoint {
-            function: entry,
-            args,
+    let entry = scheduler
+        .atom_table()
+        .intern("dynamic_apply")
+        .expect("dynamic apply entry");
+    let args = [
+        Term::Atom(erly_symbols::Atom::from_utf8(module.as_bytes()).unwrap()),
+        Term::Atom(erly_symbols::Atom::from_utf8(function.as_bytes()).unwrap()),
+        Term::List {
+            elements: args,
+            tail: Box::new(Term::Nil),
         },
-        SpawnOpts::default(),
-    );
+    ];
+    let prepared = scheduler
+        .prepare_selected_direct_entry(entry, &args)
+        .expect("prepare selected dynamic call arguments");
+    let caller = scheduler.spawn_activated_module(module_ir, prepared, SpawnOpts::default());
     placement
         .lock()
         .expect("placement lock poisoned")
@@ -136,25 +87,19 @@ fn run_call(
         if let RunResult::Exited(pid, _, value) = scheduler.run_one()
             && pid == caller
         {
-            return value;
+            return dreamvm_etf::owned_to_etf(value).expect("project actual enumeration result");
         }
     }
     panic!("{module}:{function} caller did not exit")
 }
 
 fn list_contains_pid(list: &Term, expected: &Pid) -> bool {
-    let mut cursor = list;
-    loop {
-        match cursor.view() {
-            ReprView::Nil => return false,
-            ReprView::Cons(head, tail) => {
-                if matches!(head.view(), ReprView::Pid(pid) if pid == expected) {
-                    return true;
-                }
-                cursor = tail;
-            }
-            other => panic!("process list must be proper, got {other:?}"),
-        }
+    match list {
+        Term::Nil => false,
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements
+            .iter()
+            .any(|value| matches!(value, Term::Pid(pid) if *pid == expected.to_erly())),
+        other => panic!("process list must be proper, got {other:?}"),
     }
 }
 
@@ -189,13 +134,13 @@ fn enumeration_bifs_include_a_sibling_owned_resident() {
         "iterator",
         "erts_internal",
         "processes_next",
-        vec![Term::int(0)],
+        vec![Term::SmallInteger(0)],
     );
-    let ReprView::Tuple(parts) = batch.view() else {
+    let Term::Tuple(parts) = &batch else {
         panic!("processes_next/1 must return a batch tuple, got {batch:?}");
     };
     assert_eq!(parts.len(), 2);
-    assert!(matches!(parts[0].view(), ReprView::Int(1)));
+    assert!(matches!(parts[0], Term::SmallInteger(1) | Term::Integer(1)));
     assert!(
         list_contains_pid(&parts[1], &sibling_pid),
         "the iterator batch must include the sibling-owned resident"
@@ -207,10 +152,12 @@ fn enumeration_bifs_include_a_sibling_owned_resident() {
         "count",
         "erlang",
         "system_info",
-        vec![Term::atom(erly_symbols::Atom::known("process_count"))],
+        vec![Term::Atom(erly_symbols::Atom::known("process_count"))],
     );
-    let ReprView::Int(count) = count.view() else {
-        panic!("system_info(process_count) must be an integer, got {count:?}");
+    let count = match &count {
+        Term::SmallInteger(count) => i64::from(*count),
+        Term::Integer(count) => i64::from(*count),
+        other => panic!("system_info(process_count) must be an integer, got {other:?}"),
     };
     assert!(
         count >= 2,
