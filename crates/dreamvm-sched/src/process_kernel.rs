@@ -12576,7 +12576,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'scope>,
-        port_table: &dreamvm_port::PortTable,
     ) -> Result<RunningYieldingSlice, dreamvm_error::YieldingResumeFailure> {
         let mut continuation = task.interp.take_resident_yielding_continuation()?;
         let (step, terminal) = {
@@ -12584,7 +12583,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 resident: self,
                 task,
                 heap_scope,
-                port_table,
             };
             let mut context = dreamvm_error::YieldingResumeContext::new(&mut destination);
             let step = continuation.resume(&mut context);

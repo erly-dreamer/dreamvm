@@ -4972,7 +4972,6 @@ impl Scheduler {
                         active_kernel.resume_running_yielding_bif(
                             task,
                             &mut heap_scope,
-                            &slot.io.port_table,
                         )
                     };
                     match yielding_slice {
