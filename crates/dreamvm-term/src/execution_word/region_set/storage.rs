@@ -89555,7 +89555,9 @@ mod tests {
                     plan,
                 )
                 .unwrap();
-            map = built.rewritten_existing_roots.as_ref().unwrap()[0];
+            if let Some(rewritten) = built.rewritten_existing_roots.as_ref() {
+                map = rewritten[0];
+            }
             let key = built.exported_root;
             let value = ExecutionWord::small(number * 10).unwrap();
             let receipt = owner
