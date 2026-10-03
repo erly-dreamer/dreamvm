@@ -44,7 +44,7 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_process::{ExitReason, OutgoingMonitorTarget, ProcessStatus, Signal, SpawnOpts};
+use dreamvm_process::{OutgoingMonitorTarget, ProcessStatus, Signal, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{
     OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Pid as DreamPid, VmIdentityDomain,
@@ -297,9 +297,21 @@ fn link_exit_cascade_reaches_sibling_scheduler_partner() {
         .expect("Q on sched 1");
 
     // Q crashes. The cascade runs under scheduler 1's Store authority.
-    scheds[SCHED_Q].terminate_process(
-        &q,
-        ExitReason::Abnormal(OwnedTerm::portable_atom(Atom::known("boom"))),
+    assert_eq!(
+        scheds[SCHED_Q].test_with_resident(&q, |process| process.flags.trap_exit),
+        Some(false),
+        "Q must not trap the authored abnormal exit"
+    );
+    start_call(
+        &mut scheds[SCHED_Q],
+        "signal_drain_sites",
+        "exit_port",
+        &[Term::Pid(q.to_erly()), atom("boom")],
+    );
+    settle(&mut scheds[SCHED_Q]);
+    assert!(
+        !scheds[SCHED_Q].test_contains_resident(&q),
+        "the real exit/2 producer must retire Q before its cascade is observed"
     );
 
     // The link-exit must have routed onto scheduler 0's inbox; drain + apply it.
@@ -355,9 +367,21 @@ fn monitor_down_cascade_reaches_sibling_scheduler_watcher() {
         .expect("Q on sched 1");
 
     // Q exits. The monitor-DOWN cascade runs under scheduler 1's Store authority.
-    scheds[SCHED_Q].terminate_process(
-        &q,
-        ExitReason::Abnormal(OwnedTerm::portable_atom(Atom::known("boom"))),
+    assert_eq!(
+        scheds[SCHED_Q].test_with_resident(&q, |process| process.flags.trap_exit),
+        Some(false),
+        "Q must not trap the authored abnormal exit"
+    );
+    start_call(
+        &mut scheds[SCHED_Q],
+        "signal_drain_sites",
+        "exit_port",
+        &[Term::Pid(q.to_erly()), atom("boom")],
+    );
+    settle(&mut scheds[SCHED_Q]);
+    assert!(
+        !scheds[SCHED_Q].test_contains_resident(&q),
+        "the real exit/2 producer must retire Q before its cascade is observed"
     );
 
     // The DOWN must have routed onto scheduler 0's inbox; drain + apply it.
