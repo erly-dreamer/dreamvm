@@ -10,9 +10,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{
-    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage, Register,
-};
+use dreamvm_ir::lower;
 use dreamvm_node_substrate::{
     HostOp, ProcessEffectAck, ProcessEffectError, QuiescenceAck, SendDest, SubstrateQuery,
 };
@@ -32,50 +30,14 @@ const SENDER_SCHED: usize = 0;
 const RECEIVER_SCHED: usize = 1;
 const THIRD_SCHED: usize = 2;
 
-fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
-    let module_atom: Atom = format!("host_op_receiver_{suffix}")
-        .parse()
-        .expect("module atom");
-    let function_atom: Atom = "loop".parse().expect("function atom");
-    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
-        .expect("portable atom image");
-    let module = atom_image.locus_of(&module_atom).expect("module locus");
-    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
-    let function = atoms.intern("loop").expect("intern function name");
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::LoopRec {
-            fail: Label(2),
-            dst: Register::X(0),
-        },
-        Instruction::Wait { start: Label(2) },
-        Instruction::Label { n: 2 },
-        Instruction::Wait { start: Label(1) },
-    ];
-    let mut label_offsets = LabelOffsets::new();
-    for (offset, instruction) in instructions.iter().enumerate() {
-        if let Instruction::Label { n } = instruction {
-            label_offsets.insert(Label(*n), offset);
-        }
-    }
-    (
-        DreamModule::with_defaults(
-            atom_image,
-            module,
-            vec![FunctionIr {
-                name: function_locus,
-                arity: 0,
-                entry: Label(1),
-            }],
-            instructions,
-            label_offsets,
-        ),
-        function,
+fn spawn_parked(scheduler: &mut Scheduler, _suffix: &str) -> DreamPid {
+    let repr = dreamvm_loader::parse_beam(
+        dreamvm_test_fixtures::fixture_bytes("waiting_suspend"),
     )
-}
-
-fn spawn_parked(scheduler: &mut Scheduler, suffix: &str) -> DreamPid {
-    let (module, function) = recv_loop_module(scheduler.atom_table(), suffix);
+    .expect("parse committed parked receiver");
+    let module = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower committed parked receiver");
+    let function = scheduler.atom_table().intern("watched").expect("intern receiver");
     let module = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate exact receive owner");

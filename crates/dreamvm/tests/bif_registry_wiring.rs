@@ -82,7 +82,7 @@ fn prim_file_device_cwd_nif_is_local_stub_only() {
         .expect("loaded prim_file NIF stub must bind");
     assert_eq!(
         t.entry_view(private).expect("private dense row").visibility,
-        dreamvm_error::BifVisibility::PrivateNif
+        dreamvm_bif_traits::BifVisibility::PrivateNif
     );
 }
 
@@ -114,7 +114,7 @@ fn crypto_streaming_nifs_are_local_stub_only() {
             t.entry_view(intercepted)
                 .expect("private crypto dense row")
                 .visibility,
-            dreamvm_error::BifVisibility::PrivateNif,
+            dreamvm_bif_traits::BifVisibility::PrivateNif,
         );
     }
 }

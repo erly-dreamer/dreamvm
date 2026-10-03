@@ -81,9 +81,20 @@ fn run_smoke() -> Vec<Term> {
     let bytes = dreamvm_test_fixtures::fixture_bytes("dbg_trace_smoke");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
     let atom_table = AtomTable::default();
-    let bif_table = BifTable::new();
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let mut bif_table = BifTable::new();
+    bif_table.extend_process_bif_resolver();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
     let mut sched = Scheduler::new(atom_table, bif_table);
+    for name in ["otp/erlang", "otp/erts_internal"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse actual trace wrapper");
+        let module = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower actual trace wrapper");
+        sched
+            .activate_portable_module(Arc::new(module))
+            .expect("activate exact trace wrapper");
+    }
     let module = sched
         .activate_portable_module(Arc::new(module))
         .expect("activate exact fixture owner");

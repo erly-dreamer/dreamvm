@@ -30,12 +30,13 @@ fn run_fixture_with_cap(fixture_name: &str, cap: u64) -> EtfTerm {
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
 
     let atom_table = AtomTable::default();
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let mut bif_table = BifTable::new();
     bif_table.extend_process_bif_resolver();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
 
     let mut sched = Scheduler::new(atom_table, bif_table);
-    for name in ["otp/erlang", "otp/erts_internal"] {
+    for name in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("parse pinned wrapper");
         let module = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())

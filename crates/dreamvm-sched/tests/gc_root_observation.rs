@@ -79,7 +79,19 @@ fn observed_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::Ato
 
 #[test]
 fn explicit_running_process_gc_records_exact_x_y_and_other_slots() {
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+    for name in ["otp/erlang", "otp/erts_internal"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse actual GC wrapper");
+        let module = dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower actual GC wrapper");
+        scheduler
+            .activate_portable_module(std::sync::Arc::new(module))
+            .expect("activate exact GC wrapper");
+    }
     let (module, function) = observed_gc_module(scheduler.atom_table());
     let module = scheduler
         .activate_portable_module(std::sync::Arc::new(module))

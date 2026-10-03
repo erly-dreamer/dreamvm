@@ -30,7 +30,9 @@ use erly_etf::Term;
 /// trace-message list.
 fn run_entry(entry_name: &str) -> Vec<Term> {
     let atom_table = AtomTable::default();
-    let bif_table = BifTable::new();
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let mut bif_table = BifTable::new();
+    bif_table.extend_process_bif_resolver();
 
     let driver: DreamModule = lower(
         &dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("tpl_xmod_driver"))
@@ -46,6 +48,15 @@ fn run_entry(entry_name: &str) -> Vec<Term> {
     .expect("lower callee");
 
     let mut sched = Scheduler::new(atom_table, bif_table);
+    for name in ["otp/erlang", "otp/erts_internal"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse actual trace wrapper");
+        let module = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower actual trace wrapper");
+        sched
+            .activate_portable_module(Arc::new(module))
+            .expect("activate exact trace wrapper");
+    }
     let driver = sched
         .activate_portable_module(Arc::new(driver))
         .expect("activate exact driver owner");

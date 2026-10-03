@@ -236,7 +236,10 @@ fn drive(
                 sched.park_for_io_public(10);
                 idle_parks += 1;
                 if idle_parks > 500 {
-                    return Err("scheduler stayed idle for five seconds".into());
+                    return Err(format!(
+                        "scheduler stayed idle for five seconds; {}",
+                        sched.render_process_snapshot()
+                    ));
                 }
             }
             _ => idle_parks = 0,
