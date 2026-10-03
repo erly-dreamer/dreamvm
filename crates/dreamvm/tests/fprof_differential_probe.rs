@@ -252,7 +252,8 @@ fn fprof_call_graph_counts_match_otp_inner(rt_handle: tokio::runtime::Handle) {
     let atoms = sched.arc_atom_table();
     let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on the OTP code path");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms)
+        .expect("kernel application descriptor admits its authored atoms");
     drop(atoms);
 
     let boot = BootScript {
