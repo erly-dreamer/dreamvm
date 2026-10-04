@@ -14446,6 +14446,103 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return RunningResidentMaterialization::Fatal(Failure::ProgramGeneration);
             }
         };
+        if pending.request.is_meta_probe() && pending.custom.is_none() {
+            let destination = match task
+                .interp
+                .selected_meta_trace_probe_destination(&pending.request)
+            {
+                Ok(destination) => destination,
+                Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+            };
+            if !matches!(destination, SelectedTraceDestination::Module { module, .. } if module.as_str() != "erl_tracer")
+            {
+                let vm = self.vm_registries.expect("qualified call trace VM");
+                let current =
+                    pending
+                        .request
+                        .meta_removal()
+                        .is_some_and(|(session, key, revision)| {
+                            dreamvm_bif_erlang::trace::selected_meta_pattern_is_current(
+                                vm, session, key, revision,
+                            )
+                        });
+                // OTP's builtin status distinguishes a dead endpoint from a
+                // live self tracer: only the former removes the breakpoint.
+                let endpoint = match destination {
+                    SelectedTraceDestination::Process(pid) => (Some(pid.clone()), None),
+                    SelectedTraceDestination::Port(port) => (None, Some(port.clone())),
+                    SelectedTraceDestination::Module { state, .. } => {
+                        match state.trace_state_endpoint() {
+                            Ok(endpoint) => endpoint,
+                            Err(_) => (None, None),
+                        }
+                    }
+                };
+                let alive = if !current {
+                    false
+                } else if let (Some(pid), None) = &endpoint {
+                    if pid.local_parts(self.context.state.identity_domain()).is_none() {
+                        false
+                    } else {
+                        match self.context.state.prepare_resident_delivery_route(pid) {
+                            Ok(route) => route.is_some(),
+                            Err(()) => return RunningResidentMaterialization::Retry(pending),
+                        }
+                    }
+                } else if let (None, Some(port)) = &endpoint {
+                    match port_table.is_port_open(port) {
+                        Ok(alive) => alive,
+                        Err(_) => {
+                            return RunningResidentMaterialization::Fatal(Failure::Publication);
+                        }
+                    }
+                } else {
+                    false
+                };
+                let (_, recipe, _) = match task.interp.take_selected_call_trace_emission(
+                    &pending.request,
+                    current_provider_generation,
+                ) {
+                    Ok(parts) => parts,
+                    Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+                };
+                // A probe recipe has no argument/source roles. The canonical
+                // route snapshot pins any tracer State through removal.
+                drop(recipe);
+                if current && !alive {
+                    if let Some((session, key, revision)) = pending.request.meta_removal()
+                        && let Some((generation, retired)) =
+                            dreamvm_bif_erlang::trace::remove_selected_meta_pattern_if_generation(
+                                vm, revision, session, key,
+                            )
+                    {
+                        task.interp.finish_selected_meta_trace_removal(
+                            &pending.request,
+                            generation,
+                            retired,
+                        );
+                    }
+                }
+                let self_tracer = endpoint.0.as_ref().is_some_and(|pid| *pid == task.pid);
+                return if current && alive && !self_tracer {
+                    match task
+                        .interp
+                        .accept_selected_builtin_meta_trace_probe(&pending.request)
+                    {
+                        Ok(()) => RunningResidentMaterialization::Installed,
+                        Err(failure) => RunningResidentMaterialization::Fatal(failure),
+                    }
+                } else {
+                    match task
+                        .interp
+                        .complete_selected_call_trace_emission(pending.request)
+                    {
+                        Ok(()) => RunningResidentMaterialization::Installed,
+                        Err(failure) => RunningResidentMaterialization::Fatal(failure),
+                    }
+                };
+            }
+        }
         if let Some(custom) = &pending.custom {
             if matches!(
                 custom,

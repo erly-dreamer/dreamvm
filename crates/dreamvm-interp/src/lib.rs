@@ -35525,6 +35525,43 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok((pending.destination, pending.recipe, pending.flags))
     }
 
+    /// Borrow the exact probe destination before any status or match effect.
+    #[doc(hidden)]
+    pub fn selected_meta_trace_probe_destination(
+        &self,
+        request: &SelectedCallTraceEmissionRequest,
+    ) -> Result<&dreamvm_trace::registry::SelectedTraceDestination, SelectedCallTraceEmissionFailure>
+    {
+        self.validate_selected_call_trace_request(request)?;
+        if !request.meta_probe {
+            return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+        }
+        Ok(&self
+            .selected_call_trace
+            .as_ref()
+            .expect("qualified probe holder")
+            .pending_emission
+            .as_ref()
+            .expect("qualified probe recipe")
+            .destination)
+    }
+
+    /// Record builtin status and call acceptance without a foreign callback owner.
+    #[doc(hidden)]
+    pub fn accept_selected_builtin_meta_trace_probe(
+        &mut self,
+        request: &SelectedCallTraceEmissionRequest,
+    ) -> Result<(), SelectedCallTraceEmissionFailure> {
+        if !self.selected_meta_trace_removal_is_current(request) {
+            return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+        }
+        self.selected_call_trace
+            .as_mut()
+            .expect("qualified builtin probe")
+            .meta_probe_accepted = true;
+        Ok(())
+    }
+
     /// Retain the accepted, root-free meta callback while the match body resumes.
     ///
     /// # Errors
@@ -35566,7 +35603,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 && holder.resume_ip == request.resume_ip
                 && holder.resume_ip == self.ip
                 && holder.meta_probe_accepted
-                && holder.meta_callback.is_some()
         })
     }
 
@@ -53084,7 +53120,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let route = holder.routes[holder.next_route].clone();
             if route.purpose == dreamvm_trace::registry::SelectedCallTraceRoutePurpose::Meta
                 && !holder.meta_probe_accepted
-                && matches!(&route.destination, dreamvm_trace::registry::SelectedTraceDestination::Module { module, .. } if module.as_str() != "erl_tracer")
             {
                 let holder = self
                     .process
@@ -58413,6 +58448,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Err(failure) => {
                     self.process
                         .charge_reductions(u32::try_from(failure.work_charged).unwrap_or(u32::MAX));
+                    self.process.withdraw_selected_trace_pattern_meta();
                     let holder = self
                         .process
                         .selected_trace_pattern_compile
@@ -58562,7 +58598,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 )
             }
             SelectedTracePatternCompileState::Publication(publication) => publication,
-            _ => return Err(SelectedTracePatternSourceFailure::StaleRequest.into()),
+            _ => {
+                if let Some(tracer) = holder.plan.meta_tracer.take() {
+                    self.process.retain_resident_code_mutation_retirement(
+                        ResidentCodeMutationRetirement::MetaTracer(tracer),
+                    );
+                }
+                return Err(SelectedTracePatternSourceFailure::StaleRequest.into());
+            }
         };
         match Self::publish_selected_trace_pattern(vm, &mut holder.plan, publication, |work| {
             self.process
@@ -58595,15 +58638,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             Err(conflict) => {
                 if conflict.missing_session {
+                    if let Some(tracer) = holder.plan.meta_tracer.take() {
+                        self.process.retain_resident_code_mutation_retirement(
+                            ResidentCodeMutationRetirement::MetaTracer(tracer),
+                        );
+                    }
                     return Err(self.selected_trace_pattern_session_error());
                 }
                 let state = match conflict.publication {
                     dreamvm_bif_erlang::trace::SelectedTracePatternPublication::Program(
                         program,
                     ) => {
-                        let program = program
-                            .downcast_arc::<SelectedTraceMatchProgram>()
-                            .ok_or(SelectedTracePatternSourceFailure::StaleRequest)?;
+                        let Some(program) = program.downcast_arc::<SelectedTraceMatchProgram>()
+                        else {
+                            if let Some(tracer) = holder.plan.meta_tracer.take() {
+                                self.process.retain_resident_code_mutation_retirement(
+                                    ResidentCodeMutationRetirement::MetaTracer(tracer),
+                                );
+                            }
+                            return Err(SelectedTracePatternSourceFailure::StaleRequest.into());
+                        };
                         SelectedTracePatternCompileState::Ready(program)
                     }
                     publication => SelectedTracePatternCompileState::Publication(publication),
