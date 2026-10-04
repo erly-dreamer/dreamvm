@@ -79,9 +79,30 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
     assert!(status.success(), "erlc failed for {name}");
 }
 
+fn on_beam_stack<R: Send>(run: impl FnOnce() -> R + Send) -> R {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("code-loading-beam".to_owned())
+            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+            .spawn_scoped(scope, run)
+            .expect("start canonical BEAM test thread")
+            .join()
+            .unwrap_or_else(|incident| std::panic::resume_unwind(incident))
+    })
+}
+
 /// Drive a single `caller:f/1` arm and return the exit value.
 /// Panics if the process raises an unhandled exception at the scheduler level.
 fn run_arm_result(
+    fixture_dir: &Path,
+    extra_ebins: &[PathBuf],
+    module_name: &str,
+    arm: &str,
+) -> EtfTerm {
+    on_beam_stack(|| run_arm_result_on_beam_stack(fixture_dir, extra_ebins, module_name, arm))
+}
+
+fn run_arm_result_on_beam_stack(
     fixture_dir: &Path,
     extra_ebins: &[PathBuf],
     module_name: &str,
@@ -341,6 +362,10 @@ fn load_binary_nonbinary_bytes_raises_function_clause() {
 
 #[test]
 fn load_file_forces_reload_of_already_loaded_module() {
+    on_beam_stack(load_file_forces_reload_of_already_loaded_module_on_beam_stack);
+}
+
+fn load_file_forces_reload_of_already_loaded_module_on_beam_stack() {
     let Some((erlc, stdlib)) = code_loading_tools("load_file_forces_reload") else {
         return;
     };
