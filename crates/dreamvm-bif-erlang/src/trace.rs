@@ -1720,10 +1720,12 @@ impl SelectedTrace4FlagParser {
 }
 
 struct SelectedTrace4Seed {
-    handle: Arc<SelectedTraceSessionHandle>,
+    handle: Option<Arc<SelectedTraceSessionHandle>>,
+    session_id: u64,
     caller: DreamPid,
     target: Option<DreamPid>,
     enable: Option<bool>,
+    flags_argument: usize,
 }
 
 impl YieldingBifSeed for SelectedTrace4Seed {
@@ -1732,7 +1734,7 @@ impl YieldingBifSeed for SelectedTrace4Seed {
     }
 
     fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
-        (index == 0).then_some(YieldingRootSeed::Argument(3))
+        (index == 0).then_some(YieldingRootSeed::Argument(self.flags_argument))
     }
 
     fn bind(
@@ -1746,9 +1748,13 @@ impl YieldingBifSeed for SelectedTrace4Seed {
         if !map_snapshots.is_empty() {
             return Err(YieldingResumeFailure::InvalidRoot);
         }
-        let session_has_tracer = !matches!(self.handle.tracer(), SelectedSessionTracer::Undefined);
+        let session_has_tracer = self
+            .handle
+            .as_ref()
+            .is_some_and(|handle| !matches!(handle.tracer(), SelectedSessionTracer::Undefined));
         Ok(Box::new(SelectedTrace4Continuation {
             handle: self.handle,
+            session_id: self.session_id,
             caller: self.caller,
             target: self.target,
             enable: self.enable,
@@ -1769,9 +1775,10 @@ enum SelectedTrace4Error {
 }
 
 struct SelectedTrace4Continuation {
-    /// Pins the exact magic-reference owner through every yielding slice and
-    /// publication retry, including a final-handle drop by another process.
-    handle: Arc<SelectedTraceSessionHandle>,
+    /// Pins a custom session's magic-reference owner through every yielding
+    /// slice and publication retry. The permanent legacy session needs no pin.
+    handle: Option<Arc<SelectedTraceSessionHandle>>,
+    session_id: u64,
     caller: DreamPid,
     target: Option<DreamPid>,
     enable: Option<bool>,
@@ -1841,10 +1848,10 @@ impl YieldingBifContinuation for SelectedTrace4Continuation {
                             Some(SelectedTraceDestination::Module { module, state }) => {
                                 Some(YieldingTraceDestination::Module { module, state })
                             }
-                            None if matches!(
-                                self.handle.tracer(),
-                                SelectedSessionTracer::Undefined
-                            ) =>
+                            None
+                                if self.handle.as_ref().is_none_or(|handle| {
+                                    matches!(handle.tracer(), SelectedSessionTracer::Undefined)
+                                }) =>
                             {
                                 Some(YieldingTraceDestination::Process(self.caller.clone()))
                             }
@@ -1855,7 +1862,7 @@ impl YieldingBifContinuation for SelectedTrace4Continuation {
                     };
                     self.request = Some(YieldingTrace4Request {
                         purpose: dreamvm_error::YieldingTrace4Purpose::Ordinary,
-                        session_id: self.handle.identity().id(),
+                        session_id: self.session_id,
                         target: dreamvm_error::YieldingTraceTarget::Process(target),
                         enable,
                         flags: parsed.flags,
@@ -2228,7 +2235,9 @@ pub fn bif_erts_internal_trace_4_selected<'call>(
         Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
     };
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedTrace4Seed {
-        handle,
+        session_id: handle.identity().id(),
+        handle: Some(handle),
+        flags_argument: 3,
         caller: caller.clone(),
         target,
         enable,
