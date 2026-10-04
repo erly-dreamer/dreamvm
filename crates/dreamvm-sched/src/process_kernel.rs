@@ -78805,9 +78805,13 @@ mod tests {
     #[test]
     fn selected_trap_rejection_preserves_the_unpublished_destination() {
         let (mut kernel, pid) = selected_parked_trap_kernel();
-        kernel
-            .with_resident_mut(&pid, |process| process.status = ProcessStatus::Waiting)
+        let mut lease = kernel
+            .residents
+            .lease_pid(&pid)
+            .expect("the fixture Store remains coherent")
             .expect("the fixture resident remains live");
+        lease.process_mut().status = ProcessStatus::Waiting;
+        lease.finish_parked();
         let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
             debug_assert!(roots.is_empty());
             let result = builder.small(91)?;
@@ -78878,9 +78882,13 @@ mod tests {
     #[test]
     fn selected_owned_role_raise_rejection_publishes_no_partial_exception() {
         let (mut kernel, pid) = selected_parked_trap_kernel();
-        kernel
-            .with_resident_mut(&pid, |process| process.status = ProcessStatus::Waiting)
+        let mut lease = kernel
+            .residents
+            .lease_pid(&pid)
+            .expect("the fixture Store remains coherent")
             .expect("the fixture resident remains live");
+        lease.process_mut().status = ProcessStatus::Waiting;
+        lease.finish_parked();
         let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
             let reason = builder.existing(
                 roots
@@ -80610,6 +80618,20 @@ mod tests {
     fn taskless_signal_drain_builds_deferred_message_in_bounded_turns() {
         let mut kernel = claimed_kernel();
         let pid = kernel.spawn_resident(SpawnOpts::default());
+        let take_message = |kernel: &mut ProcessKernel| {
+            // Detachment retains its exact candidate on the first turn. Drive
+            // that same owner without advancing the deferred-message builder.
+            for _ in 0..64 {
+                match kernel.test_take_mailbox_message(&pid) {
+                    Ok(message) => return message,
+                    Err(SelectedFileDeviceMailboxTakeFailure::Source(
+                        dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                    )) => {}
+                    Err(failure) => panic!("mailbox observation refused: {failure:?}"),
+                }
+            }
+            panic!("the retained mailbox observation did not finish in 64 turns")
+        };
         let publish_scalar = |kernel: &mut ProcessKernel, value| {
             let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
                 assert!(roots.is_empty());
@@ -80653,15 +80675,13 @@ mod tests {
             })
             .expect("live process");
         assert_eq!(
-            kernel
-                .test_take_mailbox_message(&pid)
-                .unwrap()
+            take_message(&mut kernel)
                 .unwrap()
                 .as_portable_small(),
             Some(1)
         );
         assert!(
-            kernel.test_take_mailbox_message(&pid).unwrap().is_none(),
+            take_message(&mut kernel).is_none(),
             "later traffic cannot overtake the unfinished placeholder"
         );
         assert!(matches!(
@@ -80677,7 +80697,7 @@ mod tests {
             })
             .expect("live process");
         for expected in ["http", "tcp_passive"] {
-            let message = kernel.test_take_mailbox_message(&pid).unwrap().unwrap();
+            let message = take_message(&mut kernel).unwrap();
             let path = dreamvm_term::OwnedTermRolePath::root()
                 .tuple_field(0)
                 .unwrap();
@@ -80695,14 +80715,12 @@ mod tests {
             );
         }
         assert_eq!(
-            kernel
-                .test_take_mailbox_message(&pid)
-                .unwrap()
+            take_message(&mut kernel)
                 .unwrap()
                 .as_portable_small(),
             Some(2)
         );
-        assert!(kernel.test_take_mailbox_message(&pid).unwrap().is_none());
+        assert!(take_message(&mut kernel).is_none());
         assert_eq!(
             drops.load(Ordering::SeqCst),
             1,
