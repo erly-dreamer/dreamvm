@@ -51342,6 +51342,7 @@ impl ProcessKernel {
     }
 
     /// Advance only the exact task's retained source-free trace cohort.
+    #[cfg(feature = "beam")]
     pub(crate) fn advance_selected_rootless_trace(
         &mut self,
         pid: &DreamPid,
@@ -71855,6 +71856,12 @@ impl ProcessKernel {
                                 |residents| host.drive(residents),
                             )
                         });
+                        #[cfg(feature = "beam")]
+                        if matches!(outcome.stop, dreamvm_rust_process::SelectedRustProcessDriveStop::MessageDispatched) {
+                            // The callback already consumed its detached owner. A
+                            // later collection retry must not replay that callback.
+                            lease.process_mut().request_gc(dreamvm_process::GcRequest::Major);
+                        }
                         lease.finish_parked();
                         SelectedHostServiceOutcome::Drive(Some(outcome))
                     }
@@ -71938,6 +71945,8 @@ impl ProcessKernel {
             )
         };
         progressed |= host_progressed;
+        #[cfg(feature = "beam")]
+        self.collect_drained_rust_host_heaps();
 
         for (pid, selected) in selected_exits {
             match selected {
@@ -71956,6 +71965,70 @@ impl ProcessKernel {
             }
         }
         (progressed, Vec::new())
+    }
+
+    /// Reclaim consumed host messages under the canonical complete root owner.
+    /// A refused collection leaves the process request intact and never invokes
+    /// a user callback. This runs only after the attachment drive borrow ends.
+    #[cfg(feature = "beam")]
+    fn collect_drained_rust_host_heaps(&mut self) {
+        let mut hosts = Vec::new();
+        if hosts.try_reserve_exact(self.host_attachments.pids().count()).is_err() {
+            return;
+        }
+        hosts.extend(self.host_attachments.pids().cloned());
+        let accounting = Arc::clone(&self.gc_accounting);
+        for pid in hosts {
+            let Some((directory, key)) = self.host_attachments.active_identity(&pid) else {
+                continue;
+            };
+            let Ok((state, residents, mut native_owner)) = self.split_rust_host_gc_owner(
+                &pid, directory, crate::host_attachment::RustHostEffectPurpose::Live,
+            ) else {
+                continue;
+            };
+            let Some(mut lease) = residents.lease_pid(&pid)
+                .expect("an active host has coherent resident authority") else {
+                continue;
+            };
+            let term_lease = state.term_domain_lease();
+            let collected = lease.with_rust_host_gc_scope(key, |process, mut heap, mut store| {
+                if process.flags.gc_request.is_none()
+                    || process.inbox.message_len() != 0
+                    || process.has_deferred_message_builders()
+                    || matches!(process.status, ProcessStatus::Exiting(_) | ProcessStatus::Exited)
+                {
+                    return None;
+                }
+                let min_heap_size = process.flags.min_heap_size;
+                let plan = RootCountPlan::rust_host(process);
+                let authorities = RustHostResidentRootAuthorities {
+                    state: state.gc_root_authorities(), store: store.reborrow(),
+                };
+                let scope = RootScope::split_rust_host(process, authorities, native_owner.reborrow());
+                let inventory = RustHostRootInventory::new(scope, plan);
+                let mut zero_roots = None;
+                let commit = heap.collect_with_region_root_inventory_and_max_heap_semantics(
+                    term_lease, dreamvm_term::RegionSetCollectionKind::Full,
+                    min_heap_size, 0, |admission| {
+                        let inventory = inventory.admit(admission)?;
+                        let (roots, zero, post_collection) = inventory.into_process_region_collection_parts();
+                        zero_roots = Some(zero);
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((roots, post_collection, None))
+                    },
+                ).ok()?;
+                drop(zero_roots);
+                let _ = process.take_gc_request();
+                Some((commit.stats, commit.retirement_incident))
+            });
+            lease.restore_origin().expect("host collection restores its exact membership");
+            if let Ok(Some((stats, retirement_incident))) = collected {
+                accounting.record(&stats);
+                if retirement_incident {
+                    tracing::error!(target: "dreamvm_sched::rust_host", "host collection committed after contained owner retirement panic");
+                }
+            }
+        }
     }
 
     /// Settle one selected file-device receive event before host dispatch.

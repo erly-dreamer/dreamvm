@@ -3365,7 +3365,13 @@ to the RegionSet collector for minor and full sweeps. Hibernate takes the same
 uniform physical representation but starts only after proving the inbox and
 pending signal set empty, so its physical and semantic sizes coincide and its
 hibernate limit may compact below the ordinary minimum. The scheduler does not
-maintain a per-message accounting sidecar or a second off-heap mailbox arm.
+maintain a per-message accounting sidecar or a second off-heap mailbox arm. Native Rust
+hosts mark consumed-message reclamation after a completed callback and run
+the same full collector once their inbox drains. The exact attachment,
+process metadata, Store and native state participate in the complete root
+inventory. Prepublication refusal retains the collection request without
+replaying callbacks; committed statistics and contained retirement are
+settled after the resident lease ends.
 
 ## Shutdown
 
