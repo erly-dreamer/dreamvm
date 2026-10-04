@@ -32,6 +32,12 @@ attempt cleanup remain in one source-free retirement receipt until the slot
 releases its code, heap and resident guards; another opcode cannot overwrite
 that receipt.
 
+The OTP `code_server:is_loaded/1` leaf uses the same selected code-service
+query as public `code:is_loaded/1`. This lets local calls within the real
+`code` wrapper observe the canonical loaded-module authority without an ETS
+module-directory mirror. Nonatom keys accepted by the private OTP lookup
+return `false`; public wrapper guards retain their ordinary error behavior.
+
 ## Purpose
 
 `dreamvm-interp` executes lowered `DreamModule` instructions for one BEAM

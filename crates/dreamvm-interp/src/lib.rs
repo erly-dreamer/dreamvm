@@ -53691,13 +53691,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         let selected_query_operation = match (module_name, func_name, arity) {
             ("code", "all_available", 0) => Some(CodeServiceOperation::AllAvailable),
-            ("code", "is_loaded", 1) => {
+            ("code" | "code_server", "is_loaded", 1) => {
                 let terms = self.proc_ctx.as_deref()?.term_context?;
                 let module = with_selected_resident_term(terms, self.process.x_regs[0], |value| {
-                    value.as_atom().map_err(|_| ())?.ok_or(())
+                    value.as_atom().map_err(|_| ())
                 })
                 .ok()?;
-                Some(CodeServiceOperation::IsLoaded(module))
+                if let Some(module) = module {
+                    Some(CodeServiceOperation::IsLoaded(module))
+                } else if module_name == "code_server" {
+                    // OTP's private moddb contains module atom keys only, but
+                    // its unguarded lookup accepts every valid Erlang key.
+                    let site = if is_tail {
+                        ResidentStatelessBifSite::CallExtOnly
+                    } else {
+                        ResidentStatelessBifSite::CallExt
+                    };
+                    let owner = self.cur_module.owner().dispatch_borrow();
+                    return Some(self.process.prepare_selected_compatibility_build(
+                        site,
+                        is_tail,
+                        owner,
+                        ResidentCompatibilityBuildAnswer::Atom(erly_symbols::Atom::known("false")),
+                    ).and_then(|()| self.finish_resident_stateless_bif_replay()));
+                } else {
+                    None
+                }
             }
             _ => None,
         };
@@ -61394,6 +61413,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 | "dreamvm_on_load_coordinator"
                 // code loading and purging.
                 | "code"
+                | "code_server"
                 | "erts_code_purger"
                 // boot, distribution, and loader entry points.
                 | "init"
@@ -72524,6 +72544,7 @@ mod tests {
             ),
             "the hidden on-load completion intercept must pass the pre-filter"
         );
+        assert!(Dispatcher::<'_, '_, LatencyPolicy>::module_may_intercept("code_server"));
         for module in ["gen_tcp", "gen_udp", "gen_sctp"] {
             assert!(Dispatcher::<'_, '_, LatencyPolicy>::module_may_intercept(
                 module

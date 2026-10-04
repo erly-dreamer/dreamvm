@@ -1,24 +1,9 @@
-//! Differential regression for `code:get_doc/1` (parity gap #179).
+//! Real-BEAM regression for the three documentation outcomes of `code:get_doc/1`.
 //!
-//! `code:get_doc/1` (used by `edlin_expand:expand_name/5` for remsh tab
-//! completion) is pure Erlang in OTP: `which(Mod)` -> `beam_lib:chunks(Fn,
-//! ["Docs"])` -> `{ok, binary_to_term(Bin)}` (lib/kernel/src/code.erl:1860,
-//! 1896-1902). On DREAM the bytecode path reaches `code_server:is_loaded/1`
-//! (code_server.erl:75) via *local* calls, so the `code:is_loaded/1`
-//! interception never fires; the real `ets:lookup(code_server, Mod)` runs
-//! against a moddb table DREAM never populates and the call reports
-//! `{error, non_existing}` for every loaded module (or an `ets:lookup` BADARG
-//! when the table is absent). DREAM intercepts `code:get_doc/1` in
-//! `dispatch_code_bif` and reads the "Docs" chunk on demand instead.
-//!
-//! This drives `code:get_doc/1` from real interpreted Erlang through the
-//! scheduler + CallExt dispatch path and asserts the three OTP-verified
-//! outcomes:
-//!   * module WITH a Docs chunk    -> `{ok, #docs_v1{}}`
-//!   * module WITHOUT a Docs chunk -> `{error, missing}`
-//!   * non-existent module         -> `{error, non_existing}`
-//!
-//! Skips when the `mise`-pinned OTP 29.0.5 `erlc` is absent.
+//! The pinned OTP code wrapper executes through the ordinary selected code
+//! service, file and BEAM chunk readers. The test provides actual OTP code
+//! paths for its dependencies and real files with and without a Docs chunk.
+//! It checks documentation present, documentation missing and module absent.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,7 +14,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use erly_etf::Term;
 
 fn erlc_path() -> Option<PathBuf> {
     let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
@@ -65,14 +50,35 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
     p
 }
 
-/// Drive `caller:run/0` through the scheduler and return its result Term.
+/// Drive the real caller and project its selected owned result for assertions.
 fn drive_caller(dir: &Path, caller: &str) -> (Scheduler, Term) {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut sched = Scheduler::new(AtomTable::default(), bifs);
     sched.code_path_mut().add_pathz(dir.to_path_buf());
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP runtime");
+    for application in ["kernel", "stdlib", "erts"] {
+        let ebin = otp
+            .app_ebin(application)
+            .expect("pinned OTP application path");
+        sched.code_path_mut().add_pathz(ebin);
+    }
+    // Execute the public wrapper; its dependencies use ordinary code autoload.
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/code"))
+        .expect("parse pinned code wrapper");
+    let module = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower pinned code wrapper");
+    sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate pinned code wrapper");
 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
+    let module: DreamModule =
+        lower(&repr, sched.arc_environment().bifs.bif_table.as_ref()).expect("lower caller");
     let module = sched
         .activate_portable_module(Arc::new(module))
         .expect("activate exact caller owner");
@@ -88,11 +94,26 @@ fn drive_caller(dir: &Path, caller: &str) -> (Scheduler, Term) {
     );
     for _ in 0..8_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if pid == entry => return (sched, value),
+            RunResult::Exited(pid, _, value) if pid == entry => {
+                return (
+                    sched,
+                    dreamvm_etf::owned_to_etf(value).expect("project selected get_doc result"),
+                );
+            }
             RunResult::Exception(pid, err) if pid == entry => {
+                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &err {
+                    panic!(
+                        "entry raised {:?}: {:?}, stack {:?}",
+                        exception.class(),
+                        dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                        dreamvm_etf::owned_to_etf(exception.stacktrace().clone())
+                    );
+                }
                 panic!("entry raised: {err:?}")
             }
-            RunResult::Drained => panic!("scheduler drained with no exit"),
+            // A retained code-service future can be parked with no runnable
+            // BEAM slot. Its canonical wake resumes this same entry.
+            RunResult::Drained => sched.park_for_io_public(1),
             _ => {}
         }
     }
@@ -103,6 +124,16 @@ fn drive_caller(dir: &Path, caller: &str) -> (Scheduler, Term) {
 /// docs present, docs absent, module absent -- with no `ets:lookup` BADARG.
 #[test]
 fn code_get_doc_matches_otp_three_cases() {
+    std::thread::Builder::new()
+        .name("code-get-doc-oracle".into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(code_get_doc_matches_otp_three_cases_on_stack)
+        .expect("spawn BEAM interpreter thread")
+        .join()
+        .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+}
+
+fn code_get_doc_matches_otp_three_cases_on_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
@@ -154,19 +185,19 @@ fn code_get_doc_matches_otp_three_cases() {
     let (sched, result) = drive_caller(&dir, "gd_caller");
 
     // Expect {ok_docs, {error, missing}, {error, non_existing}}.
-    let ReprView::Tuple(t) = result.view() else {
+    let Term::Tuple(t) = &result else {
         panic!("run/0 did not return a tuple: {result:?}");
     };
     assert_eq!(t.len(), 3, "expected a 3-tuple, got {result:?}");
 
     let atom_str = |term: &Term| -> Option<String> {
-        match term.view() {
-            ReprView::Atom(a) => Some(a.atom().as_str().to_string()),
+        match term {
+            Term::Atom(a) => Some(a.as_str().to_string()),
             _ => None,
         }
     };
     let error_reason = |term: &Term| -> Option<String> {
-        let ReprView::Tuple(inner) = term.view() else {
+        let Term::Tuple(inner) = term else {
             return None;
         };
         if inner.len() != 2 || atom_str(&inner[0]).as_deref() != Some("error") {
