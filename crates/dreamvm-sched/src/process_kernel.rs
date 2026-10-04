@@ -14016,7 +14016,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return RunningResidentMaterialization::Fatal(failure);
         }
         if pending.port.is_none() {
-            let (destination, recipe) = match task
+            let (destination, recipe, flags) = match task
                 .interp
                 .take_selected_call_trace_emission(&pending.request, current_provider_generation)
             {
@@ -14068,6 +14068,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 &pending.request,
                                 SelectedTraceDestination::Process(tracer),
                                 recipe,
+                                flags,
                             ) {
                                 Ok(()) => RunningResidentMaterialization::Retry(pending),
                                 Err((failure, recipe)) => {
@@ -14084,6 +14085,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 &pending.request,
                                 SelectedTraceDestination::Process(tracer),
                                 failure.into_recipe(),
+                                flags,
                             ) {
                                 Ok(()) => RunningResidentMaterialization::Retry(pending),
                                 Err((failure, recipe)) => {

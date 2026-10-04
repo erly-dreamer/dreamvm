@@ -3354,6 +3354,8 @@ struct SelectedCompletedCallTraceEntry {
 #[derive(Debug)]
 struct SelectedReturnTraceRoute {
     session_id: u64,
+    /// Exact option flags frozen with this session's terminal mark.
+    flags: u32,
     mark: Option<dreamvm_bif_erlang::trace::SelectedExceptionFromTraceMark>,
     exception: bool,
     return_from: bool,
@@ -5492,6 +5494,7 @@ mod selected_trace_pattern_call_cost_tests {
 }
 
 struct SelectedCallTracePendingEmission {
+    flags: u32,
     destination: dreamvm_trace::registry::SelectedTraceDestination,
     recipe: dreamvm_process::ResidentCallTraceRecipe,
 }
@@ -35010,6 +35013,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         (
             dreamvm_trace::registry::SelectedTraceDestination,
             dreamvm_process::ResidentCallTraceRecipe,
+            u32,
         ),
         SelectedCallTraceEmissionFailure,
     > {
@@ -35031,7 +35035,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .pending_emission
             .take()
             .expect("a validated call-trace request retains its recipe");
-        Ok((pending.destination, pending.recipe))
+        Ok((pending.destination, pending.recipe, pending.flags))
     }
 
     /// Restore an unpublished recipe before yielding the exact call boundary.
@@ -35041,6 +35045,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &SelectedCallTraceEmissionRequest,
         destination: dreamvm_trace::registry::SelectedTraceDestination,
         recipe: dreamvm_process::ResidentCallTraceRecipe,
+        flags: u32,
     ) -> Result<
         (),
         (
@@ -35058,6 +35063,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err((SelectedCallTraceEmissionFailure::StaleRequest, recipe));
         }
         holder.pending_emission = Some(SelectedCallTracePendingEmission {
+            flags,
             destination,
             recipe,
         });
@@ -51112,6 +51118,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
             if let Some((destination, recipe)) = event {
                 holder.pending_emission = Some(SelectedCallTracePendingEmission {
+                    flags: route.flags,
                     destination,
                     recipe,
                 });
@@ -52250,6 +52257,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 debug_assert!(terminal.routes.len() < terminal.routes.capacity());
                 terminal.routes.push(SelectedReturnTraceRoute {
                     session_id: route.session_id,
+                    flags,
                     mark: Some(
                         dreamvm_bif_erlang::trace::SelectedExceptionFromTraceMark::new(
                             holder.provider_generation,
@@ -52276,6 +52284,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 continue;
             }
             holder.pending_emission = Some(SelectedCallTracePendingEmission {
+                flags,
                 destination: route.destination,
                 recipe: dreamvm_process::ResidentCallTraceRecipe::new(
                     holder.tracee.clone(),
