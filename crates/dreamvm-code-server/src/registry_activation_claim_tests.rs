@@ -959,7 +959,7 @@ async fn mutation_rejections_carry_the_exact_reservation_observation() {
         .server
         .reserve_module_activation(nif_module, nif_info, None)
         .expect("module NIF test reserves the caller's module name");
-    let nif_retry = match harness.server.begin_module_nif_load(&nif_caller) {
+    let nif_retry = match begin_fixture_nif_load(&mut harness.server, &nif_caller) {
         ModuleNifLoadResult::ActivationReserved(retry) => retry,
         other => panic!("module NIF load must return its reservation retry: {other:?}"),
     };
@@ -1054,7 +1054,7 @@ async fn resolution_between_classification_and_carriage_wakes_every_mutation_ret
         .reserve_module_activation(nif_module, nif_info, None)
         .expect("module NIF probe reserves the caller's module name");
     resolve_module_activation_during_retry_probe(ModuleActivationResolution::Aborted);
-    let nif_retry = match harness.server.begin_module_nif_load(&nif_caller) {
+    let nif_retry = match begin_fixture_nif_load(&mut harness.server, &nif_caller) {
         ModuleNifLoadResult::ActivationReserved(retry) => retry,
         other => panic!("module NIF probe must carry its classified retry: {other:?}"),
     };
@@ -1165,4 +1165,20 @@ fn boot_loaded_claim_cancels_and_commits_only_its_retained_prefix() {
     let empty = harness.server.claim_boot_loaded().unwrap();
     assert_eq!(empty.entries().count(), 0);
     harness.server.cancel_boot_loaded_claim(empty).unwrap();
+}
+
+fn begin_fixture_nif_load(
+    server: &mut crate::CodeServer,
+    module: &ActivatedExecutionModule,
+) -> crate::ModuleNifLoadResult {
+    let permission = match server.try_code_permission(crate::CodePermissionPurpose::Mutation) {
+        crate::CodePermissionAdmission::Acquired(permission) => permission,
+        crate::CodePermissionAdmission::Busy(_) => {
+            panic!("isolated NIF fixture has no concurrent code permission")
+        }
+        crate::CodePermissionAdmission::Closed => panic!("NIF fixture code server remains open"),
+    };
+    server
+        .begin_module_nif_load(&mut Some(permission), module)
+        .expect("exact fixture mutation permission admits NIF load")
 }

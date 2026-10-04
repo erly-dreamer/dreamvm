@@ -160,23 +160,21 @@ fn current_lease(server: &CodeServer, module: &Atom) -> CallableGenerationLease 
 }
 
 fn load_successfully(server: &mut CodeServer, module: &ActivatedExecutionModule) {
-    let ModuleNifLoadResult::Started(attempt) = server.begin_module_nif_load(module) else {
+    let ModuleNifLoadResult::Started(attempt) = begin_fixture_nif_load(server, module) else {
         panic!("expected a fresh module NIF load attempt");
     };
-    server
-        .finalize_module_nif_load(attempt, Some(Default::default()))
+    finalize_fixture_nif_load(server, attempt, Some(Default::default()))
         .expect("fresh attempt finalizes");
 }
 
 fn load_registered_resources(server: &mut CodeServer, module: &ActivatedExecutionModule) {
-    let ModuleNifLoadResult::Started(attempt) = server.begin_module_nif_load(module) else {
+    let ModuleNifLoadResult::Started(attempt) = begin_fixture_nif_load(server, module) else {
         panic!("expected a fresh resource-bearing NIF load attempt");
     };
     let mut transaction =
         dreamvm_resources::NativeResourceTransaction::new(attempt.module(), attempt.native_impl());
     transaction.register_collected().unwrap();
-    server
-        .finalize_module_nif_load(attempt, Some(transaction.finish()))
+    finalize_fixture_nif_load(server, attempt, Some(transaction.finish()))
         .expect("fresh resource registration finalizes");
 }
 
@@ -199,7 +197,7 @@ fn pending_binding_commits_and_aborts_with_its_exact_generation() {
     load_successfully(&mut server, &candidate_owner);
     assert_eq!(server.module_nif_interception_ready(&name), Some(false));
     assert_eq!(
-        server.begin_module_nif_load(&candidate_owner),
+        begin_fixture_nif_load(&mut server, &candidate_owner),
         ModuleNifLoadResult::Reload
     );
     server
@@ -219,7 +217,7 @@ fn pending_binding_commits_and_aborts_with_its_exact_generation() {
     );
     assert_eq!(server.module_nif_interception_ready(&name), Some(true));
     assert_eq!(
-        server.begin_module_nif_load(&retry_owner),
+        begin_fixture_nif_load(&mut server, &retry_owner),
         ModuleNifLoadResult::Reload
     );
 }
@@ -242,11 +240,11 @@ fn loaded_predecessor_rejects_candidate_upgrade_without_mutation() {
         .expect("upgrade candidate stages");
     let candidate_owner = pending_owner(&server, &token);
     assert_eq!(
-        server.begin_module_nif_load(&candidate_owner),
+        begin_fixture_nif_load(&mut server, &candidate_owner),
         ModuleNifLoadResult::Upgrade
     );
     assert_eq!(
-        server.begin_module_nif_load(current_owner.module()),
+        begin_fixture_nif_load(&mut server, current_owner.module()),
         ModuleNifLoadResult::Upgrade,
         "OTP targets the on_load candidate while one exists, even from current code"
     );
@@ -258,7 +256,7 @@ fn loaded_predecessor_rejects_candidate_upgrade_without_mutation() {
         current_owner.module()
     ));
     assert_eq!(
-        server.begin_module_nif_load(current_owner.module()),
+        begin_fixture_nif_load(&mut server, current_owner.module()),
         ModuleNifLoadResult::Reload
     );
 
@@ -275,12 +273,12 @@ fn loaded_predecessor_rejects_candidate_upgrade_without_mutation() {
         Ok(LoadResult::Upgraded)
     );
     assert_eq!(
-        server.begin_module_nif_load(&handled_owner),
+        begin_fixture_nif_load(&mut server, &handled_owner),
         ModuleNifLoadResult::Upgrade
     );
     assert_eq!(server.rollback_to_old(&name), RollbackResult::RolledBack);
     assert_eq!(
-        server.begin_module_nif_load(current_owner.module()),
+        begin_fixture_nif_load(&mut server, current_owner.module()),
         ModuleNifLoadResult::Reload
     );
 }
@@ -314,7 +312,7 @@ fn delete_and_purge_move_and_drop_the_generation_binding() {
         DeleteResult::Deleted
     );
     assert_eq!(
-        server.begin_module_nif_load(current_owner.module()),
+        begin_fixture_nif_load(&mut server, current_owner.module()),
         ModuleNifLoadResult::OldCode
     );
 
@@ -324,7 +322,7 @@ fn delete_and_purge_move_and_drop_the_generation_binding() {
         .expect("deleted module leaves current slot available");
     let before_purge_owner = pending_owner(&server, &token);
     assert_eq!(
-        server.begin_module_nif_load(&before_purge_owner),
+        begin_fixture_nif_load(&mut server, &before_purge_owner),
         ModuleNifLoadResult::Upgrade
     );
     server
@@ -342,7 +340,7 @@ fn delete_and_purge_move_and_drop_the_generation_binding() {
         .commit_staged_module(token)
         .expect("loaded post-purge candidate commits");
     assert_eq!(
-        server.begin_module_nif_load(&after_purge_owner),
+        begin_fixture_nif_load(&mut server, &after_purge_owner),
         ModuleNifLoadResult::Reload
     );
 }
@@ -407,7 +405,7 @@ fn module_object_identity_and_native_owner_are_both_required() {
         .activate_direct(same_name_other_object)
         .expect("foreign same-name module activates outside the registry");
     assert_eq!(
-        server.begin_module_nif_load(&same_name_other_owner),
+        begin_fixture_nif_load(&mut server, &same_name_other_owner),
         ModuleNifLoadResult::UnknownGeneration
     );
 
@@ -415,7 +413,7 @@ fn module_object_identity_and_native_owner_are_both_required() {
     support::publish_module(&mut server, unowned, unowned_info);
     let unowned_owner = current_lease(&server, &atom(UNOWNED_MODULE));
     assert_eq!(
-        server.begin_module_nif_load(unowned_owner.module()),
+        begin_fixture_nif_load(&mut server, unowned_owner.module()),
         ModuleNifLoadResult::UnsupportedEmptyRegistration
     );
 }
@@ -432,12 +430,12 @@ fn separate_code_servers_load_the_same_module_independently() {
 
     load_successfully(&mut first, first_owner.module());
     assert_eq!(
-        first.begin_module_nif_load(first_owner.module()),
+        begin_fixture_nif_load(&mut first, first_owner.module()),
         ModuleNifLoadResult::Reload
     );
     load_successfully(&mut second, second_owner.module());
     assert_eq!(
-        second.begin_module_nif_load(second_owner.module()),
+        begin_fixture_nif_load(&mut second, second_owner.module()),
         ModuleNifLoadResult::Reload
     );
 
@@ -519,7 +517,7 @@ fn resource_only_and_callback_only_declarations_begin_without_owned_bifs() {
         .expect("deleted module leaves a current slot");
     let before_purge_owner = pending_owner(&server, &before_purge_token);
     assert_eq!(
-        server.begin_module_nif_load(&before_purge_owner),
+        begin_fixture_nif_load(&mut server, &before_purge_owner),
         ModuleNifLoadResult::Upgrade,
         "the deleted-but-unpurged type remains searchable with old code"
     );
@@ -556,14 +554,12 @@ fn resource_only_and_callback_only_declarations_begin_without_owned_bifs() {
     support::publish_module(&mut server, callback_only_module, info);
     let callback_owner = current_lease(&server, &atom(CALLBACK_ONLY_MODULE));
     let ModuleNifLoadResult::Started(callback_attempt) =
-        server.begin_module_nif_load(callback_owner.module())
+        begin_fixture_nif_load(&mut server, callback_owner.module())
     else {
         panic!("callback-only declaration must start");
     };
     assert!(callback_attempt.selected_load_callback().is_some());
-    server
-        .finalize_module_nif_load(callback_attempt, Some(Default::default()))
-        .unwrap();
+    finalize_fixture_nif_load(&mut server, callback_attempt, Some(Default::default())).unwrap();
 }
 
 #[test]
@@ -632,18 +628,49 @@ fn failed_finalize_rolls_back_and_a_stale_attempt_cannot_publish() {
         .stage_module(Arc::clone(&candidate), info, None)
         .unwrap();
     let candidate_owner = pending_owner(&server, &token);
-    let ModuleNifLoadResult::Started(failed) = server.begin_module_nif_load(&candidate_owner)
+    let ModuleNifLoadResult::Started(failed) =
+        begin_fixture_nif_load(&mut server, &candidate_owner)
     else {
         panic!("first attempt starts");
     };
-    server.finalize_module_nif_load(failed, None).unwrap();
-    let ModuleNifLoadResult::Started(stale) = server.begin_module_nif_load(&candidate_owner) else {
+    finalize_fixture_nif_load(&mut server, failed, None).unwrap();
+    let ModuleNifLoadResult::Started(stale) = begin_fixture_nif_load(&mut server, &candidate_owner)
+    else {
         panic!("vetoed attempt is retryable");
     };
     server.abort_staged_module(token).unwrap();
-    assert!(
-        server
-            .finalize_module_nif_load(stale, Some(Default::default()))
-            .is_err()
-    );
+    assert!(finalize_fixture_nif_load(&mut server, stale, Some(Default::default())).is_err());
+}
+
+fn begin_fixture_nif_load(
+    server: &mut dreamvm_code_server::CodeServer,
+    module: &ActivatedExecutionModule,
+) -> dreamvm_code_server::ModuleNifLoadResult {
+    let permission =
+        match server.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation) {
+            dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
+            dreamvm_code_server::CodePermissionAdmission::Busy(_) => {
+                panic!("isolated NIF fixture has no concurrent code permission")
+            }
+            dreamvm_code_server::CodePermissionAdmission::Closed => {
+                panic!("NIF fixture code server remains open")
+            }
+        };
+    server
+        .begin_module_nif_load(&mut Some(permission), module)
+        .expect("exact fixture mutation permission admits NIF load")
+}
+
+fn finalize_fixture_nif_load(
+    server: &mut dreamvm_code_server::CodeServer,
+    attempt: dreamvm_code_server::ModuleNifLoadAttempt,
+    resources: Option<dreamvm_resources::NativeResourceSet>,
+) -> Result<(), dreamvm_code_server::ModuleNifFinalizeError> {
+    let (result, owner) = server
+        .finalize_module_nif_load(attempt, resources)
+        .into_parts();
+    owner
+        .retire()
+        .unwrap_or_else(|_| panic!("fixture NIF cleanup must not panic"));
+    result
 }
