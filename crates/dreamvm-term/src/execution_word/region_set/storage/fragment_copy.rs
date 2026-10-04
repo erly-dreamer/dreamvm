@@ -934,6 +934,31 @@ impl FragmentCopyPlan {
                 .try_reserve(1)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
             discovered.push(frame.root);
+            // An original activated literal is immutable. Its exact qualified
+            // surviving coordinate already owns the admitted complete graph;
+            // collection rewrites or removes that origin with the object.
+            // Detached sources still take the complete discovery path below.
+            if source.module_literal_source_origin().is_some()
+                && matches!(
+                    map_mode,
+                    FragmentCopyMapMode::ModuleLiteral | FragmentCopyMapMode::DirectOnly
+                )
+                && let Some((resident, vm, previous)) = reuse
+            {
+                let coordinate = match resident.lookup_literal_origin(vm, source, frame.root)? {
+                    Some(coordinate) => Some(coordinate),
+                    None => match previous {
+                        Some(previous) => LiveB5Source::lookup_planned_literal_origin(
+                            vm, source, frame.root, previous,
+                        )?,
+                        None => None,
+                    },
+                };
+                if coordinate.is_some() {
+                    states.insert(locus, VisitState::Complete);
+                    continue;
+                }
+            }
             stack
                 .try_reserve(1)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;

@@ -204,7 +204,11 @@ original Fragment object coordinates alongside surviving resident objects.
 Repeated literal roots and subobjects preserve physical aliases through selected
 copying, collection, and same-VM Fragment transfer. The metadata provides no
 tracing root, callable code owner, or backing pin. Collection updates surviving
-coordinates and removes dead entries. Original literal backings carry their
+coordinates and removes dead entries. An original activated literal with an
+exact surviving coordinate reuses that already admitted immutable graph before
+copy discovery, retaining the same VM, storage generation, source identity,
+map lineage, and publication checks. Detached and unqualified sources still
+receive complete graph discovery. Original literal backings carry their
 qualification before HAMT Store preparation; detached backings instead carry
 explicit per-object coordinate translations. Neither path introduces a second
 physical reader.
