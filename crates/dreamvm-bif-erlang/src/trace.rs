@@ -1572,7 +1572,7 @@ pub fn publish_selected_call_pattern_options_if_generation(
         preparation
             .keys
             .len()
-            .saturating_mul(3)
+            .saturating_mul(4)
             .saturating_add(1)
             .saturating_mul(core::mem::size_of::<MatchSpecValue>())
             .saturating_add(
@@ -1585,7 +1585,7 @@ pub fn publish_selected_call_pattern_options_if_generation(
     let mut retired_patterns = Vec::new();
     let mut retired_meta_patterns = Vec::new();
     if retired_patterns
-        .try_reserve_exact(preparation.keys.len().saturating_mul(3).saturating_add(1))
+        .try_reserve_exact(preparation.keys.len().saturating_mul(4).saturating_add(1))
         .is_err()
         || retired_meta_patterns
             .try_reserve_exact(preparation.keys.len())
