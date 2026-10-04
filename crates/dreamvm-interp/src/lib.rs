@@ -4268,12 +4268,14 @@ struct ResidentEtsCounter {
 
 impl ResidentEtsCounter {
     fn root_count(&self) -> usize {
-        self.fields.len().checked_add(1)
+        self.fields
+            .len()
+            .checked_add(1)
             .and_then(|count| count.checked_add(usize::from(self.replacement_root.is_some())))
             .expect("counter root count overflowed")
     }
 
-    fn visit_roots_mut(&mut self, mut visit: impl FnMut(&mut ProcessWord)) {
+    fn visit_roots_mut<'roots>(&'roots mut self, mut visit: impl FnMut(&'roots mut ProcessWord)) {
         visit(&mut self.operations_root);
         for field in &mut self.fields {
             visit(field);
@@ -46179,7 +46181,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                     .source_detach
                                     .as_ref()
                                     .map_or(0, |(_, detach)| detach.root_count())
-                                + holder.counter.as_ref().map_or(0, ResidentEtsCounter::root_count)
+                                + holder
+                                    .counter
+                                    .as_ref()
+                                    .map_or(0, ResidentEtsCounter::root_count)
                                 + usize::from(holder.key_root.is_some())
                                 + usize::from(holder.candidate_root.is_some())
                                 + usize::from(holder.default_root.is_some())

@@ -201,11 +201,15 @@ impl CounterResultPlan {
         let fields = self.field_roles.len();
         let results = recipe.results.len();
         let result_start = fields.checked_add(1).ok_or(CounterFailure::Allocation)?;
-        let result_end = result_start.checked_add(results).ok_or(CounterFailure::Allocation)?;
+        let result_end = result_start
+            .checked_add(results)
+            .ok_or(CounterFailure::Allocation)?;
         let answer_end = result_end
             .checked_add(usize::from(recipe.list_result) * 2)
             .ok_or(CounterFailure::Allocation)?;
-        let instruction_end = answer_end.checked_add(1).ok_or(CounterFailure::Allocation)?;
+        let instruction_end = answer_end
+            .checked_add(1)
+            .ok_or(CounterFailure::Allocation)?;
         let budget = budget.max(1);
         let progress = (|| {
             if self.next == instruction_end {
