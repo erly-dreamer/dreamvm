@@ -378,8 +378,18 @@ impl MonitorNode {
             .expect("selected distribution drive");
         self.owner_slots();
     }
-    async fn down(&mut self, watcher: &Pid, limit: usize) -> Down {
+    async fn down(
+        &mut self,
+        watcher: &Pid,
+        limit: usize,
+        mut peer: Option<&mut MonitorNode>,
+    ) -> Down {
         for _ in 0..limit {
+            // The sender retains its reply or exit batch until its own driver
+            // commits the frame. Physical target removal alone is not a flush.
+            if let Some(peer) = peer.as_deref_mut() {
+                peer.poll().await;
+            }
             self.poll().await;
             if let Some(down) = self.take_down(watcher) {
                 return down;
@@ -477,7 +487,7 @@ async fn remote_exit_case(tag: &str) {
     settle(&mut a, &mut b, 50).await;
     assert_eq!(b.monitor_count(&target), 1);
     b.exit(&target).await;
-    let down = a.down(&watcher, 200).await;
+    let down = a.down(&watcher, 200, Some(&mut b)).await;
     assert_eq!(
         down,
         Down {
@@ -572,7 +582,7 @@ async fn node_down_case() {
     settle(&mut a, &mut b, 50).await;
     b.node.disconnect(&a.name).await;
     b.node.stop_listening();
-    let down = a.down(&watcher, 200).await;
+    let down = a.down(&watcher, 200, None).await;
     assert_eq!(
         down,
         Down {
@@ -596,7 +606,7 @@ async fn nonexistent_case() {
     let watcher = a.watcher();
     let reference = a.monitor_pid(&watcher, &target);
     settle(&mut a, &mut b, 50).await;
-    let down = a.down(&watcher, 200).await;
+    let down = a.down(&watcher, 200, Some(&mut b)).await;
     assert_eq!(
         down,
         Down {
@@ -662,7 +672,7 @@ async fn registered_name_case() {
     let reference = a.monitor_name(&absent_watcher, "missing_worker", NODE_NAMES[1]);
     settle(&mut a, &mut b, 10).await;
     assert_eq!(
-        a.down(&absent_watcher, 100).await,
+        a.down(&absent_watcher, 100, Some(&mut b)).await,
         Down {
             reference,
             object: Object::Name("missing_worker".to_owned(), NODE_NAMES[1].to_owned()),
@@ -678,7 +688,7 @@ async fn registered_name_case() {
     assert_eq!(b.monitor_count(&exit_target), 1);
     b.exit(&exit_target).await;
     assert_eq!(
-        a.down(&exit_watcher, 100).await,
+        a.down(&exit_watcher, 100, Some(&mut b)).await,
         Down {
             reference,
             object: Object::Name("exit_worker".to_owned(), NODE_NAMES[1].to_owned()),
@@ -734,7 +744,7 @@ async fn registered_name_case() {
     b.node.disconnect(&a.name).await;
     b.node.stop_listening();
     assert_eq!(
-        a.down(&watcher, 200).await,
+        a.down(&watcher, 200, None).await,
         Down {
             reference,
             object: Object::Name("down_worker".to_owned(), NODE_NAMES[1].to_owned()),
