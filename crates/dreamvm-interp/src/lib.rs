@@ -5538,6 +5538,18 @@ enum SelectedTracePatternCompileState {
     Publication(dreamvm_bif_erlang::trace::SelectedTracePatternPublication),
 }
 
+/// Detached pattern state awaiting guard-free contained retirement.
+#[doc(hidden)]
+#[allow(clippy::large_enum_variant, reason = "cleanup moves the admitted workspace without a fallible allocation")]
+pub enum OwnedTracePatternStateRetirement {
+    /// Detached source and unfinished compilation scratch.
+    Compiling(SelectedTraceMatchCompileWorkspace),
+    /// Completed program and its retained source.
+    Ready(Arc<SelectedTraceMatchProgram>),
+    /// Prepared publication and its retained source.
+    Publication(dreamvm_bif_erlang::trace::SelectedTracePatternPublication),
+}
+
 /// Process-owned compile continuation for one selected pattern.
 ///
 /// Before detachment the source remains solely in X1. A bounded detach session
@@ -5902,6 +5914,7 @@ pub enum ResidentCodeMutationRetirement {
     MetaPattern(dreamvm_trace::registry::MetaPattern),
     MetaTracer(dreamvm_trace::registry::MetaTracer),
     OwnedBuildRecipe(Vec<OwnedTerm>, PreparedTermBuildPlan),
+    OwnedTracePatternState(OwnedTracePatternStateRetirement),
     InitNotification(ResidentInitNotificationRetirement),
     Incident(Box<dyn std::any::Any + Send>),
     Permission(dreamvm_code_server::CodePermission),
@@ -5922,6 +5935,7 @@ pub struct ResidentTraceRetirement {
     call_routes: Option<Vec<dreamvm_trace::registry::SelectedCallTraceRoute>>,
     meta_pattern: Option<dreamvm_trace::registry::MetaPattern>,
     meta_tracer: Option<dreamvm_trace::registry::MetaTracer>,
+    owned_trace_pattern: Option<OwnedTracePatternStateRetirement>,
     owned_build_recipe: Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)>,
     permission: Option<dreamvm_code_server::CodePermission>,
     attempt: Option<(
@@ -5941,6 +5955,7 @@ impl ResidentTraceRetirement {
             call_routes: None,
             meta_pattern: None,
             meta_tracer: None,
+            owned_trace_pattern: None,
             owned_build_recipe: None,
             permission: None,
             attempt: None,
@@ -5977,6 +5992,10 @@ impl ResidentTraceRetirement {
                     "one status probe removes one meta row"
                 );
                 self.meta_pattern = Some(pattern);
+            }
+            ResidentCodeMutationRetirement::OwnedTracePatternState(state) => {
+                assert!(self.owned_trace_pattern.is_none(), "one pattern state retires before another producer");
+                self.owned_trace_pattern = Some(state);
             }
             ResidentCodeMutationRetirement::OwnedBuildRecipe(owned, plan) => {
                 assert!(
@@ -6031,6 +6050,9 @@ impl ResidentTraceRetirement {
                 if let Some(incident) = other.incident {
                     self.absorb(ResidentCodeMutationRetirement::Incident(incident));
                 }
+                if let Some(state) = other.owned_trace_pattern {
+                    self.absorb(ResidentCodeMutationRetirement::OwnedTracePatternState(state));
+                }
                 if let Some((owned, plan)) = other.owned_build_recipe {
                     self.absorb(ResidentCodeMutationRetirement::OwnedBuildRecipe(
                         owned, plan,
@@ -6073,6 +6095,11 @@ impl ResidentTraceRetirement {
             .map(|admission| admission.map_or(Ok(()), |admission| admission.retire()))
             .chain(std::iter::once_with(|| {
                 self.source.map_or(Ok(()), |source| source.retire())
+            }))
+            .chain(std::iter::once_with(|| {
+                self.owned_trace_pattern.map_or(Ok(()), |state| {
+                    ResidentCodeMutationRetirement::OwnedTracePatternState(state).retire()
+                })
             }))
             .chain(std::iter::once_with(|| {
                 self.owned_build_recipe.map_or(Ok(()), |(owned, plan)| {
@@ -6136,6 +6163,9 @@ impl ResidentCodeMutationRetirement {
             Self::TraceAdmission(admission) => admission.retire(),
             Self::TraceCleanup(retirement) => retirement.retire(),
             Self::MetaCallback(owner) => owner.retire(),
+            Self::OwnedTracePatternState(state) => {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(state)))
+            }
             Self::OwnedBuildRecipe(owned, plan) => {
                 let mut first = None;
                 for source in owned {
@@ -34653,9 +34683,25 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
     }
 
+    fn retire_selected_trace_pattern_state(&mut self, state: SelectedTracePatternCompileState) {
+        let owned = match state {
+            SelectedTracePatternCompileState::Compiling(workspace) => Some(OwnedTracePatternStateRetirement::Compiling(workspace)),
+            SelectedTracePatternCompileState::Ready(program) => Some(OwnedTracePatternStateRetirement::Ready(program)),
+            SelectedTracePatternCompileState::Publication(publication) => Some(OwnedTracePatternStateRetirement::Publication(publication)),
+            SelectedTracePatternCompileState::AwaitingDetach
+            | SelectedTracePatternCompileState::Flags { .. }
+            | SelectedTracePatternCompileState::Detaching(_) => None,
+        };
+        if let Some(owned) = owned {
+            self.retain_resident_code_mutation_retirement(ResidentCodeMutationRetirement::OwnedTracePatternState(owned));
+        }
+    }
+
     fn clear_selected_trace_pattern_compile(&mut self) {
         self.withdraw_selected_trace_pattern_meta();
-        self.selected_trace_pattern_compile = None;
+        if let Some(holder) = self.selected_trace_pattern_compile.take() {
+            self.retire_selected_trace_pattern_state(holder.state);
+        }
     }
 
     /// Abort an uninstalled selected trace source request.
@@ -58801,9 +58847,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .selected_trace_pattern_compile
                         .take()
                         .expect("failed selected trace compiler remains installed");
-                    if let SelectedTracePatternCompileState::Compiling(workspace) = holder.state {
-                        drop(workspace.recover_failed_source());
-                    }
+                    self.process.retire_selected_trace_pattern_state(holder.state);
                     if system_limit {
                         return Err(self
                             .process
@@ -59002,7 +59046,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 )
             }
             SelectedTracePatternCompileState::Publication(publication) => publication,
-            _ => {
+            state => {
+                self.process.retire_selected_trace_pattern_state(state);
                 if let Some(admission) = holder.plan.meta_admission.take() {
                     self.process.retain_resident_code_mutation_retirement(
                         ResidentCodeMutationRetirement::TraceAdmission(admission),
@@ -59104,6 +59149,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             Err(conflict) => {
                 if conflict.missing_session {
+                    self.process.retire_selected_trace_pattern_state(
+                        SelectedTracePatternCompileState::Publication(conflict.publication));
                     if let Some(admission) = holder.plan.meta_admission.take() {
                         self.process.retain_resident_code_mutation_retirement(
                             ResidentCodeMutationRetirement::TraceAdmission(admission),
@@ -59122,6 +59169,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     ) => {
                         let Some(program) = program.downcast_arc::<SelectedTraceMatchProgram>()
                         else {
+                            self.process.retire_selected_trace_pattern_state(
+                                SelectedTracePatternCompileState::Publication(
+                                    dreamvm_bif_erlang::trace::SelectedTracePatternPublication::Program(program)));
                             if let Some(admission) = holder.plan.meta_admission.take() {
                                 self.process.retain_resident_code_mutation_retirement(
                                     ResidentCodeMutationRetirement::TraceAdmission(admission),
