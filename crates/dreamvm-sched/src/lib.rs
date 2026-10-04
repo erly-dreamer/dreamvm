@@ -121,6 +121,8 @@ mod process_kernel;
 mod resident_store;
 
 mod selected_timer_arm;
+#[cfg(feature = "beam")]
+mod selected_tracer_callback;
 mod spawn_child;
 
 #[cfg(feature = "beam")]

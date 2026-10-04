@@ -3987,3 +3987,13 @@ Ordered keys use arithmetic routing while the entire object compares exactly;
 all equal bag copies are removed. Missing or unequal objects return `true`
 without changing the table. Result preparation precedes publication, and stale
 versions requery without exposing a partial mutation.
+
+The inactive custom tracer qualifier selects mandatory `enabled/3` and
+`trace/5` declarations from one current callable-generation lease, exact
+activated NIF descriptors, and the same canonical Rustler registration rows.
+Its cohort retains that generation's resource capability without storing a
+module-keyed callback cache. Current-code revalidation is valid only while the
+code-server lock is held; a later target-effect join must serialize that proof
+with publication. This precursor neither invokes callbacks nor admits custom
+tracer associations. Each later cohort must resolve current code again, matching
+OTP's tracer lookup invalidation on code publication and NIF unload.
