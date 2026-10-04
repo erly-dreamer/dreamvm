@@ -102,6 +102,9 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 }
 
 fn fixture_bif_table() -> BifTable {
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
     let mut table = BifTable::new();
     table.extend_process_bif_resolver();
     table
@@ -165,16 +168,21 @@ fn load_gen_server_stack(sched: &mut Scheduler) {
 /// and the method returns early).
 #[test]
 fn init_otp_logger_ets_creates_logger_named_table() {
+    on_beam_stack(init_otp_logger_ets_creates_logger_named_table_on_stack);
+}
+
+fn init_otp_logger_ets_creates_logger_named_table_on_stack() {
     let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
 
     // Table must NOT exist before the call.
     assert!(
-        sched
-            .ets_registry()
-            .read()
-            .expect("ets registry lock poisoned")
-            .get_by_name("logger")
-            .is_none(),
+        matches!(
+            sched
+                .arc_environment()
+                .resident_ets_registry
+                .resolve_name(&erly_symbols::Atom::known("logger")),
+            dreamvm_ets::ResidentEtsTableLookup::Missing
+        ),
         "logger ETS table must not exist before init_otp_logger_ets()"
     );
 
@@ -182,24 +190,26 @@ fn init_otp_logger_ets_creates_logger_named_table() {
 
     // Table MUST exist after the call.
     assert!(
-        sched
-            .ets_registry()
-            .read()
-            .expect("ets registry lock poisoned")
-            .get_by_name("logger")
-            .is_some(),
+        matches!(
+            sched
+                .arc_environment()
+                .resident_ets_registry
+                .resolve_name(&erly_symbols::Atom::known("logger")),
+            dreamvm_ets::ResidentEtsTableLookup::Live(_)
+        ),
         "init_otp_logger_ets() must create the OTP `logger` ETS named table"
     );
 
     // Idempotent: calling again must not panic.
     sched.init_otp_logger_ets();
     assert!(
-        sched
-            .ets_registry()
-            .read()
-            .expect("ets registry lock poisoned")
-            .get_by_name("logger")
-            .is_some(),
+        matches!(
+            sched
+                .arc_environment()
+                .resident_ets_registry
+                .resolve_name(&erly_symbols::Atom::known("logger")),
+            dreamvm_ets::ResidentEtsTableLookup::Live(_)
+        ),
         "logger ETS table must still exist after second init_otp_logger_ets() call"
     );
 }
@@ -228,6 +238,10 @@ fn init_otp_logger_ets_creates_logger_named_table() {
 /// `logger.erl:log_allowed/4`, `logger_config.erl:get/2`.
 #[test]
 fn proc_lib_crash_report_surfaces_real_reason() {
+    on_beam_stack(proc_lib_crash_report_surfaces_real_reason_on_stack);
+}
+
+fn proc_lib_crash_report_surfaces_real_reason_on_stack() {
     let erlc = match erlc_path() {
         Some(e) => e,
         None => {
@@ -263,6 +277,7 @@ fn proc_lib_crash_report_surfaces_real_reason() {
         "-module(crash_reason_probe).\n\
          -export([run/0]).\n\
          run() ->\n\
+             process_flag(trap_exit, true),\n\
              Result = crashing_gs:start_link(),\n\
              Result.\n",
     );
@@ -275,6 +290,13 @@ fn proc_lib_crash_report_surfaces_real_reason() {
     // ETS crash) instead of `test_init_crash_reason` (the real init/1 reason).
     sched.init_otp_logger_ets();
 
+    for ebin in dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("pinned OTP remains available after fixture compilation")
+        .ebin_dirs()
+        .expect("pinned OTP library directories")
+    {
+        sched.code_path_mut().add_pathz(ebin);
+    }
     sched.code_path_mut().add_pathz(dir.clone());
     load_gen_server_stack(&mut sched);
     load_from(&mut sched, &dir, "crashing_gs");
@@ -298,11 +320,13 @@ fn proc_lib_crash_report_surfaces_real_reason() {
     );
 
     let mut exit_result: Option<dreamvm_interp::InterpError> = None;
+    let mut returned_result = None;
     let mut parked_ms = 0u32;
     for _ in 0..20_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, _, _value) if pid == entry => {
-                // start_link returned a value instead of raising -- also acceptable.
+            RunResult::Exited(pid, _, value) if pid == entry => {
+                returned_result =
+                    Some(dreamvm_etf::owned_to_etf(value).expect("project crash result"));
                 exit_result = None;
                 break;
             }
@@ -314,11 +338,15 @@ fn proc_lib_crash_report_surfaces_real_reason() {
                 // A trap in flight (offloaded module load) leaves the run queue
                 // empty while work is still outstanding, which is not a drain
                 // with nothing left to do.
-                if parked_ms < 5_000 && sched.park_for_pending_trap(1) {
+                if parked_ms < 5_000 {
+                    sched.park_for_io_public(1);
                     parked_ms += 1;
                     continue;
                 }
-                panic!("scheduler drained with no exit from probe process");
+                panic!(
+                    "scheduler drained with no exit from probe process: {}",
+                    sched.render_process_snapshot()
+                );
             }
             _ => {}
         }
@@ -328,7 +356,15 @@ fn proc_lib_crash_report_surfaces_real_reason() {
     // - The reason must contain `test_init_crash_reason`.
     // - It must NOT be a bare `badarg` (logger ETS absence symptom).
     if let Some(ref err) = exit_result {
-        let err_str = format!("{err:?}");
+        let err_str = if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = err {
+            format!(
+                "{:?}",
+                dreamvm_etf::owned_to_etf(exception.reason().clone())
+                    .expect("project crash reason")
+            )
+        } else {
+            format!("{err:?}")
+        };
         assert!(
             err_str.contains("test_init_crash_reason"),
             "exit reason must contain `test_init_crash_reason`; got: {err_str}\n\
@@ -343,6 +379,12 @@ fn proc_lib_crash_report_surfaces_real_reason() {
         );
     }
 
+    if let Some(result) = returned_result {
+        assert!(
+            format!("{result:?}").contains("test_init_crash_reason"),
+            "start_link must preserve the original init reason: {result:?}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -359,10 +401,23 @@ fn proc_lib_crash_report_surfaces_real_reason() {
 fn is_badarg_from_logger_ets(err: &dreamvm_interp::InterpError) -> bool {
     use dreamvm_interp::InterpError;
     match err {
-        InterpError::Exception(exc) if exc.class == dreamvm_error::Class::Error => {
-            let reason_str = format!("{:?}", exc.value);
+        InterpError::OwnedUncaughtException(exc) if exc.class() == dreamvm_error::Class::Error => {
+            let reason_str = format!(
+                "{:?}",
+                dreamvm_etf::owned_to_etf(exc.reason().clone()).expect("project logger failure")
+            );
             reason_str.contains("badarg") && !reason_str.contains("test_init_crash_reason")
         }
         _ => false,
     }
+}
+
+fn on_beam_stack(run: fn()) {
+    std::thread::Builder::new()
+        .name("logger-ets-oracle".into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(run)
+        .expect("spawn BEAM driver")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
