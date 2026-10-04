@@ -37,11 +37,17 @@ use dreamvm_sched::{RunResult, Scheduler, SpawnOpts};
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 
-fn code_loading_tools(test: &str) -> Option<(PathBuf, PathBuf)> {
+// Invalid code-service arguments execute the genuine code.beam guards so
+// their function_clause frames remain intact. That wrapper lives in kernel;
+// its supporting wrappers live in stdlib, so admit both pinned code paths.
+fn code_loading_tools(test: &str) -> Option<(PathBuf, Vec<PathBuf>)> {
     let result = OtpInstallation::discover().and_then(|installation| {
         Ok((
             installation.executable("erlc")?,
-            installation.app_ebin("stdlib")?,
+            vec![
+                installation.app_ebin("stdlib")?,
+                installation.app_ebin("kernel")?,
+            ],
         ))
     });
     match result {
@@ -170,7 +176,7 @@ fn decode_hex(hex: &str) -> Vec<u8> {
 
 #[test]
 fn load_binary_installs_valid_module_like_pinned_otp() {
-    let Some((erlc, stdlib)) = code_loading_tools("load_binary_valid_module") else {
+    let Some((erlc, ebins)) = code_loading_tools("load_binary_valid_module") else {
         return;
     };
     let otp = OtpInstallation::discover().expect("pinned OTP installation");
@@ -230,7 +236,7 @@ fn load_binary_installs_valid_module_like_pinned_otp() {
             .unwrap_or_else(|| panic!("OTP emitted no marked ETF: {stdout}"));
         let expected = erly_etf::decode_with_prefix(&decode_hex(hex)).expect("decode OTP result");
 
-        let actual = run_arm_result(&dir, std::slice::from_ref(&stdlib), "clp_lb_valid", arm);
+        let actual = run_arm_result(&dir, &ebins, "clp_lb_valid", arm);
         assert_eq!(actual, expected, "code:load_binary/3 diverged for {arm}");
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -242,7 +248,7 @@ fn load_binary_installs_valid_module_like_pinned_otp() {
 
 #[test]
 fn add_path_nonexistent_dir_returns_error_bad_directory() {
-    let Some((erlc, stdlib)) = code_loading_tools("add_path_nonexistent_dir") else {
+    let Some((erlc, ebins)) = code_loading_tools("add_path_nonexistent_dir") else {
         return;
     };
 
@@ -256,7 +262,6 @@ fn add_path_nonexistent_dir_returns_error_bad_directory() {
             code:add_path(\"/no_such_dreamvm_compat_dir_zzz\").\n";
     compile(&erlc, &dir, "clp_add_path", src);
 
-    let ebins = vec![stdlib];
     let result = run_arm_result(&dir, &ebins, "clp_add_path", "bad_dir");
 
     match &result {
@@ -284,7 +289,7 @@ fn add_path_nonexistent_dir_returns_error_bad_directory() {
 
 #[test]
 fn load_binary_nonatomic_module_raises_function_clause() {
-    let Some((erlc, stdlib)) = code_loading_tools("load_binary_nonatomic_module") else {
+    let Some((erlc, ebins)) = code_loading_tools("load_binary_nonatomic_module") else {
         return;
     };
 
@@ -306,7 +311,6 @@ fn load_binary_nonatomic_module_raises_function_clause() {
             end.\n";
     compile(&erlc, &dir, "clp_lb_nonmod", src);
 
-    let ebins = vec![stdlib];
     let result = run_arm_result(&dir, &ebins, "clp_lb_nonmod", "non_atom_module");
 
     assert_eq!(
@@ -324,7 +328,7 @@ fn load_binary_nonatomic_module_raises_function_clause() {
 
 #[test]
 fn load_binary_nonbinary_bytes_raises_function_clause() {
-    let Some((erlc, stdlib)) = code_loading_tools("load_binary_nonbinary_bytes") else {
+    let Some((erlc, ebins)) = code_loading_tools("load_binary_nonbinary_bytes") else {
         return;
     };
 
@@ -344,7 +348,6 @@ fn load_binary_nonbinary_bytes_raises_function_clause() {
             end.\n";
     compile(&erlc, &dir, "clp_lb_nonbin", src);
 
-    let ebins = vec![stdlib];
     let result = run_arm_result(&dir, &ebins, "clp_lb_nonbin", "non_binary_bytes");
 
     assert_eq!(
@@ -366,7 +369,7 @@ fn load_file_forces_reload_of_already_loaded_module() {
 }
 
 fn load_file_forces_reload_of_already_loaded_module_on_beam_stack() {
-    let Some((erlc, stdlib)) = code_loading_tools("load_file_forces_reload") else {
+    let Some((erlc, ebins)) = code_loading_tools("load_file_forces_reload") else {
         return;
     };
 
@@ -407,7 +410,9 @@ fn load_file_forces_reload_of_already_loaded_module_on_beam_stack() {
     // Build the scheduler, pre-load v1 into the registry, and put the
     // code path (with v2 on disk) where load_file can reach it.
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
-    sched.code_path_mut().add_pathz(stdlib.clone());
+    for ebin in &ebins {
+        sched.code_path_mut().add_pathz(ebin.clone());
+    }
     sched.code_path_mut().add_pathz(dir.clone());
 
     // Pre-load v1 into the scheduler's registry so it IS already loaded.
@@ -472,7 +477,7 @@ fn load_file_forces_reload_of_already_loaded_module_on_beam_stack() {
 
 #[test]
 fn all_available_returns_proper_3tuple_list() {
-    let Some((erlc, stdlib)) = code_loading_tools("all_available_returns_three_tuples") else {
+    let Some((erlc, ebins)) = code_loading_tools("all_available_returns_three_tuples") else {
         return;
     };
 
@@ -510,7 +515,6 @@ fn all_available_returns_proper_3tuple_list() {
             ok.\n";
     compile(&erlc, &dir, "clp_all_avail", src);
 
-    let ebins = vec![stdlib];
     let result = run_arm_result(&dir, &ebins, "clp_all_avail", "shape_check");
 
     assert_eq!(
