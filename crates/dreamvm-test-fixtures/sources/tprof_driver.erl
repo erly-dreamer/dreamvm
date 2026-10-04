@@ -1,5 +1,5 @@
 -module(tprof_driver).
--export([run/0, go/1, alloc/1]).
+-export([run/0, run_with_words/0, go/1, alloc/1]).
 
 %% Self-contained tprof differential driver.
 %%
@@ -39,13 +39,24 @@
 %% tprof_differential_probe Rust test for the DREAM-side assertion + the scoped-
 %% gap rationale.)
 run() ->
+    {Summary, _Words} = run_with_words(),
+    Summary.
+
+%% Preserve the original summary and expose the same run's raw memory totals.
+%% This tuple/cons workload has exact OTP shallow word costs, without a second
+%% profile run or including observer-side summary construction in its counters.
+run_with_words() ->
     CC = profile(call_count),
     CT = profile(call_time),
     CM = profile(call_memory),
-    {tprof,
-     {call_count, summarize(CC)},
-     {call_time, summarize(CT)},
-     {call_memory, summarize(CM)}}.
+    Summary = {tprof,
+               {call_count, summarize(CC)},
+               {call_time, summarize(CT)},
+               {call_memory, summarize(CM)}},
+    Words = lists:sort(
+              [{Fun, Arity, lists:sum([W || {_Who, _Count, W} <- Counters])}
+               || {Mod, Fun, Arity, Counters} <- CM, Mod =:= ?MODULE]),
+    {Summary, {call_memory_words, Words}}.
 
 %% Run one profile of go/1 with the given type, restricted to THIS module's
 %% pattern so the summary is stable across VMs (no stdlib funs leaking in).

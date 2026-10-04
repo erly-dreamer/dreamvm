@@ -13606,24 +13606,6 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// `X_REG_COUNT` slots -- conservative but safe.
     pub gc_live_hint: Option<u16>,
 
-    /// Cumulative heap WORDS this process has allocated while executing
-    /// bytecode -- a monotonic count, never decreased by GC.
-    ///
-    /// This is the DREAM analogue of OTP's per-process allocated-word total
-    /// (`get_allocated_words(c_p, ...)` = `allocated + htop - high_water +
-    /// mbuf_sz`, `beam_bp.c:989`), the quantity the `call_memory` breakpoint
-    /// reads at the call seam to charge each instrumented MFA the heap it
-    /// allocated. Bumped by the OTP shallow word-size of each bytecode heap
-    /// allocation (`put_list` = 2, `put_tuple/N` = N+1, ...) at the data-
-    /// construction opcodes, but ONLY when a `call_memory` session is active
-    /// (`any_call_memory_active()`), so a non-profiled run pays nothing on the
-    /// allocation hot path (one relaxed atomic load gates the bump).
-    ///
-    /// The `call_memory` enter / return hooks snapshot this and charge the
-    /// delta over each instrumented interval to the per-pid memory cursor,
-    /// exactly as `call_time` snapshots the monotonic clock.
-    pub alloc_words: u64,
-
     /// Zero-sized policy marker. No runtime cost.
     _policy: std::marker::PhantomData<P>,
 }
@@ -17499,7 +17481,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             trace_flags: _trace_flags,
             save_calls_depth: _save_calls_depth,
             gc_live_hint: _gc_live_hint,
-            alloc_words: _alloc_words,
 
             _policy,
         } = self;
@@ -17852,7 +17833,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             trace_flags: 0,
             save_calls_depth: None,
             gc_live_hint: None,
-            alloc_words: 0,
 
             _policy: std::marker::PhantomData,
         }
@@ -40966,6 +40946,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         non_value: ProcessWord,
         terminal_terms: Option<dreamvm_term::OwnedTermCohort>,
         caught_exception_value: Option<OwnedTerm>,
+        allocated_words: u64,
     ) -> Result<ResidentExceptionUnwindDisposition, ResidentExceptionUnwindFailure> {
         self.validate_resident_exception_unwind(&request)?;
         let uncaught = request.is_uncaught();
@@ -41036,7 +41017,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         &vm,
                         &self.pid,
                         &mut mark.profile_returns,
-                        self.alloc_words,
+                        allocated_words,
                     );
                 }
             }
@@ -52165,7 +52146,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     vm,
                     &self.process.pid,
                     profiles,
-                    self.process.alloc_words,
+                    self.proc_ctx
+                        .as_deref()
+                        .and_then(|ctx| ctx.term_context)
+                        .expect("profile accounting retains its current process heap")
+                        .committed_allocation_words(),
                 );
                 self.process.clear_selected_call_trace();
                 return Ok(());
@@ -52249,7 +52234,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             vm,
                             &self.process.pid,
                             &mut mark.profile_returns,
-                            self.process.alloc_words,
+                            self.proc_ctx
+                                .as_deref()
+                                .and_then(|ctx| ctx.term_context)
+                                .expect("profile accounting retains its current process heap")
+                                .committed_allocation_words(),
                         );
                     }
                     if let Some(origin) = mark.native_origin.as_ref()
@@ -53183,7 +53172,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     module.as_str(),
                     name.as_str(),
                     arity,
-                    (incarnation, self.process.alloc_words),
+                    (
+                        incarnation,
+                        self.proc_ctx
+                            .as_deref()
+                            .and_then(|ctx| ctx.term_context)
+                            .expect("profile accounting retains its current process heap")
+                            .committed_allocation_words(),
+                    ),
                 )
                 .map_err(|_| InterpError::SelectedTraceSemanticService {
                     resume_ip: self.process.ip,
@@ -53312,7 +53308,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     holder.module.as_str(),
                     holder.function.as_str(),
                     holder.arity,
-                    (holder.generation, self.process.alloc_words),
+                    (
+                        holder.generation,
+                        self.proc_ctx
+                            .as_deref()
+                            .and_then(|ctx| ctx.term_context)
+                            .expect("profile accounting retains its current process heap")
+                            .committed_allocation_words(),
+                    ),
                 )
                 .map_err(|_| InterpError::SelectedTraceSemanticService {
                     resume_ip: self.process.ip,
@@ -70957,6 +70960,7 @@ mod tests {
                 proof.non_value(),
                 None,
                 None,
+                0,
             )
             .expect("a valid caught resident unwind publishes");
     }

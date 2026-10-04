@@ -3517,6 +3517,12 @@ impl ProcessTermScope<'_> {
         Ok(())
     }
 
+    /// Read the sole heap's cumulative committed construction quantity.
+    #[must_use]
+    pub fn committed_allocation_words(&self) -> u64 {
+        self.heap.committed_allocation_words()
+    }
+
     /// Snapshot heap-only scalar state without exposing its owner.
     #[must_use]
     pub fn observation(&self) -> ProcessHeapObservation {
@@ -8018,6 +8024,7 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
                 );
             }
         }
+        heap.account_constructed_words(commit.constructed_words);
         heap.settle_region_set_binary_usage(
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,
@@ -8072,6 +8079,7 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
             debug_assert!(rewritten.len() >= complete_root_count);
             roots.publish_rewritten(&heap.region_set, lease, rewritten);
         }
+        heap.account_constructed_words(commit.constructed_words);
         heap.settle_region_set_binary_usage(
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,
@@ -8125,6 +8133,7 @@ impl ProcessRegionModuleLiteralTermBuildInstaller<'_, '_> {
                 lease, root_words, prepared, base,
             )?;
         roots.publish_rewritten(&heap.region_set, lease, &rewritten_existing_roots);
+        heap.account_constructed_words(constructed_words);
         heap.settle_region_set_install_report(&report);
         Ok(ProcessRegionModuleLiteralTermBuildCommit {
             built_result: ProcessBuiltTerm {
@@ -8171,6 +8180,7 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
             .region_set
             .install_prepared_same_vm_owned_term_term_build(lease, root_words, prepared, base)?;
         roots.publish_rewritten(&heap.region_set, lease, &rewritten_existing_roots);
+        heap.account_constructed_words(constructed_words);
         heap.settle_region_set_install_report(&report);
         Ok(ProcessRegionTermBuildCommit {
             built_result: ProcessBuiltTerm {
@@ -8264,6 +8274,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
             }
         };
         roots.publish_rewritten(&heap.region_set, lease, &rewritten_existing_roots);
+        heap.account_constructed_words(constructed_words);
         heap.settle_region_set_install_report(&report);
         Ok((
             ProcessRegionTermBuildCommit {
@@ -8332,6 +8343,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
             }
         };
         roots.publish_rewritten(&heap.region_set, lease, &rewritten_existing_roots);
+        heap.account_constructed_words(constructed_words);
         heap.settle_region_set_install_report(&report);
         drop((retry_owned, retry_plan));
         let detached = heap
@@ -9049,10 +9061,12 @@ pub struct ProcessHeap {
     max_minor_gcs: u16,
     /// Fresh copied arguments have not yet crossed a collection boundary.
     has_collected: bool,
+    /// Cumulative semantic words committed by selected construction.
+    committed_allocation_words: u64,
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: [(); 88] = [(); core::mem::size_of::<ProcessHeap>()];
+const _: [(); 96] = [(); core::mem::size_of::<ProcessHeap>()];
 
 struct MaxHeapSizeLimits {
     young: usize,
@@ -9078,6 +9092,18 @@ struct RegionSetCollectionPolicy {
 }
 
 impl ProcessHeap {
+    /// Cumulative committed construction words, excluding collection relocation.
+    #[must_use]
+    pub fn committed_allocation_words(&self) -> u64 {
+        self.committed_allocation_words
+    }
+
+    fn account_constructed_words(&mut self, words: usize) {
+        self.committed_allocation_words = self
+            .committed_allocation_words
+            .saturating_add(u64::try_from(words).unwrap_or(u64::MAX));
+    }
+
     /// Build one owned-role semantic plan through a private zero-root owner.
     ///
     /// The source remains recoverable through every allocation, qualification,
@@ -9373,6 +9399,7 @@ impl ProcessHeap {
             minor_gc_count: 0,
             max_minor_gcs: DEFAULT_MAX_MINOR_GCS,
             has_collected: false,
+            committed_allocation_words: 0,
         })
     }
 

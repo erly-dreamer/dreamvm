@@ -62,12 +62,12 @@
 //!
 //! i.e. cons = 2 words, tuple-N = N+1 words -- exactly the shallow per-opcode
 //! cost DREAM charges at `put_list` / `put_tuple` (`dispatch::data`). DREAM's
-//! term layout is not OTP's flat-word layout (boxed payloads live off the cons
-//! arena), so DREAM's TOTAL allocated-word figure is allocator-shaped and the
-//! driver drops the Words measurement; the per-opcode shallow costs above,
-//! however, are pinned byte-exact against this oracle by the `dreamvm-trace`
-//! `call_memory_records_count_and_words_per_pid` unit test and the cons=2 /
-//! tuple-N=N+1 increments in `dispatch::data::{put_list,put_tuple}`.
+//! term layout does not imply exact word parity for every boxed family. This
+//! tuple/cons workload uses the same shallow direct-word layout, so the probe
+//! retains its raw memory totals through `run_with_words/0` and asserts 180/40
+//! alongside the original normalized summary. Construction is charged once
+//! after publication; capacity reservation and moving live survivors are not
+//! new allocations in these totals.
 //!
 //! ## The apply-entry off-by-one (fixed) + the call_memory Words counter (done)
 //!
@@ -259,7 +259,8 @@ fn decode_summary(t: &EtfTerm, expect_type: &str) -> Vec<(String, i64, i64)> {
 /// tprof end-to-end differential: load the real OTP `tprof` module, run it on
 /// DREAM over `tprof_driver:run/0` (which profiles a heap-allocating recursion
 /// once per type), and assert the per-MFA hit counts for all three types match
-/// the C BEAM oracle exactly.
+/// the C BEAM oracle exactly. The same run retains the exact tuple/cons word
+/// totals for the allocation counter's selected construction path.
 #[test]
 fn tprof_profile_all_types_match_otp() {
     let Ok(otp) = OtpInstallation::discover() else {
@@ -318,7 +319,10 @@ fn tprof_profile_all_types_match_otp() {
                     "tprof_driver",
                     dreamvm_test_fixtures::fixture_bytes("tprof_driver"),
                 );
-                let run_fn = sched.atom_table().intern("run").expect("intern run");
+                let run_fn = sched
+                    .atom_table()
+                    .intern("run_with_words")
+                    .expect("intern run_with_words");
                 let entry_point = sched
                     .prepare_selected_direct_entry(run_fn, &[])
                     .expect("prepare selected tprof entry");
@@ -337,8 +341,19 @@ fn tprof_profile_all_types_match_otp() {
         );
     });
 
-    // Top tuple: {tprof, {call_count, _}, {call_time, _}, {call_memory, _}}.
-    let top = tuple_to_vec(&profile)
+    let result = tuple_to_vec(&profile).unwrap_or_else(|| {
+        panic!("run_with_words/0 must return {{Summary, Words}}; got {profile:?}")
+    });
+    assert_eq!(result.len(), 2, "memory proof retains the original summary");
+    let words = decode_summary(&result[1], "call_memory_words");
+    assert_eq!(
+        words,
+        vec![("alloc".to_string(), 1, 180), ("go".to_string(), 1, 40)],
+        "OTP tuple2 plus three cons cells allocate 9 words per alloc/1; go/1 allocates one cons per nonzero call"
+    );
+
+    // Original tuple: {tprof, {call_count, _}, {call_time, _}, {call_memory, _}}.
+    let top = tuple_to_vec(&result[0])
         .unwrap_or_else(|| panic!("tprof_driver:run/0 must return a 4-tuple; got {profile:?}"));
     assert_eq!(
         top.len(),
@@ -386,10 +401,9 @@ fn tprof_profile_all_types_match_otp() {
     // Mem})` `Words > 0` filter (`lib/tools/src/tprof.erl`) KEEPS every entry,
     // so the call_memory summary is no longer empty -- it carries the SAME
     // per-MFA hit COUNTs as call_count / call_time (the driver's `summarize`
-    // drops the volatile per-MFA Words measurement, which is allocator-shaped
-    // and would differ between DREAM and C BEAM by their distinct heap layouts).
-    // So the load-bearing assertion is that call_memory now matches the C BEAM
-    // oracle's per-MFA counts exactly -- the empty-summary divergence is closed.
+    // drops the measurement from this original summary). The separate raw
+    // tuple/cons word totals above also prove exact selected construction
+    // accounting, rather than only nonzero rows and matching hit counts.
     let cm = decode_summary(&top[3], "call_memory");
     assert_eq!(
         cm, expected,

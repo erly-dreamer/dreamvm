@@ -1365,6 +1365,7 @@ trait CurrentProcessHeapBackend {
         dreamvm_term::RegionSetTermProjectionRejection,
     >;
     fn observation(&self) -> ProcessHeapObservation;
+    fn committed_allocation_words(&self) -> u64;
     fn set_max_minor_gcs(&mut self, value: u16);
     fn set_min_bin_vheap_size(&mut self, value: usize) -> usize;
     fn with_atom_word(&mut self, atom: &AtomIndex, install: &mut dyn FnMut(ExecutionWord));
@@ -1774,6 +1775,10 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
         dreamvm_term::RegionSetTermProjectionRejection,
     > {
         self.project_native_record_field_into(record, identity, field, output_slot)
+    }
+
+    fn committed_allocation_words(&self) -> u64 {
+        dreamvm_gc::ProcessTermScope::committed_allocation_words(self)
     }
 
     fn observation(&self) -> ProcessHeapObservation {
@@ -2664,6 +2669,13 @@ impl<'scope> ProcessTermContext<'scope> {
             field,
             output_slot,
         )
+    }
+
+    /// Read cumulative semantic construction from this exact process heap.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn committed_allocation_words(&self) -> u64 {
+        self.heap.borrow().committed_allocation_words()
     }
 
     fn observation(&self) -> ProcessHeapObservation {

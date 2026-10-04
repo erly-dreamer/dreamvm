@@ -25,6 +25,14 @@ that recipe into its existing cleanup receipt on success and refusal, retiring
 each owner after the running lease ends. Unused supplied roles preserve their
 ordinals without copying unreachable graphs into the destination.
 
+The process heap owns the cumulative committed-construction quantity sampled
+by selected call-memory profiling. Direct result installation adds its newly
+constructed direct words once, after successful lower publication, including a
+commit whose subsequent detach fails. Preparation, reservation, reuse and
+collection relocation do not advance it. Fresh imported graph and cold-object
+semantic accounting remain separate from direct construction; physical backing
+or descriptor bytes cannot substitute for OTP's allocation quantity.
+
 ## Purpose
 
 `dreamvm-gc` owns the per-process heap, generational collection policy, mutable

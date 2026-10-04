@@ -43258,6 +43258,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     non_value,
                     terminal_terms,
                     caught_exception_value,
+                    heap_scope.committed_allocation_words(),
                 )?;
                 task.finish_lexical_semantic_instruction();
                 Ok(disposition)
