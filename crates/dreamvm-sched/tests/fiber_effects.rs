@@ -967,7 +967,7 @@ fn fiber_via_send_runs_the_real_resolver_before_common_delivery() {
 fn fiber_global_call_runs_the_real_resolver_then_monitored_gen_call() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
-    let server = sched.test_admit_resident(SpawnOpts::default());
+    let (server, server_messages) = spawn_call_server(&mut sched);
     let server_for_fiber = local_pid(&sched, &server);
     let fiber = spawn_fiber(
         &mut sched,
@@ -988,7 +988,10 @@ fn fiber_global_call_runs_the_real_resolver_then_monitored_gen_call() {
     let envelope = (0..40_000)
         .find_map(|_| {
             let _ = sched.run_one();
-            take_message(&mut sched, &server)
+            server_messages
+                .lock()
+                .expect("call server mailbox poisoned")
+                .pop()
         })
         .expect("the resolved gen_call reaches the server");
     let from = match classify_owned::<Ping>(envelope) {
@@ -1156,7 +1159,13 @@ fn fiber_exit_queues_exact_reason_and_ignores_absent_pid() {
     let (reason, _) =
         drive_until_exit(&mut sched, &fiber_pid, 200_000).expect("the exit sender completes");
     assert!(matches!(reason, SchedulerExitReason::Normal));
-    let message = take_message(&mut sched, &target).expect("trapping target receives EXIT");
+    // Sender completion precedes the receiver's retained signal-fold service.
+    let message = (0..200_000)
+        .find_map(|_| {
+            let _ = sched.run_one();
+            take_message(&mut sched, &target)
+        })
+        .expect("trapping target receives EXIT");
     match classify_owned::<i64>(message) {
         Delivery::Exit { pid, reason } => {
             assert_eq!(pid, fiber_pid);
