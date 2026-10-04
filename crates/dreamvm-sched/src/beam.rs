@@ -955,10 +955,10 @@ impl PendingSelectedSystemProfiles {
         self.len += 1;
     }
 
-    pub(crate) fn schedule_front(
-        &self,
-    ) -> Option<&crate::process_kernel::PendingSelectedScheduleTrace> {
-        match self.entries[0].as_ref() {
+    pub(crate) fn schedule_front_mut(
+        &mut self,
+    ) -> Option<&mut crate::process_kernel::PendingSelectedScheduleTrace> {
+        match self.entries[0].as_mut() {
             Some(PendingSelectedSystemEvent::Schedule(event)) => Some(event),
             _ => None,
         }
@@ -980,8 +980,10 @@ impl PendingSelectedSystemProfiles {
         self.len += 1;
     }
 
-    pub(crate) fn gc_front(&self) -> Option<&crate::process_kernel::PendingSelectedGcTrace> {
-        match self.entries[0].as_ref() {
+    pub(crate) fn gc_front_mut(
+        &mut self,
+    ) -> Option<&mut crate::process_kernel::PendingSelectedGcTrace> {
+        match self.entries[0].as_mut() {
             Some(PendingSelectedSystemEvent::GarbageCollection(event)) => Some(event),
             _ => None,
         }

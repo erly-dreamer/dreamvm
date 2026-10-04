@@ -1119,6 +1119,15 @@ pub(crate) enum PendingResidentExceptionFromEvent {
         expected_generation: u64,
         event: PendingSelectedPortTrace,
     },
+    CustomRecipe {
+        module: erly_symbols::Atom,
+        state: dreamvm_term::OwnedTerm,
+        parts: dreamvm_process::inbox::ResidentTracePortParts,
+        flags: u32,
+    },
+    ModuleEvent(crate::selected_tracer_event::SelectedTracerEvent),
+    CallbackInFlight,
+    Completed,
 }
 
 /// Ordered selected `exception_from` work retained ahead of continuation.
@@ -1204,6 +1213,81 @@ impl PendingResidentExceptionFromSequence {
                     value: self.value.clone(),
                 })
         })
+    }
+
+    pub(crate) fn take_custom_trace_event(
+        &mut self,
+        scheduler_id: u32,
+    ) -> Option<crate::selected_tracer_event::SelectedTracerEvent> {
+        let event = match self.current.take()? {
+            PendingResidentExceptionFromEvent::CustomRecipe {
+                module,
+                state,
+                parts,
+                flags,
+            } => crate::selected_tracer_event::SelectedTracerEvent::new(
+                module,
+                state,
+                parts,
+                flags,
+                scheduler_id,
+            ),
+            PendingResidentExceptionFromEvent::ModuleEvent(event) => event,
+            state => {
+                self.current = Some(state);
+                return None;
+            }
+        };
+        self.current = Some(PendingResidentExceptionFromEvent::CallbackInFlight);
+        Some(event)
+    }
+
+    pub(crate) fn restore_custom_trace_event(
+        &mut self,
+        event: crate::selected_tracer_event::SelectedTracerEvent,
+    ) {
+        assert!(matches!(
+            self.current,
+            Some(PendingResidentExceptionFromEvent::CallbackInFlight)
+        ));
+        self.current = Some(PendingResidentExceptionFromEvent::ModuleEvent(event));
+    }
+
+    pub(crate) fn complete_custom_trace_event(&mut self) {
+        assert!(matches!(
+            self.current,
+            Some(PendingResidentExceptionFromEvent::CallbackInFlight)
+        ));
+        self.current = Some(PendingResidentExceptionFromEvent::Completed);
+    }
+
+    pub(crate) fn retire(mut self) -> std::thread::Result<()> {
+        let mut first = self.first_incident.take();
+        let retirement =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match self.current.take() {
+                Some(PendingResidentExceptionFromEvent::ModuleEvent(event)) => event.retire(),
+                other => {
+                    drop(other);
+                    Ok(())
+                }
+            }))
+            .unwrap_or_else(Err);
+        if let Err(incident) = retirement {
+            if first.is_none() {
+                first = Some(incident);
+            } else {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
+        {
+            if first.is_none() {
+                first = Some(incident);
+            } else {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+        first.map_or(Ok(()), Err)
     }
 
     pub(crate) fn tracee(&self) -> &Pid {
@@ -1302,28 +1386,53 @@ pub(crate) enum PendingResidentSend {
     },
 }
 
+pub(crate) struct SelectedSendTraceEventDisposition {
+    pub(crate) index: usize,
+    pub(crate) callback: bool,
+    pub(crate) complete: bool,
+    pub(crate) work: usize,
+}
+
 impl PendingResidentSend {
-    /// Move one ordered custom event out while its original send remains parked.
-    pub(crate) fn take_custom_trace_event(
+    /// Take an exact custom slot for argument preparation before any trace effect.
+    pub(crate) fn take_custom_trace_event_at(
         &mut self,
-    ) -> Option<(usize, PendingResidentOrdinarySendTrace)> {
+        index: usize,
+        scheduler_id: u32,
+    ) -> Option<crate::selected_tracer_event::SelectedTracerEvent> {
         let Self::Prepared { ordinary, .. } = self else {
             return None;
         };
-        let index = ordinary.iter().position(|entry| {
-            matches!(
-                entry,
-                PendingResidentOrdinarySendTrace::CustomRecipe { .. }
-                    | PendingResidentOrdinarySendTrace::ModuleEvent(_)
-            )
-        })?;
-        Some((
-            index,
-            std::mem::replace(
-                &mut ordinary[index],
-                PendingResidentOrdinarySendTrace::CallbackInFlight,
-            ),
-        ))
+        let entry = ordinary.get_mut(index)?;
+        if !matches!(
+            entry,
+            PendingResidentOrdinarySendTrace::CustomRecipe { .. }
+                | PendingResidentOrdinarySendTrace::ModuleEvent(_)
+                | PendingResidentOrdinarySendTrace::PreparedModuleEvent(_)
+                | PendingResidentOrdinarySendTrace::CallbackReady(_)
+        ) {
+            return None;
+        }
+        let event =
+            match std::mem::replace(entry, PendingResidentOrdinarySendTrace::CallbackInFlight) {
+                PendingResidentOrdinarySendTrace::CustomRecipe {
+                    module,
+                    state,
+                    parts,
+                    flags,
+                } => crate::selected_tracer_event::SelectedTracerEvent::new(
+                    module,
+                    state,
+                    parts,
+                    flags,
+                    scheduler_id,
+                ),
+                PendingResidentOrdinarySendTrace::ModuleEvent(event)
+                | PendingResidentOrdinarySendTrace::PreparedModuleEvent(event)
+                | PendingResidentOrdinarySendTrace::CallbackReady(event) => event,
+                _ => unreachable!("the exact custom slot is qualified before extraction"),
+            };
+        Some(event)
     }
 
     /// Restore that exact event before any original payload continuation runs.
@@ -2031,6 +2140,8 @@ pub(crate) enum PendingResidentOrdinarySendTrace {
         flags: u32,
     },
     ModuleEvent(crate::selected_tracer_event::SelectedTracerEvent),
+    PreparedModuleEvent(crate::selected_tracer_event::SelectedTracerEvent),
+    CallbackReady(crate::selected_tracer_event::SelectedTracerEvent),
     CallbackInFlight,
     Ready(dreamvm_process::PreparedResidentSignalDelivery),
     Port(PendingSelectedPortTrace),
@@ -2063,13 +2174,28 @@ impl PendingResidentNameRegistry {
         scheduler_id: u32,
     ) -> Option<crate::selected_tracer_event::SelectedTracerEvent> {
         let slot = self.events.get_mut(index)?;
-        if !matches!(slot, Some(PendingResidentNameRegistryTrace::CustomRecipe { .. }
-            | PendingResidentNameRegistryTrace::ModuleEvent(_))) {
+        if !matches!(
+            slot,
+            Some(
+                PendingResidentNameRegistryTrace::CustomRecipe { .. }
+                    | PendingResidentNameRegistryTrace::ModuleEvent(_)
+            )
+        ) {
             return None;
         }
         let event = match slot.take().expect("one frozen name event") {
-            PendingResidentNameRegistryTrace::CustomRecipe { module, state, parts, flags } =>
-                crate::selected_tracer_event::SelectedTracerEvent::new(module, state, parts, flags, scheduler_id),
+            PendingResidentNameRegistryTrace::CustomRecipe {
+                module,
+                state,
+                parts,
+                flags,
+            } => crate::selected_tracer_event::SelectedTracerEvent::new(
+                module,
+                state,
+                parts,
+                flags,
+                scheduler_id,
+            ),
             PendingResidentNameRegistryTrace::ModuleEvent(event) => event,
             _ => unreachable!("custom name event is qualified before extraction"),
         };
@@ -2082,8 +2208,14 @@ impl PendingResidentNameRegistry {
         index: usize,
         event: crate::selected_tracer_event::SelectedTracerEvent,
     ) {
-        let slot = self.events.get_mut(index).expect("the original name event slot remains owned");
-        assert!(matches!(slot, Some(PendingResidentNameRegistryTrace::CallbackInFlight)));
+        let slot = self
+            .events
+            .get_mut(index)
+            .expect("the original name event slot remains owned");
+        assert!(matches!(
+            slot,
+            Some(PendingResidentNameRegistryTrace::CallbackInFlight)
+        ));
         *slot = Some(PendingResidentNameRegistryTrace::ModuleEvent(event));
     }
 }
@@ -2120,6 +2252,28 @@ impl PendingResidentCallTrace {
             provider_generation: None,
             custom: None,
         }
+    }
+
+    pub(crate) fn retire(mut self) -> std::thread::Result<()> {
+        let mut first =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match self.custom.take() {
+                Some(PendingResidentCustomCallTrace::Event(event)) => event.retire(),
+                other => {
+                    drop(other);
+                    Ok(())
+                }
+            }))
+            .unwrap_or_else(Err)
+            .err();
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
+        {
+            if first.is_none() {
+                first = Some(incident);
+            } else {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+        first.map_or(Ok(()), Err)
     }
 
     pub(crate) fn take_custom_trace_event(

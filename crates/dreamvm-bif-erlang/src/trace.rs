@@ -1322,6 +1322,7 @@ pub fn prepare_unconditional_selected_send_event_with_owned_target(
 pub struct SelectedExceptionFromTraceMark {
     expected_generation: u64,
     session_id: u64,
+    flags: u32,
     destination: SelectedTraceDestination,
     module: Atom,
     function: Atom,
@@ -1354,6 +1355,12 @@ impl SelectedExceptionFromTraceMark {
     #[doc(hidden)]
     pub fn session_id(&self) -> u64 {
         self.session_id
+    }
+
+    /// Read the exact option flags frozen with the call-entry mark.
+    #[doc(hidden)]
+    pub fn flags(&self) -> u32 {
+        self.flags
     }
 
     /// Read the callee identity retained before entry.
@@ -1416,11 +1423,13 @@ impl SelectedExceptionFromTraceMark {
         module: Atom,
         function: Atom,
         arity: u32,
+        flags: u32,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
         Self {
             expected_generation,
             session_id,
+            flags,
             destination,
             module,
             function,
@@ -1435,6 +1444,7 @@ impl SelectedExceptionFromTraceMark {
 #[must_use = "an exception-from event must publish, retry, or retire"]
 pub struct SelectedExceptionFromEvent {
     expected_generation: u64,
+    flags: u32,
     destination: SelectedTraceDestination,
     recipe: ResidentExceptionFromTraceRecipe,
 }
@@ -1448,8 +1458,14 @@ impl SelectedExceptionFromEvent {
         u64,
         SelectedTraceDestination,
         ResidentExceptionFromTraceRecipe,
+        u32,
     ) {
-        (self.expected_generation, self.destination, self.recipe)
+        (
+            self.expected_generation,
+            self.destination,
+            self.recipe,
+            self.flags,
+        )
     }
 }
 
@@ -1476,6 +1492,7 @@ pub fn prepare_selected_exception_from_event(
     let SelectedExceptionFromTraceMark {
         expected_generation,
         session_id: _,
+        flags,
         destination,
         module,
         function,
@@ -1487,6 +1504,7 @@ pub fn prepare_selected_exception_from_event(
     );
     Ok(SelectedExceptionFromEvent {
         expected_generation,
+        flags,
         destination,
         recipe,
     })

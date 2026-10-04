@@ -3354,8 +3354,6 @@ struct SelectedCompletedCallTraceEntry {
 #[derive(Debug)]
 struct SelectedReturnTraceRoute {
     session_id: u64,
-    /// Exact option flags frozen with this session's terminal mark.
-    flags: u32,
     mark: Option<dreamvm_bif_erlang::trace::SelectedExceptionFromTraceMark>,
     exception: bool,
     return_from: bool,
@@ -51118,7 +51116,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
             if let Some((destination, recipe)) = event {
                 holder.pending_emission = Some(SelectedCallTracePendingEmission {
-                    flags: route.flags,
+                    flags: frozen.flags(),
                     destination,
                     recipe,
                 });
@@ -52257,7 +52255,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 debug_assert!(terminal.routes.len() < terminal.routes.capacity());
                 terminal.routes.push(SelectedReturnTraceRoute {
                     session_id: route.session_id,
-                    flags,
                     mark: Some(
                         dreamvm_bif_erlang::trace::SelectedExceptionFromTraceMark::new(
                             holder.provider_generation,
@@ -52266,6 +52263,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             holder.module.clone(),
                             holder.function.clone(),
                             holder.arity,
+                            flags,
                             timestamp,
                         ),
                     ),

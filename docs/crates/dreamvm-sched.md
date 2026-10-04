@@ -3584,7 +3584,11 @@ child runnable. A failed activation restores those sources to the same claim;
 only successful child publication advances the parent serial.
 
 Scheduler context trace delivery uses the existing source-free system-event
-FIFO. A refused out-edge snapshot retains the completed slot until actual
+FIFO. Prepared profile cohorts retain builtin and module routes in their original
+order. Module argument preparation and callback advancement use the same
+retained route cursor after the source lease is restored; a completed callback
+is retired before advancing that cursor, so a later admission retry does not
+replay it. A refused out-edge snapshot retains the completed slot until actual
 snapshot admission, then freezes routes and timestamps across publication
 retry. The late `out_exited` boundary follows scheduler cleanup and precedes
 physical close. Its retained original terminal marks completed cleanup so

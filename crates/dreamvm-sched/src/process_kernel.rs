@@ -2128,13 +2128,15 @@ enum PreparedSelectedProcessBifRelationship {
 // boxing adds a refusal after preparation.
 #[allow(clippy::large_enum_variant)]
 enum PreparedSelectedRelationshipTraceEvent {
+    Complete,
+    Module(crate::selected_tracer_event::SelectedTracerEvent),
     Process(dreamvm_process::PreparedResidentSignalDelivery),
     Port(crate::task::PendingSelectedPortTrace),
 }
 
 #[cfg(feature = "beam")]
 struct PreparedSelectedRelationshipTrace {
-    modules: Vec<crate::selected_tracer_event::SelectedTracerEvent>,
+    cursor: usize,
     events: Vec<PreparedSelectedRelationshipTraceEvent>,
     ports: Option<dreamvm_port::PreparedSelectedTracePortBatch>,
     work_charged: usize,
@@ -2265,8 +2267,9 @@ impl PendingSelectedScheduleTrace {
         &self,
         state: &mut ProcessState,
         port_table: &mut dreamvm_port::PortTable,
+        scheduler_id: Option<u32>,
     ) -> Result<PreparedSelectedRelationshipTrace, ()> {
-        prepare_selected_rootless_trace(
+        prepare_selected_rootless_trace_with_modules(
             state,
             Some(port_table),
             &self.tracee,
@@ -2282,6 +2285,7 @@ impl PendingSelectedScheduleTrace {
                     timestamp,
                 )
             },
+            scheduler_id,
         )
     }
 }
@@ -2343,8 +2347,9 @@ impl PendingSelectedGcTrace {
         &self,
         state: &mut ProcessState,
         port_table: &mut dreamvm_port::PortTable,
+        scheduler_id: Option<u32>,
     ) -> Result<PreparedSelectedRelationshipTrace, ()> {
-        prepare_selected_rootless_trace(
+        prepare_selected_rootless_trace_with_modules(
             state,
             Some(port_table),
             &self.tracee,
@@ -2358,6 +2363,7 @@ impl PendingSelectedGcTrace {
                     self.timestamps[index],
                 )
             },
+            scheduler_id,
         )
     }
 }
@@ -2585,13 +2591,13 @@ fn prepare_selected_spawn_seq_trace(
     }
     Ok(PreparedSelectedSpawnSeqTrace {
         request: PreparedSelectedRelationshipTrace {
-            modules: Vec::new(),
+            cursor: 0,
             events: request_events,
             ports: None,
             work_charged: 0,
         },
         reply: PreparedSelectedRelationshipTrace {
-            modules: Vec::new(),
+            cursor: 0,
             events: reply_events,
             ports: None,
             work_charged: 0,
@@ -2603,10 +2609,10 @@ fn prepare_selected_spawn_seq_trace(
 #[cfg(feature = "beam")]
 fn prepare_selected_rootless_trace(
     state: &mut ProcessState,
-    mut port_table: Option<&mut dreamvm_port::PortTable>,
+    port_table: Option<&mut dreamvm_port::PortTable>,
     _tracee: &DreamPid,
     routes: &[dreamvm_trace::registry::SelectedProcTraceRoute],
-    mut recipe: impl FnMut(
+    recipe: impl FnMut(
         usize,
         &dreamvm_trace::registry::SelectedProcTraceRoute,
     ) -> dreamvm_process::ResidentCallTraceRecipe,
@@ -2627,8 +2633,6 @@ fn prepare_selected_rootless_trace_with_modules(
     scheduler_id: Option<u32>,
 ) -> Result<PreparedSelectedRelationshipTrace, ()> {
     use dreamvm_trace::registry::SelectedTraceDestination as Destination;
-    let mut modules = Vec::new();
-    modules.try_reserve_exact(routes.len()).map_err(|_| ())?;
     let mut events = Vec::new();
     let mut payloads = Vec::new();
     events.try_reserve_exact(routes.len()).map_err(|_| ())?;
@@ -2643,12 +2647,14 @@ fn prepare_selected_rootless_trace_with_modules(
             && module.as_str() != "erl_tracer"
         {
             let scheduler_id = scheduler_id.ok_or(())?;
-            modules.push(crate::selected_tracer_event::SelectedTracerEvent::new(
-                module.clone(),
-                source.clone(),
-                recipe.into_selected_port_parts(),
-                route.flags,
-                scheduler_id,
+            events.push(PreparedSelectedRelationshipTraceEvent::Module(
+                crate::selected_tracer_event::SelectedTracerEvent::new(
+                    module.clone(),
+                    source.clone(),
+                    recipe.into_selected_port_parts(),
+                    route.flags,
+                    scheduler_id,
+                ),
             ));
             continue;
         }
@@ -2700,7 +2706,7 @@ fn prepare_selected_rootless_trace_with_modules(
         )
     };
     Ok(PreparedSelectedRelationshipTrace {
-        modules,
+        cursor: 0,
         events,
         ports,
         work_charged,
@@ -2714,7 +2720,10 @@ fn publish_selected_relationship_trace(
     prepared: PreparedSelectedRelationshipTrace,
 ) -> std::thread::Result<()> {
     assert!(
-        prepared.modules.is_empty(),
+        prepared
+            .events
+            .iter()
+            .all(|event| !matches!(event, PreparedSelectedRelationshipTraceEvent::Module(_))),
         "module callbacks settle outside resident ownership"
     );
     let PreparedSelectedRelationshipTrace {
@@ -2722,6 +2731,10 @@ fn publish_selected_relationship_trace(
     } = prepared;
     for event in events {
         match event {
+            PreparedSelectedRelationshipTraceEvent::Complete => {}
+            PreparedSelectedRelationshipTraceEvent::Module(_) => {
+                unreachable!("module callbacks settle outside resident ownership")
+            }
             PreparedSelectedRelationshipTraceEvent::Process(delivery) => {
                 dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)?;
             }
@@ -6604,6 +6617,8 @@ pub(crate) struct PreparedResidentTerminal {
     holder_drop_panic: Option<crate::host_attachment::HostPanic>,
     #[cfg(feature = "beam")]
     nif_init_retirement: Option<dreamvm_interp::ResidentCodeMutationRetirement>,
+    #[cfg(feature = "beam")]
+    trace_callback_retirement: Option<crate::task::PendingResidentMaterialization>,
 
     absorb_holder_drop_panic: bool,
     #[cfg(feature = "beam")]
@@ -10861,6 +10876,8 @@ fn prepare_resident_terminal(
         holder_drop_panic: None,
         #[cfg(feature = "beam")]
         nif_init_retirement: None,
+        #[cfg(feature = "beam")]
+        trace_callback_retirement: None,
 
         absorb_holder_drop_panic: false,
         #[cfg(feature = "beam")]
@@ -10939,6 +10956,8 @@ fn prepare_active_resident_terminal(
         holder_drop_panic: None,
         #[cfg(feature = "beam")]
         nif_init_retirement: None,
+        #[cfg(feature = "beam")]
+        trace_callback_retirement: None,
 
         absorb_holder_drop_panic: false,
         #[cfg(feature = "beam")]
@@ -10969,6 +10988,16 @@ impl PreparedResidentTerminal {
         let retirement = lease
             .with_active_beam(|scope| {
                 let (task, _heap, _store_roots, _resident) = scope.into_parts();
+                if matches!(
+                    task.pending_resident_materialization,
+                    Some(
+                        crate::task::PendingResidentMaterialization::CallTrace(_)
+                            | crate::task::PendingResidentMaterialization::ExceptionFrom(_)
+                    )
+                ) {
+                    assert!(self.trace_callback_retirement.is_none());
+                    self.trace_callback_retirement = task.pending_resident_materialization.take();
+                }
                 task.interp.take_resident_nif_init_cancellation()
             })
             .expect("a BEAM terminal retains its exact Task");
@@ -11230,6 +11259,18 @@ fn finish_prepared_resident_close(
     #[cfg(feature = "beam")]
     if let Some(retirement) = prepared.nif_init_retirement.take() {
         retain_first_panic(retirement.retire(), &mut first);
+    }
+    #[cfg(feature = "beam")]
+    if let Some(retirement) = prepared.trace_callback_retirement.take() {
+        match retirement {
+            crate::task::PendingResidentMaterialization::CallTrace(pending) => {
+                retain_first_panic(pending.retire(), &mut first)
+            }
+            crate::task::PendingResidentMaterialization::ExceptionFrom(pending) => {
+                retain_first_panic(pending.retire(), &mut first)
+            }
+            _ => unreachable!("only trace callback holders enter terminal retirement"),
+        }
     }
     if let Some(cleanup) = startup_cleanup {
         cleanup.complete();
@@ -12684,7 +12725,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dreamvm_trace::registry::SelectedTraceDestination::Module { module, .. } if module.as_str() != "erl_tracer")) {
             return Err(());
         }
-        let prepared = event.prepare(self.context.state, port_table)?;
+        let prepared = event.prepare(self.context.state, port_table, None)?;
         let work = prepared.work_charged;
         Ok((
             work,
@@ -12702,7 +12743,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dreamvm_trace::registry::SelectedTraceDestination::Module { module, .. } if module.as_str() != "erl_tracer")) {
             return Err(());
         }
-        let prepared = event.prepare(self.context.state, port_table)?;
+        let prepared = event.prepare(self.context.state, port_table, None)?;
         let work = prepared.work_charged;
         Ok((
             work,
@@ -13825,6 +13866,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             );
             return RunningResidentExceptionFromSettlement::Settled(first);
         };
+        let pending = match pending {
+            PendingResidentExceptionFromEvent::Completed => {
+                return RunningResidentExceptionFromSettlement::Settled(None);
+            }
+            pending @ (PendingResidentExceptionFromEvent::CustomRecipe { .. }
+            | PendingResidentExceptionFromEvent::ModuleEvent(_)
+            | PendingResidentExceptionFromEvent::CallbackInFlight) => {
+                return RunningResidentExceptionFromSettlement::Retry(pending);
+            }
+            pending => pending,
+        };
         let (expected_generation, tracer, recipe, flags) = match pending {
             PendingResidentExceptionFromEvent::Unprepared { mark, value } => {
                 // Return trace frames retain their session. OTP samples silent
@@ -13866,6 +13918,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 recipe,
                 flags,
             } => (expected_generation, tracer, recipe, flags),
+            PendingResidentExceptionFromEvent::CustomRecipe { .. }
+            | PendingResidentExceptionFromEvent::ModuleEvent(_)
+            | PendingResidentExceptionFromEvent::CallbackInFlight
+            | PendingResidentExceptionFromEvent::Completed => {
+                unreachable!("custom event handled before recipe preparation")
+            }
             PendingResidentExceptionFromEvent::PortEncoding {
                 expected_generation,
                 event,
@@ -13877,6 +13935,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 );
             }
         };
+        if let SelectedTraceDestination::Module { module, state } = &tracer {
+            if module.as_str() != "erl_tracer" {
+                return RunningResidentExceptionFromSettlement::Retry(
+                    PendingResidentExceptionFromEvent::CustomRecipe {
+                        module: module.clone(),
+                        state: state.clone(),
+                        parts: recipe.into_selected_port_parts(),
+                        flags,
+                    },
+                );
+            }
+        }
         let tracer = match selected_builtin_tracer_destination(&tracer, tracee, Some(port_table)) {
             Ok(Some(tracer)) => tracer,
             Ok(None) => {
@@ -14075,17 +14145,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let current_provider_generation = match self.vm_registries {
             Some(vm) => dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm),
-            None => return RunningResidentMaterialization::Fatal(Failure::ProgramGeneration),
+            None => {
+                assert!(task.pending_resident_materialization.is_none());
+                task.pending_resident_materialization = Some(
+                    crate::task::PendingResidentMaterialization::CallTrace(pending),
+                );
+                return RunningResidentMaterialization::Fatal(Failure::ProgramGeneration);
+            }
         };
         if let Some(expected) = pending.provider_generation
             && expected != current_provider_generation
         {
-            drop(pending.port.take());
             let failure = task
                 .interp
                 .abort_selected_call_trace_emission(&pending.request)
                 .err()
                 .unwrap_or(Failure::ProgramGeneration);
+            assert!(task.pending_resident_materialization.is_none());
+            task.pending_resident_materialization = Some(
+                crate::task::PendingResidentMaterialization::CallTrace(pending),
+            );
             return RunningResidentMaterialization::Fatal(failure);
         }
         if let Some(custom) = &pending.custom {
@@ -19991,6 +20070,49 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return RunningResidentSendSettlement::Fatal(failure);
         }
 
+        // Every destination and every custom argument cohort prepares before
+        // the first trace effect. Only an exact ordered slot becomes callback-ready.
+        if ordinary.iter().any(|entry| {
+            matches!(
+                entry,
+                PendingResidentOrdinarySendTrace::CustomRecipe { .. }
+                    | PendingResidentOrdinarySendTrace::ModuleEvent(_)
+                    | PendingResidentOrdinarySendTrace::PreparedModuleEvent(_)
+                    | PendingResidentOrdinarySendTrace::CallbackReady(_)
+            )
+        }) {
+            let arguments_ready = !ordinary.iter().any(|entry| {
+                matches!(
+                    entry,
+                    PendingResidentOrdinarySendTrace::CustomRecipe { .. }
+                        | PendingResidentOrdinarySendTrace::ModuleEvent(_)
+                )
+            });
+            if arguments_ready {
+                if let Err(incident) = Self::commit_selected_send_prefix_before_callback(
+                    &mut self.context,
+                    port_table,
+                    &mut ordinary,
+                ) {
+                    task.interp.retain_resident_code_mutation_retirement(
+                        dreamvm_interp::ResidentCodeMutationRetirement::Incident(incident),
+                    );
+                    let failure = self.abort_selected_send_completion(
+                        task,
+                        &mut completion,
+                        Failure::Publication,
+                    );
+                    return RunningResidentSendSettlement::Fatal(failure);
+                }
+            }
+            return RunningResidentSendSettlement::Retry(PendingResidentSend::Prepared {
+                completion,
+                ordinary,
+                seq_trace,
+                payload,
+            });
+        }
+
         self.finish_prepared_selected_send(
             task, heap_scope, port_table, completion, ordinary, seq_trace, payload,
         )
@@ -20565,6 +20687,88 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         RustHostResidentSendSettlement::Installed
     }
 
+    fn commit_selected_send_prefix_before_callback(
+        context: &mut ResidentCallbackContext<'_, '_>,
+        port_table: &mut dreamvm_port::PortTable,
+        ordinary: &mut [crate::task::PendingResidentOrdinarySendTrace],
+    ) -> std::thread::Result<()> {
+        use crate::task::PendingResidentOrdinarySendTrace as Trace;
+        let stop = ordinary
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry,
+                    Trace::PreparedModuleEvent(_) | Trace::CallbackReady(_)
+                )
+            })
+            .expect("one prepared custom route remains");
+        let mut batch: Option<dreamvm_port::PreparedSelectedTracePortBatch> = None;
+        let mut authority = port_table.trace_commit_authority();
+        for entry in &mut ordinary[..stop] {
+            match std::mem::replace(entry, Trace::Dropped) {
+                Trace::Ready(delivery) => {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(context, delivery)?;
+                }
+                Trace::Dropped => {}
+                Trace::PortBatch {
+                    batch: prepared,
+                    event,
+                } => {
+                    assert!(batch.is_none(), "one send owns its admitted port batch");
+                    batch = Some(prepared);
+                    let delivered = batch
+                        .as_mut()
+                        .expect("port batch retained")
+                        .commit_next_in(&mut authority)
+                        .expect("one admitted port frame");
+                    if delivered {
+                        event.finish_after_port_commit()?;
+                    } else {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event)))?;
+                    }
+                }
+                Trace::PortBatched(event) => {
+                    let delivered = batch
+                        .as_mut()
+                        .expect("earlier port route owns the batch")
+                        .commit_next_in(&mut authority)
+                        .expect("one admitted port frame");
+                    if delivered {
+                        event.finish_after_port_commit()?;
+                    } else {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event)))?;
+                    }
+                }
+                _ => unreachable!("the complete trace cohort prepares before effects"),
+            }
+        }
+        if let Some(mut batch) = batch {
+            if let Some(next) = ordinary[stop + 1..]
+                .iter_mut()
+                .find(|entry| matches!(entry, Trace::PortBatched(_)))
+            {
+                let Trace::PortBatched(event) = std::mem::replace(next, Trace::Dropped) else {
+                    unreachable!("the next port route retains its exact event")
+                };
+                *next = Trace::PortBatch { batch, event };
+            } else {
+                assert!(
+                    batch.commit_next_in(&mut authority).is_none(),
+                    "the completed port prefix consumes its exact admitted frames"
+                );
+            }
+        }
+        if matches!(ordinary[stop], Trace::PreparedModuleEvent(_)) {
+            let Trace::PreparedModuleEvent(event) =
+                std::mem::replace(&mut ordinary[stop], Trace::Dropped)
+            else {
+                unreachable!()
+            };
+            ordinary[stop] = Trace::CallbackReady(event);
+        }
+        Ok(())
+    }
+
     fn commit_prepared_selected_send_traces_in(
         context: &mut ResidentCallbackContext<'_, '_>,
         port_table: Option<&mut dreamvm_port::PortTable>,
@@ -20630,6 +20834,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 PendingResidentOrdinarySendTrace::Recipe { .. }
                 | PendingResidentOrdinarySendTrace::CustomRecipe { .. }
                 | PendingResidentOrdinarySendTrace::ModuleEvent(_)
+                | PendingResidentOrdinarySendTrace::PreparedModuleEvent(_)
+                | PendingResidentOrdinarySendTrace::CallbackReady(_)
                 | PendingResidentOrdinarySendTrace::CallbackInFlight
                 | PendingResidentOrdinarySendTrace::Port(_) => {
                     unreachable!("all selected send traces prepare before publication")
@@ -32884,7 +33090,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .take()
                 .expect("one registration event remains frozen");
             match event {
-                event @ (Event::CustomRecipe { .. } | Event::ModuleEvent(_) | Event::CallbackInFlight) => {
+                event @ (Event::CustomRecipe { .. }
+                | Event::ModuleEvent(_)
+                | Event::CallbackInFlight) => {
                     pending.events[pending.next] = Some(event);
                     return RunningResidentMaterialization::Retry(pending);
                 }
@@ -50115,19 +50323,23 @@ impl ProcessKernel {
     pub(crate) fn publish_schedule_trace(
         &mut self,
         port_table: &mut dreamvm_port::PortTable,
-        event: &PendingSelectedScheduleTrace,
+        event: &mut PendingSelectedScheduleTrace,
     ) -> Result<(usize, std::thread::Result<()>), ()> {
-        let prepared = event.prepare(&mut self.state, port_table)?;
-        let work = prepared.work_charged;
         #[cfg(all(test, feature = "fault-inject"))]
         if TEST_SCHEDULE_TRACE_PREPUBLICATION_REFUSAL.replace(false) {
             return Err(());
         }
-
-        let published = self.with_resident_owner(|owner| {
-            publish_selected_relationship_trace(owner, Some(port_table), prepared)
-        });
-        Ok((work, published))
+        if event.prepared.is_none() {
+            let scheduler_id = self.selected_tracer_runtime().map(|(_, id)| id);
+            event.prepared = Some(event.prepare(&mut self.state, port_table, scheduler_id)?);
+        }
+        self.advance_rootless_trace_postlease(
+            port_table,
+            event
+                .prepared
+                .as_mut()
+                .expect("a frozen edge retains its prepared cohort"),
+        )
     }
 
     /// Publish the immutable end snapshot without reacquiring the collected source.
@@ -50135,14 +50347,105 @@ impl ProcessKernel {
     pub(crate) fn publish_gc_trace(
         &mut self,
         port_table: &mut dreamvm_port::PortTable,
-        event: &PendingSelectedGcTrace,
+        event: &mut PendingSelectedGcTrace,
     ) -> Result<(usize, std::thread::Result<()>), ()> {
-        let prepared = event.prepare(&mut self.state, port_table)?;
-        let work = prepared.work_charged;
-        let published = self.with_resident_owner(|owner| {
-            publish_selected_relationship_trace(owner, Some(port_table), prepared)
-        });
-        Ok((work, published))
+        if event.prepared.is_none() {
+            let scheduler_id = self.selected_tracer_runtime().map(|(_, id)| id);
+            event.prepared = Some(event.prepare(&mut self.state, port_table, scheduler_id)?);
+        }
+        self.advance_rootless_trace_postlease(
+            port_table,
+            event
+                .prepared
+                .as_mut()
+                .expect("a frozen edge retains its prepared cohort"),
+        )
+    }
+
+    /// Advance the existing frozen profile cohort after source lease restoration.
+    #[cfg(feature = "beam")]
+    fn advance_rootless_trace_postlease(
+        &mut self,
+        port_table: &mut dreamvm_port::PortTable,
+        prepared: &mut PreparedSelectedRelationshipTrace,
+    ) -> Result<(usize, std::thread::Result<()>), ()> {
+        use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
+        // Every builtin route is already admitted. Prepare every module's
+        // arguments before the first route, preserving the original route order.
+        for event in &mut prepared.events {
+            if let PreparedSelectedRelationshipTraceEvent::Module(event) = event {
+                match event.prepare(64).map_err(|_| ())? {
+                    Progress::Pending { work } => {
+                        prepared.work_charged = prepared.work_charged.saturating_add(work);
+                        return Err(());
+                    }
+                    Progress::Complete { work } => {
+                        prepared.work_charged = prepared.work_charged.saturating_add(work);
+                    }
+                }
+            }
+        }
+        let mut first = None;
+        while prepared.cursor < prepared.events.len() {
+            let index = prepared.cursor;
+            if let PreparedSelectedRelationshipTraceEvent::Module(event) =
+                &mut prepared.events[index]
+            {
+                let (context, _) = self.selected_tracer_runtime().ok_or(())?;
+                let advanced = {
+                    let mut environment = crate::SchedulerResourceCallbackEnv::new(self);
+                    event.advance(&context, &mut environment, 64)
+                };
+                match advanced {
+                    Ok(Ok(Progress::Pending { work })) => {
+                        prepared.work_charged = prepared.work_charged.saturating_add(work);
+                        return Err(());
+                    }
+                    Ok(Ok(Progress::Complete { work })) => {
+                        prepared.work_charged = prepared.work_charged.saturating_add(work);
+                    }
+                    Ok(Err(failure)) => {
+                        // Closed and foreign-VM qualification are terminal for
+                        // this admitted route, not storage retries. Retire its
+                        // exact source below before advancing the FIFO cursor.
+                        tracing::error!(?failure, "selected profile tracer callback rejected");
+                    }
+                    Err(incident) => retain_first_panic(Err(incident), &mut first),
+                }
+            }
+            let event = std::mem::replace(
+                &mut prepared.events[index],
+                PreparedSelectedRelationshipTraceEvent::Complete,
+            );
+            prepared.cursor += 1;
+            let settled = match event {
+                PreparedSelectedRelationshipTraceEvent::Complete => Ok(()),
+                PreparedSelectedRelationshipTraceEvent::Module(event) => event.retire(),
+                PreparedSelectedRelationshipTraceEvent::Process(delivery) => self
+                    .with_resident_owner(|owner| {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                    })
+                    .map(|_| ()),
+                PreparedSelectedRelationshipTraceEvent::Port(event) => {
+                    let delivered = prepared
+                        .ports
+                        .as_mut()
+                        .expect("admitted port cohort remains owned")
+                        .commit_next(port_table)
+                        .expect("admitted profile frame owns its port seat");
+                    if delivered {
+                        event.finish_after_port_commit()
+                    } else {
+                        Ok(())
+                    }
+                }
+            };
+            retain_first_panic(settled, &mut first);
+        }
+        Ok((
+            std::mem::take(&mut prepared.work_charged),
+            first.map_or(Ok(()), Err),
+        ))
     }
 
     /// Publish a VM-generated profile payload through its exact owner route.
@@ -53447,6 +53750,210 @@ impl ProcessKernel {
         scheduler_id: u32,
     ) {
         self.selected_tracer_runtime = Some((Arc::new(context), scheduler_id));
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_selected_send_trace_event(
+        &mut self,
+        pid: &DreamPid,
+        scheduler_id: u32,
+    ) -> Option<(
+        usize,
+        bool,
+        crate::selected_tracer_event::SelectedTracerEvent,
+    )> {
+        self.residents
+            .claim_current_thread()
+            .expect("selected send remains on its owner thread");
+        let Some(mut lease) = self
+            .residents
+            .lease_pid(pid)
+            .expect("selected send owner has valid membership")
+        else {
+            return None;
+        };
+        let event = lease
+            .with_active_beam(|scope| {
+                let (task, _heap, _roots, _resident) = scope.into_parts();
+                let Some(crate::task::PendingResidentMaterialization::Send(pending)) =
+                    task.pending_resident_materialization.as_mut()
+                else {
+                    return None;
+                };
+                let crate::task::PendingResidentSend::Prepared { ordinary, .. } = pending else {
+                    return None;
+                };
+                let index = ordinary.iter().position(|entry| {
+                    matches!(
+                        entry,
+                        crate::task::PendingResidentOrdinarySendTrace::CustomRecipe { .. }
+                            | crate::task::PendingResidentOrdinarySendTrace::ModuleEvent(_)
+                            | crate::task::PendingResidentOrdinarySendTrace::CallbackReady(_)
+                    )
+                })?;
+                let callback = matches!(
+                    ordinary[index],
+                    crate::task::PendingResidentOrdinarySendTrace::CallbackReady(_)
+                );
+                pending
+                    .take_custom_trace_event_at(index, scheduler_id)
+                    .map(|event| (index, callback, event))
+            })
+            .ok()
+            .flatten();
+        lease
+            .restore_origin()
+            .expect("the exact send event loan restores its origin");
+        event
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn restore_selected_send_trace_event(
+        &mut self,
+        pid: &DreamPid,
+        event: crate::selected_tracer_event::SelectedTracerEvent,
+        disposition: crate::task::SelectedSendTraceEventDisposition,
+    ) -> Option<crate::selected_tracer_event::SelectedTracerEvent> {
+        let crate::task::SelectedSendTraceEventDisposition {
+            index,
+            callback,
+            complete,
+            work,
+        } = disposition;
+        self.residents
+            .claim_current_thread()
+            .expect("selected send remains on its owner thread");
+        let Some(mut lease) = self
+            .residents
+            .lease_pid(pid)
+            .expect("selected send owner has valid membership")
+        else {
+            return Some(event);
+        };
+        let mut event = Some(event);
+        let _ = lease.with_active_beam(|scope| {
+            let (task, _heap, _roots, _resident) = scope.into_parts();
+            if let Some(crate::task::PendingResidentMaterialization::Send(pending)) =
+                task.pending_resident_materialization.as_mut()
+            {
+                use crate::task::PendingResidentOrdinarySendTrace as Trace;
+                task.interp
+                    .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX));
+                let state = if callback && complete {
+                    Trace::Dropped
+                } else if callback {
+                    Trace::CallbackReady(event.take().expect("one send event"))
+                } else if complete {
+                    Trace::PreparedModuleEvent(event.take().expect("one send event"))
+                } else {
+                    Trace::ModuleEvent(event.take().expect("one send event"))
+                };
+                pending.restore_custom_trace_event(index, state);
+            }
+        });
+        lease
+            .restore_origin()
+            .expect("the exact send callback restores its origin");
+        event
+    }
+
+    /// Extract one event while preserving the exact resident queue membership.
+    /// The returned event is advanced only after this scoped lease is restored.
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_selected_call_trace_event(
+        &mut self,
+        pid: &DreamPid,
+        scheduler_id: u32,
+    ) -> Result<
+        Option<crate::selected_tracer_event::SelectedTracerEvent>,
+        (
+            ResidentSeatError,
+            Option<crate::selected_tracer_event::SelectedTracerEvent>,
+        ),
+    > {
+        self.residents
+            .claim_current_thread()
+            .map_err(|error| (error, None))?;
+        let Some(mut lease) = self
+            .residents
+            .lease_pid(pid)
+            .map_err(|error| (error, None))?
+        else {
+            return Ok(None);
+        };
+        let event = lease
+            .with_active_beam(|scope| {
+                let (task, _heap, _roots, _resident) = scope.into_parts();
+                match task.pending_resident_materialization.as_mut() {
+                    Some(crate::task::PendingResidentMaterialization::CallTrace(pending)) => {
+                        pending.take_custom_trace_event(scheduler_id)
+                    }
+                    Some(crate::task::PendingResidentMaterialization::ExceptionFrom(pending)) => {
+                        pending.take_custom_trace_event(scheduler_id)
+                    }
+                    _ => None,
+                }
+            })
+            .ok()
+            .flatten();
+        match lease.restore_origin() {
+            Ok(()) => Ok(event),
+            Err(error) => Err((error, event)),
+        }
+    }
+
+    /// Restore the exact event or return its retirement owner after the lease.
+    #[cfg(feature = "beam")]
+    pub(crate) fn restore_selected_call_trace_event(
+        &mut self,
+        pid: &DreamPid,
+        event: crate::selected_tracer_event::SelectedTracerEvent,
+        complete: bool,
+        work: usize,
+    ) -> Result<
+        Option<crate::selected_tracer_event::SelectedTracerEvent>,
+        (
+            ResidentSeatError,
+            Option<crate::selected_tracer_event::SelectedTracerEvent>,
+        ),
+    > {
+        let mut event = Some(event);
+        if let Err(error) = self.residents.claim_current_thread() {
+            return Err((error, event));
+        }
+        let mut lease = match self.residents.lease_pid(pid) {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return Ok(event),
+            Err(error) => return Err((error, event)),
+        };
+        let _ = lease.with_active_beam(|scope| {
+            let (task, _heap, _roots, _resident) = scope.into_parts();
+            task.interp
+                .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX));
+            match task.pending_resident_materialization.as_mut() {
+                Some(crate::task::PendingResidentMaterialization::CallTrace(pending)) => {
+                    if complete {
+                        pending.complete_custom_trace_event();
+                    } else {
+                        pending
+                            .restore_custom_trace_event(event.take().expect("one callback event"));
+                    }
+                }
+                Some(crate::task::PendingResidentMaterialization::ExceptionFrom(pending)) => {
+                    if complete {
+                        pending.complete_custom_trace_event();
+                    } else {
+                        pending
+                            .restore_custom_trace_event(event.take().expect("one callback event"));
+                    }
+                }
+                _ => {}
+            }
+        });
+        match lease.restore_origin() {
+            Ok(()) => Ok(event),
+            Err(error) => Err((error, event)),
+        }
     }
 
     #[cfg(feature = "beam")]

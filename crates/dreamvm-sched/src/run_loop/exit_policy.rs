@@ -940,10 +940,10 @@ impl Scheduler {
                             break;
                         }
                         Ok(None) => {}
-                        Ok(Some(event)) => {
+                        Ok(Some(mut event)) => {
                             match self
                                 .kernel
-                                .publish_schedule_trace(&mut self.io.port_table, &event)
+                                .publish_schedule_trace(&mut self.io.port_table, &mut event)
                             {
                                 Err(()) => {
                                     self.pending_profile_events.push_schedule(event);
@@ -1409,7 +1409,12 @@ mod selected_port_owner_close_retry_tests {
             !scheduler.drain_selected_profile_events(),
             "the out publication remains refused"
         );
-        assert!(scheduler.pending_profile_events.schedule_front().is_some());
+        assert!(
+            scheduler
+                .pending_profile_events
+                .schedule_front_mut()
+                .is_some()
+        );
         assert!(scheduler.test_contains_resident(&owner));
         assert!(
             outcomes.lock().unwrap().is_empty(),

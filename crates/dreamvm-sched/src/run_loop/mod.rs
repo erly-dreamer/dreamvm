@@ -1365,13 +1365,24 @@ fn settle_running_non_send_materialization<'scope>(
         }
         PendingResidentMaterialization::NameRegistry(pending) => {
             match active_kernel.publish_running_selected_name_registry(
-                task, heap_scope, &mut slot.io.port_table, pending,
+                task,
+                heap_scope,
+                &mut slot.io.port_table,
+                pending,
             ) {
-                RunningResidentMaterialization::Installed => PendingResidentMaterializationAttempt::Installed,
-                RunningResidentMaterialization::Retry(pending) => PendingResidentMaterializationAttempt::Retry(
-                    PendingResidentMaterialization::NameRegistry(pending)),
-                RunningResidentMaterialization::Fatal(failure) => PendingResidentMaterializationAttempt::Fatal(
-                    InterpError::StatelessBifDispatchFailed(failure)),
+                RunningResidentMaterialization::Installed => {
+                    PendingResidentMaterializationAttempt::Installed
+                }
+                RunningResidentMaterialization::Retry(pending) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::NameRegistry(pending),
+                    )
+                }
+                RunningResidentMaterialization::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(
+                        InterpError::StatelessBifDispatchFailed(failure),
+                    )
+                }
             }
         }
         PendingResidentMaterialization::CallTrace(request) => {
@@ -2282,7 +2293,7 @@ impl Scheduler {
                 }
                 continue;
             }
-            if let Some(event) = self.pending_profile_events.schedule_front() {
+            if let Some(event) = self.pending_profile_events.schedule_front_mut() {
                 if !self.kernel.schedule_retry_is_live(
                     &event.tracee,
                     event.resume_generation,
@@ -2308,7 +2319,7 @@ impl Scheduler {
                 }
                 continue;
             }
-            if let Some(event) = self.pending_profile_events.gc_front() {
+            if let Some(event) = self.pending_profile_events.gc_front_mut() {
                 let Ok((work, incident)) =
                     self.kernel.publish_gc_trace(&mut self.io.port_table, event)
                 else {
@@ -3693,6 +3704,131 @@ impl Scheduler {
         Some(RunResult::Drained)
     }
 
+    /// Advance the retained event after its resident lease has been restored.
+    fn drive_selected_call_trace_callback(&mut self, pid: &DreamPid) {
+        use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
+        let Some((context, scheduler_id)) = self.kernel.selected_tracer_runtime() else {
+            return;
+        };
+        let mut event = match self
+            .kernel
+            .take_selected_call_trace_event(pid, scheduler_id)
+        {
+            Ok(Some(event)) => event,
+            Ok(None) => return,
+            Err((_, event)) => {
+                if let Some(event) = event {
+                    if let Err(incident) = event.retire() {
+                        self.terminate_process_immediately_with_incident(
+                            pid,
+                            ExitReason::SystemLimit,
+                            incident,
+                        );
+                        return;
+                    }
+                }
+                self.terminate_process(pid, ExitReason::SystemLimit);
+                return;
+            }
+        };
+        let outcome = {
+            let mut environment = crate::SchedulerResourceCallbackEnv::new(&mut self.kernel);
+            event.advance(&context, &mut environment, 256)
+        };
+        let work = match &outcome {
+            Ok(Ok(Progress::Pending { work } | Progress::Complete { work })) => *work,
+            _ => 0,
+        };
+        let complete = !matches!(outcome, Ok(Ok(Progress::Pending { .. })));
+        let restoration = self
+            .kernel
+            .restore_selected_call_trace_event(pid, event, complete, work);
+        let failed = matches!(outcome, Ok(Err(_))) || restoration.is_err();
+        let retired = match restoration {
+            Ok(event) | Err((_, event)) => event,
+        };
+        let mut incident = outcome.err();
+        if let Some(event) = retired {
+            if let Err(retirement) = event.retire() {
+                if incident.is_none() {
+                    incident = Some(retirement);
+                } else {
+                    crate::host_attachment::retire_panic_contained(retirement);
+                }
+            }
+        }
+        if let Some(incident) = incident {
+            self.terminate_process_immediately_with_incident(
+                pid,
+                ExitReason::SystemLimit,
+                incident,
+            );
+        } else if failed {
+            self.terminate_process(pid, ExitReason::SystemLimit);
+        } else {
+            self.nominate_selected_resident_service(pid, 0);
+        }
+    }
+
+    /// Prepare or advance one exact send route with every resident lease restored.
+    fn drive_selected_send_trace_callback(&mut self, pid: &DreamPid) {
+        use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
+        let Some((context, scheduler_id)) = self.kernel.selected_tracer_runtime() else {
+            return;
+        };
+        let Some((index, callback, mut event)) = self
+            .kernel
+            .take_selected_send_trace_event(pid, scheduler_id)
+        else {
+            return;
+        };
+        let outcome = if callback {
+            let mut environment = crate::SchedulerResourceCallbackEnv::new(&mut self.kernel);
+            event.advance(&context, &mut environment, 256)
+        } else {
+            Ok(event.prepare(256))
+        };
+        let (complete, work, failed) = match &outcome {
+            Ok(Ok(Progress::Pending { work })) => (false, *work, false),
+            Ok(Ok(Progress::Complete { work })) => (true, *work, false),
+            _ => (true, 0, true),
+        };
+        let retired = self.kernel.restore_selected_send_trace_event(
+            pid,
+            event,
+            crate::task::SelectedSendTraceEventDisposition {
+                index,
+                callback: callback || failed,
+                complete,
+                work,
+            },
+        );
+        let mut incident = match outcome {
+            Err(incident) => Some(incident),
+            _ => None,
+        };
+        if let Some(event) = retired {
+            if let Err(retirement) = event.retire() {
+                if incident.is_none() {
+                    incident = Some(retirement);
+                } else {
+                    crate::host_attachment::retire_panic_contained(retirement);
+                }
+            }
+        }
+        if let Some(incident) = incident {
+            self.terminate_process_immediately_with_incident(
+                pid,
+                ExitReason::SystemLimit,
+                incident,
+            );
+        } else if failed {
+            self.terminate_process(pid, ExitReason::SystemLimit);
+        } else {
+            self.nominate_selected_resident_service(pid, 0);
+        }
+    }
+
     fn run_one_slot(&mut self, outer_drive_loop: bool) -> RunResult {
         let msacc_phase = dreamvm_bif_erlang::msacc::HomePhaseScope::enter(
             Arc::clone(&self.env.vm_registries),
@@ -4046,6 +4182,8 @@ impl Scheduler {
             let selected_receive_removal_retry = std::cell::RefCell::new(None);
 
             let selected_signal_service = std::cell::RefCell::new(None);
+            let selected_send_trace_callback = std::cell::RefCell::new(None);
+            let selected_call_trace_callback = std::cell::RefCell::new(None);
 
             let selected_system_task_containment = std::cell::RefCell::new(None);
 
@@ -4089,6 +4227,17 @@ impl Scheduler {
                 macro_rules! finish_slot {
                     ($result:expr) => {{
                         let result = $result;
+                        if matches!(task.pending_resident_materialization,
+                            Some(crate::task::PendingResidentMaterialization::Send(_))) {
+                            selected_send_trace_callback.replace(Some(active_kernel.process().pid.clone()));
+                        }
+
+                        if matches!(task.pending_resident_materialization,
+                            Some(crate::task::PendingResidentMaterialization::CallTrace(_)
+                                | crate::task::PendingResidentMaterialization::ExceptionFrom(_))) {
+                            selected_call_trace_callback.replace(Some(active_kernel.process().pid.clone()));
+                        }
+
                         if let Some(retirement) = task.interp.take_resident_code_mutation_retirement() {
                             assert!(selected_nif_init_retirement.borrow().is_none());
                             selected_nif_init_retirement.replace(Some((active_kernel.process().pid.clone(), retirement)));
@@ -6559,7 +6708,7 @@ impl Scheduler {
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Continue) => continue,
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::NameRegistry(pending)) => {
                                 task.pending_resident_materialization = Some(PendingResidentMaterialization::NameRegistry(pending));
-                                break RunResult::Yielded(erl_pid);
+                                finish_slot!(RunResult::Yielded(erl_pid));
                             }
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::TraceDelivered(start)) => {
                                 slot.io.commit_trace_delivered_start(start);
@@ -8367,6 +8516,15 @@ impl Scheduler {
                 assert!(selected_nif_init_retirement.borrow().is_none());
                 selected_nif_init_retirement.replace(Some((erl_pid.clone(), retirement)));
             }
+            if matches!(task.pending_resident_materialization,
+                Some(crate::task::PendingResidentMaterialization::CallTrace(_)
+                                | crate::task::PendingResidentMaterialization::ExceptionFrom(_))) {
+                selected_call_trace_callback.replace(Some(erl_pid.clone()));
+            }
+            if matches!(task.pending_resident_materialization,
+                Some(crate::task::PendingResidentMaterialization::Send(_))) {
+                selected_send_trace_callback.replace(Some(erl_pid.clone()));
+            }
             let slot_result = match result {
                 Ok(_return_value) => {
                     on_load_returned = true;
@@ -8848,6 +9006,14 @@ impl Scheduler {
                     ExitReason::SystemLimit,
                     incident,
                 );
+            }
+
+            if let Some(pid) = selected_call_trace_callback.borrow_mut().take() {
+                self.drive_selected_call_trace_callback(&pid);
+            }
+
+            if let Some(pid) = selected_send_trace_callback.borrow_mut().take() {
+                self.drive_selected_send_trace_callback(&pid);
             }
 
             if let Some(delay) = driven.owner_exit_retry_delay_ms {
