@@ -201,6 +201,19 @@ update_counter() ->
         R = ets:update_counter(T, k, [{2, 10}, {3, 20}]),
         {R, ets:lookup(T, k)}
     end),
+    p("uc_wide_repeat_empty", fun() ->
+        Big = 1 bsl 130,
+        [begin
+            T = ets:new(t, [Type]),
+            ets:insert(T, {k, Big}),
+            Values = ets:update_counter(T, k,
+                [{2, Big}, {2, -3 * Big, -Big, Big + 7},
+                 {2, 0, -Big - 1, 3 * Big}]),
+            Empty = ets:update_counter(T, empty, [],
+                {ignored_key, #{payload => [Big, <<1, 2, 3>>]}}),
+            {Type, Values, ets:lookup(T, k), Empty, ets:lookup(T, empty)}
+        end || Type <- [set, ordered_set]]
+    end),
     p("uc_missing_badarg", fun() ->
         T = ets:new(t, [set]), ets:update_counter(T, missing, {2, 1})
     end),
