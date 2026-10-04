@@ -458,6 +458,9 @@ impl DistributionRuntime {
     }
 
     #[cfg(test)]
+    // Preserve the original move-only operation on refusal, as the production
+    // sender does, without allocating after withdrawal.
+    #[allow(clippy::result_large_err)]
     pub(crate) fn try_enqueue_worker_op_for_test(
         &self,
         op: WorkerDistOp,

@@ -144,12 +144,6 @@ impl IntoIterator for ReverseExitPeerFailures {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    static REJECT_NEXT_REVERSE_EXIT_FANOUT_ADMISSION: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-}
-
 /// First retry interval applied to a dropped peer after its first failed
 /// re-dial. Matches the daemon's 2-second sweep cadence so the early retries
 /// stay prompt (a flapping peer heals within seconds).
@@ -2771,26 +2765,6 @@ impl DreamNode {
         }))
     }
 
-    #[cfg(test)]
-    fn check_peer_restart(
-        &mut self,
-        node: &NodeName,
-        new_creation: u32,
-    ) -> Result<(), NodeCoordError> {
-        let prepared = self.prepare_peer_restart(node, new_creation)?;
-        self.pending_restart_fanouts
-            .try_reserve(usize::from(prepared.is_some()))
-            .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
-        self.peer_creations
-            .try_reserve(1)
-            .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
-        if let Some(prepared) = prepared {
-            self.pending_restart_fanouts.push_back(prepared);
-        }
-        self.peer_creations.insert(node.clone(), new_creation);
-        Ok(())
-    }
-
     /// Publish retained replacement cleanup without withdrawing it on refusal.
     fn drain_pending_restart_fanouts(
         &mut self,
@@ -3974,20 +3948,11 @@ impl DreamNode {
     /// Reserve exact failure bookkeeping before a reverse-exit source is
     /// consumed or any connection is touched.
     pub(crate) fn prepare_reverse_exit_fanout(&self) -> Result<ReverseExitFanoutAdmission, ()> {
-        #[cfg(test)]
-        if REJECT_NEXT_REVERSE_EXIT_FANOUT_ADMISSION.with(|fault| fault.replace(false)) {
-            return Err(());
-        }
         let mut failures = Vec::new();
         failures
             .try_reserve_exact(self.pool.len())
             .map_err(|_| ())?;
         Ok(ReverseExitFanoutAdmission { failures })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn reject_next_reverse_exit_fanout_admission() {
-        REJECT_NEXT_REVERSE_EXIT_FANOUT_ADMISSION.with(|fault| fault.set(true));
     }
 
     /// Consume selected reason and seq-trace owners before reverse-exit fanout.
@@ -5672,7 +5637,8 @@ mod tests {
             dreamvm_resources::net_ticktime::NetTicktimeReply::ChangeInitiated
         );
         assert_eq!(node.net_ticktime, Duration::from_secs(60));
-        node.advance_net_ticktime_change(&state, &inbox);
+        node.advance_net_ticktime_change(&state, &inbox)
+            .expect("publish the zero-period ticktime transition");
         assert_eq!(node.net_ticktime, Duration::from_secs(20));
         assert_eq!(
             state.snapshot(),
