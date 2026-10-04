@@ -66487,7 +66487,7 @@ mod tests {
     }
 
     #[test]
-    fn activated_empty_map_import_appends_one_fresh_aliased_descriptor() {
+    fn activated_empty_map_import_reuses_its_exact_literal_alias() {
         let domain = Domain::new();
         let literal = EtfTerm::Map(Vec::new());
         // The unselected sibling gives the literal source a retained HAMT
@@ -66614,7 +66614,9 @@ mod tests {
                 faults,
             )
             .unwrap();
-        assert_ne!(next.exported_roots[0], commit.exported_roots[0]);
+        // The same activated literal origin preserves its existing alias.
+        assert_eq!(next.exported_roots[0], commit.exported_roots[0]);
+        assert_eq!(owner_projection_state(&owner), after);
         assert_eq!(next.retirement_incident, !cfg!(miri));
         for root in [commit.exported_roots[0], next.exported_roots[0]] {
             owner.with_owner_term_ref(root, |_| ()).unwrap();
@@ -74188,7 +74190,10 @@ mod tests {
                 .iter()
                 .all(|record| record.kind == DescriptorRecordKind::HamtMap)
         );
-        assert_eq!(plan.records[1].offset - plan.records[0].offset, 64);
+        assert_eq!(
+            plan.records[1].offset - plan.records[0].offset,
+            size_of::<HamtDescriptor>()
+        );
 
         let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
         assert_eq!(owner.requested_bytes().unwrap(), plan.allocation.size());
