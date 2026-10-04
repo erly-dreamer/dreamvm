@@ -1689,6 +1689,11 @@ static SHUTDOWN_DRAIN_HOOKS_BEAM: &[u8] = include_bytes!("../fixtures/shutdown_d
 // Source: sources/init_started_gate.erl. OTP 29.0.5.
 static INIT_STARTED_GATE_BEAM: &[u8] = include_bytes!("../fixtures/init_started_gate.beam");
 
+// Trace-pattern validation, publication, and breakpoint-class differential.
+// Source: sources/dream_trace_pattern_profile_probe.erl. OTP 29.0.5.
+static DREAM_TRACE_PATTERN_PROFILE_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/dream_trace_pattern_profile_probe.beam");
+
 // Real custom Rustler tracer callback and association oracle.
 // Source: sources/selected_custom_tracer.erl. OTP 29.0.5.
 static SELECTED_CUSTOM_TRACER_BEAM: &[u8] =
@@ -2697,6 +2702,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "selected_name_export_observation" => SELECTED_NAME_EXPORT_OBSERVATION_BEAM,
         "shutdown_drain_hooks" => SHUTDOWN_DRAIN_HOOKS_BEAM,
         "init_started_gate" => INIT_STARTED_GATE_BEAM,
+        "dream_trace_pattern_profile_probe" => DREAM_TRACE_PATTERN_PROFILE_PROBE_BEAM,
         "selected_custom_tracer" => SELECTED_CUSTOM_TRACER_BEAM,
         "Elixir.PortedNif.Native" => SELECTED_CUSTOM_TRACER_NATIVE_BEAM,
         "selected_persistent_term_hybrid_detach" => SELECTED_PERSISTENT_TERM_HYBRID_DETACH_BEAM,
@@ -3197,6 +3203,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "selected_name_export_observation",
         "shutdown_drain_hooks",
         "init_started_gate",
+        "dream_trace_pattern_profile_probe",
         "selected_custom_tracer",
         "Elixir.PortedNif.Native",
         "selected_persistent_term_hybrid_detach",

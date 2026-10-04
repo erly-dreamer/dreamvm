@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-04T16:24:32Z"
-git_commit       = "62923c8163893b8e3bb814a0edd7212a22b01c3a"
+generated_at     = "2026-10-04T18:12:09Z"
+git_commit       = "b200991ab23434823053c65f900e0917665a47a1"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -94,6 +94,7 @@ dist_monitor_failure_probe = "e23c69e0d43176dde13a39b2a2fbc27fdcb8dfa14353543ef5
 dream_socket_ip_structured_opts_probe = "2579499609b5843a2ee0638d0ef530d7026095b8d482e282016eb1d426eb0e73"
 dream_socket_option_table_probe = "96a556eeffbde994c38cf3f6337747519a0c23e793d0b27a2038ba6657222254"
 dream_socket_sockaddr_ctype_probe = "8a8992d623a4bfe2cf86012067db1044294b61e50883c423e53b46b5a1592184"
+dream_trace_pattern_profile_probe = "6e6960c90acda72e7e83fc7aa86d85bccd69e20b8c6b5aae77200e75f14561cc"
 dreamvm_native_get_state_mailbox = "e28021d8e25301036883a09911e0871a3bbf358f32b4562d79c4d3181678e6b8"
 dreamvm_rolling_sentinel = "74b9f531f9d1fb897aae5b672ac8f5b22fdbc6837136d709765942936258b52c"
 dreamvm_rolling_sentinel_v2 = "5a40321eb75976942bf7c0ade32c5975121928007ad56c9cfa8f7b56169f46c7"
