@@ -16614,6 +16614,11 @@ fn decode_selected_trace_pattern_subject(
                     return Ok(None);
                 }
                 let value = value.as_small().ok_or(())?;
+                // OTP's signed small range is narrower than the execution
+                // word's range. A boxed OTP arity is invalid, not unmatched.
+                if !(-(1_i64 << 59)..(1_i64 << 59)).contains(&value) {
+                    return Err(());
+                }
                 // Signed small arities outside the callable range match no
                 // functions. Keep them distinct from the wildcard sentinel.
                 Ok(Some(u32::try_from(value).unwrap_or(u32::MAX - 1)))

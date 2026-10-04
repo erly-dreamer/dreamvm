@@ -43,6 +43,15 @@ DREAM_LOG='dreamvm_sched=debug,my_app=trace' dreamvm daemon
 own embedded Rust application keeps control of its own `tracing` subscriber
 rather than having DREAM reconfigure it underneath you.
 
+### Trace match specifications
+
+Call tracing accepts match specifications through `erlang:trace_pattern/3`.
+A guard or body expression can contain at most 4096 nested expression
+descents; deeper expressions raise `error:system_limit`. Independent sibling
+expressions and data wrapped in `{const, Value}` do not consume that nesting
+budget. OTP also bounds compilation by available scheduler stack, so its
+resource boundary depends on scheduler configuration.
+
 ## Inspecting processes from BEAM code
 
 Native processes answer `process_info/2` like any other:
