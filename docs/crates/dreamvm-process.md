@@ -1,4 +1,8 @@
 # dreamvm-process
+Selected system-information requests carry only typed capability keys to the
+scheduler owner, including thread, kernel polling, port execution and current
+multi-scheduling mode. No alternate settings registry is retained.
+
 
 The retired arena collector selector is absent; `ProcessHeap` is the sole
 heap authority.

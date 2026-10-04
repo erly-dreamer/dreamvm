@@ -1,4 +1,9 @@
 # dreamvm-ets
+The complete `ets:info/1` query freezes OTP's ordinary metadata fields in
+construction order through the same table snapshots as `info/2`. It retains
+one owner metadata view and one object count for the aggregate; the interpreter
+builds the ordered property list in the existing selected info holder.
+
 
 `dreamvm-ets` owns the selected VM-wide ETS directory and immutable table
 versions. The interpreter validates an ETS call; the scheduler settles it with

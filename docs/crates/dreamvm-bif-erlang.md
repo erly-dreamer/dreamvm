@@ -1,4 +1,8 @@
 # dreamvm-bif-erlang
+The selected `system_info/1` producer forwards port parallelism, thread and
+kernel polling capabilities and multi-scheduling mode to the canonical
+scheduler owner. It does not synthesize an OTP platform configuration.
+
 
 Layer: 6 (`crates/xtask/src/main.rs::layer_map`)
 

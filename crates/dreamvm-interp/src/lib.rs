@@ -19318,29 +19318,31 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     fn ets_info_plan(
         value: &ResidentEtsInfoValue,
     ) -> Result<PreparedTermBuildPlan, ResidentEtsFailure> {
-        let value = match value {
-            ResidentEtsInfoValue::Atom(atom) => ResidentEtsInfoValue::Atom(atom.clone()),
-            ResidentEtsInfoValue::Boolean(value) => ResidentEtsInfoValue::Boolean(*value),
-            ResidentEtsInfoValue::Unsigned(value) => ResidentEtsInfoValue::Unsigned(*value),
-            ResidentEtsInfoValue::Pid(pid) => ResidentEtsInfoValue::Pid(pid.clone()),
-            ResidentEtsInfoValue::Tid(tid) => ResidentEtsInfoValue::Tid(tid.clone()),
-            ResidentEtsInfoValue::WriteConcurrency(value) => {
-                ResidentEtsInfoValue::WriteConcurrency(*value)
-            }
-            ResidentEtsInfoValue::Statistics(value) => ResidentEtsInfoValue::Statistics(*value),
-        };
-        PreparedTermBuildPlan::build(0, move |builder, _roots| {
-            let built = match value {
-                ResidentEtsInfoValue::Atom(atom) => builder.atom(atom)?,
+        fn build_value<'build>(
+            builder: &mut dreamvm_term::TermBuilder<'build>,
+            value: &ResidentEtsInfoValue,
+        ) -> Result<dreamvm_term::BuiltTerm<'build>, RegionSetTermBuildRejection> {
+            Ok(match value {
+                ResidentEtsInfoValue::Fields(fields) => {
+                    let mut result = builder.nil()?;
+                    for (name, value) in fields {
+                        let name = builder.atom(name.clone())?;
+                        let value = build_value(builder, value)?;
+                        let field = builder.tuple(&[name, value])?;
+                        result = builder.cons(field, result)?;
+                    }
+                    result
+                }
+                ResidentEtsInfoValue::Atom(atom) => builder.atom(atom.clone())?,
                 ResidentEtsInfoValue::Boolean(value) => {
-                    builder.atom(erly_symbols::Atom::known(if value {
+                    builder.atom(erly_symbols::Atom::known(if *value {
                         "true"
                     } else {
                         "false"
                     }))?
                 }
-                ResidentEtsInfoValue::Unsigned(value) => builder.unsigned_integer(value)?,
-                ResidentEtsInfoValue::Pid(pid) => builder.pid(pid)?,
+                ResidentEtsInfoValue::Unsigned(value) => builder.unsigned_integer(*value)?,
+                ResidentEtsInfoValue::Pid(pid) => builder.pid(pid.clone())?,
                 ResidentEtsInfoValue::Tid(tid) => {
                     builder.magic_reference(tid.identity().clone(), tid.payload())?
                 }
@@ -19358,7 +19360,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         let item = builder.atom(erly_symbols::Atom::known(
                             "debug_hash_fixed_number_of_locks",
                         ))?;
-                        let locks = builder.unsigned_integer(u64::from(locks))?;
+                        let locks = builder.unsigned_integer(u64::from(*locks))?;
                         builder.tuple(&[item, locks])?
                     }
                 },
@@ -19375,7 +19377,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     ];
                     builder.tuple(&fields)?
                 }
-            };
+            })
+        }
+        PreparedTermBuildPlan::build(0, |builder, _roots| {
+            let built = build_value(builder, value)?;
             builder.select_result(built)
         })
         .map_err(|rejection| {
@@ -59106,7 +59111,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             match (func_name, arity) {
                 ("new", 2) => (ResidentEtsOperation::New, "new"),
                 ("all", 0) => (ResidentEtsOperation::All, "all"),
-                ("info", 2) => (ResidentEtsOperation::Info, "info"),
+                ("info", 1 | 2) => (ResidentEtsOperation::Info, "info"),
                 ("whereis", 1) => (ResidentEtsOperation::Whereis, "whereis"),
                 ("first", 1) => (ResidentEtsOperation::RawFirst, "first"),
                 ("last", 1) => (ResidentEtsOperation::RawLast, "last"),
@@ -59349,7 +59354,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             // locator. Inspect only that exact sentinel here;
                             // parsing the general item still waits until after
                             // a live table has been resolved.
-                            let binary = matches!(
+                            let binary = arity == 2 && matches!(
                                 with_selected_resident_term(
                                     terms,
                                     self.process.x_regs[1],
@@ -59448,6 +59453,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         continue;
                     }
                     if operation == ResidentEtsOperation::Info {
+                        if arity == 1 {
+                            let value = match table.snapshot_info_all() {
+                                Ok(value) => value,
+                                Err(()) => return Some(Err(InterpError::EtsSettlementFailed(
+                                    ResidentEtsFailure::Allocation,
+                                ))),
+                            };
+                            if let Err(failure) = self.process.install_ets_info_value(value) {
+                                return Some(Err(InterpError::EtsSettlementFailed(failure)));
+                            }
+                            continue;
+                        }
                         let item =
                             with_selected_resident_term(terms, self.process.x_regs[1], |item| {
                                 item.as_atom().map_err(|_| ())

@@ -53,8 +53,8 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_sched::{RunResult, Scheduler};
+use erly_etf::Term;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -110,37 +110,65 @@ fn compile_erl(erlc: &Path, dir: &Path, name: &str, src: &str) {
 /// `<name>.beam`, spawn `<name>:run/0`, and drive to completion.
 /// Returns the entry pid's exit value, or panics on exception / drain.
 fn drive(dir: &Path, name: &str, max_slots: usize) -> Term {
+    let dir = dir.to_owned();
+    let name = name.to_owned();
+    std::thread::Builder::new()
+        .name("observer-cli-probe".into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(move || drive_on_scheduler_stack(&dir, &name, max_slots))
+        .expect("start observer probe on scheduler stack")
+        .join()
+        .unwrap_or_else(|incident| std::panic::resume_unwind(incident))
+}
+
+fn drive_on_scheduler_stack(dir: &Path, name: &str, max_slots: usize) -> Term {
     let atom_table = AtomTable::default();
-    let bif_table = BifTable::new();
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+    let mut bif_table = BifTable::new();
+    bif_table.extend_process_bif_resolver();
     let mut sched = Scheduler::new(atom_table, bif_table);
     sched.code_path_mut().add_pathz(dir.to_path_buf());
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP runtime");
+    for application in ["kernel", "stdlib", "erts"] {
+        sched
+            .code_path_mut()
+            .add_pathz(otp.app_ebin(application).expect("OTP dependency path"));
+    }
 
     let beam_path = dir.join(format!("{name}.beam"));
     let bytes =
         std::fs::read(&beam_path).unwrap_or_else(|e| panic!("read {}: {e}", beam_path.display()));
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse probe beam");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower probe beam");
+    let module: DreamModule =
+        lower(&repr, sched.arc_environment().bifs.bif_table.as_ref()).expect("lower probe beam");
     let module = sched
         .activate_portable_module(Arc::new(module))
         .expect("activate exact probe owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn_activated_module(
-        module,
-        EntryPoint {
-            function: run_fn,
-            args: vec![],
-        },
-        SpawnOpts::default(),
-    );
+    let prepared = sched
+        .prepare_selected_direct_entry(run_fn, &[])
+        .expect("prepare observer probe entry");
+    let entry = sched.spawn_activated_module(module, prepared, SpawnOpts::default());
 
     for _ in 0..max_slots {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if pid == entry => return value,
+            RunResult::Exited(pid, _, value) if pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).expect("project observer probe result");
+            }
             RunResult::Exception(pid, err) if pid == entry => {
+                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &err {
+                    panic!(
+                        "selected probe raised {:?}: {:?}, stack {:?}",
+                        exception.class(),
+                        dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                        dreamvm_etf::owned_to_etf(exception.stacktrace().clone())
+                    );
+                }
                 panic!("{name}:run/0 raised: {err:?}");
             }
-            RunResult::Drained => panic!("{name}:run/0 -- run queue drained"),
+            RunResult::Drained => sched.park_for_io_public(1),
             _ => {}
         }
     }
@@ -149,8 +177,8 @@ fn drive(dir: &Path, name: &str, max_slots: usize) -> Term {
 
 /// Assert the return value is the atom `ok`.
 fn assert_ok(v: Term, label: &str) {
-    match v.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "ok" => {}
+    match &v {
+        Term::Atom(a) if a.as_str() == "ok" => {}
         other => panic!("{label}: expected atom `ok`, got {other:?}"),
     }
 }
@@ -242,6 +270,12 @@ fn b2_ets_info_nonexistent_table_returns_undefined() {
              undefined = ets:info(schema, owner),\n\
              %% ets:info/1 for a non-existent named table must also return undefined.\n\
              undefined = ets:info(no_such_table_xyz),\n\
+             T = ets:new(live_info_probe, [set, private]),\n\
+             Fields = ets:info(T),\n\
+             [id, decentralized_counters, read_concurrency, write_concurrency,\n\
+              compressed, memory, owner, heir, name, size, node, named_table,\n\
+              type, keypos, protection] = [K || {K, _} <- Fields],\n\
+             true = lists:all(fun({K, V}) -> V =:= ets:info(T, K) end, Fields),\n\
              ok.\n",
     );
     let v = drive(&dir, "b2_ets_info_probe", 1000);

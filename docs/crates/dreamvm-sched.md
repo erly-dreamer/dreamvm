@@ -1,4 +1,9 @@
 # dreamvm-sched
+Selected system information reports the current unblocked normal scheduler
+mode, serialized port execution, OS thread support, and the kernel polling
+reactor. The existing multi-scheduling block and unblock flags do not yet
+suspend scheduler owners; the observation does not invent a blocked state.
+
 
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 

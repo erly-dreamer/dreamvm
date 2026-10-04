@@ -1,4 +1,9 @@
 # dreamvm-interp
+Selected `ets:info/1` shares the locator, access and result publication path
+with `info/2`. A missing valid table returns `undefined`; a live table retains
+its frozen ordinary metadata cohort until the caller's complete result plan
+is installed. The aggregate excludes the separate binary-info iterator.
+
 
 Layer: 7 (`crates/xtask/src/main.rs::layer_map`)
 

@@ -257,6 +257,8 @@ impl ResidentEtsInfoItem {
 /// Scalar or identity value frozen by one selected `ets:info/2` read.
 #[must_use = "an ETS info value must be built or retired"]
 pub enum ResidentEtsInfoValue {
+    /// Ordered metadata fields returned by the complete info query.
+    Fields(Vec<(Atom, ResidentEtsInfoValue)>),
     /// Canonical atom result.
     Atom(Atom),
     /// Canonical boolean result.
@@ -1335,6 +1337,63 @@ impl ResidentEtsTable {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .heir
             .clone()
+    }
+
+    /// Freeze the ordinary info fields in OTP's construction order.
+    ///
+    /// # Errors
+    /// Returns a storage refusal before any metadata result is retained.
+    pub fn snapshot_info_all(&self) -> Result<ResidentEtsInfoValue, ()> {
+        use ResidentEtsInfoItem as Item;
+        // erl_db.c::ets_info_1 prepends these fields to its result list.
+        const ITEMS: [(&str, Item); 15] = [
+            ("protection", Item::Protection),
+            ("keypos", Item::Keypos),
+            ("type", Item::Type),
+            ("named_table", Item::NamedTable),
+            ("node", Item::Node),
+            ("size", Item::Size),
+            ("name", Item::Name),
+            ("heir", Item::Heir),
+            ("owner", Item::Owner),
+            ("memory", Item::Memory),
+            ("compressed", Item::Compressed),
+            ("write_concurrency", Item::WriteConcurrency),
+            ("read_concurrency", Item::ReadConcurrency),
+            ("decentralized_counters", Item::DecentralizedCounters),
+            ("id", Item::Id),
+        ];
+        let mut fields = Vec::new();
+        fields.try_reserve_exact(ITEMS.len()).map_err(|_| ())?;
+        let metadata = self
+            .metadata
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = match &self.storage {
+            ResidentEtsTableStorage::Hash(table) => table.snapshot().object_count(),
+            ResidentEtsTableStorage::Ordered(table) => table.snapshot().object_count(),
+        };
+        for (name, item) in ITEMS {
+            let value = match item {
+                Item::Owner => ResidentEtsInfoValue::Pid(metadata.owner.clone()),
+                Item::Node => ResidentEtsInfoValue::Atom(metadata.owner.node_atom()),
+                Item::Heir => match metadata.heir.as_ref() {
+                    Some((heir, _)) => ResidentEtsInfoValue::Pid(heir.clone()),
+                    None => ResidentEtsInfoValue::Atom(Atom::known("none")),
+                },
+                Item::Size => ResidentEtsInfoValue::Unsigned(count as u64),
+                Item::Memory => ResidentEtsInfoValue::Unsigned(
+                    Self::INFO_BASE_WORDS
+                        .saturating_add((count as u64).saturating_mul(Self::INFO_PER_OBJECT_WORDS)),
+                ),
+                _ => self
+                    .snapshot_info(item)
+                    .value
+                    .expect("ordinary info fields are scalar metadata"),
+            };
+            fields.push((Atom::known(name), value));
+        }
+        Ok(ResidentEtsInfoValue::Fields(fields))
     }
 
     /// Freeze one metadata or scalar `ets:info/2` result from this live table.

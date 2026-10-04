@@ -35318,6 +35318,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
             let result = match query {
+                // The scheduler currently has no suspension transition. A
+                // system_flag block request does not change its execution mode.
+                Query::MultiScheduling => builder.atom(erly_symbols::Atom::known("enabled"))?,
+                // Port effects serialize through their exact table owner;
+                // the accepted per-port option does not enable parallel work.
+                Query::PortParallelism => builder.atom(erly_symbols::Atom::known("false"))?,
+                // This composition uses OS scheduler threads and Tokio's
+                // enabled network reactor, including kernel event polling.
+                Query::Threads | Query::KernelPoll => builder.atom(erly_symbols::Atom::known("true"))?,
                 Query::SchedulerBindType => builder.atom(erly_symbols::Atom::known(vm.scheduler_bindings.policy()))?,
                 Query::SchedulerBindings => {
                     let count = vm.total_schedulers.load(Ordering::Relaxed);
@@ -79155,6 +79164,86 @@ mod tests {
         ));
         assert!(kernel.drive_hosts());
         assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn native_host_collection_applies_max_heap_kill_policy_after_callback() {
+        struct RecordingHost(Arc<AtomicUsize>);
+
+        impl dreamvm_rust_process::RustProcess for RecordingHost {
+            fn handle_message_owned(
+                &mut self,
+                _msg: dreamvm_term::OwnedTerm,
+            ) -> Vec<dreamvm_term::OwnedTerm> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Vec::new()
+            }
+        }
+
+        for kill in [false, true] {
+        let mut kernel = claimed_kernel();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let pid = kernel
+            .admit_root_rust_host(
+                RecordingHost(Arc::clone(&seen)),
+                RootRustHostConfig::new(SpawnOpts::default(), "resident-ops-drive-test"),
+            )
+            .expect("test process capacity");
+        {
+            let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+            let process = lease.process_mut();
+            process.flags.max_heap_size = Some(1);
+            process.flags.max_heap_size_kill = kill;
+            process.flags.max_heap_size_error_logger = false;
+            lease.restore_origin().unwrap();
+        }
+        let route = kernel
+            .state()
+            .prepare_resident_delivery_route(&pid)
+            .unwrap()
+            .unwrap();
+        let message = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(
+            OwnedTerm::portable_small(1).unwrap(),
+        )
+        .into_local_message(
+            false,
+            dreamvm_resources::SelectedMessageFrom::Process(pid.clone()),
+        );
+        let delivery = route
+            .prepare_user_message_recover(message)
+            .unwrap_or_else(|_| panic!("the admitted host retains its exact route"));
+        assert!(
+            kernel
+                .with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                })
+                .unwrap()
+        );
+        #[cfg(feature = "beam")]
+        assert!(matches!(
+            kernel.drain_selected_resident_staging(&pid, None),
+            ResidentStagedDrainOutcome::Drained { .. }
+        ));
+        #[cfg(not(feature = "beam"))]
+        assert!(matches!(
+            kernel.drain_native_selected_resident_staging(&pid, ResidentStagedDrainIntent::Service),
+            ResidentStagedDrainOutcome::Drained { .. }
+        ));
+        assert!(kernel.drive_hosts());
+        assert_eq!(seen.load(Ordering::SeqCst), 1,
+            "collection and terminal settlement must not replay the callback");
+        let observation = kernel.residents.process_heap_observation(&pid).unwrap();
+        if kill {
+            assert!(observation.is_none(), "max heap kill closes the actual host owner");
+            assert!(kernel.host_attachments.active_identity(&pid).is_none());
+        } else {
+            assert_eq!(observation.unwrap().live_words, 0,
+                "a nonkilling limit still completes canonical collection");
+            let lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+            assert!(lease.process().flags.gc_request.is_none());
+            lease.restore_origin().unwrap();
+        }
+        }
     }
 
     #[cfg(feature = "beam")]

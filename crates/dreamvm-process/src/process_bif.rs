@@ -418,6 +418,14 @@ pub enum SelectedSystemInfoHostQuery {
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
 pub enum SelectedSystemInfoVmQuery {
+    /// Actual normal scheduler execution mode.
+    MultiScheduling,
+    /// Whether the port owner implements parallel port execution.
+    PortParallelism,
+    /// Whether the runtime has OS thread support.
+    Threads,
+    /// Whether the selected I/O runtime uses kernel polling.
+    KernelPoll,
     /// Current configured scheduler binding policy.
     SchedulerBindType,
     /// Actual per-home OS scheduler bindings.
