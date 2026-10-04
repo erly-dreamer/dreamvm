@@ -3,7 +3,7 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_process::{ProcessStatus, SpawnOpts};
-use dreamvm_sched::{RunResult, Scheduler, SchedulerId};
+use dreamvm_sched::{RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::Pid;
 use erly_etf::Term;
 
@@ -150,8 +150,9 @@ fn independently_booting_vms_complete_only_their_exact_subscribers() {
 #[test]
 fn siblings_share_the_transition_and_recreated_vms_start_disarmed() {
     on_scheduler_stack(|| {
-        let mut primary = new_scheduler();
-        let mut sibling = primary.new_sibling(SchedulerId(2));
+        let mut schedulers = SchedulerSet::build(new_scheduler(), 2).into_schedulers();
+        let mut sibling = schedulers.pop().expect("sibling owner");
+        let mut primary = schedulers.pop().expect("primary init owner");
         primary.arm_interactive_init_started_gate();
 
         let sibling_pid = spawn_notifier(&mut sibling, "sibling", true);
@@ -159,7 +160,24 @@ fn siblings_share_the_transition_and_recreated_vms_start_disarmed() {
         sibling
             .complete_interactive_init_started_gate()
             .expect("complete sibling gate");
-        assert_started_message(&run_to_value(&mut sibling, &sibling_pid));
+        // The real init relay is owned by the primary. Drive both actual
+        // owners within the original total slot bound, rather than fabricating
+        // an init process on the subscribing scheduler.
+        let mut result = None;
+        for slot in 0..16 {
+            let outcome = if slot % 2 == 0 { primary.run_one() } else { sibling.run_one() };
+            match outcome {
+                RunResult::Exited(pid, _, value) if pid == sibling_pid => {
+                    result = Some(dreamvm_etf::owned_to_etf(value).expect("project sibling result"));
+                    break;
+                }
+                RunResult::Exception(pid, error) if pid == sibling_pid => {
+                    panic!("sibling notifier raised {error:?}");
+                }
+                _ => {}
+            }
+        }
+        assert_started_message(&result.expect("sibling notifier did not exit"));
 
         let late_pid = spawn_notifier(&mut primary, "late", false);
         assert_eq!(run_to_atom(&mut primary, &late_pid), "started");

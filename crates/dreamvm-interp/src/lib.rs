@@ -5783,7 +5783,9 @@ pub struct ResidentNifInitResultReceipt {
     owner: ExecutionModuleDispatchBorrow,
 }
 
-/// Unique source-free code mutation cleanup transferred out of the running visit.
+/// Unique inert cleanup ownership transferred out of the running visit.
+/// Suspended notification sessions are cancellation payloads only; their words
+/// cannot be dereferenced or resumed after transfer.
 #[doc(hidden)]
 #[must_use = "code retirement must settle outside code, heap and resident guards"]
 // Preserve the admitted owner without a new allocation during cleanup.
@@ -5791,6 +5793,7 @@ pub struct ResidentNifInitResultReceipt {
 pub enum ResidentCodeMutationRetirement {
     TraceAdmission(Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>),
     TraceCleanup(ResidentTraceRetirement),
+    InitNotification(ResidentInitNotificationRetirement),
     Incident(Box<dyn std::any::Any + Send>),
     Permission(dreamvm_code_server::CodePermission),
     Attempt {
@@ -5805,6 +5808,10 @@ pub struct ResidentTraceRetirement {
     admissions: [Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>; 2],
     source: Option<dreamvm_process::SelectedTraceChangeRequest>,
     incident: Option<Box<dyn std::any::Any + Send>>,
+    notification: Option<ResidentInitNotificationRetirement>,
+    permission: Option<dreamvm_code_server::CodePermission>,
+    attempt: Option<(dreamvm_code_server::ModuleNifLoadAttempt,
+        Option<Arc<Mutex<dreamvm_code_server::CodeServer>>>)>,
 }
 
 impl ResidentTraceRetirement {
@@ -5813,6 +5820,9 @@ impl ResidentTraceRetirement {
             admissions: [None, None],
             source: None,
             incident: None,
+            notification: None,
+            permission: None,
+            attempt: None,
         }
     }
 
@@ -5833,6 +5843,18 @@ impl ResidentTraceRetirement {
                 );
                 self.incident = Some(incident);
             }
+            ResidentCodeMutationRetirement::InitNotification(notification) => {
+                assert!(self.notification.is_none(), "one call retires one notification owner");
+                self.notification = Some(notification);
+            }
+            ResidentCodeMutationRetirement::Permission(permission) => {
+                assert!(self.permission.is_none(), "one slice retires one mutation permission");
+                self.permission = Some(permission);
+            }
+            ResidentCodeMutationRetirement::Attempt { attempt, rollback } => {
+                assert!(self.attempt.is_none(), "one slice retires one NIF attempt");
+                self.attempt = Some((attempt, rollback));
+            }
             ResidentCodeMutationRetirement::TraceCleanup(other) => {
                 for admission in other.admissions.into_iter().flatten() {
                     self.absorb(ResidentCodeMutationRetirement::TraceAdmission(admission));
@@ -5847,8 +5869,16 @@ impl ResidentTraceRetirement {
                 if let Some(incident) = other.incident {
                     self.absorb(ResidentCodeMutationRetirement::Incident(incident));
                 }
+                if let Some(notification) = other.notification {
+                    self.absorb(ResidentCodeMutationRetirement::InitNotification(notification));
+                }
+                if let Some(permission) = other.permission {
+                    self.absorb(ResidentCodeMutationRetirement::Permission(permission));
+                }
+                if let Some((attempt, rollback)) = other.attempt {
+                    self.absorb(ResidentCodeMutationRetirement::Attempt { attempt, rollback });
+                }
             }
-            _ => panic!("trace cleanup cannot combine another code mutation purpose"),
         }
     }
 
@@ -5863,6 +5893,11 @@ impl ResidentTraceRetirement {
             .chain(std::iter::once_with(|| {
                 self.source.map_or(Ok(()), |source| source.retire())
             }))
+            .chain(std::iter::once_with(|| self.notification.map_or(Ok(()), |owner| owner.retire())))
+            .chain(std::iter::once_with(|| self.permission.map_or(Ok(()), |permission| permission.release())))
+            .chain(std::iter::once_with(|| self.attempt.map_or(Ok(()), |(attempt, rollback)| {
+                ResidentCodeMutationRetirement::Attempt { attempt, rollback }.retire()
+            })))
         {
             if let Err(incident) = result {
                 if first.is_none() {
@@ -5889,6 +5924,7 @@ impl ResidentCodeMutationRetirement {
         match self {
             Self::TraceAdmission(admission) => admission.retire(),
             Self::TraceCleanup(retirement) => retirement.retire(),
+            Self::InitNotification(retirement) => retirement.retire(),
             Self::Incident(incident) => Err(incident),
             Self::Permission(permission) => permission.release(),
             Self::Attempt { attempt, rollback } => {
@@ -6157,6 +6193,27 @@ enum ResidentStatelessBifTerminal {
     Trap(dreamvm_error::TrapFuture),
     Yielding(dreamvm_error::YieldingBifStart),
     MailboxAwait,
+}
+
+/// Cancel-only notification ownership withdrawn before its resident lease ends.
+/// Detached sources and an inert suspended session retire after the lease;
+/// no session word is read or resumed from this receipt.
+#[doc(hidden)]
+pub struct ResidentInitNotificationRetirement {
+    source: Option<OwnedTerm>,
+    detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession>,
+}
+
+impl ResidentInitNotificationRetirement {
+    fn retire(self) -> std::thread::Result<()> {
+        let source = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.source)));
+        let detach = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.detach)));
+        match (source, detach) {
+            (Err(first), Err(later)) => { contain_inline_owned_drop(later); Err(first) }
+            (Err(first), Ok(())) | (Ok(()), Err(first)) => Err(first),
+            (Ok(()), Ok(())) => Ok(()),
+        }
+    }
 }
 
 struct ResidentInitNotification {
@@ -13876,8 +13933,9 @@ fn do_hibernate0<P: SchedulingPolicy>(
 /// `{apply,{c,erlangrc,[]}}` -- has completed (see the "accessing the shell too
 /// early could interfere with the boot procedure" note in `lib/stdlib/src/
 /// shell.erl`). That is what makes an interactive `erl` observe `$HOME/.erlang`'s
-/// effects on the very first prompt. DREAM has no `init` process, so this typed
-/// service represents init's boot status for one VM.
+/// effects on the very first prompt. This typed service owns init's boot
+/// status for one VM; the genuine registered init relay performs the resulting
+/// notifications through ordinary BEAM sends.
 ///
 /// The interactive CLI asks its scheduler to arm and complete this transition.
 /// The gate handle never leaves scheduler/interpreter composition. Peer nodes,
@@ -13923,7 +13981,7 @@ impl InitStartedGate {
             state.started = false;
             std::mem::take(&mut state.subscribers)
         };
-        contain_inline_owned_drop(retired);
+        retire_init_notification_targets(retired);
     }
 
     // Prepare the answer before publishing the exact detached target. Registry
@@ -13980,8 +14038,19 @@ impl Drop for InitStartedGate {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let targets = std::mem::take(&mut state.subscribers);
-        contain_inline_owned_drop(targets);
+        retire_init_notification_targets(targets);
     }
+}
+
+fn retire_init_notification_targets(targets: Vec<OwnedTerm>) {
+    let mut first = None;
+    for target in targets {
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(target))) {
+            if first.is_none() { first = Some(incident); }
+            else { contain_inline_owned_drop(incident); }
+        }
+    }
+    contain_inline_owned_drop(first);
 }
 
 impl Default for InitStartedGate {
@@ -23572,7 +23641,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.resident_code_mutation_retirement = Some(retirement);
     }
 
-    /// Transfer the unique root-free cleanup receipt before finishing the lease.
+    /// Transfer the unique inert cleanup receipt before finishing the lease.
     #[doc(hidden)]
     pub fn take_resident_code_mutation_retirement(
         &mut self,
@@ -23586,6 +23655,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub fn take_resident_nif_init_cancellation(
         &mut self,
     ) -> Option<ResidentCodeMutationRetirement> {
+        self.withdraw_resident_init_notification();
         let source = self
             .yielding_bif
             .as_mut()
@@ -36796,6 +36866,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.completed_return.is_some()
     }
 
+    fn withdraw_resident_init_notification(&mut self) {
+        if let Some(mut owner) = self.resident_stateless_bif.as_mut()
+            .and_then(|holder| holder.init_notification.take())
+        {
+            self.retain_resident_code_mutation_retirement(
+                ResidentCodeMutationRetirement::InitNotification(ResidentInitNotificationRetirement {
+                    source: owner.source.take(), detach: owner.detach.take(),
+                }),
+            );
+        }
+    }
+
     /// Prepare the exact notification answer before publishing its detached
     /// subscription. A started gate needs no target detachment.
     #[doc(hidden)]
@@ -36827,7 +36909,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         };
         holder.compatibility_build = Some(answer);
         holder.once_terminal = Some(ResidentStatelessBifOnceTerminal::RootlessBuild(plan));
-        holder.init_notification = None;
+        self.withdraw_resident_init_notification();
         Ok(true)
     }
 
@@ -38465,6 +38547,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: ResidentStatelessBifRequest,
     ) -> Result<(), ResidentStatelessBifFailure> {
         self.validate_resident_stateless_bif_request(&request)?;
+        self.withdraw_resident_init_notification();
         self.resident_stateless_bif
             .take()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
@@ -45262,6 +45345,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         self.resident_module_info = None;
         self.resident_introspect_source = None;
+        self.withdraw_resident_init_notification();
         self.resident_stateless_bif = None;
         self.parked_direct_process_bif_trap = None;
         self.resident_lexical_semantic.clear();

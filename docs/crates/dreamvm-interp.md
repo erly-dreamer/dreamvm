@@ -99,7 +99,11 @@ and publishing the detached subscription atomically. A started gate prepares
 init relay performs each completion send, preserving late registered-name
 lookup, duplicate subscriptions, reverse request order, and ordinary send
 failure semantics. Gate reset withdraws detached targets before retirement
-outside its mutex; retries retain the exact call and detach session.
+outside its mutex; retries retain the exact call and detach session. Completed
+or cancelled notification source owners transfer into the existing postlease
+cleanup receipt. A withdrawn session is inert cancellation state, never a
+resumable root authority; cleanup runs after the resident and heap guards end.
+Per-target retirement continues after a panic and contains later incidents.
 
 ## Runtime boundary
 
