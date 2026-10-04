@@ -669,11 +669,9 @@ const CRASH_DOT_APP: &str = r#"{application, crash,
   {env, []}]}.
 "#;
 
-/// The crash probe starts `crash` with the given start-type, then loops
-/// receiving so the scheduler keeps running long enough for the top process to
-/// exit and the AC to make (or not make) its node-down decision. It never
-/// returns `pass` on its own; the test reads the node-down flag from the
-/// scheduler driver instead.
+/// The crash probe starts `crash`, allows its top process to exit, and returns.
+/// The test then settles currently ready controller work before deciding whether
+/// the node survives. Entry return alone does not complete another process's exit.
 fn crash_probe_src(start_type: &str) -> String {
     format!(
         r#"-module(crash_probe).
@@ -705,6 +703,26 @@ fn run_crash_scenario(
         "crash_probe",
         &crash_probe_src(start_type),
     );
+    let node_down = if node_down {
+        true
+    } else {
+        let mut settled = None;
+        for _ in 0..10_000 {
+            match sched.run_one() {
+                dreamvm_sched::RunResult::NodeTerminated(_)
+                | dreamvm_sched::RunResult::HaltRequested(_) => {
+                    settled = Some(true);
+                    break;
+                }
+                dreamvm_sched::RunResult::Drained => {
+                    settled = Some(false);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        settled.expect("application controller work must settle within the slot bound")
+    };
     let _ = std::fs::remove_dir_all(&app_dir);
     node_down
 }
