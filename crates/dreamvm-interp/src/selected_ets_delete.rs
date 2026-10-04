@@ -702,26 +702,58 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
         }
-        if matched
-            && self
+        let selecting = self
+            .process
+            .resident_ets
+            .as_ref()
+            .is_some_and(|ets| ets.operation == ResidentEtsOperation::Select);
+        if selecting {
+            self.process
+                .validate_ets_request(&request)
+                .map_err(InterpError::EtsSettlementFailed)?;
+            let ets = self
                 .process
                 .resident_ets
                 .as_ref()
-                .is_some_and(|ets| ets.operation == ResidentEtsOperation::Select)
-        {
-            let result = self
-                .process
-                .selected_call_trace
-                .as_mut()
-                .and_then(|holder| holder.expression_result.take())
-                .ok_or(SelectedCallTraceEmissionFailure::ProgramGeneration)?;
-            // Keep the ordinary cursor/result import transaction, but retain
-            // the selected body value instead of the original table object.
-            self.process
-                .resident_ets
-                .as_mut()
-                .expect("validated ETS holder")
-                .match_candidate = Some(result);
+                .expect("validated ETS holder");
+            if !ets
+                .owner
+                .same_dispatch_owner(&self.cur_module.owner().dispatch_borrow())
+                || !matches!(ets.stage, ResidentEtsStage::FoldCallback { .. })
+                || ets.match_candidate.is_none()
+                || ets.match_retirement.is_some()
+            {
+                return Err(InterpError::EtsSettlementFailed(
+                    ResidentEtsFailure::StaleRequest,
+                ));
+            }
+            if matched && ets.match_results.len() >= ets.match_results.capacity() {
+                return Err(InterpError::EtsSettlementFailed(
+                    ResidentEtsFailure::Allocation,
+                ));
+            }
+            if matched {
+                let result = self
+                    .process
+                    .selected_call_trace
+                    .as_mut()
+                    .and_then(|holder| holder.expression_result.take())
+                    .ok_or(SelectedCallTraceEmissionFailure::ProgramGeneration)?;
+                let ets = self
+                    .process
+                    .resident_ets
+                    .as_mut()
+                    .expect("validated ETS holder");
+                // The original row remains owned until postlease retirement.
+                ets.match_retirement = ets.match_candidate.replace(result);
+            } else {
+                let ets = self
+                    .process
+                    .resident_ets
+                    .as_mut()
+                    .expect("validated ETS holder");
+                ets.match_retirement = ets.match_candidate.clone();
+            }
         }
         self.process
             .finish_ets_match_candidate_in_dispatch(
@@ -731,6 +763,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )
             .map_err(InterpError::EtsSettlementFailed)?;
         self.process.selected_call_trace = None;
+        if selecting {
+            return Err(InterpError::SelectedTraceSemanticService {
+                resume_ip: self.process.ip,
+                allocation_retry: false,
+            });
+        }
         Ok(())
     }
 }

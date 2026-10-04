@@ -4339,6 +4339,7 @@ impl Scheduler {
             let selected_system_task_retry = std::cell::RefCell::new(None);
             let selected_nif_init_retry = std::cell::RefCell::new(None);
             let selected_nif_init_retirement = std::cell::RefCell::new(None);
+            let selected_ets_candidate_retirement = std::cell::RefCell::new(None);
 
             let selected_lexical_semantic_retry = std::cell::RefCell::new(None);
 
@@ -4410,6 +4411,10 @@ impl Scheduler {
 
                         if matches!(task.pending_resident_materialization, Some(crate::task::PendingResidentMaterialization::NameRegistry(_))) {
                             selected_name_trace_callback.replace(Some(active_kernel.process().pid.clone()));
+                        }
+                        if let Some(retirement) = task.interp.take_ets_candidate_retirement() {
+                            assert!(selected_ets_candidate_retirement.borrow().is_none());
+                            selected_ets_candidate_retirement.replace(Some((active_kernel.process().pid.clone(), retirement)));
                         }
                         if let Some(retirement) = task.interp.take_resident_code_mutation_retirement() {
                             assert!(selected_nif_init_retirement.borrow().is_none());
@@ -8751,6 +8756,10 @@ impl Scheduler {
 
             }
 
+            if let Some(retirement) = task.interp.take_ets_candidate_retirement() {
+                assert!(selected_ets_candidate_retirement.borrow().is_none());
+                selected_ets_candidate_retirement.replace(Some((erl_pid.clone(), retirement)));
+            }
             if let Some(retirement) = task.interp.take_resident_code_mutation_retirement() {
                 assert!(selected_nif_init_retirement.borrow().is_none());
                 selected_nif_init_retirement.replace(Some((erl_pid.clone(), retirement)));
@@ -9247,6 +9256,20 @@ impl Scheduler {
                 }
                 Err(error) => panic!("resident Store dequeue failed: {error:?}"),
             };
+
+            // The original detached row pins evaluator aliases until the
+            // exact running lease has ended. Retire it before any later row
+            // service or callback can run, including on terminal outcomes.
+            if let Some((pid, retirement)) = selected_ets_candidate_retirement.borrow_mut().take()
+                && let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retirement)))
+            {
+                self.terminate_process_immediately_with_incident(
+                    &pid,
+                    ExitReason::SystemLimit,
+                    incident,
+                );
+            }
 
             if let Some((pid, retirement)) = selected_nif_init_retirement.borrow_mut().take()
                 && let Err(incident) = retirement.retire()

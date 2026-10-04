@@ -4146,6 +4146,8 @@ struct ResidentEtsHolder {
     match_object_compile: Option<SelectedTraceMatchCompileWorkspace>,
     match_evaluation: Option<dreamvm_ets::SelectedEtsPatternMatchWorkspace>,
     match_candidate: Option<dreamvm_term::OwnedTerm>,
+    // Detached original row retained until scheduler postlease retirement.
+    match_retirement: Option<dreamvm_term::OwnedTerm>,
     match_results: Vec<dreamvm_term::OwnedTerm>,
     match_binding_next: Option<usize>,
     match_binding_count: usize,
@@ -19181,6 +19183,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             match_object_compile: None,
             match_evaluation: None,
             match_candidate: None,
+            match_retirement: None,
             match_results: Vec::new(),
             match_binding_next: None,
             match_binding_count: 0,
@@ -19198,6 +19201,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             },
         });
         Ok(())
+    }
+
+    /// Withdraw the original selected table row after the running owner ends.
+    /// The detached owner carries no resident execution word.
+    #[doc(hidden)]
+    pub fn take_ets_candidate_retirement(&mut self) -> Option<dreamvm_term::OwnedTerm> {
+        self.resident_ets
+            .as_mut()
+            .and_then(|holder| holder.match_retirement.take())
     }
 
     fn ets_request(&self) -> Result<ResidentEtsRequest, ResidentEtsFailure> {
