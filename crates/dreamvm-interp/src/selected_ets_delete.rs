@@ -573,9 +573,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .as_ref()
             .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
         if module != "ets"
-            || function != "internal_select_delete"
+            || !matches!(
+                (function, ets.operation),
+                ("select", ResidentEtsOperation::Select)
+                    | ("internal_select_delete", ResidentEtsOperation::SelectDelete)
+            )
             || arity != 2
-            || ets.operation != ResidentEtsOperation::SelectDelete
             || ets.generation != *ets_generation
             || ets.resume_ip != self.process.ip
             || holder.resume_ip != self.process.ip
