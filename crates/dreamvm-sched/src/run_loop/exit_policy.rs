@@ -625,6 +625,7 @@ impl Scheduler {
                 crate::process_kernel::ProcessKernel::prepare_preclose_selected_exit_traces(
                     &mut self.io.port_table,
                     &mut prepared,
+                    self.id.get(),
                 );
             if let Some(incident) = incident {
                 prepared.retain_preclose_panic(Err(incident));
@@ -754,6 +755,7 @@ impl Scheduler {
                 crate::process_kernel::ProcessKernel::prepare_preclose_selected_exit_traces(
                     &mut self.io.port_table,
                     &mut prepared,
+                    self.id.get(),
                 );
             if let Some(incident) = incident {
                 prepared.retain_preclose_panic(Err(incident));

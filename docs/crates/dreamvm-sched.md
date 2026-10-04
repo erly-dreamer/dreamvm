@@ -4032,6 +4032,16 @@ all equal bag copies are removed. Missing or unequal objects return `true`
 without changing the table. Result preparation precedes publication, and stale
 versions requery without exposing a partial mutation.
 
+Selected name mutations prepare every custom event document and built-in
+tracer destination before committing under the canonical registry write lock.
+After preparation, registration rechecks target liveness and unregister
+rechecks the exact adjudicated target. A changed target retires the previous
+argument batch outside resident guards and prepares the current target again.
+No callback runs before mutation. The retained ordered event cursor advances
+through built-in publication and guard-free custom callbacks before the caller
+returns. Terminal cleanup explicitly retires the remaining event owners after
+resident close, preserving the first cleanup incident.
+
 The inactive custom tracer qualifier selects mandatory `enabled/3` and
 `trace/5` declarations from one current callable-generation lease, exact
 activated NIF descriptors, and the same canonical Rustler registration rows.

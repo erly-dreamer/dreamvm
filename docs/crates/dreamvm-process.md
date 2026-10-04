@@ -27,6 +27,11 @@ removed. There is no term ownership selector. Upper scheduler publication
 still has to join the same exact process
 term scope and complete root inventory before the C1 cut is accepted.
 
+Selected exit fanout retains custom tracer module, exact owned state, captured
+flags and the detached reason in the same ordered route inventory as process
+and port tracers. This layer neither qualifies NIF callbacks nor invokes them;
+the scheduler consumes that source after restoring the resident lease.
+
 Selected trace-change transfer uses the existing yielding request and canonical
 session handle. Its unique acknowledgement distinguishes applied changes,
 target death, semantic refusal, stale generation, storage refusal, and unserved

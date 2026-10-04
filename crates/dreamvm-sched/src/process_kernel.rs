@@ -6727,10 +6727,7 @@ fn snapshot_selected_exit_trace(
             }
             dreamvm_trace::registry::SelectedTraceDestination::Module { module, state } => {
                 if module.as_str() != "erl_tracer" {
-                    if incident.is_none() {
-                        incident = Some(Box::new("selected exit reached an unknown tracer module")
-                            as crate::host_attachment::HostPanic);
-                    }
+                    requests.push(dreamvm_process::SelectedExitTraceRequest::module(module, state, route.flags, timestamp));
                     continue;
                 }
                 match state.trace_state_endpoint() {
@@ -10355,6 +10352,7 @@ fn advance_deferred_owner_exit_override(
 // boxing adds a refusal after preparation.
 #[allow(clippy::large_enum_variant)]
 enum SelectedScheduledExitTrace {
+    Module(crate::selected_tracer_event::SelectedTracerEvent),
     Process(dreamvm_process::PreparedResidentSignalDelivery),
     Port(crate::task::PendingSelectedPortTrace),
     Dropped,
@@ -10999,6 +10997,7 @@ impl PreparedResidentTerminal {
                         crate::task::PendingResidentMaterialization::CallTrace(_)
                             | crate::task::PendingResidentMaterialization::ExceptionFrom(_)
                             | crate::task::PendingResidentMaterialization::Send(_)
+                            | crate::task::PendingResidentMaterialization::NameRegistry(_)
                     )
                 ) {
                     assert!(self.trace_callback_retirement.is_none());
@@ -11279,6 +11278,9 @@ fn finish_prepared_resident_close(
                 if let Some(incident) = pending.retire_with_incident() {
                     retain_first_panic(Err(incident), &mut first);
                 }
+            }
+            crate::task::PendingResidentMaterialization::NameRegistry(pending) => {
+                retain_first_panic(pending.retire(), &mut first)
             }
             _ => unreachable!("only trace callback holders enter terminal retirement"),
         }
@@ -32949,8 +32951,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let containment = self.prepare_running_process_bif_postpublication_containment()?;
         let mut events = None;
+        let mut expected_target = None;
         let mut rejection = None;
-        let mut terminal = |adjudication| {
+        let mut terminal = |adjudication: Result<RegName, Rejection>| {
             let target = match adjudication {
                 Ok(target) => target,
                 Err(error) => {
@@ -32958,12 +32961,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return false;
                 }
             };
+            expected_target = Some(target.clone());
             match self
                 .prepare_running_selected_name_registry_trace(port_table, target, &name, registered)
             {
                 Ok(prepared) => {
+                    let custom = prepared.0.iter().flatten().any(|event| {
+                        matches!(
+                            event,
+                            crate::task::PendingResidentNameRegistryTrace::CustomRecipe { .. }
+                        )
+                    });
                     events = Some(prepared);
-                    true
+                    !custom
                 }
                 Err(_) => {
                     rejection = Some(Rejection::Resource);
@@ -32971,11 +32981,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
         };
-        let committed = match operation {
+        let committed = match &operation {
             Operation::Register { name, target } => {
-                registry.selected_register(name, target, alive, &mut terminal)
+                registry.selected_register(name.clone(), target.clone(), alive, &mut terminal)
             }
-            Operation::Unregister { name } => registry.selected_unregister(&name, &mut terminal),
+            Operation::Unregister { name } => registry.selected_unregister(name, &mut terminal),
         };
         #[allow(
             clippy::drop_non_drop,
@@ -32983,6 +32993,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         )]
         drop(terminal);
         drop(registry);
+        if !committed
+            && rejection.is_none()
+            && let Some((events, port_batch, work)) = events.take()
+        {
+            task.interp
+                .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX));
+            return Ok(RunningSelectedProcessBifSettlement::NameRegistry(
+                crate::task::PendingResidentNameRegistry {
+                    operation: Some(operation),
+                    expected_target,
+                    documents_ready: false,
+                    call,
+                    result,
+                    events,
+                    next: 0,
+                    port_batch,
+                },
+            ));
+        }
         if !committed {
             let spec = match rejection {
                 Some(Rejection::Cause(cause)) => ExceptionSpec::RegisterCause(cause),
@@ -33017,7 +33046,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             next: 0,
             port_batch,
         };
-        match self.publish_running_selected_name_registry(task, heap_scope, port_table, pending) {
+        match self.publish_running_selected_name_registry(
+            task,
+            heap_scope,
+            process_table,
+            port_table,
+            pending,
+        ) {
             RunningResidentMaterialization::Installed => {
                 Ok(RunningSelectedProcessBifSettlement::Continue)
             }
@@ -33064,6 +33099,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         payloads.try_reserve_exact(routes.len()).map_err(|_| ())?;
         let mut work_charged = 0usize;
         for route in routes {
+            if let SelectedTraceDestination::Module { module, state } = &route.destination
+                && module.as_str() != "erl_tracer"
+            {
+                let timestamp = dreamvm_trace::message::snapshot_timestamp(
+                    dreamvm_trace::flags::ts_type(route.flags),
+                );
+                let recipe = dreamvm_process::ResidentCallTraceRecipe::name_event(
+                    tracee.clone(),
+                    name.clone(),
+                    registered,
+                    timestamp,
+                );
+                events.push(Some(Event::CustomRecipe {
+                    module: module.clone(),
+                    state: state.clone(),
+                    parts: recipe.into_selected_port_parts(),
+                    flags: route.flags,
+                }));
+                continue;
+            }
             let destination =
                 selected_builtin_tracer_destination(&route.destination, &tracee, Some(port_table))?;
             let Some(destination) = destination else {
@@ -33127,12 +33182,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok((events, port_batch, work_charged))
     }
 
-    /// Resume only frozen registration traces. The name operation never
-    /// repeats, and a durable event advances before any retirement incident.
+    /// Revalidate prepared arguments before the sole name mutation, then
+    /// resume frozen registration traces without replaying a durable event.
     pub(crate) fn publish_running_selected_name_registry(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        process_table: &dreamvm_bif_erlang::ProcessBifTable,
         port_table: &mut dreamvm_port::PortTable,
         mut pending: crate::task::PendingResidentNameRegistry,
     ) -> RunningResidentMaterialization<
@@ -33142,9 +33198,79 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use crate::task::PendingResidentNameRegistryTrace as Event;
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         if pending.operation.is_some() {
-            // The original operation remains unpublished until all callback
-            // arguments and destinations are admitted outside the name lock.
-            return RunningResidentMaterialization::Retry(pending);
+            if pending.expected_target.is_none() {
+                if !pending.events.is_empty() {
+                    return RunningResidentMaterialization::Retry(pending);
+                }
+                let operation = pending.operation.take().expect("one uncommitted operation");
+                return match self.settle_running_selected_name_registry(
+                    task,
+                    heap_scope,
+                    process_table,
+                    port_table,
+                    pending.call,
+                    operation,
+                ) {
+                    Ok(RunningSelectedProcessBifSettlement::Continue) => {
+                        RunningResidentMaterialization::Installed
+                    }
+                    Ok(RunningSelectedProcessBifSettlement::NameRegistry(pending)) => {
+                        RunningResidentMaterialization::Retry(pending)
+                    }
+                    Ok(_) => RunningResidentMaterialization::Fatal(Failure::TerminalInstall),
+                    Err(failure) => RunningResidentMaterialization::Fatal(failure),
+                };
+            }
+            if !pending.documents_ready {
+                return RunningResidentMaterialization::Retry(pending);
+            }
+            use dreamvm_process::name_registry::{
+                SelectedNameRegistryOperation as Operation,
+                SelectedNameRegistryRejection as Rejection,
+            };
+            let operation = pending.operation.as_ref().expect("uncommitted operation");
+            let registry = self.context.state.name_registry_handle();
+            let mut registry = registry
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let alive = match operation {
+                Operation::Register {
+                    target: RegName::Pid(pid),
+                    ..
+                } => self.context.is_alive_observed(pid),
+                Operation::Register {
+                    target: RegName::Port(port),
+                    ..
+                } => port_table.is_port_open(port).unwrap_or(false),
+                Operation::Unregister { .. } => false,
+            };
+            let mut terminal = |adjudication: Result<RegName, Rejection>| match adjudication {
+                Ok(target) => pending.expected_target.as_ref() == Some(&target),
+                Err(_) => false,
+            };
+            let committed = match operation {
+                Operation::Register { name, target } => {
+                    registry.selected_register(name.clone(), target.clone(), alive, &mut terminal)
+                }
+                Operation::Unregister { name } => registry.selected_unregister(name, &mut terminal),
+            };
+            #[allow(
+                clippy::drop_non_drop,
+                reason = "end the locked adjudication borrower before releasing its registry"
+            )]
+            drop(terminal);
+            drop(registry);
+            if !committed {
+                // Re-adjudicate after retiring the previous argument batch.
+                // A changed unregister target must never emit the old event.
+                pending.expected_target = None;
+                pending.documents_ready = false;
+                pending.next = 0;
+                return RunningResidentMaterialization::Retry(pending);
+            }
+            pending.operation = None;
+            pending.expected_target = None;
+            pending.next = 0;
         }
         while pending.next < pending.events.len() {
             let event = pending.events[pending.next]
@@ -33153,9 +33279,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             match event {
                 event @ (Event::CustomRecipe { .. }
                 | Event::ModuleEvent(_)
+                | Event::PreparedModuleEvent(_)
                 | Event::CallbackInFlight) => {
                     pending.events[pending.next] = Some(event);
                     return RunningResidentMaterialization::Retry(pending);
+                }
+                Event::Completed => {
+                    pending.next += 1;
                 }
                 Event::Process(delivery) => {
                     pending.next += 1;
@@ -33164,6 +33294,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         delivery,
                     ) {
                         crate::host_attachment::retire_panic_contained(incident);
+                        assert!(task.pending_resident_materialization.is_none());
+                        task.pending_resident_materialization = Some(
+                            crate::task::PendingResidentMaterialization::NameRegistry(pending),
+                        );
                         return RunningResidentMaterialization::Fatal(Failure::TerminalInstall);
                     }
                 }
@@ -33177,6 +33311,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     pending.next += 1;
                     if delivered && let Err(incident) = event.finish_after_port_commit() {
                         crate::host_attachment::retire_panic_contained(incident);
+                        assert!(task.pending_resident_materialization.is_none());
+                        task.pending_resident_materialization = Some(
+                            crate::task::PendingResidentMaterialization::NameRegistry(pending),
+                        );
                         return RunningResidentMaterialization::Fatal(Failure::TerminalInstall);
                     }
                 }
@@ -53970,6 +54108,217 @@ impl ProcessKernel {
         event
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_selected_name_trace_event(
+        &mut self,
+        pid: &DreamPid,
+        scheduler_id: u32,
+    ) -> Result<
+        Option<(
+            usize,
+            bool,
+            crate::selected_tracer_event::SelectedTracerEvent,
+        )>,
+        (
+            ResidentSeatError,
+            Option<crate::selected_tracer_event::SelectedTracerEvent>,
+        ),
+    > {
+        self.residents
+            .claim_current_thread()
+            .map_err(|error| (error, None))?;
+        let Some(mut lease) = self
+            .residents
+            .lease_pid(pid)
+            .map_err(|error| (error, None))?
+        else {
+            return Ok(None);
+        };
+        let event = lease
+            .with_active_beam(|scope| {
+                let (task, _, _, _) = scope.into_parts();
+                let Some(crate::task::PendingResidentMaterialization::NameRegistry(pending)) =
+                    task.pending_resident_materialization.as_mut()
+                else {
+                    return None;
+                };
+                use crate::task::PendingResidentNameRegistryTrace as Trace;
+                let callback = pending.operation.is_none();
+                if !callback && pending.expected_target.is_none() {
+                    return None;
+                }
+                while pending.next < pending.events.len() {
+                    let slot = &pending.events[pending.next];
+                    let eligible = if callback {
+                        matches!(
+                            slot,
+                            Some(Trace::PreparedModuleEvent(_) | Trace::ModuleEvent(_))
+                        )
+                    } else {
+                        matches!(
+                            slot,
+                            Some(Trace::CustomRecipe { .. } | Trace::ModuleEvent(_))
+                        )
+                    };
+                    if eligible {
+                        let index = pending.next;
+                        return pending
+                            .take_custom_trace_event_at(index, scheduler_id)
+                            .map(|event| (index, callback, event));
+                    }
+                    if callback {
+                        return None;
+                    }
+                    pending.next += 1;
+                }
+                if !callback {
+                    pending.documents_ready = true;
+                    pending.next = 0;
+                }
+                None
+            })
+            .ok()
+            .flatten();
+        match lease.restore_origin() {
+            Ok(()) => Ok(event),
+            Err(error) => Err((error, event.map(|(_, _, event)| event))),
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the exact indexed event loan preserves its phase, completion and work debit"
+    )]
+    pub(crate) fn restore_selected_name_trace_event(
+        &mut self,
+        pid: &DreamPid,
+        event: crate::selected_tracer_event::SelectedTracerEvent,
+        index: usize,
+        callback: bool,
+        complete: bool,
+        work: usize,
+    ) -> Result<
+        Option<crate::selected_tracer_event::SelectedTracerEvent>,
+        (
+            ResidentSeatError,
+            Option<crate::selected_tracer_event::SelectedTracerEvent>,
+        ),
+    > {
+        let metrics = self
+            .vm_registries
+            .as_ref()
+            .map(|vm| Arc::clone(&vm.runtime_metrics));
+        let mut event = Some(event);
+        if let Err(error) = self.residents.claim_current_thread() {
+            return Err((error, event));
+        }
+        let mut lease = match self.residents.lease_pid(pid) {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return Ok(event),
+            Err(error) => return Err((error, event)),
+        };
+        let _ = lease.with_active_beam(|scope| {
+            let (task, _, _, mut resident) = scope.into_parts();
+            let Some(crate::task::PendingResidentMaterialization::NameRegistry(pending)) =
+                task.pending_resident_materialization.as_mut()
+            else {
+                return;
+            };
+            use crate::task::PendingResidentNameRegistryTrace as Trace;
+            assert!(matches!(
+                pending.events[index],
+                Some(Trace::CallbackInFlight)
+            ));
+            task.interp
+                .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX));
+            let spent = u64::try_from(work).unwrap_or(u64::MAX);
+            let process = resident.process_mut();
+            process.reductions = process.reductions.saturating_add(spent);
+            if let Some(metrics) = &metrics {
+                metrics.add_reductions(spent);
+            }
+            pending.events[index] = Some(if callback && complete {
+                Trace::Completed
+            } else if !callback && complete {
+                Trace::PreparedModuleEvent(event.take().expect("one name event"))
+            } else {
+                Trace::ModuleEvent(event.take().expect("one name event"))
+            });
+            if !callback && complete {
+                pending.next += 1;
+            }
+        });
+        match lease.restore_origin() {
+            Ok(()) => Ok(event),
+            Err(error) => Err((error, event)),
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn retire_stale_selected_name_traces(
+        &mut self,
+        pid: &DreamPid,
+    ) -> std::thread::Result<bool> {
+        self.residents
+            .claim_current_thread()
+            .expect("name cleanup stays on its home");
+        let Some(mut lease) = self
+            .residents
+            .lease_pid(pid)
+            .expect("name cleanup membership")
+        else {
+            return Ok(false);
+        };
+        let mut retired = None;
+        let _ = lease.with_active_beam(|scope| {
+            let (task, _, _, _) = scope.into_parts();
+            if let Some(crate::task::PendingResidentMaterialization::NameRegistry(pending)) =
+                task.pending_resident_materialization.as_mut()
+            {
+                if pending.operation.is_some()
+                    && pending.expected_target.is_none()
+                    && !pending.events.is_empty()
+                {
+                    retired = Some((
+                        std::mem::take(&mut pending.events),
+                        pending.port_batch.take(),
+                    ));
+                }
+            }
+        });
+        let restored = lease.restore_origin();
+        let Some((events, port_batch)) = retired else {
+            restored.expect("name cleanup restores membership");
+            return Ok(false);
+        };
+        let mut first = None;
+        for event in events {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                use crate::task::PendingResidentNameRegistryTrace as Trace;
+                match event {
+                    Some(Trace::ModuleEvent(event) | Trace::PreparedModuleEvent(event)) => {
+                        event.retire()
+                    }
+                    other => {
+                        drop(other);
+                        Ok(())
+                    }
+                }
+            }))
+            .unwrap_or_else(Err);
+            retain_first_panic(result, &mut first);
+        }
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port_batch))),
+            &mut first,
+        );
+        if restored.is_err() && first.is_none() {
+            first = Some(Box::new("name cleanup membership restoration failed"));
+        }
+        first.map_or(Ok(true), Err)
+    }
+
     /// Extract one event while preserving the exact resident queue membership.
     /// The returned event is advanced only after this scoped lease is restored.
     #[cfg(feature = "beam")]
@@ -56811,6 +57160,7 @@ impl ProcessKernel {
     pub(crate) fn prepare_preclose_selected_exit_traces(
         port_table: &mut dreamvm_port::PortTable,
         selected: &mut PreparedSelectedResidentTerminal,
+        scheduler_id: u32,
     ) -> (bool, Option<crate::host_attachment::HostPanic>) {
         use crate::task::SelectedPortTraceAdvance;
         use dreamvm_process::SelectedPreparedExitTrace;
@@ -56825,6 +57175,9 @@ impl ProcessKernel {
             }
             for route in selected.take_exit_traces() {
                 routes.push(match route {
+                    SelectedPreparedExitTrace::Module { module, state, flags, parts } => {
+                        SelectedScheduledExitTrace::Module(crate::selected_tracer_event::SelectedTracerEvent::new(module, state, parts, flags, scheduler_id))
+                    }
                     SelectedPreparedExitTrace::Process(delivery) => {
                         SelectedScheduledExitTrace::Process(delivery)
                     }
@@ -56845,6 +57198,11 @@ impl ProcessKernel {
         while selected.exit_prepare_cursor < routes.len() && work < 64 {
             let route = &mut routes[selected.exit_prepare_cursor];
             match route {
+                SelectedScheduledExitTrace::Module(event) => match event.prepare(64) {
+                    Ok(crate::selected_tracer_event::SelectedTracerEventProgress::Pending { .. }) => return (false, None),
+                    Ok(crate::selected_tracer_event::SelectedTracerEventProgress::Complete { .. }) => {},
+                    Err(failure) => return (false, Some(Box::new(failure))),
+                },
                 SelectedScheduledExitTrace::Process(_) | SelectedScheduledExitTrace::Dropped => {}
                 SelectedScheduledExitTrace::Port(event) => match event.advance(4_096) {
                     SelectedPortTraceAdvance::Ready { .. } => {}
@@ -57004,6 +57362,13 @@ impl ProcessKernel {
                             }
                             Err(incident)
                         }
+                    }
+                }
+                SelectedScheduledExitTrace::Module(event) => {
+                    let incident = event.retire();
+                    match incident {
+                        Err(incident) => Err(incident),
+                        Ok(()) => Err(Box::new("custom exit callback consumer is not yet joined") as crate::host_attachment::HostPanic),
                     }
                 }
                 SelectedScheduledExitTrace::Dropped => Ok(()),

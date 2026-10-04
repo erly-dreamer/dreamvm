@@ -3000,6 +3000,7 @@ pub struct SelectedExitTraceRequest {
 enum SelectedExitTraceDestination {
     Process(Pid),
     Port(DreamPort),
+    Module { module: erly_symbols::Atom, state: OwnedTerm, flags: u32 },
 }
 
 #[allow(
@@ -3012,6 +3013,8 @@ enum SelectedPreparedExitRoute {
         dreamvm_trace::message::TraceTimestampSnapshot,
     ),
     Port(DreamPort, dreamvm_trace::message::TraceTimestampSnapshot),
+    Module { module: erly_symbols::Atom, state: OwnedTerm, flags: u32,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot },
 }
 
 /// One ordered selected process-exit route with its own detached reason.
@@ -3023,6 +3026,18 @@ enum SelectedPreparedExitRoute {
 )]
 pub enum SelectedPreparedExitTrace {
     Process(PreparedResidentSignalDelivery),
+    /// A custom tracer retains its exact state and detached exit reason until
+    /// the scheduler admits and invokes its callback outside resident guards.
+    Module {
+        /// The registered tracer module.
+        module: erly_symbols::Atom,
+        /// The original immutable tracer state.
+        state: OwnedTerm,
+        /// The flags captured with this route.
+        flags: u32,
+        /// The exact exit event and its detached reason.
+        parts: crate::inbox::ResidentTracePortParts,
+    },
     Port {
         port: DreamPort,
         parts: crate::inbox::ResidentTracePortParts,
@@ -3039,10 +3054,12 @@ impl SelectedPreparedExitTrace {
             Self::Port {
                 parts: crate::inbox::ResidentTracePortParts::Exit { reason: held, .. },
                 ..
+            } | Self::Module {
+                parts: crate::inbox::ResidentTracePortParts::Exit { reason: held, .. }, ..
             } => {
                 drop(core::mem::replace(held, reason));
             }
-            Self::Port { .. } => unreachable!("one port exit trace retains an exit event"),
+            Self::Port { .. } | Self::Module { .. } => unreachable!("one port exit trace retains an exit event"),
         }
     }
 }
@@ -3069,6 +3086,14 @@ impl SelectedExitTraceRequest {
         }
     }
 
+    /// Retain one custom tracer state in the same ordered exit fanout.
+    /// No callback executes until the scheduler consumes the prepared route.
+    #[doc(hidden)]
+    pub fn module(module: erly_symbols::Atom, state: OwnedTerm, flags: u32,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot) -> Self {
+        Self { destination: SelectedExitTraceDestination::Module { module, state, flags }, timestamp }
+    }
+
     fn snapshot_parts(
         &self,
     ) -> (
@@ -3081,6 +3106,9 @@ impl SelectedExitTraceRequest {
             }
             SelectedExitTraceDestination::Port(port) => {
                 SelectedExitTraceDestination::Port(port.clone())
+            }
+            SelectedExitTraceDestination::Module { module, state, flags } => {
+                SelectedExitTraceDestination::Module { module: module.clone(), state: state.clone(), flags: *flags }
             }
         };
         (destination, self.timestamp)
@@ -5279,6 +5307,9 @@ pub fn prepare_selected_owner_exit<DetachError>(
             SelectedExitTraceDestination::Port(port) => {
                 prepared_exit_traces.push(SelectedPreparedExitRoute::Port(port, timestamp));
             }
+            SelectedExitTraceDestination::Module { module, state, flags } => {
+                prepared_exit_traces.push(SelectedPreparedExitRoute::Module { module, state, flags, timestamp });
+            }
         }
     }
     let mut prepared_exit_traces = prepared_exit_traces.into_iter();
@@ -5747,6 +5778,13 @@ pub fn prepare_selected_owner_exit<DetachError>(
                                     .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
                             )
                         }
+                        SelectedPreparedExitRoute::Module { module, state, flags, timestamp } => {
+                            SelectedPreparedExitTrace::Module { module, state, flags,
+                                parts: crate::inbox::ResidentTracePortParts::Exit {
+                                    tracee: exact_pid.clone(), reason, timestamp,
+                                },
+                            }
+                        }
                         SelectedPreparedExitRoute::Port(port, timestamp) => {
                             SelectedPreparedExitTrace::Port {
                                 port,
@@ -5809,6 +5847,13 @@ pub fn prepare_selected_owner_exit<DetachError>(
                                         .prepare_exit_trace(reason, exact_pid.clone(), timestamp)
                                         .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
                                 )
+                            }
+                            SelectedPreparedExitRoute::Module { module, state, flags, timestamp } => {
+                                SelectedPreparedExitTrace::Module { module, state, flags,
+                                    parts: crate::inbox::ResidentTracePortParts::Exit {
+                                        tracee: exact_pid.clone(), reason, timestamp,
+                                    },
+                                }
                             }
                             SelectedPreparedExitRoute::Port(port, timestamp) => {
                                 SelectedPreparedExitTrace::Port {
@@ -6351,7 +6396,7 @@ pub fn commit_selected_owner_exit(
                 let published = commit_prepared_resident_signal_delivery(owner, trace);
                 retain_first_selected_incident(published, &mut incident);
             }
-            SelectedPreparedExitTrace::Port { .. } => retain_first_selected_incident(
+            SelectedPreparedExitTrace::Port { .. } | SelectedPreparedExitTrace::Module { .. } => retain_first_selected_incident(
                 Err::<(), _>(
                     Box::new("selected port exit trace requires scheduler port authority")
                         as Box<dyn std::any::Any + Send>,

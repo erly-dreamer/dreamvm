@@ -2192,6 +2192,40 @@ pub(crate) struct PendingResidentNameRegistry {
 }
 
 impl PendingResidentNameRegistry {
+    pub(crate) fn retire(mut self) -> std::thread::Result<()> {
+        let mut first = None;
+        for slot in &mut self.events {
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match slot.take() {
+                    Some(
+                        PendingResidentNameRegistryTrace::ModuleEvent(event)
+                        | PendingResidentNameRegistryTrace::PreparedModuleEvent(event),
+                    ) => event.retire(),
+                    other => {
+                        drop(other);
+                        Ok(())
+                    }
+                }))
+                .unwrap_or_else(Err);
+            if let Err(incident) = result {
+                if first.is_none() {
+                    first = Some(incident);
+                } else {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
+        }
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
+        {
+            if first.is_none() {
+                first = Some(incident);
+            } else {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
     pub(crate) fn take_custom_trace_event_at(
         &mut self,
         index: usize,
@@ -2203,6 +2237,7 @@ impl PendingResidentNameRegistry {
             Some(
                 PendingResidentNameRegistryTrace::CustomRecipe { .. }
                     | PendingResidentNameRegistryTrace::ModuleEvent(_)
+                    | PendingResidentNameRegistryTrace::PreparedModuleEvent(_)
             )
         ) {
             return None;
@@ -2220,7 +2255,8 @@ impl PendingResidentNameRegistry {
                 flags,
                 scheduler_id,
             ),
-            PendingResidentNameRegistryTrace::ModuleEvent(event) => event,
+            PendingResidentNameRegistryTrace::ModuleEvent(event)
+            | PendingResidentNameRegistryTrace::PreparedModuleEvent(event) => event,
             _ => unreachable!("custom name event is qualified before extraction"),
         };
         *slot = Some(PendingResidentNameRegistryTrace::CallbackInFlight);
@@ -2255,6 +2291,8 @@ pub(crate) enum PendingResidentNameRegistryTrace {
         flags: u32,
     },
     ModuleEvent(crate::selected_tracer_event::SelectedTracerEvent),
+    PreparedModuleEvent(crate::selected_tracer_event::SelectedTracerEvent),
+    Completed,
     CallbackInFlight,
     Process(dreamvm_process::PreparedResidentSignalDelivery),
     Port(PendingSelectedPortTrace),
