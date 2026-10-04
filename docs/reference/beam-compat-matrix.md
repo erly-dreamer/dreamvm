@@ -155,6 +155,7 @@ Status key:
 | Module | Status | Notes |
 | ------ | ------ | ----- |
 | `code` | partial (faithful for load/ensure path) | `code:ensure_loaded/1`, `code:load_file/1`, `code:load_binary/3`, `code:which/1`, `code:get_path/0`, `code:add_path/1`, `code:add_patha/1`, `code:add_pathz/1`, `code:lib_dir/1`, `code:priv_dir/1`, `code:is_loaded/1`, `code:pre_loaded/0`, `code:all_loaded/0`, `code:purge/1`, `code:delete/1` intercepted as native BIFs over DREAM's code registry. Modules auto-load on demand, module-level hot reload is implemented, and `load_binary` preserves atom or proper integer-list filenames for code reflection. |
+| `code_server` | partial | `is_loaded/1` is intercepted through the same loaded-module query as `code:is_loaded/1`, returning `{file, Filename}` or `false`. Unlike the public `code` wrapper, this private OTP lookup also accepts non-atom keys and returns `false`, matching the module database lookup in `code_server.erl`. Other exports are not covered by this intercept claim. |
 | `init` | stubbed | `init:get_argument/1,2`, `init:get_arguments/0`, `init:get_plain_arguments/0` intercepted and answered from the scheduler's `InitArgs` table (populated from `--vm-args` / `-- erl_flags`). |
 
 ### BIFs not covered above (selected gaps)
