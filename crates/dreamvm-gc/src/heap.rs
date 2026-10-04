@@ -4805,6 +4805,14 @@ impl ProcessTermScope<'_> {
         if pins.is_empty() {
             match plan.prepare_rootless_scalar(|atom| resolve_atom.resolve(atom)) {
                 Ok(Some(word)) => {
+                    // Atom resolution can close the domain through its callback.
+                    // Match the ordinary installer's post-resolution admission.
+                    if let Err(error) = self.heap.region_set.root_scan_identity(lease) {
+                        return Err(ProcessRegionTermTailBuildFailure::Unprepared {
+                            plan,
+                            failure: Failure::TermDomain(error),
+                        });
+                    }
                     return Ok(ProcessRegionTermTailBuildAttempt::Appended(
                         ProcessBuiltTerm {
                             word,

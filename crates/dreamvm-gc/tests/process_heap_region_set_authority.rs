@@ -268,6 +268,50 @@ fn process_heap_region_set_is_joined_to_its_scheduler_term_domain() {
 }
 
 #[test]
+fn scalar_atom_resolution_closing_the_domain_retains_the_unpublished_plan() {
+    use core::convert::Infallible;
+    use dreamvm_gc::{ProcessRegionTermBuildPreparationFailure, ProcessRegionTermTailBuildFailure};
+    use dreamvm_term::TermDomainClockRejection;
+
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let atom = atom_registry::intern("scalar_close_during_resolution");
+    let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
+        let value = builder.atom(atom.atom().clone())?;
+        builder.select_result(value)
+    })
+    .unwrap();
+    let before = heap.observation();
+    let allocation_words = heap.committed_allocation_words();
+    let mut resolutions = 0;
+    let attempt = heap.with_term_scope(|mut scope| {
+        scope.try_term_tail_build(&lease, plan, Vec::new(), |value| {
+            resolutions += 1;
+            domain.begin_close();
+            Ok::<_, Infallible>(atom_registry::intern_atom(&value))
+        })
+    });
+    let retained = match attempt {
+        Err(ProcessRegionTermTailBuildFailure::Unprepared {
+            plan,
+            failure:
+                ProcessRegionTermBuildPreparationFailure::TermDomain(TermDomainClockRejection::Closing),
+        }) => plan,
+        other => panic!("closing atom resolution must refuse publication: {other:?}"),
+    };
+    assert_eq!(resolutions, 1);
+    assert_eq!(heap.observation(), before);
+    assert_eq!(heap.committed_allocation_words(), allocation_words);
+    let original_value = retained
+        .prepare_rootless_scalar(|value| Ok::<_, Infallible>(atom_registry::intern_atom(&value)))
+        .unwrap()
+        .expect("the refused scalar plan retains its exact value");
+    let proof = execution_word_proof();
+    assert_eq!(original_value, proof.atom(atom.index()).unwrap());
+}
+
+#[test]
 fn selected_collections_settle_all_five_binary_vheap_words_from_physical_totals() {
     let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
     let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
