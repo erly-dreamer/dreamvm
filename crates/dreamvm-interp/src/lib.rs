@@ -3805,6 +3805,8 @@ pub enum ResidentEtsOperation {
     All,
     Info,
     DeleteTable,
+    /// Atomically remove every object while retaining the table identity.
+    ClearObjects,
     Lookup,
     LookupElement,
     LookupElementDefault,
@@ -3829,6 +3831,16 @@ pub enum ResidentEtsOperation {
     RawPrevious,
     SuperUser,
     LookupBinaryInfo,
+}
+
+/// Detached storage withdrawn from an atomic selected ETS clear.
+/// Both the source snapshot and displaced version remain pinned until cleanup
+/// after the resident lease ends. This owner contains no execution words.
+#[doc(hidden)]
+#[must_use = "clear storage must retire outside the resident lease"]
+pub struct ResidentEtsClearRetirementOwner {
+    receipt: Option<dreamvm_ets::ResidentEtsPreparedClear>,
+    displaced: Option<dreamvm_ets::ResidentEtsClearRetirement>,
 }
 
 /// Failure to preserve one selected ETS point transaction.
@@ -3939,6 +3951,12 @@ enum ResidentEtsStage {
     },
     DeleteTable {
         receipt: Option<ResidentEtsDeleteReceipt>,
+    },
+    ClearBuildCount {
+        receipt: Option<dreamvm_ets::ResidentEtsPreparedClear>,
+    },
+    ClearCommit {
+        receipt: Option<dreamvm_ets::ResidentEtsPreparedClear>,
     },
     FoldStart {
         table: Arc<ResidentEtsTable>,
