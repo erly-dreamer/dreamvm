@@ -11379,6 +11379,8 @@ fn finish_prepared_resident_close(
 
     #[cfg(feature = "beam")]
     let gc_trace_retirement = close.take_gc_trace_retirement();
+    #[cfg(feature = "beam")]
+    let relationship_trace_retirement = close.take_relationship_trace_retirement();
 
     let absorb_holder_drop_panic = prepared.absorb_holder_drop_panic;
     assert!(
@@ -11410,6 +11412,10 @@ fn finish_prepared_resident_close(
         retain_first_panic(cleanup.drop_runtime_contained(), &mut first);
     }
     retain_first_panic(close.finish_contained(), &mut first);
+    #[cfg(feature = "beam")]
+    if let Some(event) = relationship_trace_retirement {
+        retain_first_panic(event.retire(), &mut first);
+    }
     #[cfg(feature = "beam")]
     if let Some(event) = gc_trace_retirement {
         retain_first_panic(event.retire(), &mut first);
@@ -66584,6 +66590,90 @@ impl ProcessKernel {
         }
     }
 
+    /// Advance the arrival-positioned relationship source outside its resident lease.
+    #[cfg(feature = "beam")]
+    pub(crate) fn advance_target_relationship_trace(
+        &mut self,
+        pid: &DreamPid,
+        port_table: Option<&mut dreamvm_port::PortTable>,
+    ) -> Option<std::thread::Result<bool>> {
+        if self
+            .with_resident(pid, |process| process.inbox.has_high_priority_signal())
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let mut source = match self.residents.take_pending_relationship_trace(pid) {
+            Ok(Some(source)) => Some(source),
+            Ok(None) => return None,
+            Err((error, source)) => {
+                let mut first = Some(Box::new(error) as crate::host_attachment::HostPanic);
+                if let Some(source) = source {
+                    retain_first_panic(source.retire(), &mut first);
+                }
+                return Some(Err(first.expect("a withdrawal failure owns its incident")));
+            }
+        };
+        let Some(port_table) = port_table else {
+            self.residents
+                .retain_pending_relationship_trace(pid, &mut source)
+                .expect("a withdrawn source returns to its unchanged resident");
+            return Some(Ok(false));
+        };
+        let prepared = source
+            .as_mut()
+            .expect("the exact Service source was withdrawn");
+        let outcome = self.advance_rootless_trace_postlease(port_table, prepared);
+        let (work, mut first, complete) = match outcome {
+            Ok((work, incident)) => (work, incident.err(), true),
+            Err(()) => (std::mem::take(&mut prepared.work_charged), None, false),
+        };
+        let spent = u64::try_from(work).unwrap_or(u64::MAX);
+        self.with_resident_mut(pid, |process| {
+            process.reductions = process.reductions.saturating_add(spent)
+        });
+        self.with_beam_task_mut(pid, |task| {
+            task.interp
+                .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX))
+        });
+        if let Some(vm) = &self.vm_registries {
+            vm.runtime_metrics.add_reductions(spent);
+        }
+        if complete {
+            retain_first_panic(
+                source
+                    .take()
+                    .expect("completed source remains owned")
+                    .retire(),
+                &mut first,
+            );
+        } else if let Err(error) = self
+            .residents
+            .retain_pending_relationship_trace(pid, &mut source)
+        {
+            retain_first_panic(Err(Box::new(error)), &mut first);
+            if let Some(source) = source.take() {
+                retain_first_panic(source.retire(), &mut first);
+            }
+        }
+        Some(first.map_or(Ok(complete), Err))
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn resident_has_pending_relationship_trace(&mut self, pid: &DreamPid) -> bool {
+        match self.residents.resident_has_pending_relationship_trace(pid) {
+            Ok(pending) => pending,
+            Err(error) => {
+                self.exit_process_with_contained_incident(
+                    pid,
+                    ExitReason::SystemLimit,
+                    Box::new(error),
+                );
+                false
+            }
+        }
+    }
+
     fn drain_native_process_signals_with_service(
         &mut self,
         resident_pid: &DreamPid,
@@ -66602,6 +66692,22 @@ impl ProcessKernel {
         };
         let pid = &pid_key;
         let mut progressed = false;
+        #[cfg(feature = "beam")]
+        match self.advance_target_relationship_trace(&resident_pid, port_table.as_deref_mut()) {
+            None => {}
+            Some(Ok(false)) => return false,
+            Some(Ok(true)) => progressed = true,
+            Some(Err(incident)) => {
+                self.exit_process_with_contained_incident(
+                    &resident_pid,
+                    ExitReason::SystemLimit,
+                    incident,
+                );
+                return true;
+            }
+        }
+        #[cfg(feature = "beam")]
+        let tracer_scheduler_id = self.selected_tracer_runtime().map(|(_, id)| id);
         loop {
             // A socket can be handed to a Rust host, lifecycle-only process, or
             // fiber. Those owners have no Dispatcher slot, so advance the same
@@ -67069,7 +67175,7 @@ impl ProcessKernel {
                             operation,
                             from,
                             None,
-                            None,
+                            tracer_scheduler_id,
                         ) {
                             Ok(prepared) => Some(prepared),
                             Err(()) => break,
@@ -67078,6 +67184,30 @@ impl ProcessKernel {
                     _ => None,
                 }
             };
+            #[cfg(feature = "beam")]
+            let target_trace_deferred = prepared_target_trace
+                .as_ref()
+                .is_some_and(|trace| trace.has_module());
+            #[cfg(feature = "beam")]
+            if target_trace_deferred {
+                if self
+                    .nominate_pending_resident_service(&resident_pid, 0, dreamvm_timer::now_ms())
+                    .is_err()
+                {
+                    drop(trace_sessions);
+                    if let Some(trace) = prepared_target_trace {
+                        if let Err(incident) = trace.retire() {
+                            self.exit_process_with_contained_incident(
+                                &resident_pid,
+                                ExitReason::SystemLimit,
+                                incident,
+                            );
+                            progressed = true;
+                        }
+                    }
+                    break;
+                }
+            }
             let signal = self
                 .with_resident_mut(pid, dreamvm_process::Process::next_signal)
                 .flatten();
@@ -67137,13 +67267,32 @@ impl ProcessKernel {
                     {
                         drop(trace_sessions.take());
                         if let Some(prepared) = prepared_target_trace {
-                            let publication = self.with_resident_owner(|owner| {
-                                publish_selected_relationship_trace(
-                                    owner,
-                                    port_table.as_deref_mut(),
-                                    prepared,
-                                )
-                            });
+                            let publication = if target_trace_deferred {
+                                let mut source = Some(prepared);
+                                match self
+                                    .residents
+                                    .retain_pending_relationship_trace(&resident_pid, &mut source)
+                                {
+                                    Ok(()) => Ok(()),
+                                    Err(error) => {
+                                        let mut first =
+                                            Some(Box::new(error)
+                                                as crate::host_attachment::HostPanic);
+                                        if let Some(source) = source {
+                                            retain_first_panic(source.retire(), &mut first);
+                                        }
+                                        Err(first.expect("attachment failure owns its incident"))
+                                    }
+                                }
+                            } else {
+                                self.with_resident_owner(|owner| {
+                                    publish_selected_relationship_trace(
+                                        owner,
+                                        port_table.as_deref_mut(),
+                                        prepared,
+                                    )
+                                })
+                            };
                             if let Err(incident) = publication {
                                 self.exit_process_with_contained_incident(
                                     &resident_pid,
@@ -67165,6 +67314,9 @@ impl ProcessKernel {
                             );
                             break;
                         }
+                        if target_trace_deferred {
+                            break;
+                        }
                     }
                 }
                 Signal::Unlink { from, id } => {
@@ -67172,13 +67324,32 @@ impl ProcessKernel {
                     {
                         drop(trace_sessions.take());
                         if let Some(prepared) = prepared_target_trace {
-                            let publication = self.with_resident_owner(|owner| {
-                                publish_selected_relationship_trace(
-                                    owner,
-                                    port_table.as_deref_mut(),
-                                    prepared,
-                                )
-                            });
+                            let publication = if target_trace_deferred {
+                                let mut source = Some(prepared);
+                                match self
+                                    .residents
+                                    .retain_pending_relationship_trace(&resident_pid, &mut source)
+                                {
+                                    Ok(()) => Ok(()),
+                                    Err(error) => {
+                                        let mut first =
+                                            Some(Box::new(error)
+                                                as crate::host_attachment::HostPanic);
+                                        if let Some(source) = source {
+                                            retain_first_panic(source.retire(), &mut first);
+                                        }
+                                        Err(first.expect("attachment failure owns its incident"))
+                                    }
+                                }
+                            } else {
+                                self.with_resident_owner(|owner| {
+                                    publish_selected_relationship_trace(
+                                        owner,
+                                        port_table.as_deref_mut(),
+                                        prepared,
+                                    )
+                                })
+                            };
                             if let Err(incident) = publication {
                                 self.exit_process_with_contained_incident(
                                     &resident_pid,
@@ -67221,6 +67392,10 @@ impl ProcessKernel {
                                 );
                                 break;
                             }
+                        }
+                        #[cfg(feature = "beam")]
+                        if target_trace_deferred {
+                            break;
                         }
                         continue;
                     }

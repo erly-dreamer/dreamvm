@@ -4107,3 +4107,11 @@ code permission. Registry reservation precedes return publication and canonical
 session insertion. Retry retains the original State, name, and session handle.
 Cancellation withdraws code cleanup through the exact closing execution owner
 after a directory close claim; cleanup retires after terminal settlement.
+
+Incoming getting-linked and getting-unlinked module events retain their admitted
+route cohort beside the target's existing resident Service membership. The
+source is advanced outside the resident lease before later ordinary arrivals,
+including native and taskless owners. Pending document or callback work keeps
+the same source and membership; direct high-priority exits retain precedence.
+Physical close withdraws this source and retires it after the resident and PID
+directory close, preserving the first cleanup incident.

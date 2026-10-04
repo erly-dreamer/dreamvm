@@ -992,6 +992,24 @@ impl Scheduler {
         pid: &DreamPid,
         service_authority: bool,
     ) -> bool {
+        // The relationship source is attached to this same Service membership.
+        // Advance it outside the owner lease before later ordinary arrivals.
+        match self
+            .kernel
+            .advance_target_relationship_trace(pid, Some(&mut self.io.port_table))
+        {
+            None => {}
+            Some(Ok(false)) => return false,
+            Some(Ok(true)) => {}
+            Some(Err(incident)) => {
+                self.kernel.exit_process_with_contained_incident(
+                    pid,
+                    ExitReason::SystemLimit,
+                    incident,
+                );
+                return true;
+            }
+        }
         let service_already_pending = self.kernel.resident_has_pending_service(pid);
 
         let may_service_selected_tasks = service_authority || !service_already_pending;
@@ -1024,9 +1042,11 @@ impl Scheduler {
                     process.has_pending_selected_system_tasks(),
                 )
             });
-            return !pending.is_some_and(|(builders, system_tasks)| {
-                builders || (may_service_selected_tasks && system_tasks)
-            });
+            let relationship_pending = self.kernel.resident_has_pending_relationship_trace(pid);
+            return !relationship_pending
+                && !pending.is_some_and(|(builders, system_tasks)| {
+                    builders || (may_service_selected_tasks && system_tasks)
+                });
         }
 
         // A fiber remains trap-parked while it waits. Message, DOWN, and
@@ -1054,7 +1074,11 @@ impl Scheduler {
                 .unwrap_or(false)
             {
                 match self.fold_parked_signals(pid) {
-                    ParkedFoldOutcome::Drained => {}
+                    ParkedFoldOutcome::Drained => {
+                        if self.kernel.resident_has_pending_relationship_trace(pid) {
+                            return false;
+                        }
+                    }
                     ParkedFoldOutcome::Yielded => return false,
                     ParkedFoldOutcome::Terminated => return true,
                 }
@@ -1093,7 +1117,11 @@ impl Scheduler {
                 });
             }
             match self.fold_parked_signals(pid) {
-                ParkedFoldOutcome::Drained => {}
+                ParkedFoldOutcome::Drained => {
+                    if self.kernel.resident_has_pending_relationship_trace(pid) {
+                        return false;
+                    }
+                }
                 ParkedFoldOutcome::Yielded => return false,
                 ParkedFoldOutcome::Terminated => return true,
             }
@@ -1141,7 +1169,11 @@ impl Scheduler {
                 .unwrap_or(false)
         {
             match self.fold_parked_signals(pid) {
-                ParkedFoldOutcome::Drained => {}
+                ParkedFoldOutcome::Drained => {
+                    if self.kernel.resident_has_pending_relationship_trace(pid) {
+                        return false;
+                    }
+                }
                 ParkedFoldOutcome::Yielded => return false,
                 ParkedFoldOutcome::Terminated => return true,
             }
@@ -1187,7 +1219,11 @@ impl Scheduler {
             // have changed Waiting to Runnable; the same Service still owns
             // that prefix and must fold it before ordinary dispatch resumes.
             match self.fold_parked_signals(pid) {
-                ParkedFoldOutcome::Drained => {}
+                ParkedFoldOutcome::Drained => {
+                    if self.kernel.resident_has_pending_relationship_trace(pid) {
+                        return false;
+                    }
+                }
                 ParkedFoldOutcome::Yielded => return false,
                 ParkedFoldOutcome::Terminated => return true,
             }
@@ -1278,7 +1314,11 @@ impl Scheduler {
                         .unwrap_or(false)
                     {
                         match self.fold_parked_signals(pid) {
-                            ParkedFoldOutcome::Drained => {}
+                            ParkedFoldOutcome::Drained => {
+                                if self.kernel.resident_has_pending_relationship_trace(pid) {
+                                    return false;
+                                }
+                            }
                             ParkedFoldOutcome::Yielded => return false,
                             ParkedFoldOutcome::Terminated => return true,
                         }
@@ -1318,7 +1358,11 @@ impl Scheduler {
                     .unwrap_or(false)
                 {
                     match self.fold_parked_signals(pid) {
-                        ParkedFoldOutcome::Drained => {}
+                        ParkedFoldOutcome::Drained => {
+                            if self.kernel.resident_has_pending_relationship_trace(pid) {
+                                return false;
+                            }
+                        }
                         ParkedFoldOutcome::Yielded => return false,
                         ParkedFoldOutcome::Terminated => return true,
                     }
@@ -3148,10 +3192,11 @@ impl Scheduler {
         self.kernel
             .drain_selected_process_signals_with_ports(pid, None, &mut self.io.port_table);
 
-        if self
-            .kernel
-            .with_resident(pid, dreamvm_process::Process::has_deferred_message_builders)
-            .unwrap_or(false)
+        if self.kernel.resident_has_pending_relationship_trace(pid)
+            || self
+                .kernel
+                .with_resident(pid, dreamvm_process::Process::has_deferred_message_builders)
+                .unwrap_or(false)
         {
             // One native drain advances one bounded builder slice. Publish a
             // fresh owner-thread turn instead of looping through an unbounded
@@ -10449,8 +10494,6 @@ impl Scheduler {
         if self.port_table_mut().has_ip_tracers() {
             self.port_table_mut().flush_ip_tracers();
         }
-
-
     }
 
     /// Stage classic-inet reader barriers before the old-owner delivery drain.
