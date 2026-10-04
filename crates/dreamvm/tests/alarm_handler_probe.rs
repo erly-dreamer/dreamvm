@@ -175,6 +175,22 @@ fn decode_alarms(t: &EtfTerm) -> Vec<(String, String)> {
 
 #[test]
 fn alarm_handler_set_clear_get_match_c_beam() {
+    // Construct, drive and retire the scheduler on its BEAM execution stack.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("alarm-handler-beam".to_owned())
+            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+            .spawn_scoped(
+                scope,
+                alarm_handler_set_clear_get_match_c_beam_on_beam_stack,
+            )
+            .expect("start canonical BEAM test thread")
+            .join()
+            .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+    });
+}
+
+fn alarm_handler_set_clear_get_match_c_beam_on_beam_stack() {
     let Some((otp, erlc)) = otp_tools("alarm_handler_probe") else {
         return;
     };
