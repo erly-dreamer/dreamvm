@@ -21,6 +21,9 @@ defmodule PortedNif.Native do
     |> :filename.join(~c"libported_nif")
   end
 
+  def enabled(_tag, _state, _tracee), do: :erlang.nif_error(:nif_not_loaded)
+  def trace(_tag, _state, _tracee, _message, _options), do: :erlang.nif_error(:nif_not_loaded)
+
   def checksum(_binary), do: :erlang.nif_error(:nif_not_loaded)
   def noop(), do: :erlang.nif_error(:nif_not_loaded)
   def scale(_values, _factor), do: :erlang.nif_error(:nif_not_loaded)

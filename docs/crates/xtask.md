@@ -713,3 +713,8 @@ it, and closing that would need `PR_SET_PDEATHSIG` through an `unsafe`
   safe wrappers; the crate still forbids `unsafe`.
 - The pinned OTP toolchain (via `mise`) is a runtime prerequisite for
   the oracle and `gen-fixtures` commands, not a Cargo dependency.
+
+The existing stock Rustler oracle also runs the committed custom-tracer fixture
+against the same built native library. It checks process-free callback delivery,
+exact state and event options, status-discard normalization, rejection of an
+active association replacement and builtin replacement after flags are disabled.

@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-04T00:32:29Z"
-git_commit       = "2d07473d46445f833f3bd6a912d873d6d0196b4f"
+generated_at     = "2026-10-04T02:57:26Z"
+git_commit       = "beec2564f917f41a8269896cc9439858bb633f97"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -350,6 +350,7 @@ selected_call_trace = "92a8b23fea4c234fde511cf7b089e5be409403aebb13c24fa26ddf974
 selected_call_trace_peer = "5f2b6bf03cb166b7d2d32a74c7d2a38dfee64c30825eb775e95db9c8f1511442"
 selected_ceil_oracle = "9813d0dfa23652de18c22462b4c2e47aa2e0a42c4da03980e9b54ac5f97d8902"
 selected_counters_magic_ref = "6895e27b43ffc673ea1e65f601cc5b6052256088fd5db03f303962d18256ded4"
+selected_custom_tracer = "777223c39809fab4ee16b0aad43d7082adbb2c7f672cb0bd2590235e164e20bd"
 selected_exception_trace = "46badf0124612f73ba511af9739abd5706c65564d5644c1c117aabbbef2eed0b"
 selected_inbox_timer_authority = "8dcdb558aa0a09dfeb8a62507b42a41c95b2c5f702b7637cc953036e019cf05e"
 selected_name_export_observation = "4ca26f3b78ed61225430052ad59f54261917158d4dda1764dd3b8cf09faa9e0a"

@@ -18,6 +18,12 @@ use rustler_logger::{info, log_to_elixir};
 
 rustler::atoms! {
     ready,
+    custom_trace,
+    tracer_trace = "trace",
+    tracer_discard = "discard",
+    tracer_trace_status = "trace_status",
+    tracer_send = "send",
+    tracer_ok = "ok",
     custom_status = "custom.status",
     resource_destructor,
     watched_buffer_closed,
@@ -1796,6 +1802,37 @@ fn scale(values: Vec<i64>, factor: i64) -> Vec<i64> {
 fn tag(label: String, number: i64) -> (String, i64) {
     let characters = label.chars().count() as i64;
     (format!("{label}:{number}"), characters)
+}
+
+// OTP tracer callbacks run without a calling BEAM process. Keep the exact
+// authored state and event terms in this callback's environment.
+#[nif]
+fn enabled(tag: Atom, _state: rustler::Term<'_>, _tracee: rustler::Term<'_>) -> Atom {
+    if tag == tracer_trace_status() {
+        tracer_discard()
+    } else if tag == tracer_send() {
+        tracer_trace()
+    } else {
+        tracer_discard()
+    }
+}
+
+#[nif]
+fn trace<'a>(
+    env: rustler::Env<'a>,
+    tag: Atom,
+    state: rustler::Term<'a>,
+    tracee: rustler::Term<'a>,
+    message: rustler::Term<'a>,
+    options: rustler::Term<'a>,
+) -> rustler::NifResult<Atom> {
+    let (observer, _marker): (LocalPid, rustler::Term<'a>) = state.decode()?;
+    env.send(
+        &observer,
+        (custom_trace(), tag, state, tracee, message, options),
+    )
+    .map_err(|_| rustler::Error::BadArg)?;
+    Ok(tracer_ok())
 }
 
 rustler::init!("Elixir.PortedNif.Native", load = load);

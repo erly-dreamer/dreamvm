@@ -2396,6 +2396,38 @@ fn cmd_check_rustler_oracle() -> Result<(), String> {
         ));
     }
 
+    // Reuse the same stock library with the committed callback fixture. This
+    // isolates callback delivery and association replacement from codec output.
+    let fixture_directory = root.join("crates/dreamvm-test-fixtures/fixtures");
+    let tracer_expression = format!(
+        "Application.ensure_all_started(:ported_nif); true = :code.add_patha(String.to_charlist({:?})); IO.puts(\"PORTED_NIF_CUSTOM_TRACER=#{{:selected_custom_tracer.run()}}\")",
+        fixture_directory.to_string_lossy(),
+    );
+    let tracer_oracle = Command::new("mise")
+        .current_dir(&example)
+        .env("MIX_ENV", "dev")
+        .args([
+            "exec",
+            "--",
+            "mix",
+            "run",
+            "--no-start",
+            "-e",
+            &tracer_expression,
+        ])
+        .output()
+        .map_err(|error| format!("failed to run the Rustler custom tracer oracle: {error}"))?;
+    if !tracer_oracle.status.success()
+        || tracer_oracle.stdout != b"PORTED_NIF_CUSTOM_TRACER=custom_tracer_ok\n"
+    {
+        return Err(format!(
+            "Rustler custom tracer oracle failed (exit {}):\nstdout:\n{}\nstderr:\n{}",
+            tracer_oracle.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&tracer_oracle.stdout),
+            String::from_utf8_lossy(&tracer_oracle.stderr),
+        ));
+    }
+
     eprintln!("check-rustler-oracle: stock BEAM oracle ok");
     Ok(())
 }
