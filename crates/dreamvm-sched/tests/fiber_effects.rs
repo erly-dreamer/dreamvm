@@ -2273,6 +2273,19 @@ fn dropping_parked_remote_call_removes_unflushed_distribution_work() {
         }
     }
     sched.terminate_process(&fiber_pid, ExitReason::Kill);
+    // The retained owner-exit service commits cleanup at physical close.
+    for _ in 0..200_000 {
+        if !sched.test_contains_resident(&fiber_pid) {
+            break;
+        }
+        if matches!(sched.run_one(), RunResult::Drained) {
+            sched.park_for_io_public(1);
+        }
+    }
+    assert!(
+        !sched.test_contains_resident(&fiber_pid),
+        "the exact cancelled fiber physically retires"
+    );
     assert!(sched.dist_outbox().take_monitors().is_empty());
     assert!(sched.dist_outbox().take_sends().is_empty());
 }
@@ -2302,6 +2315,19 @@ fn dropping_parked_remote_call_after_flush_queues_demonitor() {
     assert_eq!(sends.len(), 1);
 
     sched.terminate_process(&fiber_pid, ExitReason::Kill);
+    // The retained owner-exit service commits cleanup at physical close.
+    for _ in 0..200_000 {
+        if !sched.test_contains_resident(&fiber_pid) {
+            break;
+        }
+        if matches!(sched.run_one(), RunResult::Drained) {
+            sched.park_for_io_public(1);
+        }
+    }
+    assert!(
+        !sched.test_contains_resident(&fiber_pid),
+        "the exact cancelled fiber physically retires"
+    );
     assert!(
         !sched.test_contains_resident(&fiber_pid),
         "the dropped fiber leaves no parked caller"
@@ -2396,6 +2422,19 @@ fn dropping_parked_remote_multi_call_cancels_unflushed_requests() {
     }
 
     sched.terminate_process(&client, ExitReason::Kill);
+    // The retained owner-exit service commits cleanup at physical close.
+    for _ in 0..200_000 {
+        if !sched.test_contains_resident(&client) {
+            break;
+        }
+        if matches!(sched.run_one(), RunResult::Drained) {
+            sched.park_for_io_public(1);
+        }
+    }
+    assert!(
+        !sched.test_contains_resident(&client),
+        "the exact cancelled fiber physically retires"
+    );
     assert!(sched.dist_outbox().take_monitors().is_empty());
     assert!(sched.dist_outbox().take_sends().is_empty());
     assert!(sched.dist_outbox().take_demonitors().is_empty());
