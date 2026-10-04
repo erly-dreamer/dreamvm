@@ -6770,10 +6770,15 @@ impl<'a> ResidentOps<'a> {
     #[doc(hidden)]
     #[must_use]
     pub fn exact_current_has_pending_signal(&self, pid: &Pid) -> bool {
-        self.addresses_current(pid)
-            && self.read_process(pid, |process| {
-                process.is_some_and(Process::has_pending_signals)
-            })
+        if !self.addresses_current(pid) {
+            return false;
+        }
+        let current = self
+            .current
+            .expect("addresses_current qualifies the current resident");
+        visit_process_by_key_owned(self.backend, current.key, |process| {
+            process.is_some_and(Process::has_pending_signals)
+        })
     }
 
     /// Whether the exact current selected receive cursor has an unread entry.
@@ -6784,10 +6789,15 @@ impl<'a> ResidentOps<'a> {
     #[doc(hidden)]
     #[must_use]
     pub fn exact_current_has_unscanned_message(&self, pid: &Pid) -> bool {
-        self.addresses_current(pid)
-            && self.read_process(pid, |process| {
-                process.is_some_and(|process| process.inbox.has_unscanned_message())
-            })
+        if !self.addresses_current(pid) {
+            return false;
+        }
+        let current = self
+            .current
+            .expect("addresses_current qualifies the current resident");
+        visit_process_by_key_owned(self.backend, current.key, |process| {
+            process.is_some_and(|process| process.inbox.has_unscanned_message())
+        })
     }
 
     /// Apply an exit signal without exposing the resident or its link trees.
