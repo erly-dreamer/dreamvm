@@ -4543,6 +4543,14 @@ impl Scheduler {
                 running_slot.drain_high_priority_signals_before_dispatch =
                     terminal_signal_pending;
                 let service_retry_pending = active_kernel.has_pending_resident_service();
+                // Pending activation retains its original FIFO service marker.
+                // Seat its ordinary control prefix before entering user code;
+                // suspension remains arrival ordered, never high priority.
+                if service_retry_pending && active_kernel.process().has_staged_arrival() {
+                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                    selected_signal_service.replace(Some(erl_pid.clone()));
+                    finish_slot!(RunResult::Waiting(erl_pid));
+                }
                 let gc_purpose_live = task.pending_post_dispatch_gc.is_some();
                 if gc_purpose_live && terminal_signal_pending {
                     active_kernel.process_mut().status = ProcessStatus::Waiting;

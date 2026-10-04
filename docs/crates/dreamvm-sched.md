@@ -4163,3 +4163,8 @@ replacement probes the old module when its enabled flags and changed tracer
 require it. An old `enabled(trace_status, State, Tracee)` result of `discard`
 normalizes to enabled status, so replacing that active association returns
 `badarg` without changing it. After disabling the flags, replacement may proceed.
+
+Pending child activation retains the original arrival-ordered Service prefix
+before user execution. Canonical suspension holds park ready native trap
+completions without polling them; releasing the last hold restores the retained
+trap wait rather than dispatching its unfinished BEAM continuation.

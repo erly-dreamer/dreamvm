@@ -10675,21 +10675,22 @@ impl Scheduler {
                 continue;
             }
 
-            // Install the resuming process's young `Region` as the current
-            // arena for the poll. A trap future whose outer body builds
-            // its result term during this poll then allocates into that region
-            // (GC-reclaimable) instead of the off-slot `Box`-RAII immortal form a
-            // tokio-worker build strands (the leak). Cleared right after the
-            // poll. The process is parked (`TrapWaiting`), so this scheduler
-            // thread holds the only `&mut` to its `ProcessHeap` (`Send + !Sync`);
-            // the bump is race-free, exactly as `copy_message_home` bumps a
-            // parked receiver's region. `young_region_ptr` addresses the move-
-            // stable `Region` struct (not a slab), so it stays valid across a
-            // mid-poll slab growth. Read before borrowing `pending_trap`.
-            //
-            // The whole poll runs inside one scoped resident visit: the future
-            // never touches the owner, and the effects it staged are applied
-            // after the visit returns.
+            // Keep a ready off-VM completion untouched while a canonical
+            // suspension hold is active. Preserve its notification for resume.
+            if self
+                .kernel
+                .with_resident(&pid, |process| process.has_suspend_hold())
+                == Some(true)
+            {
+                assert!(
+                    self.kernel.publish_pending_trap(&pid),
+                    "a held native trap retains its prepared notification"
+                );
+                continue;
+            }
+
+            // Poll under one scoped resident visit. The future stages effects;
+            // the scheduler applies them after the visit returns.
             let polled = self.kernel.with_resident_mut(&pid, |proc| {
                 let fut = proc.pending_trap.as_mut()?;
                 // `TrapFuture = Pin<Box<dyn Future>>`. `as_mut()` gives

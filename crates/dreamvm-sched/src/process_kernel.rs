@@ -5752,7 +5752,11 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
                                 && !process.has_suspend_hold()
                                 && process.status == ProcessStatus::Suspended
                             {
-                                process.status = ProcessStatus::Runnable;
+                                process.status = if process.pending_trap.is_some() {
+                                    ProcessStatus::TrapWaiting
+                                } else {
+                                    ProcessStatus::Runnable
+                                };
                             }
                         })
                         .expect("a prepared suspend release retains its exact resident");
@@ -5769,7 +5773,11 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
                                     && !process.has_suspend_hold()
                                     && process.status == ProcessStatus::Suspended
                                 {
-                                    process.status = ProcessStatus::Runnable;
+                                    process.status = if process.pending_trap.is_some() {
+                                        ProcessStatus::TrapWaiting
+                                    } else {
+                                        ProcessStatus::Runnable
+                                    };
                                 }
                                 target
                             })
@@ -67835,6 +67843,7 @@ impl ProcessKernel {
                                                         | ProcessStatus::Runnable
                                                         | ProcessStatus::Running
                                                         | ProcessStatus::Waiting
+                                                        | ProcessStatus::TrapWaiting
                                                 )
                                             {
                                                 process.status = ProcessStatus::Suspended;
@@ -67850,7 +67859,11 @@ impl ProcessKernel {
                                             && !process.has_suspend_hold()
                                             && process.status == ProcessStatus::Suspended
                                         {
-                                            process.status = ProcessStatus::Runnable;
+                                            process.status = if process.pending_trap.is_some() {
+                                                ProcessStatus::TrapWaiting
+                                            } else {
+                                                ProcessStatus::Runnable
+                                            };
                                         }
                                         Result::True
                                     }
@@ -69870,7 +69883,7 @@ impl ProcessKernel {
                     claim.process_mut().initial_call =
                         Some((intent_module, intent_function, arity));
                 }
-                claim.process_mut().status = if restored_status == ProcessStatus::Suspended {
+                claim.process_mut().status = if claim.process().has_suspend_hold() {
                     ProcessStatus::Suspended
                 } else {
                     ProcessStatus::Runnable
