@@ -35887,7 +35887,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         Ok(RunningSelectedProcessBifSettlement::Yield)
                     }
                     RunningSelectedProcessBifEffectCommit::PostpublicationIncident(containment) => {
-                        Ok(RunningSelectedProcessBifSettlement::PostpublicationIncident(containment))
+                        Ok(
+                            RunningSelectedProcessBifSettlement::PostpublicationIncident(
+                                containment,
+                            ),
+                        )
                     }
                     RunningSelectedProcessBifEffectCommit::TraceDelivered(start) => {
                         Ok(RunningSelectedProcessBifSettlement::TraceDelivered(start))
@@ -42598,12 +42602,22 @@ impl RunningYieldingResumeDestination<'_, '_> {
 
 #[cfg(feature = "beam")]
 impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestination<'_, '_> {
-    fn admit_trace_transaction(&mut self)
-        -> Result<dreamvm_error::YieldingTracerModuleQualification, dreamvm_error::YieldingResumeFailure>
-    {
+    fn admit_trace_transaction(
+        &mut self,
+    ) -> Result<
+        dreamvm_error::YieldingTracerModuleQualification,
+        dreamvm_error::YieldingResumeFailure,
+    > {
         use crate::selected_tracer_callback::SelectedTracerAdmissionProgress as Progress;
-        use dreamvm_error::{YieldingTracerModuleQualification as Answer, YieldingResumeFailure as Failure};
-        if self.task.interp.resident_yielding_trace_admission().is_some() {
+        use dreamvm_error::{
+            YieldingResumeFailure as Failure, YieldingTracerModuleQualification as Answer,
+        };
+        if self
+            .task
+            .interp
+            .resident_yielding_trace_admission()
+            .is_some()
+        {
             return Ok(Answer::Qualified);
         }
         let progress = crate::selected_tracer_callback::admit_selected_trace_transaction(
@@ -42620,23 +42634,39 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         })?;
         match progress {
             Progress::Busy(retry) => {
-                self.task.interp.retain_resident_yielding_trace_admission_retry(retry);
+                self.task
+                    .interp
+                    .retain_resident_yielding_trace_admission_retry(retry);
                 Ok(Answer::Pending)
             }
             Progress::Rejected(_) => Ok(Answer::Rejected),
             Progress::Admitted(admission) => {
-                assert!(self.task.interp.replace_resident_yielding_trace_admission(admission).is_none(),
-                    "fresh trace transaction installs once");
+                assert!(
+                    self.task
+                        .interp
+                        .replace_resident_yielding_trace_admission(admission)
+                        .is_none(),
+                    "fresh trace transaction installs once"
+                );
                 Ok(Answer::Qualified)
             }
         }
     }
 
-    fn qualify_tracer_module(&mut self, module: &erly_symbols::Atom)
-        -> Result<dreamvm_error::YieldingTracerModuleQualification, dreamvm_error::YieldingResumeFailure>
-    {
-        use dreamvm_error::{YieldingTracerModuleQualification as Answer, YieldingResumeFailure as Failure};
-        let _admission = self.task.interp.resident_yielding_trace_admission()
+    fn qualify_tracer_module(
+        &mut self,
+        module: &erly_symbols::Atom,
+    ) -> Result<
+        dreamvm_error::YieldingTracerModuleQualification,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        use dreamvm_error::{
+            YieldingResumeFailure as Failure, YieldingTracerModuleQualification as Answer,
+        };
+        let _admission = self
+            .task
+            .interp
+            .resident_yielding_trace_admission()
             .ok_or(Failure::BackendInvariant)?;
         // OTP's builtin module uses the selected semantic callback adapter.
         if module.as_str() == "erl_tracer" {
@@ -42644,6 +42674,69 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         }
         // Custom producer activation waits for the target/event consumers.
         Ok(Answer::Rejected)
+    }
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "the registry commit borrows only its once-only prepared return action"
+    )]
+    fn settle_trace_session_create(
+        &mut self,
+        plan: PreparedTermBuildPlan,
+        publication: &mut dyn FnMut(
+            &mut dyn FnMut() -> Result<(), dreamvm_error::YieldingResumeFailure>,
+        ) -> Result<(), dreamvm_error::YieldingResumeFailure>,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::{YieldingBuildTarget, YieldingResumeFailure as Failure};
+        let admission = self
+            .task
+            .interp
+            .resident_yielding_trace_admission()
+            .ok_or(Failure::BackendInvariant)?;
+        let target = self
+            .task
+            .interp
+            .prepare_resident_yielding_build_target(YieldingBuildTarget::Return)?;
+        let built = self.build_plan(plan, &[])?;
+        let mut built = Some(built);
+        let mut target = Some(target);
+        let mut called = false;
+        let mut result = None;
+        let domain = self.resident.services.identity_domain().clone();
+        let qualified = admission.with_publication_permission(&domain, &mut || {
+            let mut publish_return = || {
+                assert!(
+                    !called,
+                    "session creation publishes its prepared return once"
+                );
+                called = true;
+                self.task
+                    .interp
+                    .resident_yielding_build_result_partition(
+                        target.take().expect("one prepared session target"),
+                    )
+                    .publish(built.take().expect("one prepared session return"));
+                Ok(())
+            };
+            result = Some(publication(&mut publish_return));
+        });
+        match qualified {
+            Err(incident) => {
+                self.task.interp.retain_resident_code_mutation_retirement(
+                    dreamvm_interp::ResidentCodeMutationRetirement::Incident(incident),
+                );
+                Err(Failure::BackendInvariant)
+            }
+            Ok(Err(_)) => Err(Failure::TraceProgramGeneration),
+            Ok(Ok(())) => {
+                let result = result.expect("qualified session publication runs once");
+                assert!(
+                    result.is_ok() == called,
+                    "session publication commits the registry exactly after its prepared return"
+                );
+                result
+            }
+        }
     }
 
     fn settle_trace4(
@@ -64331,7 +64424,9 @@ impl ProcessKernel {
                     outcome
                 };
                 retain_first_panic(
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ack.complete(outcome))),
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        ack.complete(outcome)
+                    })),
                     &mut first,
                 );
                 if let Some(incident) = first {

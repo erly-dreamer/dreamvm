@@ -2974,6 +2974,24 @@ pub trait YieldingResumeDestination {
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
+    /// Publish a prepared session return and registry insertion under one
+    /// retained trace admission. The registry owner calls the return action
+    /// once, after reserving its insertion and before its infallible commit.
+    #[allow(
+        clippy::type_complexity,
+        reason = "one purpose-specific scoped publication lends a once-only prepared return action"
+    )]
+    fn settle_trace_session_create(
+        &mut self,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        publication: &mut dyn FnMut(
+            &mut dyn FnMut() -> Result<(), YieldingResumeFailure>,
+        ) -> Result<(), YieldingResumeFailure>,
+    ) -> Result<(), YieldingResumeFailure> {
+        let _ = (plan, publication);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Install the exact count or badarg terminal before publishing selected
     /// trace membership and its derived process flag aggregate.
     fn settle_trace4(
@@ -3521,6 +3539,38 @@ impl<'resume> YieldingResumeContext<'resume> {
     ) -> Result<YieldingTracerModuleQualification, YieldingResumeFailure> {
         self.require_active()?;
         self.destination.qualify_tracer_module(module)
+    }
+
+    /// Publish the prepared session return and canonical registry together.
+    ///
+    /// # Errors
+    /// Refuses a terminal context or unqualified publication before any effect.
+    #[allow(
+        clippy::type_complexity,
+        reason = "the session registry lends its exact once-only publication closure"
+    )]
+    pub fn settle_trace_session_create(
+        &mut self,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        publication: &mut dyn FnMut(
+            &mut dyn FnMut() -> Result<(), YieldingResumeFailure>,
+        ) -> Result<(), YieldingResumeFailure>,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self
+            .destination
+            .settle_trace_session_create(plan, publication)
+        {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Returned;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
     }
 
     /// Settle one source-free selected trace request through the scheduler's

@@ -481,14 +481,6 @@ impl YieldingBifContinuation for SelectedTraceSessionCreate {
             .handle
             .as_ref()
             .ok_or(YieldingResumeFailure::BackendInvariant)?;
-        let mut sessions = self
-            .vm
-            .trace
-            .write()
-            .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
-        if sessions.0.try_reserve(1).is_err() {
-            return Ok(YieldingBifStep::Yielded { reductions: 1 });
-        }
         let reference = self.reference.clone();
         let name = self.identity.name().clone();
         let weak_id =
@@ -510,7 +502,29 @@ impl YieldingBifContinuation for SelectedTraceSessionCreate {
             }
             Err(_) => return Err(YieldingResumeFailure::Build),
         };
-        match context.return_prepared_term_plan(plan) {
+        let publication = context.settle_trace_session_create(plan, &mut |publish_return| {
+            let mut sessions = self
+                .vm
+                .trace
+                .write()
+                .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+            if sessions.0.try_reserve(1).is_err() {
+                return Err(YieldingResumeFailure::Allocation);
+            }
+            publish_return()?;
+            let mut registry = TraceRegistry {
+                name: self.name.take(),
+                selected_session_handle: Some(Arc::downgrade(handle)),
+                ..TraceRegistry::default()
+            };
+            if let SelectedSessionTracer::Pid(pid) = handle.tracer() {
+                registry.session_tracer = Some(pid.clone());
+            }
+            sessions.0.insert(self.identity.id(), registry);
+            handle.arm_after_publish();
+            Ok(())
+        });
+        match publication {
             Ok(()) => {}
             Err(
                 YieldingResumeFailure::Allocation
@@ -519,17 +533,6 @@ impl YieldingBifContinuation for SelectedTraceSessionCreate {
             ) => return Ok(YieldingBifStep::Yielded { reductions: 1 }),
             Err(error) => return Err(error),
         }
-        let mut registry = TraceRegistry {
-            name: self.name.take(),
-            selected_session_handle: Some(Arc::downgrade(handle)),
-            ..TraceRegistry::default()
-        };
-        if let SelectedSessionTracer::Pid(pid) = handle.tracer() {
-            registry.session_tracer = Some(pid.clone());
-        }
-        sessions.0.insert(self.identity.id(), registry);
-        handle.arm_after_publish();
-        drop(sessions);
         self.handle.take();
         Ok(YieldingBifStep::Complete { reductions: 1 })
     }

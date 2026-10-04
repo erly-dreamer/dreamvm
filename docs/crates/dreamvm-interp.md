@@ -2098,3 +2098,9 @@ Trace parsers retain their source-free admission cohort in the same yielding
 wrapper as argument roots. A busy code permission parks that wrapper without
 replacing its continuation. Owner-bound wake recipes resume the same parser;
 terminal and cancellation cleanup transfer the cohort to post-lease retirement.
+
+An unsubmitted trace request transfers into that existing cleanup receipt before
+its caller holder retires. The receipt combines caller and displaced cohort
+references with the exact source and first owned incident. Its source retains
+mutation exclusion until guard-free retirement and final acknowledgement.
+Accepted requests remain target-owned through caller cancellation.

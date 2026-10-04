@@ -5789,6 +5789,7 @@ pub struct ResidentNifInitResultReceipt {
 #[allow(clippy::large_enum_variant)]
 pub enum ResidentCodeMutationRetirement {
     TraceAdmission(Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>),
+    TraceCleanup(ResidentTraceRetirement),
     Incident(Box<dyn std::any::Any + Send>),
     Permission(dreamvm_code_server::CodePermission),
     Attempt {
@@ -5797,11 +5798,89 @@ pub enum ResidentCodeMutationRetirement {
     },
 }
 
+/// Source-free trace cleanup combined in the existing post-lease receipt.
+#[doc(hidden)]
+pub struct ResidentTraceRetirement {
+    admissions: [Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>; 2],
+    source: Option<dreamvm_process::SelectedTraceChangeRequest>,
+    incident: Option<Box<dyn std::any::Any + Send>>,
+}
+
+impl ResidentTraceRetirement {
+    fn empty() -> Self {
+        Self {
+            admissions: [None, None],
+            source: None,
+            incident: None,
+        }
+    }
+
+    fn absorb(&mut self, retirement: ResidentCodeMutationRetirement) {
+        match retirement {
+            ResidentCodeMutationRetirement::TraceAdmission(admission) => {
+                let slot = self
+                    .admissions
+                    .iter_mut()
+                    .find(|slot| slot.is_none())
+                    .expect("one yielding slice retires at most its displaced and current cohorts");
+                *slot = Some(admission);
+            }
+            ResidentCodeMutationRetirement::Incident(incident) => {
+                assert!(
+                    self.incident.is_none(),
+                    "one trace slice retains one owned incident"
+                );
+                self.incident = Some(incident);
+            }
+            ResidentCodeMutationRetirement::TraceCleanup(other) => {
+                for admission in other.admissions.into_iter().flatten() {
+                    self.absorb(ResidentCodeMutationRetirement::TraceAdmission(admission));
+                }
+                if let Some(source) = other.source {
+                    assert!(
+                        self.source.is_none(),
+                        "one yielding owner retains one unsubmitted request"
+                    );
+                    self.source = Some(source);
+                }
+                if let Some(incident) = other.incident {
+                    self.absorb(ResidentCodeMutationRetirement::Incident(incident));
+                }
+            }
+            _ => panic!("trace cleanup cannot combine another code mutation purpose"),
+        }
+    }
+
+    fn retire(self) -> std::thread::Result<()> {
+        let mut first = self.incident;
+        // The request independently pins the same permission. Release caller
+        // references first, then retire its sources and acknowledge last.
+        for result in self
+            .admissions
+            .into_iter()
+            .map(|admission| admission.map_or(Ok(()), |admission| admission.retire()))
+            .chain(std::iter::once_with(|| {
+                self.source.map_or(Ok(()), |source| source.retire())
+            }))
+        {
+            if let Err(incident) = result {
+                if first.is_none() {
+                    first = Some(incident);
+                } else {
+                    contain_inline_owned_drop(incident);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+}
+
 impl ResidentCodeMutationRetirement {
     /// Release exclusion and retire callback owners after leaving all guards.
     pub fn retire(self) -> std::thread::Result<()> {
         match self {
             Self::TraceAdmission(admission) => admission.retire(),
+            Self::TraceCleanup(retirement) => retirement.retire(),
             Self::Incident(incident) => Err(incident),
             Self::Permission(permission) => permission.release(),
             Self::Attempt { attempt, rollback } => {
@@ -17258,7 +17337,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ///
     /// Scheduler admission calls this before the task becomes visible.
     #[doc(hidden)]
-    pub fn install_on_load_coordinator(&mut self, module: Atom, candidate: Arc<dreamvm_code_server::StagedModuleToken>) {
+    pub fn install_on_load_coordinator(
+        &mut self,
+        module: Atom,
+        candidate: Arc<dreamvm_code_server::StagedModuleToken>,
+    ) {
         assert!(
             self.on_load_coordinator.is_none(),
             "an ordinary process coordinates at most one on-load attempt"
@@ -23683,6 +23766,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         retirement: ResidentCodeMutationRetirement,
     ) {
+        if let Some(previous) = self.resident_code_mutation_retirement.take() {
+            let mut combined = ResidentTraceRetirement::empty();
+            combined.absorb(previous);
+            combined.absorb(retirement);
+            self.resident_code_mutation_retirement =
+                Some(ResidentCodeMutationRetirement::TraceCleanup(combined));
+            return;
+        }
         assert!(
             self.resident_code_mutation_retirement.is_none(),
             "one slot owns one code mutation retirement"
@@ -23704,12 +23795,30 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub fn take_resident_nif_init_cancellation(
         &mut self,
     ) -> Option<ResidentCodeMutationRetirement> {
+        let source = self
+            .yielding_bif
+            .as_mut()
+            .and_then(|wrapper| wrapper.trace_change.as_mut())
+            .and_then(|holder| holder.continuation.take_unsubmitted_source())
+            .or_else(|| {
+                self.selected_process_trace_change
+                    .as_mut()
+                    .and_then(|holder| holder.continuation.take_unsubmitted_source())
+            });
+        if let Some(source) = source {
+            self.retain_unsubmitted_trace_source(source);
+        }
+        if let Some(admission) = self
+            .yielding_bif
+            .as_mut()
+            .and_then(|wrapper| wrapper.trace_admission.take())
+        {
+            self.retain_resident_code_mutation_retirement(
+                ResidentCodeMutationRetirement::TraceAdmission(admission),
+            );
+        }
         if let Some(retirement) = self.resident_code_mutation_retirement.take() {
             return Some(retirement);
-        }
-        if let Some(admission) = self.yielding_bif.as_mut()
-            .and_then(|wrapper| wrapper.trace_admission.take()) {
-            return Some(ResidentCodeMutationRetirement::TraceAdmission(admission));
         }
         let holder = self.resident_nif_init.as_mut()?;
         let attempt = holder.attempt.take()?;
@@ -23717,6 +23826,26 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             attempt,
             rollback: Some(std::sync::Arc::clone(&holder.code_server)),
         })
+    }
+
+    fn retain_unsubmitted_trace_source(
+        &mut self,
+        source: dreamvm_process::SelectedTraceChangeRequest,
+    ) {
+        let mut cleanup = ResidentTraceRetirement::empty();
+        cleanup.source = Some(source);
+        self.retain_resident_code_mutation_retirement(
+            ResidentCodeMutationRetirement::TraceCleanup(cleanup),
+        );
+    }
+
+    fn retire_selected_process_trace_change(&mut self) {
+        if let Some(mut holder) = self.selected_process_trace_change.take() {
+            if let Some(source) = holder.continuation.take_unsubmitted_source() {
+                self.retain_unsubmitted_trace_source(source);
+            }
+            contain_inline_owned_drop(holder);
+        }
     }
 
     fn prevalidate_selected_nif_init(&self) -> Result<(), ResidentNifInitFailure> {
@@ -41258,29 +41387,36 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Borrow this exact yielding owner's source-free trace transaction.
     #[doc(hidden)]
-    pub fn resident_yielding_trace_admission(&self)
-        -> Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>
-    {
+    pub fn resident_yielding_trace_admission(
+        &self,
+    ) -> Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>> {
         self.yielding_bif.as_ref()?.trace_admission.clone()
     }
 
     /// Replace only this wrapper's callback cohort, retaining the same permission.
     /// The displaced reference must be retired by the scheduler outside guards.
     #[doc(hidden)]
-    pub fn replace_resident_yielding_trace_admission(&mut self,
-        admission: Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>)
-        -> Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>
-    {
-        self.yielding_bif.as_mut().expect("trace admission retains its wrapper")
-            .trace_admission.replace(admission)
+    pub fn replace_resident_yielding_trace_admission(
+        &mut self,
+        admission: Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>,
+    ) -> Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>> {
+        self.yielding_bif
+            .as_mut()
+            .expect("trace admission retains its wrapper")
+            .trace_admission
+            .replace(admission)
     }
 
     /// Retain the exact blocking permission's wakeable retry with this wrapper.
     #[doc(hidden)]
-    pub fn retain_resident_yielding_trace_admission_retry(&mut self,
-        retry: dreamvm_code_server::CodePermissionRetry)
-    {
-        let slot = &mut self.yielding_bif.as_mut().expect("trace retry retains its wrapper")
+    pub fn retain_resident_yielding_trace_admission_retry(
+        &mut self,
+        retry: dreamvm_code_server::CodePermissionRetry,
+    ) {
+        let slot = &mut self
+            .yielding_bif
+            .as_mut()
+            .expect("trace retry retains its wrapper")
             .trace_admission_retry;
         assert!(slot.is_none(), "one trace admission retry is outstanding");
         *slot = Some(retry);
@@ -41288,9 +41424,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Transfer the exact retry into the owner-bound parked future.
     #[doc(hidden)]
-    pub fn take_resident_yielding_trace_admission_retry(&mut self)
-        -> Option<dreamvm_code_server::CodePermissionRetry>
-    {
+    pub fn take_resident_yielding_trace_admission_retry(
+        &mut self,
+    ) -> Option<dreamvm_code_server::CodePermissionRetry> {
         self.yielding_bif.as_mut()?.trace_admission_retry.take()
     }
 
@@ -41302,9 +41438,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .yielding_bif
             .take()
             .expect("a yielding terminal retires one resident wrapper");
+        if let Some(source) = wrapper
+            .trace_change
+            .as_mut()
+            .and_then(|holder| holder.continuation.take_unsubmitted_source())
+        {
+            self.retain_unsubmitted_trace_source(source);
+        }
         if let Some(admission) = wrapper.trace_admission.take() {
             self.retain_resident_code_mutation_retirement(
-                ResidentCodeMutationRetirement::TraceAdmission(admission));
+                ResidentCodeMutationRetirement::TraceAdmission(admission),
+            );
         }
         assert!(
             wrapper.continuation.is_none(),
@@ -42114,9 +42258,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Park the same trace parser and roots while its permission is busy.
     #[doc(hidden)]
-    pub fn park_resident_trace_admission(&mut self) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+    pub fn park_resident_trace_admission(
+        &mut self,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         use dreamvm_error::YieldingResumeFailure as Failure;
-        if !self.resident_yielding_trap_is_unguarded() { return Err(Failure::InvalidRoot); }
+        if !self.resident_yielding_trap_is_unguarded() {
+            return Err(Failure::InvalidRoot);
+        }
         let wrapper = self.yielding_bif.as_mut().ok_or(Failure::InvalidRoot)?;
         if wrapper.continuation.is_none() || wrapper.parked_purpose.is_some() {
             return Err(Failure::InvalidRoot);
@@ -42127,11 +42275,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Restore only the exact parked trace admission purpose.
     #[doc(hidden)]
-    pub fn restore_parked_trace_admission(&mut self) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+    pub fn restore_parked_trace_admission(
+        &mut self,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         use dreamvm_error::YieldingResumeFailure as Failure;
         let wrapper = self.yielding_bif.as_mut().ok_or(Failure::InvalidRoot)?;
-        if wrapper.continuation.is_none() || !matches!(wrapper.parked_purpose,
-            Some(ResidentYieldingParkedPurpose::TraceAdmissionWaiting)) {
+        if wrapper.continuation.is_none()
+            || !matches!(
+                wrapper.parked_purpose,
+                Some(ResidentYieldingParkedPurpose::TraceAdmissionWaiting)
+            )
+        {
             return Err(Failure::InvalidRoot);
         }
         wrapper.parked_purpose = Some(ResidentYieldingParkedPurpose::TraceAdmissionReady);
@@ -42141,8 +42295,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Complete the owner-bound wake without replacing the parser or roots.
     #[doc(hidden)]
     pub fn finish_parked_trace_admission(&mut self) -> bool {
-        let Some(wrapper) = self.yielding_bif.as_mut() else { return false; };
-        if !matches!(wrapper.parked_purpose, Some(ResidentYieldingParkedPurpose::TraceAdmissionReady)) {
+        let Some(wrapper) = self.yielding_bif.as_mut() else {
+            return false;
+        };
+        if !matches!(
+            wrapper.parked_purpose,
+            Some(ResidentYieldingParkedPurpose::TraceAdmissionReady)
+        ) {
             return false;
         }
         wrapper.parked_purpose = None;
@@ -45178,7 +45337,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         contain_inline_owned_drop(self.resident_port_source.take());
         contain_inline_owned_drop(self.parked_port_request.take());
         self.parked_resident_ets_folds.clear();
-        contain_inline_owned_drop(self.selected_process_trace_change.take());
+        self.retire_selected_process_trace_change();
         self.selected_trace_pattern_compile = None;
         self.exception = Some(exception);
     }
@@ -56805,9 +56964,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .as_ref()
                 .and_then(|ctx| ctx.code_server.as_deref())
                 .and_then(|server| {
-                    let server = server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let server = server
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     match self.process.on_load_coordinator.as_ref() {
-                        Some(state) if state.module == module => state.candidate.as_ref()
+                        Some(state) if state.module == module => state
+                            .candidate
+                            .as_ref()
                             .and_then(|token| server.acquire_pending_on_load_for_token(token).ok()),
                         Some(_) => None,
                         None => server.acquire_pending_on_load(&module).ok(),
@@ -57181,10 +57344,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if let Some(flags) = context.resident_ops.process_trace_flags(&self.process.pid) {
                 self.process.trace_flags = flags;
             }
-            contain_inline_owned_drop(self.process.selected_process_trace_change.take());
+            self.process.retire_selected_process_trace_change();
             return self.finish_selected_trace_count(dispatch, 1);
         }
-        contain_inline_owned_drop(self.process.selected_process_trace_change.take());
+        self.process.retire_selected_process_trace_change();
         Err(match outcome {
             Outcome::TargetGone | Outcome::Badarg => self.selected_trace_badarg(),
             _ => self
@@ -69491,17 +69654,19 @@ mod tests {
         server: &mut dreamvm_code_server::CodeServer,
         name: &erly_symbols::Atom,
     ) {
-        let permission = match server.try_code_permission(
-            dreamvm_code_server::CodePermissionPurpose::Mutation,
-        ) {
+        let permission = match server
+            .try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
+        {
             dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
             _ => panic!("the isolated fixture admits its mutation"),
         };
-        let result = match server.prepare_old_callable_purge(&permission, name)
+        let result = match server
+            .prepare_old_callable_purge(&permission, name)
             .expect("the exact permission admits preparation")
         {
-            dreamvm_code_server::PrepareCallablePurge::Prepared(token) => server
-                .complete_old_callable_purge(&permission, &mut Some(token)),
+            dreamvm_code_server::PrepareCallablePurge::Prepared(token) => {
+                server.complete_old_callable_purge(&permission, &mut Some(token))
+            }
             dreamvm_code_server::PrepareCallablePurge::NoOldGeneration => Ok(()),
             other => panic!("the focused test must prepare or find no old code: {other:?}"),
         };

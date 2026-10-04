@@ -4051,3 +4051,9 @@ holds current-code qualification through one prepared transaction. Explicit
 final retirement releases each owner outside guards and returns the first
 cleanup incident. Canonical writers and the complete trace consumer must join
 before producer acceptance changes.
+
+Strong session creation prepares its return before committing under the same
+code permission. Registry reservation precedes return publication and canonical
+session insertion. Retry retains the original State, name, and session handle.
+Cancellation withdraws code cleanup through the exact closing execution owner
+after a directory close claim; cleanup retires after terminal settlement.
