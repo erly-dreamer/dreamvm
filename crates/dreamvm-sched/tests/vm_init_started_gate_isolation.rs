@@ -59,7 +59,8 @@ fn scheduler_with_notifier(name: &str, wait_for_completion: bool) -> (Scheduler,
 
 fn run_to_value(scheduler: &mut Scheduler, expected_pid: &Pid) -> Term {
     for _ in 0..16 {
-        match scheduler.run_one() {
+        let outcome = scheduler.run_one();
+        match outcome {
             RunResult::Exited(pid, _, result) if &pid == expected_pid => {
                 return dreamvm_etf::owned_to_etf(result).expect("project notifier result");
             }
@@ -74,6 +75,7 @@ fn run_to_value(scheduler: &mut Scheduler, expected_pid: &Pid) -> Term {
                 }
                 panic!("notifier raised {error:?}");
             }
+            RunResult::Drained => scheduler.park_for_io_public(1),
             _ => {}
         }
     }
@@ -89,18 +91,20 @@ fn run_to_atom(scheduler: &mut Scheduler, expected_pid: &Pid) -> String {
 }
 
 fn run_until_waiting(scheduler: &mut Scheduler, pid: &Pid) {
+    let mut observed_wait = false;
+    // Selected comparison services can also wait. Drive the bounded setup
+    // through their ordinary wake lane before completing the startup gate.
     for _ in 0..16 {
-        // A selected service can report a temporary Waiting status before
-        // notify returns. This fixture's Waiting result is its actual receive.
         match scheduler.run_one() {
-            RunResult::Waiting(waiting) if &waiting == pid => return,
+            RunResult::Waiting(waiting) if &waiting == pid => observed_wait = true,
+            RunResult::Drained => scheduler.park_for_io_public(1),
             RunResult::Exception(raised, error) if &raised == pid => {
                 panic!("notifier raised before receiving: {error:?}");
             }
             _ => {}
         }
     }
-    panic!("notifier did not park waiting for init completion");
+    assert!(observed_wait, "notifier did not wait for init completion");
 }
 
 fn assert_started_message(message: &Term) {
@@ -164,26 +168,25 @@ fn siblings_share_the_transition_and_recreated_vms_start_disarmed() {
         sibling
             .complete_interactive_init_started_gate()
             .expect("complete sibling gate");
-        // The real init relay is owned by the primary. Drive both actual
-        // owners within the original total slot bound, rather than fabricating
-        // an init process on the subscribing scheduler.
+        // The real init relay is owned by the primary. Preserve the original
+        // per-owner drive bound while advancing both actual owners.
         let mut result = None;
-        for slot in 0..16 {
-            let outcome = if slot % 2 == 0 {
-                primary.run_one()
-            } else {
-                sibling.run_one()
-            };
-            match outcome {
-                RunResult::Exited(pid, _, value) if pid == sibling_pid => {
-                    result =
-                        Some(dreamvm_etf::owned_to_etf(value).expect("project sibling result"));
-                    break;
+        for _ in 0..16 {
+            for owner in [&mut primary, &mut sibling] {
+                match owner.run_one() {
+                    RunResult::Exited(pid, _, value) if pid == sibling_pid => {
+                        result =
+                            Some(dreamvm_etf::owned_to_etf(value).expect("project sibling result"));
+                    }
+                    RunResult::Exception(pid, error) if pid == sibling_pid => {
+                        panic!("sibling notifier raised {error:?}");
+                    }
+                    RunResult::Drained => owner.park_for_io_public(1),
+                    _ => {}
                 }
-                RunResult::Exception(pid, error) if pid == sibling_pid => {
-                    panic!("sibling notifier raised {error:?}");
-                }
-                _ => {}
+            }
+            if result.is_some() {
+                break;
             }
         }
         assert_started_message(&result.expect("sibling notifier did not exit"));

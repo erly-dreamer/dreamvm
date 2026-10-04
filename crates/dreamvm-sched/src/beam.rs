@@ -2511,6 +2511,18 @@ impl Scheduler {
         let Some(RegName::Pid(init)) = self.kernel.services.whereis_name(&name) else {
             return Err(InitStartedCompletionError::MissingInit);
         };
+        // The relay remains on its exact resident owner when a sibling
+        // completes the shared gate. Admit that ingress before withdrawing
+        // the subscription cohort.
+        let sender = if self.kernel.contains_resident(&init) {
+            // A standalone owner has no scheduler-set coordination directory.
+            self.host_op_sender()
+        } else {
+            let Some(sender) = self.kernel.host_op_sender_for_resident(&init) else {
+                return Err(InitStartedCompletionError::MissingInit);
+            };
+            sender
+        };
         let mut subscribers = self.env.init_started_gate.mark_started();
         if subscribers.is_empty() {
             return Ok(());
@@ -2521,12 +2533,11 @@ impl Scheduler {
             subscribers,
         ));
         if let Err(rejected) =
-            self.host_op_sender()
-                .send_recovering(dreamvm_node_substrate::HostOp::OffVmSendSource {
-                    from: init.clone(),
-                    dest: dreamvm_node_substrate::SendDest::LocalPid(init),
-                    source,
-                })
+            sender.send_recovering(dreamvm_node_substrate::HostOp::OffVmSendSource {
+                from: init.clone(),
+                dest: dreamvm_node_substrate::SendDest::LocalPid(init),
+                source,
+            })
         {
             let dreamvm_node_substrate::HostOp::OffVmSendSource { source, .. } = rejected.into_op()
             else {
