@@ -8308,6 +8308,20 @@ impl CloseTransaction<'_> {
             .expect("an armed close owns its resident body")
     }
 
+    /// Withdraw NIF cancellation through the exact close-owned execution body.
+    /// The returned owner retires after resident and directory destruction.
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_nif_init_retirement(
+        &mut self,
+    ) -> Option<dreamvm_interp::ResidentCodeMutationRetirement> {
+        match &mut self.body_mut().execution {
+            ResidentExecution::Active(ActiveExecution::Beam(task)) => {
+                task.interp.take_resident_nif_init_cancellation()
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn take_startup_cleanup(&mut self) -> Option<ExactChildCleanup> {
         self.body_mut().startup_cleanup.take()
     }

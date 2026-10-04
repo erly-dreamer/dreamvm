@@ -11056,10 +11056,6 @@ fn finish_prepared_resident_terminal_with_claim(
     fibers: &mut NativeFiberRegistry,
     claim: ResidentCloseClaim,
 ) -> std::thread::Result<()> {
-    #[cfg(feature = "beam")]
-    let (mut lease, mut prepared) = (lease, prepared);
-    #[cfg(feature = "beam")]
-    prepared.withdraw_nif_init_retirement(&mut lease);
     let close = lease.begin_close_with_claim(claim);
     finish_prepared_resident_close(close, prepared, hosts, fibers)
 }
@@ -11077,10 +11073,6 @@ fn finish_prepared_closing_resident_terminal(
         pid, prepared.pid,
         "the selected owner walk retired the prepared closing resident"
     );
-    #[cfg(feature = "beam")]
-    let (mut lease, mut prepared) = (lease, prepared);
-    #[cfg(feature = "beam")]
-    prepared.withdraw_nif_init_retirement(&mut lease);
     let close = lease.begin_close_with_selected_claim(closing, claim);
     finish_prepared_resident_close(close, prepared, hosts, fibers)
 }
@@ -11092,6 +11084,11 @@ fn finish_prepared_resident_close(
     fibers: &mut NativeFiberRegistry,
 ) -> std::thread::Result<()> {
     let mut prepared = prepared;
+    #[cfg(feature = "beam")]
+    if let Some(retirement) = close.take_nif_init_retirement() {
+        assert!(prepared.nif_init_retirement.is_none());
+        prepared.nif_init_retirement = Some(retirement);
+    }
 
     let absorb_holder_drop_panic = prepared.absorb_holder_drop_panic;
     assert!(
