@@ -944,6 +944,39 @@ pub struct ResidentEtsOrderedTable {
 }
 
 impl ResidentEtsOrderedTable {
+    /// Publish an empty version only against the exact observed generation.
+    /// The displaced version remains owned by the caller for postlease cleanup.
+    pub(crate) fn commit_clear(
+        &self,
+        snapshot: &ResidentEtsOrderedTableSnapshot,
+        replacement: &mut Option<ResidentEtsOrderedStoreVersion>,
+    ) -> Result<ResidentEtsOrderedStoreVersion, ResidentEtsOrderedRejection> {
+        if replacement.is_none() {
+            return Err(ResidentEtsOrderedRejection::Invariant);
+        }
+        let mut publication = self
+            .publication
+            .write()
+            .expect("selected ETS clear publication poisoned");
+        if snapshot.table != self.table {
+            return Err(ResidentEtsOrderedRejection::Invariant);
+        }
+        if snapshot.generation != publication.generation {
+            return Err(ResidentEtsOrderedRejection::StalePublication);
+        }
+        let generation = publication
+            .generation
+            .checked_add(1)
+            .ok_or(ResidentEtsOrderedRejection::SystemLimit)?;
+        let replacement = replacement
+            .take()
+            .expect("an uncommitted clear retains its empty version");
+        let retired = core::mem::replace(&mut publication.version, replacement);
+        publication.generation = generation;
+        drop(publication);
+        Ok(retired)
+    }
+
     /// Create one empty ordered table in an exact VM domain.
     pub fn new(table: TableId, vm: VmIdentityDomain) -> Self {
         Self {

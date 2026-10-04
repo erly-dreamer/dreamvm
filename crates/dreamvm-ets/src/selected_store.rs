@@ -761,6 +761,39 @@ pub struct ResidentEtsHashTable {
 }
 
 impl ResidentEtsHashTable {
+    /// Publish an empty version only against the exact observed generation.
+    /// The displaced version remains owned by the caller for postlease cleanup.
+    pub(crate) fn commit_clear(
+        &self,
+        snapshot: &ResidentEtsHashTableSnapshot,
+        replacement: &mut Option<ResidentEtsHashStoreVersion>,
+    ) -> Result<ResidentEtsHashStoreVersion, ResidentEtsSetCommitRejection> {
+        if replacement.is_none() {
+            return Err(ResidentEtsSetCommitRejection::Invariant);
+        }
+        let mut current = self
+            .publication
+            .write()
+            .expect("selected ETS clear publication poisoned");
+        if snapshot.table != self.table {
+            return Err(ResidentEtsSetCommitRejection::Invariant);
+        }
+        if snapshot.generation != current.generation {
+            return Err(ResidentEtsSetCommitRejection::StalePublication);
+        }
+        let generation = current
+            .generation
+            .checked_add(1)
+            .ok_or(ResidentEtsSetCommitRejection::SystemLimit)?;
+        let replacement = replacement
+            .take()
+            .expect("an uncommitted clear retains its empty version");
+        let retired = core::mem::replace(&mut current.version, replacement);
+        current.generation = generation;
+        drop(current);
+        Ok(retired)
+    }
+
     /// Create one empty hash-backed table for an exact VM.
     #[must_use]
     pub fn new(table: TableId, vm: VmIdentityDomain) -> Self {

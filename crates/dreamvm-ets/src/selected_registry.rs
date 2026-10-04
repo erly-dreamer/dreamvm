@@ -1187,6 +1187,57 @@ enum ResidentEtsTableStorage {
     Ordered(ResidentEtsOrderedTable),
 }
 
+/// One exact table version prepared for atomic deletion of every object.
+#[must_use = "a clear receipt must publish or retire outside the resident lease"]
+pub struct ResidentEtsPreparedClear {
+    table: Arc<ResidentEtsTable>,
+    version: ResidentEtsClearVersion,
+}
+
+enum ResidentEtsClearVersion {
+    Hash {
+        snapshot: crate::ResidentEtsHashTableSnapshot,
+        replacement: Option<dreamvm_term::ResidentEtsHashStoreVersion>,
+    },
+    Ordered {
+        snapshot: crate::ResidentEtsOrderedTableSnapshot,
+        replacement: Option<crate::ResidentEtsOrderedStoreVersion>,
+    },
+}
+
+/// Why an exact clear did not publish. The caller still owns its receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentEtsClearRejection {
+    /// The table is no longer indexed by this registry.
+    Missing,
+    /// Another object mutation changed the qualified version.
+    StalePublication,
+    /// The publication generation is exhausted.
+    SystemLimit,
+    /// The receipt names a different table owner or an impossible state.
+    Invariant,
+}
+
+/// Displaced object storage, retained until after the resident lease ends.
+#[must_use = "displaced table objects must retire outside the resident lease"]
+pub enum ResidentEtsClearRetirement {
+    /// Hash-backed persistent storage.
+    Hash(dreamvm_term::ResidentEtsHashStoreVersion),
+    /// Ordered persistent storage.
+    Ordered(crate::ResidentEtsOrderedStoreVersion),
+}
+
+impl ResidentEtsPreparedClear {
+    /// Number of objects in the exact version this receipt will replace.
+    #[must_use]
+    pub fn object_count(&self) -> usize {
+        match &self.version {
+            ResidentEtsClearVersion::Hash { snapshot, .. } => snapshot.object_count(),
+            ResidentEtsClearVersion::Ordered { snapshot, .. } => snapshot.object_count(),
+        }
+    }
+}
+
 /// One unpublished table draft whose exact public handle can be built before
 /// directory publication.
 #[must_use = "an unpublished ETS table must be committed, restored, or retired"]
@@ -2500,6 +2551,102 @@ impl ResidentEtsRegistry {
             ResidentEtsTidClass::OrdinaryReference => ResidentEtsTableLookup::InvalidReference,
             ResidentEtsTidClass::ForeignReference => ResidentEtsTableLookup::Foreign,
             ResidentEtsTidClass::Invariant => ResidentEtsTableLookup::Invariant,
+        }
+    }
+
+    /// Prepare an empty replacement while retaining the exact live source.
+    /// No object or directory publication changes during preparation.
+    ///
+    /// # Errors
+    /// Returns the original table when it is missing or belongs to another owner.
+    pub fn prepare_clear(
+        &self,
+        table: Arc<ResidentEtsTable>,
+    ) -> Result<ResidentEtsPreparedClear, (Arc<ResidentEtsTable>, ResidentEtsClearRejection)> {
+        {
+            let tables = self.tables();
+            let Some(current) = tables.get(&table.id()) else {
+                return Err((table, ResidentEtsClearRejection::Missing));
+            };
+            if !Arc::ptr_eq(current, &table) {
+                return Err((table, ResidentEtsClearRejection::Invariant));
+            }
+        }
+        let version = match &table.storage {
+            ResidentEtsTableStorage::Hash(storage) => ResidentEtsClearVersion::Hash {
+                snapshot: storage.snapshot(),
+                replacement: Some(dreamvm_term::ResidentEtsHashStoreVersion::new(
+                    self.vm.clone(),
+                )),
+            },
+            ResidentEtsTableStorage::Ordered(storage) => ResidentEtsClearVersion::Ordered {
+                snapshot: storage.snapshot(),
+                replacement: Some(crate::ResidentEtsOrderedStoreVersion::new(self.vm.clone())),
+            },
+        };
+        Ok(ResidentEtsPreparedClear { table, version })
+    }
+
+    /// Publish an empty version after exact directory and object-generation checks.
+    /// The receipt remains owned on every refusal; a success returns displaced
+    /// storage for cleanup after the caller's resident lease ends.
+    ///
+    /// # Errors
+    /// Returns a typed missing, stale, exhausted, or structural rejection.
+    pub fn commit_clear(
+        &self,
+        receipt: &mut ResidentEtsPreparedClear,
+    ) -> Result<ResidentEtsClearRetirement, ResidentEtsClearRejection> {
+        let tables = self.tables();
+        let Some(current) = tables.get(&receipt.table.id()) else {
+            return Err(ResidentEtsClearRejection::Missing);
+        };
+        if !Arc::ptr_eq(current, &receipt.table) {
+            return Err(ResidentEtsClearRejection::Invariant);
+        }
+        match (&receipt.table.storage, &mut receipt.version) {
+            (
+                ResidentEtsTableStorage::Hash(storage),
+                ResidentEtsClearVersion::Hash {
+                    snapshot,
+                    replacement,
+                },
+            ) => storage
+                .commit_clear(snapshot, replacement)
+                .map(ResidentEtsClearRetirement::Hash)
+                .map_err(|reason| match reason {
+                    crate::ResidentEtsSetCommitRejection::StalePublication => {
+                        ResidentEtsClearRejection::StalePublication
+                    }
+                    crate::ResidentEtsSetCommitRejection::SystemLimit => {
+                        ResidentEtsClearRejection::SystemLimit
+                    }
+                    crate::ResidentEtsSetCommitRejection::Invariant => {
+                        ResidentEtsClearRejection::Invariant
+                    }
+                }),
+            (
+                ResidentEtsTableStorage::Ordered(storage),
+                ResidentEtsClearVersion::Ordered {
+                    snapshot,
+                    replacement,
+                },
+            ) => storage
+                .commit_clear(snapshot, replacement)
+                .map(ResidentEtsClearRetirement::Ordered)
+                .map_err(|reason| match reason {
+                    crate::ResidentEtsOrderedRejection::StalePublication => {
+                        ResidentEtsClearRejection::StalePublication
+                    }
+                    crate::ResidentEtsOrderedRejection::SystemLimit => {
+                        ResidentEtsClearRejection::SystemLimit
+                    }
+                    crate::ResidentEtsOrderedRejection::Allocation
+                    | crate::ResidentEtsOrderedRejection::Invariant => {
+                        ResidentEtsClearRejection::Invariant
+                    }
+                }),
+            _ => Err(ResidentEtsClearRejection::Invariant),
         }
     }
 

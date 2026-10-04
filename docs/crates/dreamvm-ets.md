@@ -189,3 +189,13 @@ Ordered keys use arithmetic routing while the entire object compares exactly;
 all equal bag copies are removed. Missing or unequal objects return `true`
 without changing the table. Result preparation precedes publication, and stale
 versions requery without exposing a partial mutation.
+
+Atomic delete-all preparation retains the exact indexed table and immutable
+object generation while constructing an empty replacement. Publication checks
+the same directory owner and object generation, swaps the version once, and
+returns the displaced storage to the caller. That storage and its source
+snapshot must retire after the resident lease ends. A refused generation keeps
+the original receipt; a successful publication must retain its count through
+result-import retries rather than clear the table again. The private
+`internal_delete_all/2` interpreter consumer remains to be joined to this
+preparation boundary.

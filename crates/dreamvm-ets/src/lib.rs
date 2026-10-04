@@ -50,14 +50,15 @@ pub use selected_registry::{
     ResidentAcTabApplicationMasters, ResidentAcTabApplicationMastersStep, ResidentAcTabHostKey,
     ResidentAcTabHostQuery, ResidentAcTabHostQueryRejection, ResidentAcTabHostQueryStep,
     ResidentEtsBinaryInfoCursor, ResidentEtsBinaryInfoProgress, ResidentEtsBinaryInfoRejection,
-    ResidentEtsCreateCommitFailure, ResidentEtsCreateFailure, ResidentEtsCreateOptions,
-    ResidentEtsCreatePreparationFailure, ResidentEtsCreateRequest, ResidentEtsDeleteFailure,
-    ResidentEtsDeleteReceipt, ResidentEtsDirectorySnapshot, ResidentEtsDirectorySnapshotFailure,
-    ResidentEtsHostTableInfo, ResidentEtsInfoItem, ResidentEtsInfoSnapshot,
-    ResidentEtsInfoStatistics, ResidentEtsInfoValue, ResidentEtsOwnerExitBatch,
-    ResidentEtsOwnerTransfer, ResidentEtsPreparedCreate, ResidentEtsPublicHandle,
-    ResidentEtsRawKeyCursor, ResidentEtsRawKeyRejection, ResidentEtsRegistry, ResidentEtsTable,
-    ResidentEtsTableLookup, ResidentEtsTid, ResidentEtsTidClass, ResidentEtsTryHostSnapshotFailure,
+    ResidentEtsClearRejection, ResidentEtsClearRetirement, ResidentEtsCreateCommitFailure,
+    ResidentEtsCreateFailure, ResidentEtsCreateOptions, ResidentEtsCreatePreparationFailure,
+    ResidentEtsCreateRequest, ResidentEtsDeleteFailure, ResidentEtsDeleteReceipt,
+    ResidentEtsDirectorySnapshot, ResidentEtsDirectorySnapshotFailure, ResidentEtsHostTableInfo,
+    ResidentEtsInfoItem, ResidentEtsInfoSnapshot, ResidentEtsInfoStatistics, ResidentEtsInfoValue,
+    ResidentEtsOwnerExitBatch, ResidentEtsOwnerTransfer, ResidentEtsPreparedClear,
+    ResidentEtsPreparedCreate, ResidentEtsPublicHandle, ResidentEtsRawKeyCursor,
+    ResidentEtsRawKeyRejection, ResidentEtsRegistry, ResidentEtsTable, ResidentEtsTableLookup,
+    ResidentEtsTid, ResidentEtsTidClass, ResidentEtsTryHostSnapshotFailure,
 };
 
 pub use selected_store::{
