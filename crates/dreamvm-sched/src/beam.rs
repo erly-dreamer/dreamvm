@@ -858,7 +858,7 @@ pub enum RunResult {
 /// This has no allocator path at an activity edge. A refused front stays in
 /// place and stops the next BEAM dispatch until publication or target loss.
 pub(crate) struct PendingSelectedSystemProfiles {
-    entries: [Option<PendingSelectedSystemEvent>; 12],
+    entries: Box<[Option<PendingSelectedSystemEvent>; 12]>,
     len: usize,
     gc_retry_seat: Option<crate::run_loop::GcRetrySeat>,
     vm: std::sync::Weak<dreamvm_bif_erlang::vm_registries::VmRegistries>,
@@ -889,8 +889,19 @@ pub(crate) enum PendingSelectedSystemEvent {
 
 impl PendingSelectedSystemProfiles {
     pub(crate) fn new(vm: &Arc<dreamvm_bif_erlang::vm_registries::VmRegistries>) -> Self {
+        // Allocate the bounded seats during construction, without first
+        // placing the complete terminal-event array on the caller's stack.
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(12)
+            .expect("scheduler construction reserves its system event seats");
+        entries.resize_with(12, || None);
+        let entries = entries
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("system event seats retain their exact bound"));
         Self {
-            entries: std::array::from_fn(|_| None),
+            entries,
             len: 0,
             gc_retry_seat: None,
             vm: Arc::downgrade(vm),
