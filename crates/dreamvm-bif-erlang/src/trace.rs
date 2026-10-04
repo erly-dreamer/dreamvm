@@ -2178,6 +2178,43 @@ impl YieldingBifContinuation for SelectedMatchTraceContinuation {
     }
 }
 
+/// Parse a legacy trace request under the same rooted continuation as a
+/// session request. The permanent default session needs no magic-reference pin.
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "trace",
+    arity = 3,
+    cost = 4,
+    wants_process = true
+)]
+pub fn bif_erts_internal_trace_3_selected<'call>(
+    caller: &dreamvm_term::Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    _process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    let target = match args.with_term_ref(0, |term| term.with_pid(Clone::clone)) {
+        Ok(Ok(target)) => target,
+        Ok(Err(error)) => return selected_monitor_raise(call, selected_monitor_projection(error)),
+        Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
+    };
+    let enable = match args.with_term_ref(1, |term| term.as_atom()) {
+        Ok(Ok(Some(atom))) if atom.as_str() == "true" => Some(true),
+        Ok(Ok(Some(atom))) if atom.as_str() == "false" => Some(false),
+        Ok(Ok(_)) => None,
+        Ok(Err(error)) => return selected_monitor_raise(call, selected_monitor_projection(error)),
+        Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
+    };
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedTrace4Seed {
+        handle: None,
+        session_id: dreamvm_trace::registry::SESSION_DEFAULT,
+        caller: caller.clone(),
+        target,
+        enable,
+        flags_argument: 2,
+    }))
+}
+
 /// Selected private trace session producer. The flag list is parsed under a
 /// rooted, bounded continuation before scheduler-owned trace publication.
 

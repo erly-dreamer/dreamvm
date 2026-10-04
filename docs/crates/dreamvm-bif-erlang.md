@@ -2735,3 +2735,16 @@ Trace session readback distinguishes the legacy `default` marker from every
 numeric custom weak index, including zero. The ordered process snapshot and
 selected result builder preserve that distinction explicitly; the canonical
 session registry and its monotonic identity allocation remain unchanged.
+
+### Legacy module tracer admission
+
+The public `erlang:trace/3` module-tracer form runs the pinned Erlang wrapper
+before the selected `erts_internal:trace/3` producer. The wrapper attempts
+module loading and normalizes inherited error information. The internal
+producer shares the session trace parser and rooted continuation, using the
+permanent default session and the original flag-list argument. Explicit
+`erl_tracer` state is detached as its exact immutable owned graph before the
+target-owner request is submitted. Unregistered module options select the
+ordinary option error before How and target validation. Custom tracer NIF
+registration and callbacks still require their own selected capability join;
+this builtin admission does not establish that authority.

@@ -16392,6 +16392,32 @@ fn decode_selected_boolean(
     })
 }
 
+fn selected_trace_has_module_option(
+    context: &dreamvm_process::ProcessTermContext<'_>,
+    word: ExecutionWord,
+) -> bool {
+    with_selected_resident_term(context, word, |flags| {
+        let mut found = false;
+        flags
+            .visit_list(usize::MAX, |item| {
+                let RegionSetListItem::Element(item) = item else {
+                    return false;
+                };
+                found = item.tuple_arity().ok().flatten() == Some(3)
+                    && item
+                        .with_tuple_element(0, |tag| tag.atom_name_is("tracer"))
+                        .ok()
+                        .flatten()
+                        .and_then(Result::ok)
+                        .unwrap_or(false);
+                !found
+            })
+            .map_err(|_| ())?;
+        Ok(found)
+    })
+    .unwrap_or(false)
+}
+
 fn decode_selected_process_trace_flags(
     context: &dreamvm_process::ProcessTermContext<'_>,
     word: ExecutionWord,
@@ -56170,6 +56196,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         if module_name == "erlang" && func_name == "trace" && arity == 3 {
+            // Module tracers run the actual public wrapper's loading and error
+            // normalization before the rooted selected internal trace producer.
+            if self
+                .proc_ctx
+                .as_deref()
+                .and_then(|ctx| ctx.term_context)
+                .is_some_and(|terms| {
+                    selected_trace_has_module_option(terms, self.process.x_regs[2])
+                })
+            {
+                return None;
+            }
             return Some(self.try_intercept_selected_trace(site, dest_arity));
         }
 
