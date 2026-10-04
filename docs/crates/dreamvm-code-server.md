@@ -865,3 +865,17 @@ not retained across the process-code scan. Abort and completion preserve the
 optional exact purge token on permission refusal; admitted validation retains
 the original consuming terminal protocol. Busy callers retain scan and token
 state in their existing continuation until permission admission succeeds.
+
+Activation reservation and load-binary probes project resolved purge state
+without retiring physical old owners. Completed, lease-free old code is
+logically absent; an abandoned failed-on-load attempt projects its restored
+pending candidate and saved old lane. Physical reconciliation occurs only under
+mutation permission before publication validation or another guarded registry
+transition. This preserves readiness without allowing ungated NIF unlink or
+code-owner retirement. Pending hook acquisition can use the original staged
+token directly, retaining exact generation identity across the on-load hook.
+
+Admitted NIF-load begin also reconciles resolved purge owners before selecting
+its predecessor binding. Pending on-load callbacks therefore do not observe a
+logically removed old NIF or collide with its searchable resource types while
+physical retirement was deferred by a nongated preparation probe.

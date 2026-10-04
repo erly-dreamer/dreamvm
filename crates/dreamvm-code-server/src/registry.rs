@@ -1959,6 +1959,42 @@ pub struct ModuleEntry {
 }
 
 impl ModuleEntry {
+    fn has_restorable_failed_candidate(&self) -> bool {
+        self.saved_old_during_on_load_purge.is_some()
+            && matches!(self.callable_old.as_ref(),
+                Some(CallableOldGeneration::PurgePending { control, .. })
+                if control.current() == Some(CallablePurgeResolution::Aborted))
+    }
+
+    fn effective_pending_present(&self) -> bool {
+        self.pending.is_some() || self.has_restorable_failed_candidate()
+    }
+
+    fn effective_old(&self) -> (bool, Option<&CallableOldGeneration>) {
+        if self.has_restorable_failed_candidate() {
+            let saved = self
+                .saved_old_during_on_load_purge
+                .as_ref()
+                .expect("restorable candidate retains its saved lane");
+            (saved.module.is_some(), saved.callable.as_ref())
+        } else {
+            (self.old.is_some(), self.callable_old.as_ref())
+        }
+    }
+
+    fn effective_old_present(&self) -> bool {
+        let (present, callable) = self.effective_old();
+        present && callable.is_none_or(CallableOldGeneration::is_logically_resident)
+    }
+
+    fn effective_purge_blocks_activation(&self) -> bool {
+        self.effective_old().1.is_some_and(|old| match old {
+            CallableOldGeneration::Old(_) => false,
+            CallableOldGeneration::PurgePending { control, .. } => control.current().is_none(),
+            CallableOldGeneration::PurgeKilling { .. } => old.is_logically_resident(),
+        })
+    }
+
     fn new(name: Atom) -> Self {
         Self {
             name,
@@ -3365,11 +3401,28 @@ impl CodeServer {
         name: &Atom,
     ) -> Result<PendingOnLoadExecutionLease, PendingModuleError> {
         let token = self.pending_on_load_token(name)?;
+        self.acquire_pending_on_load_for_token(&token)
+    }
+
+    /// Acquire the pending hook from the caller's exact retained staged token.
+    /// A stale or foreign token cannot acquire a later same-named candidate.
+    #[doc(hidden)]
+    pub fn acquire_pending_on_load_for_token(
+        &self,
+        token: &StagedModuleToken,
+    ) -> Result<PendingOnLoadExecutionLease, PendingModuleError> {
+        self.acquire_pending_for_on_load(token)?;
+        let name = &token.module;
         let pending = self
             .modules
             .get(name)
             .and_then(|entry| entry.pending.as_ref())
             .expect("an on-load token was derived from this pending candidate");
+        if pending.on_load.is_none() {
+            return Err(PendingModuleError::NoOnLoad {
+                module: name.clone(),
+            });
+        }
         let on_load = pending
             .info
             .on_load
@@ -3744,6 +3797,9 @@ impl CodeServer {
     ) -> Result<PreparedGenerationPublication<'a>, GenerationCommitError> {
         self.require_mutation_permission(permission)?;
         let tokens = std::mem::take(tokens);
+        for token in &tokens {
+            self.reconcile_abandoned_hard_purge(&token.module);
+        }
         let mut names = HashSet::with_capacity(tokens.len());
         let mut modules = Vec::with_capacity(tokens.len());
         for token in &tokens {
@@ -4171,7 +4227,6 @@ impl CodeServer {
                 continue;
             }
             self.reconcile_module_activation(&info.name);
-            self.reconcile_abandoned_hard_purge(&info.name);
         }
 
         let generation_space_available = self.candidate_generation.can_issue(candidates.len());
@@ -4208,7 +4263,7 @@ impl CodeServer {
                         module: name.clone(),
                     });
                 }
-                if entry.pending.is_some() {
+                if entry.effective_pending_present() {
                     failures.push(StageModuleError::PendingCandidate {
                         module: name.clone(),
                     });
@@ -4236,15 +4291,8 @@ impl CodeServer {
                         module: name.clone(),
                     });
                 }
-                if entry
-                    .callable_old
-                    .as_ref()
-                    .is_some_and(|old| !matches!(old, CallableOldGeneration::Old(_)))
-                    || entry
-                        .callable_old
-                        .as_ref()
-                        .is_some_and(CallableOldGeneration::is_retiring)
-                    || entry.curr.is_some() && entry.old.is_some()
+                if entry.effective_purge_blocks_activation()
+                    || entry.curr.is_some() && entry.effective_old_present()
                 {
                     failures.push(StageModuleError::NotPurged {
                         module: name.clone(),
@@ -4846,6 +4894,7 @@ impl CodeServer {
     ) -> Result<LoadResult, GenerationCommitError> {
         self.require_mutation_permission(permission)?;
         let token = token.take().ok_or(GenerationCommitError::MissingToken)?;
+        self.reconcile_abandoned_hard_purge(&token.module);
         let timed = tracing::enabled!(
             target: "dreamvm_code_server::load",
             tracing::Level::TRACE
@@ -4958,7 +5007,7 @@ impl CodeServer {
                     .activation_reservation
                     .as_ref()
                     .is_none_or(|reservation| reservation.control.resolution().is_some())
-                    && entry.pending.is_none()
+                    && !entry.effective_pending_present()
                     && !entry
                         .callable_old
                         .as_ref()
@@ -4974,14 +5023,13 @@ impl CodeServer {
         if let Some(retry) = self.probe_module_activation_retry(name) {
             return LoadBinaryStageState::ActivationReserved(retry);
         }
-        self.reconcile_abandoned_hard_purge(name);
         let Some(entry) = self.modules.get(name) else {
             return LoadBinaryStageState::Ready;
         };
-        if entry.pending.is_some() {
+        if entry.effective_pending_present() {
             return LoadBinaryStageState::PendingCandidate;
         }
-        match entry.callable_old.as_ref() {
+        match entry.effective_old().1 {
             Some(CallableOldGeneration::PurgePending { control, .. })
                 if control.current().is_none() =>
             {
@@ -4998,8 +5046,12 @@ impl CodeServer {
                     control: Arc::clone(control),
                 })
             }
-            Some(old) if old.is_retiring() => LoadBinaryStageState::PurgeRetiring,
-            _ if entry.curr.is_some() && entry.old.is_some() => LoadBinaryStageState::OccupiedOld,
+            Some(old) if old.is_retiring() && old.has_live_leases() => {
+                LoadBinaryStageState::PurgeRetiring
+            }
+            _ if entry.curr.is_some() && entry.effective_old_present() => {
+                LoadBinaryStageState::OccupiedOld
+            }
             _ => LoadBinaryStageState::Ready,
         }
     }
@@ -5031,6 +5083,9 @@ impl CodeServer {
         use crate::nif_interception::{module_has_owned_native_surface, module_interception};
 
         let caller_module = caller.module().module_name();
+        // Permission admission permits physical retirement before selecting
+        // a predecessor NIF binding or opening new same-key resource types.
+        self.reconcile_abandoned_hard_purge(caller_module);
         if let Some(retry) = self.probe_module_activation_retry(caller_module) {
             return Ok(ModuleNifLoadResult::ActivationReserved(retry));
         }
@@ -5576,13 +5631,9 @@ impl CodeServer {
     /// lease drains, before the next applicable mutation clears the physical
     /// record.
     pub fn has_old_code(&self, name: &Atom) -> bool {
-        self.modules.get(name).is_some_and(|entry| {
-            entry.old.is_some()
-                && entry
-                    .callable_old
-                    .as_ref()
-                    .is_none_or(CallableOldGeneration::is_logically_resident)
-        })
+        self.modules
+            .get(name)
+            .is_some_and(ModuleEntry::effective_old_present)
     }
 
     /// Whether `name` is a sticky module.
