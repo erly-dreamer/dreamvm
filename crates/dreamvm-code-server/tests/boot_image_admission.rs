@@ -510,10 +510,10 @@ fn accepted_image_keeps_loaded_filename_and_reflection_bytes_on_raw_source() {
         server.commit_staged_module(token).unwrap(),
         LoadResult::Loaded
     );
-    assert_eq!(
-        server.source_path(&name),
-        Some(&LoadedFilename::Path(expected_filename))
-    );
+    let Some(LoadedFilename::Path(actual_filename)) = server.source_path(&name) else {
+        panic!("the accepted image preserves its raw filesystem source");
+    };
+    assert_eq!(actual_filename, &expected_filename);
 
     // `code:get_object_code/1` first tries the recorded path and then uses
     // this ordinary resolver for embedded virtual files. Image acceptance
