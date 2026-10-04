@@ -799,56 +799,18 @@ through `dreamvm-build`. This crate adds manifest ordering, runtime-profile
 closure, aggregate limits, producer execution, provenance, and generated
 executable composition around that packer.
 
-On the internal baseline x86_64 Linux AOT path, assembly also reads the
-canonical application ZIPs it just produced and emits one exact static object
-and canonical manifest per BEAM module into `.dreamvm/aot`. The persistent key
-records the pinned OTP release, carried runtime archives, generated CLI
-features, helper catalog, and exact BIF table used during lowering. Emission is
-transactional: every module must parse and lower, while modules with admitted
-native definitions must emit and validate before the generated artifact
-directory replaces the previous complete set. A module with no admitted
-definitions remains interpreter-only and does not fabricate an empty artifact.
-The provenance inventory consumes the native-code crate's manifest-derived
-static registration plan, so this crate does not infer catalog membership or
-linker symbols. A canonical link plan passes each exact object directly to the
-baseline linker and roots the native-code-owned catalog symbol plus every
-planned entry under section garbage collection. Generated Rust constructs the
-inert descriptors from the same projection, embeds each exact canonical
-manifest, and references every linked material symbol as an exact byte slice
-with its definition identity and dense ordinal. Executable startup classifies
-the manifest-v1 envelope and artifact-key-v2 product before decoding an
-exact-current claim. It validates artifact identity, exact catalog entry count
-and order, dense entry ordinals, and every linked material length and digest
-before submitting the immutable descriptor slice to the Cranelift adapter.
-Equal duplicate exact-current artifact plans fail assembly rather than being
-silently deduplicated. Startup compares every manifest key dimension with the
-generated executable's complete runtime tuple, replaces claimed helper and BIF
-fingerprints with the live inventories, and checks concrete runtime, code, and
-frame provider prefixes before catalog visibility. Scheduler-local hooks then
-admit a descriptor only when its raw BEAM digest is the module table's committed
-current generation. The bounded first binding path
-materializes and runs ordinary independent entries through the existing
-generation-reset dispatch table. BIF mismatches are typed candidate fallback
-and continue into the ordinary dynamic JIT policy. Staged or old source
-selection follows that same non-suppressing candidate path. Rejected entry or
-binding shapes remain typed bytecode fallback. These are internal build
-products; no public AOT capability is implemented or advertised.
+Ordinary assembly passes no application modules to the static artifact
+materializer. It emits an empty executable catalog and runs bundled bytecode
+through the selected interpreter. Generated startup carries runtime identity
+metadata but no linked application entry addresses or legacy native fallback.
 
-Generated-project certification also drives an admitted self-tail loop across
-a scheduler slot in the release executable. It requires retained native
-completion, the pinned C BEAM result, and the exact same reduction charge as
-the same committed fixture with a mismatched raw source identity. That second
-generation must not attempt retained text and remains eligible for ordinary
-dynamic hotness; the cold certification call executes exact bytecode.
-
-The generated release also certifies the native observability boundary with
-real fixtures and pinned C BEAM outputs. Initial `save_calls`, call-count
-profiling, and an OTP line-debugger session with an installed breakpoint all
-run retained candidates through typed bytecode with zero static native
-attempts and completions. An enabled-mode debugger oracle must start both
-engines with `+D`; an ordinary DREAM launch leaves debugger support disabled.
-These cases are representative authority proofs, not an exhaustive mode
-cross-product.
+The retained internal artifact encoder and its unit tests cover static object,
+manifest, provenance, and link-plan construction. Earlier generated-project
+certification exercised retained native entries, reduction charging, and
+observability fallback. That evidence describes the retired execution path;
+it does not establish native execution in the current generated product.
+A later native-entry authority cutover must supply its own production and
+pinned C BEAM evidence before generated execution can be enabled.
 
 Non-ejected builds use a self-cleaning workspace under
 `$XDG_CACHE_HOME/dreamvm/build` or `$HOME/.cache/dreamvm/build`; they never
@@ -971,12 +933,8 @@ The composition features are:
 - `embedded-otp` and `embedded-elixir`, which package runtime module trees;
 - `embedded-source`, which packages the unpublished DREAM and erly sources
   needed to generate portable assembly projects;
-- `term-heap-kernel-migration`, the temporary default composition label for
-  the selected process heap, execution words, and root inventory; generated
-  native entries remain disabled in this composition;
-- `unsafe-arena` and `unsafe-jit`, legacy forwarding labels which do not
-  enable their replaced collectors or generated execution in the selected
-  default composition;
+- `unsafe-jit`, the optional Cranelift JIT wiring in its owning crates;
+  it does not enable generated application native entries;
 - `test-observability`, which forwards maintainer-only scheduler, process,
   collection, running-process root composition, map-update and explicit
   code-service counters plus
@@ -991,10 +949,9 @@ features remain isolated in their owning crates under the repository's feature
 gate and evidence rules.
 
 The CLI names the facade with `default-features = false` and requests its
-selected runtime composition explicitly. The ordinary executable therefore
-uses one process heap and root authority and does not execute the retired
-owning-term native product. Removing the remaining migration labels is a
-maintainer closeout task; those labels do not describe application profiles.
+ordinary selected runtime composition. The executable uses one process heap
+and root authority and does not execute the retired owning-term native
+product. No migration or arena feature selects an alternate runtime.
 
 Application-specific builds should select a runtime profile through
 `dream.build.toml` rather than manually reconstructing the generated Cargo
@@ -1009,10 +966,9 @@ Tests are grouped by the boundary they protect:
 - CLI integration tests cover help, output streams, exit status, compatibility
   entry behavior, generated native projects, builds, real `.beam` execution,
   and real OTP-text crashdump-to-JSON rendering;
-- generated-project AOT tests release-link committed fixtures, prove retained
-  current-generation entries complete natively with pinned C BEAM results,
-  compare scheduler-scale retained reduction charging with exact-source typed
-  fallback, and certify representative observability authorities remain typed;
+- artifact construction tests cover the retained internal static encoder;
+  generated application execution uses the selected interpreter, while prior
+  retained native execution evidence belongs to the retired path;
 - differential tests compare language tools and runtime behavior with the
   pinned OTP and Elixir versions. The modern socket TCP differential also
   observes that an accepted child inherits the listener's OTP receive-buffer

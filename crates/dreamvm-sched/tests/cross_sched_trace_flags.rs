@@ -25,19 +25,18 @@
 //! # The fix these tests pin
 //!
 //! Trace flags live on the target's PCB, which only its owner may write, so the
-//! caller cannot apply them itself the way the liveness fix could just read a
-//! shared set. On a local miss for a process that is alive elsewhere, the BIF
-//! now routes `CrossSchedSignal::SetTraceFlags` to the owner and counts the
-//! match. The count stays synchronous while the write lands on the owner, which
-//! is what OTP does: a trace change aimed at another process is delivered as a
-//! signal and the matched count returns without waiting for it.
+//! caller routes a typed selected trace-change request to the target owner.
+//! The owner publishes the session association and aggregate PCB flags under
+//! the same registry transaction, then acknowledges after retiring its lease
+//! and guards. The retained caller returns the matched count from that
+//! acknowledgement without replaying publication.
 //!
 //! # Why these tests are deterministic
 //!
 //! `n_scheds` builds real `Scheduler`s over an explicit per-pid home placement
 //! via `SchedulerSet::build_with_home_of`, so "P is owned by scheduler
 //! 1" is a fact of the fixture rather than a race. The N=1 case is covered too:
-//! there the resident write already succeeds and no signal is ever enqueued.
+//! it uses the same target-owner request and acknowledgement protocol.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
