@@ -507,7 +507,7 @@ fn accepted_image_keeps_loaded_filename_and_reflection_bytes_on_raw_source() {
         )
         .unwrap();
     assert_eq!(
-        server.commit_staged_module(token).unwrap(),
+        support::commit_fixture_module(&mut server, token).unwrap(),
         LoadResult::Loaded
     );
     let Some(LoadedFilename::Path(actual_filename)) = server.source_path(&name) else {
@@ -540,7 +540,7 @@ fn accepted_image_uses_the_normal_reload_delete_and_purge_generations() {
         )
         .unwrap();
     assert_eq!(
-        server.commit_staged_module(token).unwrap(),
+        support::commit_fixture_module(&mut server, token).unwrap(),
         LoadResult::Loaded
     );
     let resolved = path.resolve_module(&name).unwrap().unwrap();

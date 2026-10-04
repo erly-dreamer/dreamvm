@@ -99,10 +99,7 @@ fn activate_and_commit(
         .server
         .stage_activated(prepared)
         .expect("exact prepared candidate stages");
-    harness
-        .server
-        .commit_staged_module(token)
-        .expect("staged candidate commits")
+    commit_fixture_module(&mut harness.server, token).expect("staged candidate commits")
 }
 
 fn activate_portable_and_commit(
@@ -122,10 +119,7 @@ fn activate_portable_and_commit(
         .server
         .stage_activated(claim.into_prepared().expect("candidate is prepared"))
         .expect("candidate stages");
-    harness
-        .server
-        .commit_staged_module(token)
-        .expect("candidate commits");
+    commit_fixture_module(&mut harness.server, token).expect("candidate commits");
     harness
         .server
         .acquire_current_for_dispatch(&name)
@@ -315,9 +309,7 @@ fn malformed_portable_metadata_is_silent_and_retires_its_owner() {
         )
         .expect("the exact activated candidate stages");
     assert_eq!(
-        harness
-            .server
-            .commit_staged_module(token)
+        commit_fixture_module(&mut harness.server, token)
             .expect("missing optional version metadata does not reject publication"),
         LoadResult::Loaded,
     );
@@ -459,9 +451,7 @@ async fn single_claim_is_invisible_exclusive_burned_and_terminally_wakeable() {
         ModuleActivationResolution::Completed,
     );
     assert_eq!(
-        harness
-            .server
-            .commit_staged_module(current_token)
+        commit_fixture_module(&mut harness.server, current_token)
             .expect("the current candidate commits"),
         LoadResult::Loaded,
     );
@@ -668,7 +658,7 @@ fn one_portable_module_gets_distinct_vm_and_generation_owners() {
         .stage_activated(first_claim.into_prepared().unwrap())
         .expect("the first generation stages");
     assert_eq!(
-        first_vm.server.commit_staged_module(first_token).unwrap(),
+        commit_fixture_module(&mut first_vm.server, first_token).unwrap(),
         LoadResult::Loaded,
     );
     let first = first_vm
@@ -688,7 +678,7 @@ fn one_portable_module_gets_distinct_vm_and_generation_owners() {
         .stage_activated(second_claim.into_prepared().unwrap())
         .expect("the second generation stages");
     assert_eq!(
-        first_vm.server.commit_staged_module(second_token).unwrap(),
+        commit_fixture_module(&mut first_vm.server, second_token).unwrap(),
         LoadResult::Upgraded,
     );
     let second = first_vm
@@ -708,10 +698,7 @@ fn one_portable_module_gets_distinct_vm_and_generation_owners() {
         .stage_activated(foreign_claim.into_prepared().unwrap())
         .expect("the other VM generation stages");
     assert_eq!(
-        second_vm
-            .server
-            .commit_staged_module(foreign_token)
-            .unwrap(),
+        commit_fixture_module(&mut second_vm.server, foreign_token).unwrap(),
         LoadResult::Loaded,
     );
     let foreign = second_vm
@@ -1161,7 +1148,7 @@ fn boot_loaded_claim_cancels_and_commits_only_its_retained_prefix() {
             .prepare_boot_loaded_notification(&token, &position)
             .unwrap()
             .unwrap();
-        harness.server.commit_staged_module(token).unwrap();
+        commit_fixture_module(&mut harness.server, token).unwrap();
         harness
             .server
             .commit_boot_loaded_notification(notice)
@@ -1247,4 +1234,26 @@ fn begin_fixture_nif_load(
     server
         .begin_module_nif_load(&mut Some(permission), module)
         .expect("exact fixture mutation permission admits NIF load")
+}
+
+fn commit_fixture_module(
+    server: &mut crate::CodeServer,
+    token: crate::StagedModuleToken,
+) -> Result<crate::LoadResult, crate::PendingModuleError> {
+    let permission = match server.try_code_permission(crate::CodePermissionPurpose::Mutation) {
+        crate::CodePermissionAdmission::Acquired(permission) => permission,
+        crate::CodePermissionAdmission::Busy(_) => {
+            panic!("isolated fixture mutation is uncontended")
+        }
+        crate::CodePermissionAdmission::Closed => panic!("fixture code server remains open"),
+    };
+    let result = server.commit_staged_module(&permission, &mut Some(token));
+    permission
+        .release()
+        .unwrap_or_else(|_| panic!("fixture code permission cleanup must not panic"));
+    match result {
+        Ok(result) => Ok(result),
+        Err(crate::GenerationCommitError::Pending(error)) => Err(error),
+        Err(error) => panic!("exact fixture publication permission failed: {error}"),
+    }
 }

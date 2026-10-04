@@ -185,7 +185,10 @@ fn raw_source_identity_stays_with_pending_current_and_old_executable_generations
         first_identity
     );
 
-    assert_eq!(server.commit_staged_module(token), Ok(LoadResult::Upgraded));
+    assert_eq!(
+        support::commit_fixture_module(&mut server, token),
+        Ok(LoadResult::Upgraded)
+    );
     let entry = server
         .entry(&name)
         .expect("committed generations remain paired");

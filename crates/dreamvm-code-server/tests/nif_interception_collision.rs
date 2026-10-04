@@ -117,10 +117,7 @@ fn intercepted_module_load_records_collision_and_detects_drift() {
     );
 
     let token = activate_and_stage(&mut harness, dm, repr);
-    harness
-        .server
-        .commit_staged_module(token)
-        .expect("intercepted candidate commits");
+    commit_fixture_module(&mut harness.server, token).expect("intercepted candidate commits");
     assert!(
         harness.server.observed_nif_interceptions().contains("zstd"),
         "the interception must be recorded once the module commits"
@@ -142,12 +139,34 @@ fn non_intercepted_module_load_records_no_collision() {
     );
 
     let token = activate_and_stage(&mut harness, dm, repr);
-    harness
-        .server
-        .commit_staged_module(token)
-        .expect("non-intercepted candidate commits");
+    commit_fixture_module(&mut harness.server, token).expect("non-intercepted candidate commits");
     assert!(
         harness.server.observed_nif_interceptions().is_empty(),
         "a non-intercepted module must not be recorded"
     );
+}
+
+fn commit_fixture_module(
+    server: &mut dreamvm_code_server::CodeServer,
+    token: dreamvm_code_server::StagedModuleToken,
+) -> Result<dreamvm_code_server::LoadResult, dreamvm_code_server::PendingModuleError> {
+    let permission =
+        match server.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation) {
+            dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
+            dreamvm_code_server::CodePermissionAdmission::Busy(_) => {
+                panic!("isolated fixture mutation is uncontended")
+            }
+            dreamvm_code_server::CodePermissionAdmission::Closed => {
+                panic!("fixture code server remains open")
+            }
+        };
+    let result = server.commit_staged_module(&permission, &mut Some(token));
+    permission
+        .release()
+        .unwrap_or_else(|_| panic!("fixture code permission cleanup must not panic"));
+    match result {
+        Ok(result) => Ok(result),
+        Err(dreamvm_code_server::GenerationCommitError::Pending(error)) => Err(error),
+        Err(error) => panic!("exact fixture publication permission failed: {error}"),
+    }
 }

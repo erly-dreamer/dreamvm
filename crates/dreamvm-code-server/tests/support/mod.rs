@@ -136,11 +136,55 @@ pub fn publish_module(
     info: LoadedModuleInfo,
 ) -> LoadResult {
     let token = stage_module(server, module, info, None).expect("test module stages");
-    server
-        .commit_staged_module(token)
-        .expect("test module publishes")
+    commit_fixture_module(server, token).expect("test module publishes")
 }
 
 pub fn current_module<'a>(server: &'a CodeServer, name: &Atom) -> &'a ActivatedExecutionModule {
     server.current_module(name).expect("test module is current")
+}
+
+pub fn commit_fixture_module(
+    server: &mut dreamvm_code_server::CodeServer,
+    token: dreamvm_code_server::StagedModuleToken,
+) -> Result<dreamvm_code_server::LoadResult, dreamvm_code_server::PendingModuleError> {
+    let permission =
+        match server.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation) {
+            dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
+            dreamvm_code_server::CodePermissionAdmission::Busy(_) => {
+                panic!("isolated fixture mutation is uncontended")
+            }
+            dreamvm_code_server::CodePermissionAdmission::Closed => {
+                panic!("fixture code server remains open")
+            }
+        };
+    let result = server.commit_staged_module(&permission, &mut Some(token));
+    permission
+        .release()
+        .unwrap_or_else(|_| panic!("fixture code permission cleanup must not panic"));
+    match result {
+        Ok(result) => Ok(result),
+        Err(dreamvm_code_server::GenerationCommitError::Pending(error)) => Err(error),
+        Err(error) => panic!("exact fixture publication permission failed: {error}"),
+    }
+}
+
+pub fn rollback_fixture_module(
+    server: &mut CodeServer,
+    name: &Atom,
+) -> dreamvm_code_server::RollbackResult {
+    let permission =
+        match server.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation) {
+            dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
+            dreamvm_code_server::CodePermissionAdmission::Busy(_) => {
+                panic!("isolated fixture rollback is uncontended")
+            }
+            dreamvm_code_server::CodePermissionAdmission::Closed => {
+                panic!("fixture code server remains open")
+            }
+        };
+    let result = server.rollback_to_old(&permission, name);
+    permission
+        .release()
+        .unwrap_or_else(|_| panic!("fixture rollback permission cleanup must not panic"));
+    result.expect("exact mutation permission admits rollback")
 }

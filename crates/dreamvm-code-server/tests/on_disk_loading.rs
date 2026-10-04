@@ -45,8 +45,7 @@ fn resolve_prepare_publish(
             Some(LoadedFilename::Path(resolved.filename)),
         )
         .map_err(|error| error.to_string())?;
-    server
-        .commit_staged_module(token)
+    support::commit_fixture_module(server, token)
         .map(Some)
         .map_err(|error| error.to_string())
 }

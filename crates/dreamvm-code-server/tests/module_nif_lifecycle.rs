@@ -212,7 +212,7 @@ fn pending_binding_commits_and_aborts_with_its_exact_generation() {
     let retry_owner = pending_owner(&server, &retry_token);
     load_successfully(&mut server, &retry_owner);
     assert_eq!(
-        server.commit_staged_module(retry_token),
+        support::commit_fixture_module(&mut server, retry_token),
         Ok(LoadResult::Loaded)
     );
     assert_eq!(server.module_nif_interception_ready(&name), Some(true));
@@ -269,14 +269,17 @@ fn loaded_predecessor_rejects_candidate_upgrade_without_mutation() {
         .expect("second candidate stages");
     let handled_owner = pending_owner(&server, &handled_token);
     assert_eq!(
-        server.commit_staged_module(handled_token),
+        support::commit_fixture_module(&mut server, handled_token),
         Ok(LoadResult::Upgraded)
     );
     assert_eq!(
         begin_fixture_nif_load(&mut server, &handled_owner),
         ModuleNifLoadResult::Upgrade
     );
-    assert_eq!(server.rollback_to_old(&name), RollbackResult::RolledBack);
+    assert_eq!(
+        support::rollback_fixture_module(&mut server, &name),
+        RollbackResult::RolledBack
+    );
     assert_eq!(
         begin_fixture_nif_load(&mut server, current_owner.module()),
         ModuleNifLoadResult::Reload
@@ -336,8 +339,7 @@ fn delete_and_purge_move_and_drop_the_generation_binding() {
         .expect("purge frees the predecessor");
     let after_purge_owner = pending_owner(&server, &token);
     load_successfully(&mut server, &after_purge_owner);
-    server
-        .commit_staged_module(token)
+    support::commit_fixture_module(&mut server, token)
         .expect("loaded post-purge candidate commits");
     assert_eq!(
         begin_fixture_nif_load(&mut server, &after_purge_owner),
@@ -368,7 +370,10 @@ fn explicit_rollback_unlinks_the_discarded_resource_generation() {
         .unwrap();
     assert!(discarded_resources.is_resource_type_searchable("registered-only"));
 
-    assert_eq!(server.rollback_to_old(&name), RollbackResult::RolledBack);
+    assert_eq!(
+        support::rollback_fixture_module(&mut server, &name),
+        RollbackResult::RolledBack
+    );
     assert!(std::ptr::eq(
         support::current_module(&server, &name),
         previous_owner.module()
@@ -541,7 +546,7 @@ fn resource_only_and_callback_only_declarations_begin_without_owned_bifs() {
         .expect("purge frees the current slot");
     let after_purge_owner = pending_owner(&server, &after_purge_token);
     load_registered_resources(&mut server, &after_purge_owner);
-    server.commit_staged_module(after_purge_token).unwrap();
+    support::commit_fixture_module(&mut server, after_purge_token).unwrap();
     let replacement = server
         .module_nif_resources(&after_purge_owner)
         .unwrap()
@@ -585,7 +590,7 @@ fn aborted_resource_registration_does_not_leak_a_searchable_type() {
         .expect("aborted registration leaves no module candidate");
     let retry_owner = pending_owner(&server, &retry_token);
     load_registered_resources(&mut server, &retry_owner);
-    server.commit_staged_module(retry_token).unwrap();
+    support::commit_fixture_module(&mut server, retry_token).unwrap();
     assert_eq!(server.module_nif_resource_count(&retry_owner), Some(1));
     assert!(
         server
