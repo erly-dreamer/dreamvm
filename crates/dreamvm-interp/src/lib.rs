@@ -41985,6 +41985,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if holder.continuation.is_some() || holder.trace_change.is_some() {
             return Err(Failure::InvalidRoot);
         }
+        // The target owns an independent reference to this same code transaction.
+        // It remains valid if the caller retires before target publication.
+        let admission = holder.trace_admission.clone();
         let returned = self.retain_resident_yielding_nil_root()?;
         let unchanged = if built.1.is_some() {
             match self.retain_resident_yielding_nil_root() {
@@ -42020,8 +42023,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             target,
             returned,
             unchanged,
-            continuation: dreamvm_process::SelectedTraceChangeContinuation::new(
-                target_pid, request, session,
+            continuation: dreamvm_process::SelectedTraceChangeContinuation::new_with_admission(
+                target_pid, request, session, admission,
             ),
         });
         Ok(())
