@@ -277,7 +277,7 @@ fn eval_raise_preserves_class_reason_and_stacktrace_on_stack() {
                 "exit/1 must preserve the exact pinned OTP authored frame"
             );
         }
-        other => panic!("expected {{raise, exit, byebye, []}}, got {other:?}"),
+        other => panic!("expected {{raise, exit, byebye, Stack}}, got {other:?}"),
     }
 
     let _ = std::fs::remove_dir_all(&dir);

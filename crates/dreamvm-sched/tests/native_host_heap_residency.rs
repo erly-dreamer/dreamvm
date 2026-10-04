@@ -1,101 +1,100 @@
-//! A native process's BEAM-side heap must not grow with message traffic.
+//! Native Rust host traffic stays outside BEAM process heap residency.
 //!
-//! # The leak this pins closed
-//!
-//! DREAM's only garbage-collection point is the interpreter's slot boundary in
-//! `Scheduler::run_one`. A native process runs no bytecode, so it never reaches
-//! it: `drive_rust_hosts` flushes the mailbox through `RustProcess::handle_message`
-//! and never sweeps anything.
-//!
-//! That was survivable only if nothing accumulated on a native process's heap --
-//! and something did. Under the default `on_heap` message-queue residency,
-//! `Process::copy_message_home` copies EVERY inbound message into the receiver's
-//! young region. The native host then consumed the message and dropped it, and
-//! the cells stayed. Forever. The heap of every native pid on the node grew
-//! strictly linearly with the traffic through it, and the worst victims were the
-//! long-lived system hosts (net_kernel, file_server, io_server, code_server,
-//! global, erpc), which are exactly the pids a busy node routes the most
-//! messages through.
-//!
-//! The fix is OTP's own answer, forced at the single mint point for native
-//! processes (`spawn_rust_process`): `message_queue_data = off_heap`
-//! (`erlang.erl:8176` -- "*All* messages in the message queue will be stored
-//! outside the process heap ... *no* messages in the message queue will be part
-//! of a garbage collection of the process"). A native process has no heap worth
-//! collecting, so its messages must not land there. It also makes the term the
-//! host hands to its tokio drive task heap-independent, which that cross-thread
-//! hand-off always needed.
+//! Compound semantic messages pass through selected owner ingress and the
+//! actual owned callback. A Rust host runs no bytecode collection boundary;
+//! consumed messages must leave its resident heap empty and unchanged. Native
+//! admission also forces off-heap mailbox residency regardless of SpawnOpts.
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_process::SpawnOpts;
 use dreamvm_rust_process::RustProcess;
 use dreamvm_sched::{RootRustHostConfig, Scheduler};
-use dreamvm_term::Term;
+use dreamvm_term::OwnedTerm;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
-/// A native process that consumes every message and keeps nothing -- the shape
-/// of every host in `dreamvm-host-runtime` (they forward the term onward and
-/// hold no BEAM state).
-struct Sink;
+/// Consume the actual owned callback message and retain only a scalar count.
+struct Sink(Arc<AtomicUsize>);
 
 impl RustProcess for Sink {
-    fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+    fn handle_message_owned(&mut self, _msg: OwnedTerm) -> Vec<OwnedTerm> {
+        self.0.fetch_add(1, Ordering::Relaxed);
         Vec::new()
     }
 }
 
-/// A message with real structure: a 40-cell list. An immediate (a small int)
-/// would allocate nothing and hide the leak.
-fn structured_message(n: i64) -> Term {
-    (0..40).fold(Term::nil(), |acc, i| Term::cons(Term::from(n + i), acc))
+/// A compound semantic input, so an immediate-only fixture cannot hide a leak.
+fn structured_message(n: i64) -> Vec<i64> {
+    (0..40).map(|i| n + i).collect()
 }
 
-/// Ten rounds of 500 structured messages, each round fully consumed. The heap
-/// must be flat, not linear.
-///
-/// Before the `off_heap` residency this read 20_000 cells after round 0 and
-/// 200_000 after round 9 -- 40 cells per message, retained for the life of the
-/// process, with an empty mailbox to show for it.
 #[test]
 fn a_native_hosts_heap_does_not_grow_with_message_traffic() {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let consumed = Arc::new(AtomicUsize::new(0));
     let pid = sched
         .admit_root_rust_host(
-            Sink,
+            Sink(Arc::clone(&consumed)),
             RootRustHostConfig::new(SpawnOpts::default(), "gen_server"),
         )
         .expect("test process capacity");
-
-    let mut heap_per_round = Vec::new();
-    for _round in 0..10 {
-        for i in 0..500i64 {
-            sched.test_with_resident_ops(|residents| {
-                residents.send(&pid, structured_message(i));
-            });
-        }
-        sched.run_one();
-        let (message_len, heap_cells) = sched
-            .test_with_resident(&pid, |process| {
-                (
-                    process.inbox.message_len(),
-                    process.heap.young_len() + process.heap.old_len(),
-                )
-            })
-            .expect("the native host is alive");
-        assert_eq!(
-            message_len, 0,
-            "the drive pass must consume the whole mailbox"
-        );
-        heap_per_round.push(heap_cells);
-    }
-
-    assert!(
-        heap_per_round.iter().all(|&cells| cells == 0),
-        "a native process's messages are off-heap, so its heap stays empty no \
-         matter how much traffic it consumes; got per-round cell counts {heap_per_round:?} \
-         (a rising series is the un-collectable message-copy leak: nothing in the \
-         scheduler ever GCs a native pid)"
+    let initial = sched
+        .test_selected_process_heap_observation(&pid)
+        .expect("the native resident has its canonical heap observation");
+    assert_eq!(
+        initial.live_words, 0,
+        "native admission starts with no live heap cells"
     );
+
+    for round in 0..10 {
+        for i in 0..500_i64 {
+            sched
+                .host_op_sender()
+                .send_selected_host_source(
+                    pid.clone(),
+                    dreamvm_node_substrate::SendDest::LocalPid(pid.clone()),
+                    dreamvm_node_substrate::SelectedHostSendSource::from_typed(structured_message(
+                        i,
+                    )),
+                )
+                .unwrap_or_else(|_| panic!("live host admits exact structured source"));
+        }
+        let expected = (round + 1) * 500;
+        // Selected ingress retains preparation, publication and callback phases;
+        // a single legacy mailbox flush pass is not their completion boundary.
+        for _ in 0..10_000 {
+            if matches!(sched.run_one(), dreamvm_sched::RunResult::Drained) {
+                sched.park_for_io_public(1);
+            }
+            if consumed.load(Ordering::Relaxed) == expected {
+                break;
+            }
+        }
+        assert_eq!(
+            consumed.load(Ordering::Relaxed),
+            expected,
+            "each round must consume every structured message exactly once"
+        );
+        assert_eq!(
+            sched.test_with_resident(&pid, |process| process.inbox.message_len()),
+            Some(0),
+            "the complete drive must consume the whole mailbox"
+        );
+        let heap = sched
+            .test_selected_process_heap_observation(&pid)
+            .expect("the native host remains resident");
+        assert_eq!(
+            heap.live_words, 0,
+            "native message traffic must retain no heap cells"
+        );
+        assert_eq!(
+            heap.total_heap_size, initial.total_heap_size,
+            "native message traffic must not grow its heap backing"
+        );
+    }
 }
 
 /// The residency is forced at the mint point, not left to the caller's
@@ -106,7 +105,7 @@ fn spawn_rust_process_forces_off_heap_message_residency() {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     let pid = sched
         .admit_root_rust_host(
-            Sink,
+            Sink(Arc::new(AtomicUsize::new(0))),
             RootRustHostConfig::new(SpawnOpts::default(), "gen_server"),
         )
         .expect("test process capacity");
