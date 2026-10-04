@@ -2919,6 +2919,28 @@ pub(crate) struct PreparedRunningProcessBifContainment {
     terminal: PreparedResidentTerminal,
 }
 
+// Event loans return their original owner on refusal so retirement occurs
+// after the exact resident lease, without allocating on the failure path.
+#[cfg(feature = "beam")]
+type SelectedTraceEventLoanRejection = (
+    ResidentSeatError,
+    Option<crate::selected_tracer_event::SelectedTracerEvent>,
+);
+#[cfg(feature = "beam")]
+type SelectedTraceEventLoan = Result<
+    Option<crate::selected_tracer_event::SelectedTracerEvent>,
+    SelectedTraceEventLoanRejection,
+>;
+#[cfg(feature = "beam")]
+type IndexedSelectedTraceEventLoan = Result<
+    Option<(
+        usize,
+        bool,
+        crate::selected_tracer_event::SelectedTracerEvent,
+    )>,
+    SelectedTraceEventLoanRejection,
+>;
+
 /// Physical indirection for one exact send containment receipt, never a queue.
 #[cfg(feature = "beam")]
 pub(crate) struct PreparedSelectedSendAdmission {
@@ -2928,6 +2950,10 @@ pub(crate) struct PreparedSelectedSendAdmission {
 
 #[cfg(feature = "beam")]
 impl PreparedSelectedSendAdmission {
+    #[allow(
+        clippy::result_large_err,
+        reason = "failed fallible receipt admission returns the original containment without another allocation"
+    )]
     fn try_new(
         containment: PreparedRunningProcessBifContainment,
     ) -> Result<Self, PreparedRunningProcessBifContainment> {
@@ -14121,17 +14147,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 );
             }
         };
-        if let SelectedTraceDestination::Module { module, state } = &tracer {
-            if module.as_str() != "erl_tracer" {
-                return RunningResidentExceptionFromSettlement::Retry(
-                    PendingResidentExceptionFromEvent::CustomRecipe {
-                        module: module.clone(),
-                        state: state.clone(),
-                        parts: recipe.into_selected_port_parts(),
-                        flags,
-                    },
-                );
-            }
+        if let SelectedTraceDestination::Module { module, state } = &tracer
+            && module.as_str() != "erl_tracer"
+        {
+            return RunningResidentExceptionFromSettlement::Retry(
+                PendingResidentExceptionFromEvent::CustomRecipe {
+                    module: module.clone(),
+                    state: state.clone(),
+                    parts: recipe.into_selected_port_parts(),
+                    flags,
+                },
+            );
         }
         let tracer = match selected_builtin_tracer_destination(&tracer, tracee, Some(port_table)) {
             Ok(Some(tracer)) => tracer,
@@ -21040,26 +21066,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         | PendingResidentOrdinarySendTrace::ModuleEvent(_)
                 )
             });
-            if arguments_ready {
-                if let Err(incident) = Self::commit_selected_send_prefix_before_callback(
+            if arguments_ready
+                && let Err(incident) = Self::commit_selected_send_prefix_before_callback(
                     context,
                     port_table.as_deref_mut(),
                     &mut ordinary,
-                ) {
-                    let pending = PendingResidentSend::Prepared {
-                        admission,
-                        completion,
-                        ordinary,
-                        seq_trace,
-                        payload,
-                    };
-                    return RustHostResidentSendSettlement::FatalRetiring {
-                        retirement_incident: false,
-                        pending,
-                        failure: Failure::Publication,
-                        incident: Some(incident),
-                    };
-                }
+                )
+            {
+                let pending = PendingResidentSend::Prepared {
+                    admission,
+                    completion,
+                    ordinary,
+                    seq_trace,
+                    payload,
+                };
+                return RustHostResidentSendSettlement::FatalRetiring {
+                    retirement_incident: false,
+                    pending,
+                    failure: Failure::Publication,
+                    incident: Some(incident),
+                };
             }
             return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared {
                 admission,
@@ -22939,7 +22965,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .context
                     .state
                     .cancel_pending_owned_dist_gen_call(&observer, server, reply_ref);
-                let incident = match cancelled {
+                match cancelled {
                     Some(send) => retire_selected_send_values((send, demonitor.take())),
                     None => {
                         if let Some(demonitor) = demonitor.take() {
@@ -22947,8 +22973,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                         None
                     }
-                };
-                incident
+                }
             }
         }
     }
@@ -54866,10 +54891,10 @@ impl ProcessKernel {
         if restored.is_err() {
             let mut first = Some(Box::new("send retirement origin restoration failed")
                 as crate::host_attachment::HostPanic);
-            if let Some(crate::task::PendingResidentMaterialization::Send(pending)) = pending {
-                if let Some(incident) = pending.retire_with_incident() {
-                    retain_first_panic(Err(incident), &mut first);
-                }
+            if let Some(crate::task::PendingResidentMaterialization::Send(pending)) = pending
+                && let Some(incident) = pending.retire_with_incident()
+            {
+                retain_first_panic(Err(incident), &mut first);
             }
             return Err(first.expect("the origin failure is retained"));
         }
@@ -54949,21 +54974,15 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original event for contained retirement outside the resident lease without allocating"
+    )]
     pub(crate) fn take_selected_send_trace_event(
         &mut self,
         pid: &DreamPid,
         scheduler_id: u32,
-    ) -> Result<
-        Option<(
-            usize,
-            bool,
-            crate::selected_tracer_event::SelectedTracerEvent,
-        )>,
-        (
-            ResidentSeatError,
-            Option<crate::selected_tracer_event::SelectedTracerEvent>,
-        ),
-    > {
+    ) -> IndexedSelectedTraceEventLoan {
         self.residents
             .claim_current_thread()
             .map_err(|error| (error, None))?;
@@ -55010,18 +55029,16 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original event for contained retirement outside the resident lease without allocating"
+    )]
     pub(crate) fn restore_selected_send_trace_event(
         &mut self,
         pid: &DreamPid,
         event: crate::selected_tracer_event::SelectedTracerEvent,
         disposition: crate::task::SelectedSendTraceEventDisposition,
-    ) -> Result<
-        Option<crate::selected_tracer_event::SelectedTracerEvent>,
-        (
-            ResidentSeatError,
-            Option<crate::selected_tracer_event::SelectedTracerEvent>,
-        ),
-    > {
+    ) -> SelectedTraceEventLoan {
         let crate::task::SelectedSendTraceEventDisposition {
             index,
             callback,
@@ -55075,21 +55092,15 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original event for contained retirement outside the resident lease without allocating"
+    )]
     pub(crate) fn take_selected_name_trace_event(
         &mut self,
         pid: &DreamPid,
         scheduler_id: u32,
-    ) -> Result<
-        Option<(
-            usize,
-            bool,
-            crate::selected_tracer_event::SelectedTracerEvent,
-        )>,
-        (
-            ResidentSeatError,
-            Option<crate::selected_tracer_event::SelectedTracerEvent>,
-        ),
-    > {
+    ) -> IndexedSelectedTraceEventLoan {
         self.residents
             .claim_current_thread()
             .map_err(|error| (error, None))?;
@@ -55156,6 +55167,10 @@ impl ProcessKernel {
         clippy::too_many_arguments,
         reason = "the exact indexed event loan preserves its phase, completion and work debit"
     )]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original event for contained retirement outside the resident lease without allocating"
+    )]
     pub(crate) fn restore_selected_name_trace_event(
         &mut self,
         pid: &DreamPid,
@@ -55164,13 +55179,7 @@ impl ProcessKernel {
         callback: bool,
         complete: bool,
         work: usize,
-    ) -> Result<
-        Option<crate::selected_tracer_event::SelectedTracerEvent>,
-        (
-            ResidentSeatError,
-            Option<crate::selected_tracer_event::SelectedTracerEvent>,
-        ),
-    > {
+    ) -> SelectedTraceEventLoan {
         let metrics = self
             .vm_registries
             .as_ref()
@@ -55300,17 +55309,15 @@ impl ProcessKernel {
     /// Extract one event while preserving the exact resident queue membership.
     /// The returned event is advanced only after this scoped lease is restored.
     #[cfg(feature = "beam")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original event for contained retirement outside the resident lease without allocating"
+    )]
     pub(crate) fn take_selected_call_trace_event(
         &mut self,
         pid: &DreamPid,
         scheduler_id: u32,
-    ) -> Result<
-        Option<crate::selected_tracer_event::SelectedTracerEvent>,
-        (
-            ResidentSeatError,
-            Option<crate::selected_tracer_event::SelectedTracerEvent>,
-        ),
-    > {
+    ) -> SelectedTraceEventLoan {
         self.residents
             .claim_current_thread()
             .map_err(|error| (error, None))?;
@@ -55344,19 +55351,17 @@ impl ProcessKernel {
 
     /// Restore the exact event or return its retirement owner after the lease.
     #[cfg(feature = "beam")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original event for contained retirement outside the resident lease without allocating"
+    )]
     pub(crate) fn restore_selected_call_trace_event(
         &mut self,
         pid: &DreamPid,
         event: crate::selected_tracer_event::SelectedTracerEvent,
         complete: bool,
         work: usize,
-    ) -> Result<
-        Option<crate::selected_tracer_event::SelectedTracerEvent>,
-        (
-            ResidentSeatError,
-            Option<crate::selected_tracer_event::SelectedTracerEvent>,
-        ),
-    > {
+    ) -> SelectedTraceEventLoan {
         let metrics = self
             .vm_registries
             .as_ref()
@@ -58198,10 +58203,10 @@ impl ProcessKernel {
                     }) => {}
                     Err(failure) => {
                         let failed = std::mem::replace(route, SelectedScheduledExitTrace::Dropped);
-                        if let SelectedScheduledExitTrace::Module(event) = failed {
-                            if let Err(incident) = event.retire() {
-                                crate::host_attachment::retire_panic_contained(incident);
-                            }
+                        if let SelectedScheduledExitTrace::Module(event) = failed
+                            && let Err(incident) = event.retire()
+                        {
+                            crate::host_attachment::retire_panic_contained(incident);
                         }
                         selected.exit_prepare_cursor += 1;
                         return (false, Some(Box::new(failure)));
@@ -62985,6 +62990,10 @@ impl ProcessKernel {
     /// the exact semantic or owned source. The caller owns only the later host
     /// terminal decision and the returned first containment incident.
     #[cfg(feature = "beam")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "normalization refusal retains the exact send holder for postlease retirement without allocating"
+    )]
     pub(crate) fn drive_rust_host_selected_send(
         &mut self,
         mut port_table: Option<&mut dreamvm_port::PortTable>,
@@ -63181,7 +63190,7 @@ impl ProcessKernel {
                         };
                         ActiveBeamKernelResidentScope::<'_>::settle_rust_host_selected_send_in(
                             &mut context,
-                            port_table.as_deref_mut(),
+                            port_table,
                             self.vm_registries.as_deref(),
                             &pid,
                             pending,
@@ -63289,10 +63298,7 @@ impl ProcessKernel {
         let failed = !matches!(outcome, Ok(Ok(_)));
         if failed || (callback && complete) {
             pending.restore_custom_trace_event(index, Trace::Dropped);
-            let mut incident = match outcome {
-                Err(incident) => Some(incident),
-                _ => None,
-            };
+            let mut incident = outcome.err();
             if let Err(later) = event.retire() {
                 if incident.is_none() {
                     incident = Some(later);
@@ -66400,69 +66406,74 @@ impl ProcessKernel {
         let mut prepared = None;
         let mut displaced = None;
         let domain = self.state.identity_domain().clone();
-        let mut transaction = || {
-            let mut sessions = vm
-                .trace
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let reservation = match sessions.reserve_selected_tracee(request.session_id, 1) {
-                Ok(reservation) => reservation,
-                Err(PublicationError::MissingSession) => return Some(Outcome::MissingSession),
-                Err(PublicationError::Allocation) => return None,
-                Err(PublicationError::IdentityExhausted) => return Some(Outcome::Retired),
-            };
-            let outcome = (|| {
-                if let Some(probe) = probe
-                    && !sessions.selected_tracee_snapshot_matches(&probe.snapshot, target)
-                {
-                    return Outcome::Retired;
-                }
-                if let YieldingTrace4Purpose::MatchAction {
-                    expected_generation,
-                    ..
-                } = request.purpose
-                    && dreamvm_bif_erlang::trace::selected_trace_pattern_generation(&vm)
-                        != expected_generation
-                {
-                    return Outcome::StaleGeneration;
-                }
-                if request.enable
-                    || matches!(request.purpose, YieldingTrace4Purpose::MatchAction { .. })
-                {
-                    proposed = match &request.destination {
-                        Some(dreamvm_error::YieldingTraceDestination::Process(pid)) => {
-                            Some(Association::Direct(Destination::Process(pid.clone())))
-                        }
-                        Some(dreamvm_error::YieldingTraceDestination::Port(port)) => {
-                            Some(Association::Direct(Destination::Port(port.clone())))
-                        }
-                        Some(dreamvm_error::YieldingTraceDestination::Module { module, state }) => {
-                            Some(Association::Direct(Destination::Module {
+        let mut first = None;
+        let outcome = {
+            let mut transaction = || {
+                let mut sessions = vm
+                    .trace
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let reservation = match sessions.reserve_selected_tracee(request.session_id, 1) {
+                    Ok(reservation) => reservation,
+                    Err(PublicationError::MissingSession) => return Some(Outcome::MissingSession),
+                    Err(PublicationError::Allocation) => return None,
+                    Err(PublicationError::IdentityExhausted) => return Some(Outcome::Retired),
+                };
+                let outcome = (|| {
+                    if let Some(probe) = probe
+                        && !sessions.selected_tracee_snapshot_matches(&probe.snapshot, target)
+                    {
+                        return Outcome::Retired;
+                    }
+                    if let YieldingTrace4Purpose::MatchAction {
+                        expected_generation,
+                        ..
+                    } = request.purpose
+                        && dreamvm_bif_erlang::trace::selected_trace_pattern_generation(&vm)
+                            != expected_generation
+                    {
+                        return Outcome::StaleGeneration;
+                    }
+                    if request.enable
+                        || matches!(request.purpose, YieldingTrace4Purpose::MatchAction { .. })
+                    {
+                        proposed = match &request.destination {
+                            Some(dreamvm_error::YieldingTraceDestination::Process(pid)) => {
+                                Some(Association::Direct(Destination::Process(pid.clone())))
+                            }
+                            Some(dreamvm_error::YieldingTraceDestination::Port(port)) => {
+                                Some(Association::Direct(Destination::Port(port.clone())))
+                            }
+                            Some(dreamvm_error::YieldingTraceDestination::Module {
+                                module,
+                                state,
+                            }) => Some(Association::Direct(Destination::Module {
                                 module: module.clone(),
                                 state: state.clone(),
-                            }))
-                        }
-                        None if matches!(
-                            request.purpose,
-                            YieldingTrace4Purpose::MatchAction { .. }
-                        ) =>
+                            })),
+                            None if matches!(
+                                request.purpose,
+                                YieldingTrace4Purpose::MatchAction { .. }
+                            ) =>
+                            {
+                                None
+                            }
+                            None => {
+                                let Some(handle) =
+                                    sessions.selected_session_handle(request.session_id)
+                                else {
+                                    return Outcome::MissingSession;
+                                };
+                                let association = Association::Session(Arc::downgrade(&handle));
+                                session_pin = Some(handle);
+                                Some(association)
+                            }
+                        };
+                    }
+                    let change = self.with_resident_ops(|ops| {
+                        let tracer_enabled = |old: &Association, _target: &DreamPid| match old
+                            .destination()
                         {
-                            None
-                        }
-                        None => {
-                            let Some(handle) = sessions.selected_session_handle(request.session_id)
-                            else {
-                                return Outcome::MissingSession;
-                            };
-                            let association = Association::Session(Arc::downgrade(&handle));
-                            session_pin = Some(handle);
-                            Some(association)
-                        }
-                    };
-                }
-                let change = self.with_resident_ops(|ops| {
-                    let tracer_enabled =
-                        |old: &Association, _target: &DreamPid| match old.destination() {
                             None => Ok(false),
                             Some(Destination::Process(pid)) => Ok(ops.is_alive_observed(&pid)),
                             Some(Destination::Port(port)) => port_table
@@ -66486,102 +66497,102 @@ impl ProcessKernel {
                                 }
                             }
                         };
-                    match request.purpose {
-                        YieldingTrace4Purpose::Ordinary => sessions.prepare_selected_tracee_change(
-                            request.session_id,
-                            target,
-                            request.enable,
-                            request.flags,
-                            proposed.as_ref(),
-                            |left, right| {
-                                probe
-                                    .and_then(|probe| probe.associations_match)
-                                    .map(Ok)
-                                    .unwrap_or_else(|| {
-                                        selected_trace4_associations_match(left, right)
-                                    })
-                            },
-                            tracer_enabled,
-                        ),
-                        YieldingTrace4Purpose::MatchAction {
-                            disable,
-                            return_changed,
-                            ..
-                        } => sessions.prepare_selected_tracee_delta(
-                            request.session_id,
-                            target,
-                            disable,
-                            request.flags,
-                            return_changed,
-                            proposed.as_ref(),
-                            |left, right| {
-                                probe
-                                    .and_then(|probe| probe.associations_match)
-                                    .map(Ok)
-                                    .unwrap_or_else(|| {
-                                        selected_trace4_associations_match(left, right)
-                                    })
-                            },
-                            tracer_enabled,
-                        ),
+                        match request.purpose {
+                            YieldingTrace4Purpose::Ordinary => sessions
+                                .prepare_selected_tracee_change(
+                                    request.session_id,
+                                    target,
+                                    request.enable,
+                                    request.flags,
+                                    proposed.as_ref(),
+                                    |left, right| {
+                                        probe
+                                            .and_then(|probe| probe.associations_match)
+                                            .map(Ok)
+                                            .unwrap_or_else(|| {
+                                                selected_trace4_associations_match(left, right)
+                                            })
+                                    },
+                                    tracer_enabled,
+                                ),
+                            YieldingTrace4Purpose::MatchAction {
+                                disable,
+                                return_changed,
+                                ..
+                            } => sessions.prepare_selected_tracee_delta(
+                                request.session_id,
+                                target,
+                                disable,
+                                request.flags,
+                                return_changed,
+                                proposed.as_ref(),
+                                |left, right| {
+                                    probe
+                                        .and_then(|probe| probe.associations_match)
+                                        .map(Ok)
+                                        .unwrap_or_else(|| {
+                                            selected_trace4_associations_match(left, right)
+                                        })
+                                },
+                                tracer_enabled,
+                            ),
+                        }
+                    });
+                    prepared = match change {
+                        Ok(change) => Some(change),
+                        Err(PrepareError::MissingSession) => return Outcome::MissingSession,
+                        Err(PrepareError::AlreadyTraced) => return Outcome::Badarg,
+                        Err(PrepareError::MissingTracer | PrepareError::Probe(())) => {
+                            return Outcome::Retired;
+                        }
+                    };
+                    let change = prepared
+                        .as_ref()
+                        .expect("the prepared target change is retained");
+                    let changed = change.changed;
+                    let aggregate = change.aggregate_process_flags;
+                    let applied = self.with_resident_ops(|ops| {
+                        ops.with_selected_tracee_aggregate(target, aggregate, || {
+                            let change = prepared
+                                .take()
+                                .expect("one target publication consumes the change");
+                            displaced = sessions
+                                .publish_selected_tracee(
+                                    &reservation,
+                                    target.clone(),
+                                    change.publication,
+                                )
+                                .expect("the same guard retains the reserved session row");
+                        })
+                    });
+                    if applied.is_some() {
+                        Outcome::Applied { changed }
+                    } else {
+                        Outcome::TargetGone
                     }
-                });
-                prepared = match change {
-                    Ok(change) => Some(change),
-                    Err(PrepareError::MissingSession) => return Outcome::MissingSession,
-                    Err(PrepareError::AlreadyTraced) => return Outcome::Badarg,
-                    Err(PrepareError::MissingTracer | PrepareError::Probe(())) => {
-                        return Outcome::Retired;
+                })();
+                drop(sessions);
+                drop(reservation);
+                Some(outcome)
+            };
+            match admission {
+                Some(admission) => {
+                    let mut outcome = None;
+                    let permission = admission.with_publication_permission(&domain, &mut || {
+                        outcome = transaction();
+                    });
+                    match permission {
+                        Ok(Ok(())) => outcome,
+                        Ok(Err(_)) => Some(Outcome::Retired),
+                        Err(incident) => {
+                            first = Some(incident);
+                            Some(Outcome::Retired)
+                        }
                     }
-                };
-                let change = prepared
-                    .as_ref()
-                    .expect("the prepared target change is retained");
-                let changed = change.changed;
-                let aggregate = change.aggregate_process_flags;
-                let applied = self.with_resident_ops(|ops| {
-                    ops.with_selected_tracee_aggregate(target, aggregate, || {
-                        let change = prepared
-                            .take()
-                            .expect("one target publication consumes the change");
-                        displaced = sessions
-                            .publish_selected_tracee(
-                                &reservation,
-                                target.clone(),
-                                change.publication,
-                            )
-                            .expect("the same guard retains the reserved session row");
-                    })
-                });
-                if applied.is_some() {
-                    Outcome::Applied { changed }
-                } else {
-                    Outcome::TargetGone
                 }
-            })();
-            drop(sessions);
-            drop(reservation);
-            Some(outcome)
-        };
-        let mut first = None;
-        let outcome = match admission {
-            Some(admission) => {
-                let mut outcome = None;
-                let permission = admission.with_publication_permission(&domain, &mut || {
-                    outcome = transaction();
-                });
-                match permission {
-                    Ok(Ok(())) => outcome,
-                    Ok(Err(_)) => Some(Outcome::Retired),
-                    Err(incident) => {
-                        first = Some(incident);
-                        Some(Outcome::Retired)
-                    }
-                }
+                None => transaction(),
             }
-            None => transaction(),
         };
-        drop(transaction);
         retain_first_panic(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(prepared))),
             &mut first,
@@ -67204,24 +67215,23 @@ impl ProcessKernel {
                 .as_ref()
                 .is_some_and(|trace| trace.has_module());
             #[cfg(feature = "beam")]
-            if target_trace_deferred {
-                if self
+            if target_trace_deferred
+                && self
                     .nominate_pending_resident_service(&resident_pid, 0, dreamvm_timer::now_ms())
                     .is_err()
+            {
+                drop(trace_sessions);
+                if let Some(trace) = prepared_target_trace
+                    && let Err(incident) = trace.retire()
                 {
-                    drop(trace_sessions);
-                    if let Some(trace) = prepared_target_trace {
-                        if let Err(incident) = trace.retire() {
-                            self.exit_process_with_contained_incident(
-                                &resident_pid,
-                                ExitReason::SystemLimit,
-                                incident,
-                            );
-                            progressed = true;
-                        }
-                    }
-                    break;
+                    self.exit_process_with_contained_incident(
+                        &resident_pid,
+                        ExitReason::SystemLimit,
+                        incident,
+                    );
+                    progressed = true;
                 }
+                break;
             }
             let signal = self
                 .with_resident_mut(pid, dreamvm_process::Process::next_signal)

@@ -27,6 +27,10 @@ pub(crate) enum SelectedTracerEventDocumentProgress {
     Ready { work: usize },
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "retain the resumable owned session without introducing an infallible boxing admission"
+)]
 enum Plan {
     Ready(Doc),
     Owned(Option<NifLoadTermDocumentSession>, Option<Doc>),

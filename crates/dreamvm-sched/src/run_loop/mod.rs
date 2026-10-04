@@ -3752,15 +3752,15 @@ impl Scheduler {
                 return;
             }
             Err((_, event)) => {
-                if let Some(event) = event {
-                    if let Err(incident) = event.retire() {
-                        self.terminate_process_immediately_with_incident(
-                            pid,
-                            ExitReason::SystemLimit,
-                            incident,
-                        );
-                        return;
-                    }
+                if let Some(event) = event
+                    && let Err(incident) = event.retire()
+                {
+                    self.terminate_process_immediately_with_incident(
+                        pid,
+                        ExitReason::SystemLimit,
+                        incident,
+                    );
+                    return;
                 }
                 self.terminate_process(pid, ExitReason::SystemLimit);
                 return;
@@ -3785,13 +3785,13 @@ impl Scheduler {
             Ok(event) | Err((_, event)) => event,
         };
         let mut incident = outcome.err();
-        if let Some(event) = retired {
-            if let Err(retirement) = event.retire() {
-                if incident.is_none() {
-                    incident = Some(retirement);
-                } else {
-                    crate::host_attachment::retire_panic_contained(retirement);
-                }
+        if let Some(event) = retired
+            && let Err(retirement) = event.retire()
+        {
+            if incident.is_none() {
+                incident = Some(retirement);
+            } else {
+                crate::host_attachment::retire_panic_contained(retirement);
             }
         }
         if let Some(incident) = incident {
@@ -3820,15 +3820,15 @@ impl Scheduler {
             Ok(Some(event)) => event,
             Ok(None) => return,
             Err((_, event)) => {
-                if let Some(event) = event {
-                    if let Err(incident) = event.retire() {
-                        self.terminate_process_immediately_with_incident(
-                            pid,
-                            ExitReason::SystemLimit,
-                            incident,
-                        );
-                        return;
-                    }
+                if let Some(event) = event
+                    && let Err(incident) = event.retire()
+                {
+                    self.terminate_process_immediately_with_incident(
+                        pid,
+                        ExitReason::SystemLimit,
+                        incident,
+                    );
+                    return;
                 }
                 self.terminate_process(pid, ExitReason::SystemLimit);
                 return;
@@ -3851,13 +3851,13 @@ impl Scheduler {
             Ok(event) | Err((_, event)) => event,
         };
         let mut incident = outcome.err();
-        if let Some(event) = retired {
-            if let Err(retirement) = event.retire() {
-                if incident.is_none() {
-                    incident = Some(retirement);
-                } else {
-                    crate::host_attachment::retire_panic_contained(retirement);
-                }
+        if let Some(event) = retired
+            && let Err(retirement) = event.retire()
+        {
+            if incident.is_none() {
+                incident = Some(retirement);
+            } else {
+                crate::host_attachment::retire_panic_contained(retirement);
             }
         }
         if let Some(incident) = incident {
@@ -3901,15 +3901,15 @@ impl Scheduler {
             Ok(Some(event)) => event,
             Ok(None) => return,
             Err((_, event)) => {
-                if let Some(event) = event {
-                    if let Err(incident) = event.retire() {
-                        self.terminate_process_immediately_with_incident(
-                            pid,
-                            ExitReason::SystemLimit,
-                            incident,
-                        );
-                        return;
-                    }
+                if let Some(event) = event
+                    && let Err(incident) = event.retire()
+                {
+                    self.terminate_process_immediately_with_incident(
+                        pid,
+                        ExitReason::SystemLimit,
+                        incident,
+                    );
+                    return;
                 }
                 self.terminate_process(pid, ExitReason::SystemLimit);
                 return;
@@ -3940,17 +3940,14 @@ impl Scheduler {
         let retired = match restoration {
             Ok(event) | Err((_, event)) => event,
         };
-        let mut incident = match outcome {
-            Err(incident) => Some(incident),
-            _ => None,
-        };
-        if let Some(event) = retired {
-            if let Err(retirement) = event.retire() {
-                if incident.is_none() {
-                    incident = Some(retirement);
-                } else {
-                    crate::host_attachment::retire_panic_contained(retirement);
-                }
+        let mut incident = outcome.err();
+        if let Some(event) = retired
+            && let Err(retirement) = event.retire()
+        {
+            if incident.is_none() {
+                incident = Some(retirement);
+            } else {
+                crate::host_attachment::retire_panic_contained(retirement);
             }
         }
         if let Some(incident) = incident {

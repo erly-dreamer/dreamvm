@@ -4541,10 +4541,10 @@ impl Scheduler {
         } else {
             None
         };
-        if let Some(permission) = active.permission.take() {
-            if let Err(incident) = permission.release() {
-                crate::host_attachment::retire_panic_contained(incident);
-            }
+        if let Some(permission) = active.permission.take()
+            && let Err(incident) = permission.release()
+        {
+            crate::host_attachment::retire_panic_contained(incident);
         }
         match continuation {
             OnLoadContinuation::Single { success, failure } => {
