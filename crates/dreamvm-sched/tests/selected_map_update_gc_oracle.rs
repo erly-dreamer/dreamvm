@@ -476,8 +476,7 @@ fn run_with_forced_major_collections(function: &str, args: Vec<EtfTerm>) -> Vec<
             _ => {}
         }
     }
-    let result = result.expect("selected map-update fixture exceeded its scheduler budget");
-    result
+    result.expect("selected map-update fixture exceeded its scheduler budget")
 }
 
 fn pair_result(value: &str, size: i64) -> Vec<Token> {

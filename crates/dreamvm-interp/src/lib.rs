@@ -52781,12 +52781,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         target_ip: usize,
     ) -> Option<Result<DispatchStep, InterpError>> {
         let owner = self.cur_module.owner().dispatch_borrow();
+        if arity != 1 || owner.module().module_name().as_str() != "code" {
+            return None;
+        }
         let function = owner.function_at_ip(target_ip)?;
         if function.entry != label
             || function.arity != arity
-            || arity != 1
             || resolve_label(&self.cur_module, label).ok()? != target_ip
-            || owner.module().module_name().as_str() != "code"
         {
             return None;
         }
