@@ -14,10 +14,15 @@ use erly_etf::Term;
 use rustler::{Atom, LocalPid};
 
 rustler::atoms! {
+    /// Callback message label used by the committed tracer workload.
     custom_trace,
+    /// OTP send event tag.
     send,
+    /// OTP verdict enabling event delivery.
     trace,
+    /// OTP verdict suppressing event delivery.
     discard,
+    /// Successful callback result.
     ok,
 }
 
@@ -152,7 +157,14 @@ fn run_custom_tracer() {
     }
     let native = activate(&mut scheduler, "Elixir.PortedNif.Native");
     assert!(
-        matches!(run(&mut scheduler, native, "load"), Term::Atom(ref atom) if atom.as_str() == "ok")
+        matches!(run(&mut scheduler, Arc::clone(&native), "load"), Term::Atom(ref atom) if atom.as_str() == "ok")
+    );
+    assert!(
+        scheduler
+            .code_server()
+            .module_nif_resources(&native)
+            .is_some(),
+        "successful initialization retains this exact module's loaded resource generation"
     );
     let driver = activate(&mut scheduler, "selected_custom_tracer");
     assert!(

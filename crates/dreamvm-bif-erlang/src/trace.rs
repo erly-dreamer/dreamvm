@@ -597,9 +597,9 @@ pub fn bif_erts_internal_trace_session_create_selected<'call>(
         SelectedTraceSessionTracerSeed::Undefined => true,
         SelectedTraceSessionTracerSeed::Pid(pid) => vm.accepts_selected_trace_pid(pid),
         SelectedTraceSessionTracerSeed::Port(port) => vm.accepts_selected_trace_port(port),
-        // The built-in erl_tracer NIF is always registered by OTP. Other
-        // modules require a selected tracer-NIF registration lookup.
-        SelectedTraceSessionTracerSeed::Module(module) => module.as_str() == "erl_tracer",
+        // The rooted continuation qualifies module NIFs under the transaction
+        // permission before detaching State or publishing a session.
+        SelectedTraceSessionTracerSeed::Module(_) => true,
     };
     if !internal {
         return selected_monitor_raise(call, ExceptionSpec::Badarg);
@@ -1757,14 +1757,6 @@ impl SelectedTrace4FlagParser {
                     self.explicit_tracer = Some(destination);
                 }
                 SelectedTrace4RootItem::Module(module) => {
-                    // The selected tracer callback authority currently has
-                    // only OTP's built-in erl_tracer NIF. An unregistered
-                    // module is rejected by `erts_term_to_tracer`, before
-                    // How and target validation.
-                    if module.as_str() != "erl_tracer" {
-                        self.terminal = true;
-                        return Ok(SelectedTrace4ParseStep::BadOption);
-                    }
                     match context.qualify_tracer_module(&module)? {
                         dreamvm_error::YieldingTracerModuleQualification::Pending => {
                             return Ok(SelectedTrace4ParseStep::Pending { elements });

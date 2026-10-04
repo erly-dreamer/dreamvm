@@ -103,14 +103,24 @@ impl SelectedTracerAdmission {
             if code.is_closed() || !code.owns_code_permission(&self.permission) {
                 return Err(SelectedTracerQualificationFailure::Closed);
             }
-            qualify_selected_tracer_callbacks(&code, bifs, process_bifs, module, &self.vm)?
+            if module.as_str() == "erl_tracer" {
+                None
+            } else {
+                Some(qualify_selected_tracer_callbacks(
+                    &code,
+                    bifs,
+                    process_bifs,
+                    module,
+                    &self.vm,
+                )?)
+            }
         };
         Ok(Arc::new(Self {
-            module: Some(module.clone()),
+            module: callbacks.as_ref().map(|_| module.clone()),
             vm: self.vm.clone(),
             code: Arc::clone(&self.code),
             permission: Arc::clone(&self.permission),
-            callbacks: Some(callbacks),
+            callbacks,
             bifs: Arc::clone(&self.bifs),
             process_bifs: Arc::clone(&self.process_bifs),
         }))
@@ -310,19 +320,21 @@ pub(crate) fn qualify_selected_tracer_callback_family(
         return Err(Failure::ForeignVm);
     }
     let select = |function: &str, arity: u32| {
-        if !generation
+        let descriptor = generation
             .module()
             .nif_descriptors()
             .iter()
-            .any(|descriptor| {
+            .find(|descriptor| {
                 descriptor.name().atom().as_str() == function && descriptor.arity() == arity
             })
-        {
-            return Err(Failure::Unregistered);
-        }
-        let bif = bifs
-            .lookup_nif_intercept(module.as_str(), function, arity)
             .ok_or(Failure::Unregistered)?;
+        let bif = dreamvm_ir::BifResolver::resolve_nif_intercept(
+            bifs,
+            module,
+            descriptor.name().atom(),
+            arity,
+        )
+        .ok_or(Failure::Unregistered)?;
         let index = bifs.process_bif_index(bif).ok_or(Failure::Unregistered)?;
         let entry = process_bifs
             .entry_view(index)

@@ -43980,17 +43980,32 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         use dreamvm_error::{
             YieldingResumeFailure as Failure, YieldingTracerModuleQualification as Answer,
         };
-        let _admission = self
+        let admission = self
             .task
             .interp
             .resident_yielding_trace_admission()
             .ok_or(Failure::BackendInvariant)?;
-        // OTP's builtin module uses the selected semantic callback adapter.
-        if module.as_str() == "erl_tracer" {
+        let builtin = module.as_str() == "erl_tracer";
+        if (builtin && admission.module().is_none()) || admission.module() == Some(module) {
             return Ok(Answer::Qualified);
         }
-        // Custom producer activation waits for the target/event consumers.
-        Ok(Answer::Rejected)
+        let qualified = match admission.qualify_old_module(module) {
+            Ok(Some(qualified)) => qualified,
+            Ok(None) => return Ok(Answer::Rejected),
+            Err(_) => return Err(Failure::BackendInvariant),
+        };
+        if let Some(displaced) = self
+            .task
+            .interp
+            .replace_resident_yielding_trace_admission(qualified)
+        {
+            self.task.interp.retain_resident_code_mutation_retirement(
+                dreamvm_interp::ResidentCodeMutationRetirement::TraceAdmission(displaced),
+            );
+        }
+        // Resume the same parser head after retiring this displaced cohort.
+        // A slice cannot accumulate another displacement under its guards.
+        Ok(Answer::Pending)
     }
 
     #[allow(

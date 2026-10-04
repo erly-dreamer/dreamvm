@@ -2746,12 +2746,15 @@ permanent default session and the original flag-list argument. Explicit
 `erl_tracer` state is detached as its exact immutable owned graph before the
 target-owner request is submitted. Trace-info projects that builtin State
 through its retained root directly, matching OTP's builtin tracer readback;
-custom module readback keeps its tuple form. Unregistered module options select the
-ordinary option error before How and target validation. Custom tracer NIF
-registration and callbacks still require their own selected capability join;
-this builtin admission does not establish that authority.
+custom module readback keeps its tuple form. Unregistered module options select
+the ordinary option error before How and target validation. Registered custom
+modules qualify their mandatory NIFs from the current activated generation
+under the same transaction permission. Every displaced cohort retires after
+the lease before the parser advances to another module option. Switching back
+to the built-in adapter retains that permission with a source-free cohort.
 
 The canonical ProcessBifTable retains optional source-free Rustler callback
 metadata from each declaration and exposes it by the same slot index. This
-inactive accessor does not perform module lookup, activate a NIF, or grant
-tracer callback authority.
+accessor does not itself perform module lookup or activate a NIF. The scheduler
+qualifier checks its rows against the exact module descriptors and loaded
+resource generation before granting callback authority.

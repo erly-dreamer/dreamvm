@@ -2737,8 +2737,8 @@ effect. The batch then advances its original ordered cursor outside resident,
 heap, trace, and code guards. A pending callback retains that exact cursor and
 its completed enabled result; previously committed routes are never replayed.
 Target close explicitly retires the remaining event owners outside guards.
-Nonempty receive match specs remain pending. Custom producer admission remains
-inactive until every ordinary event consumer is joined.
+Nonempty receive match specs remain pending. Registered custom module tracers
+use the same admitted batch and target-owner publication contract.
 
 Selected BEAM sends use one destination transaction for the `Send` opcode and
 `erlang:send/2,3`. It retains the authored target for ordinary tracing while
@@ -2762,8 +2762,8 @@ at a VM or process-wide atom cap retires the unpublished hosted source and
 selects `system_limit` through the existing owner-exit transaction. Recoverable
 storage refusal retains the exact source for retry; source retirement panic
 keeps its normal containment precedence. The built-in `erl_tracer`
-module's process or local Port State uses this terminal; other module callbacks
-remain a selected trace terminal gap.
+module's process or local Port State uses this terminal. Registered custom
+module callbacks use the same retained route cursor and guard-free event owner.
 
 The selected target-owner trace-change consumer prepares its reserved session
 row while the exact request remains at the signal frontier. Storage refusal
@@ -2788,7 +2788,7 @@ under code exclusion, then commits the existing registry and resident operation.
 Probe, output, source and cohort retirement precede acknowledgement outside all
 guards. A snapshot validates the current row, not an absent row's mutation history.
 Finite identity exhaustion selects a terminal refusal rather than storage retry.
-Custom producer activation still waits for the corresponding event consumers.
+Registered module associations use this consumer and the shared event owners.
 Before resuming a retained yielding continuation, a nonempty qualified signal
 prefix returns to the existing caller-owner Service. This folds ordered reply
 fences, including trace-info snapshots, before the waiter polls again. The
@@ -3169,8 +3169,9 @@ process-internal resident reason root. Application-controller node termination
 uses the frozen close census and final selected reason, and overrides the
 active exit only after the retained post-effect settles. Selected exit tracing
 uses an owned process or IP-port carrier for each ordered session route and
-never projects its final reason through the legacy `Term` trace surface. An
-unknown tracer module remains a contained invariant failure.
+never projects its final reason through the legacy `Term` trace surface. A module event whose current NIF callbacks have been unloaded or are no longer
+registered completes without callback delivery, matching OTP. Invalid callback
+documents, a foreign VM, and closed runtime ownership remain typed failures.
 An auxiliary exit can discover node termination between slots. Its scheduler
 I/O holder retains the complete `OwnedTerm` reason until `run_one` or the
 active completion publishes `NodeTerminated`. The former off-heap detachment
@@ -4066,7 +4067,7 @@ through built-in publication and guard-free custom callbacks before the caller
 returns. Terminal cleanup explicitly retires the remaining event owners after
 resident close, preserving the first cleanup incident.
 
-The inactive custom tracer qualifier selects mandatory `enabled/3` and
+The custom tracer qualifier selects mandatory `enabled/3` and
 `trace/5` declarations from one current callable-generation lease, exact
 activated NIF descriptors, and the same canonical Rustler registration rows.
 Each event family independently selects its optional enabled and trace NIFs
@@ -4079,28 +4080,29 @@ Its cohort retains that generation's resource capability without storing a
 module-keyed callback cache. Current-code revalidation is valid only while the
 code-server lock is held. The target-association consumer serializes that proof
 with publication and retains callback completion through storage refusal.
-Custom producer activation remains inactive until event delivery shares this
-ownership. Each later cohort resolves current code again, matching OTP's tracer
+Association admission and event delivery share this ownership. Each later
+cohort resolves current code again, matching OTP's tracer
 lookup invalidation on code publication and NIF unload.
 
-The inactive tracer invocation helper borrows the existing resource callback
+The tracer invocation helper borrows the existing resource callback
 environment through the process-independent NIF adapter and invokes only the
 qualified cohort callback selected by operation. It uses the same loaded
 resource capability and Rustler call arena; no BEAM task is created. Guard
 cleanup panic ownership returns to its caller for contained retirement. No
-caller reductions are available in this environment. Association admission,
-generation serialization and event publication remain separate unfinished
-consumers, so this helper does not activate custom tracing.
+caller reductions are available in this environment; process-dependent self
+queries and timeslice consumption cannot acquire a fabricated caller. Event
+work is charged by the retained scheduler consumer.
 
-The inactive admission cohort owns one code permission and the qualified
+The admission cohort owns one code permission and the qualified
 callbacks. Caller and target references share that transaction's lifetime,
 so caller cancellation cannot release exclusion during accepted target work.
 Invocation verifies the callback environment's VM, arity and current code,
 then releases the registry guard before calling Rustler. Scoped publication
 holds current-code qualification through one prepared transaction. Explicit
 final retirement releases each owner outside guards and returns the first
-cleanup incident. Canonical writers and the complete trace consumer must join
-before producer acceptance changes.
+cleanup incident. Canonical callable publication, deletion, rollback, purge,
+and NIF loading use the same code-owned mutation exclusion. Pure bytecode
+callbacks do not qualify as tracer NIFs.
 
 Strong session creation prepares its return before committing under the same
 code permission. Registry reservation precedes return publication and canonical
@@ -4115,3 +4117,11 @@ including native and taskless owners. Pending document or callback work keeps
 the same source and membership; direct high-priority exits retain precedence.
 Physical close withdraws this source and retires it after the resident and PID
 directory close, preserving the first cleanup incident.
+
+Custom tracer State remains an unrestricted immutable owned graph. Trace-info
+readback retains `{Module, State}` for custom modules; `erl_tracer` normalizes
+its built-in process or Port State to the ordinary destination. Association
+replacement probes the old module when its enabled flags and changed tracer
+require it. An old `enabled(trace_status, State, Tracee)` result of `discard`
+normalizes to enabled status, so replacing that active association returns
+`badarg` without changing it. After disabling the flags, replacement may proceed.
