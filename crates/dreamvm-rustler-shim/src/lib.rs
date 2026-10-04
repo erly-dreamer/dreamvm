@@ -2445,6 +2445,7 @@ pub mod __private {
         body: impl for<'call> FnOnce(super::Env<'call>, &[super::Term<'call>]) -> NifReturned<'call>,
     ) -> SelectedNifCallOutcome {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let process_caller = process.self_pid().is_some();
             let capabilities = super::SelectedProcessTimeslice {
                 capability: std::cell::RefCell::new(timeslice),
                 process: std::cell::RefCell::new(process),
@@ -2460,7 +2461,7 @@ pub mod __private {
                         send: Some(capabilities),
                         resource_binary_domain: None,
                         scope: Some(scope),
-                        process_caller: true,
+                        process_caller,
                         call_id: std::marker::PhantomData,
                     };
                     let args: Vec<_> = args

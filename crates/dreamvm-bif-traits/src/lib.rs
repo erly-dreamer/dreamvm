@@ -28,7 +28,7 @@ pub use cost::{
 pub use declaration::BifDeclaration;
 pub use introspection::{MemoryStats, ProcessSummary};
 pub use kernel::{KernelMask, Sig};
-pub use nif_load_process::{NifCallOutcome, NifLoadProcessEnv};
+pub use nif_load_process::{NifCallOutcome, NifLoadProcessEnv, ProcessIndependentNifEnv};
 #[doc(hidden)]
 pub use nif_load_term::{
     NifCallFlatList, NifCallTermDocument, NifLoadBigIntSign, NifLoadFunHeader, NifLoadFunKind,

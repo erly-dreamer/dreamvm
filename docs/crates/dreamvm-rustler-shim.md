@@ -568,3 +568,7 @@ environment without inventing a PID. `Env::pid` retains Rustler's documented
 panic for that environment; ordinary and dirty callbacks retain their actual
 calling process. Custom tracer callback admission remains a separate runtime
 join and is not enabled by this identity representation.
+
+The ordinary selected NIF invocation arena derives its caller-presence bit
+from the canonical optional identity query. Process-independent invocation
+therefore preserves VM capabilities without marking a tracee as the caller.

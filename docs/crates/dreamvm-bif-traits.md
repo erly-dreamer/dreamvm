@@ -159,3 +159,7 @@ Process-independent selected NIF environments expose no caller identity.
 The optional self query follows OTP's `enif_self` refusal; the Rustler facade
 preserves its documented panic when `Env::pid` is called without a process.
 This representation does not activate custom tracer callback execution.
+
+The process-independent NIF adapter borrows the existing resource callback
+environment for VM atom, reference, decoding and no-sender delivery operations.
+Its identity query remains None and it acquires no process storage or quota.

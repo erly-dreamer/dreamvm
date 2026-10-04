@@ -3997,3 +3997,12 @@ code-server lock is held; a later target-effect join must serialize that proof
 with publication. This precursor neither invokes callbacks nor admits custom
 tracer associations. Each later cohort must resolve current code again, matching
 OTP's tracer lookup invalidation on code publication and NIF unload.
+
+The inactive tracer invocation helper borrows the existing resource callback
+environment through the process-independent NIF adapter and invokes only the
+qualified cohort callback selected by operation. It uses the same loaded
+resource capability and Rustler call arena; no BEAM task is created. Guard
+cleanup panic ownership returns to its caller for contained retirement. No
+caller reductions are available in this environment. Association admission,
+generation serialization and event publication remain separate unfinished
+consumers, so this helper does not activate custom tracing.

@@ -106,3 +106,43 @@ pub(crate) fn qualify_selected_tracer_callbacks(
         trace,
     })
 }
+
+pub(crate) enum SelectedTracerCallbackOperation {
+    Enabled,
+    Trace,
+}
+
+/// Invoke one qualified callback outside code, trace, and resident guards.
+/// Cleanup panic ownership is returned to the caller for contained retirement.
+/// This helper performs no callback scheduling or association publication.
+pub(crate) fn invoke_selected_tracer_callback(
+    callbacks: &SelectedTracerCallbacks,
+    operation: SelectedTracerCallbackOperation,
+    environment: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
+    arguments: &[std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>],
+) -> std::thread::Result<dreamvm_bif_traits::NifCallOutcome> {
+    let callback = match operation {
+        SelectedTracerCallbackOperation::Enabled => callbacks.enabled,
+        SelectedTracerCallbackOperation::Trace => callbacks.trace,
+    };
+    let mut environment = dreamvm_bif_traits::ProcessIndependentNifEnv::new(environment);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dreamvm_resources::with_loaded_resource_call(Some(callbacks.resources.clone()), || {
+            (callback.callback)(
+                &mut environment,
+                &mut ProcessIndependentTimeslice,
+                arguments,
+            )
+        })
+    }))
+}
+
+struct ProcessIndependentTimeslice;
+
+impl dreamvm_resources::NativeLoadTimeslice for ProcessIndependentTimeslice {
+    fn consume_timeslice(&mut self, _percent: i32) -> bool {
+        // OTP's enif_consume_timeslice requires a process-bound environment.
+        // Keep the existing shim callback refusal instead of charging a tracee.
+        panic!("Rustler process-independent environments have no caller timeslice")
+    }
+}
