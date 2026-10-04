@@ -852,3 +852,8 @@ resource registrations on failure. Explicit retirement runs after the registry
 guard is released and preserves the first cleanup incident; abandoned owners
 use contained retirement. Caller Busy admission and callback execution remain
 separate, and callbacks are not replayed by permission retries.
+
+Single staged commit follows the same source-preserving mutation admission:
+permission refusal leaves the optional token intact, while admitted validation
+consumes and terminalizes it under the existing commit contract. Cluster
+rollback checks the same permission before reconciliation or generation swaps.

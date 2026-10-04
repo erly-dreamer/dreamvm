@@ -1840,6 +1840,9 @@ pub enum GenerationSealError {
 #[doc(hidden)]
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum GenerationCommitError {
+    /// No staged token remains in the caller's single-token owner.
+    #[error("generation publication token is absent")]
+    MissingToken,
     /// Permission refusal leaves the caller's staged tokens untouched.
     #[error(transparent)]
     Permission(#[from] crate::CodePermissionRejection),
@@ -4825,10 +4828,15 @@ impl CodeServer {
     /// by construction: this method holds `&mut self` for its whole body, so
     /// nothing can clear `pending` between the `NoCandidate` check above and
     /// the `take()` a few lines later.
+    /// Exact permission refusal preserves the caller's token. Admitted commit
+    /// consumes it and retains the ordinary candidate-abort behavior on failure.
     pub fn commit_staged_module(
         &mut self,
-        token: StagedModuleToken,
-    ) -> Result<LoadResult, PendingModuleError> {
+        permission: &crate::CodePermission,
+        token: &mut Option<StagedModuleToken>,
+    ) -> Result<LoadResult, GenerationCommitError> {
+        self.require_mutation_permission(permission)?;
+        let token = token.take().ok_or(GenerationCommitError::MissingToken)?;
         let timed = tracing::enabled!(
             target: "dreamvm_code_server::load",
             tracing::Level::TRACE
@@ -4839,13 +4847,13 @@ impl CodeServer {
             // exact candidate terminal instead of orphaning a pending
             // generation with no remaining finalization authority.
             let _ = self.abort_staged_module_ref(&token);
-            return Err(error);
+            return Err(error.into());
         }
         self.observed_nif_interceptions.reserve(1);
         let mut prepared = self.prepare_staged_module_metadata(&token);
         if let Err(error) = self.publish_staged_module_resource_types(&token, &mut prepared) {
             let _ = self.abort_staged_module_ref(&token);
-            return Err(error);
+            return Err(error.into());
         }
         Ok(self.commit_prepared_staged_module(token, prepared, None, started))
     }
@@ -5389,17 +5397,23 @@ impl CodeServer {
     /// There is no single OTP `code:rollback/1` BIF. This explicit operator
     /// transaction is distinct from `on_load`, whose exact pending token
     /// commits or aborts before publication.
-    pub fn rollback_to_old(&mut self, name: &Atom) -> RollbackResult {
+    /// Permission refusal leaves both generations and their metadata untouched.
+    pub fn rollback_to_old(
+        &mut self,
+        permission: &crate::CodePermission,
+        name: &Atom,
+    ) -> Result<RollbackResult, crate::CodePermissionRejection> {
+        self.require_mutation_permission(permission)?;
         if self.module_activation_is_reserved(name) {
-            return RollbackResult::ActivationReserved;
+            return Ok(RollbackResult::ActivationReserved);
         }
         self.reconcile_abandoned_hard_purge(name);
         let entry = match self.modules.get_mut(name) {
             Some(e) => e,
-            None => return RollbackResult::NoPriorGeneration,
+            None => return Ok(RollbackResult::NoPriorGeneration),
         };
         if entry.old.is_none() {
-            return RollbackResult::NoPriorGeneration;
+            return Ok(RollbackResult::NoPriorGeneration);
         }
         if matches!(
             entry.callable_old,
@@ -5408,7 +5422,7 @@ impl CodeServer {
                     | CallableOldGeneration::PurgeKilling { .. }
             )
         ) {
-            return RollbackResult::PurgeInProgress;
+            return Ok(RollbackResult::PurgeInProgress);
         }
         // Re-promote old -> curr, discarding the current (rolled-back) version.
         // Symmetric with the on_load Keep=false restore: info and source_path
@@ -5449,7 +5463,7 @@ impl CodeServer {
                 .then_some(seal)
         });
         entry.debug_assert_callable_pairing();
-        RollbackResult::RolledBack
+        Ok(RollbackResult::RolledBack)
     }
 
     // -----------------------------------------------------------------------
