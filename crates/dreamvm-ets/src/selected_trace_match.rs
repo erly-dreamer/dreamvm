@@ -2062,6 +2062,11 @@ enum SelectedTraceExpressionScope {
     Body,
 }
 
+// OTP guards recursive expression compilation with the scheduler stack limit.
+// This selected compiler instead bounds expression descents, independently of
+// syntax nodes and literal graphs. The numeric bound is a DREAM resource limit.
+const MAX_SELECTED_EXPRESSION_DESCENTS: usize = 4096;
+
 #[derive(Clone, Copy)]
 enum ValidationTask {
     ClauseList(SourceNodeId),
@@ -2091,15 +2096,18 @@ enum ValidationTask {
         remaining: usize,
         key: bool,
         scope: SelectedTraceExpressionScope,
+        depth: usize,
     },
     Expr {
         node: SourceNodeId,
         scope: SelectedTraceExpressionScope,
+        depth: usize,
     },
     ExprChildren {
         next: Option<u32>,
         remaining: usize,
         scope: SelectedTraceExpressionScope,
+        depth: usize,
     },
 }
 
@@ -2306,7 +2314,7 @@ fn install_validation_opcode(
             }
             *slot = Some(SelectedTraceExpressionOpcode::Literal);
         }
-        ValidationTask::Expr { node, scope } => {
+        ValidationTask::Expr { node, scope, .. } => {
             let opcode = expression_opcode_for(builder, target, node)?;
             if let SelectedTraceExpressionOpcode::Call(call) = opcode
                 && ((!selected_trace_call_allowed_in_scope(call, scope))
@@ -2481,6 +2489,7 @@ fn validation_expansion(
                     Some(ValidationTask::Expr {
                         node: guard,
                         scope: SelectedTraceExpressionScope::Guard,
+                        depth: 0,
                     }),
                     Some(ValidationTask::GuardList(tail)),
                 ])
@@ -2507,6 +2516,7 @@ fn validation_expansion(
                     Some(ValidationTask::Expr {
                         node: expression,
                         scope: SelectedTraceExpressionScope::Body,
+                        depth: 0,
                     }),
                     Some(ValidationTask::BodyList {
                         node: tail,
@@ -2516,7 +2526,10 @@ fn validation_expansion(
             }
             _ => Err(invalid("match-spec body must be a proper list")),
         },
-        ValidationTask::Expr { node, scope } => {
+        ValidationTask::Expr { node, scope, depth } => {
+            if depth > MAX_SELECTED_EXPRESSION_DESCENTS {
+                return Err(SelectedTraceMatchCompileRejection::SystemLimit);
+            }
             let source = builder
                 .node(node)
                 .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?;
@@ -2544,6 +2557,7 @@ fn validation_expansion(
                                 next: inner_node.first_child,
                                 remaining: *arity,
                                 scope,
+                                depth,
                             }),
                             None,
                         ]),
@@ -2599,6 +2613,7 @@ fn validation_expansion(
                                 next: operator.next,
                                 remaining: argument_count,
                                 scope,
+                                depth,
                             }),
                             None,
                         ]),
@@ -2612,6 +2627,7 @@ fn validation_expansion(
                         next: source.first_child,
                         remaining: 2,
                         scope,
+                        depth,
                     }),
                     None,
                 ]),
@@ -2623,6 +2639,7 @@ fn validation_expansion(
                             .ok_or(SelectedTraceMatchCompileRejection::SystemLimit)?,
                         key: true,
                         scope,
+                        depth,
                     }),
                     None,
                 ]),
@@ -2635,6 +2652,7 @@ fn validation_expansion(
             remaining,
             key,
             scope,
+            depth,
         } => {
             if remaining == 0 {
                 return if next.is_none() {
@@ -2654,6 +2672,7 @@ fn validation_expansion(
                     ValidationTask::Expr {
                         node: edge.child,
                         scope,
+                        depth: depth + 1,
                     }
                 }),
                 Some(ValidationTask::ExprMapChildren {
@@ -2661,6 +2680,7 @@ fn validation_expansion(
                     remaining: remaining - 1,
                     key: !key,
                     scope,
+                    depth,
                 }),
             ])
         }
@@ -2668,6 +2688,7 @@ fn validation_expansion(
             next,
             remaining,
             scope,
+            depth,
         } => {
             if remaining == 0 {
                 return if next.is_none() {
@@ -2684,11 +2705,13 @@ fn validation_expansion(
                 Some(ValidationTask::Expr {
                     node: edge.child,
                     scope,
+                    depth: depth + 1,
                 }),
                 Some(ValidationTask::ExprChildren {
                     next: edge.next,
                     remaining: remaining - 1,
                     scope,
+                    depth,
                 }),
             ])
         }
@@ -5716,6 +5739,55 @@ mod tests {
             validate_builder(&mut over_bound, TraceMatchSpecTarget::Call),
             Err(SelectedTraceMatchCompileRejection::SystemLimit)
         ));
+    }
+
+    #[test]
+    fn expression_nesting_limit_excludes_literal_graphs_and_siblings() {
+        let nested_or = |depth| {
+            let mut events = Vec::new();
+            for _ in 0..depth {
+                events.push(OwnedTermBoundedVisitEvent::BeginTuple { arity: 3 });
+                events.push(atom("or"));
+            }
+            events.push(atom("true"));
+            for _ in 0..depth {
+                events.push(atom("true"));
+                events.push(OwnedTermBoundedVisitEvent::End);
+            }
+            events
+        };
+        let specification = |guards| list(vec![clause(vec![atom("_")], guards, Vec::new())]);
+        let accepted = specification(vec![nested_or(MAX_SELECTED_EXPRESSION_DESCENTS)]);
+        validate_builder(
+            &mut build_source_index(&accepted),
+            TraceMatchSpecTarget::Call,
+        )
+        .unwrap();
+
+        let rejected = specification(vec![nested_or(5000)]);
+        assert!(matches!(
+            validate_builder(
+                &mut build_source_index(&rejected),
+                TraceMatchSpecTarget::Call
+            ),
+            Err(SelectedTraceMatchCompileRejection::SystemLimit)
+        ));
+        let literal = specification(vec![call(
+            "is_tuple",
+            vec![call("const", vec![nested_or(5000)])],
+        )]);
+        validate_builder(
+            &mut build_source_index(&literal),
+            TraceMatchSpecTarget::Call,
+        )
+        .unwrap();
+
+        let siblings = specification((0..5000).map(|_| vec![atom("true")]).collect());
+        validate_builder(
+            &mut build_source_index(&siblings),
+            TraceMatchSpecTarget::Call,
+        )
+        .unwrap();
     }
 
     #[test]

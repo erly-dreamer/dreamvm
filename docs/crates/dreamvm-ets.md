@@ -100,6 +100,17 @@ backtrace-depth option at compilation and lower current-stacktrace expressions
 into depth-qualified recipes, matching OTP's compile-time clamp. Runtime
 metadata providers and canonical term builders execute these recipes.
 
+Expression validation permits at most 4096 recursive descents per guard or
+body expression and reports `system_limit` beyond that resource bound.
+Sibling expressions and literal graphs inside `const` do not consume this
+nesting budget. The syntax-node bound remains independent. OTP's
+`erl_db_util.c` guards recursive expression compilation with the scheduler
+stack limit; this numeric limit is DREAM's selected compiler resource bound,
+not a universal OTP threshold. OTP's scheduler stack configuration and native
+frame sizes can change its boundary. The pinned default scheduler accepts a
+4096-level nested OR and rejects a 5000-level expression with `system_limit`,
+while accepting the same deep graph inside `const`.
+
 The same compiler can qualify the table match-specification dialect. It
 retains general object heads, shared guard primitives, constructors and
 literal roles, excludes trace-only operations, and rejects an empty table
