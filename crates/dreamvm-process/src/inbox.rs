@@ -12980,10 +12980,29 @@ impl Inbox {
 
     // -- internal helpers ---------------------------------------------------
 
-    /// Physical index of the first message entry at or after `start`, if any.
+    /// Scan ordinary messages without crossing an unfinished arrival placeholder.
     #[inline]
     fn first_message_index_from(&self, start: usize) -> Option<usize> {
-        (start..self.entries.len()).find(|&i| matches!(self.entries[i], InboxEntry::Message { .. }))
+        for index in start..self.entries.len() {
+            match &self.entries[index] {
+                InboxEntry::Message { .. } => return Some(index),
+                InboxEntry::Signal(signal)
+                    if matches!(signal.as_ref(), Signal::DeferredMessage { .. }) =>
+                {
+                    return None;
+                }
+                InboxEntry::Signal(_) => {}
+            }
+        }
+        None
+    }
+
+    /// Preserve the unresolved coordinate when a receive exhausts its visible prefix.
+    fn ordinary_receive_scan_end(&self, start: usize) -> usize {
+        (start..self.entries.len()).find(|&index| matches!(
+            &self.entries[index],
+            InboxEntry::Signal(signal) if matches!(signal.as_ref(), Signal::DeferredMessage { .. })
+        )).unwrap_or(self.entries.len())
     }
 
     #[inline]
@@ -13166,7 +13185,7 @@ impl Inbox {
             return Ok(Some(candidate));
         }
         let Some(index) = self.first_message_index_from(cursor.ordinary) else {
-            cursor.ordinary = self.entries.len();
+            cursor.ordinary = self.ordinary_receive_scan_end(cursor.ordinary);
             return Ok(None);
         };
         let candidate = ResidentMailboxAwaitCandidate {
@@ -13574,7 +13593,7 @@ impl Inbox {
         }
         self.save_ptr = match self.first_message_index_from(self.save_ptr) {
             Some(i) => i + 1,
-            None => self.entries.len(),
+            None => self.ordinary_receive_scan_end(self.save_ptr),
         };
     }
 
