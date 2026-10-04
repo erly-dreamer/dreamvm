@@ -1752,14 +1752,19 @@ publication resets covered accumulators for enable, restart, and clear, while
 pause retains readable counts. Successful module publication replaces the old
 generation's time rows and cursors before installing deferred active rows.
 Slot entry resets open cursor timestamps and slot exit charges elapsed execution,
-so time spent parked or running another process is excluded. Successful common call admission advances count independently of process
-call tracing and time only for the session's actual call association. The
+so time spent parked or running another process is excluded. The same fast
+gate counts installed paused patterns because their already-open return
+cursors still receive these scheduling adjustments. Successful common call
+admission advances count independently of process call tracing and time only
+for the session's actual call association. The
 existing return mark carries the previous instrumented MFA per session;
-normal and tail returns restore it without adding another call count. A
-committed exception unwind consumes discarded marks in reverse before
+normal and tail returns restore it without adding another call count. The
+process's existing selected-call nonce qualifies both the current cursor and
+its previous invocation, preventing an older same-MFA frame from restoring a
+reset or replaced cursor. A committed exception unwind consumes discarded marks in reverse before
 truncating the actual frames. Profile scratch refusal leaves the completed
-event preflight retained, so neither events nor profile entry replay. Meta option
-admission and independent event execution remain unfinished.
+event preflight retained, so neither events nor profile entry replay. Meta
+option admission and independent event execution remain unfinished.
 
 That prune retracts a pattern, so it must run exactly once per generation that
 becomes current, and never again for the same one. It is reached from the export

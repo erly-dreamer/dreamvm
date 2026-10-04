@@ -703,15 +703,14 @@ pub struct VmRegistries {
     pub sessions_with_patterns: AtomicU64,
     /// Number of sessions with at least one active call-count pattern.
     ///
-    /// Read by `maybe_increment_call_count` with `Ordering::Relaxed` to skip
+    /// Read by selected call admission with `Ordering::Relaxed` to skip
     /// the write-lock acquisition when no session has call_count tracking.
     pub sessions_with_call_count: AtomicU64,
-    /// Number of sessions with at least one active call-time pattern.
+    /// Number of sessions with an installed active or paused call-time pattern.
     ///
-    /// Read by the interpreter's call-enter / `return_to` hooks (via
-    /// `any_call_time_active`) with `Ordering::Relaxed` to skip the write-lock
-    /// acquisition when no session has call_time tracking. The `call_time`
-    /// analogue of `sessions_with_call_count` (the `:eprof` substrate).
+    /// Selected admission and slot accounting use this relaxed fast gate.
+    /// Paused patterns retain open return cursors, so their schedule-in/out
+    /// adjustments remain enabled even though new calls do not increment them.
     pub sessions_with_call_time: AtomicU64,
     /// Number of sessions with at least one active call-memory pattern.
     ///

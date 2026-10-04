@@ -52838,6 +52838,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return_from: false,
                     return_to: false,
                 });
+                let incarnation = self
+                    .process
+                    .next_selected_call_trace_generation
+                    .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
                 mark.profile_returns = dreamvm_bif_erlang::trace::admit_selected_call_profiles(
                     vm,
                     &self.process.pid,
@@ -52845,11 +52849,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     module.as_str(),
                     name.as_str(),
                     arity,
+                    incarnation,
                 )
                 .map_err(|_| InterpError::SelectedTraceSemanticService {
                     resume_ip: self.process.ip,
                     allocation_retry: true,
                 })?;
+                self.process.next_selected_call_trace_generation = incarnation
+                    .get()
+                    .checked_add(1)
+                    .and_then(core::num::NonZeroU64::new);
                 return Ok((!mark.profile_returns.is_empty()).then_some(mark));
             }
             // Every admission retains original Args once. A body or another
@@ -52971,6 +52980,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     holder.module.as_str(),
                     holder.function.as_str(),
                     holder.arity,
+                    holder.generation,
                 )
                 .map_err(|_| InterpError::SelectedTraceSemanticService {
                     resume_ip: self.process.ip,

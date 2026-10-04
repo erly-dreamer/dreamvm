@@ -386,6 +386,9 @@ pub struct CallTimeAcc {
 /// OTP analog: the `(ci, accumulator)` pair on `process_breakpoint_trace_t`.
 #[derive(Debug, Clone)]
 pub struct CallTimeFrame {
+    /// Exact invocation nonce from the process's selected-call generation.
+    /// Reset or replacement cannot let an older same-MFA return restore it.
+    pub incarnation: core::num::NonZeroU64,
     /// The concrete MFA key whose accumulator this frame charges on exit.
     pub mfa: MfaKey,
     /// Monotonic-microsecond timestamp of the most recent (re-)entry.

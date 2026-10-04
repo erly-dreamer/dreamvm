@@ -144,7 +144,7 @@ fn retire_selected_trace_session_locked(
     if profile_patterns_have_active(&registry.call_count_patterns) {
         decrement_session_counter(&vm.sessions_with_call_count);
     }
-    if profile_patterns_have_active(&registry.call_time_patterns) {
+    if profile_patterns_have_installed(&registry.call_time_patterns) {
         decrement_session_counter(&vm.sessions_with_call_time);
     }
     if profile_patterns_have_active(&registry.call_memory_patterns) {
@@ -1124,7 +1124,7 @@ impl PreparedSelectedModuleTracePublication<'_> {
                 .expect("prepared session remains locked");
             let before = ordinary_patterns_active(registry);
             let count_before = profile_patterns_have_active(&registry.call_count_patterns);
-            let time_before = profile_patterns_have_active(&registry.call_time_patterns);
+            let time_before = profile_patterns_have_installed(&registry.call_time_patterns);
             for replay in modules {
                 let name = replay.module.as_str();
                 let retired = &mut self.retired;
@@ -1167,7 +1167,7 @@ impl PreparedSelectedModuleTracePublication<'_> {
                 ),
                 (
                     time_before,
-                    profile_patterns_have_active(&registry.call_time_patterns),
+                    profile_patterns_have_installed(&registry.call_time_patterns),
                     &self.vm.sessions_with_call_time,
                 ),
             ] {
@@ -1444,7 +1444,7 @@ pub fn publish_selected_call_pattern_options_if_generation(
         .chain(registry.local_patterns.values())
         .any(|value| !matches!(value, MatchSpecValue::Disable));
     let was_count = profile_patterns_have_active(&registry.call_count_patterns);
-    let was_time = profile_patterns_have_active(&registry.call_time_patterns);
+    let was_time = profile_patterns_have_installed(&registry.call_time_patterns);
     let enabling = !matches!(&publication, SelectedTracePatternPublication::Disable);
     let ordinary = options.local || (options.call_count.is_none() && options.call_time.is_none());
     if ordinary {
@@ -1567,7 +1567,7 @@ pub fn publish_selected_call_pattern_options_if_generation(
         (was_count, is_count, &vm.sessions_with_call_count),
         (
             was_time,
-            profile_patterns_have_active(&registry.call_time_patterns),
+            profile_patterns_have_installed(&registry.call_time_patterns),
             &vm.sessions_with_call_time,
         ),
     ] {
@@ -2913,6 +2913,17 @@ fn profile_patterns_have_active(
     patterns
         .values()
         .any(|state| matches!(state, ProfilePatternState::Active))
+}
+
+fn profile_patterns_have_installed(
+    patterns: &std::collections::HashMap<MfaKey, ProfilePatternState>,
+) -> bool {
+    patterns.values().any(|state| {
+        matches!(
+            state,
+            ProfilePatternState::Active | ProfilePatternState::Paused
+        )
+    })
 }
 
 /// The module-scope pattern key `{M,'_','_'}`.
@@ -5529,12 +5540,12 @@ fn covering_call_count_keys(concrete: &MfaKey) -> [MfaKey; 4] {
 /// Whether any session has `call_count` tracking active right now.
 ///
 /// The interpreter's local-`call` arm builds the callee MFA name strings and
-/// scans `function_at_ip` only to feed [`maybe_increment_call_count`]. Both
+/// scans `function_at_ip` only to feed [`admit_selected_call_profiles`]. Both
 /// the name allocations and the O(n) lookup are pure tax on a non-traced hot
 /// loop (e.g. `fib/1`, which is one `call` per recursion and runs 2^N times).
 /// This probe lets that arm skip the whole block when no call_count session is
 /// active -- the same `sessions_with_call_count == 0` fast-path
-/// [`maybe_increment_call_count`] checks internally, exposed so the *caller*
+/// [`admit_selected_call_profiles`] checks internally, exposed so the *caller*
 /// can avoid the work too, not just the callee's body.
 ///
 /// One relaxed atomic load through the slot-scoped VM registry borrow; the
@@ -5559,7 +5570,7 @@ pub fn any_call_count_active() -> bool {
 pub struct CallProfileActivity {
     /// At least one trace session has call-count profiling active.
     pub call_count: bool,
-    /// At least one trace session has call-time profiling active.
+    /// At least one trace session has a call-time pattern installed.
     pub call_time: bool,
     /// At least one trace session has call-memory profiling active.
     pub call_memory: bool,
@@ -5596,7 +5607,8 @@ pub fn any_call_profile_active() -> bool {
 pub struct SelectedCallTimeReturnMark {
     session_id: u64,
     entered: MfaKey,
-    previous: Option<MfaKey>,
+    incarnation: core::num::NonZeroU64,
+    previous: Option<(MfaKey, core::num::NonZeroU64)>,
 }
 
 /// Admit all counter storage before advancing one successful call's profiles.
@@ -5610,6 +5622,7 @@ pub fn admit_selected_call_profiles(
     module: &str,
     function: &str,
     arity: u32,
+    incarnation: core::num::NonZeroU64,
 ) -> Result<Vec<SelectedCallTimeReturnMark>, std::collections::TryReserveError> {
     fn key(
         module: &str,
@@ -5676,11 +5689,15 @@ pub fn admit_selected_call_profiles(
             let previous = registry
                 .call_time_cursors
                 .get(pid)
-                .map(|frame| key(&frame.mfa.module, &frame.mfa.function, frame.mfa.arity))
+                .map(|frame| {
+                    key(&frame.mfa.module, &frame.mfa.function, frame.mfa.arity)
+                        .map(|mfa| (mfa, frame.incarnation))
+                })
                 .transpose()?;
             marks.push(SelectedCallTimeReturnMark {
                 session_id: *session,
                 entered: key(module, function, arity)?,
+                incarnation,
                 previous,
             });
             Some((
@@ -5720,6 +5737,7 @@ pub fn admit_selected_call_profiles(
                 pid.clone(),
                 CallTimeFrame {
                     mfa: cursor_key,
+                    incarnation,
                     entered_us: now,
                 },
             );
@@ -5752,13 +5770,13 @@ pub fn restore_selected_call_time(
         if !registry
             .call_time_cursors
             .get(pid)
-            .is_some_and(|frame| frame.mfa == mark.entered)
+            .is_some_and(|frame| frame.mfa == mark.entered && frame.incarnation == mark.incarnation)
         {
             continue;
         }
         call_time_flush_cursor(registry, pid, now);
         match mark.previous {
-            Some(previous)
+            Some((previous, incarnation))
                 if profile_pattern_is_installed(&registry.call_time_patterns, &previous) =>
             {
                 let frame = registry
@@ -5766,102 +5784,12 @@ pub fn restore_selected_call_time(
                     .get_mut(pid)
                     .expect("checked cursor remains locked");
                 frame.mfa = previous;
+                frame.incarnation = incarnation;
                 frame.entered_us = now;
             }
             _ => {
                 registry.call_time_cursors.remove(pid);
             }
-        }
-    }
-}
-
-/// Fire call-profile enter hooks for a dispatched call.
-///
-/// `call_count` is process-independent and must fire even when the caller does
-/// not have `TRACE_CALLS`. `call_time` and `call_memory` keep OTP's per-process
-/// `TRACE_CALLS` gate. The common no-profile path returns after one combined
-/// activity probe, avoiding three separate registry lookups at every call site.
-#[inline]
-pub fn call_profile_enter(
-    pid: &DreamPid,
-    process_trace_flags: u32,
-    now_words: u64,
-    module: &str,
-    function: &str,
-    arity: u32,
-) {
-    let active = call_profile_activity();
-    if !active.any() {
-        return;
-    }
-
-    if active.call_count {
-        maybe_increment_call_count(module, function, arity);
-    }
-
-    if process_trace_flags & dreamvm_trace::flags::TRACE_CALLS == 0 {
-        return;
-    }
-    if active.call_time {
-        call_time_enter(pid, process_trace_flags, module, function, arity);
-    }
-    if active.call_memory {
-        maybe_increment_call_memory(pid, process_trace_flags, now_words, module, function, arity);
-    }
-}
-
-/// Unconditionally increment the per-MFA call_count counter for every session
-/// that has call_count tracking enabled for `(module, function, arity)`.
-///
-/// This must be called at every call dispatch site **without** gating on the
-/// process's `TRACE_CALLS` PCB flag.  OTP implements call_count as a code-pointer
-/// breakpoint (`erts_atomic_inc_nob(&bp->count->acount)` in `beam_bp.c:1079`)
-/// that fires for every call when the `call_count` breakpoint is installed,
-/// regardless of per-process trace flags.  `tprof:profile/4` uses only
-/// `trace:function` (pattern-side) and never sets `TRACE_CALLS` on the profiled
-/// process, so the process-gated `emit_call_event` path never runs for it.
-///
-/// **Fast-path:** returns immediately when `SESSIONS_WITH_CALL_COUNT == 0`
-/// (no session has any call_count tracking active) so the interpreter's
-/// hot-path pays only a single relaxed atomic load in the common case.
-///
-/// OTP source: `erts/emulator/beam/beam_bp.c` -- `erts_atomic_inc_nob(&bp->count->acount)`.
-///
-/// # Panics
-///
-/// Panics if the current VM's `trace` `RwLock` is poisoned, i.e. a prior
-/// holder of the write lock panicked while holding it.
-pub fn maybe_increment_call_count(module: &str, function: &str, arity: u32) {
-    // Fast-path: no session has call_count tracking active. Borrow the current
-    // VM registry for the zero check so an untraced call site does not clone the
-    // slot-scoped Arc on every dispatch.
-    if !any_call_count_active() {
-        return;
-    }
-
-    let concrete_key = MfaKey {
-        module: module.to_string(),
-        function: function.to_string(),
-        arity,
-    };
-    // The concrete call-site key. OTP keeps a per-code-info `call_count` word
-    // for every function the breakpoint covers, so the count for a wildcard
-    // pattern (`{'_','_','_'}` -- what `cprof:start/0` installs) still lands on
-    // the *specific* MFA's counter, and `trace_info({M,F,A}, call_count)` reads
-    // that specific counter back. DREAM mirrors this by always accumulating on
-    // the concrete MFA key whenever *any* covering pattern (exact or wildcard)
-    // is enabled -- never on the wildcard bucket itself -- so per-MFA read-back
-    // works for cprof's module-wide profile.
-    let concrete = &concrete_key;
-
-    let vm = trace_vm();
-    let mut map = vm.trace.write().unwrap();
-    for reg in map.0.values_mut() {
-        if !profile_patterns_have_active(&reg.call_count_patterns) {
-            continue;
-        }
-        if profile_pattern_is_active(&reg.call_count_patterns, concrete) {
-            *reg.call_counts.entry(concrete.clone()).or_insert(0) += 1;
         }
     }
 }
@@ -5954,9 +5882,9 @@ impl Drop for SelectedCallTimeSlot {
 /// this entry until the *next* instrumented call in this pid is attributed to
 /// this MFA.
 ///
-/// The `call_memory` analogue of [`call_time_enter`]: it bumps the per-pid call
+/// The `call_memory` analogue of [`admit_selected_call_profiles`]: it bumps the per-pid call
 /// COUNT (the OTP-exact column `tprof` folds) and advances the per-pid single-
-/// slot memory cursor. Where `call_time_enter` reads the monotonic clock,
+/// slot memory cursor. Where selected call-time admission reads the monotonic clock,
 /// `call_memory_enter` reads the caller-supplied cumulative allocated-word count
 /// (`now_words`), the DREAM analogue of OTP's `get_allocated_words(c_p, ...)`.
 ///
@@ -6042,10 +5970,9 @@ pub fn maybe_increment_call_memory(
 /// call_memory-covered. This is OTP's `pbt->ci = prev_info` restore: heap the
 /// caller allocates between this return and its own next instrumented call is
 /// charged to the caller, not the callee. The `call_memory` analogue of
-/// [`call_time_return`], plus the caller-restore refinement OTP's
-/// `erts_call_trace_return` performs (which DREAM's call_time intentionally
-/// drops, since wall-time exclusivity is not the same correctness lever as the
-/// allocated-word attribution `tprof`'s `Words > 0` filter depends on).
+/// [`restore_selected_call_time`], plus the caller-restore refinement OTP's
+/// `erts_call_trace_return` performs. Selected call-time returns additionally
+/// retain the previous instrumented function on the actual return mark.
 ///
 /// `caller` is `None` when the return IP resolves to no enclosing function (the
 /// top frame / a sentinel), in which case the cursor is simply cleared.
@@ -6094,7 +6021,7 @@ pub fn call_memory_return(pid: &DreamPid, now_words: u64, caller: Option<(&str, 
     }
 }
 
-/// The `call_memory` analogue of [`call_time_charge_interval`]: charge a
+/// The `call_memory` analogue of selected call-time admission and return: charge a
 /// COMPLETED call's allocated-word delta to `(module, function, arity)`.
 ///
 /// Same three steps, denominated in the process's cumulative allocated-word
@@ -6179,24 +6106,6 @@ pub fn call_memory_charge_interval(
 // call_time -- per-MFA, per-pid call timing (:eprof substrate)
 // ---------------------------------------------------------------------------
 
-/// Whether any session has `call_time` tracking active right now.
-///
-/// The `call_time` analogue of [`any_call_count_active`]. The interpreter's
-/// call-enter and `return_to` hooks read this (one relaxed atomic load through
-/// the slot-scoped VM registry borrow) to skip all per-pid cursor bookkeeping
-/// when no eprof-style session is profiling.
-#[inline]
-pub fn any_call_time_active() -> bool {
-    // Hot per-call trace gate: borrow, don't clone the shared `Arc` (R6 #31).
-    crate::vm_registries::with_current_or_fallback(|vm| {
-        vm.sessions_with_call_time.load(Ordering::Relaxed) != 0
-    })
-}
-
-/// Flush the per-pid timing cursor for `reg` at time `now`: charge the elapsed
-/// `now - entered` into the currently-active MFA's accumulator. Shared by
-/// `call_time_enter` (flush previous before advancing) and `call_time_return`
-/// (flush then clear). Returns nothing; leaves the cursor in place.
 fn call_time_flush_cursor(reg: &mut TraceRegistry, pid: &DreamPid, now: u64) {
     if let Some(frame) = reg.call_time_cursors.get(pid) {
         let elapsed = now.saturating_sub(frame.entered_us);
@@ -6206,236 +6115,6 @@ fn call_time_flush_cursor(reg: &mut TraceRegistry, pid: &DreamPid, now: u64) {
             .and_then(|m| m.get_mut(pid))
         {
             acc.time_us = acc.time_us.saturating_add(elapsed);
-        }
-    }
-}
-
-/// Record a call-enter for `(pid, module, function, arity)` under any session
-/// that has `call_time` tracking covering that MFA.
-///
-/// This is the `call_time` analogue of [`maybe_increment_call_count`]: it bumps
-/// the per-pid call COUNT (the OTP-exact column eprof reports) and advances the
-/// per-pid single-slot timing cursor so the wall time from this entry until the
-/// *next* instrumented call in this pid is charged to this MFA.
-///
-/// **Timing model:** OTP keeps a per-process cursor
-/// (`process_breakpoint_trace_t`) of the currently-running instrumented MFA
-/// plus its entry timestamp; on each call-enter the previously-active MFA's
-/// elapsed time is flushed and the cursor advances. DREAM mirrors that enter-
-/// side flush with a single per-pid slot. [`SelectedCallTimeSlot`] excludes
-/// scheduled-out intervals. The selected return trap
-/// restores the previous instrumented function through the selected frame
-/// marks, including an unprofiled intermediate caller.
-///
-/// **`process_trace_flags` gate:** OTP only fires the call_time breakpoint when
-/// the calling process has `F_TRACE_CALLS` set (`beam_bp.c::do_session_breakpoint`:
-/// `ERTS_BPF_TIME_TRACE_ACTIVE` is masked off if `!IS_SESSION_TRACED_FL(ref,
-/// F_TRACE_CALLS)`). Pass the process PCB's `trace_flags` field here; when it
-/// does not have `TRACE_CALLS` set, this function is a no-op.
-///
-/// **Fast-path:** returns immediately when no session has `call_time` active
-/// or the process has no call trace flag.
-///
-/// OTP source: `erts/emulator/beam/beam_bp.c::erts_trace_call_acc`.
-///
-/// # Panics
-///
-/// Panics if the current VM's `trace` `RwLock` is poisoned, i.e. a prior
-/// holder of the write lock panicked while holding it.
-pub fn call_time_enter(
-    pid: &DreamPid,
-    process_trace_flags: u32,
-    module: &str,
-    function: &str,
-    arity: u32,
-) {
-    if !any_call_time_active() {
-        return;
-    }
-    // OTP: call_time only fires when the process has F_TRACE_CALLS.
-    // beam_bp.c::do_session_breakpoint strips ERTS_BPF_TIME_TRACE_ACTIVE when
-    // !IS_SESSION_TRACED_FL(ref, F_TRACE_CALLS).
-    if process_trace_flags & dreamvm_trace::flags::TRACE_CALLS == 0 {
-        return;
-    }
-    let now = monotonic_micros();
-    let concrete = MfaKey {
-        module: module.to_string(),
-        function: function.to_string(),
-        arity,
-    };
-    let vm = trace_vm();
-    let mut map = vm.trace.write().unwrap();
-    for reg in map.0.values_mut() {
-        if !profile_patterns_have_active(&reg.call_time_patterns) {
-            continue;
-        }
-        if !profile_pattern_is_active(&reg.call_time_patterns, &concrete) {
-            // This MFA is not covered by this session's call_time patterns.
-            continue;
-        }
-        // Flush the previously-active MFA's elapsed time before advancing the
-        // cursor to this callee. OTP: `sitem.accumulator = accum - pbt->accumulator`.
-        call_time_flush_cursor(reg, pid, now);
-        // Bump this callee's per-pid count.
-        let acc = reg
-            .call_times
-            .entry(concrete.clone())
-            .or_default()
-            .entry(pid.clone())
-            .or_default();
-        acc.count = acc.count.saturating_add(1);
-        // Advance the cursor to this MFA at `now`.
-        reg.call_time_cursors.insert(
-            pid.clone(),
-            CallTimeFrame {
-                mfa: concrete.clone(),
-                entered_us: now,
-            },
-        );
-    }
-}
-
-/// Record a return for `pid` under any session that has `call_time` tracking:
-/// flush the currently-active MFA's elapsed time and clear the per-pid cursor
-/// so the next instrumented call starts fresh.
-///
-/// Best-effort companion to [`call_time_enter`]; not required for COUNT
-/// correctness (counts come from enter alone). Fired from the interpreter's
-/// `return_to`/exit seam to bound the open interval.
-///
-/// OTP source: `erts/emulator/beam/beam_bp.c::erts_call_trace_return`.
-///
-/// # Panics
-///
-/// Panics if the current VM's `trace` `RwLock` is poisoned, i.e. a prior
-/// holder of the write lock panicked while holding it.
-pub fn call_time_return(pid: &DreamPid) {
-    if !any_call_time_active() {
-        return;
-    }
-    let now = monotonic_micros();
-    let vm = trace_vm();
-    let mut map = vm.trace.write().unwrap();
-    for reg in map.0.values_mut() {
-        if reg.call_time_cursors.contains_key(pid) {
-            call_time_flush_cursor(reg, pid, now);
-            reg.call_time_cursors.remove(pid);
-        }
-    }
-}
-
-/// The monotonic microsecond reading a completed-interval charge needs at the
-/// OPENING edge of a call, or `0` when no session is tracking `call_time` (in
-/// which case [`call_time_charge_interval`] never reads it). Keeps the gate and
-/// the clock in one place, so a caller that must sample before it knows whether
-/// the call will be charged does not duplicate either.
-#[inline]
-#[must_use]
-pub fn call_time_now_if_active() -> u64 {
-    if any_call_time_active() {
-        monotonic_micros()
-    } else {
-        0
-    }
-}
-/// Charge a COMPLETED call interval to `(module, function, arity)` for `pid`.
-///
-/// The enter-side [`call_time_enter`] assumes the call is beginning now: it
-/// flushes the previous cursor at the current instant and leaves the new MFA
-/// cursor open. That is the wrong shape for a seam that can only fire once the
-/// call is already OVER, which is the situation for an MFA served by an
-/// interpreter intercept: which arm of the ordered chain claims an MFA is only
-/// decidable by running it, so the trace seam runs after the body. Opening a
-/// cursor there would charge the caller with the callee's time and then charge
-/// the callee with the caller's next span.
-///
-/// A finished call needs no cursor. Both ends of the interval are known, so
-/// this charges `now_us - entered_us` to the callee directly and repairs the
-/// surrounding attribution the way an enter/return pair would have:
-///
-/// 1. the previously-active MFA is flushed as of `entered_us`, so the caller is
-///    charged up to the moment this call began and not through it;
-/// 2. the callee's per-pid count and accumulated time are bumped;
-/// 3. the cursor is re-armed onto `caller` at the closing instant, so the
-///    caller resumes accumulating from the moment this call returned.
-///
-/// `caller` is the MFA that regains control, or `None` when it resolves to no
-/// enclosing function, in which case the cursor is cleared. Re-arming only
-/// happens when the caller MFA is itself covered by the session's patterns,
-/// matching [`call_memory_return`].
-///
-/// OTP has no separate primitive here: `erts_trace_call_acc` and
-/// `erts_call_trace_return` bracket the same interval across two breakpoint
-/// events, because OTP can arm the breakpoint before the body runs. This is the
-/// same accounting expressed as one event.
-///
-/// # Panics
-///
-/// Panics if the current VM's `trace` `RwLock` is poisoned, i.e. a prior
-/// holder of the write lock panicked while holding it.
-pub fn call_time_charge_interval(
-    pid: &DreamPid,
-    process_trace_flags: u32,
-    module: &str,
-    function: &str,
-    arity: u32,
-    entered_us: u64,
-    caller: Option<(&str, &str, u32)>,
-) {
-    if !any_call_time_active() {
-        return;
-    }
-    // The closing edge is *now*: this runs at the instant the call finished.
-    let now_us = monotonic_micros();
-    if process_trace_flags & dreamvm_trace::flags::TRACE_CALLS == 0 {
-        return;
-    }
-    let concrete = MfaKey {
-        module: module.to_string(),
-        function: function.to_string(),
-        arity,
-    };
-    let caller_key = caller.map(|(m, f, a)| MfaKey {
-        module: m.to_string(),
-        function: f.to_string(),
-        arity: a,
-    });
-    let elapsed = now_us.saturating_sub(entered_us);
-    let vm = trace_vm();
-    let mut map = vm.trace.write().unwrap();
-    for reg in map.0.values_mut() {
-        if !profile_patterns_have_active(&reg.call_time_patterns) {
-            continue;
-        }
-        if !profile_pattern_is_active(&reg.call_time_patterns, &concrete) {
-            continue;
-        }
-        // (1) The caller's span ends where this call began, not where it ended.
-        call_time_flush_cursor(reg, pid, entered_us);
-        // (2) The callee's own count and time.
-        let acc = reg
-            .call_times
-            .entry(concrete.clone())
-            .or_default()
-            .entry(pid.clone())
-            .or_default();
-        acc.count = acc.count.saturating_add(1);
-        acc.time_us = acc.time_us.saturating_add(elapsed);
-        // (3) The caller resumes accumulating from the return.
-        match &caller_key {
-            Some(back) if profile_pattern_is_active(&reg.call_time_patterns, back) => {
-                reg.call_time_cursors.insert(
-                    pid.clone(),
-                    CallTimeFrame {
-                        mfa: back.clone(),
-                        entered_us: now_us,
-                    },
-                );
-            }
-            _ => {
-                reg.call_time_cursors.remove(pid);
-            }
         }
     }
 }
