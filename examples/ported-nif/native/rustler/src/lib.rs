@@ -22,6 +22,11 @@ rustler::atoms! {
     tracer_trace = "trace",
     tracer_discard = "discard",
     tracer_trace_status = "trace_status",
+    tracer_call = "call",
+    tracer_remove = "remove",
+    meta_emit,
+    meta_remove,
+    custom_meta,
     tracer_send = "send",
     tracer_ok = "ok",
     custom_status = "custom.status",
@@ -1807,9 +1812,14 @@ fn tag(label: String, number: i64) -> (String, i64) {
 // OTP tracer callbacks run without a calling BEAM process. Keep the exact
 // authored state and event terms in this callback's environment.
 #[nif]
-fn enabled(tag: Atom, _state: rustler::Term<'_>, _tracee: rustler::Term<'_>) -> Atom {
-    let _ = tag;
-    tracer_discard()
+fn enabled(tag: Atom, state: rustler::Term<'_>, _tracee: rustler::Term<'_>) -> Atom {
+    let marker: Option<(LocalPid, (Atom, rustler::Term<'_>, rustler::Term<'_>))> =
+        state.decode().ok();
+    match marker.map(|(_, (mode, _, _))| mode) {
+        Some(mode) if tag == tracer_trace_status() && mode == meta_remove() => tracer_remove(),
+        Some(mode) if tag == tracer_call() && mode == meta_emit() => tracer_trace(),
+        _ => tracer_discard(),
+    }
 }
 
 // The send fixture requires these optional callbacks: a generic fallback
@@ -1826,13 +1836,18 @@ fn enabled_send(tag: Atom, _state: rustler::Term<'_>, _tracee: rustler::Term<'_>
 #[nif]
 fn trace<'a>(
     env: rustler::Env<'a>,
-    _tag: Atom,
-    _state: rustler::Term<'a>,
-    _tracee: rustler::Term<'a>,
-    _message: rustler::Term<'a>,
-    _options: rustler::Term<'a>,
+    tag: Atom,
+    state: rustler::Term<'a>,
+    tracee: rustler::Term<'a>,
+    message: rustler::Term<'a>,
+    options: rustler::Term<'a>,
 ) -> rustler::NifResult<Atom> {
-    let _ = env;
+    let (observer, _marker): (LocalPid, rustler::Term<'a>) = state.decode()?;
+    env.send(
+        &observer,
+        (custom_meta(), tag, state, tracee, message, options),
+    )
+    .map_err(|_| rustler::Error::BadArg)?;
     Ok(tracer_ok())
 }
 

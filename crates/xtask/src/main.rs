@@ -2406,7 +2406,7 @@ fn cmd_check_rustler_oracle() -> Result<(), String> {
     // isolates callback delivery and association replacement from codec output.
     let fixture_directory = root.join("crates/dreamvm-test-fixtures/fixtures");
     let tracer_expression = format!(
-        "Application.ensure_all_started(:ported_nif); true = :code.add_patha(String.to_charlist({:?})); IO.puts(\"PORTED_NIF_CUSTOM_TRACER=#{{:selected_custom_tracer.run()}}\")",
+        "Application.ensure_all_started(:ported_nif); {{:module, PortedNif.Native}} = :code.ensure_loaded(PortedNif.Native); true = :code.add_patha(String.to_charlist({:?})); IO.puts(\"PORTED_NIF_CUSTOM_TRACER=#{{:selected_custom_tracer.run()}}\")",
         fixture_directory.to_string_lossy(),
     );
     let tracer_oracle = Command::new("mise")

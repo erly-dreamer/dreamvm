@@ -736,7 +736,7 @@ fn trace_profile_validation_and_publication_match_otp() {
     );
     assert_eq!(
         tagged_line(&dream_output, "meta_execution_observed"),
-        "meta_execution_observed|false",
-        "DREAM's documented meta-execution gap changed unexpectedly:\n{dream_output}"
+        tagged_line(&otp_output, "meta_execution_observed"),
+        "isolated meta delivery differs from pinned OTP:\n{dream_output}"
     );
 }

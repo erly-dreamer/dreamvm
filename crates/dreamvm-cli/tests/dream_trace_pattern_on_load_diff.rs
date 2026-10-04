@@ -121,6 +121,7 @@ main([Dir]) ->
 
     %% The `call` MESSAGE surface, same ordering.
     line("j_on_load_call_events", late_call_events(Bin)),
+    line("k_on_load_meta_events", late_meta_events(Bin)),
 
     io:format("done -> ok~n"),
     halt(0).
@@ -141,6 +142,27 @@ late_call_events(Bin) ->
     receive
         {events, Events} -> [Mfa || {dream_late_mod, _, _} = Mfa <- Events]
     after 5000 -> timeout
+    end.
+
+%% Meta tracing reaches newly loaded code independently of process call flags.
+late_meta_events(Bin) ->
+    Collector = spawn(fun() -> collect_meta([]) end),
+    _ = erlang:trace_pattern(on_load, true, [{meta, Collector}]),
+    ok = load(Bin),
+    ok = dream_late_mod:f(),
+    _ = erlang:trace_pattern(on_load, false, [meta]),
+    Collector ! {dump, self()},
+    receive
+        {events, Events} -> [Event || {{dream_late_mod, _, _}, true} = Event <- Events]
+    after 5000 -> timeout
+    end.
+
+collect_meta(Acc) ->
+    receive
+        {dump, To} -> To ! {events, lists:reverse(Acc)};
+        {trace_ts, _Pid, call, Mfa, Timestamp} ->
+            collect_meta([{Mfa, is_tuple(Timestamp) andalso tuple_size(Timestamp) =:= 3} | Acc]);
+        _ -> collect_meta(Acc)
     end.
 
 collect(Acc) ->
@@ -356,6 +378,7 @@ fn an_on_load_pattern_covers_the_modules_loaded_after_it() {
         "i_ordinary_wildcard_uncovered -> {call_count,false}",
         // Same subject on the `call` message surface.
         "j_on_load_call_events -> [{dream_late_mod,f,0}]",
+        "k_on_load_meta_events -> [{{dream_late_mod,f,[]},true}]",
         "done -> ok",
     ] {
         assert!(

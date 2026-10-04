@@ -1,8 +1,8 @@
 //! Real Rustler initialization and process-free custom tracer delivery.
 //!
 //! The committed fixture also runs against stock BEAM in the Rustler oracle.
-//! Generic callbacks discard; successful delivery therefore proves optional
-//! send callback precedence, retained State, and actual Env.send effects.
+//! The send branch proves optional callback precedence. The meta branch uses
+//! mandatory callbacks and verifies retained State and actual Env.send effects.
 
 use std::sync::Arc;
 
@@ -16,6 +16,18 @@ use rustler::{Atom, LocalPid};
 rustler::atoms! {
     /// Callback message label used by the committed tracer workload.
     custom_trace,
+    /// Mandatory meta callback message label.
+    custom_meta,
+    /// OTP call event tag.
+    call,
+    /// OTP tracer association status probe.
+    trace_status,
+    /// OTP verdict removing a tracer association.
+    remove,
+    /// State marker enabling mandatory call delivery.
+    meta_emit,
+    /// State marker removing a meta association.
+    meta_remove,
     /// OTP send event tag.
     send,
     /// OTP verdict enabling event delivery.
@@ -27,8 +39,14 @@ rustler::atoms! {
 }
 
 #[rustler::nif]
-fn enabled(_tag: Atom, _state: rustler::Term<'_>, _tracee: rustler::Term<'_>) -> Atom {
-    discard()
+fn enabled(tag: Atom, state: rustler::Term<'_>, _tracee: rustler::Term<'_>) -> Atom {
+    let marker: Option<(LocalPid, (Atom, rustler::Term<'_>, rustler::Term<'_>))> =
+        state.decode().ok();
+    match marker.map(|(_, (mode, _, _))| mode) {
+        Some(mode) if tag == trace_status() && mode == meta_remove() => remove(),
+        Some(mode) if tag == call() && mode == meta_emit() => trace(),
+        _ => discard(),
+    }
 }
 
 #[rustler::nif]
@@ -39,14 +57,19 @@ fn enabled_send(tag: Atom, _state: rustler::Term<'_>, _tracee: rustler::Term<'_>
 #[rustler::nif(name = "trace")]
 fn generic_trace<'a>(
     env: rustler::Env<'a>,
-    _tag: Atom,
-    _state: rustler::Term<'a>,
-    _tracee: rustler::Term<'a>,
-    _message: rustler::Term<'a>,
-    _options: rustler::Term<'a>,
-) -> Atom {
-    let _ = env;
-    ok()
+    tag: Atom,
+    state: rustler::Term<'a>,
+    tracee: rustler::Term<'a>,
+    message: rustler::Term<'a>,
+    options: rustler::Term<'a>,
+) -> rustler::NifResult<Atom> {
+    let (observer, _marker): (LocalPid, rustler::Term<'a>) = state.decode()?;
+    env.send(
+        &observer,
+        (custom_meta(), tag, state, tracee, message, options),
+    )
+    .map_err(|_| rustler::Error::BadArg)?;
+    Ok(ok())
 }
 
 #[rustler::nif]
