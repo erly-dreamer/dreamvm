@@ -94,7 +94,8 @@ fn phase3_otp_ac_kernelprocess_boot() {
     let atoms = sched.arc_atom_table();
     let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on the code path for the OTP-AC probe");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms)
+        .expect("pack the validated kernel application descriptor");
 
     // Build a boot script with the OTP-faithful sequence:
     //   kernelProcess(application_controller, start, [PackedKernel])

@@ -142,7 +142,8 @@ fn boot_kernel_to_ready(mut sched: Scheduler) {
     let atoms = sched.arc_atom_table();
     let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on the code path for cold-start boot");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms)
+        .expect("pack the validated kernel application descriptor");
 
     let script = BootScript {
         name: "cold_start_kernel_boot".into(),

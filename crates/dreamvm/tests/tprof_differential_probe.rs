@@ -284,7 +284,8 @@ fn tprof_profile_all_types_match_otp() {
                 let atoms = sched.arc_atom_table();
                 let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
                     .expect("kernel.app must be on the OTP code path");
-                let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+                let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms)
+                    .expect("pack the validated kernel application descriptor");
                 drop(atoms);
                 let boot = BootScript {
                     name: "tprof_differential_probe".into(),

@@ -86,7 +86,8 @@ fn httpc_client_deep_matches_c_beam() {
     let atoms = sched.arc_atom_table();
     let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on the code path for the httpc deep probe");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms)
+        .expect("pack the validated kernel application descriptor");
 
     let script = BootScript {
         name: "httpc_client_deep".into(),
