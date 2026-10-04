@@ -28459,7 +28459,7 @@ mod tests {
         }
 
         #[test]
-        fn property_fragment_local_fun_environments_match_lexical_order(
+        fn property_fragment_local_fun_environments_match_length_then_lexical_order(
             left_env in prop::collection::vec(-100_i64..100, 0..12),
             right_env in prop::collection::vec(-100_i64..100, 0..12),
         ) {
@@ -28493,9 +28493,11 @@ mod tests {
                 &right_env,
             );
             let mut workspace = PersistentSemanticWorkspace::default();
+            // OTP utils.c compares fun_num_free before comparing env terms.
             prop_assert_eq!(
                 workspace.compare_roots(&left, &right).unwrap(),
-                left_env.cmp(&right_env)
+                left_env.len().cmp(&right_env.len())
+                    .then_with(|| left_env.cmp(&right_env))
             );
             drop((left, right));
             prop_assert!(left_probe.upgrade().is_none());
