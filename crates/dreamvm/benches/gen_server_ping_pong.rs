@@ -100,7 +100,7 @@ fn bench_gen_server_ping_pong(c: &mut Criterion) {
                             black_box(std::slice::from_ref(&arg)),
                         )
                         .expect("ping_pong_bench:run/1 must not fail");
-                    black_box(result);
+                    let _ = black_box(result);
                 },
                 BatchSize::SmallInput,
             );

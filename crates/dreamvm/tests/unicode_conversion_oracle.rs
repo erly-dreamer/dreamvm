@@ -72,7 +72,7 @@ fn atom(s: &str) -> EtfTerm {
 }
 
 fn bin(bytes: &[u8]) -> EtfTerm {
-    EtfTerm::Binary(bytes.to_vec().into())
+    EtfTerm::Binary(bytes.to_vec())
 }
 
 /// `{utf16 | utf32, big | little}` encoding tuple.

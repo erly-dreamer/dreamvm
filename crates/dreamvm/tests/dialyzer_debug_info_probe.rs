@@ -66,11 +66,6 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::ExitReason;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_sched::EntryPoint;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_sched::SchedulerExitReason;
 use dreamvm_sched::{
     BootExecutor, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
@@ -172,13 +167,8 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Etf
     let mut consecutive_drains = 0;
     for _ in 0..50_000_000 {
         match sched.run_one() {
-            #[cfg(feature = "term-heap-kernel-migration")]
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
                 return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return dreamvm_etf::dream_to_etf(&value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("entry exited abnormally: {reason:?}"));
@@ -209,18 +199,9 @@ fn run_probe(
     arg: EtfTerm,
 ) -> Result<EtfTerm, String> {
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    #[cfg(feature = "term-heap-kernel-migration")]
     let entry_point = sched
         .prepare_selected_direct_entry(run_fn, &[arg])
         .expect("prepare selected debug_info entry");
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let entry_point = EntryPoint {
-        function: run_fn,
-        args: vec![
-            dreamvm_etf::etf_to_dream(&arg, sched.atom_table())
-                .expect("decode debug_info argument"),
-        ],
-    };
     let entry = sched.spawn_activated_module(module.clone(), entry_point, SpawnOpts::default());
     drive_to_exit(sched, &entry)
 }
@@ -393,7 +374,8 @@ fn debug_info_chunk_lowers_to_core_matching_c_beam() {
     let atoms = sched.arc_atom_table();
     let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on code path");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms)
+        .expect("kernel descriptor is portable");
     drop(atoms);
     let script = make_kernel_boot_script(packed_kernel);
     BootExecutor::new(&mut sched)

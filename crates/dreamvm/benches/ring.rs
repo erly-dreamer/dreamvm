@@ -69,7 +69,7 @@ fn bench_ring(c: &mut Criterion) {
                     let result = vm
                         .run_scheduled(black_box("ring"), black_box("run"), black_box(&args))
                         .expect("ring:run/2 must not fail");
-                    black_box(result);
+                    let _ = black_box(result);
                 },
                 BatchSize::SmallInput,
             );

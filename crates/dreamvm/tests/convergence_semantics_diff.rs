@@ -88,8 +88,7 @@ fn otp_oracle(call: &str) -> EtfTerm {
         .lines()
         .find_map(|line| line.trim().strip_prefix(ORACLE_MARKER))
         .unwrap_or_else(|| panic!("OTP oracle emitted no marked ETF line for {call}:\n{stdout}"));
-    let decoded = dreamvm_etf::binary_to_term(&decode_hex(hex)).expect("decode OTP oracle ETF");
-    dreamvm_etf::dream_to_etf(&decoded).expect("OTP result projects to ETF")
+    erly_etf::decode_with_prefix(&decode_hex(hex)).expect("decode OTP oracle ETF")
 }
 
 /// Run the same fixture inside DREAM.
@@ -459,7 +458,7 @@ fn fun_metadata_purged_generation_matches_pinned_otp() {
     ));
     let actual = metadata_result(&vm, &fun, &item);
     assert_eq!(actual, expected);
-    let EtfTerm::Tuple(stages) = actual else {
+    let EtfTerm::Tuple(stages) = &actual else {
         panic!("metadata stages")
     };
     assert_eq!(

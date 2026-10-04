@@ -60,7 +60,7 @@ fn bench_fib(c: &mut Criterion) {
                             black_box(std::slice::from_ref(&arg)),
                         )
                         .expect("fib:fib/1 must not fail");
-                    black_box(result);
+                    let _ = black_box(result);
                 },
                 BatchSize::SmallInput,
             );

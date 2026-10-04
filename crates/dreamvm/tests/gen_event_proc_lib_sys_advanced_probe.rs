@@ -39,9 +39,6 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::DreamModule;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::ExitReason;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_sched::SchedulerExitReason;
 use dreamvm_sched::{BEAM_INTERP_STACK_SIZE, EntryPoint, RunResult, Scheduler, SpawnOpts};
 use dreamvm_test_toolchain::OtpInstallation;
@@ -80,13 +77,8 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Etf
     let mut consecutive_idle_drains = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {
-            #[cfg(feature = "term-heap-kernel-migration")]
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
                 return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return dreamvm_etf::dream_to_etf(&value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("driver exited abnormally: {reason:?}"));

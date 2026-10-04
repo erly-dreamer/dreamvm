@@ -279,7 +279,7 @@ fn tftp_sustained_multiblock_transfer_byte_identical_to_otp() {
     let result = drive_to_exit_timed(&mut sched, &entry).expect("tftp deep probe must complete");
     let result = dreamvm_etf::owned_to_etf(result).expect("result has portable ETF projection");
     let rendered = match &result {
-        EtfTerm::Binary(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        EtfTerm::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
         other => panic!("tftp_deep_probe:run/1 must return a binary; got {other:?}"),
     };
 

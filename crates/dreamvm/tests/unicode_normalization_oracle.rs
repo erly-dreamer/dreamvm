@@ -39,7 +39,7 @@
 //! ADR 0008: real `.beam` fixtures, no mocks.
 
 use dreamvm::Vm;
-use dreamvm_term::Term;
+use erly_etf::Term;
 use erly_etf::Term as EtfTerm;
 
 #[path = "support/selected_value.rs"]
@@ -76,16 +76,19 @@ fn build_vm() -> Vm {
 // Term builders + structural comparison
 // ---------------------------------------------------------------------------
 
-/// Build a proper DREAM list from a slice of codepoints.
+/// Build portable proper-list input from a slice of codepoints.
 fn cps(slice: &[i64]) -> Term {
-    slice
-        .iter()
-        .rev()
-        .fold(Term::nil(), |t, &c| Term::cons(Term::int(c), t))
+    Term::List {
+        elements: slice
+            .iter()
+            .map(|&c| Term::Integer(i32::try_from(c).expect("codepoint fits ETF integer")))
+            .collect(),
+        tail: Box::new(Term::Nil),
+    }
 }
 
 fn atom(s: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
+    Term::Atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
 }
 
 /// An OTP-shaped expected term: integers, byte binaries, atoms, and nested
@@ -126,12 +129,7 @@ fn run_terms(
     function: &str,
     args: &[Term],
 ) -> Result<EtfTerm, dreamvm::VmError> {
-    let args = args
-        .iter()
-        .map(dreamvm_etf::dream_to_etf)
-        .collect::<Result<Vec<_>, _>>()
-        .expect("fixture input projects to ETF");
-    selected_value::run_etf(vm, module, function, &args).map(selected_value::into_etf)
+    selected_value::run_etf(vm, module, function, args).map(selected_value::into_etf)
 }
 
 /// Run an MFA through the scheduler and assert the result matches the OTP
@@ -216,7 +214,7 @@ fn nfc_binary_from_utf8_binary_input() {
         "nfc_bin_input",
         "unicode",
         "characters_to_nfc_binary",
-        &[Term::binary(vec![0x65, 0xCC, 0x81])],
+        &[Term::Binary(vec![0x65, 0xCC, 0x81])],
         Expect::Bin(vec![195, 169]),
     );
 }
@@ -728,7 +726,7 @@ fn nfc_equal_class_marks_keep_input_order() {
 /// `Elem` into a codepoint group.
 fn drive_iter(vm: &Vm, func: &str, s: Term) -> Vec<Vec<i64>> {
     let mut clusters = Vec::new();
-    let mut s = dreamvm_etf::dream_to_etf(&s).expect("fixture input projects to ETF");
+    let mut s = s;
     loop {
         let mut r = selected_value::into_etf(
             selected_value::run_etf(vm, "unicode_util", func, &[s.clone()])
@@ -791,7 +789,7 @@ fn utf8_bin(slice: &[i64]) -> Term {
         let mut buf = [0u8; 4];
         v.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
     }
-    Term::binary(v)
+    Term::Binary(v)
 }
 
 /// `unicode_util:gc/1` extended grapheme clustering. CRLF is one cluster; a
@@ -843,8 +841,15 @@ fn is_whitespace_codepoint_boundary() {
         (0x41, false),
         (0x200B, false),
     ] {
-        let got = run_terms(&vm, "unicode_util", "is_whitespace", &[Term::int(cp)])
-            .unwrap_or_else(|e| panic!("is_whitespace({cp:#x}) raised: {e:?}"));
+        let got = run_terms(
+            &vm,
+            "unicode_util",
+            "is_whitespace",
+            &[Term::Integer(
+                i32::try_from(cp).expect("codepoint fits ETF integer"),
+            )],
+        )
+        .unwrap_or_else(|e| panic!("is_whitespace({cp:#x}) raised: {e:?}"));
         let got = to_expect(&got);
         assert_eq!(
             got,
@@ -982,7 +987,7 @@ fn bom_to_encoding_utf8_bom() {
         &vm,
         "unicode",
         "bom_to_encoding",
-        &[Term::binary(vec![239, 187, 191])],
+        &[Term::Binary(vec![239, 187, 191])],
     )
     .expect("bom_to_encoding utf8 BOM");
     match &got {
@@ -1003,7 +1008,7 @@ fn bom_to_encoding_utf32_be() {
         &vm,
         "unicode",
         "bom_to_encoding",
-        &[Term::binary(vec![0, 0, 254, 255])],
+        &[Term::Binary(vec![0, 0, 254, 255])],
     )
     .expect("bom_to_encoding utf32-be");
     match &got {
@@ -1033,7 +1038,7 @@ fn bom_to_encoding_utf32_le() {
         &vm,
         "unicode",
         "bom_to_encoding",
-        &[Term::binary(vec![255, 254, 0, 0])],
+        &[Term::Binary(vec![255, 254, 0, 0])],
     )
     .expect("bom_to_encoding utf32-le");
     match &got {
@@ -1062,7 +1067,7 @@ fn bom_to_encoding_utf16_be() {
         &vm,
         "unicode",
         "bom_to_encoding",
-        &[Term::binary(vec![254, 255])],
+        &[Term::Binary(vec![254, 255])],
     )
     .expect("bom_to_encoding utf16-be");
     match &got {
@@ -1091,7 +1096,7 @@ fn bom_to_encoding_utf16_le() {
         &vm,
         "unicode",
         "bom_to_encoding",
-        &[Term::binary(vec![255, 254])],
+        &[Term::Binary(vec![255, 254])],
     )
     .expect("bom_to_encoding utf16-le");
     match &got {
@@ -1120,7 +1125,7 @@ fn bom_to_encoding_no_bom_returns_latin1_zero() {
         &vm,
         "unicode",
         "bom_to_encoding",
-        &[Term::binary(b"ABC".to_vec())],
+        &[Term::Binary(b"ABC".to_vec())],
     )
     .expect("bom_to_encoding no bom");
     match &got {
@@ -1137,7 +1142,7 @@ fn bom_to_encoding_no_bom_returns_latin1_zero() {
 #[test]
 fn bom_to_encoding_empty_returns_latin1_zero() {
     let vm = build_vm();
-    let got = run_terms(&vm, "unicode", "bom_to_encoding", &[Term::binary(vec![])])
+    let got = run_terms(&vm, "unicode", "bom_to_encoding", &[Term::Binary(vec![])])
         .expect("bom_to_encoding empty");
     match &got {
         EtfTerm::Tuple(e) if e.len() == 2 => {
@@ -1164,10 +1169,10 @@ fn bom_to_encoding_empty_returns_latin1_zero() {
 fn encoding_to_bom_all_encodings() {
     let vm = build_vm();
     fn atom(s: &str) -> Term {
-        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"))
+        Term::Atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"))
     }
     fn enc_tuple(tag: &str, end: &str) -> Term {
-        Term::tuple(vec![atom(tag), atom(end)])
+        Term::Tuple(vec![atom(tag), atom(end)])
     }
 
     let cases: &[(&str, Term, &[u8])] = &[
@@ -1242,8 +1247,15 @@ fn is_whitespace_extended_matrix() {
         (0x0041, false), // LATIN CAPITAL LETTER A
     ];
     for &(cp, expected) in cases {
-        let got = run_terms(&vm, "unicode_util", "is_whitespace", &[Term::int(cp)])
-            .unwrap_or_else(|e| panic!("is_whitespace({cp:#x}) raised: {e:?}"));
+        let got = run_terms(
+            &vm,
+            "unicode_util",
+            "is_whitespace",
+            &[Term::Integer(
+                i32::try_from(cp).expect("codepoint fits ETF integer"),
+            )],
+        )
+        .unwrap_or_else(|e| panic!("is_whitespace({cp:#x}) raised: {e:?}"));
         let got_bool = matches!(to_expect(&got), Expect::Atom(ref s) if s == "true");
         assert_eq!(
             got_bool, expected,

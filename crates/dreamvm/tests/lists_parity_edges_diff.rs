@@ -7,8 +7,8 @@
 use std::{path::Path, process::Command};
 
 use dreamvm::Vm;
-use dreamvm_term::Term;
 use dreamvm_test_toolchain::OtpInstallation;
+use erly_etf::Term;
 
 #[path = "support/selected_value.rs"]
 mod selected_value;
@@ -42,7 +42,7 @@ fn otp_result(erl: &Path, fixture_dir: &Path) -> Term {
     );
     let stdout = String::from_utf8(output.stdout).expect("OTP oracle stdout is UTF-8");
     let hex = stdout.lines().last().expect("OTP oracle emitted ETF hex");
-    dreamvm_etf::binary_to_term(&decode_hex(hex)).expect("decode OTP lists oracle ETF")
+    erly_etf::decode_with_prefix(&decode_hex(hex)).expect("decode OTP lists oracle ETF")
 }
 
 #[test]
@@ -62,7 +62,7 @@ fn public_lists_edge_semantics_match_pinned_otp() {
 
     assert_eq!(
         selected_value::into_etf(actual),
-        dreamvm_etf::dream_to_etf(&expected).expect("OTP result projects to ETF"),
+        expected,
         "public lists MFAs must preserve OTP's exact numeric representatives, \
          exception classes, and improper flatten tail"
     );

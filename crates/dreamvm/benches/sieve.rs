@@ -65,7 +65,7 @@ fn bench_sieve(c: &mut Criterion) {
                             black_box(std::slice::from_ref(&arg)),
                         )
                         .expect("sieve:run/1 must not fail");
-                    black_box(result);
+                    let _ = black_box(result);
                 },
                 BatchSize::SmallInput,
             );
