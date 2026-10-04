@@ -47,8 +47,10 @@ fn spawn_entry(scheduler: &mut Scheduler, function: &str) -> Pid {
 }
 
 fn run_to_value(scheduler: &mut Scheduler, expected_pid: &Pid) -> Term {
-    for _ in 0..16 {
-        match scheduler.run_one() {
+    // The relay and each notification use the ordinary selected send stages.
+    for _ in 0..64 {
+        let outcome = scheduler.run_one();
+        match outcome {
             RunResult::Exited(pid, reason, result) if &pid == expected_pid => {
                 assert!(matches!(reason, dreamvm_sched::SchedulerExitReason::Normal));
                 return dreamvm_etf::owned_to_etf(result).expect("project notifier result");
@@ -64,21 +66,30 @@ fn run_to_value(scheduler: &mut Scheduler, expected_pid: &Pid) -> Term {
                 }
                 panic!("notifier raised {error:?}");
             }
+            RunResult::Drained => scheduler.park_for_io_public(1),
             _ => {}
         }
     }
     panic!("notifier did not exit");
 }
 
-fn run_until_waiting(scheduler: &mut Scheduler, pid: &Pid) {
-    for _ in 0..16 {
-        // A selected service may park the resident before another instruction
-        // runs. Only the bytecode receive wait proves subscription is complete.
-        if matches!(scheduler.run_one(), RunResult::Waiting(ref waiting) if waiting == pid) {
+fn run_until_registered(scheduler: &mut Scheduler, pid: &Pid, marker: &str) {
+    let marker = scheduler.atom_table().intern(marker).expect("ready marker");
+    for _ in 0..64 {
+        if scheduler.process_services().whereis_name(&marker)
+            == Some(dreamvm_process::RegName::Pid(pid.clone()))
+        {
             return;
         }
+        match scheduler.run_one() {
+            RunResult::Drained => scheduler.park_for_io_public(1),
+            RunResult::Exception(raised, error) if &raised == pid => {
+                panic!("notifier raised before registration: {error:?}");
+            }
+            _ => {}
+        }
     }
-    panic!("notifier did not reach its receive wait");
+    panic!("notifier did not publish its subscription ready marker");
 }
 
 fn on_scheduler_stack(body: impl FnOnce() + Send + 'static) {
@@ -99,7 +110,7 @@ fn duplicate_subscriptions_each_receive_a_notification() {
             .arm_interactive_init_started_gate()
             .expect("arm clean init gate");
         let pid = spawn_entry(&mut scheduler, "duplicate");
-        run_until_waiting(&mut scheduler, &pid);
+        run_until_registered(&mut scheduler, &pid, "init_notify_duplicate_ready");
         scheduler
             .complete_interactive_init_started_gate()
             .expect("complete init");
@@ -118,7 +129,7 @@ fn registered_name_is_resolved_after_subscription() {
             .arm_interactive_init_started_gate()
             .expect("arm clean init gate");
         let pid = spawn_entry(&mut scheduler, "late_name");
-        run_until_waiting(&mut scheduler, &pid);
+        run_until_registered(&mut scheduler, &pid, "init_notify_late_target");
         scheduler
             .complete_interactive_init_started_gate()
             .expect("complete init");

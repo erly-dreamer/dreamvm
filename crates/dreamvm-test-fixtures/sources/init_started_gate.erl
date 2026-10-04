@@ -13,6 +13,7 @@ run(Wait) ->
 duplicate() ->
     ok = init:notify_when_started(self()),
     ok = init:notify_when_started(self()),
+    true = register(init_notify_duplicate_ready, self()),
     receive {init, started} -> ok end,
     receive {init, started} -> true end.
 
