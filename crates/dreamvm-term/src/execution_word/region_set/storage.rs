@@ -66423,7 +66423,6 @@ mod tests {
             assert_eq!(owner_projection_state(&owner), before);
         }
         let prepared = prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease);
-        drop(cohort);
         let commit = owner
             .try_install_prepared_direct_module_literal_batch(
                 &domain.lease,
@@ -66505,7 +66504,7 @@ mod tests {
         let original_root_count = roots.len();
         let mut all_roots = roots.into_vec();
         all_roots.extend(commit.exported_roots.iter().copied());
-        let collected = owner
+        let mut collected = owner
             .collect_stopped(all_roots.into_boxed_slice())
             .ok()
             .expect("complete roots preserve literal origins through collection");
@@ -66529,6 +66528,35 @@ mod tests {
                 .with_term_ref(&domain.lease, current.word, |_| ())
                 .expect("forwarded metadata names the current owner");
         }
+        // The surviving origin qualifies the same immutable graph after GC.
+        // Reimport must reuse its forwarded coordinate without any allocation
+        // debit or change to the physical young and cold inventories.
+        let before_reimport = owner_projection_state(&collected.owner);
+        let forwarded_root = collected.roots[original_root_count];
+        let prepared = prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease);
+        let reimport = collected
+            .owner
+            .try_install_prepared_direct_module_literal_batch(
+                &domain.lease,
+                prepared,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: base.young_words,
+                    old_binary_words: base.old_words,
+                },
+                |_| {},
+            )
+            .unwrap_or_else(|(_, failure)| panic!("forwarded literal reuse refused: {failure:?}"))
+            .unwrap_or_else(|_| panic!("forwarded literal reuse requires no tail capacity"));
+        assert!(reimport.rewritten_existing_roots.is_none());
+        assert_eq!(
+            reimport.exported_roots.as_ref(),
+            &[forwarded_root, forwarded_root]
+        );
+        assert_eq!(reimport.report.imported_allocation_words, 0);
+        assert_eq!(reimport.report.imported_young_binary_words, 0);
+        assert_eq!(owner_projection_state(&collected.owner), before_reimport);
+        drop(cohort);
+
         let original_roots = collected.roots[..original_root_count]
             .to_vec()
             .into_boxed_slice();
