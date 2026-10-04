@@ -1303,8 +1303,11 @@ claims that the behavior is permanently out of scope.
   the same two lists rather than restated. Capability queries follow that
   target-specific availability. Packet-lifetime
   options use the live descriptor, including the IPv6 `default` value and
-  OTP's validation boundary. IPv4 TOS accepts OTP's native integer, legacy
-  map/atom, and DSCP atom forms; reads return the live value's native, legacy,
+  OTP's validation boundary. Modern IPv4 TOS preserves the pinned socket
+  codec's five-bit precedence shift and DSCP-based named constants, including
+  numeric precedence readback when no named constant matches. IPv4 TOS accepts
+  OTP's native integer, legacy map/atom, and DSCP atom forms; reads return
+  the live value's native, legacy,
   and DSCP views. As in OTP, Windows excludes only the top-level atom shorthand;
   native integers and structured legacy maps remain valid there. IPv6 `tclass`
   is an integer written and read on the live descriptor; despite `socket.erl`'s

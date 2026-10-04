@@ -5358,10 +5358,11 @@ fn selected_option_return<'call>(
                     Some(name) => builder.atom(Atom::known(name))?,
                     None => builder.small(i64::from(dscp))?,
                 };
-                let precedence = builder.atom(Atom::known(
-                    ip_tos_name(IP_TOS_PRECEDENCE_CODES, (value & 0xe0) >> 2)
-                        .expect("the three-bit precedence table is complete"),
-                ))?;
+                let precedence = (value & 0xe0) >> 5;
+                let precedence = match ip_tos_name(IP_TOS_PRECEDENCE_CODES, precedence) {
+                    Some(name) => builder.atom(Atom::known(name))?,
+                    None => builder.small(i64::from(precedence))?,
+                };
                 let tos = (value & 0x1e) >> 1;
                 let tos = match ip_tos_name(IP_TOS_LEGACY_CODES, tos) {
                     Some(name) => builder.atom(Atom::known(name))?,
@@ -5835,10 +5836,11 @@ fn selected_pktoption_value<'build, B: AncillaryBuilder<'build>>(
                 Some(name) => builder.atom(Atom::known(name))?,
                 None => builder.small(i64::from(dscp))?,
             };
-            let precedence = builder.atom(Atom::known(
-                ip_tos_name(IP_TOS_PRECEDENCE_CODES, (value & 0xe0) >> 2)
-                    .expect("the three-bit precedence table is complete"),
-            ))?;
+            let precedence = (value & 0xe0) >> 5;
+            let precedence = match ip_tos_name(IP_TOS_PRECEDENCE_CODES, precedence) {
+                Some(name) => builder.atom(Atom::known(name))?,
+                None => builder.small(i64::from(precedence))?,
+            };
             let tos = (value & 0x1e) >> 1;
             let tos = match ip_tos_name(IP_TOS_LEGACY_CODES, tos) {
                 Some(name) => builder.atom(Atom::known(name))?,
@@ -6334,26 +6336,24 @@ fn selected_named_int_payload(
         let tos = value
             .atom_map_scalar(&Atom::known("tos"), usize::MAX)
             .map_err(selected_option_projection_failure)?;
-        let decode = |field: Option<(Option<Atom>, Option<i64>)>,
-                      codes: &[(&str, i32)],
-                      numeric_scale: i32| {
+        let decode = |field: Option<(Option<Atom>, Option<i64>)>, codes: &[(&str, i32)]| {
             let (atom, integer) = field?;
             if let Some(atom) = atom {
                 ip_tos_code(codes, atom.as_str())
             } else {
                 integer
                     .and_then(|integer| u32::try_from(integer).ok())
-                    .map(|integer| i32::from(integer as u8) * numeric_scale)
+                    .map(|integer| i32::from(integer as u8))
             }
         };
-        let Some(precedence) = decode(precedence, IP_TOS_PRECEDENCE_CODES, 8) else {
+        let Some(precedence) = decode(precedence, IP_TOS_PRECEDENCE_CODES) else {
             return Ok(None);
         };
-        let Some(tos) = decode(tos, IP_TOS_LEGACY_CODES, 1) else {
+        let Some(tos) = decode(tos, IP_TOS_LEGACY_CODES) else {
             return Ok(None);
         };
         // OTP truncates numeric map fields to unsigned char before masking.
-        return Ok(Some(((precedence << 2) & 0xe0) | ((tos << 1) & 0x1e)));
+        return Ok(Some(((precedence << 5) & 0xe0) | ((tos << 1) & 0x1e)));
     }
     let atom = value
         .as_atom()
@@ -8372,16 +8372,16 @@ fn selected_sendmsg_tos(value: &dreamvm_term::LexicalSocketControlValue) -> Opti
                     .iter()
                     .find_map(|(key, value)| (key.as_str() == name).then_some(value))
             };
-            let decode = |value: Option<&Scalar>, codes: &[(&str, i32)], scale: i32| match value {
+            let decode = |value: Option<&Scalar>, codes: &[(&str, i32)]| match value {
                 Some(Scalar::Atom(atom)) => ip_tos_code(codes, atom.as_str()),
                 Some(Scalar::Integer(value)) => u32::try_from(*value)
                     .ok()
-                    .map(|value| i32::from(value as u8) * scale),
+                    .map(|value| i32::from(value as u8)),
                 _ => None,
             };
-            let precedence = decode(field("precedence"), IP_TOS_PRECEDENCE_CODES, 8)?;
-            let tos = decode(field("tos"), IP_TOS_LEGACY_CODES, 1)?;
-            Some(((precedence << 2) & 0xe0) | ((tos << 1) & 0x1e))
+            let precedence = decode(field("precedence"), IP_TOS_PRECEDENCE_CODES)?;
+            let tos = decode(field("tos"), IP_TOS_LEGACY_CODES)?;
+            Some(((precedence << 5) & 0xe0) | ((tos << 1) & 0x1e))
         }
         _ => None,
     }
@@ -10519,6 +10519,9 @@ const IP_TOS_LEGACY_CODES: &[(&str, i32)] = &[
     ("throughput", 4),
     ("lowdelay", 8),
 ];
+// OTP aliases these constants to DSCP CS values, while applying a five-bit
+// precedence shift. Preserve that observable mapping rather than normalizing
+// the names to three-bit ordinals (prim_socket_nif.c::decode_iptos_tos_value).
 const IP_TOS_PRECEDENCE_CODES: &[(&str, i32)] = &[
     ("routine", 0),
     ("priority", 8),
@@ -13177,10 +13180,11 @@ mod tests {
             builder.select_result(value)
         })
         .expect("structured TOS plan");
-        // OTP combines priority precedence (32) with throughput TOS (8).
+        // prim_socket_nif.c shifts priority (the CS1 value 8) by five,
+        // then masks it to zero; throughput contributes the native value 8.
         for (plan, expected) in [
             (numeric, Some(184)),
-            (structured, Some(40)),
+            (structured, Some(8)),
             (
                 socket_test_atom("ef"),
                 if cfg!(windows) { None } else { Some(184) },
