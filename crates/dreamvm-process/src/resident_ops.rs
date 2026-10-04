@@ -6070,11 +6070,9 @@ impl<'a> ResidentOps<'a> {
         let Some(candidate_parts) = pid.local_parts(domain) else {
             return false;
         };
-        let current_parts = current
-            .pid
-            .local_parts(domain)
-            .expect("ResidentOps validates current-pid provenance when it binds");
-        candidate_parts == current_parts
+        // Binding validates the immutable current pid and key together. The
+        // candidate still qualifies against the live VM lifecycle on each call.
+        candidate_parts == (current.pid.id(), current.pid.serial())
     }
 
     fn process_heap_observation(&self, pid: &Pid) -> Option<ProcessHeapObservation> {
@@ -9761,6 +9759,10 @@ mod native_mailbox_tests {
             .expect("peer resident reservation")
             .publish(&mut table);
         let current_key = table.local_pid_key(&current).expect("current resident key");
+        let foreign_domain = VmIdentityDomain::new();
+        let foreign = foreign_domain
+            .mint_pid(current.id(), current.serial())
+            .expect("same-number foreign resident identity");
         let payload = dreamvm_term::execution_word_proof()
             .small(17)
             .expect("fixture payload");
@@ -9784,6 +9786,8 @@ mod native_mailbox_tests {
                 assert!(ops.exact_current_has_unscanned_message(&current));
                 assert!(!ops.exact_current_has_pending_signal(&peer));
                 assert!(!ops.exact_current_has_unscanned_message(&peer));
+                assert!(!ops.exact_current_has_pending_signal(&foreign));
+                assert!(!ops.exact_current_has_unscanned_message(&foreign));
             },
         );
     }
