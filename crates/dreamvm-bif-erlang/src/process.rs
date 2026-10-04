@@ -306,9 +306,74 @@ fn bif_system_info_selected<'call>(
             | "cpu_topology_defined" => {
                 return selected_process_observation_raise(call, ExceptionSpec::Badarg);
             }
-            // The generic and VM-owned reader is unfinished. This producer is
-            // extended in place when that authority is closed; no raw fallback.
-            _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+            // These OTP keys still require a selected provider. Keep that
+            // missing authority distinct from an invalid user key.
+            "alloc_util_allocators"
+            | "allocated_areas"
+            | "allocator"
+            | "break_ignored"
+            | "compat_rel"
+            | "dist"
+            | "heap_sizes"
+            | "info"
+            | "instruction_counts"
+            | "loaded"
+            | "message_queue_data"
+            | "procs"
+            | "sequential_tracer"
+            | "thread_pool_size"
+            | "time_offset"
+            | "all_schedulers_state"
+            | "beam_jump_table"
+            | "check_io"
+            | "compile_info"
+            | "constant_pool_support"
+            | "cpu_quota"
+            | "decentralized_counter_groups_map"
+            | "delayed_node_table_gc"
+            | "dist_buf_busy_limit"
+            | "dist_ctrl"
+            | "eager_check_io"
+            | "embedded_3pps"
+            | "emu_args"
+            | "end_time"
+            | "ethread_info"
+            | "ethread_used_tse"
+            | "ets_realloc_moves"
+            | "halt_flush_timeout"
+            | "hipe_architecture"
+            | "io_thread"
+            | "literal_test"
+            | "lock_counting"
+            | "max_integer"
+            | "modified_timing_level"
+            | "multi_scheduling_blockers"
+            | "normal_multi_scheduling_blockers"
+            | "os_monotonic_time_source"
+            | "os_system_time_source"
+            | "port_tasks"
+            | "reader_groups_map"
+            | "schedulers_active"
+            | "schedulers_state"
+            | "schedulers_total"
+            | "scheduling_statistics"
+            | "smp_support"
+            | "snifs"
+            | "start_time"
+            | "taints"
+            | "thread_progress"
+            | "time_correction"
+            | "time_warp_mode"
+            | "tolerant_timeofday"
+            | "total_scheduling_statistics"
+            | "ultrasparc_read_pic1"
+            | "ultrasparc_read_pic2"
+            | "ultrasparc_read_tick1"
+            | "ultrasparc_read_tick2"
+            | "update_cpu_info" => {
+                return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+            }
+            _ => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
         },
         Ok(Ok(None)) => {
             let parsed = args.with_term_ref(0, |value| {
@@ -338,8 +403,22 @@ fn bif_system_info_selected<'call>(
                         },
                     );
                 }
-                if !matches!(head, Some(Ok(Some(ref atom))) if atom.as_str() == "cpu_topology") {
-                    return Ok(Err(ExceptionSpec::RustPanic));
+                match head {
+                    Some(Ok(Some(ref atom))) if atom.as_str() == "cpu_topology" => {}
+                    Some(Ok(Some(ref atom)))
+                        if matches!(
+                            atom.as_str(),
+                            "memory_internal"
+                                | "allocator_sizes"
+                                | "allocator"
+                                | "internal_cpu_topology"
+                                | "memory_checker"
+                        ) =>
+                    {
+                        return Ok(Err(ExceptionSpec::RustPanic));
+                    }
+                    Some(Ok(_)) => return Ok(Err(ExceptionSpec::Badarg)),
+                    _ => return Ok(Err(ExceptionSpec::RustPanic)),
                 }
                 if arity != 2 {
                     return Ok(Err(ExceptionSpec::Badarg));
