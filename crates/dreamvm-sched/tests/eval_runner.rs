@@ -12,9 +12,9 @@
 //!
 //! The eval reply preserves returns and raised exceptions separately:
 //!
-//! - `eval_probe:add(7, 35)` -> `{return, 42}`
-//! - `eval_probe:boom()` -> `{raise, exit, byebye, []}`
-//! - an unresolvable target -> `{raise, error, undef, [{M,F,Args,[]}]}`
+//! - `eval_probe:add(7, 35)` returns the owned value `42`
+//! - `eval_probe:boom()` raises `exit:byebye` with its authored source frame
+//! - an unresolvable target raises `error:undef` with its exact MFA frame
 //!
 //! A timed-out eval (`CancelChannelAlias`) unregisters the alias -- closing the caller's
 //! reply channel -- and kills the runner.
@@ -29,9 +29,9 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::CompletionSender;
+use dreamvm_process::{CompletionSender, SelectedEvalCompletion};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{ReprView, Term};
+use erly_etf::Term;
 use erly_symbols::Atom;
 use tokio::sync::oneshot;
 
@@ -80,10 +80,14 @@ fn scheduler_with_probe(dir: &Path, erlc: &Path) -> Scheduler {
         .expect("spawn erlc");
     assert!(status.success(), "erlc failed for eval_probe");
 
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut sched = Scheduler::new(AtomTable::default(), bifs);
     let bytes = std::fs::read(dir.join("eval_probe.beam")).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
+    let module: DreamModule =
+        lower(&repr, sched.arc_environment().bifs.bif_table.as_ref()).expect("lower");
     sched
         .activate_portable_module(Arc::new(module))
         .expect("activate exact eval owner");
@@ -94,28 +98,23 @@ fn atom(name: &str) -> Atom {
     name.parse::<Atom>().expect("valid atom")
 }
 
-/// Build a `CompletionSender` that forwards the eval reply term down a one-shot,
-/// the shape a real `Node` uses to bridge the channel alias to an off-VM caller.
-fn reply_channel() -> (
-    CompletionSender,
-    oneshot::Receiver<dreamvm_term::OffHeapTerm>,
-) {
-    let (tx, rx) = oneshot::channel::<dreamvm_term::OffHeapTerm>();
-    let sender = CompletionSender::new(move |term| {
-        let _ = tx.send(term);
+/// The same purpose-specific owned completion route used by Node eval.
+fn reply_channel() -> (CompletionSender, oneshot::Receiver<SelectedEvalCompletion>) {
+    let (tx, rx) = oneshot::channel();
+    let sender = CompletionSender::new_eval(move |terminal| {
+        let _ = tx.send(terminal);
     });
     (sender, rx)
 }
 
-/// Pump the scheduler until the eval reply arrives on `rx`.
 fn pump_until_term(
     sched: &mut Scheduler,
-    mut rx: oneshot::Receiver<dreamvm_term::OffHeapTerm>,
-) -> Term {
+    mut rx: oneshot::Receiver<SelectedEvalCompletion>,
+) -> SelectedEvalCompletion {
     for _ in 0..10_000 {
         let _ = sched.run_one();
         match rx.try_recv() {
-            Ok(term) => return term.into_term(),
+            Ok(terminal) => return terminal,
             Err(oneshot::error::TryRecvError::Empty) => continue,
             Err(oneshot::error::TryRecvError::Closed) => {
                 panic!("eval reply channel closed with no value")
@@ -125,9 +124,7 @@ fn pump_until_term(
     panic!("eval did not resolve within the slot budget");
 }
 
-/// Run `eval_probe:function(args)` through the eval handle and pump until the
-/// `{Ref, Outcome}` reply arrives.
-fn eval(sched: &mut Scheduler, function: &str, args: Vec<Term>) -> Term {
+fn eval(sched: &mut Scheduler, function: &str, args: Vec<i64>) -> SelectedEvalCompletion {
     let handle = sched.eval_handle();
     let alias = handle.mint_alias().expect("mint live eval alias");
     let (sender, rx) = reply_channel();
@@ -138,45 +135,63 @@ fn eval(sched: &mut Scheduler, function: &str, args: Vec<Term>) -> Term {
             atom("eval_probe"),
             atom(function),
             args.into_iter()
-                .map(|term| dreamvm_term::OffHeapTerm::detach(&term))
+                .map(dreamvm_nif::SelectedEncodeSource::from_owned)
                 .collect(),
         )
         .expect("eval queued");
     pump_until_term(sched, rx)
 }
 
-/// The `Outcome` half of a `{Ref, Outcome}` eval reply (asserting the reply IS a
-/// tagged 2-tuple whose first element is the alias ref).
-fn outcome(reply: &Term) -> Term {
-    match reply.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => {
-            assert!(
-                matches!(elems[0].view(), ReprView::Ref(_)),
-                "eval reply must be {{Ref, Outcome}}; got a non-ref tag {:?}",
-                elems[0]
-            );
-            elems[1].clone()
-        }
-        other => panic!("eval reply must be a 2-tuple {{Ref, Outcome}}, got {other:?}"),
+/// Project the typed eval terminal for assertions. The alias remains the
+/// channel routing authority; its reference is not part of this completion.
+fn outcome(reply: SelectedEvalCompletion) -> Term {
+    match reply {
+        SelectedEvalCompletion::Return(value) => Term::Tuple(vec![
+            Term::Atom(atom("return")),
+            dreamvm_etf::owned_to_etf(value).expect("project eval result"),
+        ]),
+        SelectedEvalCompletion::Raise {
+            class,
+            reason,
+            stacktrace,
+        } => Term::Tuple(vec![
+            Term::Atom(atom("raise")),
+            Term::Atom(atom(match class {
+                dreamvm_error::Class::Error => "error",
+                dreamvm_error::Class::Exit => "exit",
+                dreamvm_error::Class::Throw => "throw",
+            })),
+            dreamvm_etf::owned_to_etf(reason).expect("project exact reason"),
+            dreamvm_etf::owned_to_etf(stacktrace).expect("project exact trace"),
+        ]),
+        SelectedEvalCompletion::SystemLimit => panic!("eval result construction refused"),
     }
 }
 
 fn as_int(t: &Term) -> i64 {
-    match t.view() {
-        ReprView::Int(n) => n,
+    match t {
+        Term::SmallInteger(n) => i64::from(*n),
+        Term::Integer(n) => i64::from(*n),
         other => panic!("expected an integer, got {other:?}"),
     }
 }
 
 fn as_atom(t: &Term) -> String {
-    match t.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
+    match t {
+        Term::Atom(a) => a.as_str().to_string(),
         other => panic!("expected an atom, got {other:?}"),
     }
 }
 
 #[test]
 fn eval_of_a_real_mfa_routes_the_value_through_the_alias() {
+    on_beam_stack(
+        "eval_of_a_real_mfa_routes_the_value_through_the_alias",
+        eval_of_a_real_mfa_routes_the_value_through_the_alias_on_stack,
+    );
+}
+
+fn eval_of_a_real_mfa_routes_the_value_through_the_alias_on_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skip: pinned erlc not installed");
         return;
@@ -185,9 +200,9 @@ fn eval_of_a_real_mfa_routes_the_value_through_the_alias() {
     let mut sched = scheduler_with_probe(&dir, &erlc);
 
     // add(7, 35) == 42, evaluated on a fresh BEAM-visible runner off-VM.
-    let reply = eval(&mut sched, "add", vec![Term::int(7), Term::int(35)]);
-    let wire = outcome(&reply);
-    let ReprView::Tuple(parts) = wire.view() else {
+    let reply = eval(&mut sched, "add", vec![7, 35]);
+    let wire = outcome(reply);
+    let Term::Tuple(parts) = &wire else {
         panic!("expected {{return, 42}}, got {wire:?}");
     };
     assert_eq!(as_atom(&parts[0]), "return");
@@ -198,6 +213,13 @@ fn eval_of_a_real_mfa_routes_the_value_through_the_alias() {
 
 #[test]
 fn eval_raise_preserves_class_reason_and_stacktrace() {
+    on_beam_stack(
+        "eval_raise_preserves_class_reason_and_stacktrace",
+        eval_raise_preserves_class_reason_and_stacktrace_on_stack,
+    );
+}
+
+fn eval_raise_preserves_class_reason_and_stacktrace_on_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skip: pinned erlc not installed");
         return;
@@ -205,15 +227,55 @@ fn eval_raise_preserves_class_reason_and_stacktrace() {
     let dir = unique_tmpdir("crash");
     let mut sched = scheduler_with_probe(&dir, &erlc);
 
-    // `exit(byebye)` keeps its exception class and raw reason. Exit-class
-    // exceptions carry an empty stacktrace here.
+    // Pinned OTP exit/1 preserves the authored boom/0 frame, just as
+    // throw/1 does. The eval completion retains that exact exception trace.
     let reply = eval(&mut sched, "boom", vec![]);
-    match outcome(&reply).view() {
-        ReprView::Tuple(elems) if elems.len() == 4 => {
+    match &outcome(reply) {
+        Term::Tuple(elems) if elems.len() == 4 => {
             assert_eq!(as_atom(&elems[0]), "raise");
             assert_eq!(as_atom(&elems[1]), "exit");
             assert_eq!(as_atom(&elems[2]), "byebye");
-            assert!(matches!(elems[3].view(), ReprView::Nil));
+            let Term::List {
+                elements: frames,
+                tail,
+            } = &elems[3]
+            else {
+                panic!("exit/1 must retain its source stacktrace: {:?}", elems[3]);
+            };
+            assert!(
+                matches!(tail.as_ref(), Term::Nil),
+                "stacktrace must be a proper list"
+            );
+            let path = dir.join("eval_probe.erl");
+            let file = Term::List {
+                elements: path
+                    .to_str()
+                    .expect("fixture path UTF-8")
+                    .chars()
+                    .map(|ch| match u8::try_from(ch as u32) {
+                        Ok(byte) => Term::SmallInteger(byte),
+                        Err(_) => Term::Integer(ch as i32),
+                    })
+                    .collect(),
+                tail: Box::new(Term::Nil),
+            };
+            let expected_frame = Term::Tuple(vec![
+                Term::Atom(atom("eval_probe")),
+                Term::Atom(atom("boom")),
+                Term::SmallInteger(0),
+                Term::List {
+                    elements: vec![
+                        Term::Tuple(vec![Term::Atom(atom("file")), file]),
+                        Term::Tuple(vec![Term::Atom(atom("line")), Term::SmallInteger(4)]),
+                    ],
+                    tail: Box::new(Term::Nil),
+                },
+            ]);
+            assert_eq!(
+                frames.first(),
+                Some(&expected_frame),
+                "exit/1 must preserve the exact pinned OTP authored frame"
+            );
         }
         other => panic!("expected {{raise, exit, byebye, []}}, got {other:?}"),
     }
@@ -223,6 +285,13 @@ fn eval_raise_preserves_class_reason_and_stacktrace() {
 
 #[test]
 fn eval_throw_is_not_promoted_to_a_process_exit_error() {
+    on_beam_stack(
+        "eval_throw_is_not_promoted_to_a_process_exit_error",
+        eval_throw_is_not_promoted_to_a_process_exit_error_on_stack,
+    );
+}
+
+fn eval_throw_is_not_promoted_to_a_process_exit_error_on_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skip: pinned erlc not installed");
         return;
@@ -231,12 +300,12 @@ fn eval_throw_is_not_promoted_to_a_process_exit_error() {
     let mut sched = scheduler_with_probe(&dir, &erlc);
 
     let reply = eval(&mut sched, "throwy", vec![]);
-    match outcome(&reply).view() {
-        ReprView::Tuple(elems) if elems.len() == 4 => {
+    match &outcome(reply) {
+        Term::Tuple(elems) if elems.len() == 4 => {
             assert_eq!(as_atom(&elems[0]), "raise");
             assert_eq!(as_atom(&elems[1]), "throw");
             assert_eq!(as_atom(&elems[2]), "tossed");
-            assert!(matches!(elems[3].view(), ReprView::Cons(..)));
+            assert!(matches!(&elems[3], Term::List { elements, .. } if !elements.is_empty()));
         }
         other => panic!("expected {{raise, throw, tossed, Trace}}, got {other:?}"),
     }
@@ -246,6 +315,13 @@ fn eval_throw_is_not_promoted_to_a_process_exit_error() {
 
 #[test]
 fn eval_of_an_unresolvable_target_routes_structured_undef() {
+    on_beam_stack(
+        "eval_of_an_unresolvable_target_routes_structured_undef",
+        eval_of_an_unresolvable_target_routes_structured_undef_on_stack,
+    );
+}
+
+fn eval_of_an_unresolvable_target_routes_structured_undef_on_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skip: pinned erlc not installed");
         return;
@@ -256,15 +332,19 @@ fn eval_of_an_unresolvable_target_routes_structured_undef() {
     // A function the probe does not export: `error:undef` with a stacktrace
     // naming the target, which imports classify structurally.
     let reply = eval(&mut sched, "does_not_exist", vec![]);
-    match outcome(&reply).view() {
-        ReprView::Tuple(elems) if elems.len() == 4 => {
+    match &outcome(reply) {
+        Term::Tuple(elems) if elems.len() == 4 => {
             assert_eq!(as_atom(&elems[0]), "raise");
             assert_eq!(as_atom(&elems[1]), "error");
             assert_eq!(as_atom(&elems[2]), "undef");
-            let ReprView::Cons(frame, _) = elems[3].view() else {
+            let Term::List {
+                elements: frames, ..
+            } = &elems[3]
+            else {
                 panic!("expected a non-empty stacktrace, got {:?}", elems[3]);
             };
-            let ReprView::Tuple(mfa) = frame.view() else {
+            let frame = frames.first().expect("non-empty undef stacktrace");
+            let Term::Tuple(mfa) = frame else {
                 panic!("expected an {{M, F, Args, []}} frame, got {frame:?}");
             };
             assert_eq!(as_atom(&mfa[0]), "eval_probe");
@@ -278,6 +358,13 @@ fn eval_of_an_unresolvable_target_routes_structured_undef() {
 
 #[test]
 fn eval_timeout_kills_a_stuck_runner_and_closes_the_reply_channel() {
+    on_beam_stack(
+        "eval_timeout_kills_a_stuck_runner_and_closes_the_reply_channel",
+        eval_timeout_kills_a_stuck_runner_and_closes_the_reply_channel_on_stack,
+    );
+}
+
+fn eval_timeout_kills_a_stuck_runner_and_closes_the_reply_channel_on_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skip: pinned erlc not installed");
         return;
@@ -324,6 +411,13 @@ fn eval_timeout_kills_a_stuck_runner_and_closes_the_reply_channel() {
 
 #[test]
 fn cancel_racing_ahead_of_the_eval_drain_drops_silently() {
+    on_beam_stack(
+        "cancel_racing_ahead_of_the_eval_drain_drops_silently",
+        cancel_racing_ahead_of_the_eval_drain_drops_silently_on_stack,
+    );
+}
+
+fn cancel_racing_ahead_of_the_eval_drain_drops_silently_on_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skip: pinned erlc not installed");
         return;
@@ -346,8 +440,8 @@ fn cancel_racing_ahead_of_the_eval_drain_drops_silently() {
             atom("eval_probe"),
             atom("add"),
             vec![
-                dreamvm_term::OffHeapTerm::detach(&Term::int(1)),
-                dreamvm_term::OffHeapTerm::detach(&Term::int(2)),
+                dreamvm_nif::SelectedEncodeSource::from_owned(1_i64),
+                dreamvm_nif::SelectedEncodeSource::from_owned(2_i64),
             ],
         )
         .expect("eval queued");
@@ -362,4 +456,16 @@ fn cancel_racing_ahead_of_the_eval_drain_drops_silently() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn on_beam_stack(name: &str, run: fn()) {
+    let outcome = std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(run)
+        .expect("spawn BEAM interpreter thread")
+        .join();
+    if let Err(incident) = outcome {
+        std::panic::resume_unwind(incident);
+    }
 }
