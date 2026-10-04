@@ -3407,6 +3407,116 @@ mod tests {
     }
 
     #[test]
+    fn atomic_clear_retains_count_and_refuses_stale_versions() {
+        for table_type in [TableType::Set, TableType::OrderedSet] {
+            let vm = VmIdentityDomain::new();
+            let owner = vm.mint_pid(1, 0).unwrap();
+            let registry = ResidentEtsRegistry::new(vm);
+            let table = create_table(
+                &registry,
+                atom("atomic_clear"),
+                owner,
+                ResidentEtsCreateOptions {
+                    table_type,
+                    ..ResidentEtsCreateOptions::default()
+                },
+            )
+            .unwrap();
+            let key = OwnedTerm::portable_small(1).unwrap();
+            let object = OwnedTerm::portable_small(10).unwrap();
+            if let Some(hash) = table.hash() {
+                let mutation = hash
+                    .snapshot()
+                    .query(1)
+                    .unwrap()
+                    .prepare_missing_insert(key, vec![object], 0)
+                    .unwrap_or_else(|_| panic!("one absent key prepares"));
+                hash.commit(mutation)
+                    .unwrap_or_else(|_| panic!("one object publishes"));
+            } else {
+                let ordered = table.ordered().unwrap();
+                let mutation = ordered
+                    .snapshot()
+                    .query()
+                    .prepare_put(key, vec![object])
+                    .unwrap_or_else(|_| panic!("one absent ordered key prepares"));
+                ordered
+                    .commit(mutation)
+                    .unwrap_or_else(|_| panic!("one ordered object publishes"));
+            }
+            let mut accepted = registry
+                .prepare_clear(Arc::clone(&table))
+                .unwrap_or_else(|_| panic!("the exact indexed table prepares"));
+            let mut stale = registry
+                .prepare_clear(Arc::clone(&table))
+                .unwrap_or_else(|_| panic!("the same version prepares independently"));
+            assert_eq!(accepted.object_count(), 1);
+            assert_eq!(stale.object_count(), 1);
+            assert!(Arc::ptr_eq(&accepted.table, &table));
+            assert!(Arc::ptr_eq(&stale.table, &table));
+            let table_id = table.id();
+            let displaced = registry.commit_clear(&mut accepted).unwrap();
+            assert_eq!(
+                accepted.object_count(),
+                1,
+                "the source snapshot remains retained"
+            );
+            let generation = match (&table.storage, &displaced) {
+                (ResidentEtsTableStorage::Hash(hash), ResidentEtsClearRetirement::Hash(old)) => {
+                    assert_eq!(old.object_count(), 1);
+                    assert_eq!(hash.snapshot().object_count(), 0);
+                    hash.snapshot().generation()
+                }
+                (
+                    ResidentEtsTableStorage::Ordered(ordered),
+                    ResidentEtsClearRetirement::Ordered(old),
+                ) => {
+                    assert_eq!(old.object_count(), 1);
+                    assert_eq!(ordered.snapshot().object_count(), 0);
+                    ordered.snapshot().generation()
+                }
+                _ => panic!("clear preserves the selected backend"),
+            };
+            assert!(matches!(
+                registry.commit_clear(&mut stale),
+                Err(ResidentEtsClearRejection::StalePublication)
+            ));
+            assert_eq!(stale.object_count(), 1);
+            match (&table.storage, &stale.version) {
+                (
+                    ResidentEtsTableStorage::Hash(hash),
+                    ResidentEtsClearVersion::Hash { replacement, .. },
+                ) => {
+                    assert!(
+                        replacement.is_some(),
+                        "refusal preserves the unpublished replacement"
+                    );
+                    assert_eq!(hash.snapshot().object_count(), 0);
+                    assert_eq!(hash.snapshot().generation(), generation);
+                }
+                (
+                    ResidentEtsTableStorage::Ordered(ordered),
+                    ResidentEtsClearVersion::Ordered { replacement, .. },
+                ) => {
+                    assert!(
+                        replacement.is_some(),
+                        "refusal preserves the unpublished replacement"
+                    );
+                    assert_eq!(ordered.snapshot().object_count(), 0);
+                    assert_eq!(ordered.snapshot().generation(), generation);
+                }
+                _ => panic!("refusal preserves the selected backend"),
+            }
+            assert_eq!(table.id(), table_id);
+            assert!(Arc::ptr_eq(
+                registry.tables().get(&table_id).unwrap(),
+                &table
+            ));
+            drop((displaced, accepted, stale));
+        }
+    }
+
+    #[test]
     fn ordered_table_type_selects_the_arithmetic_route_owner() {
         let vm = VmIdentityDomain::new();
         let owner = vm.mint_pid(1, 0).unwrap();

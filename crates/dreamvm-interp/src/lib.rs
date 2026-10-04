@@ -3846,6 +3846,9 @@ pub struct ResidentEtsClearRetirementOwner {
 impl ResidentEtsClearRetirementOwner {
     /// Retire each persistent owner after the resident lease ends, preserving
     /// the first cleanup incident while still attempting the remaining owner.
+    ///
+    /// # Errors
+    /// Returns the first cleanup panic after both owners have retired.
     pub fn retire(mut self) -> std::thread::Result<()> {
         let mut incident = None;
         for result in [
@@ -19620,8 +19623,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
-    /// Rebuild one frozen `ets:info/2` value recipe without replaying table
-    /// resolution or its metadata observation.
+    /// Rebuild a frozen ETS information or mutation-count result recipe without
+    /// replaying table resolution, metadata observation, or committed mutation.
+    ///
+    /// # Errors
+    /// Returns a stale request, invalid result geometry, or allocation refusal.
     #[doc(hidden)]
     pub fn ets_info_build_plan(
         &self,
@@ -19653,7 +19659,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Self::ets_info_plan(value)
     }
 
-    /// Publish one completely built frozen `ets:info/2` value.
+    /// Publish a completely built frozen ETS information or mutation count.
+    /// A clear count remains rooted until its exact empty version commits.
+    ///
+    /// # Errors
+    /// Returns the exact request or stage rejection before result publication.
     #[doc(hidden)]
     pub fn finish_ets_info(
         &mut self,
@@ -20246,6 +20256,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Commit an exact delete-all after its count is rooted and ready.
+    ///
+    /// # Errors
+    /// Returns a stale request, absent rooted result, pending cleanup retry, or
+    /// structural table refusal. Ordinary stale versions are re-resolved.
     #[doc(hidden)]
     pub fn commit_ets_clear_objects(
         &mut self,
