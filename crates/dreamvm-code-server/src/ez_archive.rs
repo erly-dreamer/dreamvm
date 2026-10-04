@@ -321,10 +321,7 @@ pub(crate) fn archive_list_dir(cache: &ArchiveCache, dir: &Path) -> Option<Vec<S
     let (archive, prefix) = archive_split(dir)?;
     cache
         .with_container(&archive, |zip| {
-            Ok(crate::code_path::archive_list_dir_from_names(
-                zip.file_names(),
-                &prefix,
-            ))
+            Ok(crate::code_path::archive_list_dir_from_zip(zip, &prefix))
         })
         .ok()
         .flatten()

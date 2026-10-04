@@ -710,8 +710,8 @@ impl CodePath {
             let start = find_zip_start(bytes).unwrap_or(0);
             let names = zip::ZipArchive::new(Cursor::new(&bytes[start..]))
                 .ok()
-                .and_then(|zip| {
-                    archive_list_dir_from_names(zip.file_names(), suffix.to_string_lossy().as_ref())
+                .and_then(|mut zip| {
+                    archive_list_dir_from_zip(&mut zip, suffix.to_string_lossy().as_ref())
                 });
             return Some(names);
         }
@@ -1567,6 +1567,20 @@ where
         out.extend(app_ebins);
     }
     out
+}
+
+/// Read central-directory order, not `ZipArchive::file_names` hash-map order.
+/// OTP's `prim_list_dir` prepends entries while folding that ordered directory.
+pub(crate) fn archive_list_dir_from_zip<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    directory: &str,
+) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    names.try_reserve_exact(zip.len()).ok()?;
+    for index in 0..zip.len() {
+        names.push(zip.by_index_raw(index).ok()?.name().to_owned());
+    }
+    archive_list_dir_from_names(names.iter().map(String::as_str), directory)
 }
 
 /// Reproduce `erl_prim_loader:prim_list_dir/2`'s archive fold.
@@ -2723,7 +2737,10 @@ mod tests {
         fs::write(
             &compound_archive,
             make_zip_with_files(&[
+                ("foo-bar/", b""),
+                ("foo-bar/ebin/", b""),
                 ("foo-bar/ebin/module.beam", b"BEAM"),
+                ("foo-bar/priv/", b""),
                 ("foo-bar/priv/data", b"private"),
             ]),
         )
