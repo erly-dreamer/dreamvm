@@ -17101,6 +17101,9 @@ fn fragment_map_schedule_report(
     })
 }
 
+// Return the construction frame before semantic validation enters its own
+// iterative traversal. Keep the same budget scratch alive across both phases.
+#[inline(never)]
 fn prepare_unreported_canonical_fragment_map_schedule(
     owner: &impl FragmentSemanticOwner,
     roots: &[ResolvedFragmentRoot],
@@ -17110,6 +17113,78 @@ fn prepare_unreported_canonical_fragment_map_schedule(
 ) -> Result<UnreportedCanonicalFragmentMapSchedule, PersistentMapRejection> {
     let mut planner_scratch = budget.map(SemanticWorkspaceBudget::scratch);
     let planner_budget = planner_scratch.as_ref().map(|scratch| scratch.owner);
+    let mut built = build_unreported_canonical_fragment_map_schedule(
+        owner,
+        roots,
+        planner_budget,
+        capture_opaque_maps,
+    )?;
+    let plan = &built.plan;
+    let opaque_maps = &built.opaque_maps;
+    let validation_work = match validation {
+        FragmentMapValidationPolicy::CompleteRoots => {
+            if let Some(&root) = roots.first() {
+                let source = FragmentMapSemanticSource::new(
+                    owner,
+                    plan,
+                    opaque_maps,
+                    FragmentPlanRoot::Object(root),
+                )?;
+                validate_fragment_semantic_roots(&source, roots, planner_budget)?
+            } else {
+                SemanticWork::default()
+            }
+        }
+        FragmentMapValidationPolicy::CopyMapKeys if plan.maps.is_empty() => SemanticWork::default(),
+        FragmentMapValidationPolicy::CopyMapKeys => {
+            let backing = owner.fragment_backing()?;
+            let mut work = SemanticWork::default();
+            for map in 0..plan.maps.len() {
+                let projection = backing.structural_map_projection(plan.maps[map])?;
+                for index in 0..projection.pair_count() {
+                    let key = projection
+                        .pair(index)
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                        .0;
+                    let source = FragmentMapSemanticSource::new(
+                        owner,
+                        plan,
+                        opaque_maps,
+                        FragmentPlanRoot::Word(key),
+                    )?;
+                    let (_, key_work) = match planner_budget {
+                        Some(budget) => {
+                            exact_semantic_hash_using_budget(&FixedMapKeyState, &source, budget)?
+                        }
+                        None => exact_semantic_hash(&FixedMapKeyState, &source)?,
+                    };
+                    work = work.checked_add(key_work)?;
+                }
+            }
+            work
+        }
+    };
+    built.report.semantic_work = built.report.semantic_work.checked_add(validation_work)?;
+    built.report.validation_work = validation_work;
+
+    if let Some(scratch) = planner_scratch.as_mut() {
+        let retained =
+            fragment_map_schedule_report(plan, built.report)?.retained_known_payload_bytes;
+        scratch.retain_known_payload_bytes(
+            usize::try_from(retained).map_err(|_| PersistentMapRejection::CounterOverflow)?,
+        )?;
+    }
+    Ok(built)
+}
+
+#[inline(never)]
+fn build_unreported_canonical_fragment_map_schedule(
+    owner: &impl FragmentSemanticOwner,
+    roots: &[ResolvedFragmentRoot],
+    budget: Option<&SemanticWorkspaceBudget>,
+    capture_opaque_maps: bool,
+) -> Result<UnreportedCanonicalFragmentMapSchedule, PersistentMapRejection> {
+    let planner_budget = budget;
     let backing = owner.fragment_backing()?;
     let mut maps = Vec::new();
     let mut map_indices = SemanticTable::default();
@@ -17534,53 +17609,9 @@ fn prepare_unreported_canonical_fragment_map_schedule(
             .copy_from_slice(&current);
     }
 
-    let validation_work = match validation {
-        FragmentMapValidationPolicy::CompleteRoots => {
-            if let Some(&root) = roots.first() {
-                let source = FragmentMapSemanticSource::new(
-                    owner,
-                    &plan,
-                    &opaque_maps,
-                    FragmentPlanRoot::Object(root),
-                )?;
-                validate_fragment_semantic_roots(&source, roots, planner_budget)?
-            } else {
-                SemanticWork::default()
-            }
-        }
-        FragmentMapValidationPolicy::CopyMapKeys if map_count == 0 => SemanticWork::default(),
-        FragmentMapValidationPolicy::CopyMapKeys => {
-            let mut work = SemanticWork::default();
-            for map in 0..plan.maps.len() {
-                let projection = backing.structural_map_projection(plan.maps[map])?;
-                for index in 0..projection.pair_count() {
-                    let key = projection
-                        .pair(index)
-                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
-                        .0;
-                    let source = FragmentMapSemanticSource::new(
-                        owner,
-                        &plan,
-                        &opaque_maps,
-                        FragmentPlanRoot::Word(key),
-                    )?;
-                    let (_, key_work) = match planner_budget {
-                        Some(budget) => {
-                            exact_semantic_hash_using_budget(&FixedMapKeyState, &source, budget)?
-                        }
-                        None => exact_semantic_hash(&FixedMapKeyState, &source)?,
-                    };
-                    work = work.checked_add(key_work)?;
-                }
-            }
-            work
-        }
-    };
-    semantic_work = semantic_work.checked_add(validation_work)?;
-
     let report = FragmentMapScheduleReportInputs {
         semantic_work,
-        validation_work,
+        validation_work: SemanticWork::default(),
         map_count,
         pair_count: pair_total,
         builder_map_capacity,
@@ -17602,12 +17633,6 @@ fn prepare_unreported_canonical_fragment_map_schedule(
         current_order_capacity: current.capacity(),
         sort_scratch_capacity: scratch.capacity(),
     };
-    if let Some(scratch) = planner_scratch.as_mut() {
-        let retained = fragment_map_schedule_report(&plan, report)?.retained_known_payload_bytes;
-        scratch.retain_known_payload_bytes(
-            usize::try_from(retained).map_err(|_| PersistentMapRejection::CounterOverflow)?,
-        )?;
-    }
     Ok(UnreportedCanonicalFragmentMapSchedule {
         plan,
         opaque_maps,
