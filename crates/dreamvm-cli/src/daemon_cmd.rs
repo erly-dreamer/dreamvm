@@ -8744,11 +8744,15 @@ fn configure_vm_flags(
     let stdio_unicode = host_locale_codeset_is_utf8();
     // (1) Rust BIF-intercept fast path (io:format/1,2 to a self-GL, getopts
     //     defaults computed Rust-side).
-    settings.set_stdio_encoding(if stdio_unicode {
+    let stdio_encoding = if stdio_unicode {
         dreamvm_resources::vm_settings::StdioEncoding::Unicode
     } else {
         dreamvm_resources::vm_settings::StdioEncoding::Latin1
-    });
+    };
+    settings.set_stdio_encoding(stdio_encoding);
+    scheduler
+        .set_stdio_default_encoding_key(stdio_encoding)
+        .map_err(|error| DaemonError::load(error.to_string()))?;
     // (2) The no-TTY `dreamvm_user_io` server (the `-noshell` standard_io /
     //     standard_error / user server) reads its default encoding from this
     //     persistent_term at start -- the same Rust->Erlang boot seam the loader

@@ -89,6 +89,23 @@ pub enum DynamicNodeNameKeyError {
     Erase,
 }
 
+/// Failure to publish the boot default for the standard I/O servers.
+#[derive(Debug, thiserror::Error)]
+pub enum StdioDefaultEncodingKeyError {
+    /// A fixed key atom could not be admitted.
+    #[error("standard I/O encoding key atom admission failed")]
+    AtomAdmission,
+    /// The same-VM tuple key could not be detached.
+    #[error("standard I/O encoding key construction failed")]
+    KeyBuild,
+    /// The canonical persistent-term publication rejected the candidate.
+    #[error("standard I/O encoding publication failed: {rejection:?}")]
+    Publication {
+        /// The selected store's exact rejection.
+        rejection: dreamvm_term::ResidentPersistentTermRejection,
+    },
+}
+
 /// Recommended stack size for any OS thread that drives `Scheduler::run_one`
 /// against a real-world Phoenix/Elixir workload.
 ///
@@ -3084,6 +3101,54 @@ impl Scheduler {
                 .map(|_| ())
                 .map_err(|_| DynamicNodeNameKeyError::Erase)
         }
+    }
+
+    /// Publish the boot-resolved encoding before starting the standard I/O servers.
+    ///
+    /// The BEAM servers read this canonical persistent-term key when they start.
+    ///
+    /// # Errors
+    /// Returns an atom, tuple construction, or persistent-term publication failure.
+    pub fn set_stdio_default_encoding_key(
+        &self,
+        encoding: dreamvm_resources::vm_settings::StdioEncoding,
+    ) -> Result<(), StdioDefaultEncodingKeyError> {
+        let module = self
+            .atom_table()
+            .intern("dreamvm_user_io")
+            .map_err(|_| StdioDefaultEncodingKeyError::AtomAdmission)?;
+        let name = self
+            .atom_table()
+            .intern("encoding")
+            .map_err(|_| StdioDefaultEncodingKeyError::AtomAdmission)?;
+        let key = self
+            .kernel
+            .state()
+            .term_domain_lease()
+            .build_trap_return_tuple2_atoms(&module, &name)
+            .map_err(|_| StdioDefaultEncodingKeyError::KeyBuild)?
+            .into_owned()
+            .map_err(|_| StdioDefaultEncodingKeyError::KeyBuild)?;
+        let value = OwnedTerm::portable_atom(erly_symbols::Atom::known(match encoding {
+            dreamvm_resources::vm_settings::StdioEncoding::Latin1 => "latin1",
+            dreamvm_resources::vm_settings::StdioEncoding::Unicode => "unicode",
+        }));
+        self.persistent_term_table()
+            .put_if_changed(key, value)
+            .map(|_| ())
+            .map_err(|failure| {
+                let (key, value, rejection) = failure.into_parts();
+                // Publication has released the store lock. Retire each rejected
+                // owner independently so a first incident cannot skip the second.
+                for owner in [key, value] {
+                    if let Err(incident) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(owner)))
+                    {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                }
+                StdioDefaultEncodingKeyError::Publication { rejection }
+            })
     }
 
     /// Access the runtime code search path.
