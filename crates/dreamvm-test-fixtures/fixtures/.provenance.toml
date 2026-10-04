@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-04T04:51:04Z"
-git_commit       = "008cea74fc12f168f7925b2b641ce25ed9f9ba67"
+generated_at     = "2026-10-04T06:19:36Z"
+git_commit       = "0dae8cabef8333cdf59d5c4b7a8d51aaf84fc167"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -217,6 +217,7 @@ httpd_serve_probe = "a6ba93f9a342063112ff5ba24c3ecc0fd4bb382d9051fcc6bb08cae4fe2
 inets_probe = "7713bf59700714ce44215ed6e1b4f9659a41074973419bc9fd2214077b704c96"
 inets_with_active_check = "b25b4f1687693c374eff760649fbf364e18d8d8c5a7a3ae655e993491e4491b5"
 init_get_argument_probe = "3e1db3518526dff0d1efe329affe74d7a8ca4f6169dbfd08bd565d5518c1142d"
+init_started_gate = "ad2a7271afaa280a49faa5f0524c7c6d090d6b251cf8d305e8a6badbe88a5e37"
 jit_bitmatch = "14bfa3615a560294f3e8ba6d05bed0cb7a81e910f02104a52eae4c279a009654"
 jit_callext_a = "60ced2c4289abf31c400c2207a54ddf0a3ae504e7afe1409c19f77f3dc9af8ce"
 jit_callext_b = "fcc1190c5e807239c26e5af4ca4933d0bfc6531f2e0b933bc7fd83b42b63836d"
@@ -365,6 +366,7 @@ selected_spawn_opt_oracle = "169165e55c876cf0c4322a8c5073eba6e1f9660dcb1a2589202
 selected_yield_settlement = "408de95c9e1a7410f03b7e96287239fd528e81eb0fbce9f9b60dc101f8429fcb"
 self_node_routing = "97e1cc35ac5665636f907d65c966d6bd1599f8dd8b90329fe48c1f0f5c1b7646"
 seq_trace_events = "3ccfaf798085e854188038396aadf8886e941daaee5ef1c513f7b61f84a31d0b"
+shutdown_drain_hooks = "61a7d699451c84fd9cf547614185ab0139cb579de26362fc9c7c5ff4e522dec4"
 sieve = "01c794eaed276c8d5ed5e6b2c1c0167ad80aeaf049a2d3210e6c163ed9f1fc95"
 signal_drain_sites = "c083d5b974686cbafa02da53ae66749363750455602731eeace868dd357fdfc0"
 skip_split_SUITE = "88375ffb2bec99b2978c3a8185ca5329f327214239441cbfe60c3da1d67a4fec"

@@ -33,7 +33,7 @@
 //!    `begin_shutdown_drain` is a no-op and Store run lanes stay empty.
 //!
 //! 3. **`shutdown_func` hook runs** -- when `kernel` env holds
-//!    `shutdown_func = {my_shutdown_hook, run}`, `apply_kernel_shutdown_hooks`
+//!    `shutdown_func = {shutdown_drain_hooks, noop}`, `apply_kernel_shutdown_hooks`
 //!    spawns the function and drives it to completion before the drain.
 //!
 //! 4. **`shutdown_timeout` overrides deadline** -- when `kernel` env holds
@@ -55,76 +55,59 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::ActivatedExecutionModule;
-use dreamvm_ir::{
-    DreamModule, FunctionIr, Instruction, Label, ModuleValue, Operand, PortableModuleAtomImage,
-    Register,
-};
+use dreamvm_ir::lower;
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, Term};
+use dreamvm_term::AtomIndex;
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
 
-/// Build a `DreamModule` that parks at `receive` (no match required).
-///
-/// The process accepts any single message and returns `ok`.  With `trap_exit`
-/// enabled, a `shutdown` exit signal is converted to an `{'EXIT', From,
-/// shutdown}` mailbox message which the `receive` accepts, causing a normal
-/// exit.
+fn on_beam_stack(name: &'static str, run: fn()) {
+    std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(run)
+        .expect("spawn production-sized shutdown driver")
+        .join()
+        .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+}
+
+/// Activate the existing receive-any fixture used for a trapped master.
 fn receive_any_module(
     scheduler: &mut Scheduler,
 ) -> (std::sync::Arc<ActivatedExecutionModule>, AtomIndex) {
-    let canonical = ["shutdown_test_recv", "run", "ok"]
-        .map(|name| name.parse::<erly_symbols::Atom>().expect("canonical atom"));
-    let atom_image = PortableModuleAtomImage::new(canonical.to_vec()).expect("portable atom image");
-    let [module_atom, function_atom, ok_atom] = &canonical;
-    let mod_name = atom_image.locus_of(module_atom).expect("module locus");
-    let function_locus = atom_image.locus_of(function_atom).expect("function locus");
-    let ok_idx = atom_image.locus_of(ok_atom).expect("ok locus");
-    let func_name = scheduler.atom_table().intern("run").expect("intern");
+    let (module, _) = load_shutdown_fixture(scheduler, "signal_drain_sites");
+    let function = scheduler
+        .atom_table()
+        .intern("receive_any")
+        .expect("receive entry");
+    (module, function)
+}
 
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::LoopRec {
-            fail: Label(2),
-            dst: Register::X(0),
-        },
-        Instruction::RemoveMessage,
-        Instruction::Move {
-            src: Operand::Literal(Box::new(ModuleValue::Atom(ok_idx))),
-            dst: Register::X(0),
-        },
-        Instruction::Return,
-        Instruction::Label { n: 2 },
-        Instruction::Wait { start: Label(1) },
-    ];
-
-    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
-    for (i, instr) in instructions.iter().enumerate() {
-        if let Instruction::Label { n } = instr {
-            label_offsets.insert(Label(*n), i);
-        }
-    }
-
-    let module = DreamModule::with_defaults(
-        atom_image,
-        mod_name,
-        vec![FunctionIr {
-            name: function_locus,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-
-    let module = scheduler
+fn load_shutdown_fixture(
+    scheduler: &mut Scheduler,
+    fixture: &str,
+) -> (std::sync::Arc<ActivatedExecutionModule>, AtomIndex) {
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
+        .expect("parse real shutdown fixture");
+    let module = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower real shutdown fixture");
+    let name = scheduler
+        .atom_table()
+        .intern(
+            module
+                .atom(module.name)
+                .expect("portable module name")
+                .as_str(),
+        )
+        .expect("module atom in this VM");
+    let owner = scheduler
         .activate_portable_module(std::sync::Arc::new(module))
-        .expect("activate exact receive owner");
-    (module, func_name)
+        .expect("activate exact shutdown fixture");
+    (owner, name)
 }
 
 /// Build a scheduler with default atom table and BIF table.
@@ -136,43 +119,104 @@ fn make_scheduler() -> Scheduler {
 
 /// Seed an application environment row in the named `ac_tab` owned by the
 /// interpreted OTP application controller.
-fn seed_application_env(sched: &mut Scheduler, app: &str, key: &str, value: Term) {
-    sched.init_otp_ac_tab_ets();
-    let atoms = sched.arc_atom_table();
-    let caller = sched.test_resident_pids().into_iter().next().unwrap();
-    let table = Term::atom_indexed(atoms.intern("ac_tab").unwrap());
-    let row_key = Term::tuple3(
-        Term::atom_indexed(atoms.intern("env").unwrap()),
-        Term::atom_indexed(atoms.intern(app).unwrap()),
-        Term::atom_indexed(atoms.intern(key).unwrap()),
-    );
-    sched
-        .ets_registry()
-        .read()
-        .unwrap()
-        .insert(&table, &caller, Term::tuple2(row_key, value))
-        .unwrap();
+enum ShutdownEnvValue {
+    Mfa(AtomIndex, AtomIndex),
+    Timeout(i64),
 }
 
-fn seed_application_master(sched: &mut Scheduler, app: &str, master: &dreamvm_term::Pid) {
+fn seed_application_env(sched: &mut Scheduler, app: &str, key: &str, value: ShutdownEnvValue) {
+    use dreamvm_gc::Rootset;
+    use dreamvm_term::{OwnedTermRolePath, PreparedTermBuildPlan, TermBuildRootMap};
     sched.init_otp_ac_tab_ets();
     let atoms = sched.arc_atom_table();
-    let caller = sched.test_resident_pids().into_iter().next().unwrap();
-    let table = Term::atom_indexed(atoms.intern("ac_tab").unwrap());
-    let row_key = Term::tuple2(
-        Term::atom_indexed(atoms.intern("application_master").unwrap()),
-        Term::atom_indexed(atoms.intern(app).unwrap()),
+    let app = atoms.intern(app).expect("application atom");
+    let key_atom = atoms.intern(key).expect("environment key atom");
+    let plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+        let env = builder.atom(erly_symbols::Atom::known("env"))?;
+        let app = builder.atom(app.atom().clone())?;
+        let key = builder.atom(key_atom.atom().clone())?;
+        let row_key = builder.tuple(&[env, app, key])?;
+        let value = match value {
+            ShutdownEnvValue::Mfa(module, function) => {
+                let module = builder.atom(module.atom().clone())?;
+                let function = builder.atom(function.atom().clone())?;
+                builder.tuple(&[module, function])?
+            }
+            ShutdownEnvValue::Timeout(ms) => builder.small(ms)?,
+        };
+        let row = builder.tuple(&[row_key, value])?;
+        builder.select_result(row)
+    })
+    .expect("fixed environment row plan");
+    let (hash, key, row) = sched.test_with_resident_ops(|residents| {
+        residents.with_term_domain_lease(|lease| {
+            let mut heap =
+                dreamvm_gc::ProcessHeap::new_in_term_domain(lease).expect("private row heap");
+            heap.with_term_scope(|mut scope| {
+                let commit = scope
+                    .prepare_term_build(
+                        lease,
+                        plan,
+                        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                            .unwrap(),
+                        |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                        |_| Ok::<_, core::convert::Infallible>(Rootset::with_capacity(0)),
+                    )
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                let (built, _, _, incident) = commit.into_parts();
+                assert!(!incident);
+                let mut word = scope.nil();
+                built.publish_into(&mut word);
+                let hash = scope
+                    .with_term_ref(word, |row| {
+                        row.with_tuple_element(0, |key| key.exact_hash())
+                    })
+                    .unwrap()
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let row = scope.detach_owned_term(lease, word).unwrap();
+                let key = row
+                    .clone()
+                    .select_same_backing_roles(Box::new([OwnedTermRolePath::root()
+                        .tuple_field(0)
+                        .unwrap()]))
+                    .unwrap_or_else(|_| panic!("environment key projection"))
+                    .into_roles()
+                    .into_iter()
+                    .next()
+                    .unwrap();
+                (hash, key, row)
+            })
+        })
+    });
+    let registry = &sched.arc_environment().resident_ets_registry;
+    let dreamvm_ets::ResidentEtsTableLookup::Live(table) =
+        registry.resolve_name(&erly_symbols::Atom::known("ac_tab"))
+    else {
+        panic!("isolated application table exists");
+    };
+    let table = table.hash().expect("ac_tab is a set");
+    let route = table.snapshot().query(hash).expect("query exact row hash");
+    assert_eq!(
+        route.candidate_count(),
+        0,
+        "new fixture environment key has no collision"
     );
+    let mutation = route
+        .prepare_missing_insert(key, vec![row], 0)
+        .unwrap_or_else(|_| panic!("prepare environment row"));
+    table
+        .commit(mutation)
+        .unwrap_or_else(|_| panic!("publish environment row"));
+}
+
+fn seed_application_master(sched: &mut Scheduler, _app: &str, master: &dreamvm_term::Pid) {
     sched
-        .ets_registry()
-        .read()
-        .unwrap()
-        .insert(
-            &table,
-            &caller,
-            Term::tuple2(row_key, Term::pid(master.clone())),
-        )
-        .unwrap();
+        .test_seed_application_master(master.clone())
+        .expect("publish application master row");
 }
 
 // ---------------------------------------------------------------------------
@@ -182,6 +226,13 @@ fn seed_application_master(sched: &mut Scheduler, app: &str, master: &dreamvm_te
 
 #[test]
 fn begin_shutdown_drain_exits_well_behaved_master() {
+    on_beam_stack(
+        "begin_shutdown_drain_exits_well_behaved_master",
+        begin_shutdown_drain_exits_well_behaved_master_on_beam_stack,
+    );
+}
+
+fn begin_shutdown_drain_exits_well_behaved_master_on_beam_stack() {
     let mut sched = make_scheduler();
     let (module, func_idx) = receive_any_module(&mut sched);
 
@@ -331,69 +382,22 @@ fn is_resident_store_empty_false_for_fresh_scheduler() {
 // Helper: build a minimal arity-1 module that discards its argument and
 // returns `ok`.  Used as the `shutdown_func` target in hook tests.
 //
-// The function `run/1` accepts one argument (X[0]) and immediately returns
+// The real fixture function `noop/1` accepts one argument (X[0]) and immediately returns
 // `ok` without inspecting it -- matching the `catch M:F(Reason)` OTP call
 // pattern where the return value is ignored.
 // ---------------------------------------------------------------------------
 
 fn noop_shutdown_func_module(
     scheduler: &mut Scheduler,
-    mod_name: &str,
 ) -> (std::sync::Arc<ActivatedExecutionModule>, AtomIndex) {
-    let module_atom: erly_symbols::Atom = mod_name.parse().expect("module atom");
-    let function_atom: erly_symbols::Atom = "run".parse().expect("function atom");
-    let ok_atom: erly_symbols::Atom = "ok".parse().expect("ok atom");
-    let atom_image = PortableModuleAtomImage::new(vec![
-        module_atom.clone(),
-        function_atom.clone(),
-        ok_atom.clone(),
-    ])
-    .expect("portable atom image");
-    let name_locus = atom_image.locus_of(&module_atom).expect("module locus");
-    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
-    let ok_idx = atom_image.locus_of(&ok_atom).expect("ok locus");
-    let name_idx = scheduler.atom_table().intern(mod_name).expect("intern mod");
-
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        // X[0] holds the `shutdown` argument; discard it and return `ok`.
-        Instruction::Move {
-            src: Operand::Literal(Box::new(ModuleValue::Atom(ok_idx))),
-            dst: Register::X(0),
-        },
-        Instruction::Return,
-    ];
-
-    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
-    for (i, instr) in instructions.iter().enumerate() {
-        if let Instruction::Label { n } = instr {
-            label_offsets.insert(Label(*n), i);
-        }
-    }
-
-    let module = DreamModule::with_defaults(
-        atom_image,
-        name_locus,
-        vec![FunctionIr {
-            name: function_locus,
-            arity: 1,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-
-    let module = scheduler
-        .activate_portable_module(std::sync::Arc::new(module))
-        .expect("activate exact shutdown hook owner");
-    (module, name_idx)
+    load_shutdown_fixture(scheduler, "shutdown_drain_hooks")
 }
 
 // ---------------------------------------------------------------------------
 // Test 4: `apply_kernel_shutdown_hooks` runs `shutdown_func` before the drain.
 //
-// When `kernel` env holds `shutdown_func = {my_shutdown_hook, run}`, the hook
-// runner process is spawned, calls `run/1` with `shutdown`, and exits normally
+// When `kernel` env holds `shutdown_func = {shutdown_drain_hooks, noop}`, the hook
+// runner process is spawned, calls `noop/1` with `shutdown`, and exits normally
 // before the drain begins. After the call the Store lanes are empty (hook process
 // has completed).
 //
@@ -403,17 +407,21 @@ fn noop_shutdown_func_module(
 
 #[test]
 fn apply_kernel_shutdown_hooks_runs_shutdown_func() {
+    on_beam_stack(
+        "apply_kernel_shutdown_hooks_runs_shutdown_func",
+        apply_kernel_shutdown_hooks_runs_shutdown_func_on_beam_stack,
+    );
+}
+
+fn apply_kernel_shutdown_hooks_runs_shutdown_func_on_beam_stack() {
     let mut sched = make_scheduler();
 
-    // Build the shutdown_func target module and register it in the scheduler.
-    let (_module, mod_idx) = noop_shutdown_func_module(&mut sched, "my_shutdown_hook");
+    // Activate the committed shutdown_func target fixture in the scheduler.
+    let (_module, mod_idx) = noop_shutdown_func_module(&mut sched);
 
-    // Seed `kernel` env: `shutdown_func = {my_shutdown_hook, run}`.
+    // Seed `kernel` env: `shutdown_func = {shutdown_drain_hooks, noop}`.
     let atoms = sched.arc_atom_table();
-    let value = Term::tuple2(
-        Term::atom_indexed(mod_idx),
-        Term::atom_indexed(atoms.intern("run").expect("intern")),
-    );
+    let value = ShutdownEnvValue::Mfa(mod_idx, atoms.intern("noop").expect("intern"));
     seed_application_env(&mut sched, "kernel", "shutdown_func", value);
 
     // No runnable processes before the hooks call.
@@ -459,7 +467,12 @@ fn apply_kernel_shutdown_hooks_reads_shutdown_timeout() {
     let mut sched = make_scheduler();
 
     // Seed `kernel` env: `shutdown_timeout = 50`.
-    seed_application_env(&mut sched, "kernel", "shutdown_timeout", Term::from(50i64));
+    seed_application_env(
+        &mut sched,
+        "kernel",
+        "shutdown_timeout",
+        ShutdownEnvValue::Timeout(50),
+    );
 
     // Case A: no CLI value -- env value must be used.
     let mut deadline_a = None::<u64>;
@@ -482,47 +495,18 @@ fn apply_kernel_shutdown_hooks_reads_shutdown_timeout() {
 
 #[test]
 fn explicit_shutdown_deadline_bounds_a_nonreturning_shutdown_func() {
-    let mut sched = make_scheduler();
-    let module_atom: erly_symbols::Atom = "wedged_shutdown_hook".parse().expect("module atom");
-    let function_atom: erly_symbols::Atom = "run".parse().expect("function atom");
-    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
-        .expect("portable atom image");
-    let module_locus = atom_image.locus_of(&module_atom).expect("module locus");
-    let run_locus = atom_image.locus_of(&function_atom).expect("function locus");
-    let module_name = sched
-        .atom_table()
-        .intern("wedged_shutdown_hook")
-        .expect("intern module");
-    let run = sched.atom_table().intern("run").expect("intern run");
-    // `Label(1); CallOnly Label(1)`: the self tail call a non-returning
-    // `run(_) -> run(_).` compiles to. Reductions are charged per call, so the
-    // tail call is what keeps this hook burning its slot budget instead of
-    // running to the interpreter's step-count safety valve.
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::CallOnly {
-            arity: 1,
-            label: Label(1),
-        },
-    ];
-    let mut labels = dreamvm_ir::LabelOffsets::new();
-    labels.insert(Label(1), 0);
-    let module = DreamModule::with_defaults(
-        atom_image,
-        module_locus,
-        vec![FunctionIr {
-            name: run_locus,
-            arity: 1,
-            entry: Label(1),
-        }],
-        instructions,
-        labels,
+    on_beam_stack(
+        "explicit_shutdown_deadline_bounds_a_nonreturning_shutdown_func",
+        explicit_shutdown_deadline_bounds_a_nonreturning_shutdown_func_on_beam_stack,
     );
-    sched
-        .activate_portable_module(std::sync::Arc::new(module))
-        .expect("activate exact wedged hook owner");
+}
 
-    let value = Term::tuple2(Term::atom_indexed(module_name), Term::atom_indexed(run));
+fn explicit_shutdown_deadline_bounds_a_nonreturning_shutdown_func_on_beam_stack() {
+    let mut sched = make_scheduler();
+    let (_owner, module_name) = load_shutdown_fixture(&mut sched, "shutdown_drain_hooks");
+    let run = sched.atom_table().intern("wedged").expect("wedged hook");
+
+    let value = ShutdownEnvValue::Mfa(module_name, run);
     seed_application_env(&mut sched, "kernel", "shutdown_func", value);
 
     let started = Instant::now();

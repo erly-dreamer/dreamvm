@@ -1680,6 +1680,14 @@ static LISTS_HO_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/lists_ho_oracle
 static LIST_TO_TUPLE_SELECTED_BEAM: &[u8] =
     include_bytes!("../fixtures/list_to_tuple_selected.beam");
 
+// Actual shutdown hook completion and reduction-budget exhaustion entries.
+// Source: sources/shutdown_drain_hooks.erl. OTP 29.0.5.
+static SHUTDOWN_DRAIN_HOOKS_BEAM: &[u8] = include_bytes!("../fixtures/shutdown_drain_hooks.beam");
+
+// Public init subscription used by independent-VM startup gate tests.
+// Source: sources/init_started_gate.erl. OTP 29.0.5.
+static INIT_STARTED_GATE_BEAM: &[u8] = include_bytes!("../fixtures/init_started_gate.beam");
+
 // Real custom Rustler tracer callback and association oracle.
 // Source: sources/selected_custom_tracer.erl. OTP 29.0.5.
 static SELECTED_CUSTOM_TRACER_BEAM: &[u8] =
@@ -2685,6 +2693,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "lists_ho_oracle" => LISTS_HO_ORACLE_BEAM,
         "list_to_tuple_selected" => LIST_TO_TUPLE_SELECTED_BEAM,
         "selected_name_export_observation" => SELECTED_NAME_EXPORT_OBSERVATION_BEAM,
+        "shutdown_drain_hooks" => SHUTDOWN_DRAIN_HOOKS_BEAM,
+        "init_started_gate" => INIT_STARTED_GATE_BEAM,
         "selected_custom_tracer" => SELECTED_CUSTOM_TRACER_BEAM,
         "Elixir.PortedNif.Native" => SELECTED_CUSTOM_TRACER_NATIVE_BEAM,
         "selected_persistent_term_hybrid_detach" => SELECTED_PERSISTENT_TERM_HYBRID_DETACH_BEAM,
@@ -3182,6 +3192,8 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "selected_counters_magic_ref",
         "selected_exception_trace",
         "selected_name_export_observation",
+        "shutdown_drain_hooks",
+        "init_started_gate",
         "selected_custom_tracer",
         "Elixir.PortedNif.Native",
         "selected_persistent_term_hybrid_detach",
