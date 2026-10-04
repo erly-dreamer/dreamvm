@@ -6816,6 +6816,8 @@ pub(crate) struct PreparedResidentTerminal {
     #[cfg(feature = "beam")]
     nif_init_retirement: Option<dreamvm_interp::ResidentCodeMutationRetirement>,
     #[cfg(feature = "beam")]
+    ets_clear_retirement: Option<dreamvm_interp::ResidentEtsClearRetirementOwner>,
+    #[cfg(feature = "beam")]
     trace_callback_retirement: Option<crate::task::PendingResidentMaterialization>,
 
     absorb_holder_drop_panic: bool,
@@ -11086,6 +11088,8 @@ fn prepare_resident_terminal(
         #[cfg(feature = "beam")]
         nif_init_retirement: None,
         #[cfg(feature = "beam")]
+        ets_clear_retirement: None,
+        #[cfg(feature = "beam")]
         trace_callback_retirement: None,
 
         absorb_holder_drop_panic: false,
@@ -11166,6 +11170,8 @@ fn prepare_active_resident_terminal(
         #[cfg(feature = "beam")]
         nif_init_retirement: None,
         #[cfg(feature = "beam")]
+        ets_clear_retirement: None,
+        #[cfg(feature = "beam")]
         trace_callback_retirement: None,
 
         absorb_holder_drop_panic: false,
@@ -11210,6 +11216,10 @@ impl PreparedResidentTerminal {
                 ) {
                     assert!(self.trace_callback_retirement.is_none());
                     self.trace_callback_retirement = task.pending_resident_materialization.take();
+                }
+                if let Some(retirement) = task.interp.take_ets_clear_cancellation() {
+                    assert!(self.ets_clear_retirement.is_none());
+                    self.ets_clear_retirement = Some(retirement);
                 }
                 task.interp.take_resident_nif_init_cancellation()
             })
@@ -11440,6 +11450,12 @@ fn finish_prepared_resident_close(
     }
 
     #[cfg(feature = "beam")]
+    if let Some(retirement) = close.take_ets_clear_retirement() {
+        assert!(prepared.ets_clear_retirement.is_none());
+        prepared.ets_clear_retirement = Some(retirement);
+    }
+
+    #[cfg(feature = "beam")]
     let gc_trace_retirement = close.take_gc_trace_retirement();
     #[cfg(feature = "beam")]
     let relationship_trace_retirement = close.take_relationship_trace_retirement();
@@ -11483,6 +11499,10 @@ fn finish_prepared_resident_close(
         retain_first_panic(event.retire(), &mut first);
     }
 
+    #[cfg(feature = "beam")]
+    if let Some(retirement) = prepared.ets_clear_retirement.take() {
+        retain_first_panic(retirement.retire(), &mut first);
+    }
     #[cfg(feature = "beam")]
     if let Some(retirement) = prepared.nif_init_retirement.take() {
         retain_first_panic(retirement.retire(), &mut first);
@@ -28692,6 +28712,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Action::CommitCreate => match task.interp.commit_ets_create(&request) {
                 Ok(()) => RunningResidentMaterialization::Installed,
                 Err(Failure::Allocation | Failure::RootInventory) => {
+                    RunningResidentMaterialization::Retry(request)
+                }
+                Err(failure) => abort(task, request, failure),
+            },
+            Action::CommitClearObjects => match task.interp.commit_ets_clear_objects(&request) {
+                Ok(()) => RunningResidentMaterialization::Installed,
+                Err(Failure::Allocation | Failure::RootInventory | Failure::Retry) => {
                     RunningResidentMaterialization::Retry(request)
                 }
                 Err(failure) => abort(task, request, failure),
@@ -80675,9 +80702,7 @@ mod tests {
             })
             .expect("live process");
         assert_eq!(
-            take_message(&mut kernel)
-                .unwrap()
-                .as_portable_small(),
+            take_message(&mut kernel).unwrap().as_portable_small(),
             Some(1)
         );
         assert!(
@@ -80715,9 +80740,7 @@ mod tests {
             );
         }
         assert_eq!(
-            take_message(&mut kernel)
-                .unwrap()
-                .as_portable_small(),
+            take_message(&mut kernel).unwrap().as_portable_small(),
             Some(2)
         );
         assert!(take_message(&mut kernel).is_none());

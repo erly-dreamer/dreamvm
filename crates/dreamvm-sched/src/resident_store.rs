@@ -8404,6 +8404,20 @@ impl CloseTransaction<'_> {
         }
     }
 
+    /// Withdraw atomic-clear storage through the exact close-owned Task.
+    /// Both snapshots and displaced versions retire after physical close.
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_ets_clear_retirement(
+        &mut self,
+    ) -> Option<dreamvm_interp::ResidentEtsClearRetirementOwner> {
+        match &mut self.body_mut().execution {
+            ResidentExecution::Active(ActiveExecution::Beam(task)) => {
+                task.interp.take_ets_clear_cancellation()
+            }
+            _ => None,
+        }
+    }
+
     /// Withdraw only the retained trace from the exact precollection task.
     /// Original GC results and heap geometry remain in the close-owned body;
     /// callback sources retire after resident and directory destruction.

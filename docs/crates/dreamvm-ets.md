@@ -197,5 +197,10 @@ returns the displaced storage to the caller. That storage and its source
 snapshot must retire after the resident lease ends. A refused generation keeps
 the original receipt; a successful publication must retain its count through
 result-import retries rather than clear the table again. The private
-`internal_delete_all/2` interpreter consumer remains to be joined to this
-preparation boundary.
+`internal_delete_all/2` interpreter consumer prepares its numeric count before
+publication and keeps that result in the existing complete root inventory.
+Successful publication transfers both the original snapshot and displaced
+version to postlease cleanup. Terminal close withdraws the same owners before
+Task destruction and retires them after resident and directory close. OTP
+returns a non-`undefined` continuation argument unchanged after table and write
+access checks; that branch performs no additional clear.

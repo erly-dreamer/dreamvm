@@ -17581,6 +17581,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let _ = _policy;
         let _: &Option<dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement> =
             _pending_on_load_trace_retirement;
+        let _: &Option<ResidentEtsClearRetirementOwner> = _pending_ets_clear_retirement;
         let _: &Option<CallablePurgeToken> = _callable_purge_token;
         let _: &Option<OnLoadCoordinatorState> = _on_load_coordinator;
         let _: &Option<PendingLoadBinaryPurge> = _pending_load_binary_purge;
@@ -19350,6 +19351,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Withdraw displaced table storage only after the running owner ends.
     #[doc(hidden)]
     pub fn take_ets_clear_retirement(&mut self) -> Option<ResidentEtsClearRetirementOwner> {
+        self.pending_ets_clear_retirement.take()
+    }
+
+    /// Withdraw all clear storage through exact terminal ownership.
+    #[doc(hidden)]
+    pub fn take_ets_clear_cancellation(&mut self) -> Option<ResidentEtsClearRetirementOwner> {
+        self.withdraw_ets_clear_receipt();
         self.pending_ets_clear_retirement.take()
     }
 
@@ -60580,6 +60588,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("next", 2) => (ResidentEtsOperation::RawNext, "next"),
                 ("prev", 2) => (ResidentEtsOperation::RawPrevious, "prev"),
                 ("delete", 1) => (ResidentEtsOperation::DeleteTable, "delete"),
+                ("internal_delete_all", 2) => {
+                    (ResidentEtsOperation::ClearObjects, "internal_delete_all")
+                }
                 ("lookup", 2) => (ResidentEtsOperation::Lookup, "lookup"),
                 ("lookup_element", 3) => (ResidentEtsOperation::LookupElement, "lookup_element"),
                 ("lookup_element", 4) => {
@@ -61092,6 +61103,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         continue;
                     }
                     if operation == ResidentEtsOperation::ClearObjects {
+                        let second = self.process.x_regs[1];
+                        let starts_clear = with_selected_resident_term(terms, second, |value| {
+                            Ok(value
+                                .as_atom()
+                                .is_ok_and(|atom| atom.as_str() == "undefined"))
+                        });
+                        match starts_clear {
+                            Ok(false) => {
+                                // OTP hash/tree get_nitems_from_holder returns
+                                // its arbitrary continuation term unchanged.
+                                if let Err(failure) = self.process.finish_ets_result_in_dispatch(
+                                    &self.process.ets_request().expect("admitted request"),
+                                    &owner,
+                                    second,
+                                ) {
+                                    return Some(Err(InterpError::EtsSettlementFailed(failure)));
+                                }
+                                continue;
+                            }
+                            Ok(true) => {}
+                            Err(()) => {
+                                return Some(Err(InterpError::EtsSettlementFailed(
+                                    ResidentEtsFailure::Projection,
+                                )));
+                            }
+                        }
                         // ResolveTable has already checked write access against
                         // the exact caller and table owner before preparation.
                         let receipt = match registry.prepare_clear(table) {

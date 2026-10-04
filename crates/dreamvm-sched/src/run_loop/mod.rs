@@ -4343,6 +4343,7 @@ impl Scheduler {
             let selected_nif_init_retry = std::cell::RefCell::new(None);
             let selected_nif_init_retirement = std::cell::RefCell::new(None);
             let selected_ets_candidate_retirement = std::cell::RefCell::new(None);
+            let selected_ets_clear_retirement = std::cell::RefCell::new(None);
             let selected_on_load_trace_retirement = std::cell::RefCell::new(None);
 
             let selected_lexical_semantic_retry = std::cell::RefCell::new(None);
@@ -4422,6 +4423,10 @@ impl Scheduler {
                         if let Some(retirement) = task.interp.take_on_load_trace_retirement() {
                             assert!(selected_on_load_trace_retirement.borrow().is_none());
                             selected_on_load_trace_retirement.replace(Some((active_kernel.process().pid.clone(), retirement)));
+                        }
+                        if let Some(retirement) = task.interp.take_ets_clear_retirement() {
+                            assert!(selected_ets_clear_retirement.borrow().is_none());
+                            selected_ets_clear_retirement.replace(Some((active_kernel.process().pid.clone(), retirement)));
                         }
                         if let Some(retirement) = task.interp.take_ets_candidate_retirement() {
                             assert!(selected_ets_candidate_retirement.borrow().is_none());
@@ -8791,6 +8796,10 @@ impl Scheduler {
                 selected_on_load_trace_retirement.replace(Some((erl_pid.clone(), retirement)));
             }
 
+            if let Some(retirement) = task.interp.take_ets_clear_retirement() {
+                assert!(selected_ets_clear_retirement.borrow().is_none());
+                selected_ets_clear_retirement.replace(Some((erl_pid.clone(), retirement)));
+            }
             if let Some(retirement) = task.interp.take_ets_candidate_retirement() {
                 assert!(selected_ets_candidate_retirement.borrow().is_none());
                 selected_ets_candidate_retirement.replace(Some((erl_pid.clone(), retirement)));
@@ -9291,6 +9300,18 @@ impl Scheduler {
                 }
                 Err(error) => panic!("resident Store dequeue failed: {error:?}"),
             };
+
+            // Atomic clear retains both source snapshot and displaced version
+            // until the exact running lease and resident borrow have ended.
+            if let Some((pid, retirement)) = selected_ets_clear_retirement.borrow_mut().take()
+                && let Err(incident) = retirement.retire()
+            {
+                self.terminate_process_immediately_with_incident(
+                    &pid,
+                    ExitReason::SystemLimit,
+                    incident,
+                );
+            }
 
             // The original detached row pins evaluator aliases until the
             // exact running lease has ended. Retire it before any later row
