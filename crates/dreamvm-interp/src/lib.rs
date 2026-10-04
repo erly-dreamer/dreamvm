@@ -52968,9 +52968,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     vm,
                     &self.process.pid,
                     self.process.trace_flags,
-                    module.as_str(),
-                    name.as_str(),
-                    arity,
+                    holder.module.as_str(),
+                    holder.function.as_str(),
+                    holder.arity,
                 )
                 .map_err(|_| InterpError::SelectedTraceSemanticService {
                     resume_ip: self.process.ip,
