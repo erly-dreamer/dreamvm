@@ -3843,6 +3843,27 @@ pub struct ResidentEtsClearRetirementOwner {
     displaced: Option<dreamvm_ets::ResidentEtsClearRetirement>,
 }
 
+impl ResidentEtsClearRetirementOwner {
+    /// Retire each persistent owner after the resident lease ends, preserving
+    /// the first cleanup incident while still attempting the remaining owner.
+    pub fn retire(mut self) -> std::thread::Result<()> {
+        let mut incident = None;
+        for result in [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.displaced.take()))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.receipt.take()))),
+        ] {
+            if let Err(next) = result {
+                if incident.is_none() {
+                    incident = Some(next);
+                } else {
+                    contain_inline_owned_drop(next);
+                }
+            }
+        }
+        incident.map_or(Ok(()), Err)
+    }
+}
+
 /// Failure to preserve one selected ETS point transaction.
 #[doc(hidden)]
 #[derive(Debug, Error)]
@@ -4300,6 +4321,8 @@ pub enum ResidentEtsAction {
     CommitCreate,
     /// Atomically remove one exact live table from every directory index.
     CommitDeleteTable,
+    /// Publish one prepared empty object version after its numeric result exists.
+    CommitClearObjects,
     /// Freeze one exact table version for a forward or reverse fold.
     BeginFold,
     /// Import or finish at most one object from the frozen fold version.
@@ -13481,6 +13504,9 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     pending_on_load_trace_retirement:
         Option<dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement>,
 
+    /// Persistent ETS clear storage withdrawn for postlease retirement.
+    pending_ets_clear_retirement: Option<ResidentEtsClearRetirementOwner>,
+
     /// Root-free selected call matcher and its destination-build baton.
     selected_call_trace: Option<SelectedCallTraceEvaluationHolder>,
 
@@ -17501,6 +17527,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
             selected_trace_pattern_compile: _selected_trace_pattern_compile,
             pending_on_load_trace_retirement: _pending_on_load_trace_retirement,
+            pending_ets_clear_retirement: _pending_ets_clear_retirement,
 
             selected_call_trace: _selected_call_trace,
 
@@ -17856,6 +17883,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
             selected_trace_pattern_compile: None,
             pending_on_load_trace_retirement: None,
+            pending_ets_clear_retirement: None,
 
             selected_call_trace: None,
 
@@ -19319,6 +19347,30 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .and_then(|holder| holder.match_retirement.take())
     }
 
+    /// Withdraw displaced table storage only after the running owner ends.
+    #[doc(hidden)]
+    pub fn take_ets_clear_retirement(&mut self) -> Option<ResidentEtsClearRetirementOwner> {
+        self.pending_ets_clear_retirement.take()
+    }
+
+    fn withdraw_ets_clear_receipt(&mut self) {
+        let Some(holder) = self.resident_ets.as_mut() else {
+            return;
+        };
+        let receipt = match &mut holder.stage {
+            ResidentEtsStage::ClearBuildCount { receipt }
+            | ResidentEtsStage::ClearCommit { receipt } => receipt.take(),
+            _ => None,
+        };
+        if let Some(receipt) = receipt {
+            assert!(self.pending_ets_clear_retirement.is_none());
+            self.pending_ets_clear_retirement = Some(ResidentEtsClearRetirementOwner {
+                receipt: Some(receipt),
+                displaced: None,
+            });
+        }
+    }
+
     fn ets_request(&self) -> Result<ResidentEtsRequest, ResidentEtsFailure> {
         let holder = self
             .resident_ets
@@ -19569,6 +19621,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<PreparedTermBuildPlan, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_ref().expect("validated holder");
+        if let ResidentEtsStage::ClearBuildCount {
+            receipt: Some(receipt),
+        } = &holder.stage
+        {
+            let count = u64::try_from(receipt.object_count())
+                .map_err(|_| ResidentEtsFailure::Projection)?;
+            return Self::ets_info_plan(&ResidentEtsInfoValue::Unsigned(count));
+        }
         if matches!(holder.stage, ResidentEtsStage::SelectDeleteCount) {
             if holder.operation == ResidentEtsOperation::DeleteObject {
                 return Self::ets_info_plan(&ResidentEtsInfoValue::Atom(
@@ -19593,6 +19653,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         result: ProcessWord,
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
+        if let Some(holder) = self.resident_ets.as_mut()
+            && let ResidentEtsStage::ClearBuildCount { receipt } = &mut holder.stage
+        {
+            let receipt = receipt.take().ok_or(ResidentEtsFailure::StaleRequest)?;
+            holder.result_root = Some(result);
+            holder.stage = ResidentEtsStage::ClearCommit {
+                receipt: Some(receipt),
+            };
+            return Ok(());
+        }
         if self
             .resident_ets
             .as_ref()
@@ -20167,6 +20237,63 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
     }
 
+    /// Commit an exact delete-all after its count is rooted and ready.
+    #[doc(hidden)]
+    pub fn commit_ets_clear_objects(
+        &mut self,
+        request: &ResidentEtsRequest,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        if self.pending_ets_clear_retirement.is_some() {
+            return Err(ResidentEtsFailure::Retry);
+        }
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        let result = holder.result_root.ok_or(ResidentEtsFailure::StaleRequest)?;
+        let ResidentEtsStage::ClearCommit {
+            receipt: Some(receipt),
+        } = &mut holder.stage
+        else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        let outcome = holder.registry.commit_clear(receipt);
+        let ResidentEtsStage::ClearCommit { receipt } = &mut holder.stage else {
+            unreachable!()
+        };
+        let receipt = receipt
+            .take()
+            .expect("the clear retained its receipt through publication");
+        self.pending_ets_clear_retirement = Some(ResidentEtsClearRetirementOwner {
+            receipt: Some(receipt),
+            displaced: None,
+        });
+        match outcome {
+            Ok(displaced) => {
+                self.pending_ets_clear_retirement
+                    .as_mut()
+                    .expect("retirement seat")
+                    .displaced = Some(displaced);
+                self.finish_ets_result_validated(result);
+                Ok(())
+            }
+            Err(dreamvm_ets::ResidentEtsClearRejection::StalePublication) => {
+                holder.result_root = None;
+                holder.stage = ResidentEtsStage::ResolveTable;
+                Ok(())
+            }
+            Err(dreamvm_ets::ResidentEtsClearRejection::Missing) => {
+                holder.stage = ResidentEtsStage::Badarg;
+                Ok(())
+            }
+            Err(dreamvm_ets::ResidentEtsClearRejection::SystemLimit) => {
+                holder.stage = ResidentEtsStage::SystemLimit;
+                Ok(())
+            }
+            Err(dreamvm_ets::ResidentEtsClearRejection::Invariant) => {
+                Err(ResidentEtsFailure::Table)
+            }
+        }
+    }
+
     fn install_ets_table(
         &mut self,
         table: Arc<ResidentEtsTable>,
@@ -20315,6 +20442,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .ets_super_user_target
                     .expect("ready super-user settlement retains its validated flag");
             }
+            self.withdraw_ets_clear_receipt();
             self.resident_ets = None;
         }
         Ok(terminal)
@@ -20341,6 +20469,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
             self.clear_selected_call_trace();
         }
+        self.withdraw_ets_clear_receipt();
         self.resident_ets = None;
         Ok(())
     }
@@ -20641,7 +20770,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsStage::AllStart => Ok(ResidentEtsAction::BeginAll),
             ResidentEtsStage::AllBuild { next: 0, .. } => Ok(ResidentEtsAction::FinishAll),
             ResidentEtsStage::AllBuild { .. } => Ok(ResidentEtsAction::BuildAllItem),
-            ResidentEtsStage::InfoBuild { .. } => Ok(ResidentEtsAction::BuildInfo),
+            ResidentEtsStage::InfoBuild { .. } | ResidentEtsStage::ClearBuildCount { .. } => {
+                Ok(ResidentEtsAction::BuildInfo)
+            }
+            ResidentEtsStage::ClearCommit { .. } => Ok(ResidentEtsAction::CommitClearObjects),
             ResidentEtsStage::SelectDeleteCount => Ok(ResidentEtsAction::BuildInfo),
             ResidentEtsStage::SelectDeleteDrive => Ok(ResidentEtsAction::AdvanceSelectDelete),
             ResidentEtsStage::InfoBinaryStart { .. } => Ok(ResidentEtsAction::BeginInfoBinary),
@@ -46232,6 +46364,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.resident_stateless_bif = None;
         self.parked_direct_process_bif_trap = None;
         self.resident_lexical_semantic.clear();
+        self.withdraw_ets_clear_receipt();
         self.resident_ets = None;
         contain_inline_owned_drop(self.completed_return.take());
         contain_inline_owned_drop(self.resident_port_source.take());
@@ -60503,6 +60636,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         loop {
+            if self.process.pending_ets_clear_retirement.is_some() {
+                return Some(Ok(DispatchStep::Yield {
+                    resume_ip: self.process.ip,
+                }));
+            }
             match self.process.consume_ets_terminal(&owner, operation) {
                 Ok(Some(ResidentEtsTerminal::Ready)) => {
                     if let Some(result) = self.process.pending_dynamic_apply_ready_result.take() {
@@ -60951,6 +61089,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         if let Err(failure) = self.process.install_ets_info_value(value) {
                             return Some(Err(InterpError::EtsSettlementFailed(failure)));
                         }
+                        continue;
+                    }
+                    if operation == ResidentEtsOperation::ClearObjects {
+                        // ResolveTable has already checked write access against
+                        // the exact caller and table owner before preparation.
+                        let receipt = match registry.prepare_clear(table) {
+                            Ok(receipt) => receipt,
+                            Err((_table, dreamvm_ets::ResidentEtsClearRejection::Missing)) => {
+                                self.process
+                                    .resident_ets
+                                    .as_mut()
+                                    .expect("admitted ETS holder")
+                                    .stage = ResidentEtsStage::Badarg;
+                                continue;
+                            }
+                            Err(_) => {
+                                return Some(Err(InterpError::EtsSettlementFailed(
+                                    ResidentEtsFailure::Table,
+                                )));
+                            }
+                        };
+                        self.process
+                            .resident_ets
+                            .as_mut()
+                            .expect("admitted ETS holder")
+                            .stage = ResidentEtsStage::ClearBuildCount {
+                            receipt: Some(receipt),
+                        };
                         continue;
                     }
                     if operation == ResidentEtsOperation::DeleteTable {
@@ -61641,6 +61807,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     | ResidentEtsStage::NewBuildResult { .. }
                     | ResidentEtsStage::NewCommit { .. }
                     | ResidentEtsStage::DeleteTable { .. }
+                    | ResidentEtsStage::ClearBuildCount { .. }
+                    | ResidentEtsStage::ClearCommit { .. }
                     | ResidentEtsStage::SelectedHash { .. }
                     | ResidentEtsStage::FoldStart { .. }
                     | ResidentEtsStage::FoldCursor { .. }
