@@ -1793,6 +1793,8 @@ impl core::fmt::Debug for RuntimeDebuggerSendRequest {
 }
 
 impl SelectedCallTraceEmissionRequest {
+    // Preserve move-only interpreter requests without an allocation on refusal.
+    #[allow(clippy::result_large_err)]
     fn prepare(holder: &SelectedCallTraceEvaluationHolder) -> Result<Self, InterpError> {
         let pending = holder.pending_emission.as_ref().expect("retained emission");
         let meta_removal = if pending.meta_probe {

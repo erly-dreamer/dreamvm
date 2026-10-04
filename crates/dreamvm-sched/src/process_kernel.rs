@@ -80753,6 +80753,25 @@ mod tests {
         // Mailbox removal leaves resident resource descriptors in the selected
         // heap until collection or physical close retires that heap owner.
         kernel.terminate_process(&pid, ExitReason::Kill);
+        for _ in 0..4 {
+            if kernel.resident_pid(&pid).is_none() {
+                break;
+            }
+            let due = kernel
+                .pending_owner_exit_retry_deadline()
+                .expect("the retained resident has an exact pending close");
+            match kernel.drive_due_pending_owner_exit(due) {
+                Some(PendingSelectedOwnerExitDrive::Prepared(prepared))
+                | Some(PendingSelectedOwnerExitDrive::Contained(prepared)) => {
+                    kernel.finish_prepared_selected_resident_terminal(prepared);
+                }
+                Some(PendingSelectedOwnerExitDrive::Reparked) => {
+                    let _ = kernel.drive_hosts();
+                }
+                Some(PendingSelectedOwnerExitDrive::Deferred) => {}
+                None => panic!("the due close retains its canonical owner-exit claim"),
+            }
+        }
         assert!(kernel.resident_pid(&pid).is_none());
         assert_eq!(
             drops.load(Ordering::SeqCst),

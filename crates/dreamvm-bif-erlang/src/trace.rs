@@ -1470,9 +1470,9 @@ pub fn prepare_selected_module_trace_publication<'a>(
             }
             if pattern.is_on {
                 for (f, a) in functions {
-                    if (pattern.local || !pattern.breakpoint)
-                        && (pattern.local
-                            || exports
+                    if pattern.local
+                        || (!pattern.breakpoint
+                            && exports
                                 .iter()
                                 .any(|(export, arity)| export == f && arity == a))
                     {
