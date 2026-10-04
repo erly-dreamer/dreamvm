@@ -4962,6 +4962,18 @@ impl Scheduler {
                     }
                 }
 
+                if task.interp.has_resident_yielding_bif()
+                    && active_kernel.process().has_pending_signals()
+                {
+                    // A yielding waiter may depend on an arrival-ordered
+                    // reply fence. Its continuation cannot complete that cell
+                    // before the exact caller owner folds the signal prefix.
+                    // The same Service retains fatal priority and the sealed
+                    // arrival frontier; the yielding roots remain untouched.
+                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                    selected_signal_service.replace(Some(erl_pid.clone()));
+                    finish_slot!(RunResult::Waiting(erl_pid));
+                }
                 if task.interp.has_resident_yielding_bif() {
                     let resume_start = slot_timing_on.then(std::time::Instant::now);
                     let yielding_slice = {

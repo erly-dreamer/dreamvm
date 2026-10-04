@@ -2743,6 +2743,11 @@ the same request once and await that acknowledgement. The yielding holder
 retains its preadmitted scalar return alternatives in its ordinary root slab,
 so completion publishes without fallible post-effect preparation. Public
 trace/3 replay also retains and checks its exact activated dispatch owner.
+Before resuming a retained yielding continuation, a nonempty qualified signal
+prefix returns to the existing caller-owner Service. This folds ordered reply
+fences, including trace-info snapshots, before the waiter polls again. The
+same service preserves fatal priority and its sealed arrival frontier; the
+complete yielding root slab remains live throughout.
 
 The selected slot drives pending sends in a separate call frame from other
 resident materialization. A local alias can publish a structured message and
