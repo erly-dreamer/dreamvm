@@ -3858,6 +3858,21 @@ impl Scheduler {
 
     /// Prepare or advance one exact send route with every resident lease restored.
     fn drive_selected_send_trace_callback(&mut self, pid: &DreamPid) {
+        match self.kernel.retire_selected_send_no_process(pid) {
+            Ok(true) => {
+                self.nominate_selected_resident_service(pid, 0);
+                return;
+            }
+            Ok(false) => {}
+            Err(incident) => {
+                self.terminate_process_immediately_with_incident(
+                    pid,
+                    ExitReason::SystemLimit,
+                    incident,
+                );
+                return;
+            }
+        }
         use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
         let Some((context, scheduler_id)) = self.kernel.selected_tracer_runtime() else {
             return;
@@ -9192,9 +9207,14 @@ impl Scheduler {
         let (mut slot_result, post_effect) = driven.value;
 
         if let RunResult::Yielded(pid) = &slot_result
-            && let Some(Ok((work, incident))) = self.kernel.advance_pending_gc_start_trace(pid, &mut self.io.port_table)
+            && let Some(Ok((work, incident))) = self
+                .kernel
+                .advance_pending_gc_start_trace(pid, &mut self.io.port_table)
         {
-            self.env.vm_registries.runtime_metrics.add_reductions(work as u64);
+            self.env
+                .vm_registries
+                .runtime_metrics
+                .add_reductions(work as u64);
             if let Err(incident) = incident {
                 crate::host_attachment::retire_panic_contained(incident);
             }

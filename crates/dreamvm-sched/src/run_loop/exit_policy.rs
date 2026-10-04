@@ -646,9 +646,23 @@ impl Scheduler {
             let trace = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.kernel
                     .commit_prepared_selected_exit_trace(&mut self.io.port_table, &mut prepared)
-            }))
-            .and_then(|result| result);
-            prepared.retain_preclose_panic(trace);
+            }));
+            let (ready, incident) = match trace {
+                Ok(outcome) => outcome,
+                Err(incident) => (true, Err(incident)),
+            };
+            prepared.retain_preclose_panic(incident);
+            if !ready {
+                let next_attempt = prepared.retry_attempt().saturating_add(1);
+                let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt);
+                self.kernel.park_prepared_selected_owner_exit_retry(
+                    prepared,
+                    next_attempt,
+                    dreamvm_timer::now_ms().saturating_add(delay),
+                );
+                self.schedule_timer_wake(delay);
+                return None;
+            }
             let port_cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.close_owned_ports_with_reason(&pid, prepared.reason())
             }));
@@ -774,9 +788,23 @@ impl Scheduler {
             let trace = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.kernel
                     .commit_prepared_selected_exit_trace(&mut self.io.port_table, &mut prepared)
-            }))
-            .and_then(|result| result);
-            prepared.retain_preclose_panic(trace);
+            }));
+            let (ready, incident) = match trace {
+                Ok(outcome) => outcome,
+                Err(incident) => (true, Err(incident)),
+            };
+            prepared.retain_preclose_panic(incident);
+            if !ready {
+                let next_attempt = prepared.retry_attempt().saturating_add(1);
+                let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt);
+                self.kernel.park_prepared_selected_owner_exit_retry(
+                    prepared,
+                    next_attempt,
+                    dreamvm_timer::now_ms().saturating_add(delay),
+                );
+                self.schedule_timer_wake(delay);
+                return None;
+            }
             let port_cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.close_owned_ports_with_reason(&pid, prepared.reason())
             }));

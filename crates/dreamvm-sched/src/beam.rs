@@ -1033,11 +1033,20 @@ impl PendingSelectedSystemProfiles {
 
     pub(crate) fn pop(&mut self) {
         assert!(self.len != 0, "profile FIFO pop requires one event");
+        let retired = self.entries[0].take();
         for index in 1..self.len {
             self.entries[index - 1] = self.entries[index].take();
         }
         self.entries[self.len - 1] = None;
         self.len -= 1;
+        let incident = match retired {
+            Some(PendingSelectedSystemEvent::Schedule(event)) => event.retire(),
+            Some(PendingSelectedSystemEvent::GarbageCollection(event)) => event.retire(),
+            event => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event))),
+        };
+        if let Err(incident) = incident {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
     }
 }
 
@@ -1404,6 +1413,12 @@ impl Drop for Scheduler {
                         })),
                         &mut first_panic,
                     );
+                }
+                PendingSelectedSystemEvent::Schedule(event) => {
+                    retain_first_panic(event.retire(), &mut first_panic)
+                }
+                PendingSelectedSystemEvent::GarbageCollection(event) => {
+                    retain_first_panic(event.retire(), &mut first_panic)
                 }
                 event => retain_first_panic(
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

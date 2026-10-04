@@ -8322,6 +8322,23 @@ impl CloseTransaction<'_> {
         }
     }
 
+    /// Withdraw only the retained trace from the exact precollection task.
+    /// Original GC results and heap geometry remain in the close-owned body;
+    /// callback sources retire after resident and directory destruction.
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_gc_trace_retirement(
+        &mut self,
+    ) -> Option<crate::process_kernel::PendingSelectedGcTrace> {
+        let ResidentExecution::Active(ActiveExecution::Beam(task)) = &mut self.body_mut().execution
+        else {
+            return None;
+        };
+        let pending = task.pending_post_dispatch_gc.as_mut()?[0].as_mut()?;
+        let crate::run_loop::PendingPostDispatchGcState::BeforeCollection { trace, .. } =
+            pending.state.as_mut()?;
+        trace.take()
+    }
+
     pub(crate) fn take_startup_cleanup(&mut self) -> Option<ExactChildCleanup> {
         self.body_mut().startup_cleanup.take()
     }

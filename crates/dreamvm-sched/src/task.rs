@@ -1378,7 +1378,16 @@ pub(crate) enum PendingResidentSend {
         sources: dreamvm_process::ResidentSendSources,
         retirement_incident: bool,
     },
+    RetiringNoProcess {
+        completion: PendingNativeFiberSendContinuation,
+        admission: crate::process_kernel::PreparedSelectedSendAdmission,
+        ordinary: Vec<PendingResidentOrdinarySendTrace>,
+        seq_trace: Option<PendingResidentSeqTraceSend>,
+        payload: PendingResidentSendPayload,
+    },
+    Retired(PendingResidentSendOutcome),
     Prepared {
+        admission: Option<crate::process_kernel::PreparedSelectedSendAdmission>,
         completion: PendingResidentSendCompletion,
         ordinary: Vec<PendingResidentOrdinarySendTrace>,
         seq_trace: Option<PendingResidentSeqTraceSend>,
@@ -1505,7 +1514,9 @@ impl PendingResidentSend {
             Self::SourcesPrepared { preflight, .. } => {
                 preflight.completion.reject_rustler_nif();
             }
-            Self::BeamUnprepared { .. }
+            Self::RetiringNoProcess { .. }
+            | Self::Retired(_)
+            | Self::BeamUnprepared { .. }
             | Self::BeamPreparing { .. }
             | Self::RuntimeDebuggerUnprepared { .. }
             | Self::RuntimeDebuggerPreparing { .. } => {}
@@ -1673,26 +1684,57 @@ impl PendingResidentSend {
         let mut first = None;
         let mut retain = |result: std::thread::Result<()>| {
             if let Err(incident) = result {
-                if first.is_none() { first = Some(incident); }
-                else { crate::host_attachment::retire_panic_contained(incident); }
+                if first.is_none() {
+                    first = Some(incident);
+                } else {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
             }
         };
         match self {
-            Self::Prepared { completion, ordinary, seq_trace, payload } => {
+            Self::RetiringNoProcess {
+                completion,
+                admission,
+                ordinary,
+                seq_trace,
+                payload,
+            } => {
+                return Self::Prepared {
+                    completion: PendingResidentSendCompletion::NativeFiber(completion),
+                    admission: Some(admission),
+                    ordinary,
+                    seq_trace,
+                    payload,
+                }
+                .retire_with_incident();
+            }
+            Self::Prepared {
+                admission,
+                completion,
+                ordinary,
+                seq_trace,
+                payload,
+            } => {
                 for event in ordinary {
                     let result = match event {
                         PendingResidentOrdinarySendTrace::ModuleEvent(event)
                         | PendingResidentOrdinarySendTrace::PreparedModuleEvent(event)
                         | PendingResidentOrdinarySendTrace::CallbackReady(event) => event.retire(),
-                        other => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(other))),
+                        other => {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(other)))
+                        }
                     };
                     retain(result);
                 }
-                retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    drop((completion, seq_trace, payload));
-                })));
+                retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || {
+                        drop((admission, completion, seq_trace, payload));
+                    },
+                )));
             }
-            other => retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(other)))),
+            other => retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(other),
+            ))),
         }
         first
     }
@@ -2177,14 +2219,17 @@ pub(crate) enum PendingResidentOrdinarySendTrace {
     Dropped,
 }
 
-/// The canonical name mutation has committed. Its exact trace sequence must
-/// settle before the retained caller return advances the BEAM continuation.
+/// One name operation retains admitted trace arguments before mutation, then
+/// settles its exact trace sequence before advancing the caller return.
 pub(crate) struct PendingResidentNameRegistry {
     /// An uncommitted operation waits for complete custom argument admission.
     pub(crate) operation: Option<dreamvm_process::name_registry::SelectedNameRegistryOperation>,
     pub(crate) expected_target: Option<dreamvm_process::RegName>,
     pub(crate) documents_ready: bool,
-    pub(crate) call: dreamvm_interp::ResidentProcessBifCall,
+    pub(crate) call: Option<dreamvm_interp::ResidentProcessBifCall>,
+    pub(crate) failure: Option<dreamvm_process::name_registry::SelectedNameRegistryRejection>,
+    /// Snapshot sources held only for guard-free retirement, never re-adjudication.
+    pub(crate) retired_routes: Vec<dreamvm_trace::registry::SelectedProcTraceRoute>,
     pub(crate) result: dreamvm_term::AtomIndex,
     pub(crate) events: Vec<Option<PendingResidentNameRegistryTrace>>,
     pub(crate) next: usize,

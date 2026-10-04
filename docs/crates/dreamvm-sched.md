@@ -3593,6 +3593,13 @@ snapshot admission, then freezes routes and timestamps across publication
 retry. The late `out_exited` boundary follows scheduler cleanup and precedes
 physical close. Its retained original terminal marks completed cleanup so
 retry and shutdown cannot replay resource retirement or replace its close.
+Exit callback publication retains its ordered route cursor in the original
+prepared terminal. Every argument document and builtin port seat is admitted
+before the first callback. Callback suspension reparks that same terminal;
+completed routes retire outside guards before the cursor advances. Callback
+incidents remain in the terminal containment channel while later admitted
+exit routes settle. Cancelled frozen schedule and GC FIFO edges explicitly
+retire their callback owners before releasing original route sources.
 Due owner-exit slices gate `in_exiting` against the exact pending terminal
 generation, including a closing owner. The same terminal retains the admitted
 entry across publication refusal. A slice that parks before cleanup completes
