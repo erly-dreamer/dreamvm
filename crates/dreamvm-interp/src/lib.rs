@@ -6159,6 +6159,19 @@ enum ResidentStatelessBifTerminal {
     MailboxAwait,
 }
 
+struct ResidentInitNotification {
+    gate: Arc<InitStartedGate>,
+    detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession>,
+    source: Option<dreamvm_term::OwnedTerm>,
+}
+
+impl Drop for ResidentInitNotification {
+    fn drop(&mut self) {
+        contain_inline_owned_drop(self.source.take());
+        contain_inline_owned_drop(self.detach.take());
+    }
+}
+
 struct ResidentStatelessBifCohort {
     generation: core::num::NonZeroU64,
     resume_ip: usize,
@@ -6177,6 +6190,7 @@ struct ResidentStatelessBifCohort {
     system_logger_next: Option<dreamvm_bif_erlang::vm_registries::SystemLoggerDestination>,
     net_kernel_result: Option<NetKernelResultAnswer>,
     compatibility_build: Option<ResidentCompatibilityBuildAnswer>,
+    init_notification: Option<ResidentInitNotification>,
     runtime_debugger_notify: Option<RuntimeDebuggerNotifyAnswer>,
     make_fun3: Option<ResidentMakeFun3Answer>,
     data_construction: Option<ResidentDataConstructionAnswer>,
@@ -13878,11 +13892,9 @@ struct InitStartedState {
     gating: bool,
     /// Set once the daemon signals boot complete (post-erlangrc).
     started: bool,
-    /// Pids that called `notify_when_started/1` while boot was still in
-    /// progress and are parked in `wait_until_started/0`. The scheduler
-    /// delivers `{init, started}` to each after
-    /// [`InitStartedGate::mark_started`].
-    subscribers: Vec<Pid>,
+    /// Detached authored notification targets in subscription order. The real
+    /// init relay performs each ordinary bang after boot completes.
+    subscribers: Vec<dreamvm_term::OwnedTerm>,
 }
 
 impl InitStartedGate {
@@ -13905,45 +13917,38 @@ impl InitStartedGate {
     /// Panics if the gate's mutex is poisoned, which only happens if a
     /// prior holder of that lock panicked while it was held.
     pub fn arm(&self) {
-        let mut state = self.state.lock().expect("init-started gate poisoned");
-        state.gating = true;
-        state.started = false;
-        state.subscribers.clear();
+        let retired = {
+            let mut state = self.state.lock().expect("init-started gate poisoned");
+            state.gating = true;
+            state.started = false;
+            std::mem::take(&mut state.subscribers)
+        };
+        contain_inline_owned_drop(retired);
     }
 
-    // Admit the selected answer before publishing a subscriber. The lock also
-    // keeps the answer consistent with a concurrent boot-complete transition.
-    // The selected dispatch error carries its move-only request without another
-    // allocation between answer admission and subscription publication.
-    #[allow(clippy::result_large_err)]
+    // Prepare the answer before publishing the exact detached target. Registry
+    // lookup and bang validation remain the real init relay's responsibility.
     fn prepare_notification<R>(
         &self,
-        pid: Result<Option<Pid>, ()>,
-        prepare: impl FnOnce(bool) -> Result<R, InterpError>,
-    ) -> Result<Option<R>, InterpError> {
+        target: Option<&dreamvm_term::OwnedTerm>,
+        prepare: impl FnOnce(bool) -> Result<R, ResidentStatelessBifFailure>,
+    ) -> Result<Option<R>, ResidentStatelessBifFailure> {
         let mut state = self.state.lock().expect("init-started gate poisoned");
         let started = !state.gating || state.started;
-        let pid = if started {
-            None
-        } else {
-            match pid {
-                Ok(Some(pid)) => Some(pid),
-                Ok(None) => return Ok(None),
-                Err(()) => return Err(ResidentStatelessBifFailure::ForeignOperand.into()),
-            }
-        };
-        let subscribe = pid.is_some();
-        if subscribe {
+        if !started && target.is_none() {
+            return Ok(None);
+        }
+        if !started {
             state
                 .subscribers
                 .try_reserve(1)
-                .map_err(|_| InterpError::from(ResidentStatelessBifFailure::HolderAllocation))?;
+                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
         }
         let result = prepare(started)?;
-        if subscribe {
+        if !started {
             state
                 .subscribers
-                .push(pid.expect("subscription has a qualified PID"));
+                .push(target.expect("armed notification owns its target").clone());
         }
         Ok(Some(result))
     }
@@ -13958,13 +13963,24 @@ impl InitStartedGate {
     ///
     /// Panics if the gate's mutex is poisoned, which only happens if a
     /// prior holder of that lock panicked while it was held.
-    pub fn mark_started(&self) -> Vec<Pid> {
+    pub fn mark_started(&self) -> Vec<dreamvm_term::OwnedTerm> {
         let mut state = self.state.lock().expect("init-started gate poisoned");
         if !state.gating {
             return Vec::new();
         }
         state.started = true;
         std::mem::take(&mut state.subscribers)
+    }
+}
+
+impl Drop for InitStartedGate {
+    fn drop(&mut self) {
+        let state = self
+            .state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let targets = std::mem::take(&mut state.subscribers);
+        contain_inline_owned_drop(targets);
     }
 }
 
@@ -24089,6 +24105,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             system_logger_next: None,
             net_kernel_result: None,
             compatibility_build: None,
+            init_notification: None,
             runtime_debugger_notify: None,
             make_fun3: None,
             data_construction: None,
@@ -36779,6 +36796,140 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.completed_return.is_some()
     }
 
+    /// Prepare the exact notification answer before publishing its detached
+    /// subscription. A started gate needs no target detachment.
+    #[doc(hidden)]
+    pub fn prepare_resident_init_notification_answer(
+        &mut self,
+        request: &ResidentStatelessBifRequest,
+    ) -> Result<bool, ResidentStatelessBifFailure> {
+        self.validate_resident_stateless_bif_request(request)?;
+        let holder = self
+            .resident_stateless_bif
+            .as_mut()
+            .expect("validated request");
+        let Some(call) = holder.init_notification.as_ref() else {
+            return Ok(true);
+        };
+        let prepared =
+            call.gate
+                .prepare_notification(call.source.as_ref(), |started| {
+                    let answer = ResidentCompatibilityBuildAnswer::Atom(erly_symbols::Atom::known(
+                        if started { "started" } else { "ok" },
+                    ));
+                    let plan = answer
+                        .prepare_plan()
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                    Ok((answer, plan))
+                })?;
+        let Some((answer, plan)) = prepared else {
+            return Ok(false);
+        };
+        holder.compatibility_build = Some(answer);
+        holder.once_terminal = Some(ResidentStatelessBifOnceTerminal::RootlessBuild(plan));
+        holder.init_notification = None;
+        Ok(true)
+    }
+
+    /// Whether this exact notification request owns its bounded detach session.
+    #[doc(hidden)]
+    pub fn resident_init_notification_detach_installed(
+        &self,
+        request: &ResidentStatelessBifRequest,
+    ) -> Result<bool, ResidentStatelessBifFailure> {
+        self.validate_resident_stateless_bif_request(request)?;
+        Ok(self
+            .resident_stateless_bif
+            .as_ref()
+            .and_then(|holder| holder.init_notification.as_ref())
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?
+            .detach
+            .is_some())
+    }
+
+    /// Admit bounded detachment of the original notification argument root.
+    #[doc(hidden)]
+    pub fn start_resident_init_notification_detach(
+        &mut self,
+        request: &ResidentStatelessBifRequest,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>,
+        ResidentStatelessBifFailure,
+    > {
+        self.validate_resident_stateless_bif_request(request)?;
+        let holder = self
+            .resident_stateless_bif
+            .as_mut()
+            .expect("validated request");
+        let call = holder
+            .init_notification
+            .as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if call.detach.is_some() || call.source.is_some() || holder.arguments.len() != 1 {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        match scope.start_owned_term_cohort_detach(lease, &holder.arguments) {
+            Ok(detach) => {
+                call.detach = Some(detach);
+                Ok(Ok(()))
+            }
+            Err(failure) => Ok(Err(failure)),
+        }
+    }
+
+    /// Lend the retained notification session only under its exact call receipt.
+    #[doc(hidden)]
+    pub fn with_resident_init_notification_detach_mut<R>(
+        &mut self,
+        request: &ResidentStatelessBifRequest,
+        use_detach: impl FnOnce(&mut dreamvm_gc::ProcessOwnedTermCohortDetachSession) -> R,
+    ) -> Result<R, ResidentStatelessBifFailure> {
+        self.validate_resident_stateless_bif_request(request)?;
+        Ok(use_detach(
+            self.resident_stateless_bif
+                .as_mut()
+                .and_then(|holder| holder.init_notification.as_mut())
+                .and_then(|call| call.detach.as_mut())
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?,
+        ))
+    }
+
+    /// Withdraw the exact completed session for immutable publication.
+    #[doc(hidden)]
+    pub fn take_resident_init_notification_detach(
+        &mut self,
+        request: &ResidentStatelessBifRequest,
+    ) -> Result<dreamvm_gc::ProcessOwnedTermCohortDetachSession, ResidentStatelessBifFailure> {
+        self.validate_resident_stateless_bif_request(request)?;
+        self.resident_stateless_bif
+            .as_mut()
+            .and_then(|holder| holder.init_notification.as_mut())
+            .and_then(|call| call.detach.take())
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)
+    }
+
+    /// Retain the sole detached authored target without interpreting it early.
+    #[doc(hidden)]
+    pub fn finish_resident_init_notification_detach(
+        &mut self,
+        request: &ResidentStatelessBifRequest,
+        cohort: dreamvm_term::OwnedTermCohort,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        self.validate_resident_stateless_bif_request(request)?;
+        let call = self
+            .resident_stateless_bif
+            .as_mut()
+            .and_then(|holder| holder.init_notification.as_mut())
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if call.detach.is_some() || call.source.is_some() || cohort.len() != 1 {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        call.source = cohort.into_terms().next();
+        Ok(())
+    }
+
     #[doc(hidden)]
     pub fn completed_return_source_installed(&self) -> Result<bool, ResidentStatelessBifFailure> {
         Ok(self
@@ -44526,6 +44677,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
 
                 if let Some(holder) = self.resident_stateless_bif.as_mut() {
+                    if let Some(detach) = holder
+                        .init_notification
+                        .as_mut()
+                        .and_then(|call| call.detach.as_mut())
+                    {
+                        detach.visit_roots_mut(|slot| {
+                            visit(InterpreterExecutionRootRole::ResidentStatelessBif, slot)
+                        });
+                    }
                     for slot in &mut holder.arguments {
                         visit(InterpreterExecutionRootRole::ResidentStatelessBif, slot);
                     }
@@ -44885,6 +45045,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 .arguments
                                 .len()
                                 .checked_add(1)
+                                .and_then(|count| {
+                                    count.checked_add(
+                                        holder
+                                            .init_notification
+                                            .as_ref()
+                                            .and_then(|call| call.detach.as_ref())
+                                            .map_or(0, |detach| detach.root_count()),
+                                    )
+                                })
                                 .and_then(|count| {
                                     count.checked_add(
                                         holder
@@ -54593,38 +54762,43 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .and_then(|()| self.finish_resident_stateless_bif_replay()),
                     );
                 }
-                let context = self.proc_ctx.as_deref()?;
-                let terms = context.term_context.as_ref()?;
-                // Started answers do not depend on the argument's shape.
-                let pid = with_selected_resident_term(terms, self.process.x_regs[0], |term| {
-                    term.with_pid(Clone::clone).map_err(|_| ())
-                });
-                let gate = Arc::clone(&context.init_started_gate);
+                let gate = Arc::clone(&self.proc_ctx.as_deref()?.init_started_gate);
                 trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
-                let admitted = gate.prepare_notification(pid, |started| {
-                    let result = self.process.prepare_selected_compatibility_build(
-                        site,
-                        is_tail,
-                        owner,
-                        ResidentCompatibilityBuildAnswer::Atom(erly_symbols::Atom::known(
-                            if started { "started" } else { "ok" },
-                        )),
-                    );
-                    match result {
-                        Ok(()) => Ok(Ok(())),
-                        Err(error @ InterpError::StatelessBifDispatchRequested { .. }) => {
-                            Ok(Err(error))
-                        }
-                        Err(error) => Err(error),
+                let mut arguments = Vec::new();
+                if arguments.try_reserve_exact(1).is_err() {
+                    return Some(Err(ResidentStatelessBifFailure::HolderAllocation.into()));
+                }
+                arguments.push(self.process.x_regs[0]);
+                let result = self.process.reserve_resident_stateless_bif(
+                    ResidentBifTarget::CompatibilityBuild,
+                    site,
+                    Register::X(0),
+                    Label::NO_FAIL,
+                    is_tail,
+                    owner,
+                    arguments,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                );
+                if matches!(
+                    &result,
+                    Err(InterpError::StatelessBifDispatchRequested { .. })
+                ) {
+                    let holder = self
+                        .process
+                        .resident_stateless_bif
+                        .as_mut()
+                        .expect("notification request retains its original argument");
+                    if holder.init_notification.is_none() && holder.compatibility_build.is_none() {
+                        holder.init_notification = Some(ResidentInitNotification {
+                            gate,
+                            detach: None,
+                            source: None,
+                        });
                     }
-                });
-                return match admitted {
-                    Ok(None) => None,
-                    Ok(Some(result)) => {
-                        Some(result.and_then(|()| self.finish_resident_stateless_bif_replay()))
-                    }
-                    Err(error) => Some(Err(error)),
-                };
+                }
+                return Some(result.and_then(|()| self.finish_resident_stateless_bif_replay()));
             }
             if func_name == "code_path_choice" && arity == 0 {
                 // init.erl accepts only one occurrence with one exact value.

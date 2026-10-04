@@ -91,6 +91,16 @@ mutable root visitor, retries and terminal retirement reach the retained call.
 terminal, including normal and tail-call replay. A missing startup seed is a
 typed dispatch refusal; the interpreter does not fabricate a boot filename.
 
+`init:notify_when_started/1` retains its arbitrary authored target in the
+existing selected call argument roots. An armed gate admits bounded cohort
+detachment under the complete running inventory before preparing the answer
+and publishing the detached subscription atomically. A started gate prepares
+`started` without detaching or validating the target's send shape. The genuine
+init relay performs each completion send, preserving late registered-name
+lookup, duplicate subscriptions, reverse request order, and ordinary send
+failure semantics. Gate reset withdraws detached targets before retirement
+outside its mutex; retries retain the exact call and detach session.
+
 ## Runtime boundary
 
 The interpreter runs a process slot. It does not own the run queue or decide

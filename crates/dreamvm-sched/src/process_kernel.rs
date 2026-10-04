@@ -30649,6 +30649,52 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let mut map_size_badmap_once_terminal = false;
         let transaction = (|| {
             let target = task.interp.prepare_resident_stateless_bif(&request)?;
+            if !task
+                .interp
+                .prepare_resident_init_notification_answer(&request)?
+            {
+                use crate::root_inventory::{
+                    RunningResidentInitNotificationDetachFailure as Failure,
+                    RunningResidentInitNotificationDetachOutcome as Outcome,
+                };
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let progress = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    plan,
+                    |lease, inventory| {
+                        inventory
+                            .advance_resident_init_notification_detach(heap_scope, lease, &request)
+                    },
+                );
+                match progress {
+                    Ok(Ok(
+                        Outcome::Retry { work_charged } | Outcome::SourcesReady { work_charged },
+                    )) => {
+                        task.interp
+                            .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                        return Err(ResidentStatelessBifFailure::RootInventory);
+                    }
+                    Ok(Err(Failure::Request(failure))) => return Err(failure),
+                    Ok(Err(Failure::Source {
+                        failure,
+                        work_charged,
+                        retry_safe,
+                    })) => {
+                        task.interp
+                            .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                        let _ = failure;
+                        return Err(if retry_safe {
+                            ResidentStatelessBifFailure::RootInventory
+                        } else {
+                            ResidentStatelessBifFailure::TerminalInstall
+                        });
+                    }
+                    Err(_) => return Err(ResidentStatelessBifFailure::RootInventory),
+                }
+            }
             let literal_slots = request.literal_slots();
             if !literal_slots.is_empty()
                 && !task.interp.resident_stateless_bif_literals_ready(target)?

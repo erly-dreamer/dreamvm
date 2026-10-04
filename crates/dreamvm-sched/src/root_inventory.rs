@@ -3056,6 +3056,20 @@ pub(crate) enum RunningResidentCompletedReturnDetachOutcome {
     SourcesReady { work_charged: usize },
 }
 
+pub(crate) enum RunningResidentInitNotificationDetachFailure {
+    Request(dreamvm_interp::ResidentStatelessBifFailure),
+    Source {
+        failure: dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+        work_charged: usize,
+        retry_safe: bool,
+    },
+}
+
+pub(crate) enum RunningResidentInitNotificationDetachOutcome {
+    Retry { work_charged: usize },
+    SourcesReady { work_charged: usize },
+}
+
 /// Failure while detaching the exact Rustler call argument cohort.
 pub(crate) enum RunningResidentRustlerCallDetachFailure {
     Request(dreamvm_interp::ResidentStatelessBifFailure),
@@ -4955,6 +4969,172 @@ impl<'roots> RunningRootInventory<'roots> {
                     ));
                 }
                 RunningResidentCompletedReturnDetachOutcome::SourcesReady {
+                    work_charged: charged(work_charged),
+                }
+            }
+        };
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (process, zero, table);
+        Ok(outcome)
+    }
+
+    /// Advance the original notification target under the complete call inventory.
+    pub(crate) fn advance_resident_init_notification_detach(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        request: &dreamvm_interp::ResidentStatelessBifRequest,
+    ) -> Result<
+        RunningResidentInitNotificationDetachOutcome,
+        RunningResidentInitNotificationDetachFailure,
+    > {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a init notification detach requires a running inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "a init notification detach retains its complete running root plan"
+        );
+
+        if !interp
+            .resident_init_notification_detach_installed(request)
+            .map_err(RunningResidentInitNotificationDetachFailure::Request)?
+        {
+            interp
+                .start_resident_init_notification_detach(request, heap_scope, term_lease)
+                .map_err(RunningResidentInitNotificationDetachFailure::Request)?
+                .map_err(
+                    |failure| RunningResidentInitNotificationDetachFailure::Source {
+                        retry_safe: cohort_detach_allocation_failure(&failure),
+                        failure,
+                        work_charged: 0,
+                    },
+                )?;
+            // Consume the lexical proofs before resuming access to their owners.
+            let _ = (process, zero, table);
+            return Ok(RunningResidentInitNotificationDetachOutcome::Retry { work_charged: 0 });
+        }
+
+        let refresh_work = interp
+            .with_resident_init_notification_detach_mut(request, |detach| {
+                heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
+            })
+            .map_err(RunningResidentInitNotificationDetachFailure::Request)?
+            .map_err(
+                |failure| RunningResidentInitNotificationDetachFailure::Source {
+                    retry_safe: cohort_detach_allocation_failure(&failure),
+                    failure,
+                    work_charged: 0,
+                },
+            )?;
+        let progress = interp
+            .with_resident_init_notification_detach_mut(request, |detach| {
+                heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+            })
+            .map_err(RunningResidentInitNotificationDetachFailure::Request)?
+            .map_err(
+                |failure| RunningResidentInitNotificationDetachFailure::Source {
+                    retry_safe: cohort_detach_allocation_failure(&failure),
+                    failure,
+                    work_charged: refresh_work,
+                },
+            )?;
+        let charged = |work| {
+            refresh_work
+                .checked_add(work)
+                .expect("init notification detach charge fits usize")
+        };
+        let outcome = match progress {
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending { work_charged }
+            | dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedEntryAllocation {
+                work_charged,
+            } => RunningResidentInitNotificationDetachOutcome::Retry {
+                work_charged: charged(work_charged),
+            },
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedCapacity {
+                work_charged,
+                need,
+            } => {
+                interp
+                    .with_resident_init_notification_detach_mut(request, |detach| {
+                        heap_scope.reserve_owned_term_cohort_detach_capacity(detach, need)
+                    })
+                    .map_err(RunningResidentInitNotificationDetachFailure::Request)?
+                    .map_err(
+                        |failure| RunningResidentInitNotificationDetachFailure::Source {
+                            retry_safe: cohort_detach_allocation_failure(&failure),
+                            failure,
+                            work_charged: charged(work_charged),
+                        },
+                    )?;
+                RunningResidentInitNotificationDetachOutcome::Retry {
+                    work_charged: charged(work_charged),
+                }
+            }
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedResidentSemanticRoot {
+                work_charged,
+                need,
+                placeholder_prepared,
+            } => {
+                interp
+                    .with_resident_init_notification_detach_mut(request, |detach| {
+                        if placeholder_prepared {
+                            heap_scope.fulfill_owned_term_cohort_detach_semantic_root(
+                                term_lease, detach, &need,
+                            )
+                        } else {
+                            heap_scope.prepare_owned_term_cohort_detach_semantic_root(detach, &need)
+                        }
+                    })
+                    .map_err(RunningResidentInitNotificationDetachFailure::Request)?
+                    .map_err(
+                        |failure| RunningResidentInitNotificationDetachFailure::Source {
+                            retry_safe: cohort_detach_allocation_failure(&failure),
+                            failure,
+                            work_charged: charged(work_charged),
+                        },
+                    )?;
+                RunningResidentInitNotificationDetachOutcome::Retry {
+                    work_charged: charged(work_charged),
+                }
+            }
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready { work_charged } => {
+                let detach = interp
+                    .take_resident_init_notification_detach(request)
+                    .map_err(RunningResidentInitNotificationDetachFailure::Request)?;
+                let cohort = heap_scope
+                    .finish_owned_term_cohort_detach(term_lease, detach)
+                    .map_err(
+                        |failure| RunningResidentInitNotificationDetachFailure::Source {
+                            // Finish consumes the session, so failure cannot
+                            // preserve this transaction for another retry.
+                            retry_safe: false,
+                            failure,
+                            work_charged: charged(work_charged),
+                        },
+                    )?;
+                if let Err(failure) =
+                    interp.finish_resident_init_notification_detach(request, cohort)
+                {
+                    return Err(RunningResidentInitNotificationDetachFailure::Request(
+                        failure,
+                    ));
+                }
+                RunningResidentInitNotificationDetachOutcome::SourcesReady {
                     work_charged: charged(work_charged),
                 }
             }

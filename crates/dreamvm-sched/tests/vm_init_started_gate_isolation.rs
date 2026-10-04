@@ -32,7 +32,23 @@ fn new_scheduler() -> Scheduler {
     let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    Scheduler::new(AtomTable::default(), bifs)
+    let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+    let script = dreamvm_code_server::BootScript {
+        name: "init-started-gate".into(),
+        version: "1".into(),
+        instructions: vec![dreamvm_code_server::BootInstruction::Apply(
+            dreamvm_code_server::ApplyEntry {
+                module: erly_symbols::Atom::known("dreamvm_user_io"),
+                function: erly_symbols::Atom::known("ensure_init_relay"),
+                args: vec![],
+            },
+        )],
+    };
+    dreamvm_sched::BootExecutor::new(&mut scheduler)
+        .with_apply_slot_budget(16)
+        .run(&script)
+        .expect("bring up the genuine registered init relay");
+    scheduler
 }
 
 fn scheduler_with_notifier(name: &str, wait_for_completion: bool) -> (Scheduler, Pid) {
@@ -125,7 +141,8 @@ fn independently_booting_vms_complete_only_their_exact_subscribers() {
             "scheduler context must be clear before boot completion"
         );
 
-        a.complete_interactive_init_started_gate();
+        a.complete_interactive_init_started_gate()
+            .expect("complete this VM gate");
         assert_started_message(&run_to_value(&mut a, &pid_a));
     });
 }
@@ -139,7 +156,9 @@ fn siblings_share_the_transition_and_recreated_vms_start_disarmed() {
 
         let sibling_pid = spawn_notifier(&mut sibling, "sibling", true);
         run_until_waiting(&mut sibling, &sibling_pid);
-        sibling.complete_interactive_init_started_gate();
+        sibling
+            .complete_interactive_init_started_gate()
+            .expect("complete sibling gate");
         assert_started_message(&run_to_value(&mut sibling, &sibling_pid));
 
         let late_pid = spawn_notifier(&mut primary, "late", false);
@@ -159,7 +178,9 @@ fn completion_ignores_a_subscriber_that_already_exited() {
         scheduler.arm_interactive_init_started_gate();
         assert_eq!(run_to_atom(&mut scheduler, &pid), "ok");
 
-        scheduler.complete_interactive_init_started_gate();
+        scheduler
+            .complete_interactive_init_started_gate()
+            .expect("complete after subscriber exit");
         let late_pid = spawn_notifier(&mut scheduler, "after_dead", false);
         assert_eq!(run_to_atom(&mut scheduler, &late_pid), "started");
     });
