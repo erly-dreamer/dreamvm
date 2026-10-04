@@ -406,20 +406,48 @@ fn gen_call_all_loaded_returns_live_modules_over_reply_gen_call() {
         modules, expected_modules,
         "all live module rows are retained"
     );
-    let rows: Vec<(Atom, dreamvm_resources::Resource<FilenameResource>)> =
-        decode_owned(resource_filename.expect("arith resource filename"));
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].0, atom("filename_resource"));
+    let filename_reply = resource_filename.expect("arith resource filename");
+    let filename_root = dreamvm_term::OwnedTermRolePath::root();
+    let head = filename_root.cons_head().expect("filename head path");
+    let marker: Atom = decode_owned(select_owned_role(
+        &filename_reply,
+        head.tuple_field(0).expect("filename marker path"),
+    ));
+    assert_eq!(marker, atom("filename_resource"));
+    let observed_resource: dreamvm_resources::Resource<FilenameResource> =
+        decode_owned(select_owned_role(
+            &filename_reply,
+            head.tuple_field(1).expect("filename resource path"),
+        ));
+    let extra_field = filename_reply
+        .clone()
+        .select_same_backing_roles(
+            vec![head.tuple_field(2).expect("extra tuple field path")].into_boxed_slice(),
+        )
+        .expect_err("filename tuple has exactly two fields");
+    assert_eq!(
+        extra_field.rejection,
+        dreamvm_term::OwnedTermRoleSelectionRejection::InvalidPath
+    );
+    drop(extra_field);
     assert!(
-        rows[0]
-            .1
+        decode_owned::<Vec<Atom>>(select_owned_role(
+            &filename_reply,
+            filename_root.cons_tail().expect("filename tail path")
+        ))
+        .is_empty(),
+        "singleton proper filename list"
+    );
+    assert!(
+        observed_resource
             .with_value(|probe| Arc::ptr_eq(&probe.identity, &identity))
             .expect("resource remains open"),
         "the reply preserves resource identity"
     );
-    drop(reply);
     assert_eq!(drops.load(Ordering::SeqCst), 0);
-    drop(rows);
+    drop(observed_resource);
+    drop(filename_reply);
+    drop(reply);
     drop(filename);
     drop(resource);
     drop(sched);
@@ -515,9 +543,20 @@ fn decode_owned<T: dreamvm_nif::Decode>(source: dreamvm_term::OwnedTerm) -> T {
                 ..
             } => session
                 .reserve_cursor_capacity(required)
-                .unwrap_or_else(|_| panic!("reserve filename decode cursor")),
+                .unwrap_or_else(|failure| failure.session),
+            dreamvm_nif::OwnedDecodeProgress::NeedCapacity { session, .. } => session,
             dreamvm_nif::OwnedDecodeProgress::Ready { value, .. } => return value,
-            _ => panic!("decode exact owned filename reply"),
+            dreamvm_nif::OwnedDecodeProgress::Failed {
+                source, rejection, ..
+            } => {
+                // Keep the exact rejected owner alive while reporting its
+                // typed failure; normal unwinding retires it outside any lease.
+                let _source = source;
+                panic!(
+                    "decode {} rejected: {rejection:?}",
+                    std::any::type_name::<T>()
+                );
+            }
         };
     }
 }
