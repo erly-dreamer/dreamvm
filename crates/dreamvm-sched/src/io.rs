@@ -1289,6 +1289,18 @@ impl SchedulerIo {
         self.sched_inbox_notify.notify_one();
     }
 
+    /// Observe the canonical local barrier queues and retained marker stage.
+    ///
+    /// A drained process lane does not make this ingress work quiescent. The
+    /// driver must cross another bounded pass, including after storage refusal.
+    pub(crate) fn has_pending_trace_delivered(&self) -> bool {
+        !self.trace_delivered_start_rx.is_empty()
+            || !self.trace_delivered_participant_rx.is_empty()
+            || !self.trace_delivered_completion_rx.is_empty()
+            || self.pending_trace_delivered_completion.is_some()
+            || self.active_trace_delivered_participants.as_ref().is_some_and(|batch| !batch.is_empty())
+    }
+
     /// Admit at most one physical participant per pass. Allocation refusal
     /// restores the exact start, and each admitted participant advances that
     /// start's route cursor before the receiver advances to another start.

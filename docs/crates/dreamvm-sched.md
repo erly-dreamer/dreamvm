@@ -732,7 +732,11 @@ result to the origin. The origin retains its marker build and publication
 retry locally, ahead of later completions, resolves the caller, and publishes
 the SYSTEM marker through its stable arrival ingress. No borrowed publication
 route enters the shared countdown. Caller exit or a lost participant retires the
-completion; target exit after validation does not. This boundary covers the
+completion; target exit after validation does not. Queued starts, participants,
+completed barriers, and retained marker stages remain driver work even when all
+BEAM run lanes are empty. Ordinary and boot drivers retry that exact work with
+a bounded notify-aware wait; storage refusal retains its stage, and completion
+arrival also interrupts a distant process-timer wait. This boundary covers the
 current selected process-tracer call and send producers only.
 
 `dreamvm-process` retains concrete `ResidentOps<'scope>` and

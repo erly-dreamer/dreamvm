@@ -9525,13 +9525,16 @@ impl Scheduler {
         slot_result
     }
 
-    /// Whether selected native callback continuation work still owns the host
-    /// FIFO cutoff.
-    fn selected_native_continuation_pending(&self) -> bool {
+    /// Whether selected callback or trace-barrier work requires another pass.
+    ///
+    /// Observe existing holders and queues, including a marker retained after
+    /// its caller parked; no separate work latch outlives those owners.
+    pub(crate) fn selected_native_continuation_pending(&self) -> bool {
         self.io.pending_selected_native_apply_result_head.is_some()
             || self.io.pending_selected_apply_mfa.is_some()
             || self.io.pending_selected_native_apply_fun.is_some()
             || self.kernel.selected_host_op_cutoff_active()
+            || self.io.has_pending_trace_delivered()
     }
 
     /// Arm the bounded retry wake for selected native callback work.

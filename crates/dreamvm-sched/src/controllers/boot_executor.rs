@@ -751,6 +751,8 @@ pub enum BootWaiter {
     /// branches, so on a booted node it answers for waiters it knows nothing
     /// about; see the queued reordering note in this module's tests.
     HostedIngress,
+    /// Selected callback or trace-delivery work retained a bounded next step.
+    SelectedContinuation,
     /// A sibling scheduler could still route a signal to this one.
     SiblingScheduler,
     /// A process was parked `TrapWaiting` on an async-I/O BIF.
@@ -773,6 +775,7 @@ impl BootWaiter {
             Self::Autoload => "an in-flight module autoload",
             Self::IdleHook => "the caller's on-drain hook",
             Self::HostedIngress => "a hosted Rust service's ingress reply",
+            Self::SelectedContinuation => "a retained selected continuation",
             Self::SiblingScheduler => "a sibling scheduler",
             Self::TrapCompletion => "an async-I/O trap completion",
             Self::OpenPort => "an open port",
@@ -993,6 +996,19 @@ fn drive_until_exit(
                     retry_sleep_ms_total += park_idle(1);
                     continue;
                 }
+                // A trace-delivered barrier and its marker can retain local
+                // work after every BEAM process parks. Advance its existing
+                // queues/stages before a distant receive timeout, and give an
+                // allocation refusal the same bounded notify-aware retry as
+                // selected host continuations.
+                if scheduler.selected_native_continuation_pending() {
+                    if retry_sleep_ms_total >= retry_sleep_budget_ms {
+                        return wedged(scheduler.scheduler_mut(), BootWaiter::SelectedContinuation);
+                    }
+                    scheduler.park_for_io_public(1);
+                    retry_sleep_ms_total += 1;
+                    continue;
+                }
                 // A hosted Rust service receives its mailbox message on a
                 // Tokio task and queues the reply through host ingress. The
                 // local run queue can therefore drain while the boot driver is
@@ -1160,7 +1176,10 @@ fn drive_until_exit(
                         if scheduler.socket_delivery_registry().registration_count() > 0 {
                             wait_ms = wait_ms.min(SOCKET_POLL_INTERVAL_MS);
                         }
-                        park_idle(wait_ms);
+                        // A barrier completion can arrive after the pending
+                        // work check. Its canonical ingress notify must wake
+                        // this timer wait, as it wakes the ordinary driver.
+                        park_scheduler_idle(scheduler.scheduler_mut(), wait_ms);
                     }
                     continue;
                 }
