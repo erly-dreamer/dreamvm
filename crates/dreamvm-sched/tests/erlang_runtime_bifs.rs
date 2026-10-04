@@ -1856,6 +1856,17 @@ fn system_info_dist_buf_busy_limit_returns_integer() {
         other => panic!("dist_buf_busy_limit must return an integer, got {other:?}"),
     }
 
+    // Both calls use the same activated code and VM. A live setter update
+    // must be observed by the selected query, rather than a boot snapshot.
+    let mut scheduler = runtime_scheduler();
+    let module = install_module(&mut scheduler, &dir, "erlang_dbbl");
+    scheduler.set_dist_buf_busy_limit(262_144);
+    let configured = drive_function(&mut scheduler, std::sync::Arc::clone(&module), "run");
+    assert_eq!(term_to_i64(&configured), Some(262_144));
+    scheduler.set_dist_buf_busy_limit(524_288);
+    let updated = drive_function(&mut scheduler, module, "run");
+    assert_eq!(term_to_i64(&updated), Some(524_288));
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
