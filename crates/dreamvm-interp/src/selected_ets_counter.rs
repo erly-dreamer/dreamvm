@@ -4,7 +4,10 @@
 //! and retains the exact table row (or unpublished default) before entering
 //! this helper. Original tuple fields remain complete-inventory root roles.
 
-use dreamvm_term::{PreparedTermBuildPlan, RegionSetTermBuildRejection};
+use dreamvm_term::{
+    PreparedTermBuildPlan, RegionSetTermBuildRejection, SelectedTermBuildProgress,
+    SelectedTermBuildSession, SelectedTermBuildStep,
+};
 use num_bigint::{BigInt, Sign};
 
 pub(super) enum CounterInput {
@@ -146,78 +149,113 @@ impl CounterRecipe {
         (self.next == self.updates.len(), self.next - start)
     }
 
-    /// Build `{ReplacementTuple, Answer}` from the exact original field roles.
-    /// `field_roles` are existing complete-inventory ordinals in the supplied
-    /// root map. An absent-row caller supplies its qualified key override;
-    /// neither that default nor a partial operation list publishes here.
-    pub(super) fn result_plan(
+    /// Retain a postfix builder for `{ReplacementTuple, Answer}`. Original
+    /// fields remain exact complete-inventory ordinals; no table effect occurs.
+    pub(super) fn begin_result_plan(
         &self,
         root_count: usize,
-        field_roles: &[usize],
+        field_roles: Vec<usize>,
         key_override: Option<(usize, usize)>,
-    ) -> Result<PreparedTermBuildPlan, CounterFailure> {
+    ) -> Result<CounterResultPlan, CounterFailure> {
         if self.next != self.updates.len() {
             return Err(CounterFailure::NotReady);
         }
         if field_roles.len() != self.fields.len()
+            || field_roles.iter().any(|role| *role >= root_count)
             || key_override
                 .is_some_and(|(field, role)| field >= field_roles.len() || role >= root_count)
         {
             return Err(CounterFailure::Badarg);
         }
-        PreparedTermBuildPlan::build(root_count, |builder, roots| {
-            let mut fields = Vec::new();
-            fields
-                .try_reserve_exact(field_roles.len())
-                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            for (field, ordinal) in field_roles.iter().copied().enumerate() {
-                let value = if let Some((key_field, key_role)) = key_override
-                    && key_field == field
+        Ok(CounterResultPlan {
+            session: SelectedTermBuildSession::with_source_root_count(root_count),
+            field_roles,
+            key_override,
+            next: 0,
+        })
+    }
+}
+
+/// One retained builder, with no resident words. Wide tuple/list assembly and
+/// final validation resume through the canonical bounded build session.
+pub(super) struct CounterResultPlan {
+    session: SelectedTermBuildSession,
+    field_roles: Vec<usize>,
+    key_override: Option<(usize, usize)>,
+    next: usize,
+}
+
+impl CounterResultPlan {
+    pub(super) fn resume(
+        &mut self,
+        recipe: &CounterRecipe,
+        budget: usize,
+    ) -> Result<(Option<PreparedTermBuildPlan>, usize), CounterFailure> {
+        let fields = self.field_roles.len();
+        let results = recipe.results.len();
+        let result_start = fields + 1;
+        let answer_end = result_start + results + usize::from(recipe.list_result) * 2;
+        let instruction_end = answer_end + 1;
+        let budget = budget.max(1);
+        let progress = (|| {
+            if self.next == instruction_end {
+                return self.session.finish_bounded(budget);
+            }
+            let progress = if self.next < fields {
+                let field = self.next;
+                if let Some((key_field, role)) = self.key_override
+                    && field == key_field
                 {
-                    builder.existing(
-                        roots
-                            .get(key_role)
-                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                    )?
-                } else if self.updated_fields[field] {
-                    builder.bigint(
-                        self.fields[field]
-                            .as_ref()
-                            .expect("updated integer")
-                            .clone(),
+                    self.session.apply_existing_source_root(role)?;
+                    SelectedTermBuildProgress::Complete { work: 1 }
+                } else if recipe.updated_fields[field] {
+                    let value = recipe.fields[field].as_ref().expect("updated integer");
+                    let (sign, limbs) = value.to_u64_digits();
+                    self.session.apply_bounded(
+                        SelectedTermBuildStep::IntegerMagnitude {
+                            negative: sign == Sign::Minus,
+                            limbs: &limbs,
+                        },
+                        budget,
                     )?
                 } else {
-                    builder.existing(
-                        roots
-                            .get(ordinal)
-                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                    )?
-                };
-                fields.push(value);
-            }
-            let replacement = builder.tuple(&fields)?;
-            let mut values = Vec::new();
-            values
-                .try_reserve_exact(self.results.len())
-                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            for value in &self.results {
-                values.push(builder.bigint(value.clone())?);
-            }
-            let answer = if self.list_result {
-                let mut tail = builder.nil()?;
-                for value in values.iter().rev().copied() {
-                    tail = builder.cons(value, tail)?;
+                    self.session
+                        .apply_existing_source_root(self.field_roles[field])?;
+                    SelectedTermBuildProgress::Complete { work: 1 }
                 }
-                tail
+            } else if self.next == fields {
+                self.session
+                    .apply_bounded(SelectedTermBuildStep::Tuple(fields), budget)?
+            } else if self.next < result_start + results {
+                let value = &recipe.results[self.next - result_start];
+                let (sign, limbs) = value.to_u64_digits();
+                self.session.apply_bounded(
+                    SelectedTermBuildStep::IntegerMagnitude {
+                        negative: sign == Sign::Minus,
+                        limbs: &limbs,
+                    },
+                    budget,
+                )?
+            } else if recipe.list_result && self.next == result_start + results {
+                self.session
+                    .apply_bounded(SelectedTermBuildStep::Nil, budget)?
+            } else if recipe.list_result && self.next == result_start + results + 1 {
+                self.session
+                    .apply_bounded(SelectedTermBuildStep::List(results), budget)?
             } else {
-                *values
-                    .first()
-                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                self.session
+                    .apply_bounded(SelectedTermBuildStep::Tuple(2), budget)?
             };
-            let result = builder.tuple(&[replacement, answer])?;
-            builder.select_result(result)
-        })
-        .map_err(|reason| match reason {
+            let work = match progress {
+                SelectedTermBuildProgress::Pending { work } => work,
+                SelectedTermBuildProgress::Complete { work } => {
+                    self.next += 1;
+                    work
+                }
+            };
+            Ok((None, work))
+        })();
+        progress.map_err(|reason| match reason {
             RegionSetTermBuildRejection::Allocation => CounterFailure::Allocation,
             _ => CounterFailure::Badarg,
         })
