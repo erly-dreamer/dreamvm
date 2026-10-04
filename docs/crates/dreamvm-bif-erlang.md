@@ -1,7 +1,9 @@
 # dreamvm-bif-erlang
 The selected `system_info/1` producer forwards port parallelism, thread and
 kernel polling capabilities and multi-scheduling mode to the canonical
-scheduler owner. It does not synthesize an OTP platform configuration.
+scheduler owner. `system_info(creation)` reads the calling VM's canonical
+node creation, initialized to zero and seeded by distribution registration.
+It does not synthesize an OTP platform configuration.
 
 
 Layer: 6 (`crates/xtask/src/main.rs::layer_map`)

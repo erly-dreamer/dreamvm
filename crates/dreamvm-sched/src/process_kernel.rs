@@ -35492,6 +35492,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
             let result = match query {
+                // OTP erl_bif_info.c builds erts_this_node->creation as unsigned.
+                Query::Creation => builder.unsigned_integer(u64::from(
+                    vm.node_creation.load(Ordering::Relaxed),
+                ))?,
                 // The scheduler currently has no suspension transition. A
                 // system_flag block request does not change its execution mode.
                 Query::MultiScheduling => builder.atom(erly_symbols::Atom::known("enabled"))?,

@@ -418,6 +418,8 @@ pub enum SelectedSystemInfoHostQuery {
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
 pub enum SelectedSystemInfoVmQuery {
+    /// Current node creation from the calling VM's distribution identity.
+    Creation,
     /// Actual normal scheduler execution mode.
     MultiScheduling,
     /// Whether the port owner implements parallel port execution.

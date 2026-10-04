@@ -226,6 +226,7 @@ fn bif_system_info_selected<'call>(
     }
     let query = match args.with_term_ref(0, |value| value.as_atom()) {
         Ok(Ok(Some(key))) => match key.as_str() {
+            "creation" => Query::Vm(Vm::Creation),
             "otp_release" => Query::Identity(Identity::OtpRelease),
             "system_version" => Query::Identity(Identity::SystemVersion),
             "version" => Query::Identity(Identity::ErtsVersion),
