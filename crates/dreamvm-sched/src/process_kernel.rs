@@ -10293,6 +10293,8 @@ fn advance_claimed_selected_owner_exit(
                         PreparedTerminalAttachment::RustHost(host) if host.is_live()
                     ),
                 );
+                #[cfg(feature = "beam")]
+                let cleanup = &mut *prepared.cleanup;
                 prepare_selected_owner_exit_close_on_lease(
                     state,
                     lease,
@@ -10304,7 +10306,7 @@ fn advance_claimed_selected_owner_exit(
                     {
                         #[cfg(feature = "beam")]
                         {
-                            &mut prepared.cleanup.exit_traces
+                            &mut cleanup.exit_traces
                         }
                         #[cfg(not(feature = "beam"))]
                         {
@@ -10314,7 +10316,7 @@ fn advance_claimed_selected_owner_exit(
                     {
                         #[cfg(feature = "beam")]
                         {
-                            &mut prepared.cleanup.active_reason_replacement
+                            &mut cleanup.active_reason_replacement
                         }
                         #[cfg(not(feature = "beam"))]
                         {
