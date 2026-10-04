@@ -80744,10 +80744,26 @@ mod tests {
             Some(2)
         );
         assert!(take_message(&mut kernel).is_none());
+        kernel
+            .with_resident(&pid, |process| {
+                assert!(!process.has_deferred_message_builders());
+                assert_eq!(process.inbox.message_len(), 0);
+            })
+            .expect("the drained resident remains installed");
+        // Mailbox removal leaves resident resource descriptors in the selected
+        // heap until collection or physical close retires that heap owner.
+        kernel.terminate_process(&pid, ExitReason::Kill);
+        assert!(kernel.resident_pid(&pid).is_none());
         assert_eq!(
             drops.load(Ordering::SeqCst),
             1,
-            "consuming both socket messages retires their sole external owner"
+            "physical close retires the final socket resource owner"
+        );
+        kernel.terminate_process(&pid, ExitReason::Kill);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "an already closed resident cannot retire the resource twice"
         );
     }
 
