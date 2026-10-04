@@ -573,6 +573,7 @@ enum ActivePhase {
         reductions: u32,
     },
     AwaitingOnLoadCoordinator {
+        candidate: Arc<StagedModuleToken>,
         runner: Option<DreamPid>,
         module: Atom,
         continuation: OnLoadContinuation,
@@ -582,6 +583,7 @@ enum ActivePhase {
 
 enum PendingActivation {
     OnLoadTerminal {
+        candidate: Arc<StagedModuleToken>,
         runner: Option<DreamPid>,
         module: Atom,
         continuation: OnLoadContinuation,
@@ -2819,6 +2821,7 @@ impl Scheduler {
         };
         match pending {
             PendingActivation::OnLoadTerminal {
+                candidate,
                 runner,
                 module,
                 continuation,
@@ -2832,6 +2835,7 @@ impl Scheduler {
                     .expect("retained on-load operation");
                 let operation = active.id;
                 active.phase = ActivePhase::AwaitingOnLoadCoordinator {
+                    candidate,
                     runner,
                     module: module.clone(),
                     continuation,
@@ -3639,9 +3643,10 @@ impl Scheduler {
                 "staged on-load entry changed after activation"
             );
             let module = staged.module.clone();
-            drop(staged);
+            let token = staged.token;
             self.start_on_load_coordinator(
                 module,
+                token,
                 OnLoadContinuation::Single {
                     success,
                     failure: code_error("on_load_failure"),
@@ -3943,9 +3948,10 @@ impl Scheduler {
                         Some(hook.entry_ip),
                         "staged ensure-many on-load entry changed after activation"
                     );
-                    drop(staged);
+                    let token = staged.token;
                     self.start_on_load_coordinator(
                         module.clone(),
+                        token,
                         OnLoadContinuation::EnsureMany {
                             module,
                             remaining,
@@ -4245,6 +4251,7 @@ impl Scheduler {
     fn start_on_load_coordinator(
         &mut self,
         module: Atom,
+        token: StagedModuleToken,
         continuation: OnLoadContinuation,
         reductions: u32,
     ) {
@@ -4260,6 +4267,7 @@ impl Scheduler {
             .as_mut()
             .expect("on-load staging belongs to an active operation");
         active.phase = ActivePhase::AwaitingOnLoadCoordinator {
+            candidate: Arc::new(token),
             runner: None,
             module,
             continuation,
@@ -4386,6 +4394,7 @@ impl Scheduler {
             module,
             continuation: _,
             reductions,
+            ..
         } = &active.phase
         else {
             return;
@@ -4403,6 +4412,7 @@ impl Scheduler {
                 .expect("validated operation");
             let retained = std::mem::replace(&mut active.phase, ActivePhase::Preparing);
             let ActivePhase::AwaitingOnLoadCoordinator {
+                candidate,
                 runner,
                 module,
                 continuation,
@@ -4412,12 +4422,14 @@ impl Scheduler {
                 unreachable!("validated on-load coordinator")
             };
             let Some(PendingActivation::OnLoadTerminal {
+                candidate,
                 runner,
                 module,
                 continuation,
                 reductions,
                 phase,
             }) = self.admit_code_publication(PendingActivation::OnLoadTerminal {
+                candidate,
                 runner,
                 module,
                 continuation,
@@ -4432,6 +4444,7 @@ impl Scheduler {
                 .as_mut()
                 .expect("admitted operation")
                 .phase = ActivePhase::AwaitingOnLoadCoordinator {
+                candidate,
                 runner,
                 module: module.clone(),
                 continuation,
