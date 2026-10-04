@@ -12,8 +12,8 @@ use dreamvm_ir::{DreamModule, lower};
 
 use dreamvm_process::SpawnOpts;
 
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
-use dreamvm_term::Term;
+use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+use erly_etf::Term;
 
 use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
 
@@ -24,26 +24,26 @@ const FIXTURE: &str = "map_ops_test";
 const DRIVE_BUDGET: usize = 100_000;
 
 fn atom(name: &str) -> Term {
-    Term::atom(Atom::known(name))
+    Term::Atom(Atom::known(name))
 }
 
 fn flat_map() -> Term {
-    Term::map_from_pairs(vec![
-        (Term::int(1), Term::int(10)),
-        (Term::int(2), Term::int(20)),
+    Term::Map(vec![
+        (Term::Integer(1), Term::Integer(10)),
+        (Term::Integer(2), Term::Integer(20)),
     ])
 }
 
 fn hamt_map() -> Term {
-    Term::map_from_pairs(
+    Term::Map(
         (0..40)
-            .map(|value| (Term::int(value), Term::int(value * 10)))
+            .map(|value| (Term::Integer(value), Term::Integer(value * 10)))
             .collect(),
     )
 }
 
 fn literal_map() -> Term {
-    Term::map_from_pairs(vec![(atom("activated_key"), Term::int(1))])
+    Term::Map(vec![(atom("activated_key"), Term::Integer(1))])
 }
 
 fn run_pinned_otp() -> Option<String> {
@@ -111,7 +111,7 @@ fn decode(value: OwnedTerm) -> Vec<Token> {
     let mut visitor = TokenVisitor::default();
     value
         .visit_consuming(&mut visitor)
-        .expect("selected has_map_fields result has one portable shape");
+        .unwrap_or_else(|_| panic!("selected has_map_fields result has one portable shape"));
     visitor.0
 }
 
@@ -122,10 +122,13 @@ struct Scenario {
 
 impl Scenario {
     fn new() -> Self {
+        let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
             .expect("parse map_ops_test.beam");
-        let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower map fixture");
-        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let module: DreamModule = lower(&repr, &bifs).expect("lower map fixture");
+        let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
         let owner = scheduler
             .activate_portable_module(Arc::new(module))
             .expect("activate exact selected map owner");
@@ -138,9 +141,13 @@ impl Scenario {
             .atom_table()
             .intern(function)
             .expect("intern map fixture function");
+        let args = self
+            .scheduler
+            .prepare_selected_direct_entry(function, &args)
+            .expect("qualify map fixture inputs in the selected VM");
         let entry = self.scheduler.spawn_activated_module(
             Arc::clone(&self.owner),
-            EntryPoint { function, args },
+            args,
             SpawnOpts::default(),
         );
         for _ in 0..DRIVE_BUDGET {
@@ -166,24 +173,43 @@ impl Scenario {
 
 #[test]
 fn selected_has_map_fields_matches_pinned_otp() {
+    std::thread::Builder::new()
+        .name("has-map-fields-oracle".into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(selected_has_map_fields_matches_pinned_otp_on_beam_stack)
+        .expect("spawn production-sized map driver")
+        .join()
+        .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+}
+
+fn selected_has_map_fields_matches_pinned_otp_on_beam_stack() {
     let atom_token = |name: &str| vec![Token::Atom(name.to_owned())];
     let mut scenario = Scenario::new();
     let flat = flat_map();
     let hamt = hamt_map();
     assert_eq!(
-        scenario.run("has_keys", vec![flat.clone(), Term::int(1), Term::int(2)]),
+        scenario.run(
+            "has_keys",
+            vec![flat.clone(), Term::Integer(1), Term::Integer(2)]
+        ),
         atom_token("present"),
     );
     assert_eq!(
-        scenario.run("has_keys", vec![flat, Term::int(1), Term::int(3)]),
+        scenario.run("has_keys", vec![flat, Term::Integer(1), Term::Integer(3)]),
         atom_token("absent"),
     );
     assert_eq!(
-        scenario.run("has_keys", vec![hamt.clone(), Term::int(0), Term::int(39)]),
+        scenario.run(
+            "has_keys",
+            vec![hamt.clone(), Term::Integer(0), Term::Integer(39)]
+        ),
         atom_token("present"),
     );
     assert_eq!(
-        scenario.run("has_keys", vec![hamt.clone(), Term::int(0), Term::int(99)]),
+        scenario.run(
+            "has_keys",
+            vec![hamt.clone(), Term::Integer(0), Term::Integer(99)]
+        ),
         atom_token("absent"),
     );
     assert_eq!(
@@ -193,7 +219,7 @@ fn selected_has_map_fields_matches_pinned_otp() {
     assert_eq!(
         scenario.run(
             "preserve_on_miss",
-            vec![hamt, Term::int(0), Term::int(99), atom("sentinel")],
+            vec![hamt, Term::Integer(0), Term::Integer(99), atom("sentinel")],
         ),
         vec![
             Token::BeginTuple(2),
