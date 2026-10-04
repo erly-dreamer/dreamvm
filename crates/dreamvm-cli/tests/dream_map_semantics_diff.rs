@@ -191,6 +191,8 @@ main() ->
     io:format("ets_ordered  -> ~p~n", [ets:tab2list(T)]),
     io:format("ms_guard     -> ~p~n",
               [ets:select(T, [{{'$1', '_'}, [{'<', '$1', 1.75}], ['$1']}])]),
+    io:format("ms_false     -> ~p~n", [ets:select(T, [{'_', [], [false]}])]),
+    io:format("ms_nil       -> ~p~n", [ets:select(T, [{'_', [], [[]]}])]),
 
     %% --- iteration-order consistency across map sizes ---
     io:format("consist_small-> ~p~n", [consistency(#{a => 1, b => 2, c => 3})]),
@@ -270,16 +272,6 @@ fn verdicts(text: &str) -> String {
     text.lines()
         .map(str::trim)
         .filter(|line| line.contains("->"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Compare every verdict except the named HAMT compound-read identity gap.
-fn comparable_verdicts(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| line.contains("->"))
-        .filter(|line| !line.starts_with("lookup_aliases ->"))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -409,6 +401,9 @@ fn dream_map_semantics_match_otp() {
         "lists_keysort-> [{1.5,b},{2,a}]",
         // ordered_set keys arithmetically, so `1` and `1.0` are ONE key.
         "ets_ordered  -> [{1.0,f},{1.5,y},{2,x}]",
+        // Successful select bodies retain false and nil for every matched row.
+        "ms_false     -> [false,false,false]",
+        "ms_nil       -> [[],[],[]]",
         // Every consistency triple must be all-true.
         "consist_small-> {true,true,true}",
         "consist_100  -> {true,true,true}",
@@ -439,15 +434,10 @@ fn dream_map_semantics_match_otp() {
 
     let dream = run(support::dream_bin(), true, &otp_root, &dir);
     let dream_verdicts = verdicts(&dream);
-    assert!(
-        dream_verdicts.contains("lookup_aliases -> {true,false}"),
-        "DREAM's documented detached-HAMT read identity gap changed:\n{dream_verdicts}"
-    );
     assert_eq!(
-        comparable_verdicts(&dream),
-        comparable_verdicts(&oracle),
+        dream_verdicts,
+        oracle_verdicts,
         "DREAM's map ordering, iteration consistency, and sharing fast paths \
-         must answer exactly as OTP does outside the documented HAMT read \
-         identity gap\n=== DREAM ===\n{dream}\n=== ORACLE ===\n{oracle}"
+         must answer exactly as OTP does\n=== DREAM ===\n{dream}\n=== ORACLE ===\n{oracle}"
     );
 }
