@@ -31822,6 +31822,24 @@ impl RegionSetOwner {
             .map(|stamp| RegionRootScanIdentity { stamp })
     }
 
+    /// Validate scalar publication against this owner's exact domain and the
+    /// ordinary destination publication clocks without allocating or mutating.
+    ///
+    /// # Errors
+    ///
+    /// Returns the ordinary destination admission rejection for a foreign
+    /// lease, a closing or terminal domain, or a terminal VM identity.
+    #[doc(hidden)]
+    pub fn validate_term_publication(
+        &self,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), TermDomainClockRejection> {
+        self.publication_marker()
+            .map_err(|_| TermDomainClockRejection::DomainMismatch)?
+            .fragment_heap_copy_destination(lease)
+            .map(|_| ())
+    }
+
     /// Admit the payload-owner-free plan carried by one current HAMT source.
     #[doc(hidden)]
     pub fn prepare_map_update_semantic_plan_receipt(

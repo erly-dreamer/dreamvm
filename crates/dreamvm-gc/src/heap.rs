@@ -4807,7 +4807,7 @@ impl ProcessTermScope<'_> {
                 Ok(Some(word)) => {
                     // Atom resolution can close the domain through its callback.
                     // Match the ordinary installer's post-resolution admission.
-                    if let Err(error) = self.heap.region_set.root_scan_identity(lease) {
+                    if let Err(error) = self.heap.region_set.validate_term_publication(lease) {
                         return Err(ProcessRegionTermTailBuildFailure::Unprepared {
                             plan,
                             failure: Failure::TermDomain(error),
