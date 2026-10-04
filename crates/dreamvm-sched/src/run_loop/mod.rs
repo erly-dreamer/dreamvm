@@ -4329,6 +4329,7 @@ impl Scheduler {
             let selected_introspect_retirement = std::cell::RefCell::new(None);
             let on_load_terminal_effect = std::cell::RefCell::new(None);
             let selected_schedule_out_retained = std::cell::Cell::new(false);
+            let selected_gc_start_trace = std::cell::Cell::new(false);
             let driven = kernel.drive_next_beam(|scope| {
 
                 let (task, mut heap_scope, mut active_kernel) = scope.into_parts();
@@ -4414,6 +4415,11 @@ impl Scheduler {
                         if let Some(seat) = gc_retry_seat.take() {
                             slot.pending_profile_events.restore_gc_retry_seat(seat);
                         }
+                        selected_gc_start_trace.set(task.pending_post_dispatch_gc.as_ref()
+                            .and_then(|seat| seat[0].as_ref())
+                            .and_then(|pending| pending.state.as_ref())
+                            .is_some_and(|state| matches!(state,
+                                PendingPostDispatchGcState::BeforeCollection { trace: Some(_), .. })));
                         return (result, post_effect);
                     }};
                 }
@@ -9137,6 +9143,11 @@ impl Scheduler {
                 {
                     on_load_terminal_effect.replace(Some(effect));
                 }
+                selected_gc_start_trace.set(task.pending_post_dispatch_gc.as_ref()
+                            .and_then(|seat| seat[0].as_ref())
+                            .and_then(|pending| pending.state.as_ref())
+                            .is_some_and(|state| matches!(state,
+                                PendingPostDispatchGcState::BeforeCollection { trace: Some(_), .. })));
                 (slot_result, post_effect)
             });
             let driven = match driven {
@@ -9233,6 +9244,7 @@ impl Scheduler {
             let completed = crate::PendingSelectedCompletedSlot {
                 driven,
                 on_load_effect: on_load_terminal_effect.borrow_mut().take(),
+                gc_start_trace_pending: selected_gc_start_trace.get(),
             };
             if selected_schedule_out_retained.get() {
                 self.pending_profile_events.push_completed_slot(completed);
@@ -9259,13 +9271,15 @@ impl Scheduler {
         let crate::PendingSelectedCompletedSlot {
             driven,
             on_load_effect,
+            gc_start_trace_pending,
         } = slot;
         let active_completion = driven
             .prepared_terminal
             .and_then(|prepared| self.finish_prepared_selected_process_immediately(prepared));
         let (mut slot_result, post_effect) = driven.value;
 
-        if let RunResult::Yielded(pid) = &slot_result
+        if gc_start_trace_pending
+            && let RunResult::Yielded(pid) = &slot_result
             && let Some(Ok((work, incident))) = self
                 .kernel
                 .advance_pending_gc_start_trace(pid, &mut self.io.port_table)

@@ -1420,9 +1420,7 @@ impl SelectedExceptionFromTraceMark {
         expected_generation: u64,
         session_id: u64,
         destination: SelectedTraceDestination,
-        module: Atom,
-        function: Atom,
-        arity: u32,
+        callee: (Atom, Atom, u32),
         flags: u32,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
@@ -1431,9 +1429,9 @@ impl SelectedExceptionFromTraceMark {
             session_id,
             flags,
             destination,
-            module,
-            function,
-            arity,
+            module: callee.0,
+            function: callee.1,
+            arity: callee.2,
             timestamp,
         }
     }

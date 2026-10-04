@@ -932,6 +932,7 @@ impl Scheduler {
                     owner_exit_retry_delay_ms: None,
                 },
                 on_load_effect: None,
+                gc_start_trace_pending: false,
             });
         None
     }
@@ -1433,6 +1434,7 @@ mod selected_port_owner_close_retry_tests {
                     owner_exit_retry_delay_ms: None,
                 },
                 on_load_effect: None,
+                gc_start_trace_pending: false,
             });
         crate::process_kernel::ProcessKernel::test_refuse_next_schedule_trace_publication();
         assert!(

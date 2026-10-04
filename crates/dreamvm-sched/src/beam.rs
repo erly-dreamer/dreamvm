@@ -856,6 +856,8 @@ pub(crate) struct PendingSelectedCompletedSlot {
     pub(crate) driven:
         crate::process_kernel::DrivenBeam<(RunResult, crate::run_loop::PostBeamSlotEffect)>,
     pub(crate) on_load_effect: Option<crate::task::OnLoadCoordinatorTerminalEffect>,
+    // Derived from the original exact task lease, not a task-state mirror.
+    pub(crate) gc_start_trace_pending: bool,
 }
 
 #[allow(
