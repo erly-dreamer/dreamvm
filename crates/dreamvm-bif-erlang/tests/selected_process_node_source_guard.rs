@@ -318,7 +318,6 @@ fn direct_fixed_atoms_and_tail_returns_use_their_narrow_terminals() {
     assert!(canonical.contains("TAIL_TRACE_RETURN_SENTINEL"));
     assert!(canonical.contains("emit_tail_trace_return_from"));
     assert!(canonical.contains("emit_tail_trace_return_to"));
-    assert!(canonical.contains("call_memory_return"));
 
     let direct = between(
         &interp,

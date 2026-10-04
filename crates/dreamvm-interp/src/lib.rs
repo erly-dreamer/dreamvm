@@ -41032,10 +41032,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .expect("profiled exception commit retains its exact running VM");
             for frame in self.call_stack[crossed_depth..].iter_mut().rev() {
                 if let Some(mark) = frame.return_trace.as_mut() {
-                    dreamvm_bif_erlang::trace::restore_selected_call_time(
+                    dreamvm_bif_erlang::trace::restore_selected_call_profiles(
                         &vm,
                         &self.pid,
                         &mut mark.profile_returns,
+                        self.alloc_words,
                     );
                 }
             }
@@ -52160,10 +52161,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .as_mut()
                     .expect("completed return retains its mark")
                     .profile_returns;
-                dreamvm_bif_erlang::trace::restore_selected_call_time(
+                dreamvm_bif_erlang::trace::restore_selected_call_profiles(
                     vm,
                     &self.process.pid,
                     profiles,
+                    self.process.alloc_words,
                 );
                 self.process.clear_selected_call_trace();
                 return Ok(());
@@ -52243,10 +52245,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .as_deref()
                             .and_then(|ctx| ctx.vm_registries)
                             .expect("profiled return retains its exact running VM");
-                        dreamvm_bif_erlang::trace::restore_selected_call_time(
+                        dreamvm_bif_erlang::trace::restore_selected_call_profiles(
                             vm,
                             &self.process.pid,
                             &mut mark.profile_returns,
+                            self.process.alloc_words,
                         );
                     }
                     if let Some(origin) = mark.native_origin.as_ref()
@@ -52342,33 +52345,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // Cross-module return: switch self.cur_module back to the caller's module.
                 if let Some(caller_module) = frame.return_module {
                     drop(self.cur_module.replace(caller_module));
-                }
-
-                // call_memory: flush the returning callee's allocated-word delta
-                // and RE-ARM the per-pid memory cursor onto the CALLER (the MFA
-                // now active at the restored return IP), so heap that the caller
-                // allocates after this return -- before its own next instrumented
-                // call -- is charged to the caller, not the callee. This is OTP's
-                // `pbt->ci = prev_info` restore in `erts_call_trace_return`
-                // (`beam_bp.c:1407`); without it a `go(N) -> [alloc(N)|go(N-1)]`
-                // caller's post-call `put_list` would be misattributed to
-                // `alloc/1` and `go/1` would record zero words (dropped by
-                // tprof's `Words > 0` filter). Gated on the VM-level call_memory
-                // counter (one relaxed atomic load) so a non-profiled return pays
-                // nothing; the caller-MFA resolution runs only while profiling.
-                if dreamvm_bif_erlang::trace::any_call_memory_active() {
-                    let caller = self.cur_module.function_at_ip(self.process.ip).map(|fi| {
-                        (
-                            self.cur_module.module_name().as_str(),
-                            self.cur_module.atom(fi.name).atom().as_str(),
-                            fi.arity,
-                        )
-                    });
-                    dreamvm_bif_erlang::trace::call_memory_return(
-                        &self.process.pid,
-                        self.process.alloc_words,
-                        caller,
-                    );
                 }
 
                 // Chain B: emit `return_to` ONLY when the frame just popped was
@@ -53207,7 +53183,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     module.as_str(),
                     name.as_str(),
                     arity,
-                    incarnation,
+                    (incarnation, self.process.alloc_words),
                 )
                 .map_err(|_| InterpError::SelectedTraceSemanticService {
                     resume_ip: self.process.ip,
@@ -53336,7 +53312,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     holder.module.as_str(),
                     holder.function.as_str(),
                     holder.arity,
-                    holder.generation,
+                    (holder.generation, self.process.alloc_words),
                 )
                 .map_err(|_| InterpError::SelectedTraceSemanticService {
                     resume_ip: self.process.ip,

@@ -443,6 +443,8 @@ pub struct CallMemoryFrame {
     /// The process's cumulative allocated-word count at the most recent
     /// (re-)entry of this MFA.
     pub entered_words: u64,
+    /// Exact invocation that owns this cursor, including same-MFA recursion.
+    pub incarnation: core::num::NonZeroU64,
 }
 
 /// Monotonic time in microseconds, backed by a process-wide `Instant` epoch.

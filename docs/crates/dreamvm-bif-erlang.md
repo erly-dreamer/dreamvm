@@ -14,6 +14,13 @@ through retry; unrelated call-pattern or module publication does not make
 the send fail. Trace-pattern publication and call or receive validation
 retain their separate generation contracts.
 
+Selected call-memory profiling shares allocation-complete call admission with
+call count and call time. The current session's call association gates memory
+entry. The existing return mark retains its profile class and invocation nonce,
+restoring the previous installed cursor on return or caught unwind without
+incrementing it again. Paused installed classes retain allocation accounting
+for existing frames; disabled or restarted cursors reject stale return marks.
+
 ## Purpose
 
 `dreamvm-bif-erlang` implements BEAM built-in functions for `erlang` and the

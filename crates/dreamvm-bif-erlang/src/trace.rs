@@ -147,7 +147,7 @@ fn retire_selected_trace_session_locked(
     if profile_patterns_have_installed(&registry.call_time_patterns) {
         decrement_session_counter(&vm.sessions_with_call_time);
     }
-    if profile_patterns_have_active(&registry.call_memory_patterns) {
+    if profile_patterns_have_installed(&registry.call_memory_patterns) {
         decrement_session_counter(&vm.sessions_with_call_memory);
     }
     if registry.on_load.is_on {
@@ -1210,7 +1210,7 @@ impl PreparedSelectedModuleTracePublication<'_> {
             let before = ordinary_patterns_active(registry);
             let count_before = profile_patterns_have_active(&registry.call_count_patterns);
             let time_before = profile_patterns_have_installed(&registry.call_time_patterns);
-            let memory_before = profile_patterns_have_active(&registry.call_memory_patterns);
+            let memory_before = profile_patterns_have_installed(&registry.call_memory_patterns);
             for replay in modules {
                 let name = replay.module.as_str();
                 let retired = &mut self.retired;
@@ -1281,7 +1281,7 @@ impl PreparedSelectedModuleTracePublication<'_> {
                 ),
                 (
                     memory_before,
-                    profile_patterns_have_active(&registry.call_memory_patterns),
+                    profile_patterns_have_installed(&registry.call_memory_patterns),
                     &self.vm.sessions_with_call_memory,
                 ),
             ] {
@@ -1669,7 +1669,7 @@ pub fn publish_selected_call_pattern_options_if_generation(
         .any(|value| !matches!(value, MatchSpecValue::Disable));
     let was_count = profile_patterns_have_active(&registry.call_count_patterns);
     let was_time = profile_patterns_have_installed(&registry.call_time_patterns);
-    let was_memory = profile_patterns_have_active(&registry.call_memory_patterns);
+    let was_memory = profile_patterns_have_installed(&registry.call_memory_patterns);
     let enabling = !matches!(&publication, SelectedTracePatternPublication::Disable);
     let ordinary = options.local
         || (!options.meta
@@ -1883,7 +1883,7 @@ pub fn publish_selected_call_pattern_options_if_generation(
         ),
         (
             was_memory,
-            profile_patterns_have_active(&registry.call_memory_patterns),
+            profile_patterns_have_installed(&registry.call_memory_patterns),
             &vm.sessions_with_call_memory,
         ),
     ] {
@@ -6015,19 +6015,26 @@ pub fn any_call_profile_active() -> bool {
     call_profile_activity().any()
 }
 
-/// Previous instrumented function for one exact session's return trap.
+#[derive(Debug, Clone, Copy)]
+enum SelectedCallProfileKind {
+    Time,
+    Memory,
+}
+
+/// Previous instrumented function for one exact session and profile class.
 /// This contains only scalar code names, never resident words or tracer state.
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct SelectedCallTimeReturnMark {
     session_id: u64,
+    kind: SelectedCallProfileKind,
     entered: MfaKey,
     incarnation: core::num::NonZeroU64,
     previous: Option<(MfaKey, core::num::NonZeroU64)>,
 }
 
 /// Admit all counter storage before advancing one successful call's profiles.
-/// Count is independent of process tracing; time requires this session's call
+/// Count is independent of process tracing; time and memory require this session's call
 /// association. Returned marks belong to the existing call/return frame.
 #[doc(hidden)]
 pub fn admit_selected_call_profiles(
@@ -6037,7 +6044,7 @@ pub fn admit_selected_call_profiles(
     module: &str,
     function: &str,
     arity: u32,
-    incarnation: core::num::NonZeroU64,
+    invocation: (core::num::NonZeroU64, u64),
 ) -> Result<Vec<SelectedCallTimeReturnMark>, std::collections::TryReserveError> {
     fn key(
         module: &str,
@@ -6056,9 +6063,15 @@ pub fn admit_selected_call_profiles(
             arity,
         })
     }
+    let (incarnation, now_words) = invocation;
     struct Row {
         session: u64,
         count: Option<MfaKey>,
+        memory: Option<(
+            MfaKey,
+            MfaKey,
+            std::collections::HashMap<DreamPid, dreamvm_trace::registry::CallMemoryAcc>,
+        )>,
         time: Option<(
             MfaKey,
             MfaKey,
@@ -6068,6 +6081,7 @@ pub fn admit_selected_call_profiles(
     let mut marks = Vec::new();
     if vm.sessions_with_call_count.load(Ordering::Relaxed) == 0
         && vm.sessions_with_call_time.load(Ordering::Relaxed) == 0
+        && vm.sessions_with_call_memory.load(Ordering::Relaxed) == 0
     {
         return Ok(marks);
     }
@@ -6078,7 +6092,7 @@ pub fn admit_selected_call_profiles(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut rows = Vec::new();
     rows.try_reserve_exact(sessions.0.len())?;
-    marks.try_reserve_exact(sessions.0.len())?;
+    marks.try_reserve_exact(sessions.0.len().saturating_mul(2))?;
     for (session, registry) in &mut sessions.0 {
         let count = if profile_pattern_is_active(&registry.call_count_patterns, &concrete) {
             registry.call_counts.try_reserve(1)?;
@@ -6111,6 +6125,45 @@ pub fn admit_selected_call_profiles(
                 .transpose()?;
             marks.push(SelectedCallTimeReturnMark {
                 session_id: *session,
+                kind: SelectedCallProfileKind::Time,
+                entered: key(module, function, arity)?,
+                incarnation,
+                previous,
+            });
+            Some((
+                key(module, function, arity)?,
+                key(module, function, arity)?,
+                fresh,
+            ))
+        } else {
+            None
+        };
+        let memory = if process_flags & trace_flags::TRACE_CALLS != 0
+            && registry
+                .selected_tracees
+                .get(pid)
+                .is_some_and(|(flags, _, _)| flags & trace_flags::TRACE_CALLS != 0)
+            && profile_pattern_is_active(&registry.call_memory_patterns, &concrete)
+        {
+            registry.call_memories.try_reserve(1)?;
+            registry.call_memory_cursors.try_reserve(1)?;
+            let mut fresh = std::collections::HashMap::new();
+            if let Some(values) = registry.call_memories.get_mut(&concrete) {
+                values.try_reserve(1)?;
+            } else {
+                fresh.try_reserve(1)?;
+            }
+            let previous = registry
+                .call_memory_cursors
+                .get(pid)
+                .map(|frame| {
+                    key(&frame.mfa.module, &frame.mfa.function, frame.mfa.arity)
+                        .map(|mfa| (mfa, frame.incarnation))
+                })
+                .transpose()?;
+            marks.push(SelectedCallTimeReturnMark {
+                session_id: *session,
+                kind: SelectedCallProfileKind::Memory,
                 entered: key(module, function, arity)?,
                 incarnation,
                 previous,
@@ -6127,6 +6180,7 @@ pub fn admit_selected_call_profiles(
             session: *session,
             count,
             time,
+            memory,
         });
     }
     let now = monotonic_micros();
@@ -6157,6 +6211,24 @@ pub fn admit_selected_call_profiles(
                 },
             );
         }
+        if let Some((acc_key, cursor_key, fresh)) = row.memory {
+            call_memory_flush_cursor(registry, pid, now_words);
+            let value = registry
+                .call_memories
+                .entry(acc_key)
+                .or_insert(fresh)
+                .entry(pid.clone())
+                .or_default();
+            value.count = value.count.saturating_add(1);
+            registry.call_memory_cursors.insert(
+                pid.clone(),
+                CallMemoryFrame {
+                    mfa: cursor_key,
+                    incarnation,
+                    entered_words: now_words,
+                },
+            );
+        }
     }
     Ok(marks)
 }
@@ -6165,10 +6237,11 @@ pub fn admit_selected_call_profiles(
 /// Removed sessions, reset cursors and disabled previous functions are not
 /// revived by an older frame. Names are moved into an existing cursor seat.
 #[doc(hidden)]
-pub fn restore_selected_call_time(
+pub fn restore_selected_call_profiles(
     vm: &crate::vm_registries::VmRegistries,
     pid: &DreamPid,
     marks: &mut Vec<SelectedCallTimeReturnMark>,
+    now_words: u64,
 ) {
     if marks.is_empty() {
         return;
@@ -6182,6 +6255,31 @@ pub fn restore_selected_call_time(
         let Some(registry) = sessions.0.get_mut(&mark.session_id) else {
             continue;
         };
+        if matches!(mark.kind, SelectedCallProfileKind::Memory) {
+            if !registry.call_memory_cursors.get(pid).is_some_and(|frame| {
+                frame.mfa == mark.entered && frame.incarnation == mark.incarnation
+            }) {
+                continue;
+            }
+            call_memory_flush_cursor(registry, pid, now_words);
+            match mark.previous {
+                Some((previous, incarnation))
+                    if profile_pattern_is_installed(&registry.call_memory_patterns, &previous) =>
+                {
+                    let frame = registry
+                        .call_memory_cursors
+                        .get_mut(pid)
+                        .expect("checked cursor remains locked");
+                    frame.mfa = previous;
+                    frame.incarnation = incarnation;
+                    frame.entered_words = now_words;
+                }
+                _ => {
+                    registry.call_memory_cursors.remove(pid);
+                }
+            }
+            continue;
+        }
         if !registry
             .call_time_cursors
             .get(pid)
@@ -6225,8 +6323,8 @@ pub fn any_call_memory_active() -> bool {
 
 /// Flush the per-pid memory cursor for `reg` at cumulative word count
 /// `now_words`: charge the elapsed `now_words - entered_words` into the
-/// currently-active MFA's accumulator. Shared by [`call_memory_enter`] (flush
-/// previous before advancing) and [`call_memory_return`] (flush then clear).
+/// currently-active MFA's accumulator. Selected admission flushes the prior
+/// interval; exact return marks restore its previous cursor.
 /// The `call_memory` analogue of [`call_time_flush_cursor`].
 fn call_memory_flush_cursor(reg: &mut TraceRegistry, pid: &DreamPid, now_words: u64) {
     if let Some(frame) = reg.call_memory_cursors.get(pid).cloned() {
@@ -6297,230 +6395,6 @@ impl Drop for SelectedCallTimeSlot {
 /// this entry until the *next* instrumented call in this pid is attributed to
 /// this MFA.
 ///
-/// The `call_memory` analogue of [`admit_selected_call_profiles`]: it bumps the per-pid call
-/// COUNT (the OTP-exact column `tprof` folds) and advances the per-pid single-
-/// slot memory cursor. Where selected call-time admission reads the monotonic clock,
-/// `call_memory_enter` reads the caller-supplied cumulative allocated-word count
-/// (`now_words`), the DREAM analogue of OTP's `get_allocated_words(c_p, ...)`.
-///
-/// **Memory model:** OTP keeps a per-process cursor (`process_breakpoint_trace_t`)
-/// of the currently-running instrumented MFA plus its allocated-word baseline;
-/// on each call-enter the previously-active MFA's allocated-word delta is flushed
-/// and the cursor advances. DREAM mirrors that enter-side flush with a single
-/// per-pid slot. The COUNT is matched against OTP exactly; the per-MFA word total
-/// is allocator-shaped (DREAM's term layout is not OTP's flat-word layout), so it
-/// is asserted non-zero / structurally, not byte-for-byte against C BEAM.
-///
-/// **`process_trace_flags` gate:** OTP only fires the call_memory breakpoint when
-/// the calling process has `F_TRACE_CALLS` set (same `do_session_breakpoint` mask
-/// as `call_time`). Pass the process PCB's `trace_flags` field here.
-///
-/// **Fast-path:** returns immediately when `sessions_with_call_memory == 0` or
-/// the process has no call trace flag.
-///
-/// OTP source: `erts/emulator/beam/beam_bp.c::erts_trace_call_acc` with the
-/// `ERTS_PSD_CALL_MEMORY_BP` slot; the per-process accounting trap is installed
-/// by `erts_set_memory_trace_bif`.
-///
-/// # Panics
-///
-/// Panics if the current VM's `trace` `RwLock` is poisoned, i.e. a prior
-/// holder of the write lock panicked while holding it.
-pub fn maybe_increment_call_memory(
-    pid: &DreamPid,
-    process_trace_flags: u32,
-    now_words: u64,
-    module: &str,
-    function: &str,
-    arity: u32,
-) {
-    if !any_call_memory_active() {
-        return;
-    }
-    // OTP: call_memory only fires when the process has F_TRACE_CALLS.
-    if process_trace_flags & dreamvm_trace::flags::TRACE_CALLS == 0 {
-        return;
-    }
-    let concrete = MfaKey {
-        module: module.to_string(),
-        function: function.to_string(),
-        arity,
-    };
-    let vm = trace_vm();
-    let mut map = vm.trace.write().unwrap();
-    for reg in map.0.values_mut() {
-        if !profile_patterns_have_active(&reg.call_memory_patterns) {
-            continue;
-        }
-        if !profile_pattern_is_active(&reg.call_memory_patterns, &concrete) {
-            // This MFA is not covered by this session's call_memory patterns.
-            continue;
-        }
-        // Flush the previously-active MFA's allocated-word delta before advancing
-        // the cursor to this callee. OTP: `sitem.accumulator = accum - pbt->accumulator`.
-        call_memory_flush_cursor(reg, pid, now_words);
-        // Bump this callee's per-pid count.
-        let acc = reg
-            .call_memories
-            .entry(concrete.clone())
-            .or_default()
-            .entry(pid.clone())
-            .or_default();
-        acc.count = acc.count.saturating_add(1);
-        // Advance the cursor to this MFA at the current word count.
-        reg.call_memory_cursors.insert(
-            pid.clone(),
-            CallMemoryFrame {
-                mfa: concrete.clone(),
-                entered_words: now_words,
-            },
-        );
-    }
-}
-
-/// Record a return for `pid` under any session that has `call_memory` tracking:
-/// flush the currently-active MFA's allocated-word delta at cumulative count
-/// `now_words`, then RE-ARM the per-pid cursor onto the CALLER MFA (`caller`,
-/// the MFA now active at the restored return IP) if that MFA is itself
-/// call_memory-covered. This is OTP's `pbt->ci = prev_info` restore: heap the
-/// caller allocates between this return and its own next instrumented call is
-/// charged to the caller, not the callee. The `call_memory` analogue of
-/// [`restore_selected_call_time`], plus the caller-restore refinement OTP's
-/// `erts_call_trace_return` performs. Selected call-time returns additionally
-/// retain the previous instrumented function on the actual return mark.
-///
-/// `caller` is `None` when the return IP resolves to no enclosing function (the
-/// top frame / a sentinel), in which case the cursor is simply cleared.
-///
-/// OTP source: `erts/emulator/beam/beam_bp.c::erts_call_trace_return` (the
-/// `ERTS_BPF_MEM_TRACE_ACTIVE` arm, `beam_bp.c:1399-1410`).
-///
-/// # Panics
-///
-/// Panics if the current VM's `trace` `RwLock` is poisoned, i.e. a prior
-/// holder of the write lock panicked while holding it.
-pub fn call_memory_return(pid: &DreamPid, now_words: u64, caller: Option<(&str, &str, u32)>) {
-    if !any_call_memory_active() {
-        return;
-    }
-    let caller_key = caller.map(|(m, f, a)| MfaKey {
-        module: m.to_string(),
-        function: f.to_string(),
-        arity: a,
-    });
-
-    let vm = trace_vm();
-    let mut map = vm.trace.write().unwrap();
-    for reg in map.0.values_mut() {
-        if !reg.call_memory_cursors.contains_key(pid) {
-            continue;
-        }
-        // Flush the returning callee's delta.
-        call_memory_flush_cursor(reg, pid, now_words);
-        // Re-arm onto the caller MFA if it is covered by this session's
-        // call_memory patterns; otherwise clear the cursor.
-        match &caller_key {
-            Some(concrete) if profile_pattern_is_active(&reg.call_memory_patterns, concrete) => {
-                reg.call_memory_cursors.insert(
-                    pid.clone(),
-                    CallMemoryFrame {
-                        mfa: concrete.clone(),
-                        entered_words: now_words,
-                    },
-                );
-            }
-            _ => {
-                reg.call_memory_cursors.remove(pid);
-            }
-        }
-    }
-}
-
-/// The `call_memory` analogue of selected call-time admission and return: charge a
-/// COMPLETED call's allocated-word delta to `(module, function, arity)`.
-///
-/// Same three steps, denominated in the process's cumulative allocated-word
-/// counter instead of microseconds: flush the previously-active MFA as of
-/// `entered_words`, charge `now_words - entered_words` plus one count to the
-/// callee, and re-arm the cursor onto `caller` at `now_words`.
-///
-/// Words charged here are what DREAM's `alloc_words` counter observed across
-/// the body. A native body that builds its result outside the interpreter's
-/// data-construction opcodes contributes nothing, which is the same limitation
-/// the interpreter's other `call_memory` sites carry; the per-pid COUNT is
-/// exact either way, and that is the column `tprof` folds and filters on.
-///
-/// # Panics
-///
-/// Panics if the current VM's `trace` `RwLock` is poisoned, i.e. a prior
-/// holder of the write lock panicked while holding it.
-#[allow(clippy::too_many_arguments)]
-pub fn call_memory_charge_interval(
-    pid: &DreamPid,
-    process_trace_flags: u32,
-    module: &str,
-    function: &str,
-    arity: u32,
-    entered_words: u64,
-    now_words: u64,
-    caller: Option<(&str, &str, u32)>,
-) {
-    if !any_call_memory_active() {
-        return;
-    }
-    if process_trace_flags & dreamvm_trace::flags::TRACE_CALLS == 0 {
-        return;
-    }
-    let concrete = MfaKey {
-        module: module.to_string(),
-        function: function.to_string(),
-        arity,
-    };
-    let caller_key = caller.map(|(m, f, a)| MfaKey {
-        module: m.to_string(),
-        function: f.to_string(),
-        arity: a,
-    });
-    let allocated = now_words.saturating_sub(entered_words);
-    let vm = trace_vm();
-    let mut map = vm.trace.write().unwrap();
-    for reg in map.0.values_mut() {
-        if !profile_patterns_have_active(&reg.call_memory_patterns) {
-            continue;
-        }
-        if !profile_pattern_is_active(&reg.call_memory_patterns, &concrete) {
-            continue;
-        }
-        call_memory_flush_cursor(reg, pid, entered_words);
-        let acc = reg
-            .call_memories
-            .entry(concrete.clone())
-            .or_default()
-            .entry(pid.clone())
-            .or_default();
-        acc.count = acc.count.saturating_add(1);
-        acc.words = acc.words.saturating_add(allocated);
-        match &caller_key {
-            Some(back) if profile_pattern_is_active(&reg.call_memory_patterns, back) => {
-                reg.call_memory_cursors.insert(
-                    pid.clone(),
-                    CallMemoryFrame {
-                        mfa: back.clone(),
-                        entered_words: now_words,
-                    },
-                );
-            }
-            _ => {
-                reg.call_memory_cursors.remove(pid);
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// call_time -- per-MFA, per-pid call timing (:eprof substrate)
-// ---------------------------------------------------------------------------
-
 fn call_time_flush_cursor(reg: &mut TraceRegistry, pid: &DreamPid, now: u64) {
     if let Some(frame) = reg.call_time_cursors.get(pid) {
         let elapsed = now.saturating_sub(frame.entered_us);
@@ -6667,7 +6541,7 @@ mod selected_profile_tests {
             module.as_str(),
             function.as_str(),
             0,
-            core::num::NonZeroU64::new(1).expect("first invocation"),
+            (core::num::NonZeroU64::new(1).expect("first invocation"), 0),
         )
         .expect("first profile admission");
         assert_eq!(old.len(), 1);
@@ -6679,7 +6553,7 @@ mod selected_profile_tests {
             module.as_str(),
             function.as_str(),
             0,
-            core::num::NonZeroU64::new(2).expect("second invocation"),
+            (core::num::NonZeroU64::new(2).expect("second invocation"), 0),
         )
         .expect("restarted profile admission");
         assert_eq!(current.len(), 1);
@@ -6691,7 +6565,7 @@ mod selected_profile_tests {
                 .call_times[&key][&pid]
         };
         assert_eq!(before.count, 1);
-        restore_selected_call_time(&vm, &pid, &mut old);
+        restore_selected_call_profiles(&vm, &pid, &mut old, 0);
         assert!(old.is_empty());
         {
             let sessions = vm.trace.read().expect("stale-return snapshot");
@@ -6700,7 +6574,7 @@ mod selected_profile_tests {
             assert_eq!(registry.call_time_cursors[&pid].mfa, key);
             assert_eq!(registry.call_times[&key][&pid], before);
         }
-        restore_selected_call_time(&vm, &pid, &mut current);
+        restore_selected_call_profiles(&vm, &pid, &mut current, 0);
         assert!(current.is_empty());
         let sessions = vm.trace.read().expect("completed-return snapshot");
         let registry = sessions.get(SESSION_DEFAULT).expect("default session");
