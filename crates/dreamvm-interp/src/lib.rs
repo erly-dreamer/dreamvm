@@ -5878,6 +5878,13 @@ impl ResidentTraceRetirement {
 
 impl ResidentCodeMutationRetirement {
     /// Release exclusion and retire callback owners after leaving all guards.
+    ///
+    /// # Errors
+    ///
+    /// Returns the retained incident or the first panic payload from permission
+    /// release and owner cleanup. Later cleanup incidents are contained. A NIF
+    /// attempt with a rollback registry is finalized without resources before
+    /// its owners retire outside that registry guard.
     pub fn retire(self) -> std::thread::Result<()> {
         match self {
             Self::TraceAdmission(admission) => admission.retire(),
