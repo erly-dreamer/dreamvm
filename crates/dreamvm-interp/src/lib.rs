@@ -3744,6 +3744,7 @@ pub enum ResidentEtsOperation {
     FoldRight,
     MatchObject,
     Match,
+    Select,
     SelectDelete,
     RawFirst,
     RawLast,
@@ -19153,6 +19154,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 operation,
                 ResidentEtsOperation::MatchObject
                     | ResidentEtsOperation::Match
+                    | ResidentEtsOperation::Select
                     | ResidentEtsOperation::SelectDelete
                     | ResidentEtsOperation::RawNext
                     | ResidentEtsOperation::RawPrevious
@@ -21207,7 +21209,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         };
         if matches!(
             holder.operation,
-            ResidentEtsOperation::MatchObject | ResidentEtsOperation::Match
+            ResidentEtsOperation::MatchObject
+                | ResidentEtsOperation::Match
+                | ResidentEtsOperation::Select
         ) && holder.match_program.is_none()
         {
             return Err(ResidentEtsFailure::StaleRequest);
@@ -21372,12 +21376,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             holder.stage = old;
             return Err((ResidentEtsFailure::StaleRequest, source));
         };
-        holder.match_compile = Some(if holder.operation == ResidentEtsOperation::SelectDelete {
-            holder.select_delete_table = Some(Arc::clone(&table));
-            SelectedTraceMatchCompileWorkspace::new_ets_match_spec(source)
-        } else {
-            SelectedTraceMatchCompileWorkspace::new_ets_pattern(source)
-        });
+        holder.match_compile = Some(
+            if matches!(
+                holder.operation,
+                ResidentEtsOperation::Select | ResidentEtsOperation::SelectDelete
+            ) {
+                if holder.operation == ResidentEtsOperation::SelectDelete {
+                    holder.select_delete_table = Some(Arc::clone(&table));
+                }
+                SelectedTraceMatchCompileWorkspace::new_ets_match_spec(source)
+            } else {
+                SelectedTraceMatchCompileWorkspace::new_ets_pattern(source)
+            },
+        );
         holder.stage = ResidentEtsStage::MatchPatternCompile { table };
         Ok(())
     }
@@ -21631,11 +21642,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 };
                 return Ok(true);
             }
-            if self
-                .resident_ets
-                .as_ref()
-                .is_some_and(|holder| holder.operation == ResidentEtsOperation::MatchObject)
-            {
+            if self.resident_ets.as_ref().is_some_and(|holder| {
+                matches!(
+                    holder.operation,
+                    ResidentEtsOperation::MatchObject | ResidentEtsOperation::Select
+                )
+            }) {
                 let holder = self.resident_ets.as_mut().expect("validated holder");
                 let plan = Self::ets_lookup_plan(holder.match_results.len())?;
                 let results = core::mem::take(&mut holder.match_results);
@@ -21667,6 +21679,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 holder.operation,
                 ResidentEtsOperation::MatchObject
                     | ResidentEtsOperation::Match
+                    | ResidentEtsOperation::Select
                     | ResidentEtsOperation::SelectDelete
             )
         });
@@ -22388,6 +22401,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             holder.operation,
             ResidentEtsOperation::MatchObject
                 | ResidentEtsOperation::Match
+                | ResidentEtsOperation::Select
                 | ResidentEtsOperation::SelectDelete
         ) {
             return Err(ResidentEtsFailure::StaleRequest);
@@ -34162,7 +34176,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
             if ets.generation != *ets_generation
                 || ets.resume_ip != holder.resume_ip
-                || ets.operation != ResidentEtsOperation::SelectDelete
+                || !matches!(
+                    ets.operation,
+                    ResidentEtsOperation::Select | ResidentEtsOperation::SelectDelete
+                )
                 || !ets.owner.same_dispatch_owner(owner)
             {
                 return Err(SelectedCallTraceEmissionFailure::StaleRequest);
@@ -59175,6 +59192,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("foldr", 3) => (ResidentEtsOperation::FoldRight, "foldr"),
                 ("match_object", 2) => (ResidentEtsOperation::MatchObject, "match_object"),
                 ("match", 2) => (ResidentEtsOperation::Match, "match"),
+                ("select", 2) => (ResidentEtsOperation::Select, "select"),
                 ("internal_select_delete", 2) => {
                     (ResidentEtsOperation::SelectDelete, "internal_select_delete")
                 }
@@ -59453,6 +59471,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 | ResidentEtsOperation::Member
                                 | ResidentEtsOperation::MatchObject
                                 | ResidentEtsOperation::Match
+                                | ResidentEtsOperation::Select
                                 | ResidentEtsOperation::RawFirst
                                 | ResidentEtsOperation::RawLast
                                 | ResidentEtsOperation::RawNext
@@ -59618,6 +59637,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         operation,
                         ResidentEtsOperation::MatchObject
                             | ResidentEtsOperation::Match
+                            | ResidentEtsOperation::Select
                             | ResidentEtsOperation::SelectDelete
                     ) {
                         self.process
@@ -59854,7 +59874,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }));
                 }
                 Some(ResidentEtsStage::FoldCallback { .. }) => {
-                    if operation == ResidentEtsOperation::SelectDelete {
+                    if matches!(
+                        operation,
+                        ResidentEtsOperation::Select | ResidentEtsOperation::SelectDelete
+                    ) {
                         match self.advance_selected_ets_predicate() {
                             Ok(()) => continue,
                             Err(error) => return Some(Err(error)),

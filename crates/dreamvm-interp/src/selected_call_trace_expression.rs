@@ -256,6 +256,20 @@ impl Expression {
                 Ok(Some(value)) => {
                     if self.body {
                         if table_predicate {
+                            if workspace.returns_table_value() {
+                                return Ok(Progress::Body {
+                                    work_charged: charged + 1,
+                                    outcome: SelectedTraceBodyOutcome {
+                                        emit: true,
+                                        result_slot: Some(0),
+                                        return_trace: false,
+                                        exception_trace: false,
+                                        silent: None,
+                                        flag_actions: Vec::new().into_boxed_slice(),
+                                    },
+                                    result: Some(value),
+                                });
+                            }
                             // Table match programs return their final body value.
                             // Only the exact atom true requests select deletion.
                             return Ok(Progress::Body {

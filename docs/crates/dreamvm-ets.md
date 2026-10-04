@@ -35,6 +35,14 @@ removes only the helper-owned synthetic table when OTP's logger starts.
 
 ## Selected operations
 
+`select/2` shares the table match-specification compiler and bounded semantic
+evaluator with `internal_select_delete/2`. It uses the same frozen read-access
+cursor as object matching. Each successful clause retains its final body value,
+including `false`, before advancing the candidate; the existing complete-root
+result import builds the output list. Predicate deletion alone interprets the
+exact atom `true` as a request to remove an object. Both consumers retain the
+original table snapshot, program, and candidate across capacity retries.
+
 `match/2` shares the standalone pattern compiler, bounded matcher, read-access
 checks, and frozen table cursor with `match_object/2`. It returns successful
 bindings in numeric variable order, omits unused variable slots, and emits an
@@ -52,8 +60,8 @@ backing, and closure environments. Nested result lists use the bounded postfix
 builder and the existing complete result import transaction.
 
 The selected `ResidentEtsOperation` path handles table creation, lookup,
-mutation, information, key navigation, folds, `match/2`, `match_object`, and
-`internal_select_delete`.
+mutation, information, key navigation, folds, `match/2`, `match_object`,
+`select/2`, and `internal_select_delete`.
 Public `first/1`, `last/1`, `next/2`, and `prev/2` share the retained raw-key
 cursor and destination-owned key import. Ordered navigation uses arithmetic
 term order, accepts absent anchors, and reverses the immutable cursor for

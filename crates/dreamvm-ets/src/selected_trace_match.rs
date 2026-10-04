@@ -3258,6 +3258,7 @@ struct PendingSemantic {
 /// Resumable selected trace evaluator over one immutable program.
 #[doc(hidden)]
 pub struct SelectedTraceMatchEvaluationWorkspace {
+    table_result: bool,
     program: Arc<SelectedTraceMatchProgram>,
     identity: u64,
     next_request: u64,
@@ -3315,6 +3316,7 @@ impl SelectedTraceMatchEvaluationWorkspace {
     pub fn new(program: Arc<SelectedTraceMatchProgram>) -> Self {
         let identity = NEXT_SELECTED_TRACE_EVALUATION_ID.fetch_add(1, Ordering::Relaxed);
         Self {
+            table_result: false,
             program,
             identity,
             next_request: 0,
@@ -3336,6 +3338,20 @@ impl SelectedTraceMatchEvaluationWorkspace {
     #[must_use]
     pub fn is_ets_match_spec(&self) -> bool {
         self.program.is_ets_match_spec()
+    }
+
+    /// Evaluate a table match specification while retaining its final value.
+    #[must_use]
+    pub fn new_ets_select(program: Arc<SelectedTraceMatchProgram>) -> Self {
+        let mut workspace = Self::new(program);
+        workspace.table_result = true;
+        workspace
+    }
+
+    /// Whether the table consumer requests values rather than true predicates.
+    #[must_use]
+    pub const fn returns_table_value(&self) -> bool {
+        self.table_result
     }
 
     fn capacity(&self) -> SelectedTraceMatchEvaluationCapacity {
