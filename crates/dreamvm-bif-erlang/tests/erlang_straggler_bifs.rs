@@ -140,7 +140,8 @@ fn call(function: &str, arity: u32, args: &[Term]) -> Result<Term, ExceptionSpec
 fn unique_sequence(args: &[Term], count: usize) -> Vec<Term> {
     HARNESS.with(|harness| {
         let result = harness.borrow_mut().call(
-            "fun_call_test", "apply_sequence",
+            "fun_call_test",
+            "apply_sequence",
             &[
                 Term::Export(erly_etf::Export {
                     module: "erlang".parse().unwrap(),
@@ -434,7 +435,9 @@ fn unique_integer_0_returns_distinct_integers() {
 
 fn unique_integer_0_returns_distinct_integers_on_stack() {
     let values = unique_sequence(&[], 2);
-    let [a, b] = values.as_slice() else { panic!("two integer results") };
+    let [a, b] = values.as_slice() else {
+        panic!("two integer results")
+    };
     assert!(matches!(
         a,
         Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_)

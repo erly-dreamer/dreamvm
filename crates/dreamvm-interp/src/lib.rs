@@ -5810,8 +5810,10 @@ pub struct ResidentTraceRetirement {
     incident: Option<Box<dyn std::any::Any + Send>>,
     notification: Option<ResidentInitNotificationRetirement>,
     permission: Option<dreamvm_code_server::CodePermission>,
-    attempt: Option<(dreamvm_code_server::ModuleNifLoadAttempt,
-        Option<Arc<Mutex<dreamvm_code_server::CodeServer>>>)>,
+    attempt: Option<(
+        dreamvm_code_server::ModuleNifLoadAttempt,
+        Option<Arc<Mutex<dreamvm_code_server::CodeServer>>>,
+    )>,
 }
 
 impl ResidentTraceRetirement {
@@ -5844,11 +5846,17 @@ impl ResidentTraceRetirement {
                 self.incident = Some(incident);
             }
             ResidentCodeMutationRetirement::InitNotification(notification) => {
-                assert!(self.notification.is_none(), "one call retires one notification owner");
+                assert!(
+                    self.notification.is_none(),
+                    "one call retires one notification owner"
+                );
                 self.notification = Some(notification);
             }
             ResidentCodeMutationRetirement::Permission(permission) => {
-                assert!(self.permission.is_none(), "one slice retires one mutation permission");
+                assert!(
+                    self.permission.is_none(),
+                    "one slice retires one mutation permission"
+                );
                 self.permission = Some(permission);
             }
             ResidentCodeMutationRetirement::Attempt { attempt, rollback } => {
@@ -5870,7 +5878,9 @@ impl ResidentTraceRetirement {
                     self.absorb(ResidentCodeMutationRetirement::Incident(incident));
                 }
                 if let Some(notification) = other.notification {
-                    self.absorb(ResidentCodeMutationRetirement::InitNotification(notification));
+                    self.absorb(ResidentCodeMutationRetirement::InitNotification(
+                        notification,
+                    ));
                 }
                 if let Some(permission) = other.permission {
                     self.absorb(ResidentCodeMutationRetirement::Permission(permission));
@@ -5893,11 +5903,18 @@ impl ResidentTraceRetirement {
             .chain(std::iter::once_with(|| {
                 self.source.map_or(Ok(()), |source| source.retire())
             }))
-            .chain(std::iter::once_with(|| self.notification.map_or(Ok(()), |owner| owner.retire())))
-            .chain(std::iter::once_with(|| self.permission.map_or(Ok(()), |permission| permission.release())))
-            .chain(std::iter::once_with(|| self.attempt.map_or(Ok(()), |(attempt, rollback)| {
-                ResidentCodeMutationRetirement::Attempt { attempt, rollback }.retire()
-            })))
+            .chain(std::iter::once_with(|| {
+                self.notification.map_or(Ok(()), |owner| owner.retire())
+            }))
+            .chain(std::iter::once_with(|| {
+                self.permission
+                    .map_or(Ok(()), |permission| permission.release())
+            }))
+            .chain(std::iter::once_with(|| {
+                self.attempt.map_or(Ok(()), |(attempt, rollback)| {
+                    ResidentCodeMutationRetirement::Attempt { attempt, rollback }.retire()
+                })
+            }))
         {
             if let Err(incident) = result {
                 if first.is_none() {
@@ -6209,7 +6226,10 @@ impl ResidentInitNotificationRetirement {
         let source = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.source)));
         let detach = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.detach)));
         match (source, detach) {
-            (Err(first), Err(later)) => { contain_inline_owned_drop(later); Err(first) }
+            (Err(first), Err(later)) => {
+                contain_inline_owned_drop(later);
+                Err(first)
+            }
             (Err(first), Ok(())) | (Ok(()), Err(first)) => Err(first),
             (Ok(()), Ok(())) => Ok(()),
         }
@@ -14052,9 +14072,14 @@ impl Drop for InitStartedGate {
 fn retire_init_notification_targets(targets: Vec<OwnedTerm>) -> std::thread::Result<()> {
     let mut first = None;
     for target in targets {
-        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(target))) {
-            if first.is_none() { first = Some(incident); }
-            else { contain_inline_owned_drop(incident); }
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(target)))
+        {
+            if first.is_none() {
+                first = Some(incident);
+            } else {
+                contain_inline_owned_drop(incident);
+            }
         }
     }
     first.map_or(Ok(()), Err)
@@ -36879,13 +36904,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     fn withdraw_resident_init_notification(&mut self) {
-        if let Some(mut owner) = self.resident_stateless_bif.as_mut()
+        if let Some(mut owner) = self
+            .resident_stateless_bif
+            .as_mut()
             .and_then(|holder| holder.init_notification.take())
         {
             self.retain_resident_code_mutation_retirement(
-                ResidentCodeMutationRetirement::InitNotification(ResidentInitNotificationRetirement {
-                    source: owner.source.take(), detach: owner.detach.take(),
-                }),
+                ResidentCodeMutationRetirement::InitNotification(
+                    ResidentInitNotificationRetirement {
+                        source: owner.source.take(),
+                        detach: owner.detach.take(),
+                    },
+                ),
             );
         }
     }
@@ -52800,7 +52830,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if !matches!(name.as_str(), "which" | "where_is_file") {
             return None;
         }
-        self.try_intercept_code("code", name.as_str(), arity, arity, DispatchSite::CallExtOnly)
+        self.try_intercept_code(
+            "code",
+            name.as_str(),
+            arity,
+            arity,
+            DispatchSite::CallExtOnly,
+        )
     }
 
     // The pinned breakpoint wrapper calls its runtime-only notify primitive
@@ -53746,12 +53782,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         ResidentStatelessBifSite::CallExt
                     };
                     let owner = self.cur_module.owner().dispatch_borrow();
-                    return Some(self.process.prepare_selected_compatibility_build(
-                        site,
-                        is_tail,
-                        owner,
-                        ResidentCompatibilityBuildAnswer::Atom(erly_symbols::Atom::known("false")),
-                    ).and_then(|()| self.finish_resident_stateless_bif_replay()));
+                    return Some(
+                        self.process
+                            .prepare_selected_compatibility_build(
+                                site,
+                                is_tail,
+                                owner,
+                                ResidentCompatibilityBuildAnswer::Atom(erly_symbols::Atom::known(
+                                    "false",
+                                )),
+                            )
+                            .and_then(|()| self.finish_resident_stateless_bif_replay()),
+                    );
                 } else {
                     None
                 }
@@ -59354,14 +59396,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             // locator. Inspect only that exact sentinel here;
                             // parsing the general item still waits until after
                             // a live table has been resolved.
-                            let binary = arity == 2 && matches!(
-                                with_selected_resident_term(
-                                    terms,
-                                    self.process.x_regs[1],
-                                    |item| item.as_atom().map_err(|_| ())
-                                ),
-                                Ok(Some(item)) if item.as_str() == "binary"
-                            );
+                            let binary = arity == 2
+                                && matches!(
+                                    with_selected_resident_term(
+                                        terms,
+                                        self.process.x_regs[1],
+                                        |item| item.as_atom().map_err(|_| ())
+                                    ),
+                                    Ok(Some(item)) if item.as_str() == "binary"
+                                );
                             if binary {
                                 self.process
                                     .resident_ets
@@ -59456,9 +59499,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         if arity == 1 {
                             let value = match table.snapshot_info_all() {
                                 Ok(value) => value,
-                                Err(_) => return Some(Err(InterpError::EtsSettlementFailed(
-                                    ResidentEtsFailure::Allocation,
-                                ))),
+                                Err(_) => {
+                                    return Some(Err(InterpError::EtsSettlementFailed(
+                                        ResidentEtsFailure::Allocation,
+                                    )));
+                                }
                             };
                             if let Err(failure) = self.process.install_ets_info_value(value) {
                                 return Some(Err(InterpError::EtsSettlementFailed(failure)));
@@ -72594,7 +72639,9 @@ mod tests {
             ),
             "the hidden on-load completion intercept must pass the pre-filter"
         );
-        assert!(Dispatcher::<'_, '_, LatencyPolicy>::module_may_intercept("code_server"));
+        assert!(Dispatcher::<'_, '_, LatencyPolicy>::module_may_intercept(
+            "code_server"
+        ));
         for module in ["gen_tcp", "gen_udp", "gen_sctp"] {
             assert!(Dispatcher::<'_, '_, LatencyPolicy>::module_may_intercept(
                 module

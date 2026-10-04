@@ -26352,9 +26352,9 @@ impl RegionSetOwner {
             {
                 let mut admission = self.root_admission_view();
                 for (index, word) in local_roots.iter().copied().enumerate() {
-                    admission
-                        .admit(&identity, word)
-                        .map_err(|rejection| RegionSetTermBuildRejection::Root { index, rejection })?;
+                    admission.admit(&identity, word).map_err(|rejection| {
+                        RegionSetTermBuildRejection::Root { index, rejection }
+                    })?;
                 }
             }
             if plan.active_writable_alias.is_some() {

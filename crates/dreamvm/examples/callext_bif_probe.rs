@@ -38,7 +38,11 @@ fn main() -> ExitCode {
             Term::Integer(n)
         } else {
             Term::BigInt(erly_etf::BigInt {
-                sign: if n < 0 { erly_etf::Sign::Negative } else { erly_etf::Sign::Positive },
+                sign: if n < 0 {
+                    erly_etf::Sign::Negative
+                } else {
+                    erly_etf::Sign::Positive
+                },
                 digits: n.unsigned_abs().to_le_bytes().to_vec(),
             })
         },

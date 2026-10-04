@@ -1346,7 +1346,9 @@ impl ResidentEtsTable {
     ///
     /// # Panics
     /// Panics if an ordinary scalar metadata field has no scalar value.
-    pub fn snapshot_info_all(&self) -> Result<ResidentEtsInfoValue, std::collections::TryReserveError> {
+    pub fn snapshot_info_all(
+        &self,
+    ) -> Result<ResidentEtsInfoValue, std::collections::TryReserveError> {
         use ResidentEtsInfoItem as Item;
         // erl_db.c::ets_info_1 prepends these fields to its result list.
         const ITEMS: [(&str, Item); 15] = [

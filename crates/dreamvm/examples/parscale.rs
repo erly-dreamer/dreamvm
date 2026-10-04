@@ -131,7 +131,11 @@ fn run_scaling(n: usize, m: usize, k: i64) -> u128 {
             Term::Integer(value)
         } else {
             Term::BigInt(erly_etf::BigInt {
-                sign: if k < 0 { erly_etf::Sign::Negative } else { erly_etf::Sign::Positive },
+                sign: if k < 0 {
+                    erly_etf::Sign::Negative
+                } else {
+                    erly_etf::Sign::Positive
+                },
                 digits: k.unsigned_abs().to_le_bytes().to_vec(),
             })
         };
