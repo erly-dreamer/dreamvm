@@ -589,6 +589,10 @@ to that invocation and is re-read after any return. Each step borrows the
 current role identities and schedules;
 every return drops the reader before root admission or owner movement. The
 workspace retains rooted operation state and never retains a reader.
+External semantic words lend one checked cold descriptor locus through
+reference qualification and payload projection. Envelope, marker, VM, private
+kind, generation, and payload checks remain intact; the locus is never stored
+in operation state.
 
 Exact and equivalent equality skip recursive comparison of an identical
 qualified resident object, including shared descendants. Both projections

@@ -21753,6 +21753,15 @@ impl<'owner> LiveB5Source<'owner> {
         reference: ExternalReference,
         location: RelocationWordLocation,
     ) -> Result<(), B5RelocationRejection> {
+        self.with_validated_external(reference, location, |_, _, _| ())
+    }
+
+    fn with_validated_external<R>(
+        &self,
+        reference: ExternalReference,
+        location: RelocationWordLocation,
+        consume: impl FnOnce(ColdDescriptorSlot, DescriptorRecordPlan, NonNull<u8>) -> R,
+    ) -> Result<R, B5RelocationRejection> {
         let index = usize::try_from(reference.owner_slot() - 1)
             .map_err(|_| B5RelocationRejection::ExternalSlotOutOfBounds { location })?;
         if index >= self.descriptor.cold_len {
@@ -21767,7 +21776,7 @@ impl<'owner> LiveB5Source<'owner> {
         if reference.kind() != ExternalKind::Boxed {
             return Err(B5RelocationRejection::ExternalShapeMismatch { location });
         }
-        let (_, plan, record) = self.record_pointer(index)?;
+        let (slot, plan, record) = self.record_pointer(index)?;
         match plan.kind {
             DescriptorRecordKind::ResidentBigInt => {
                 // SAFETY: the trusted slot kind and exact record plan select
@@ -21844,7 +21853,7 @@ impl<'owner> LiveB5Source<'owner> {
                 unsafe { &*record.cast::<ResidentNativeRecordDescriptor>().as_ptr() }.validate()?;
             }
         }
-        Ok(())
+        Ok(consume(slot, plan, record))
     }
 
     fn validate_binary_window(
@@ -42715,6 +42724,18 @@ impl RegionSetOwner {
         }
         let (slot, observed_kind, record) =
             self.descriptor_locus_for_projection(reference.one_based_slot, source)?;
+        self.project_descriptor_at_checked_locus(reference, slot, observed_kind, record)
+    }
+
+    // Only private checked-locus producers invoke this projection. No locus
+    // is retained beyond its immutable owner/source borrow.
+    fn project_descriptor_at_checked_locus(
+        &self,
+        reference: DescriptorReference,
+        slot: ColdDescriptorSlot,
+        observed_kind: DescriptorRecordKind,
+        record: NonNull<u8>,
+    ) -> Result<ResidentDescriptorView<'_>, B5ProjectionRejection> {
         if slot.generation != reference.generation {
             return Err(B5ProjectionRejection::SlotGenerationMismatch {
                 expected: reference.generation,
@@ -43725,6 +43746,51 @@ impl LiveRegionSemanticSource<'_> {
         }
     }
 
+    fn qualified_descriptor_view(
+        &self,
+        reference: super::super::ExternalReference,
+    ) -> Result<
+        (
+            DescriptorReference,
+            Result<ResidentDescriptorView<'_>, B5ProjectionRejection>,
+        ),
+        PersistentMapRejection,
+    > {
+        let (base, _) = self
+            .owner
+            .live_base_and_layout()
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+        if self.source.base != base {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        self.source
+            .with_validated_external(
+                reference,
+                RelocationWordLocation::Root(0),
+                |slot, plan, record| {
+                    let (owner_generation, scope_epoch) = self
+                        .owner
+                        .owner_identity()
+                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                    let qualified = DescriptorReference {
+                        one_based_slot: NonZeroU32::new(reference.owner_slot())
+                            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
+                        owner_generation,
+                        scope_epoch,
+                        generation: slot.generation,
+                        kind: plan.kind,
+                    };
+                    Ok((
+                        qualified,
+                        self.owner.project_descriptor_at_checked_locus(
+                            qualified, slot, plan.kind, record,
+                        ),
+                    ))
+                },
+            )
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+    }
+
     fn qualified_descriptor(
         owner: &RegionSetOwner,
         source: &LiveB5Source<'_>,
@@ -43821,11 +43887,8 @@ impl LiveRegionSemanticSource<'_> {
                 }
             }
             DecodedExecutionWord::External(reference) => {
-                let qualified = Self::qualified_descriptor(self.owner, &self.source, reference)?;
-                match self
-                    .owner
-                    .project_descriptor_in_source(qualified, Some(&self.source))
-                {
+                let (qualified, projected) = self.qualified_descriptor_view(reference)?;
+                match projected {
                     Ok(ResidentDescriptorView::BigInt(value)) => Ok(SemanticValue::Scalar(
                         SemanticScalar::BigInt(CanonicalBigInt::from_borrowed(
                             value.sign == ResidentBigIntSign::Negative,
@@ -44487,14 +44550,14 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
 
     fn from_open_source(
         owner: &'source RegionSetOwner,
-        source: &'source LiveB5Source<'source>,
-        wire_identity: &(erly_symbols::Atom, u32),
+        opened: (&'source LiveB5Source<'source>, &(erly_symbols::Atom, u32)),
         roots: PreparedMapUpdateResidentRootSet<'source>,
         root_role: usize,
         identities: &'source HashMap<LiveSemanticObject, usize>,
         hybrid_schedules: &'source [PreparedMapUpdateHybridSchedule],
         hybrid_schedule_indices: &'source HashMap<usize, usize>,
     ) -> Result<Self, PersistentMapRejection> {
+        let (source, wire_identity) = opened;
         let word = roots
             .word(root_role)
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
@@ -46379,10 +46442,12 @@ impl RegionSetOwner {
                         }
                         RootedLiveRegionSemanticSource::from_open_source(
                             self,
-                            source,
-                            wire_identity
-                                .as_ref()
-                                .expect("the lexical wire identity is initialized"),
+                            (
+                                source,
+                                wire_identity
+                                    .as_ref()
+                                    .expect("the lexical wire identity is initialized"),
+                            ),
                             roots,
                             role,
                             identities,
