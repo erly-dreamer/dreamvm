@@ -191,17 +191,52 @@ impl PendingNativeBuildRetirement {
                     };
                     retain(result);
                 }
+                // Keep invariant-panic cleanup of one owned role independent
+                // from the remaining cohort's retirement.
+                match destination {
+                    PendingResidentSendDestination::LocalPid {
+                        route,
+                        priority,
+                        roots,
+                    } => {
+                        for owner in roots {
+                            retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || drop(owner),
+                            )));
+                        }
+                        retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                            || drop((route, priority)),
+                        )));
+                    }
+                    PendingResidentSendDestination::LocalAlias {
+                        alias,
+                        route,
+                        priority,
+                        roots,
+                    } => {
+                        for owner in roots {
+                            retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || drop(owner),
+                            )));
+                        }
+                        retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                            || drop((alias, route, priority)),
+                        )));
+                    }
+                    destination => retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        || drop(destination),
+                    ))),
+                }
+                for route in routes {
+                    retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        || drop(route),
+                    )));
+                }
                 retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                    || {
-                        drop((
-                            destination,
-                            trace_target,
-                            seq_trace_receiver,
-                            operation,
-                            routes,
-                            completion,
-                        ))
-                    },
+                    || drop(completion),
+                )));
+                retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || drop((trace_target, seq_trace_receiver, operation)),
                 )));
             }
             PendingNativeBuildPurpose::Eval {

@@ -3156,3 +3156,138 @@ fn fiber_absolute_deadline_timers_fire() {
         drive_until_exit(&mut sched, &fiber, 20_000).expect("fiber receives both absolute timers");
     assert!(matches!(reason, SchedulerExitReason::Normal));
 }
+
+/// Foreign owned graphs remain invalid even though foreign local PID scalars
+/// can be encoded as external identities. A permanent graph refusal must close
+/// the fiber and retire the original source instead of replaying its build.
+#[test]
+fn fiber_foreign_owned_resource_build_terminates_without_replay() {
+    use std::any::Any;
+    use std::convert::Infallible;
+    use std::sync::atomic::AtomicUsize;
+
+    struct RetirementProbe(Arc<AtomicUsize>);
+    impl dreamvm_term::ErasedResource for RetirementProbe {
+        fn is_closed(&self) -> bool {
+            false
+        }
+        fn force_close(&self) {}
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+    impl Drop for RetirementProbe {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct ForeignGraph {
+        owner: dreamvm_term::OwnedTerm,
+        encodes: Arc<AtomicUsize>,
+    }
+    impl Encode for ForeignGraph {
+        fn selected_owned_role_count(&self) -> usize {
+            1
+        }
+        fn encode_selected<'build>(
+            &self,
+            context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
+        {
+            self.encodes.fetch_add(1, Ordering::SeqCst);
+            context.owned_role(self.owner.clone())
+        }
+    }
+
+    std::thread::Builder::new()
+        .name("foreign-fiber-build".to_owned())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let encodes = Arc::new(AtomicUsize::new(0));
+            let resumed = Arc::new(AtomicBool::new(false));
+            let mut foreign = Scheduler::new(AtomTable::default(), BifTable::new());
+            let resource = dreamvm_term::ResourceRef::from_erased(
+                Arc::new(RetirementProbe(Arc::clone(&drops))),
+                "fiber_effects::RetirementProbe",
+            );
+            let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+                assert!(roots.is_empty());
+                let resource = builder.resource(resource)?;
+                builder.select_result(resource)
+            })
+            .expect("prepare the foreign resource graph");
+            let (owner, incident) = foreign
+                .test_with_resident_ops(|residents| {
+                    residents.with_term_domain_lease(|lease| {
+                        dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                            lease,
+                            plan,
+                            |_| -> Result<dreamvm_term::AtomIndex, Infallible> { unreachable!() },
+                        )
+                    })
+                })
+                .expect("publish the resource in its genuine foreign VM");
+            assert!(!incident);
+            let (mut scheduler, _) = build_fiber_sched();
+            let source = ForeignGraph {
+                owner,
+                encodes: Arc::clone(&encodes),
+            };
+            let body_resumed = Arc::clone(&resumed);
+            let fiber = spawn_fiber(
+                &mut scheduler,
+                FiberFuture::from_body(build("foreign-owned-build"), move |fiber| {
+                    let own = fiber.self_pid();
+                    let _ = fiber.send(own, source);
+                    body_resumed.store(true, Ordering::SeqCst);
+                    normal_completion()
+                })
+                .expect("construct the genuine fiber"),
+            );
+            let mut terminal_seen = false;
+            for _ in 0..64 {
+                match scheduler.run_one() {
+                    RunResult::Exception(
+                        pid,
+                        dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                    ) if pid == fiber => {
+                        assert_eq!(exception.class(), dreamvm_error::Class::Exit);
+                        assert!(
+                            exception
+                                .reason()
+                                .as_portable_atom()
+                                .is_some_and(|atom| atom.as_str() == "system_limit")
+                        );
+                        terminal_seen = true;
+                        break;
+                    }
+                    RunResult::Drained
+                    | RunResult::ResidentActionWait(_)
+                    | RunResult::ProfileDeliveryWait => scheduler.park_for_io_public(1),
+                    RunResult::ProcessCapacityWait(wait) => {
+                        scheduler.park_for_process_capacity(wait)
+                    }
+                    RunResult::Exception(pid, error) => {
+                        panic!("unexpected owner fault {pid:?}: {error:?}")
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                terminal_seen,
+                "permanent source refusal must terminate within the owner-slot bound"
+            );
+            assert!(!scheduler.is_alive(&fiber));
+            assert!(scheduler.test_with_resident(&fiber, |_| ()).is_none());
+            assert_eq!(encodes.load(Ordering::SeqCst), 1);
+            assert!(!resumed.load(Ordering::SeqCst));
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            drop(foreign);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        })
+        .expect("spawn the canonical BEAM stack")
+        .join()
+        .expect("foreign source refusal remains process-local");
+}
