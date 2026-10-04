@@ -745,7 +745,7 @@ impl<'y> Fiber<'y> {
         &self,
         value: T,
     ) -> Result<SelectedEncodeRecipe, ProcessEffectError> {
-        SelectedEncodeRecipe::try_from_owned(value).map_err(|failure| {
+        SelectedEncodeRecipe::try_from_owned_in(value, self.identity_domain()).map_err(|failure| {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(failure)));
             ProcessEffectError::EncodingUnavailable
         })
