@@ -367,25 +367,31 @@ fn sibling_schedulers_share_the_flight_and_wake_both_callers() {
     let mut threads = Vec::new();
     for (mut scheduler, target) in schedulers.into_iter().zip([first, second]) {
         let barrier = Arc::clone(&barrier);
-        threads.push(std::thread::spawn(move || {
-            barrier.wait();
-            for _ in 0..10_000 {
-                match scheduler.run_one() {
-                    RunResult::Exited(pid, _, value) if pid == target => {
-                        return owned_to_etf(value).expect("portable sibling result")
-                            == EtfTerm::SmallInteger(42);
+        threads.push(
+            std::thread::Builder::new()
+                .name("sibling-on-load".into())
+                .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+                .spawn(move || {
+                    barrier.wait();
+                    for _ in 0..10_000 {
+                        match scheduler.run_one() {
+                            RunResult::Exited(pid, _, value) if pid == target => {
+                                return owned_to_etf(value).expect("portable sibling result")
+                                    == EtfTerm::SmallInteger(42);
+                            }
+                            RunResult::Exception(pid, error) if pid == target => {
+                                panic!("autoload caller raised: {error:?}")
+                            }
+                            RunResult::Drained => {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                            _ => {}
+                        }
                     }
-                    RunResult::Exception(pid, error) if pid == target => {
-                        panic!("autoload caller raised: {error:?}")
-                    }
-                    RunResult::Drained => {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                    _ => {}
-                }
-            }
-            panic!("sibling autoload caller did not finish")
-        }));
+                    panic!("sibling autoload caller did not finish")
+                })
+                .expect("spawn sibling BEAM scheduler"),
+        );
     }
     let results = threads
         .into_iter()
