@@ -2,7 +2,7 @@
 
 DREAM can apply an Erlang module/function pair or closure from native runtime
 code and resume with its result. This is an internal runtime mechanism for
-features such as custom EPMD modules and Erlang tracer modules.
+features such as custom EPMD modules.
 It is not the application-facing Rust process API.
 
 The callback always runs as an ordinary scheduled BEAM process. Native work
@@ -147,10 +147,10 @@ a custom module without wiring the handle returns
 
 ### Erlang tracer modules
 
-Trace emission already runs on the scheduler. It uses the shared transient
-apply trampoline directly: `enabled/3` decides whether to call `trace/5`, drop
-the event, or remove the tracer. The return from `trace/5` is ignored, matching
-OTP.
+Tracer modules use registered NIF callbacks through the canonical
+process-independent callback adapter. Ordinary bytecode `enabled/3` and
+`trace/5` exports do not satisfy OTP's tracer contract and are rejected.
+This path does not use the native-callback-into-BEAM handle.
 
 The selected runtime executes OTP's `ssl.beam` over its inet, socket, and
 crypto primitives. TLS callback execution belongs to OTP's SSL processes; it
@@ -169,7 +169,10 @@ and real scheduler execution:
   selected unresolved-target parity still awaits its separate target-lifecycle
   cut.
 - `custom_epmd_module_dispatch` covers `register_node/3` and `port_please/2`.
-- `erl_tracer_module` covers the tracer callback sequence.
+- `erl_tracer_module` differentially verifies that ordinary bytecode tracer
+  callbacks are rejected without invocation. Accepted tracer NIF callbacks
+  have stock-BEAM evidence in the Rustler oracle and its
+  `selected_custom_tracer` fixture.
 
 Run the relevant focused tests while changing a consumer, then run
 `just gate`. Changes to result routing or scheduler ownership require the full

@@ -14,6 +14,8 @@
 -export([open_ip_tracer/1, ip_tracer_owner/0, send_via_ip_tracer/3]).
 -export([run_chain/1, chain_f/1, chain_g/1, chain_h/1]).
 
+-export([reject_bytecode_tracer/0, enabled/3, trace/5]).
+
 %% Used for return_to and call tracing.
 add(A, B) -> A + B.
 
@@ -134,3 +136,22 @@ builtin_module_trace(Target, Tracer) ->
                    end,
     badarg = Unregistered,
     builtin_module_ok.
+
+%% Ordinary bytecode callbacks do not satisfy OTP's tracer NIF contract.
+
+reject_bytecode_tracer() ->
+    Result = try erlang:trace(self(), true, [send, {tracer, ?MODULE, self()}]) of
+        Accepted -> {accepted, Accepted}
+    catch error:badarg -> badarg
+    end,
+    Marker = receive {bytecode_tracer_callback, _} -> callback_ran
+             after 0 -> no_callback end,
+    {Result, Marker}.
+
+enabled(Tag, Collector, _) ->
+    Collector ! {bytecode_tracer_callback, Tag},
+    trace.
+
+trace(Tag, Collector, _, _, _) ->
+    Collector ! {bytecode_tracer_callback, Tag},
+    ok.
