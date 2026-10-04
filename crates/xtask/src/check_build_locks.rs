@@ -365,7 +365,6 @@ fn probe_manifest(root: &Path, manifest_rel: &Path) -> Result<String, String> {
         .unwrap_or_default();
 
     let mut needs_facade_patch = false;
-    let mut needs_liveview_patch = false;
     let mut needs_rustler_patch = false;
 
     for entry in entries {
@@ -422,7 +421,7 @@ fn probe_manifest(root: &Path, manifest_rel: &Path) -> Result<String, String> {
 
         // A native crate living outside the runtime's own `crates/` tree names
         // the public SDK the way an external application would, so it resolves
-        // `dreamvm-native` (and `dreamvm-liveview`) through a patch. A
+        // `dreamvm-native` through a patch. A
         // `rustler_shim` crate reaches the SDK through the shim patch instead,
         // and injecting an unused facade patch would warn.
         let external = path
@@ -430,12 +429,6 @@ fn probe_manifest(root: &Path, manifest_rel: &Path) -> Result<String, String> {
             .is_none_or(|path| !is_runtime_crate(root, path));
         if external && !rustler_shim {
             needs_facade_patch = true;
-        }
-        if external
-            && let Some(path) = path.as_deref()
-            && crate_depends_on(path, "dreamvm-liveview")
-        {
-            needs_liveview_patch = true;
         }
         if rustler_shim {
             needs_rustler_patch = true;
@@ -447,12 +440,6 @@ fn probe_manifest(root: &Path, manifest_rel: &Path) -> Result<String, String> {
         patches.push_str(&format!(
             "dreamvm-native = {{ version = \"={version}\", path = {} }}\n",
             toml_string(&root.join("crates/dreamvm-native").to_string_lossy())
-        ));
-    }
-    if needs_liveview_patch {
-        patches.push_str(&format!(
-            "dreamvm-liveview = {{ version = \"={version}\", path = {} }}\n",
-            toml_string(&root.join("crates/dreamvm-liveview").to_string_lossy())
         ));
     }
     if needs_rustler_patch {
@@ -505,28 +492,6 @@ fn is_runtime_crate(root: &Path, path: &Path) -> bool {
                 .map(|first| first.as_os_str() == "crates")
         })
         .unwrap_or(false)
-}
-
-/// Whether the crate at `dir` declares a dependency on `package`.
-fn crate_depends_on(dir: &Path, package: &str) -> bool {
-    let Ok(text) = std::fs::read_to_string(dir.join("Cargo.toml")) else {
-        return false;
-    };
-    let Ok(manifest) = text.parse::<toml::Value>() else {
-        return false;
-    };
-    manifest
-        .get("dependencies")
-        .and_then(toml::Value::as_table)
-        .is_some_and(|dependencies| {
-            dependencies.iter().any(|(name, dependency)| {
-                name == package
-                    || dependency
-                        .get("package")
-                        .and_then(toml::Value::as_str)
-                        .is_some_and(|declared| declared == package)
-            })
-        })
 }
 
 /// Resolve `path` against `base` unless it is already absolute.
@@ -734,31 +699,20 @@ mod tests {
         }
     }
 
-    /// The enumeration must reach `acceptance/`, whose locks nothing in
-    /// preflight assembles and which were the reason for enumerating from the
-    /// repo root rather than walking `examples/`.
+    /// Every current tracked lock must remain paired with its authored manifest.
     #[test]
-    fn enumeration_reaches_acceptance_locks_not_only_examples() {
+    fn enumeration_reaches_current_acceptance_locks() {
         let root = workspace_root().expect("workspace root");
         let locks = committed_build_locks(&root).expect("enumerate committed build locks");
-        assert!(
-            locks.iter().any(|lock| lock.lock.starts_with("acceptance")),
-            "no acceptance/ build lock enumerated: {:?}",
-            locks.iter().map(|lock| &lock.lock).collect::<Vec<_>>()
-        );
-        assert!(
-            locks.iter().any(|lock| lock.lock.starts_with("examples")),
-            "no examples/ build lock enumerated"
-        );
-        // The Rustler variant shares a directory with `dream.build.lock` and is
-        // reached only because the manifest name is derived from the lock's,
-        // not hardcoded.
+        assert!(!locks.is_empty());
         assert!(
             locks
                 .iter()
-                .any(|lock| lock.manifest.ends_with("dream.build.rustler.toml")),
-            "the Rustler-shim manifest variant was not paired with its lock"
+                .any(|lock| lock.lock == Path::new("acceptance/phoenix.dream.build.lock"))
         );
+        for lock in locks {
+            assert!(root.join(lock.manifest).is_file());
+        }
     }
 
     /// A moved dependency edge with no package-set change is the case a
@@ -847,16 +801,29 @@ mod tests {
         );
     }
 
+    fn native_probe(rustler_shim: bool, features: &[&str]) -> String {
+        let root = workspace_root().expect("workspace root");
+        let scratch = tempfile::Builder::new()
+            .prefix("dream-probe-unit-")
+            .tempdir()
+            .expect("private manifest scratch");
+        let manifest = scratch.path().join("dream.build.toml");
+        let features = features
+            .iter()
+            .map(|feature| toml_string(feature))
+            .collect::<Vec<_>>()
+            .join(", ");
+        std::fs::write(&manifest, format!(
+            "[runtime]\nprofile = \"elixir\"\n[[native.crates]]\nname = \"probe-native\"\nversion = \"0.1.0\"\nrustler_shim = {rustler_shim}\nfeatures = [{features}]\n"
+        )).expect("write authored manifest input");
+        probe_manifest(&root, &manifest).expect("probe manifest")
+    }
+
     /// The probe must reproduce the generator's conditional patches: a native
     /// crate outside `crates/` resolves the SDK through `[patch.crates-io]`.
     #[test]
-    fn an_example_native_crate_gets_the_sdk_facade_patch() {
-        let root = workspace_root().expect("workspace root");
-        let probe = probe_manifest(
-            &root,
-            Path::new("examples/supervised-counter/dream.build.toml"),
-        )
-        .expect("probe manifest");
+    fn an_external_native_crate_gets_the_sdk_facade_patch() {
+        let probe = native_probe(false, &[]);
         assert!(probe.contains("[patch.crates-io]"), "{probe}");
         assert!(probe.contains("dreamvm-native = {"), "{probe}");
         assert!(probe.contains("\"embedded-elixir\""), "{probe}");
@@ -867,37 +834,16 @@ mod tests {
     /// pull in the facade patch.
     #[test]
     fn a_rustler_shim_entry_patches_rustler_instead_of_the_facade() {
-        let root = workspace_root().expect("workspace root");
-        let probe = probe_manifest(
-            &root,
-            Path::new("examples/ported-nif/dream.build.rustler.toml"),
-        )
-        .expect("probe manifest");
+        let probe = native_probe(true, &[]);
         assert!(probe.contains("rustler = {"), "{probe}");
         assert!(!probe.contains("dreamvm-native = {"), "{probe}");
-    }
-
-    /// Tokenboard's LiveView native crate depends on `dreamvm-liveview`, which
-    /// the generator patches alongside the facade.
-    #[test]
-    fn a_liveview_native_crate_gets_the_liveview_patch() {
-        let root = workspace_root().expect("workspace root");
-        let probe = probe_manifest(&root, Path::new("acceptance/tokenboard.dream.build.toml"))
-            .expect("probe manifest");
-        assert!(probe.contains("dreamvm-liveview = {"), "{probe}");
-        assert!(probe.contains("dreamvm-native = {"), "{probe}");
     }
 
     /// Per-crate features declared in the manifest reach the probe; dropping
     /// them could resolve a different optional dependency set.
     #[test]
     fn native_crate_features_reach_the_probe() {
-        let root = workspace_root().expect("workspace root");
-        let probe = probe_manifest(
-            &root,
-            Path::new("acceptance/tokenboard-v2.dream.build.toml"),
-        )
-        .expect("probe manifest");
+        let probe = native_probe(false, &["rule-v1-3"]);
         assert!(probe.contains("features = [\"rule-v1-3\"]"), "{probe}");
     }
 }

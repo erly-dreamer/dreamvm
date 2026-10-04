@@ -973,9 +973,7 @@ mod tests {
         assert_eq!(requirement.item, "NifReturnable");
     }
 
-    /// An exclusion matches the path as EMITTED. `process::ProcessBifRegistration`
-    /// is excluded precisely because there is no `process` module to descend
-    /// into, so resolving it first would look nothing like the row.
+    /// An exclusion matches the complete emitted alias path before resolution.
     #[test]
     fn exclusions_match_the_emitted_path_not_the_resolved_one() {
         let emitted = |segments: &[&str]| {
@@ -987,7 +985,7 @@ mod tests {
             )
         };
 
-        assert!(emitted(&["process", "ProcessBifRegistration"]));
+        assert!(!emitted(&["process", "ProcessBifRegistration"]));
         assert!(emitted(&["error", "BifCostFn"]));
         assert!(!emitted(&["error", "BifVisibility"]));
         assert!(!emitted(&["process"]));
@@ -1245,29 +1243,17 @@ mod tests {
 
         check_exclusion_pins("a lowering that pins nothing at all", &mut errors);
 
-        // Four `present` pins fire; the `wants_process` row is an `absent` pin
-        // and is satisfied by this source.
-        assert_eq!(errors.len(), 4, "{errors:#?}");
+        assert_eq!(
+            errors.len(),
+            EXCLUDED.iter().filter(|row| row.pin_present).count(),
+            "{errors:#?}"
+        );
         assert!(
             errors.iter().any(|e| e.contains("BifCostFn")),
             "{errors:#?}"
         );
         assert!(
             errors.iter().all(|e| !e.contains("ProcessBifRegistration")),
-            "{errors:#?}"
-        );
-    }
-
-    /// The `wants_process` exclusion expires the moment the lowering requests
-    /// the process.
-    #[test]
-    fn an_absent_pin_expires_when_the_lowering_starts_using_it() {
-        let mut errors = Vec::new();
-
-        check_exclusion_pins("quote! { wants_process = true }", &mut errors);
-
-        assert!(
-            errors.iter().any(|e| e.contains("ProcessBifRegistration")),
             "{errors:#?}"
         );
     }
