@@ -327,8 +327,9 @@ fn inject_remote_pong(sched: &mut Scheduler, target: &DreamPid, reference: &Drea
         FiberFuture::from_body(build("remote-reply-input"), move |_| {
             TrapCompletion::Resume(dreamvm_error::resume::return_build(move |builder| {
                 let tag = builder.reference(reference)?;
+                let pong_tag = builder.atom(erly_symbols::Atom::known("pong"))?;
                 let seq = builder.small(i64::from(seq))?;
-                let pong = builder.tuple(&[seq])?;
+                let pong = builder.tuple(&[pong_tag, seq])?;
                 let reply = builder.tuple(&[tag, pong])?;
                 builder.select_result(reply)
             }))
@@ -355,12 +356,33 @@ fn inject_remote_pong(sched: &mut Scheduler, target: &DreamPid, reference: &Drea
 
 fn claim_remote_calls(
     sched: &mut Scheduler,
+    caller: &DreamPid,
     expected: usize,
 ) -> (Vec<PendingDistMonitor>, Vec<PendingOwnedDistSend>) {
     let mut monitors = Vec::new();
     let mut sends = Vec::new();
     for _ in 0..20_000 {
-        let _ = sched.run_one();
+        match sched.run_one() {
+            RunResult::Exited(pid, reason, value) if pid == *caller => panic!(
+                "remote caller exits before its monitor/send cohort: reason={reason:?}, value={:?}",
+                dreamvm_etf::owned_to_etf(value)
+            ),
+            RunResult::Exception(
+                pid,
+                dreamvm_interp::InterpError::OwnedUncaughtException(error),
+            ) if pid == *caller => {
+                let (class, flags, reason, stacktrace) = error.into_parts();
+                panic!(
+                    "remote caller raises before its monitor/send cohort: class={class:?}, flags={flags:?}, reason={:?}, stacktrace={:?}",
+                    dreamvm_etf::owned_to_etf(reason),
+                    dreamvm_etf::owned_to_etf(stacktrace)
+                );
+            }
+            RunResult::Exception(pid, error) if pid == *caller => {
+                panic!("remote caller fails before its monitor/send cohort: {error:?}");
+            }
+            _ => {}
+        }
         let mut outbox = sched.dist_outbox();
         monitors.extend(outbox.take_monitors());
         sends.extend(outbox.take_sends());
@@ -1771,7 +1793,7 @@ fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
         .expect("stack alloc"),
     );
 
-    let (mut monitors, mut sends) = claim_remote_calls(&mut sched, 1);
+    let (mut monitors, mut sends) = claim_remote_calls(&mut sched, &fiber_pid, 1);
     let monitor = monitors.pop().expect("the name-target monitor is queued");
     let send = sends.pop().expect("the registered-name request is queued");
     assert!(
@@ -1976,7 +1998,7 @@ fn fiber_remote_call_uses_distribution_monitor_and_send_queues() {
         .expect("stack alloc"),
     );
 
-    let (monitors, sends) = claim_remote_calls(&mut sched, 1);
+    let (monitors, sends) = claim_remote_calls(&mut sched, &fiber_pid, 1);
     assert_eq!(monitors.len(), 1, "one distributed monitor must be queued");
     assert_eq!(monitors[0].watcher, local_pid(&sched, &fiber_pid));
     assert_eq!(monitors[0].target, DistMonitorTarget::Pid(remote.clone()));
@@ -2076,7 +2098,7 @@ fn fiber_remote_call_timeout_after_flush_queues_demonitor_and_clears_monitor() {
         .expect("stack alloc"),
     );
 
-    let (mut monitors, sends) = claim_remote_calls(&mut sched, 1);
+    let (mut monitors, sends) = claim_remote_calls(&mut sched, &fiber_pid, 1);
     let monitor = monitors.pop().expect("remote monitor queued");
     assert_eq!(
         sends.len(),
@@ -2147,7 +2169,7 @@ fn fiber_remote_call_noconnection_down_clears_without_redundant_demonitor() {
         .expect("stack alloc"),
     );
 
-    let (mut monitors, _requests) = claim_remote_calls(&mut sched, 1);
+    let (mut monitors, _requests) = claim_remote_calls(&mut sched, &fiber_pid, 1);
     let monitor = monitors.pop().expect("remote monitor queued");
     sched
         .dist_inbox_sender()
@@ -2194,7 +2216,7 @@ fn fiber_remote_call_surfaces_remote_exit_reason() {
         .expect("stack alloc"),
     );
 
-    let (mut monitors, _requests) = claim_remote_calls(&mut sched, 1);
+    let (mut monitors, _requests) = claim_remote_calls(&mut sched, &fiber_pid, 1);
     let monitor = monitors.pop().expect("remote monitor queued");
     sched
         .dist_inbox_sender()
@@ -2269,7 +2291,7 @@ fn dropping_parked_remote_call_after_flush_queues_demonitor() {
         })
         .expect("stack alloc"),
     );
-    let (mut monitors, sends) = claim_remote_calls(&mut sched, 1);
+    let (mut monitors, sends) = claim_remote_calls(&mut sched, &fiber_pid, 1);
     let monitor = monitors.pop().expect("remote monitor queued");
     assert_eq!(sends.len(), 1);
 
@@ -2399,7 +2421,7 @@ fn dropping_flushed_remote_multi_call_queues_every_demonitor() {
         })
         .expect("stack alloc"),
     );
-    let (monitors, sends) = claim_remote_calls(&mut sched, 2);
+    let (monitors, sends) = claim_remote_calls(&mut sched, &client, 2);
     assert_eq!(monitors.len(), 2);
     assert_eq!(sends.len(), 2);
 
@@ -2726,7 +2748,7 @@ fn fiber_remote_multi_call_preserves_noconnection_as_server_down() {
         .expect("stack alloc"),
     );
 
-    let (mut monitors, _requests) = claim_remote_calls(&mut sched, 1);
+    let (mut monitors, _requests) = claim_remote_calls(&mut sched, &client, 1);
     let monitor = monitors.pop().expect("remote multi-call monitor queued");
     sched
         .dist_inbox_sender()
