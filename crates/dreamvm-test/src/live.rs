@@ -261,18 +261,25 @@ impl LiveVm {
         let startup = std::thread::Builder::new()
             .name("dreamvm-test-startup".to_owned())
             .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
-            .spawn(move || {
-                let _entered = caller_runtime.as_ref().map(|handle| handle.enter());
-                let mut inner = vm.into_inner();
-                if virtual_clock {
-                    inner.enable_test_capability("clock");
-                }
-                let scheduler = inner.build_persistent_scheduler().map_err(|error| match error {
-                    dreamvm::VmError::ModuleActivation(error) => error,
-                    _ => unreachable!("scheduler construction only rejects module activation"),
-                })?;
-                Ok(Self::start_scheduler(scheduler))
-            })
+            .spawn(
+                move || -> Result<Self, dreamvm_sched::PortableModuleBatchActivationError> {
+                    let _entered = caller_runtime.as_ref().map(|handle| handle.enter());
+                    let mut inner = vm.into_inner();
+                    if virtual_clock {
+                        inner.enable_test_capability("clock");
+                    }
+                    let scheduler =
+                        inner
+                            .build_persistent_scheduler()
+                            .map_err(|error| match error {
+                                dreamvm::VmError::ModuleActivation(error) => error,
+                                _ => unreachable!(
+                                    "scheduler construction only rejects module activation"
+                                ),
+                            })?;
+                    Ok(Self::start_scheduler(scheduler))
+                },
+            )
             .map_err(crate::TestVmError::StartupThread)?;
         match startup.join() {
             Ok(result) => result.map_err(|error| crate::TestVmError::Vm(error.into())),

@@ -208,8 +208,8 @@ pub const CLOCK_COMPANION_MODULE: &str = "Elixir.DreamVM.Test.Clock";
 /// differs from its oracle is an assertion failure and panics.
 #[derive(Debug, thiserror::Error)]
 pub enum TestVmError {
-    /// The canonical-stack persistent VM startup thread could not be created.
-    #[error("could not start the persistent test VM construction thread: {0}")]
+    /// The canonical-stack test VM startup thread could not be created.
+    #[error("could not start the test VM construction thread: {0}")]
     StartupThread(#[source] std::io::Error),
 
     /// The wrapped VM rejected a load or call.
@@ -639,7 +639,8 @@ impl Vm {
     /// Unlike [`Vm::call`], the deadline-bearing path uses the persistent eval
     /// boundary internally. A module available on the configured code path may
     /// therefore be loaded as the entry module; modules loaded explicitly on
-    /// this `Vm` remain available as usual.
+    /// this `Vm` remain available as usual. Fresh scheduler construction runs
+    /// on its canonical BEAM stack before returning the runtime handle.
     /// The selected runtime accepts and returns [`OwnedTerm`] values at this
     /// boundary.
     ///
@@ -649,12 +650,15 @@ impl Vm {
     /// [`TestVmError::Eval`] when the entry raises or cannot be dispatched, or
     /// [`TestVmError::SchedulerStopped`] if the fresh scheduler stops before it
     /// can report an outcome.
+    /// Returns [`TestVmError::StartupThread`] if its construction thread cannot
+    /// be created, [`TestVmError::Vm`] for module activation failure, or
+    /// [`TestVmError::RuntimeStart`] if the runtime cannot be initialized.
     ///
     /// # Panics
     ///
-    /// Panics when called from a Tokio async execution context. This is a
-    /// blocking test helper; call it from an ordinary test thread or move it to
-    /// `tokio::task::spawn_blocking`.
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio callers hand their worker off while this blocking
+    /// helper runs. Async callers may use `tokio::task::spawn_blocking`.
     pub fn call_with_timeout(
         &self,
         module: &str,
@@ -664,9 +668,44 @@ impl Vm {
         timeout: std::time::Duration,
     ) -> Result<dreamvm::VmRunValue, TestVmError> {
         let started = std::time::Instant::now();
-        let runtime = dreamvm_host_runtime::SchedulerRuntime::spawn(
-            self.inner.build_persistent_scheduler()?,
-        )?;
+        // Only exact constructor failures cross this thread boundary. The
+        // interpreter's control errors remain on their original execution owner.
+        enum StartupFailure {
+            Activation(dreamvm_sched::PortableModuleBatchActivationError),
+            Runtime(dreamvm_host_runtime::SchedulerRuntimeError),
+        }
+        let runtime = dreamvm_host_runtime::blocking::run(|| {
+            let caller_runtime = tokio::runtime::Handle::try_current().ok();
+            std::thread::scope(|scope| {
+                let startup = std::thread::Builder::new()
+                    .name("dreamvm-test-call-startup".to_owned())
+                    .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+                    .spawn_scoped(scope, move || {
+                        let _entered = caller_runtime.as_ref().map(|handle| handle.enter());
+                        let scheduler = self.inner.build_persistent_scheduler().map_err(
+                            |error| match error {
+                                dreamvm::VmError::ModuleActivation(error) => {
+                                    StartupFailure::Activation(error)
+                                }
+                                _ => unreachable!(
+                                    "scheduler construction only rejects module activation"
+                                ),
+                            },
+                        )?;
+                        dreamvm_host_runtime::SchedulerRuntime::spawn(scheduler)
+                            .map_err(StartupFailure::Runtime)
+                    })
+                    .map_err(TestVmError::StartupThread)?;
+                let result = match startup.join() {
+                    Ok(result) => result,
+                    Err(incident) => std::panic::resume_unwind(incident),
+                };
+                result.map_err(|error| match error {
+                    StartupFailure::Activation(error) => TestVmError::Vm(error.into()),
+                    StartupFailure::Runtime(error) => TestVmError::RuntimeStart(error),
+                })
+            })
+        })?;
 
         let args = args.to_vec();
         let remaining = timeout.saturating_sub(started.elapsed());

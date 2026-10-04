@@ -47,6 +47,9 @@ num-bigint = { workspace = true }
 erly-symbols = { workspace = true }
 thiserror = { workspace = true }
 
+# Preserve the caller's runtime context during canonical-stack construction.
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
 [dev-dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
