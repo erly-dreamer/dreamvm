@@ -1979,7 +1979,7 @@ mod tests {
         assert!(
             cluster_error
                 .source()
-                .is_some_and(|error| error.is::<std::io::Error>())
+                .is_some_and(|error| error.is::<NodeCoordError>())
         );
 
         let process_limit = NamedNodeBootError::ProcessLimit(SpawnLimitError);

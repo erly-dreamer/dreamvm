@@ -208,6 +208,10 @@ pub const CLOCK_COMPANION_MODULE: &str = "Elixir.DreamVM.Test.Clock";
 /// differs from its oracle is an assertion failure and panics.
 #[derive(Debug, thiserror::Error)]
 pub enum TestVmError {
+    /// The canonical-stack persistent VM startup thread could not be created.
+    #[error("could not start the persistent test VM construction thread: {0}")]
+    StartupThread(#[source] std::io::Error),
+
     /// The wrapped VM rejected a load or call.
     #[error("VM error: {0}")]
     Vm(#[from] VmError),

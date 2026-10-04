@@ -10,6 +10,11 @@ replay committed compatibility oracles inside DREAM.
 The crate uses the production VM, scheduler, mailbox, registration, messaging,
 and codec paths. It does not provide a mock VM or a second protocol format.
 
+Configured `LiveVm` startup builds and hands off its scheduler on the canonical
+BEAM stack. Callers receive only the completed public runtime handle; their
+Tokio context remains available during construction. Thread creation failure
+is typed, and construction panics retain their original panic payload.
+
 Its default feature selects the production process heap, execution words, and
 root inventory through the same runtime composition as `dreamvm`. It forwards
 that feature to its runtime and test dependencies so the facade does not

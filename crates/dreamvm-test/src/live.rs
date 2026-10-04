@@ -215,11 +215,11 @@ impl LiveVm {
     /// # Errors
     ///
     /// Returns [`TestVmError::Vm`](crate::TestVmError::Vm) when the configured
-    /// module batch cannot be activated atomically.
+    /// module batch cannot be activated atomically, or
+    /// [`TestVmError::StartupThread`](crate::TestVmError::StartupThread) when
+    /// its canonical-stack construction thread cannot be created.
     pub fn start(vm: crate::Vm) -> Result<Self, crate::TestVmError> {
-        Ok(Self::start_scheduler(
-            vm.into_inner().build_persistent_scheduler()?,
-        ))
+        Self::start_configured(vm, false)
     }
 
     /// Start a persistent runtime from a configured test [`Vm`](crate::Vm) with
@@ -246,14 +246,38 @@ impl LiveVm {
     /// # Errors
     ///
     /// Returns [`TestVmError::Vm`](crate::TestVmError::Vm) when the configured
-    /// module batch cannot be activated atomically.
+    /// module batch cannot be activated atomically, or
+    /// [`TestVmError::StartupThread`](crate::TestVmError::StartupThread) when
+    /// its canonical-stack construction thread cannot be created.
     pub fn start_with_virtual_clock(vm: crate::Vm) -> Result<Self, crate::TestVmError> {
         // ADR 0036: the `clock` construction capability both admits the
         // `dreamvm_test` clock verbs into the BIF table and installs the virtual
         // clock. `start_scheduler` then captures the handle via `test_clock`.
-        let mut inner = vm.into_inner();
-        inner.enable_test_capability("clock");
-        Ok(Self::start_scheduler(inner.build_persistent_scheduler()?))
+        Self::start_configured(vm, true)
+    }
+
+    fn start_configured(vm: crate::Vm, virtual_clock: bool) -> Result<Self, crate::TestVmError> {
+        let caller_runtime = tokio::runtime::Handle::try_current().ok();
+        let startup = std::thread::Builder::new()
+            .name("dreamvm-test-startup".to_owned())
+            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+            .spawn(move || {
+                let _entered = caller_runtime.as_ref().map(|handle| handle.enter());
+                let mut inner = vm.into_inner();
+                if virtual_clock {
+                    inner.enable_test_capability("clock");
+                }
+                let scheduler = inner.build_persistent_scheduler().map_err(|error| match error {
+                    dreamvm::VmError::ModuleActivation(error) => error,
+                    _ => unreachable!("scheduler construction only rejects module activation"),
+                })?;
+                Ok(Self::start_scheduler(scheduler))
+            })
+            .map_err(crate::TestVmError::StartupThread)?;
+        match startup.join() {
+            Ok(result) => result.map_err(|error| crate::TestVmError::Vm(error.into())),
+            Err(incident) => std::panic::resume_unwind(incident),
+        }
     }
 
     fn start_scheduler(mut scheduler: dreamvm_sched::Scheduler) -> Self {
