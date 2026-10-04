@@ -1,5 +1,12 @@
 # Interop perf regression net (PG-FAST / PG-DECODE / PG-ENCODE / PG-FULL)
 
+## Historical boundary evidence
+
+This report records the retired owning-`Term` dispatch and codec boundary.
+Its PG-FAST and PG-FULL benchmark is removed with that authority; its source
+and measurements remain in Git history. These baselines do not govern the
+current selected process-owned entry and are not a current acceptance gate.
+
 The v0.8 native-call boundary (the `#[bif]` fast entry, the typed
 `FromTerm`/`IntoTerm` codec, the `BifTable` dispatch path) is about to grow its
 public crate: B1 reworks the codec into `TermRef`/`Decode`, B2 widens container
@@ -43,8 +50,8 @@ adjudication path short of "the borrow stopped being a borrow", which is a bug.
 
 | Gate       | Protects                                              | Bench / test                                                                 | Crate                |
 |------------|-------------------------------------------------------|------------------------------------------------------------------------------|----------------------|
-| PG-FAST    | `#[bif]` fast bare-`Term` entry codegen (no regress)  | `benches/nif1_b1_fast_entry.rs` group `nif1_b1_fast_entry` (fast rows)        | `dreamvm-bif-erlang` |
-| PG-FULL    | Full round trip: `lookup` + `dispatch` (cold site)    | `benches/nif1_b1_fast_entry.rs` fn `full_entry_lookup_dispatch_x1000`         | `dreamvm-bif-erlang` |
+| PG-FAST    | `#[bif]` fast bare-`Term` entry codegen (no regress)  | Retired entry-only benchmark (Git history)        | `dreamvm-bif-erlang` |
+| PG-FULL    | Full round trip: `lookup` + `dispatch` (cold site)    | Retired lookup/dispatch benchmark (Git history)         | `dreamvm-bif-erlang` |
 | PG-DECODE  | `FromTerm` decode cost + zero-copy borrow invariant   | `benches/b2b3_conversion.rs` group `b2b3_decode` + `tests/alloc_borrow.rs`    | `dreamvm-nif`        |
 | PG-ENCODE  | `IntoTerm` encode cost + pinned alloc counts          | `benches/b2b3_conversion.rs` group `b2b3_encode` + in-bench `alloc_asserts()` | `dreamvm-nif`        |
 
@@ -146,12 +153,9 @@ Alloc net (`alloc_asserts()`, printed `b2b3 alloc regression net: OK`): borrow +
 immediate-scalar decodes 0 allocs; `Vec<u8>`/`String` decode exactly 1; encode
 `i64` 0, `Vec<u8>` 2 (`Arc<[u8]>` copy + boxed cell), `&str` 3.
 
-## How to re-run
+## Historical reproduction commands
 
 ```bash
-# PG-FAST + PG-FULL
-cargo bench -p dreamvm-bif-erlang --bench nif1_b1_fast_entry
-
 # PG-DECODE + PG-ENCODE (alloc net runs first, panics on drift)
 cargo bench -p dreamvm-nif --bench b2b3_conversion
 
@@ -171,6 +175,7 @@ against a change, build both sides and interleave; read `instructions:u`
 - `docs/reference/rust-sdk/acceptance.md` gate 2: the GATES-vs-REPORTS split this
   file's "self-relative, never a ratio" rule comes from.
 - `docs/perf/README.md`: counters-are-the-verdict measurement discipline.
-- `bif_dispatch.rs` (`dreamvm-bif-erlang`): the v0.2-era general dispatch
-  bench; PG-FULL is the boundary-net sibling that pins the SAME `lookup +
-  dispatch` round trip as a named gate.
+- `bif_dispatch.rs` (`dreamvm-bif-erlang`) retains canonical name-resolution
+  hit and miss measurements. Its owning-term arithmetic dispatch rows are
+  retired and remain in Git history. This is distinct from the historical
+  PG-FAST and PG-FULL entry measurements above.

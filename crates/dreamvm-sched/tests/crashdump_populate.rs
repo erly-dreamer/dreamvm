@@ -42,7 +42,17 @@ use dreamvm_ir::{DreamModule, lower};
 use dreamvm_logging::crashdump::{CrashDump, read_crashdump, write_crashdump};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerId, SchedulerSet};
-use dreamvm_term::Term;
+use dreamvm_term::OwnedTerm;
+
+fn on_beam_stack(name: &'static str, run: fn()) {
+    std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(run)
+        .expect("spawn production-sized BEAM driver")
+        .join()
+        .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+}
 
 /// Run `factorial:fact(10)` to completion and return the scheduler so the
 /// caller can inspect its crashdump state.
@@ -64,7 +74,9 @@ fn run_factorial_and_keep_scheduler() -> Scheduler {
         arc_mod,
         EntryPoint {
             function: fact_fn,
-            args: vec![Term::int(10)],
+            args: vec![
+                OwnedTerm::portable_small(10).expect("factorial argument fits a small integer"),
+            ],
         },
         SpawnOpts::default(),
     );
@@ -113,6 +125,13 @@ fn scheduler_with_park_entry() -> (
 /// values.
 #[test]
 fn fill_quiescent_crashdump_populates_modules_and_process_fields() {
+    on_beam_stack(
+        "fill_quiescent_crashdump_populates_modules_and_process_fields",
+        fill_quiescent_crashdump_populates_modules_and_process_fields_on_beam_stack,
+    );
+}
+
+fn fill_quiescent_crashdump_populates_modules_and_process_fields_on_beam_stack() {
     let sched = run_factorial_and_keep_scheduler();
 
     let mut dump = CrashDump::new("test crash", "2026-06-06T00:00:00Z", "DREAM test");
@@ -295,6 +314,13 @@ fn fill_quiescent_crashdump_on_fresh_scheduler_is_valid() {
 /// inputs, not to crash-dump format).
 #[test]
 fn emit_text_from_quiescent_scheduler_produces_valid_otp_format() {
+    on_beam_stack(
+        "emit_text_from_quiescent_scheduler_produces_valid_otp_format",
+        emit_text_from_quiescent_scheduler_produces_valid_otp_format_on_beam_stack,
+    );
+}
+
+fn emit_text_from_quiescent_scheduler_produces_valid_otp_format_on_beam_stack() {
     let sched = run_factorial_and_keep_scheduler();
 
     let mut dump = CrashDump::new(
@@ -482,7 +508,10 @@ fn crashdump_run_queue_excludes_a_parked_task() {
     let worker_stop = Arc::clone(&stop);
     let mut scheduler = set.into_schedulers().remove(0);
     let (parked_tx, parked_rx) = std::sync::mpsc::sync_channel(1);
-    let worker = std::thread::spawn(move || {
+    let worker = std::thread::Builder::new()
+        .name("crashdump-parked-beam".into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(move || {
         let parked_pid = scheduler.spawn_activated_module(
             module,
             EntryPoint {
@@ -515,7 +544,7 @@ fn crashdump_run_queue_excludes_a_parked_task() {
             let _ = scheduler.run_one();
             std::thread::yield_now();
         }
-    });
+    }).expect("spawn production-sized parked BEAM driver");
     let parked_pid = parked_rx
         .recv_timeout(std::time::Duration::from_secs(1))
         .expect("the scheduler reports its park attempt")

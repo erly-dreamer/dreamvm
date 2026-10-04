@@ -158,15 +158,16 @@ Use the existing component instruments when a profile points at a particular
 cost:
 
 ```console
-cargo bench -p dreamvm-bif-erlang --bench nif1_b1_fast_entry
 cargo bench -p dreamvm-nif --bench b2b3_conversion
 cargo bench -p dreamvm-resources --bench b6_resource_contention
 scripts/perf-subsystems.sh
 ```
 
-They isolate linked dispatch, codec ownership and allocation, resource
-contention, and ETF subsystem behavior respectively. Their results are not an
-empty-call Rustler/native ratio and must not be added together.
+They isolate codec ownership and allocation, resource contention, and ETF
+subsystem behavior respectively. The retired owning-term dispatch instrument
+remains in Git history and does not measure the selected process-owned entry.
+Their results are not an empty-call Rustler/native ratio and must not be added
+together.
 
 For a shipped application comparison, compile the same BEAM caller and payload
 corpus against two executables that differ only in the linked Rust

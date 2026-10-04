@@ -115,10 +115,6 @@ toml = { workspace = true }
 name = "bif_dispatch"
 harness = false
 
-[[bench]]
-name = "nif1_b1_fast_entry"
-harness = false
-
 # The workspace default is `unsafe_code = "forbid"`. This crate needs narrow
 # necessary-FFI blocks for live zlib state, host wcwidth, and host math erf/erfc
 # parity (ADR 0021). `forbid` cannot be overridden by a module `#[allow]`, so
