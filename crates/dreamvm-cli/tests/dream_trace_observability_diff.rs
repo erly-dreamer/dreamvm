@@ -150,21 +150,13 @@ const PROBE_BODY: &str = r#"
     %% shape rather than the clock value or nondeterministic extra edges.
     erlang:system_profile(self(), [runnable_procs, monotonic_timestamp]),
     ProfileChild = spawn(fun() -> receive after 5 -> ok end end),
-    timer:sleep(30),
-    ProfileDrain = fun F(0, Acc) -> Acc;
-                       F(N, Acc) ->
-                           receive
-                               {profile, ProfileChild, Activity, _Where, Stamp} ->
-                                   F(N - 1, [{Activity, Stamp} | Acc]);
-                               _Other -> F(N - 1, Acc)
-                           after 0 -> Acc
-                           end
-                   end,
-    ProfileEvents = ProfileDrain(32, []),
-    Pr("sp_child_active",
-       lists:any(fun({Activity, Stamp}) ->
-                         Activity =:= active andalso is_integer(Stamp)
-                 end, ProfileEvents)),
+    %% Runnable events arrive asynchronously through OTP's system message
+    %% queue. Select the exact child edge without consuming unrelated traffic.
+    ProfileChildActive = receive
+        {profile, ProfileChild, active, _, ChildStamp} -> is_integer(ChildStamp)
+    after 1000 -> false
+    end,
+    Pr("sp_child_active", ProfileChildActive),
     erlang:system_profile(undefined, []),
 
     %% An immediate ram_file_drv callback brackets the port with active and
