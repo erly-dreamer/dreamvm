@@ -62996,7 +62996,7 @@ impl ProcessKernel {
     )]
     pub(crate) fn drive_rust_host_selected_send(
         &mut self,
-        mut port_table: Option<&mut dreamvm_port::PortTable>,
+        port_table: Option<&mut dreamvm_port::PortTable>,
         expected_pid: &DreamPid,
         expected_directory: dreamvm_process::DirectoryGeneration,
         expected_key: HostAttachmentKey,
