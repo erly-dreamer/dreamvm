@@ -6174,3 +6174,121 @@ pub fn process_trace_pair(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod selected_profile_tests {
+    use super::*;
+
+    #[test]
+    fn stale_same_mfa_time_return_preserves_restarted_invocation() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let pid = domain.mint_pid(1, 0).expect("local tracee");
+        let tracer = domain.mint_pid(2, 0).expect("local tracer");
+        let vm = crate::vm_registries::VmRegistries::with_spawn_defaults_environment_and_identity(
+            Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+            Arc::new(dreamvm_resources::env_store::EnvStore::default()),
+            domain,
+        );
+        {
+            let mut sessions = vm.trace.write().expect("fresh trace registry");
+            let reservation = sessions
+                .reserve_selected_tracee(SESSION_DEFAULT, 1)
+                .expect("tracee reservation");
+            assert!(
+                sessions
+                    .publish_selected_tracee(
+                        &reservation,
+                        pid.clone(),
+                        dreamvm_trace::registry::SelectedTraceePublication::Set {
+                            flags: trace_flags::TRACE_CALLS,
+                            association: dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
+                                SelectedTraceDestination::Process(tracer),
+                            ),
+                        },
+                    )
+                    .is_ok()
+            );
+        }
+        let module = Atom::known("selected_profile_nonce_probe");
+        let function = Atom::known("work");
+        let key = MfaKey {
+            module: module.as_str().to_owned(),
+            function: function.as_str().to_owned(),
+            arity: 0,
+        };
+        // Use the actual selected publication preparation and restart path.
+        let publish = |operation| {
+            let mut preparation = SelectedTraceCallPatternPreparation::default();
+            assert!(
+                preparation
+                    .resume(&[(module.clone(), function.clone(), 0)], 64, |_| {})
+                    .expect("function-row preparation")
+            );
+            assert!(
+                publish_selected_call_pattern_options_if_generation(
+                    &vm,
+                    selected_trace_pattern_generation(&vm),
+                    SESSION_DEFAULT,
+                    (
+                        key.clone(),
+                        SelectedTraceCallPatternOptions {
+                            call_time: Some(operation),
+                            ..Default::default()
+                        }
+                    ),
+                    &mut preparation,
+                    SelectedTracePatternPublication::Enable,
+                    |_| {},
+                )
+                .is_ok()
+            );
+        };
+        publish(SelectedCallCountOperation::Enable);
+        let mut old = admit_selected_call_profiles(
+            &vm,
+            &pid,
+            trace_flags::TRACE_CALLS,
+            module.as_str(),
+            function.as_str(),
+            0,
+            core::num::NonZeroU64::new(1).expect("first invocation"),
+        )
+        .expect("first profile admission");
+        assert_eq!(old.len(), 1);
+        publish(SelectedCallCountOperation::Restart);
+        let mut current = admit_selected_call_profiles(
+            &vm,
+            &pid,
+            trace_flags::TRACE_CALLS,
+            module.as_str(),
+            function.as_str(),
+            0,
+            core::num::NonZeroU64::new(2).expect("second invocation"),
+        )
+        .expect("restarted profile admission");
+        assert_eq!(current.len(), 1);
+        let before = {
+            let sessions = vm.trace.read().expect("profile snapshot");
+            sessions
+                .get(SESSION_DEFAULT)
+                .expect("default session")
+                .call_times[&key][&pid]
+        };
+        assert_eq!(before.count, 1);
+        restore_selected_call_time(&vm, &pid, &mut old);
+        assert!(old.is_empty());
+        {
+            let sessions = vm.trace.read().expect("stale-return snapshot");
+            let registry = sessions.get(SESSION_DEFAULT).expect("default session");
+            assert_eq!(registry.call_time_cursors[&pid].incarnation.get(), 2);
+            assert_eq!(registry.call_time_cursors[&pid].mfa, key);
+            assert_eq!(registry.call_times[&key][&pid], before);
+        }
+        restore_selected_call_time(&vm, &pid, &mut current);
+        assert!(current.is_empty());
+        let sessions = vm.trace.read().expect("completed-return snapshot");
+        let registry = sessions.get(SESSION_DEFAULT).expect("default session");
+        assert!(!registry.call_time_cursors.contains_key(&pid));
+        assert_eq!(registry.call_times[&key][&pid].count, 1);
+    }
+}
