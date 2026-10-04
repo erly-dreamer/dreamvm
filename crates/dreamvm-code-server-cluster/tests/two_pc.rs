@@ -645,9 +645,19 @@ fn publish_portable_batch(
         .server
         .stage_activated(candidate)
         .expect("the prepared module stages under its exact reservation");
-    let tokens = vec![token];
+    let mut tokens = vec![token];
+    let permission =
+        match cs.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation) {
+            dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
+            dreamvm_code_server::CodePermissionAdmission::Busy(_) => {
+                panic!("isolated fixture publication has no concurrent mutation")
+            }
+            dreamvm_code_server::CodePermissionAdmission::Closed => {
+                panic!("isolated fixture code server remains open")
+            }
+        };
     let (results, receipt) = cs
-        .commit_staged_modules_for_publication(tokens)
+        .commit_staged_modules_for_publication(&permission, &mut tokens)
         .expect("portable activation batch publishes atomically");
     cs.finish_generation_publication(receipt)
         .expect("published generations seal");
