@@ -4323,10 +4323,39 @@ impl Scheduler {
             function,
             args: vec![OwnedTerm::portable_atom(module.clone())],
         };
+        let candidate = if recover_failed {
+            None
+        } else {
+            match &destination {
+                crate::task::OnLoadCoordinatorDestination::CodeService { operation } => self
+                    .code_operations
+                    .active
+                    .as_ref()
+                    .filter(|active| active.id == *operation)
+                    .and_then(|active| match &active.phase {
+                        ActivePhase::AwaitingOnLoadCoordinator { candidate, .. } => {
+                            Some(Arc::clone(candidate))
+                        }
+                        _ => None,
+                    }),
+                crate::task::OnLoadCoordinatorDestination::Autoload { intent, .. } => self
+                    .env
+                    .atom_table
+                    .existing(module.as_str())
+                    .and_then(|index| {
+                        self.env
+                            .autoload
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .coordinator_candidate(&index, *intent)
+                    }),
+            }
+        };
         self.try_spawn_activated_on_load_coordinator(
             owner,
             entry,
             module,
+            candidate,
             destination,
             recover_failed,
         )

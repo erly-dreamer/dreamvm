@@ -3245,6 +3245,7 @@ impl<P: SchedulingPolicy> Task<P> {
             .expect("a typed on-load destination retains scalar coordinator state");
         let module = state.module().clone();
         let phase = state.phase();
+        self.interp.release_on_load_candidate_loan();
         let destination = self
             .on_load_destination
             .take()

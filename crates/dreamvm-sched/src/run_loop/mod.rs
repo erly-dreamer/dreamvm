@@ -2749,6 +2749,7 @@ impl Scheduler {
         module: Arc<ActivatedExecutionModule>,
         entry: EntryPoint,
         target_module: erly_symbols::Atom,
+        candidate: Option<Arc<dreamvm_code_server::StagedModuleToken>>,
         destination: crate::task::OnLoadCoordinatorDestination,
         recover_failed: bool,
     ) -> Result<DreamPid, (DirectSpawnError, crate::task::OnLoadCoordinatorDestination)> {
@@ -2778,10 +2779,10 @@ impl Scheduler {
                 .interp
                 .install_failed_on_load_coordinator(target_module);
         } else {
-            reserved
-                .task
-                .interp
-                .install_on_load_coordinator(target_module);
+            reserved.task.interp.install_on_load_coordinator(
+                target_module,
+                candidate.expect("hook coordinator owns its original candidate"),
+            );
         }
         Ok(reserved
             .publish(&mut self.kernel)
