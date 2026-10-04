@@ -745,6 +745,8 @@ pub struct SelectedTraceCallPatternOptions {
     pub global: bool,
     /// Install the ordinary local call surface alongside profiling.
     pub local: bool,
+    /// Operate on the independent meta-call breakpoint class.
+    pub meta: bool,
     /// Operate on the independent call-count breakpoint class.
     pub call_count: Option<SelectedCallCountOperation>,
     /// Operate on the independent call-time breakpoint class.
@@ -804,7 +806,7 @@ pub fn publish_selected_call_pattern(
         .is_ok()
 }
 
-type SelectedTracePreparedKeys = (MfaKey, MfaKey, MfaKey, [MfaKey; 4]);
+type SelectedTracePreparedKeys = (MfaKey, MfaKey, MfaKey, MfaKey, [MfaKey; 4]);
 
 /// Call-local publication scratch retained across selected semantic-service turns.
 ///
@@ -871,7 +873,7 @@ impl SelectedTraceCallPatternPreparation {
                 m.as_str()
                     .len()
                     .saturating_add(f.as_str().len())
-                    .saturating_mul(7)
+                    .saturating_mul(8)
                     .saturating_add(32),
             );
             charge(work);
@@ -883,11 +885,13 @@ impl SelectedTraceCallPatternPreparation {
                 Some(count),
                 Some(global),
                 Some(local),
+                Some(meta),
                 Some(exact),
                 Some(any_arity),
                 Some(any_function),
                 Some(any_module),
             ) = (
+                key_for(m.as_str(), f.as_str(), *a),
                 key_for(m.as_str(), f.as_str(), *a),
                 key_for(m.as_str(), f.as_str(), *a),
                 key_for(m.as_str(), f.as_str(), *a),
@@ -903,6 +907,7 @@ impl SelectedTraceCallPatternPreparation {
                 count,
                 global,
                 local,
+                meta,
                 [exact, any_arity, any_function, any_module],
             ));
         }
@@ -917,9 +922,14 @@ pub fn publish_selected_on_load_pattern_if_generation(
     vm: &crate::vm_registries::VmRegistries,
     expected_generation: u64,
     session_id: u64,
-    options: SelectedTraceCallPatternOptions,
+    selection: (SelectedTraceCallPatternOptions, Option<&MetaTracer>),
     publication: SelectedTracePatternPublication,
 ) -> Result<(u64, SelectedOnLoadTraceRetirement), SelectedTracePatternPublicationConflict> {
+    let (options, meta_tracer) = selection;
+    assert!(
+        !options.meta || meta_tracer.is_some(),
+        "meta publication retains its selected tracer"
+    );
     let mut sessions = vm
         .trace
         .write()
@@ -944,7 +954,10 @@ pub fn publish_selected_on_load_pattern_if_generation(
     }
     let registry = sessions.get_or_default_mut(session_id);
     let previous = registry.on_load.is_on;
-    let breakpoint = options.local || options.call_count.is_some() || options.call_time.is_some();
+    let breakpoint = options.local
+        || options.meta
+        || options.call_count.is_some()
+        || options.call_time.is_some();
     let on = !matches!(publication, SelectedTracePatternPublication::Disable);
     let enable_count = matches!(options.call_count, Some(SelectedCallCountOperation::Enable));
     let enable_time = matches!(options.call_time, Some(SelectedCallCountOperation::Enable));
@@ -957,7 +970,14 @@ pub fn publish_selected_on_load_pattern_if_generation(
             registry.on_load.match_spec = Some(program.clone());
         }
     }
-    if !breakpoint {
+    if options.meta {
+        retired_meta = registry.on_load.meta_match_spec.take();
+        retired_tracer = registry.on_load.meta_tracer.take();
+        if let SelectedTracePatternPublication::Program(program) = &publication {
+            registry.on_load.meta_match_spec = Some(program.clone());
+        }
+        registry.on_load.meta_tracer = meta_tracer.cloned();
+    } else if !breakpoint {
         retired_meta = registry.on_load.meta_match_spec.take();
         retired_tracer = registry.on_load.meta_tracer.take();
     }
@@ -965,11 +985,13 @@ pub fn publish_selected_on_load_pattern_if_generation(
     match (pattern.breakpoint, breakpoint) {
         (true, true) if on => {
             pattern.local |= options.local;
+            pattern.meta |= options.meta;
             pattern.call_count |= enable_count;
             pattern.call_time |= enable_time;
         }
         (true, true) => {
             pattern.local &= !options.local;
+            pattern.meta &= !options.meta;
             pattern.call_count &= options.call_count.is_none();
             pattern.call_time &= options.call_time.is_none();
             pattern.breakpoint = pattern.local
@@ -994,10 +1016,11 @@ pub fn publish_selected_on_load_pattern_if_generation(
         (false, true) if on => {
             pattern.local = options.local;
             pattern.call_count = enable_count;
-            pattern.meta = false;
+            pattern.meta = options.meta;
             pattern.call_time = enable_time;
             pattern.call_memory = false;
-            pattern.breakpoint = pattern.local || pattern.call_count || pattern.call_time;
+            pattern.breakpoint =
+                pattern.local || pattern.meta || pattern.call_count || pattern.call_time;
             pattern.is_on = pattern.breakpoint;
         }
         _ => {}
@@ -1028,6 +1051,9 @@ pub fn publish_selected_on_load_pattern_if_generation(
             retired_meta,
             retired_tracer,
             accepted_program,
+            accepted_tracer: meta_tracer.cloned(),
+            retired_patterns: Vec::new(),
+            retired_meta_patterns: Vec::new(),
         },
     ))
 }
@@ -1040,6 +1066,9 @@ pub struct SelectedOnLoadTraceRetirement {
     retired_meta: Option<SelectedTraceMatchProgramRef>,
     retired_tracer: Option<MetaTracer>,
     accepted_program: Option<SelectedTraceMatchProgramRef>,
+    accepted_tracer: Option<MetaTracer>,
+    retired_patterns: Vec<MatchSpecValue>,
+    retired_meta_patterns: Vec<MetaPattern>,
 }
 
 impl SelectedOnLoadTraceRetirement {
@@ -1050,6 +1079,9 @@ impl SelectedOnLoadTraceRetirement {
             && self.retired_meta.is_none()
             && self.retired_tracer.is_none()
             && self.accepted_program.is_none()
+            && self.accepted_tracer.is_none()
+            && self.retired_patterns.is_empty()
+            && self.retired_meta_patterns.is_empty()
     }
 
     /// Retire each source outside the running lease, retaining the first panic.
@@ -1085,6 +1117,26 @@ impl SelectedOnLoadTraceRetirement {
             &mut first,
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.accepted_program))),
         );
+        fold(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.accepted_tracer))),
+        );
+        for value in self.retired_patterns {
+            fold(
+                &mut first,
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))),
+            );
+        }
+        for pattern in self.retired_meta_patterns {
+            fold(
+                &mut first,
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pattern.match_spec))),
+            );
+            fold(
+                &mut first,
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pattern.tracer))),
+            );
+        }
         first.map_or(Ok(()), Err)
     }
 }
@@ -1451,12 +1503,46 @@ pub fn publish_selected_call_pattern_options_if_generation(
     vm: &crate::vm_registries::VmRegistries,
     expected_generation: u64,
     session_id: u64,
-    selection: (MfaKey, SelectedTraceCallPatternOptions),
+    selection: (MfaKey, SelectedTraceCallPatternOptions, Option<&MetaTracer>),
     preparation: &mut SelectedTraceCallPatternPreparation,
     publication: SelectedTracePatternPublication,
     mut charge: impl FnMut(usize),
-) -> Result<u64, SelectedTracePatternPublicationConflict> {
-    let (key, options) = selection;
+) -> Result<(u64, SelectedOnLoadTraceRetirement), SelectedTracePatternPublicationConflict> {
+    let (key, options, meta_tracer) = selection;
+    assert!(
+        !options.meta || meta_tracer.is_some(),
+        "meta publication retains its selected tracer"
+    );
+    charge(
+        preparation
+            .keys
+            .len()
+            .saturating_mul(3)
+            .saturating_add(1)
+            .saturating_mul(core::mem::size_of::<MatchSpecValue>())
+            .saturating_add(
+                preparation
+                    .keys
+                    .len()
+                    .saturating_mul(core::mem::size_of::<MetaPattern>()),
+            ),
+    );
+    let mut retired_patterns = Vec::new();
+    let mut retired_meta_patterns = Vec::new();
+    if retired_patterns
+        .try_reserve_exact(preparation.keys.len().saturating_mul(3).saturating_add(1))
+        .is_err()
+        || retired_meta_patterns
+            .try_reserve_exact(preparation.keys.len())
+            .is_err()
+    {
+        return Err(SelectedTracePatternPublicationConflict {
+            publication,
+            current_generation: expected_generation,
+            missing_session: false,
+            storage_refused: true,
+        });
+    }
     let function_count = preparation.keys.len();
     fn state<'patterns, T>(
         patterns: &'patterns std::collections::HashMap<MfaKey, T>,
@@ -1478,16 +1564,21 @@ pub fn publish_selected_call_pattern_options_if_generation(
             storage_refused: false,
         });
     }
+    let next = current_generation
+        .checked_add(1)
+        .expect("selected trace-pattern generation exhausted");
     let registry = sessions.get_or_default_mut(session_id);
     let registry_work = registry
         .patterns
         .len()
         .saturating_add(registry.local_patterns.len())
+        .saturating_add(registry.meta_patterns.len())
         .saturating_add(registry.call_count_patterns.len())
         .saturating_add(registry.call_time_patterns.len())
         .saturating_mul(2);
     charge(registry_work.saturating_add(function_count.saturating_mul(16)));
-    if registry.patterns.try_reserve(function_count + 1).is_err()
+    if registry.meta_patterns.try_reserve(function_count).is_err()
+        || registry.patterns.try_reserve(function_count + 1).is_err()
         || registry
             .local_patterns
             .try_reserve(function_count + 1)
@@ -1518,25 +1609,38 @@ pub fn publish_selected_call_pattern_options_if_generation(
     let was_count = profile_patterns_have_active(&registry.call_count_patterns);
     let was_time = profile_patterns_have_installed(&registry.call_time_patterns);
     let enabling = !matches!(&publication, SelectedTracePatternPublication::Disable);
-    let ordinary = options.local || (options.call_count.is_none() && options.call_time.is_none());
-    if ordinary {
-        let value = match publication {
-            SelectedTracePatternPublication::Enable => MatchSpecValue::Enable,
-            SelectedTracePatternPublication::Disable => MatchSpecValue::Disable,
-            SelectedTracePatternPublication::Program(program) => MatchSpecValue::MatchSpec(program),
-        };
-        if options.local {
-            registry.local_patterns.insert(key, value);
-        } else {
-            registry.patterns.insert(key, value);
+    let ordinary = options.local
+        || (!options.meta && options.call_count.is_none() && options.call_time.is_none());
+    let value = match &publication {
+        SelectedTracePatternPublication::Enable => MatchSpecValue::Enable,
+        SelectedTracePatternPublication::Disable => MatchSpecValue::Disable,
+        SelectedTracePatternPublication::Program(program) => {
+            MatchSpecValue::MatchSpec(program.clone())
         }
+    };
+    if ordinary {
+        let previous = if options.local {
+            registry.local_patterns.insert(key, value.clone())
+        } else {
+            registry.patterns.insert(key, value.clone())
+        };
+        retired_patterns.extend(previous);
     }
-    for (count_key, global_key, local_key, covering) in core::mem::take(&mut preparation.keys) {
-        if !options.local && options.call_count.is_none() && options.call_time.is_none() && enabling
+    for (count_key, global_key, local_key, meta_key, covering) in
+        core::mem::take(&mut preparation.keys)
+    {
+        if !options.local
+            && !options.meta
+            && options.call_count.is_none()
+            && options.call_time.is_none()
+            && enabling
         {
-            registry
-                .local_patterns
-                .insert(local_key, MatchSpecValue::Disable);
+            retired_patterns.extend(
+                registry
+                    .local_patterns
+                    .insert(local_key, MatchSpecValue::Disable),
+            );
+            retired_meta_patterns.extend(registry.meta_patterns.remove(&meta_key));
             registry.call_times.remove(&count_key);
             registry
                 .call_time_cursors
@@ -1549,6 +1653,22 @@ pub fn publish_selected_call_pattern_options_if_generation(
                 .call_count_patterns
                 .insert(count_key, ProfilePatternState::Disabled);
             continue;
+        }
+        if options.meta {
+            if enabling {
+                retired_meta_patterns.extend(registry.meta_patterns.insert(
+                    meta_key,
+                    MetaPattern {
+                        revision: next,
+                        match_spec: value.clone(),
+                        tracer: meta_tracer.expect("selected meta tracer").clone(),
+                    },
+                ));
+                retired_patterns
+                    .extend(registry.patterns.insert(local_key, MatchSpecValue::Disable));
+            } else {
+                retired_meta_patterns.extend(registry.meta_patterns.remove(&meta_key));
+            }
         }
         if let Some(operation) = options.call_count {
             let previous = state(&registry.call_count_patterns, &covering).copied();
@@ -1580,14 +1700,18 @@ pub fn publish_selected_call_pattern_options_if_generation(
             }
             registry.call_count_patterns.insert(count_key.clone(), next);
             if next != ProfilePatternState::Disabled {
-                registry
-                    .patterns
-                    .insert(global_key.clone(), MatchSpecValue::Disable);
+                retired_patterns.extend(
+                    registry
+                        .patterns
+                        .insert(global_key.clone(), MatchSpecValue::Disable),
+                );
             }
         } else if options.local && enabling {
-            registry
-                .patterns
-                .insert(global_key.clone(), MatchSpecValue::Disable);
+            retired_patterns.extend(
+                registry
+                    .patterns
+                    .insert(global_key.clone(), MatchSpecValue::Disable),
+            );
         }
         if let Some(operation) = options.call_time {
             let previous = state(&registry.call_time_patterns, &covering).copied();
@@ -1622,9 +1746,11 @@ pub fn publish_selected_call_pattern_options_if_generation(
             }
             registry.call_time_patterns.insert(count_key, next);
             if next != ProfilePatternState::Disabled {
-                registry
-                    .patterns
-                    .insert(global_key, MatchSpecValue::Disable);
+                retired_patterns.extend(
+                    registry
+                        .patterns
+                        .insert(global_key, MatchSpecValue::Disable),
+                );
             }
         }
     }
@@ -1651,12 +1777,26 @@ pub fn publish_selected_call_pattern_options_if_generation(
             _ => {}
         }
     }
-    let next = current_generation
-        .checked_add(1)
-        .expect("selected trace-pattern generation exhausted");
     vm.selected_trace_pattern_generation
         .store(next, Ordering::Release);
-    Ok(next)
+    drop(sessions);
+    // Keep the supplied program and State pinned through caller plan disposal.
+    let accepted_program = match publication {
+        SelectedTracePatternPublication::Program(program) => Some(program),
+        _ => None,
+    };
+    Ok((
+        next,
+        SelectedOnLoadTraceRetirement {
+            retired_match: None,
+            retired_meta: None,
+            retired_tracer: None,
+            accepted_program,
+            accepted_tracer: meta_tracer.cloned(),
+            retired_patterns,
+            retired_meta_patterns,
+        },
+    ))
 }
 
 /// Replace one selected call pattern at an exact VM generation.
@@ -6357,7 +6497,8 @@ mod selected_profile_tests {
                         SelectedTraceCallPatternOptions {
                             call_time: Some(operation),
                             ..Default::default()
-                        }
+                        },
+                        None,
                     ),
                     &mut preparation,
                     SelectedTracePatternPublication::Enable,

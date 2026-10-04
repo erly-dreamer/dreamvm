@@ -58298,19 +58298,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     vm,
                     plan.expected_vm_generation,
                     session_id,
-                    (call.key.clone(), plan.options),
+                    (call.key.clone(), plan.options, None),
                     &mut plan.preparation,
                     publication,
                     charge,
                 )
-                .map(|generation| (generation, None))
+                .map(|(generation, retirement)| {
+                    (generation, (!retirement.is_empty()).then_some(retirement))
+                })
             }
             SelectedTracePatternSubject::OnLoad => {
                 dreamvm_bif_erlang::trace::publish_selected_on_load_pattern_if_generation(
                     vm,
                     plan.expected_vm_generation,
                     session_id,
-                    plan.options,
+                    (plan.options, None),
                     publication,
                 )
                 .map(|(generation, retirement)| {
