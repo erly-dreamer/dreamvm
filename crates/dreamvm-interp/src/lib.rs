@@ -206,6 +206,7 @@ mod selected_receive_trace_match;
 
 mod selected_call_trace;
 
+mod selected_ets_counter;
 mod selected_ets_delete;
 
 mod selected_ets_insert;
@@ -4253,6 +4254,36 @@ pub enum ResidentEtsDetachSource {
     DeleteObject,
 }
 
+/// Counter progress belongs to the existing ETS call owner. Every resident
+/// source is visited by the same complete inventory as the point-call roots.
+struct ResidentEtsCounter {
+    operations_root: ProcessWord,
+    fields: Vec<ProcessWord>,
+    replacement_root: Option<ProcessWord>,
+    input: Option<selected_ets_counter::CounterInput>,
+    recipe: Option<selected_ets_counter::CounterRecipe>,
+    plan: Option<selected_ets_counter::CounterResultPlan>,
+    next_field: usize,
+}
+
+impl ResidentEtsCounter {
+    fn root_count(&self) -> usize {
+        self.fields.len().checked_add(1)
+            .and_then(|count| count.checked_add(usize::from(self.replacement_root.is_some())))
+            .expect("counter root count overflowed")
+    }
+
+    fn visit_roots_mut(&mut self, mut visit: impl FnMut(&mut ProcessWord)) {
+        visit(&mut self.operations_root);
+        for field in &mut self.fields {
+            visit(field);
+        }
+        if let Some(replacement) = self.replacement_root.as_mut() {
+            visit(replacement);
+        }
+    }
+}
+
 struct ResidentEtsHolder {
     generation: core::num::NonZeroU64,
     resume_ip: usize,
@@ -4286,6 +4317,7 @@ struct ResidentEtsHolder {
         dreamvm_gc::ProcessOwnedTermCohortDetachSession,
     )>,
     insert_batch: Option<selected_ets_insert::Batch>,
+    counter: Option<ResidentEtsCounter>,
     select_delete_table: Option<Arc<ResidentEtsTable>>,
     select_delete: Option<selected_ets_delete::Publication>,
     tail_call: bool,
@@ -19322,6 +19354,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             match_result_steps: Vec::new(),
             source_detach: None,
             insert_batch: None,
+            counter: None,
             select_delete_table: None,
             select_delete: None,
             tail_call: false,
@@ -45746,6 +45779,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             visit(InterpreterExecutionRootRole::ResidentEts, root)
                         });
                     }
+                    if let Some(counter) = holder.counter.as_mut() {
+                        counter.visit_roots_mut(|root| {
+                            visit(InterpreterExecutionRootRole::ResidentEts, root)
+                        });
+                    }
                     if let Some(key) = holder.key_root.as_mut() {
                         visit(InterpreterExecutionRootRole::ResidentEts, key);
                     }
@@ -46141,6 +46179,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                     .source_detach
                                     .as_ref()
                                     .map_or(0, |(_, detach)| detach.root_count())
+                                + holder.counter.as_ref().map_or(0, ResidentEtsCounter::root_count)
                                 + usize::from(holder.key_root.is_some())
                                 + usize::from(holder.candidate_root.is_some())
                                 + usize::from(holder.default_root.is_some())

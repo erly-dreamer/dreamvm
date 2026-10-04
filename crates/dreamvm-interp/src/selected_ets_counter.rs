@@ -200,9 +200,12 @@ impl CounterResultPlan {
     ) -> Result<(Option<PreparedTermBuildPlan>, usize), CounterFailure> {
         let fields = self.field_roles.len();
         let results = recipe.results.len();
-        let result_start = fields + 1;
-        let answer_end = result_start + results + usize::from(recipe.list_result) * 2;
-        let instruction_end = answer_end + 1;
+        let result_start = fields.checked_add(1).ok_or(CounterFailure::Allocation)?;
+        let result_end = result_start.checked_add(results).ok_or(CounterFailure::Allocation)?;
+        let answer_end = result_end
+            .checked_add(usize::from(recipe.list_result) * 2)
+            .ok_or(CounterFailure::Allocation)?;
+        let instruction_end = answer_end.checked_add(1).ok_or(CounterFailure::Allocation)?;
         let budget = budget.max(1);
         let progress = (|| {
             if self.next == instruction_end {
@@ -226,13 +229,13 @@ impl CounterResultPlan {
             } else if self.next == fields {
                 self.session
                     .apply_bounded(SelectedTermBuildStep::Tuple(fields), budget)?
-            } else if self.next < result_start + results {
+            } else if self.next < result_end {
                 let value = &recipe.results[self.next - result_start];
                 stage_integer(&mut self.session, &mut self.magnitude, value, budget)?
-            } else if recipe.list_result && self.next == result_start + results {
+            } else if recipe.list_result && self.next == result_end {
                 self.session
                     .apply_bounded(SelectedTermBuildStep::Nil, budget)?
-            } else if recipe.list_result && self.next == result_start + results + 1 {
+            } else if recipe.list_result && self.next == result_end + 1 {
                 self.session
                     .apply_bounded(SelectedTermBuildStep::List(results), budget)?
             } else {
