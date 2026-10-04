@@ -46069,6 +46069,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Dispatch one scheduler slot through the ordinary interpreter.
     fn run_slot(&mut self) -> Result<ProcessWord, InterpError> {
         if self.process.resident_code_mutation_retirement.is_some() {
+            self.save_dispatch_module();
             return Err(InterpError::Yielded {
                 resume_ip: self.process.ip,
             });
