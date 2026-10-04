@@ -150,10 +150,30 @@ fn iter_23_erlang_round_bif_is_registered() {
 
 #[test]
 fn process_bifs_resolve_after_build_bif_table() {
-    // The canonical table resolves every selected lexical process BIF.
+    // Public lexical BIFs and private module-local NIF stubs use their
+    // respective canonical resolver indexes.
     let t = table();
     for entry in dreamvm_bif_erlang::SELECTED_PROCESS_BIF_REGISTRY.iter() {
-        assert_resolves(&t, entry.module, entry.function, entry.arity);
+        match entry.visibility {
+            dreamvm_bif_traits::BifVisibility::Public => {
+                assert_resolves(&t, entry.module, entry.function, entry.arity);
+            }
+            dreamvm_bif_traits::BifVisibility::PrivateNif => {
+                let module = erly_symbols::Atom::from_utf8(entry.module.as_bytes())
+                    .expect("valid registration module");
+                let function = erly_symbols::Atom::from_utf8(entry.function.as_bytes())
+                    .expect("valid registration function");
+                assert_eq!(t.resolve_bif(&module, &function, entry.arity), None);
+                assert!(
+                    t.resolve_nif_intercept(&module, &function, entry.arity)
+                        .is_some(),
+                    "{}:{}/{} private NIF stub must bind",
+                    entry.module,
+                    entry.function,
+                    entry.arity,
+                );
+            }
+        }
     }
 }
 
