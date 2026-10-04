@@ -1544,7 +1544,9 @@ mod tests {
             -export([run/0]).
             run() ->
                 try probe() catch Class:Reason:Stack ->
-                    {lexical_probe_failure, Class, Reason, Stack}
+                    iolist_to_binary(io_lib:format("~0p", [
+                        {lexical_probe_failure, Class, Reason, Stack}
+                    ]))
                 end.
             probe() ->
                 3 = 'Elixir.NativeSdkConsumer.Nif':list_size([1,2,3]),
@@ -1566,8 +1568,12 @@ mod tests {
         let result = vm
             .call("native_sdk_lexical_probe", "run", &[])
             .expect("real BEAM calls lexical providers");
-        let observed: sdk::process::raw::EtfTerm =
-            vm.decode(&result).expect("decode exact probe result");
+        let observed = if result.as_portable_atom().map(Atom::as_str) == Some("true") {
+            String::new()
+        } else {
+            let bytes: Bytes = vm.decode(&result).expect("decode exact probe failure");
+            String::from_utf8_lossy(bytes.as_slice()).into_owned()
+        };
         assert_eq!(
             result.as_portable_atom().map(Atom::as_str),
             Some("true"),
