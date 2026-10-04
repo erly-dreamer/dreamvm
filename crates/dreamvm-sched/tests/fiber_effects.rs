@@ -189,6 +189,34 @@ fn start_exit(sched: &mut Scheduler, target: &DreamPid, reason: &str) {
     sched.spawn_activated_module(module, entry, SpawnOpts::default());
 }
 
+type CallServerMessages = Arc<Mutex<Vec<dreamvm_term::OwnedTerm>>>;
+
+struct CallServerMailbox(CallServerMessages);
+
+impl dreamvm_rust_process::RustProcess for CallServerMailbox {
+    fn handle_message_owned(
+        &mut self,
+        message: dreamvm_term::OwnedTerm,
+    ) -> Vec<dreamvm_term::OwnedTerm> {
+        self.0
+            .lock()
+            .expect("call server mailbox poisoned")
+            .push(message);
+        Vec::new()
+    }
+}
+
+fn spawn_call_server(sched: &mut Scheduler) -> (DreamPid, CallServerMessages) {
+    let messages = Arc::new(Mutex::new(Vec::new()));
+    let server = sched
+        .admit_root_rust_host(
+            CallServerMailbox(Arc::clone(&messages)),
+            dreamvm_sched::RootRustHostConfig::new(SpawnOpts::default(), "fiber-call-server"),
+        )
+        .expect("admit the actual reply source owner");
+    (server, messages)
+}
+
 fn take_message(sched: &mut Scheduler, pid: &DreamPid) -> Option<dreamvm_term::OwnedTerm> {
     match sched.test_take_mailbox_message(pid) {
         Ok(message) => message,
@@ -581,9 +609,8 @@ fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
 
-    // A plain process with a mailbox: the gen_call server, whose reply the test
-    // drives (mirroring the C2 specialist proof's server side).
-    let server = sched.test_admit_resident(SpawnOpts::default());
+    // The actual Rust host owns the selected reply source and observes requests.
+    let (server, server_messages) = spawn_call_server(&mut sched);
 
     // The client fiber: `fib.call` the server, assert the typed reply.
     let server_for_client = local_pid(&sched, &server);
@@ -607,16 +634,12 @@ fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
     let mut envelope = None;
     for _ in 0..20_000 {
         let _ = sched.run_one();
-        match sched.test_take_mailbox_message(&server) {
-            Ok(Some(term)) => {
-                envelope = Some(term);
-                break;
-            }
-            Ok(None)
-            | Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
-                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
-            )) => {}
-            Err(error) => panic!("selected gen_call mailbox take failed: {error:?}"),
+        envelope = server_messages
+            .lock()
+            .expect("call server mailbox poisoned")
+            .pop();
+        if envelope.is_some() {
+            break;
         }
     }
     let envelope = envelope.expect("the fiber's call never reached the server mailbox");
@@ -686,7 +709,7 @@ fn fiber_call_routes_to_a_registered_server_on_a_sibling_scheduler() {
     );
     let mut scheds = set.into_schedulers();
 
-    let server = scheds[SERVER_SCHED].test_admit_resident(SpawnOpts::default());
+    let (server, server_messages) = spawn_call_server(&mut scheds[SERVER_SCHED]);
     placement.lock().expect("placement poisoned").insert(
         server
             .local_parts(scheds[SERVER_SCHED].vm_identity_domain())
@@ -729,7 +752,10 @@ fn fiber_call_routes_to_a_registered_server_on_a_sibling_scheduler() {
         .find_map(|_| {
             let _ = scheds[CALLER_SCHED].run_one();
             let _ = scheds[SERVER_SCHED].run_one();
-            take_message(&mut scheds[SERVER_SCHED], &server)
+            server_messages
+                .lock()
+                .expect("call server mailbox poisoned")
+                .pop()
         })
         .expect("the fiber's call reaches the sibling server");
 
