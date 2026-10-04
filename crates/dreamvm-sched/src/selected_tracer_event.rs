@@ -11,7 +11,7 @@ use erly_symbols::Atom;
 
 use crate::selected_tracer_callback::{
     SelectedTracerCallbacks, SelectedTracerQualificationFailure, invoke_selected_tracer_callback,
-    qualify_selected_tracer_callbacks,
+    qualify_selected_tracer_callback_family,
 };
 use crate::selected_tracer_event_document::{
     SelectedTracerEventDocumentProgress, SelectedTracerEventDocumentSession,
@@ -144,12 +144,13 @@ impl SelectedTracerEvent {
                 if code.is_closed() {
                     return Ok(Err(SelectedTracerEventFailure::Closed));
                 }
-                qualify_selected_tracer_callbacks(
+                qualify_selected_tracer_callback_family(
                     &code,
                     &context.bifs,
                     &context.process_bifs,
                     &self.module,
                     &context.vm,
+                    Some(self.documents.event_kind()),
                 )
             };
             self.callbacks = match selected {

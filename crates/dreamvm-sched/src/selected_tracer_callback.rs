@@ -293,6 +293,19 @@ pub(crate) fn qualify_selected_tracer_callbacks(
     module: &Atom,
     vm: &VmIdentityDomain,
 ) -> Result<SelectedTracerCallbacks, SelectedTracerQualificationFailure> {
+    qualify_selected_tracer_callback_family(code, bifs, process_bifs, module, vm, None)
+}
+
+/// Prefer declared event-specific callbacks, as OTP's tracer template does.
+/// Admission still requires both mandatory callbacks from this generation.
+pub(crate) fn qualify_selected_tracer_callback_family(
+    code: &CodeServer,
+    bifs: &BifTable,
+    process_bifs: &ProcessBifTable,
+    module: &Atom,
+    vm: &VmIdentityDomain,
+    family: Option<(&str, &str)>,
+) -> Result<SelectedTracerCallbacks, SelectedTracerQualificationFailure> {
     use SelectedTracerQualificationFailure as Failure;
     let interception = dreamvm_code_server::nif_interception::module_interception(module.as_str())
         .ok_or(Failure::Unregistered)?;
@@ -335,8 +348,27 @@ pub(crate) fn qualify_selected_tracer_callbacks(
         }
         Ok(callback)
     };
-    let enabled = select("enabled", 3)?;
-    let trace = select("trace", 5)?;
+    let mut enabled = select("enabled", 3)?;
+    let mut trace = select("trace", 5)?;
+    if let Some((enabled_name, trace_name)) = family {
+        // A missing optional declaration falls back independently. A declared
+        // callback must qualify against the same canonical registration rows.
+        let declared = |function: &str, arity: u32| {
+            generation
+                .module()
+                .nif_descriptors()
+                .iter()
+                .any(|descriptor| {
+                    descriptor.name().atom().as_str() == function && descriptor.arity() == arity
+                })
+        };
+        if declared(enabled_name, 3) {
+            enabled = select(enabled_name, 3)?;
+        }
+        if declared(trace_name, 5) {
+            trace = select(trace_name, 5)?;
+        }
+    }
     let resources = code
         .module_nif_resources(generation.module())
         .ok_or(Failure::Unloaded)?;
