@@ -553,6 +553,7 @@ struct ActiveOperation {
     boot_origin: Option<dreamvm_interp::BootLoadOrigin>,
     boot_position: Option<dreamvm_code_server::BootLoadPosition>,
     phase: ActivePhase,
+    permission: Option<dreamvm_code_server::CodePermission>,
     #[cfg(feature = "test-observability")]
     observation: CodeServiceObservationTicket,
     #[cfg(feature = "test-observability")]
@@ -580,6 +581,9 @@ enum ActivePhase {
 }
 
 enum PendingActivation {
+    Prepared {
+        operation: PreparedCodeOperation,
+    },
     Single {
         kind: SingleLoadKind,
         candidate: PreparedCandidate,
@@ -2578,12 +2582,15 @@ impl Scheduler {
         permission: &dreamvm_code_server::CodePermission,
         candidate: AutoloadStagedCandidate,
     ) -> Result<(), String> {
-        self.commit_code_service_candidates(permission, vec![StagedCodeCandidate {
-            module: candidate.module,
-            token: candidate.token,
-            activated: candidate.activated,
-            on_load: None,
-        }])
+        self.commit_code_service_candidates(
+            permission,
+            vec![StagedCodeCandidate {
+                module: candidate.module,
+                token: candidate.token,
+                activated: candidate.activated,
+                on_load: None,
+            }],
+        )
     }
 
     pub(super) fn drive_code_operations(&mut self) {
@@ -2703,12 +2710,60 @@ impl Scheduler {
             boot_origin,
             boot_position,
             phase,
+            permission: None,
             #[cfg(feature = "test-observability")]
             observation: queued.observation,
             #[cfg(feature = "test-observability")]
             apply_timer: None,
         });
         self.submit_code_operation(id, queued.operation);
+    }
+
+    fn admit_code_publication(&mut self, pending: PendingActivation) -> Option<PendingActivation> {
+        if self
+            .code_operations
+            .active
+            .as_ref()
+            .is_some_and(|active| active.permission.is_some())
+        {
+            return Some(pending);
+        }
+        let admission = self
+            .env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation);
+        match admission {
+            dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => {
+                self.code_operations
+                    .active
+                    .as_mut()
+                    .expect("publication belongs to its code operation")
+                    .permission = Some(permission);
+                Some(pending)
+            }
+            dreamvm_code_server::CodePermissionAdmission::Busy(retry) => {
+                self.await_module_activation(Box::pin(retry.wait()), pending);
+                None
+            }
+            dreamvm_code_server::CodePermissionAdmission::Closed => {
+                drop(pending);
+                self.finish_code_operation(code_reply(
+                    Err(code_service_exception("code server closed")),
+                    0,
+                ));
+                None
+            }
+        }
+    }
+
+    fn active_code_permission(&self) -> &dreamvm_code_server::CodePermission {
+        self.code_operations
+            .active
+            .as_ref()
+            .and_then(|active| active.permission.as_ref())
+            .expect("code publication owns its admitted writer permission")
     }
 
     fn await_module_activation(
@@ -2721,6 +2776,7 @@ impl Scheduler {
             .active
             .as_mut()
             .expect("module activation retry belongs to an active code operation");
+        drop(active.permission.take());
         active.phase = ActivePhase::AwaitingModuleActivation { retry, pending };
     }
 
@@ -2751,7 +2807,13 @@ impl Scheduler {
             unreachable!("phase was checked before taking the active operation")
         };
         self.code_operations.active = Some(active);
+        let Some(pending) = self.admit_code_publication(pending) else {
+            return;
+        };
         match pending {
+            PendingActivation::Prepared { operation } => {
+                self.apply_prepared_code_operation(operation)
+            }
             PendingActivation::Single {
                 kind,
                 candidate,
@@ -3070,6 +3132,11 @@ impl Scheduler {
     }
 
     fn apply_prepared_code_operation(&mut self, operation: PreparedCodeOperation) {
+        let Some(PendingActivation::Prepared { operation }) =
+            self.admit_code_publication(PendingActivation::Prepared { operation })
+        else {
+            return;
+        };
         match operation {
             PreparedCodeOperation::Reply(reply) => self.finish_code_operation(reply),
             PreparedCodeOperation::StickDir {
@@ -3326,7 +3393,9 @@ impl Scheduler {
             );
             return;
         }
-        let outcome = server.delete_current(&module);
+        let outcome = server
+            .delete_current(self.active_code_permission(), &module)
+            .expect("the retained operation owns the exact Mutation permission");
         drop(server);
         let result = match outcome {
             DeleteResult::Deleted => {
@@ -3534,7 +3603,9 @@ impl Scheduler {
             );
             return;
         }
-        let reply = match self.commit_code_service_candidates(vec![staged]) {
+        let reply = match self
+            .commit_code_service_candidates(self.active_code_permission(), vec![staged])
+        {
             Ok(()) => code_reply(Ok(success), reductions),
             Err(error) => code_reply(Err(code_service_exception(&error)), reductions),
         };
@@ -3750,7 +3821,9 @@ impl Scheduler {
                 }
             };
             drop(normal);
-            if let Err(error) = self.commit_code_service_candidates(staged) {
+            if let Err(error) =
+                self.commit_code_service_candidates(self.active_code_permission(), staged)
+            {
                 self.finish_code_operation(code_reply(
                     Err(code_service_exception(&error)),
                     reductions,
@@ -3894,7 +3967,8 @@ impl Scheduler {
             }
         };
         drop(candidates);
-        let reply = match self.commit_code_service_candidates(staged) {
+        let reply = match self.commit_code_service_candidates(self.active_code_permission(), staged)
+        {
             Ok(()) => code_reply(Ok(atom("ok")), reductions),
             Err(error) => code_reply(Err(code_service_exception(&error)), reductions),
         };
@@ -4065,7 +4139,8 @@ impl Scheduler {
             ));
             return;
         }
-        let reply = match self.commit_code_service_candidates(staged) {
+        let reply = match self.commit_code_service_candidates(self.active_code_permission(), staged)
+        {
             Ok(()) => {
                 claim.commit();
                 code_reply(Ok(atom("ok")), reductions)
@@ -4103,6 +4178,12 @@ impl Scheduler {
         continuation: OnLoadContinuation,
         reductions: u32,
     ) {
+        drop(
+            self.code_operations
+                .active
+                .as_mut()
+                .and_then(|active| active.permission.take()),
+        );
         let active = self
             .code_operations
             .active
@@ -4721,6 +4802,7 @@ mod tests {
                 boot_origin: None,
                 boot_position: None,
                 phase: ActivePhase::PreparingFinishLoading,
+                permission: None,
                 #[cfg(feature = "test-observability")]
                 observation: queued.observation,
                 #[cfg(feature = "test-observability")]
