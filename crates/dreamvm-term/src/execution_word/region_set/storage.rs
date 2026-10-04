@@ -17341,8 +17341,6 @@ pub enum SelectedTermBuildStep<'a> {
     },
     Tuple(usize),
     List(usize),
-    /// Consume staged head followed by arbitrary tail, and push their cons.
-    Cons,
     Map {
         pair_count: usize,
         budget: CanonicalMapBuildBudget,
@@ -18718,16 +18716,6 @@ impl SelectedTermBuildSession {
             SelectedTermBuildStep::MagicReference { reference, payload } => self
                 .builder
                 .magic_reference(reference.clone(), payload.clone())?,
-            SelectedTermBuildStep::Cons => {
-                let start = self
-                    .stack
-                    .len()
-                    .checked_sub(2)
-                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                consumed = 2;
-                self.builder
-                    .cons(self.stack[start], self.stack[start + 1])?
-            }
             SelectedTermBuildStep::Tuple(_)
             | SelectedTermBuildStep::List(_)
             | SelectedTermBuildStep::Map { .. }
