@@ -53,9 +53,31 @@ pub fn maps_from_keys_selected<'call>(
     charge_owner = "continuation"
 )]
 pub fn maps_merge_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
+    let reused = args.with_term_ref_pair(0, 1, |first, second| {
+        let dreamvm_term::LexicalTermClass::Map { pairs: first_size } = first.class()? else {
+            return Ok(None);
+        };
+        let dreamvm_term::LexicalTermClass::Map { pairs: second_size } = second.class()? else {
+            return Ok(None);
+        };
+        let same = first.same_tagged_word(second)?;
+        Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(if same || second_size == 0 {
+            Some(0)
+        } else if first_size == 0 {
+            Some(1)
+        } else {
+            None
+        })
+    });
+    if let Ok(Ok(Some(argument))) = reused {
+        return call
+            .return_argument(args, argument)
+            .expect("return qualified merge operand");
+    }
+    // The existing continuation owns ordered badmap and projection failures.
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(Seed {
         purpose: Purpose::Merge,
     }))

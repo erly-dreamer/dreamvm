@@ -6,7 +6,9 @@ Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 `dreamvm-bif-maps` registers the selected lexical `maps:*` BIF admissions.
 Its bounded `maps:merge/2` continuation validates its map operands in OTP
-argument order, then streams each through the existing association snapshot
+argument order. Exact same-word operands and empty-map merges return the
+original operand through the lexical argument authority, matching OTP's sharing
+behavior. Remaining merges stream each through the existing association snapshot
 service in representation order. Each source contains unique exact keys, so
 merge needs no source-key sort before its canonical construction sort.
 It drains each published association into retained row roots before advancing
