@@ -3972,6 +3972,9 @@ impl CodeServer {
         &self,
         purpose: crate::CodePermissionPurpose,
     ) -> crate::CodePermissionAdmission {
+        if self.closed {
+            return crate::CodePermissionAdmission::Closed;
+        }
         self.code_permission.try_acquire(purpose)
     }
 
@@ -3979,7 +3982,7 @@ impl CodeServer {
     #[doc(hidden)]
     #[must_use]
     pub fn owns_code_permission(&self, permission: &crate::CodePermission) -> bool {
-        permission.belongs_to(&self.code_permission)
+        !self.closed && permission.belongs_to(&self.code_permission)
     }
 
     /// Admit a call that resolves by MFA into the exact current generation.

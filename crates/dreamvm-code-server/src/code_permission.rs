@@ -49,6 +49,8 @@ pub struct CodePermissionRetry {
 /// Nonblocking code permission admission with no source-token transfer.
 #[doc(hidden)]
 pub enum CodePermissionAdmission {
+    /// This code server has closed; no transaction or source transfer is admitted.
+    Closed,
     /// The caller owns the exclusive permission.
     Acquired(CodePermission),
     /// Another transaction owns it; retain the exact source and await release.

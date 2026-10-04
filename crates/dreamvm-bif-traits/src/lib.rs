@@ -287,3 +287,10 @@ pub trait SchedulingPolicy: Send + Sync + 'static {
     /// denominator, so no division is needed.
     const COST_MULTIPLIER_DENOMINATOR: u32;
 }
+
+mod trace_admission;
+#[doc(hidden)]
+pub use trace_admission::{
+    SelectedTraceAdmissionCohort, SelectedTraceAdmissionFailure, SelectedTracePublicationResult,
+    SelectedTracerCallbackOperation, SelectedTracerCallbackResult,
+};

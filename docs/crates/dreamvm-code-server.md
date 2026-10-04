@@ -827,3 +827,8 @@ for the caller's contained protocol. Abandoned tokens release and retire wake
 incidents without a second unwind. The gate has no module cache or callback
 registry. Canonical publication, deletion, purge and NIF-load writers still
 need to join it before tracer callbacks can use it as replacement exclusion.
+
+Closed code servers reject new permission admission without taking source
+state, and retained permissions no longer qualify publication after closure.
+The remaining writer and tracer consumer joins must preserve that same closed
+state before activating this exclusion protocol.

@@ -163,3 +163,12 @@ This representation does not activate custom tracer callback execution.
 The process-independent NIF adapter borrows the existing resource callback
 environment for VM atom, reference, decoding and no-sender delivery operations.
 Its identity query remains None and it acquires no process storage or quota.
+
+The purpose-specific trace admission cohort lends exact callback ownership and
+scoped current-code publication exclusion across caller, queued request and
+target service. It owns no tracer State or resident words. Callback invocation
+uses the existing process-independent VM environment outside guards; the
+publication capability invokes one prepared transaction after exact VM and
+code qualification. Neither an extracted code owner nor reusable scalar
+approval crosses this boundary. Cleanup incidents retain their owned payload
+for contained caller retirement.

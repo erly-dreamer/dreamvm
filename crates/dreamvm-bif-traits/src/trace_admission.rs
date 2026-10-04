@@ -1,0 +1,83 @@
+//! Purpose-specific ownership for a selected custom tracer callback cohort.
+
+use std::sync::Arc;
+
+use dreamvm_term::VmIdentityDomain;
+use erly_symbols::Atom;
+
+use crate::{NifCallOutcome, NifCallTermDocument, NifResourceCallbackEnv};
+
+/// Mandatory OTP custom tracer callback selected from one loaded generation.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SelectedTracerCallbackOperation {
+    /// Invoke `enabled/3` with `[Tag, State, Tracee]`.
+    Enabled,
+    /// Invoke `trace/5` with `[Tag, State, Tracee, Message, Options]`.
+    Trace,
+}
+
+/// Admission failure before callback invocation or target publication.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SelectedTraceAdmissionFailure {
+    /// The owning code server has closed.
+    Closed,
+    /// The requested VM differs from the cohort's owning VM.
+    ForeignVm,
+    /// The exact admitted code generation no longer qualifies.
+    StaleGeneration,
+    /// Arguments do not match the selected callback's declared arity.
+    InvalidArguments,
+}
+
+/// Callback completion or a pre-invocation refusal, with cleanup panic ownership.
+#[doc(hidden)]
+pub type SelectedTracerCallbackResult =
+    std::thread::Result<Result<NifCallOutcome, SelectedTraceAdmissionFailure>>;
+
+/// Scoped publication completion with cleanup panic ownership.
+#[doc(hidden)]
+pub type SelectedTracePublicationResult =
+    std::thread::Result<Result<(), SelectedTraceAdmissionFailure>>;
+
+/// Exact code permission and callable ownership for one tracer admission cohort.
+///
+/// A concrete runtime implementation retains one move-only code permission and
+/// its exact loaded callback generation. Shared references extend that single
+/// permission's lifetime through queued and active target work, including caller
+/// cancellation. They neither mint another permission nor create a module cache.
+///
+/// The cohort owns no tracer State, resident word, process heap or caller PID.
+/// Arguments retain their separate canonical semantic ownership. Final owning
+/// retirement and acknowledgement happen outside registry and resident guards.
+#[doc(hidden)]
+pub trait SelectedTraceAdmissionCohort: Send + Sync {
+    /// Borrow the exact module identity qualified by this cohort.
+    fn module(&self) -> &Atom;
+
+    /// Invoke the selected callback once, outside code, trace and resident guards.
+    ///
+    /// The supplied VM environment has no calling process. Refusal occurs before
+    /// invocation; completed effects and outcomes must be retained across later
+    /// retries, never replayed. Cleanup panic payloads remain owned by the caller.
+    fn invoke(
+        &self,
+        operation: SelectedTracerCallbackOperation,
+        environment: &mut dyn NifResourceCallbackEnv,
+        arguments: &[Arc<NifCallTermDocument>],
+    ) -> SelectedTracerCallbackResult;
+
+    /// Lend current-code publication exclusion to one scoped target transaction.
+    ///
+    /// Verify the exact VM, live permission and current generation before calling
+    /// `publication` exactly once. Retain code exclusion until it returns. The
+    /// closure may publish its already prepared target transaction, but must not
+    /// invoke user callbacks or suspend. On refusal it is not called. This method
+    /// exposes neither a code owner nor a scalar approval reusable after return.
+    fn with_publication_permission(
+        &self,
+        vm: &VmIdentityDomain,
+        publication: &mut dyn FnMut(),
+    ) -> SelectedTracePublicationResult;
+}

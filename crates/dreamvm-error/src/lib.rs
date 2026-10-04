@@ -2880,6 +2880,23 @@ pub enum SelectedTraceChangeOutcome {
     Retired,
 }
 
+/// Progress of one module tracer's code qualification before flag parsing
+/// advances to its state, How, or target validation.
+///
+/// This answer carries no callback capability. `Qualified` is valid only while
+/// the exact yielding wrapper and current option retain the scheduler's
+/// admitted cohort. Publication transfers that same cohort to the target.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingTracerModuleQualification {
+    /// Preserve the current option and retry its existing admission.
+    Pending,
+    /// The module does not provide the required current tracer callbacks.
+    Rejected,
+    /// The scheduler retains the exact module's callback admission cohort.
+    Qualified,
+}
+
 /// Terminal installed by the scheduler's selected trace settlement.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2918,6 +2935,19 @@ pub trait YieldingBinaryWindowPairVisitor {
 /// changed roots and policy state or leaves them byte-for-byte unchanged.
 #[doc(hidden)]
 pub trait YieldingResumeDestination {
+    /// Qualify the current module option without installing a BIF terminal.
+    ///
+    /// A qualified answer requires a retained callback cohort for this exact
+    /// wrapper and option. It cannot authorize a later module or publication
+    /// without transferring that cohort through the selected trace request.
+    fn qualify_tracer_module(
+        &mut self,
+        module: &erly_symbols::Atom,
+    ) -> Result<YieldingTracerModuleQualification, YieldingResumeFailure> {
+        let _ = module;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Install the exact count or badarg terminal before publishing selected
     /// trace membership and its derived process flag aggregate.
     fn settle_trace4(
@@ -3439,6 +3469,23 @@ pub struct YieldingResumeContext<'resume> {
 }
 
 impl<'resume> YieldingResumeContext<'resume> {
+    /// Qualify one current module tracer option while leaving parsing active.
+    ///
+    /// The scheduler retains the callback admission; this scalar answer is
+    /// neither a reusable module approval nor permission to publish a tracer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if this context is terminal or its
+    /// destination cannot qualify the exact current module option.
+    pub fn qualify_tracer_module(
+        &mut self,
+        module: &erly_symbols::Atom,
+    ) -> Result<YieldingTracerModuleQualification, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.qualify_tracer_module(module)
+    }
+
     /// Settle one source-free selected trace request through the scheduler's
     /// process owner and final destination transaction.
     ///

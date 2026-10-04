@@ -7,6 +7,11 @@ continuation protocols shared by the process, interpreter, scheduler, and BIF
 layers. It performs no I/O or scheduling. The process and scheduler own the
 actual heap, mailbox, and dispatch loop.
 
+The module-tracer qualification protocol is nonterminal. Its scalar progress
+answer names no permission: the exact yielding wrapper and current option
+must retain the scheduler's callback cohort until the selected target request
+owns it. Producer acceptance remains restricted until that consumer joins.
+
 ## Exception ownership
 
 `ResidentException` is the process-local exception holder. Its required reason
