@@ -1192,6 +1192,8 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-fiber",
  "dreamvm-host-runtime",
+ "dreamvm-ir",
+ "dreamvm-loader",
  "dreamvm-node",
  "dreamvm-node-substrate",
  "dreamvm-process",

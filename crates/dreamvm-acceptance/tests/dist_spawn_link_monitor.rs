@@ -1,50 +1,13 @@
 //! Two-node distributed-spawn `[link]` / `[monitor]` differential acceptance.
 //!
-//! # The gap this closes
+//! A genuine erly initiator sends DOP_SPAWN_REQUEST over a real distribution
+//! connection. The target scheduler admits the child and its relationships,
+//! and the node owner flushes the exact reply. The child executes the committed
+//! waiting_suspend:watched/0 receive fixture. Its selected terminal close then
+//! produces the reverse EXIT or MONITOR_P_EXIT on the same connection.
 //!
-//! `spawn_request(Node, M, F, A, [link])` and `[monitor]` are feature-complete
-//! on both the single-peer `route_events` path and the live-daemon
-//! drain -> `send_spawn_reply` path. Several chunks could only unit-test at the
-//! drain / router boundary (e.g. `dreamvm-node`'s `daemon_spawn_reply_monitor`
-//! *manually* calls `send_spawn_reply`; `dreamvm-distribution`'s
-//! `spawn_request_round_trip` drives a real inbound request but with **no
-//! options**, so it never exercises link-exit / monitor-DOWN propagation back to
-//! the requester). They routed a "2-node daemon differential verification" gap
-//! to backlog.
-//!
-//! This test closes it end to end, over a REAL wire:
-//!
-//! 1. A genuine erly initiator (peer node B) dials a real `DreamNode` (node A)
-//!    and completes the dist handshake (`DFLAG_SPAWN` advertised).
-//! 2. B sends a real `DOP_SPAWN_REQUEST` with `[link]` (then, in the second
-//!    test, `[monitor]`) addressed to an MFA on A.
-//! 3. A drains the inbound request through its actual `poll_all` ->
-//!    `DistInbox` path and replies through the genuine daemon sequence
-//!    (`apply_dist_spawn_request` -> `send_spawn_reply`), which spawns the child
-//!    on A, records the reverse link / monitor on the peer connection, and emits
-//!    `DOP_SPAWN_REPLY` with the correct flag bit set.
-//! 4. B reads the reply off the wire and asserts the flag bit (link / monitor).
-//! 5. A kills the child (`exit_local_process`); the recorded reverse link /
-//!    monitor drives a `DOP_EXIT` / `DOP_MONITOR_P_EXIT` back to B.
-//! 6. B observes that signal on the wire and asserts the OTP-faithful shape.
-//!
-//! The erly peer IS the differential oracle (ADR 0008): it speaks the same wire
-//! protocol C BEAM speaks, so a divergence in DREAM's reply flags or reverse
-//! signal would be caught here against a real reference codec.
-//!
-//! # Direction scoped
-//!
-//! This verifies the **peer-initiates-into-DREAM** direction (DREAM as the
-//! spawn target / child host). The reverse direction (DREAM as the
-//! spawn_request *initiator* over real dist) cannot be expressed here as a true
-//! two-node wire test: the erly `DistConnection` exposes no public surface to
-//! *accept* an inbound `DOP_SPAWN_REQUEST` and run a child + reverse-signal
-//! state machine -- only DREAM and C BEAM implement the target side. That
-//! direction stays covered by the single-peer `route_events` outbound unit path
-//! plus `dreamvm-cli`'s daemon flush; it is routed to backlog (see the
-//! distribution 2-node verification follow-up) for a real DREAM-to-DREAM
-//! daemon harness once the acceptance suite gains a second live DREAM daemon
-//! with a control-plane to drive `spawn_request` from inside.
+//! The wire assertions retain the request reference, child PID and exact
+//! link/monitor flag bits. The erly peer supplies the reference wire codec.
 //!
 //! # OTP reference
 //!
@@ -78,10 +41,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_distribution::apply_events_to_table;
+use dreamvm_bif_erlang::BifTable;
 use dreamvm_node::DreamNode;
-use dreamvm_process::{DistSpawnOutcome, ExitReason, PendingDistSpawnReply, ProcessTable};
-use dreamvm_resources::{DistEvent, DistInbox, DistInboxReceiver, DistInboxSender};
+use dreamvm_process::ExitReason;
+use dreamvm_sched::Scheduler;
 use erly_erldist::{MonitorTarget, SpawnOption, SpawnResult};
 use erly_erldist_tokio::{
     AsyncAdapter, ConnectOptions, DistConnection, DistEvent as WireEvent, DistMessage, connect,
@@ -99,13 +62,10 @@ const COOKIE: &str = "distspawnlinkmon";
 // ---------------------------------------------------------------------------
 
 /// The DREAM side of the two-node setup: a live `DreamNode` plus the process
-/// table it spawns children into and the dist inbox `poll_all` routes into.
+/// scheduler that admits inbound spawn requests and closes their children.
 struct TargetNode {
     node: DreamNode,
-    proc_table: ProcessTable,
-    atoms: Arc<AtomTable>,
-    dist_tx: DistInboxSender,
-    dist_rx: DistInboxReceiver,
+    scheduler: Scheduler,
 }
 
 impl TargetNode {
@@ -178,18 +138,24 @@ impl TargetNode {
         peer_node: &str,
         epmd_addr: SocketAddr,
     ) -> Result<(Self, DistConnection), String> {
-        let atoms = Arc::new(AtomTable::default());
+        let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let atoms = scheduler.arc_atom_table();
+        scheduler.code_path_mut().add_pathz(
+            dreamvm_test_fixtures::fixture_path("waiting_suspend")
+                .parent()
+                .expect("fixture directory")
+                .to_path_buf(),
+        );
 
-        let mut node = DreamNode::with_epmd(
+        let mut node = DreamNode::with_epmd_in_domain(
             NodeName::parse(node_name).expect("valid node name"),
             COOKIE,
             Arc::clone(&atoms),
             epmd_addr,
+            scheduler.vm_identity_domain().clone(),
         )
         .expect("valid node name")
         .with_visibility(true);
-        let identity_domain = node.identity_domain().clone();
-        let proc_table = ProcessTable::new_in_domain(Arc::clone(&atoms), identity_domain.clone());
         node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
             .await
             .map_err(|e| format!("listen / EPMD register failed: {e:?}"))?;
@@ -238,148 +204,49 @@ impl TargetNode {
             .await
             .map_err(|e| format!("register_inbound_peer failed: {e:?}"))?;
 
-        let (dist_tx, dist_rx) = DistInbox::new_in_domain(identity_domain);
-        Ok((
-            Self {
-                node,
-                proc_table,
-                atoms,
-                dist_tx,
-                dist_rx,
-            },
-            initiator_conn,
-        ))
+        Ok((Self { node, scheduler }, initiator_conn))
     }
 
-    /// Poll the dist pool until at least one inbound `DistEvent::SpawnRequest`
-    /// is routed into the inbox, then drain it and reply exactly as the live
-    /// daemon does: spawn the child via `apply_dist_spawn_request`, then
-    /// `send_spawn_reply` (which records the reverse link / monitor on the peer
-    /// connection and sets the reply flag bits). Returns the spawned child pid.
-    ///
-    /// This reproduces the genuine daemon drain -> flush sequence
-    /// (`dreamvm-cli`'s `flush_pending_dist_spawn_req_replies`) without a full
-    /// `Scheduler` -- the inbound `DistEvent::SpawnRequest` carries the
-    /// wire-decoded `Opts` list, and `send_spawn_reply` is the same
-    /// node method the daemon calls.
+    /// Admit the actual inbound request and flush its selected reply.
     async fn drain_one_spawn_request_and_reply(&mut self) -> dreamvm_term::Pid {
         for _ in 0..200 {
-            let _ = self.node.poll_all(&self.dist_tx).await;
-            let events = self.dist_rx.drain();
-
-            // Non-spawn events (e.g. nothing yet) just get re-applied so the
-            // table stays consistent; the spawn request is the one we act on.
-            let mut child: Option<dreamvm_term::Pid> = None;
-            let mut other: Vec<DistEvent> = Vec::new();
-            for event in events {
-                match event {
-                    DistEvent::SpawnRequest {
-                        request_id,
-                        from,
-                        group_leader,
-                        module,
-                        function,
-                        args,
-                        options,
-                        ..
-                    } => {
-                        child = Some(
-                            self.apply_and_reply(
-                                request_id,
-                                from,
-                                group_leader,
-                                &module,
-                                &function,
-                                args.into_term(),
-                                options.into_term(),
-                            )
-                            .await,
-                        );
-                    }
-                    other_event => other.push(other_event),
-                }
+            self.node
+                .drive_scheduler_boot_once(&mut self.scheduler)
+                .await
+                .expect("distribution drive");
+            for _ in 0..32 {
+                let _ = self.scheduler.run_one();
             }
-            if !other.is_empty() {
-                apply_events_to_table(other, &mut self.proc_table, &self.atoms);
-            }
-            if let Some(pid) = child {
-                return pid;
+            let children = self.scheduler.test_resident_pids();
+            if !children.is_empty() {
+                assert_eq!(children.len(), 1, "only the requested child is resident");
+                let child = children.into_iter().next().unwrap();
+                // The node owner flushes the exact admitted reply and relationships.
+                self.node
+                    .drive_scheduler_boot_once(&mut self.scheduler)
+                    .await
+                    .expect("spawn reply drive");
+                return child;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("no inbound DOP_SPAWN_REQUEST was routed within the budget");
     }
 
-    /// The daemon's drain-arm body: spawn the child locally, build the
-    /// `PendingDistSpawnReply`, then flush it via `DreamNode::send_spawn_reply`.
-    #[allow(clippy::too_many_arguments)]
-    async fn apply_and_reply(
-        &mut self,
-        request_id: dreamvm_term::Ref,
-        from: dreamvm_term::Pid,
-        group_leader: dreamvm_term::Pid,
-        module: &str,
-        function: &str,
-        args: dreamvm_term::Term,
-        options: dreamvm_term::Term,
-    ) -> dreamvm_term::Pid {
-        let peer_node = NodeName::parse(from.node_atom().as_str()).expect("valid peer node");
-
-        let module_idx = self.atoms.intern(module).expect("intern module");
-        let func_idx = self.atoms.intern(function).expect("intern function");
-
-        // Collect the ETF-derived arg list (already a DREAM Term proper list).
-        let spawn_args = collect_list_terms(&args);
-
-        let reply = match self.proc_table.apply_dist_spawn_request(
-            &from,
-            &request_id,
-            group_leader,
-            module_idx,
-            func_idx,
-            spawn_args,
-            &options,
-        ) {
-            DistSpawnOutcome::Spawned {
-                child,
-                link_setup,
-                monitor_setup,
-            } => PendingDistSpawnReply {
-                peer_node,
-                to: from,
-                request_id: request_id.clone(),
-                result: Some(child),
-                error_reason: String::new(),
-                link_setup,
-                monitor_setup,
-            },
-            DistSpawnOutcome::Failed => panic!("spawn must succeed for a valid MFA request"),
-            DistSpawnOutcome::BadOpt => {
-                panic!("the request's option list is inside the accepted set")
+    async fn kill_child(&mut self, child: &dreamvm_term::Pid) {
+        self.scheduler.terminate_process(child, ExitReason::Kill);
+        for _ in 0..200 {
+            let _ = self.scheduler.run_one();
+            self.node
+                .drive_scheduler_boot_once(&mut self.scheduler)
+                .await
+                .expect("child exit distribution drive");
+            if !self.scheduler.test_contains_resident(child) {
+                return;
             }
-        };
-
-        let child = reply.result.clone().expect("Spawned reply carries a child");
-
-        // The exact call the daemon's flush_pending_dist_spawn_req_replies makes.
-        // This records the reverse link / monitor on the peer connection and
-        // sends DOP_SPAWN_REPLY with the link / monitor flag bits.
-        let sent = self
-            .node
-            .send_spawn_reply(
-                &reply.peer_node,
-                &reply.to,
-                reply.request_id,
-                reply.result,
-                &reply.error_reason,
-                reply.link_setup,
-                reply.monitor_setup,
-            )
-            .await
-            .expect("send_spawn_reply must not error");
-        assert!(sent, "peer is connected; the spawn reply must be sent");
-
-        child
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("spawned child did not physically retire within the budget");
     }
 
     /// Tear down the node's connections + listener.
@@ -389,19 +256,6 @@ impl TargetNode {
         }
         self.node.stop_listening();
     }
-}
-
-/// Flatten a DREAM `Term` proper list into a `Vec<Term>` (a small local copy of
-/// the scheduler's `collect_list_terms`; an empty / improper tail terminates).
-fn collect_list_terms(term: &dreamvm_term::Term) -> Vec<dreamvm_term::Term> {
-    use dreamvm_term::ReprView;
-    let mut out = Vec::new();
-    let mut cur = term;
-    while let ReprView::Cons(pair_h, pair_t) = cur.view() {
-        out.push(pair_h.clone());
-        cur = pair_t;
-    }
-    out
 }
 
 /// Build a spawn correlation ref on `peer_node` (what the initiator mints).
@@ -462,8 +316,7 @@ async fn await_spawn_reply(
 /// `DOP_PAYLOAD_EXIT` with the reason as a separate payload
 /// (`erts_dsig_send_exit`, `dist.c:1776`); the erly peer decodes that into
 /// `DistMessage::PayloadExit { from, to, reason, .. }`.
-#[tokio::test(flavor = "multi_thread")]
-async fn spawn_request_link_into_dream_then_child_exit_delivers_exit() {
+async fn spawn_request_link_into_dream_then_child_exit_delivers_exit_body() {
     if !epmd_available() {
         return;
     }
@@ -488,8 +341,8 @@ async fn spawn_request_link_into_dream_then_child_exit_delivers_exit() {
             request_id: request_ref.clone(),
             from: requester.clone(),
             group_leader: requester.clone(),
-            module: erly_symbols::Atom::from_utf8(b"erlang").expect("static"),
-            function: erly_symbols::Atom::from_utf8(b"node").expect("static"),
+            module: erly_symbols::Atom::from_utf8(b"waiting_suspend").expect("static"),
+            function: erly_symbols::Atom::from_utf8(b"watched").expect("static"),
             arity: 0,
             arg_list: EtfTerm::Nil,
             options: vec![SpawnOption::Link].into(),
@@ -519,11 +372,7 @@ async fn spawn_request_link_into_dream_then_child_exit_delivers_exit() {
     );
 
     // A kills the child. The recorded reverse dist_link drives DOP_EXIT to B.
-    target
-        .node
-        .exit_local_process(&child, ExitReason::Kill, &mut target.proc_table)
-        .await
-        .expect("exit_local_process must not error");
+    target.kill_child(&child).await;
 
     // B observes the reverse DOP_EXIT on the wire (the differential oracle).
     let saw_exit = await_wire_exit(&mut initiator, &requester).await;
@@ -574,8 +423,7 @@ async fn await_wire_exit(conn: &mut DistConnection, to: &ErlPid) -> bool {
 /// into `DistMessage::PayloadMonitorPExit { from, to, ref_, reason }` -- the
 /// wire-level shape that `erlang:monitor` / `spawn_opt(.., [monitor])`
 /// resolves to a `{'DOWN', Ref, process, Child, Reason}` mailbox message.
-#[tokio::test(flavor = "multi_thread")]
-async fn spawn_request_monitor_into_dream_then_child_exit_delivers_down() {
+async fn spawn_request_monitor_into_dream_then_child_exit_delivers_down_body() {
     if !epmd_available() {
         return;
     }
@@ -599,8 +447,8 @@ async fn spawn_request_monitor_into_dream_then_child_exit_delivers_down() {
             request_id: request_ref.clone(),
             from: requester.clone(),
             group_leader: requester.clone(),
-            module: erly_symbols::Atom::from_utf8(b"erlang").expect("static"),
-            function: erly_symbols::Atom::from_utf8(b"node").expect("static"),
+            module: erly_symbols::Atom::from_utf8(b"waiting_suspend").expect("static"),
+            function: erly_symbols::Atom::from_utf8(b"watched").expect("static"),
             arity: 0,
             arg_list: EtfTerm::Nil,
             options: vec![SpawnOption::Monitor].into(),
@@ -632,11 +480,7 @@ async fn spawn_request_monitor_into_dream_then_child_exit_delivers_down() {
 
     // A kills the child. The recorded reverse dist_monitor drives a
     // DOP_MONITOR_P_EXIT (keyed on the spawn ref) back to B.
-    target
-        .node
-        .exit_local_process(&child, ExitReason::Kill, &mut target.proc_table)
-        .await
-        .expect("exit_local_process must not error");
+    target.kill_child(&child).await;
 
     // B observes the reverse DOP_MONITOR_P_EXIT on the wire, keyed on the spawn
     // ref -- the differential oracle for the {'DOWN', Ref, process, Child, _}
@@ -686,4 +530,37 @@ async fn await_wire_monitor_p_exit(conn: &mut DistConnection, ref_: &ErlRef, to:
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     false
+}
+
+#[test]
+fn spawn_request_link_into_dream_then_child_exit_delivers_exit() {
+    std::thread::Builder::new()
+        .name("dist-spawn-monitor".to_owned())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime")
+                .block_on(spawn_request_link_into_dream_then_child_exit_delivers_exit_body())
+        })
+        .expect("production scheduler stack")
+        .join()
+        .expect("distributed spawn scenario");
+}
+#[test]
+fn spawn_request_monitor_into_dream_then_child_exit_delivers_down() {
+    std::thread::Builder::new()
+        .name("dist-spawn-monitor".to_owned())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime")
+                .block_on(spawn_request_monitor_into_dream_then_child_exit_delivers_down_body())
+        })
+        .expect("production scheduler stack")
+        .join()
+        .expect("distributed spawn scenario");
 }

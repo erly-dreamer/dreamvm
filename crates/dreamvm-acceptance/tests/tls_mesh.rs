@@ -61,7 +61,7 @@ impl RustProcess for MeshReceiver {
         let mut visitor = MessageVisitor(Vec::new());
         message
             .visit_consuming(&mut visitor)
-            .expect("resident message projects");
+            .unwrap_or_else(|_| panic!("resident message projects"));
         let message = match visitor.0.as_slice() {
             [
                 OwnedTermVisitEvent::BeginTuple { arity: 2 },

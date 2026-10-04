@@ -50,8 +50,8 @@ mod harness;
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -64,8 +64,11 @@ use dreamvm_node::{DreamNode, PendingDistSendBatch};
 use dreamvm_node_substrate::{HostOp, QuiescenceAck, QuiescenceWaitOutcome};
 use dreamvm_process::SpawnOpts;
 use dreamvm_resources::{DistEvent, DistInbox, DistInboxReceiver, DistInboxSender};
-use dreamvm_sched::{RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, ReprView, VmIdentityDomain};
+use dreamvm_rust_process::RustProcess;
+use dreamvm_sched::{RootRustHostConfig, RunResult, Scheduler};
+use dreamvm_term::{
+    AtomIndex, OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Pid as DreamPid, VmIdentityDomain,
+};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom as ErlAtom, NodeName, Pid as ErlPid};
 
@@ -125,6 +128,15 @@ struct SchedulerStartup {
     wiring: PgSchedulerWiring,
 }
 
+type MemberMessages = Arc<Mutex<Vec<OwnedTerm>>>;
+struct MemberReceiver(MemberMessages);
+impl RustProcess for MemberReceiver {
+    fn handle_message_owned(&mut self, message: OwnedTerm) -> Vec<OwnedTerm> {
+        self.0.lock().expect("member observations").push(message);
+        Vec::new()
+    }
+}
+
 enum SchedulerCommand {
     Admit(SyncSender<DreamPid>),
     Whereis {
@@ -133,7 +145,7 @@ enum SchedulerCommand {
     },
     Mailbox {
         pid: DreamPid,
-        reply: SyncSender<Vec<OffHeapTerm>>,
+        reply: SyncSender<Vec<OwnedTerm>>,
     },
     SubscribeBareMonitorNodes {
         subscriber: DreamPid,
@@ -204,7 +216,7 @@ impl PumpedScheduler {
             .expect("mesh scheduler owner returns name observation")
     }
 
-    fn mailbox(&self, pid: &DreamPid) -> Vec<dreamvm_term::Term> {
+    fn mailbox(&self, pid: &DreamPid) -> Vec<OwnedTerm> {
         let (reply, response) = mpsc::sync_channel(1);
         self.commands
             .send(SchedulerCommand::Mailbox {
@@ -215,9 +227,6 @@ impl PumpedScheduler {
         response
             .recv()
             .expect("mesh scheduler owner returns mailbox observation")
-            .into_iter()
-            .map(OffHeapTerm::into_term)
-            .collect()
     }
 
     fn subscribe_bare_monitor_nodes(&self, subscriber: &DreamPid) -> usize {
@@ -279,6 +288,7 @@ impl Drop for PumpedScheduler {
 
 fn run_scheduler_owner(ready: SyncSender<SchedulerStartup>, commands: Receiver<SchedulerCommand>) {
     let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut observations = Vec::new();
     ready
         .send(SchedulerStartup {
             atom_table: scheduler.arc_atom_table(),
@@ -291,7 +301,7 @@ fn run_scheduler_owner(ready: SyncSender<SchedulerStartup>, commands: Receiver<S
         loop {
             match commands.try_recv() {
                 Ok(command) => {
-                    if serve_scheduler_command(command, &mut scheduler) {
+                    if serve_scheduler_command(command, &mut scheduler, &mut observations) {
                         break 'owner;
                     }
                 }
@@ -302,7 +312,7 @@ fn run_scheduler_owner(ready: SyncSender<SchedulerStartup>, commands: Receiver<S
         if matches!(scheduler.run_one(), RunResult::Drained) {
             match commands.recv_timeout(Duration::from_millis(1)) {
                 Ok(command) => {
-                    if serve_scheduler_command(command, &mut scheduler) {
+                    if serve_scheduler_command(command, &mut scheduler, &mut observations) {
                         break;
                     }
                 }
@@ -313,10 +323,22 @@ fn run_scheduler_owner(ready: SyncSender<SchedulerStartup>, commands: Receiver<S
     }
 }
 
-fn serve_scheduler_command(command: SchedulerCommand, scheduler: &mut Scheduler) -> bool {
+fn serve_scheduler_command(
+    command: SchedulerCommand,
+    scheduler: &mut Scheduler,
+    observations: &mut Vec<(DreamPid, MemberMessages)>,
+) -> bool {
     match command {
         SchedulerCommand::Admit(reply) => {
-            let _ = reply.send(scheduler.test_admit_resident(SpawnOpts::default()));
+            let messages = Arc::new(Mutex::new(Vec::new()));
+            let pid = scheduler
+                .admit_root_rust_host(
+                    MemberReceiver(Arc::clone(&messages)),
+                    RootRustHostConfig::new(SpawnOpts::default(), "dynamic-member-receiver"),
+                )
+                .expect("member receiver admission");
+            observations.push((pid.clone(), messages));
+            let _ = reply.send(pid);
             false
         }
         SchedulerCommand::Whereis { name, reply } => {
@@ -328,15 +350,10 @@ fn serve_scheduler_command(command: SchedulerCommand, scheduler: &mut Scheduler)
             false
         }
         SchedulerCommand::Mailbox { pid, reply } => {
-            let messages = scheduler
-                .test_with_resident(&pid, |process| {
-                    process
-                        .inbox
-                        .peek_all()
-                        .iter()
-                        .map(OffHeapTerm::detach)
-                        .collect()
-                })
+            let messages = observations
+                .iter()
+                .find(|(who, _)| who == &pid)
+                .map(|(_, messages)| messages.lock().expect("member observations").clone())
                 .unwrap_or_default();
             let _ = reply.send(messages);
             false
@@ -361,7 +378,10 @@ fn serve_scheduler_command(command: SchedulerCommand, scheduler: &mut Scheduler)
             false
         }
         SchedulerCommand::RouteDist { events, reply } => {
-            scheduler.apply_dist_events(events);
+            for event in events {
+                scheduler.dist_inbox_sender().push(event);
+            }
+            let _ = scheduler.run_one();
             let _ = reply.send(PendingDistSendBatch::take_from(scheduler));
             false
         }
@@ -480,7 +500,7 @@ impl MeshPgNode {
     }
 
     /// Peek at the mailbox of a pid.
-    fn mailbox_of(&self, pid: &DreamPid) -> Vec<dreamvm_term::Term> {
+    fn mailbox_of(&self, pid: &DreamPid) -> Vec<OwnedTerm> {
         self.sched.mailbox(pid)
     }
 
@@ -539,38 +559,21 @@ fn leaf_paths(pki: &ClusterPki, idx: usize) -> (&Path, &Path, &Path) {
     )
 }
 
-/// Whether `msg` is a `{nodeup, victim}` tuple.
-fn is_nodeup(msg: ReprView, victim: &str) -> bool {
-    let ReprView::Tuple(elems) = msg else {
-        return false;
-    };
-    if elems.len() != 2 {
-        return false;
+struct NotificationVisitor(Vec<OwnedTermVisitEvent>);
+impl OwnedTermVisitor for NotificationVisitor {
+    type Error = ();
+    fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), ()> {
+        self.0.push(event);
+        Ok(())
     }
-    let ReprView::Atom(tag) = elems[0].view() else {
-        return false;
-    };
-    let ReprView::Atom(node) = elems[1].view() else {
-        return false;
-    };
-    tag.atom().as_str() == "nodeup" && node.atom().as_str() == victim
 }
-
-/// Whether `msg` is a `{nodedown, victim}` tuple.
-fn is_nodedown(msg: ReprView, victim: &str) -> bool {
-    let ReprView::Tuple(elems) = msg else {
-        return false;
-    };
-    if elems.len() != 2 {
-        return false;
-    }
-    let ReprView::Atom(tag) = elems[0].view() else {
-        return false;
-    };
-    let ReprView::Atom(node) = elems[1].view() else {
-        return false;
-    };
-    tag.atom().as_str() == "nodedown" && node.atom().as_str() == victim
+fn is_notification(msg: OwnedTerm, expected: &str, victim: &str) -> bool {
+    let mut visitor = NotificationVisitor(Vec::new());
+    msg.visit_consuming(&mut visitor)
+        .unwrap_or_else(|_| panic!("notification projects"));
+    matches!(visitor.0.as_slice(), [OwnedTermVisitEvent::BeginTuple { arity: 2 },
+        OwnedTermVisitEvent::Atom(tag), OwnedTermVisitEvent::Atom(node),
+        OwnedTermVisitEvent::End] if tag.as_str() == expected && node.as_str() == victim)
 }
 
 // ---------------------------------------------------------------------------
@@ -750,8 +753,8 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
             n4.pump().await;
             if n1
                 .mailbox_of(&subscriber)
-                .iter()
-                .any(|m| is_nodeup(m.view(), n4_name))
+                .into_iter()
+                .any(|m| is_notification(m, "nodeup", n4_name))
             {
                 return true;
             }
@@ -835,8 +838,8 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
             n1.pump().await;
             if n1
                 .mailbox_of(&subscriber)
-                .iter()
-                .any(|m| is_nodedown(m.view(), n4_name))
+                .into_iter()
+                .any(|m| is_notification(m, "nodedown", n4_name))
             {
                 return true;
             }

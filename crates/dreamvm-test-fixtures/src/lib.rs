@@ -103,6 +103,7 @@ static OS_CMD_TRAP_PARITY_BEAM: &[u8] = include_bytes!("../fixtures/os_cmd_trap_
 static LISTS_PARITY_EDGES_BEAM: &[u8] = include_bytes!("../fixtures/lists_parity_edges.beam");
 // Remote-monitor differential on an unnamed node: external pid returns a ref
 // plus immediate noconnection, while {Name, RemoteNode} raises badarg.
+static SELECTED_MESH_MONITOR_BEAM: &[u8] = include_bytes!("../fixtures/selected_mesh_monitor.beam");
 static REMOTE_MONITOR_UNNAMED_BEAM: &[u8] =
     include_bytes!("../fixtures/remote_monitor_unnamed.beam");
 // Public-MFA differential oracle for max-based rand handler bit extraction,
@@ -2198,6 +2199,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "os_cmd_trap_parity" => OS_CMD_TRAP_PARITY_BEAM,
         "lists_parity_edges" => LISTS_PARITY_EDGES_BEAM,
         "remote_monitor_unnamed" => REMOTE_MONITOR_UNNAMED_BEAM,
+        "selected_mesh_monitor" => SELECTED_MESH_MONITOR_BEAM,
         "removed_get_stacktrace_probe" => REMOVED_GET_STACKTRACE_PROBE_BEAM,
         "rand_max_parity" => RAND_MAX_PARITY_BEAM,
         "crypto_info_completeness" => CRYPTO_INFO_COMPLETENESS_BEAM,
@@ -3178,6 +3180,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "release_restart_intercept_test",
         "remote_call_probe_helper",
         "remote_monitor_unnamed",
+        "selected_mesh_monitor",
         "removed_get_stacktrace_probe",
         "resource_reference_test",
         "ring",

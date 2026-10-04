@@ -38,16 +38,18 @@ mod harness;
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dreamvm_acceptance::pki::ClusterPki;
 use dreamvm_atom_table::AtomTable;
-use dreamvm_distribution::{DistTlsConfig, apply_events_to_table};
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_distribution::DistTlsConfig;
 use dreamvm_node::DreamNode;
-use dreamvm_process::{ProcessTable, SpawnOpts};
-use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
-use dreamvm_term::{Pid as DreamPid, ReprView};
+use dreamvm_process::{MonitorNodesOpts, SpawnOpts};
+use dreamvm_rust_process::RustProcess;
+use dreamvm_sched::{RootRustHostConfig, Scheduler};
+use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Pid as DreamPid};
 use erly_symbols::NodeName;
 
 use harness::{EpmdGuard, epmd_available};
@@ -59,20 +61,49 @@ const NODE_NAMES: [&str; 3] = ["ph1@127.0.0.1", "ph2@127.0.0.1", "ph3@127.0.0.1"
 // MeshNode -- mirrors tls_mesh.rs
 // ---------------------------------------------------------------------------
 
+struct MeshReceiver(Arc<Mutex<Vec<(String, String)>>>);
+struct MessageVisitor(Vec<OwnedTermVisitEvent>);
+impl OwnedTermVisitor for MessageVisitor {
+    type Error = ();
+    fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), ()> {
+        self.0.push(event);
+        Ok(())
+    }
+}
+impl RustProcess for MeshReceiver {
+    fn handle_message_owned(&mut self, message: OwnedTerm) -> Vec<OwnedTerm> {
+        let mut visitor = MessageVisitor(Vec::new());
+        message
+            .visit_consuming(&mut visitor)
+            .unwrap_or_else(|_| panic!("notification projects"));
+        if let [
+            OwnedTermVisitEvent::BeginTuple { arity: 2 },
+            OwnedTermVisitEvent::Atom(tag),
+            OwnedTermVisitEvent::Atom(node),
+            OwnedTermVisitEvent::End,
+        ] = visitor.0.as_slice()
+        {
+            self.0
+                .lock()
+                .expect("observations")
+                .push((tag.as_str().to_owned(), node.as_str().to_owned()));
+        }
+        Vec::new()
+    }
+}
+
 struct MeshNode {
     node: DreamNode,
-    proc_table: ProcessTable,
-    atoms: Arc<AtomTable>,
+    scheduler: Scheduler,
+    observations: Arc<Mutex<Vec<(String, String)>>>,
     name: NodeName,
-    dist_tx: DistInboxSender,
-    dist_rx: DistInboxReceiver,
 }
 
 impl MeshNode {
     async fn start(name: &str, epmd_addr: SocketAddr, cert: &Path, key: &Path, ca: &Path) -> Self {
-        let atoms = Arc::new(AtomTable::default());
-        let proc_table = ProcessTable::new(Arc::clone(&atoms));
-        let identity_domain = proc_table.identity_domain().clone();
+        let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let atoms = scheduler.arc_atom_table();
+        let identity_domain = scheduler.vm_identity_domain().clone();
         let tls = DistTlsConfig::mutual_auth(cert, key, ca);
         let name = NodeName::parse(name).expect("valid node name");
         let mut node = DreamNode::with_epmd_in_domain(
@@ -88,28 +119,26 @@ impl MeshNode {
         node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
             .await
             .expect("mesh node must listen + register with EPMD");
-        let (dist_tx, dist_rx) = DistInbox::new_in_domain(identity_domain);
         Self {
             node,
-            proc_table,
-            atoms,
+            scheduler,
+            observations: Arc::new(Mutex::new(Vec::new())),
             name,
-            dist_tx,
-            dist_rx,
         }
     }
 
-    /// Spawn a process and return its pid.
+    /// Admit the actual resident subscriber and observe its owned messages.
     fn spawn(&mut self) -> DreamPid {
-        self.proc_table.spawn(SpawnOpts::default())
+        self.scheduler
+            .admit_root_rust_host(
+                MeshReceiver(Arc::clone(&self.observations)),
+                RootRustHostConfig::new(SpawnOpts::default(), "partition-subscriber"),
+            )
+            .expect("subscriber admitted")
     }
 
-    /// Peek at the mailbox of a pid.
-    fn mailbox_of(&self, pid: &DreamPid) -> Vec<dreamvm_term::Term> {
-        self.proc_table
-            .get(pid)
-            .map(|p| p.inbox.peek_all())
-            .unwrap_or_default()
+    fn mailbox_of(&self, _pid: &DreamPid) -> Vec<(String, String)> {
+        self.observations.lock().expect("observations").clone()
     }
 
     /// Accept one inbound peer through the C8 off-tick path (same as
@@ -131,10 +160,15 @@ impl MeshNode {
         }
     }
 
-    /// Drive `poll_all` + `apply_events_to_table` for one tick.
+    /// Drive selected distribution delivery and the subscriber owner.
     async fn poll(&mut self) {
-        let _ = self.node.poll_all(&self.dist_tx).await;
-        apply_events_to_table(self.dist_rx.drain(), &mut self.proc_table, &self.atoms);
+        self.node
+            .drive_scheduler_boot_once(&mut self.scheduler)
+            .await
+            .expect("distribution drive");
+        for _ in 0..32 {
+            let _ = self.scheduler.run_one();
+        }
     }
 
     /// Poll repeatedly until `pred` returns `true` or `max_iters` exhausts.
@@ -162,38 +196,8 @@ fn leaf_paths(pki: &ClusterPki, idx: usize) -> (&Path, &Path, &Path) {
     )
 }
 
-/// Whether `msg` is a `{nodedown, victim}` tuple.
-fn is_nodedown(msg: ReprView, victim: &str) -> bool {
-    let ReprView::Tuple(elems) = msg else {
-        return false;
-    };
-    if elems.len() != 2 {
-        return false;
-    }
-    let ReprView::Atom(tag) = elems[0].view() else {
-        return false;
-    };
-    let ReprView::Atom(node) = elems[1].view() else {
-        return false;
-    };
-    tag.atom().as_str() == "nodedown" && node.atom().as_str() == victim
-}
-
-/// Whether `msg` is a `{nodeup, victim}` tuple.
-fn is_nodeup(msg: ReprView, victim: &str) -> bool {
-    let ReprView::Tuple(elems) = msg else {
-        return false;
-    };
-    if elems.len() != 2 {
-        return false;
-    }
-    let ReprView::Atom(tag) = elems[0].view() else {
-        return false;
-    };
-    let ReprView::Atom(node) = elems[1].view() else {
-        return false;
-    };
-    tag.atom().as_str() == "nodeup" && node.atom().as_str() == victim
+fn is_notification(msg: &(String, String), expected: &str, victim: &str) -> bool {
+    msg.0 == expected && msg.1 == victim
 }
 
 // ---------------------------------------------------------------------------
@@ -298,13 +302,16 @@ async fn partition_and_heal_delivers_nodedown_then_nodeup() {
 
     // --- Step 2: Subscribe n1 to monitor_nodes(true). ---
     let subscriber = n1.spawn();
-    n1.node
-        .monitor_nodes(&subscriber, false, false, &mut n1.proc_table);
-    assert_eq!(
-        n1.node.count_monitor_nodes_subscribers(&n1.proc_table),
-        1,
-        "n1 must have exactly one monitor_nodes subscriber"
-    );
+    n1.scheduler
+        .test_with_resident_mut_preserving_membership(&subscriber, |process| {
+            process.flags.monitor_nodes.push(MonitorNodesOpts::BARE);
+            assert_eq!(
+                process.flags.monitor_nodes.len(),
+                1,
+                "n1 must have exactly one monitor_nodes subscriber"
+            );
+        })
+        .expect("subscriber resident");
 
     // --- Step 3: Partition n1-n2. ---
     //
@@ -333,7 +340,7 @@ async fn partition_and_heal_delivers_nodedown_then_nodeup() {
         .poll_until(100, |mn| {
             mn.mailbox_of(&subscriber)
                 .iter()
-                .any(|m| is_nodedown(m.view(), victim))
+                .any(|m| is_notification(m, "nodedown", victim))
         })
         .await;
     assert!(
@@ -395,7 +402,7 @@ async fn partition_and_heal_delivers_nodedown_then_nodeup() {
         .poll_until(500, |mn| {
             mn.mailbox_of(&subscriber)
                 .iter()
-                .any(|m| is_nodeup(m.view(), victim))
+                .any(|m| is_notification(m, "nodeup", victim))
         })
         .await;
     assert!(

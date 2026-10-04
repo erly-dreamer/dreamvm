@@ -111,6 +111,9 @@ erly-rpc-tokio = { workspace = true }
 thiserror = { workspace = true }
 dreamvm-test-epmd = { path = "../dreamvm-test-epmd" }
 # Acceptance fixtures and reference-toolchain discovery.
+# Real monitor command-loop fixture activation under the canonical scheduler.
+dreamvm-ir = { path = "../dreamvm-ir" }
+dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 tempfile = { workspace = true }
