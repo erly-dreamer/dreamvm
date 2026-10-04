@@ -4514,6 +4514,7 @@ impl ProcessTermScope<'_> {
                     base.young_binary_words
                 );
                 debug_assert_eq!(commit.replacement_old_binary_words, base.old_binary_words);
+                self.heap.account_constructed_words(commit.allocation_words);
                 self.heap.settle_region_set_binary_usage(
                     commit.replacement_young_binary_words,
                     commit.replacement_old_binary_words,
@@ -4628,8 +4629,7 @@ impl ProcessTermScope<'_> {
         {
             Some(commit) => {
                 debug_assert!(commit.rewritten_existing_roots.is_none());
-                self.heap
-                    .account_constructed_words(commit.constructed_words);
+                self.heap.account_constructed_words(commit.allocation_words);
                 self.heap.settle_region_set_binary_usage(
                     commit.replacement_young_binary_words,
                     commit.replacement_old_binary_words,
@@ -4760,8 +4760,7 @@ impl ProcessTermScope<'_> {
             capability,
             &rewritten[..complete_count],
         );
-        self.heap
-            .account_constructed_words(commit.constructed_words);
+        self.heap.account_constructed_words(commit.allocation_words);
         self.heap.settle_region_set_binary_usage(
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,
@@ -4840,8 +4839,7 @@ impl ProcessTermScope<'_> {
         ) {
             Ok(Ok(commit)) => {
                 debug_assert!(commit.rewritten_existing_roots.is_none());
-                self.heap
-                    .account_constructed_words(commit.constructed_words);
+                self.heap.account_constructed_words(commit.allocation_words);
                 self.heap.settle_region_set_binary_usage(
                     commit.replacement_young_binary_words,
                     commit.replacement_old_binary_words,
@@ -8030,7 +8028,7 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
                 );
             }
         }
-        heap.account_constructed_words(commit.constructed_words);
+        heap.account_constructed_words(commit.allocation_words);
         heap.settle_region_set_binary_usage(
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,
@@ -8085,7 +8083,7 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
             debug_assert!(rewritten.len() >= complete_root_count);
             roots.publish_rewritten(&heap.region_set, lease, rewritten);
         }
-        heap.account_constructed_words(commit.constructed_words);
+        heap.account_constructed_words(commit.allocation_words);
         heap.settle_region_set_binary_usage(
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,
@@ -8132,6 +8130,7 @@ impl ProcessRegionModuleLiteralTermBuildInstaller<'_, '_> {
             report,
             constructed_objects,
             constructed_words,
+            allocation_words,
             retirement_incident,
         } = heap
             .region_set
@@ -8139,7 +8138,7 @@ impl ProcessRegionModuleLiteralTermBuildInstaller<'_, '_> {
                 lease, root_words, prepared, base,
             )?;
         roots.publish_rewritten(&heap.region_set, lease, &rewritten_existing_roots);
-        heap.account_constructed_words(constructed_words);
+        heap.account_constructed_words(allocation_words);
         heap.settle_region_set_install_report(&report);
         Ok(ProcessRegionModuleLiteralTermBuildCommit {
             built_result: ProcessBuiltTerm {
@@ -8181,12 +8180,13 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
             report,
             constructed_objects,
             constructed_words,
+            allocation_words,
             retirement_incident,
         } = heap
             .region_set
             .install_prepared_same_vm_owned_term_term_build(lease, root_words, prepared, base)?;
         roots.publish_rewritten(&heap.region_set, lease, &rewritten_existing_roots);
-        heap.account_constructed_words(constructed_words);
+        heap.account_constructed_words(allocation_words);
         heap.settle_region_set_install_report(&report);
         Ok(ProcessRegionTermBuildCommit {
             built_result: ProcessBuiltTerm {
@@ -8265,6 +8265,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
             report,
             constructed_objects,
             constructed_words,
+            allocation_words,
             retirement_incident,
         } = match heap
             .region_set
@@ -8280,7 +8281,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
             }
         };
         roots.publish_rewritten(&heap.region_set, lease, &rewritten_existing_roots);
-        heap.account_constructed_words(constructed_words);
+        heap.account_constructed_words(allocation_words);
         heap.settle_region_set_install_report(&report);
         Ok((
             ProcessRegionTermBuildCommit {
@@ -8334,6 +8335,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
             report,
             constructed_objects,
             constructed_words,
+            allocation_words,
             retirement_incident,
         } = match heap
             .region_set
@@ -8349,7 +8351,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
             }
         };
         roots.publish_rewritten(&heap.region_set, lease, &rewritten_existing_roots);
-        heap.account_constructed_words(constructed_words);
+        heap.account_constructed_words(allocation_words);
         heap.settle_region_set_install_report(&report);
         drop((retry_owned, retry_plan));
         let detached = heap
@@ -9343,7 +9345,7 @@ impl ProcessHeap {
     }
 
     fn settle_region_set_install_report(&mut self, report: &RegionSetFragmentInstallReport) {
-        self.account_constructed_words(report.imported_tuple_cons_words);
+        self.account_constructed_words(report.imported_allocation_words);
         self.settle_region_set_binary_usage(
             report.replacement_young_binary_words,
             report.replacement_old_binary_words,

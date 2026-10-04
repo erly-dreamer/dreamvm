@@ -26,13 +26,15 @@ each owner after the running lease ends. Unused supplied roles preserve their
 ordinals without copying unreachable graphs into the destination.
 
 The process heap owns the cumulative committed-construction quantity sampled
-by selected call-memory profiling. Direct result installation adds its newly
-constructed direct words once, after successful lower publication, including a
-commit whose subsequent detach fails. Preparation, reservation, reuse and
-collection relocation do not advance it. Fresh imported tuple/cons words
-advance the same counter once through the existing import report. Reused
-coordinates and canonical literal origins do not advance it. Binary and cold-object semantic accounting remain separate from
-these grounded costs; physical backing or descriptor bytes cannot substitute
+by selected call-memory profiling. Sealed result plans carry semantic
+allocation words separately from physical direct storage and reservation
+sizes. Tuple, cons and canonical identity costs advance the counter once after
+successful publication, including a commit whose subsequent detach fails.
+Preparation, reservation, reuse and collection relocation do not advance it.
+Fresh imported tuple, cons and identity words advance the same counter through
+the existing import report. Reused coordinates and canonical literal origins
+do not advance it. Binary and other cold-object semantic accounting remain
+explicitly uncovered; physical backing or descriptor bytes cannot substitute
 for OTP's allocation quantity.
 
 ## Purpose
