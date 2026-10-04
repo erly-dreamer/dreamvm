@@ -172,6 +172,7 @@ impl CounterRecipe {
             field_roles,
             key_override,
             next: 0,
+            magnitude: None,
         })
     }
 }
@@ -183,6 +184,12 @@ pub(super) struct CounterResultPlan {
     field_roles: Vec<usize>,
     key_override: Option<(usize, usize)>,
     next: usize,
+    magnitude: Option<CounterMagnitude>,
+}
+
+struct CounterMagnitude {
+    limbs: Vec<u64>,
+    count: usize,
 }
 
 impl CounterResultPlan {
@@ -210,14 +217,7 @@ impl CounterResultPlan {
                     SelectedTermBuildProgress::Complete { work: 1 }
                 } else if recipe.updated_fields[field] {
                     let value = recipe.fields[field].as_ref().expect("updated integer");
-                    let (sign, limbs) = value.to_u64_digits();
-                    self.session.apply_bounded(
-                        SelectedTermBuildStep::IntegerMagnitude {
-                            negative: sign == Sign::Minus,
-                            limbs: &limbs,
-                        },
-                        budget,
-                    )?
+                    stage_integer(&mut self.session, &mut self.magnitude, value, budget)?
                 } else {
                     self.session
                         .apply_existing_source_root(self.field_roles[field])?;
@@ -228,14 +228,7 @@ impl CounterResultPlan {
                     .apply_bounded(SelectedTermBuildStep::Tuple(fields), budget)?
             } else if self.next < result_start + results {
                 let value = &recipe.results[self.next - result_start];
-                let (sign, limbs) = value.to_u64_digits();
-                self.session.apply_bounded(
-                    SelectedTermBuildStep::IntegerMagnitude {
-                        negative: sign == Sign::Minus,
-                        limbs: &limbs,
-                    },
-                    budget,
-                )?
+                stage_integer(&mut self.session, &mut self.magnitude, value, budget)?
             } else if recipe.list_result && self.next == result_start + results {
                 self.session
                     .apply_bounded(SelectedTermBuildStep::Nil, budget)?
@@ -259,5 +252,56 @@ impl CounterResultPlan {
             RegionSetTermBuildRejection::Allocation => CounterFailure::Allocation,
             _ => CounterFailure::Badarg,
         })
+    }
+}
+
+/// Materialize one magnitude limb per charged unit. `BigUint::bit` indexes
+/// its backing digit directly on both digit layouts, so resuming never walks
+/// an already visited prefix. Allocation refusal keeps the same owned limbs.
+fn stage_integer(
+    session: &mut SelectedTermBuildSession,
+    pending: &mut Option<CounterMagnitude>,
+    value: &BigInt,
+    budget: usize,
+) -> Result<SelectedTermBuildProgress, RegionSetTermBuildRejection> {
+    if pending.is_none() {
+        let count = usize::try_from(value.magnitude().bits().div_ceil(64))
+            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        let mut limbs = Vec::new();
+        limbs
+            .try_reserve_exact(count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        *pending = Some(CounterMagnitude { limbs, count });
+    }
+    let magnitude = pending.as_mut().expect("retained magnitude");
+    let start = magnitude.limbs.len();
+    let end = magnitude.count.min(start.saturating_add(budget));
+    for ordinal in start..end {
+        let base = u64::try_from(ordinal)
+            .ok()
+            .and_then(|ordinal| ordinal.checked_mul(64))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let mut limb = 0;
+        for bit in 0..64 {
+            if value.magnitude().bit(base + bit) {
+                limb |= 1_u64 << bit;
+            }
+        }
+        magnitude.limbs.push(limb);
+    }
+    let work = end - start;
+    if end != magnitude.count || work == budget {
+        return Ok(SelectedTermBuildProgress::Pending { work });
+    }
+    let limbs = std::mem::take(&mut magnitude.limbs);
+    match session.apply_owned_integer_magnitude(value.sign() == Sign::Minus, limbs) {
+        Ok(()) => {
+            *pending = None;
+            Ok(SelectedTermBuildProgress::Complete { work: work + 1 })
+        }
+        Err((limbs, failure)) => {
+            magnitude.limbs = limbs;
+            Err(failure)
+        }
     }
 }
