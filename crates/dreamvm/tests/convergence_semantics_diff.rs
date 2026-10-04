@@ -259,21 +259,10 @@ fn apply_process_local_state_matches_pinned_otp() {
 /// process reports that process's stack, not this one's.
 #[test]
 fn apply_exception_identity_matches_pinned_otp() {
-    assert_matches_otp_except(
+    assert_matches_otp(
         "convergence_apply_exception",
         "convergence_apply_exception:run()",
-        "`caller_frame_present` is the row that distinguishes \"unwound my \
-         stack\" from \"forwarded someone else's death\".",
-        // A malformed MFA is the one row that differs: OTP's apply/3 pushes an
-        // {erlang, apply, [M, F, A]} frame before raising badarg, DREAM raises
-        // from the caller's frame. Class and reason already match; only the
-        // top stacktrace frame differs. Registered in
-        // docs/reference/otp-parity-gaps.md.
-        &[(
-            "badarg_bad_mfa",
-            "erlang:apply/3's badarg omits OTP's {erlang, apply, [M, F, A]} \
-             stacktrace frame",
-        )],
+        "`caller_frame_present` distinguishes an exception unwinding the caller's stack from forwarding another process's death.",
     );
 }
 
@@ -465,7 +454,8 @@ fn fun_metadata_purged_generation_matches_pinned_otp() {
         stages[0], stages[1],
         "old generation retains exact metadata"
     );
-    assert_eq!(stages[2], metadata_atom("true"), "old generation is purged");
+    // code_server:do_purge/1 reports DidKill, not whether purge completed.
+    assert_eq!(stages[2], metadata_atom("false"), "purge kills no process");
     let EtfTerm::Tuple(purged) = &stages[3] else {
         panic!("purged metadata")
     };

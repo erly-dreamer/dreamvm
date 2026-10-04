@@ -1343,7 +1343,10 @@ impl ResidentEtsTable {
     ///
     /// # Errors
     /// Returns a storage refusal before any metadata result is retained.
-    pub fn snapshot_info_all(&self) -> Result<ResidentEtsInfoValue, ()> {
+    ///
+    /// # Panics
+    /// Panics if an ordinary scalar metadata field has no scalar value.
+    pub fn snapshot_info_all(&self) -> Result<ResidentEtsInfoValue, std::collections::TryReserveError> {
         use ResidentEtsInfoItem as Item;
         // erl_db.c::ets_info_1 prepends these fields to its result list.
         const ITEMS: [(&str, Item); 15] = [
@@ -1364,7 +1367,7 @@ impl ResidentEtsTable {
             ("id", Item::Id),
         ];
         let mut fields = Vec::new();
-        fields.try_reserve_exact(ITEMS.len()).map_err(|_| ())?;
+        fields.try_reserve_exact(ITEMS.len())?;
         let metadata = self
             .metadata
             .read()

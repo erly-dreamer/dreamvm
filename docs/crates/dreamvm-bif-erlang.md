@@ -236,6 +236,8 @@ names are `[]`. Captured environments build through the existing resident
 yielding root inventory, retaining each child across destination retry. The
 local `pid` property reports this VM's init identity, preserving the fun's
 stored creator for ETF. The pinned `erlang.beam` wrapper owns `fun_info/1`.
+External fun arity observations use OTP's eight-bit fun-header arity, while
+the full export arity remains in the canonical identity for other consumers.
 Selected `erlang:+/1` returns the original numeric argument, and selected
 `erlang:'/2` converts both numbers with OTP's word-at-a-time bignum rounding
 before building a finite float. A non-number, conversion overflow, zero

@@ -6,7 +6,7 @@
 
 use std::{path::Path, process::Command};
 
-use dreamvm::Vm;
+use dreamvm::{CodePath, Vm};
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term;
 
@@ -54,11 +54,27 @@ fn public_lists_edge_semantics_match_pinned_otp() {
     let expected = otp_result(&erl, &fixture_dir);
 
     let mut vm = Vm::new();
+    vm.configure_code_path(CodePath::from_dirs(
+        otp.ebin_dirs().expect("pinned OTP code path"),
+    ));
     vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("lists_parity_edges"))
         .expect("lists_parity_edges.beam must load");
     let actual = vm
         .run_scheduled("lists_parity_edges", "run", &[])
-        .expect("lists_parity_edges:run/0 must complete on DREAM");
+        .unwrap_or_else(|error| match error {
+            dreamvm::VmError::CallError(error) => match *error {
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                    let (class, _, reason, stack) = exception.into_parts();
+                    panic!(
+                        "lists_parity_edges:run/0 raised {class:?}, reason={:?}, stack={:?}",
+                        dreamvm_etf::owned_to_etf(reason),
+                        dreamvm_etf::owned_to_etf(stack)
+                    );
+                }
+                other => panic!("lists_parity_edges:run/0 failed: {other:?}"),
+            },
+            other => panic!("lists_parity_edges:run/0 failed: {other:?}"),
+        });
 
     assert_eq!(
         selected_value::into_etf(actual),

@@ -11,7 +11,7 @@
 %%   apply_badarity/0     -- erlang:apply/2 with a wrong-arity fun -> error:{badarity, _}.
 -module(fun_call_test).
 -export([make_fun/0, make_fun_env/1, call_local_fun/1,
-         compose/2, apply_local/2, apply_one/3, apply_observe/2, badfun_raises/0,
+         compose/2, apply_local/2, apply_sequence/3, apply_one/3, apply_observe/2, badfun_raises/0,
          apply_nonfun/0, apply_badarity/0, tail_retire_apply/3, tail_park/0]).
 
 %% make_fun/0
@@ -112,3 +112,9 @@ hold(Value) -> Value.
 
 tail_park() ->
     receive stop -> ok end.
+
+%% Repeated calls share one live process and VM, including VM-global counters.
+apply_sequence(_Fun, _Args, 0) -> [];
+apply_sequence(Fun, Args, Count) ->
+    Value = apply(Fun, Args),
+    [Value | apply_sequence(Fun, Args, Count - 1)].

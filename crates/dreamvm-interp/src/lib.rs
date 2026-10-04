@@ -59456,7 +59456,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         if arity == 1 {
                             let value = match table.snapshot_info_all() {
                                 Ok(value) => value,
-                                Err(()) => return Some(Err(InterpError::EtsSettlementFailed(
+                                Err(_) => return Some(Err(InterpError::EtsSettlementFailed(
                                     ResidentEtsFailure::Allocation,
                                 ))),
                             };

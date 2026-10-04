@@ -4183,6 +4183,12 @@ pub fn bif_fun_info_mfa_1_selected<'call>(
             .map_err(crate::arith::selected_access_exception)?
             .map_err(crate::arith::selected_projection_exception)?
             .ok_or(ExceptionSpec::Badarg)?;
+        // OTP fun_arity reads the eight-bit fun header, not the export MFA.
+        let arity = if metadata.kind() == dreamvm_term::FunKind::External {
+            arity & 0xff
+        } else {
+            arity
+        };
         let function = match metadata.kind() {
             dreamvm_term::FunKind::External => Some(metadata.function().atom().clone()),
             dreamvm_term::FunKind::Local => process.local_fun_name(&metadata),
@@ -4279,6 +4285,8 @@ pub fn bif_fun_info_2_selected<'call>(
                     .map_err(crate::arith::selected_access_exception)?
                     .map_err(crate::arith::selected_projection_exception)?
                     .ok_or(ExceptionSpec::Badarg)?;
+                // Preserve the full export identity while observing OTP's header arity.
+                let arity = if local { arity } else { arity & 0xff };
                 SelectedFunInfoValue::Small(i64::from(arity))
             }
             "env" => SelectedFunInfoValue::Environment(if local {
