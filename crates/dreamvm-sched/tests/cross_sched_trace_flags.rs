@@ -302,5 +302,8 @@ fn builtin_module_tracer_preserves_public_wrapper_and_readback() {
         &tracer,
         "builtin_module_trace",
     );
-    assert_eq!(result, erly_etf::Term::Atom("builtin_module_ok".into()));
+    assert_eq!(
+        result,
+        erly_etf::Term::Atom(erly_symbols::Atom::known("builtin_module_ok"))
+    );
 }
