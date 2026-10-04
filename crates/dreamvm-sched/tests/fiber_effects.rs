@@ -596,7 +596,19 @@ fn exiting_a_fiber_cancels_its_in_flight_eval_runner() {
     };
 
     sched.terminate_process(&fiber, ExitReason::Kill);
-    let _ = sched.run_one();
+    // Owner and child cleanup commit through retained terminal services.
+    for _ in 0..20_000 {
+        if !sched.test_contains_resident(&fiber) && !sched.test_contains_resident(&runner) {
+            break;
+        }
+        if matches!(sched.run_one(), RunResult::Drained) {
+            sched.park_for_io_public(1);
+        }
+    }
+    assert!(
+        !sched.test_contains_resident(&fiber),
+        "the exact owner physically retires"
+    );
 
     assert!(
         !sched.test_contains_resident(&runner),
@@ -1060,7 +1072,19 @@ fn exiting_a_fiber_cancels_its_real_resolver_runner() {
         .expect("the real resolver child is published behind the fiber park");
 
     sched.terminate_process(&fiber, ExitReason::Kill);
-    let _ = sched.run_one();
+    // Owner and child cleanup commit through retained terminal services.
+    for _ in 0..40_000 {
+        if !sched.test_contains_resident(&fiber) && !sched.test_contains_resident(&runner) {
+            break;
+        }
+        if matches!(sched.run_one(), RunResult::Drained) {
+            sched.park_for_io_public(1);
+        }
+    }
+    assert!(
+        !sched.test_contains_resident(&fiber),
+        "the exact owner physically retires"
+    );
     assert!(
         !sched.test_contains_resident(&runner),
         "a resolver child must not outlive its fiber"
@@ -2396,6 +2420,19 @@ fn dropping_parked_multi_call_removes_every_local_monitor() {
     }
 
     sched.terminate_process(&client, ExitReason::Kill);
+    // Owner and child cleanup commit through retained terminal services.
+    for _ in 0..20_000 {
+        if !sched.test_contains_resident(&client) {
+            break;
+        }
+        if matches!(sched.run_one(), RunResult::Drained) {
+            sched.park_for_io_public(1);
+        }
+    }
+    assert!(
+        !sched.test_contains_resident(&client),
+        "the exact owner physically retires"
+    );
     for server in [&first, &second] {
         assert!(
             sched
