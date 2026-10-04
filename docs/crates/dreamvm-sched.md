@@ -3141,6 +3141,13 @@ finite deadline, while structural failures retain the prepared close for
 contained physical retirement. Holder and pending-plan destructors are
 contained, and the chronologically first panic is replayed only after physical
 resident close.
+Rust-host send recipe normalization runs before the resident callback scope.
+A failed prepared send returns its original owner to the outer FIFO driver for
+explicit retirement after that scope ends. Callback event loans similarly
+return their owner on restoration failure. A no-process send retires its
+prepared event batch outside the lease before completing the existing native
+continuation, preserving the first incident without replaying completion.
+
 The active BEAM cut now seals and folds its current arrival-owner claim under the
 complete running inventory, then moves the terminal directly into the
 pre-reserved owner-exit FIFO before releasing the outer lease. Off-slot exits

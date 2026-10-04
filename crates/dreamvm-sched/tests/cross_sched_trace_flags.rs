@@ -293,22 +293,31 @@ fn tracing_a_self_owned_process_still_reports_one_match() {
 
 #[test]
 fn builtin_module_tracer_preserves_public_wrapper_and_readback() {
-    let (mut scheds, placement) = n_scheds(2);
-    let target = spawn_parked_receiver(&mut scheds[SCHED_1], "builtin_target");
-    placement.lock().unwrap().insert(
-        local_pid_key(&target, scheds[SCHED_1].vm_identity_domain()),
-        SCHED_1,
-    );
-    let tracer = spawn_parked_receiver(&mut scheds[SCHED_0], "builtin_tracer");
-    let result = run_trace_fixture(
-        &mut scheds,
-        &placement,
-        &target,
-        &tracer,
-        "builtin_module_trace",
-    );
-    assert_eq!(
-        result,
-        erly_etf::Term::Atom(erly_symbols::Atom::known("builtin_module_ok"))
-    );
+    // Run real wrapper execution on the scheduler runtime's production stack.
+    std::thread::Builder::new()
+        .name("builtin-module-tracer".into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let (mut scheds, placement) = n_scheds(2);
+            let target = spawn_parked_receiver(&mut scheds[SCHED_1], "builtin_target");
+            placement.lock().unwrap().insert(
+                local_pid_key(&target, scheds[SCHED_1].vm_identity_domain()),
+                SCHED_1,
+            );
+            let tracer = spawn_parked_receiver(&mut scheds[SCHED_0], "builtin_tracer");
+            let result = run_trace_fixture(
+                &mut scheds,
+                &placement,
+                &target,
+                &tracer,
+                "builtin_module_trace",
+            );
+            assert_eq!(
+                result,
+                erly_etf::Term::Atom(erly_symbols::Atom::known("builtin_module_ok"))
+            );
+        })
+        .expect("start the production-stack trace fixture")
+        .join()
+        .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
 }

@@ -3877,11 +3877,26 @@ impl Scheduler {
         let Some((context, scheduler_id)) = self.kernel.selected_tracer_runtime() else {
             return;
         };
-        let Some((index, callback, mut event)) = self
+        let (index, callback, mut event) = match self
             .kernel
             .take_selected_send_trace_event(pid, scheduler_id)
-        else {
-            return;
+        {
+            Ok(Some(event)) => event,
+            Ok(None) => return,
+            Err((_, event)) => {
+                if let Some(event) = event {
+                    if let Err(incident) = event.retire() {
+                        self.terminate_process_immediately_with_incident(
+                            pid,
+                            ExitReason::SystemLimit,
+                            incident,
+                        );
+                        return;
+                    }
+                }
+                self.terminate_process(pid, ExitReason::SystemLimit);
+                return;
+            }
         };
         let outcome = if callback {
             let mut environment = crate::SchedulerResourceCallbackEnv::new(&mut self.kernel);
@@ -3894,7 +3909,7 @@ impl Scheduler {
             Ok(Ok(Progress::Complete { work })) => (true, *work, false),
             _ => (true, 0, true),
         };
-        let retired = self.kernel.restore_selected_send_trace_event(
+        let restoration = self.kernel.restore_selected_send_trace_event(
             pid,
             event,
             crate::task::SelectedSendTraceEventDisposition {
@@ -3904,6 +3919,10 @@ impl Scheduler {
                 work,
             },
         );
+        let failed = failed || restoration.is_err();
+        let retired = match restoration {
+            Ok(event) | Err((_, event)) => event,
+        };
         let mut incident = match outcome {
             Err(incident) => Some(incident),
             _ => None,

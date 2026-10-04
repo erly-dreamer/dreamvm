@@ -47,7 +47,7 @@ pub(crate) struct SelectedTracerAdmission {
 
 pub(crate) enum SelectedTracerAdmissionProgress {
     Busy(CodePermissionRetry),
-    Rejected(SelectedTracerQualificationFailure),
+    Rejected,
     Admitted(Arc<SelectedTracerAdmission>),
 }
 
@@ -64,16 +64,12 @@ pub(crate) fn admit_selected_trace_transaction(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !registry.vm_identity_domain().same_vm(vm) {
-            return Ok(SelectedTracerAdmissionProgress::Rejected(
-                SelectedTracerQualificationFailure::ForeignVm,
-            ));
+            return Ok(SelectedTracerAdmissionProgress::Rejected);
         }
         registry.try_code_permission(CodePermissionPurpose::TracerAdmission)
     };
     Ok(match admission {
-        CodePermissionAdmission::Closed => {
-            SelectedTracerAdmissionProgress::Rejected(SelectedTracerQualificationFailure::Closed)
-        }
+        CodePermissionAdmission::Closed => SelectedTracerAdmissionProgress::Rejected,
         CodePermissionAdmission::Busy(retry) => SelectedTracerAdmissionProgress::Busy(retry),
         CodePermissionAdmission::Acquired(permission) => {
             SelectedTracerAdmissionProgress::Admitted(Arc::new(SelectedTracerAdmission {

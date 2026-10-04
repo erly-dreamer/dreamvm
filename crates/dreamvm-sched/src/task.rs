@@ -1380,7 +1380,7 @@ pub(crate) enum PendingResidentSend {
     },
     RetiringNoProcess {
         completion: PendingNativeFiberSendContinuation,
-        admission: crate::process_kernel::PreparedSelectedSendAdmission,
+        admission: Option<crate::process_kernel::PreparedSelectedSendAdmission>,
         ordinary: Vec<PendingResidentOrdinarySendTrace>,
         seq_trace: Option<PendingResidentSeqTraceSend>,
         payload: PendingResidentSendPayload,
@@ -1701,7 +1701,7 @@ impl PendingResidentSend {
             } => {
                 return Self::Prepared {
                     completion: PendingResidentSendCompletion::NativeFiber(completion),
-                    admission: Some(admission),
+                    admission,
                     ordinary,
                     seq_trace,
                     payload,
@@ -2308,21 +2308,7 @@ impl PendingResidentNameRegistry {
         Some(event)
     }
 
-    pub(crate) fn restore_custom_trace_event_at(
-        &mut self,
-        index: usize,
-        event: crate::selected_tracer_event::SelectedTracerEvent,
-    ) {
-        let slot = self
-            .events
-            .get_mut(index)
-            .expect("the original name event slot remains owned");
-        assert!(matches!(
-            slot,
-            Some(PendingResidentNameRegistryTrace::CallbackInFlight)
-        ));
-        *slot = Some(PendingResidentNameRegistryTrace::ModuleEvent(event));
-    }
+
 }
 
 // Keep the move-only transaction inline: advancing a prepared effect or
