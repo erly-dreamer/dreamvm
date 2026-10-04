@@ -24,7 +24,6 @@ use dreamvm_code_server::{CodeServer, LoadedFilename};
 use dreamvm_nif::{Encode, SelectedEncodeContext};
 use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection};
 use erly_etf::Term;
-use erly_node_substrate::NodeSubstrate;
 use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
@@ -383,11 +382,16 @@ impl Encode for LiveLoadedReply {
         let path = dreamvm_term::OwnedTermRolePath::root()
             .tuple_field(1)
             .and_then(|path| path.tuple_field(1))
-            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let mut paths = Vec::new();
+        paths
+            .try_reserve_exact(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        paths.push(path);
         let selected = self
             .request
             .clone()
-            .select_same_backing_roles(vec![path].into_boxed_slice())
+            .select_same_backing_roles(paths.into_boxed_slice())
             .map_err(|failure| match failure.rejection {
                 dreamvm_term::OwnedTermRoleSelectionRejection::Storage => {
                     RegionSetTermBuildRejection::Allocation
