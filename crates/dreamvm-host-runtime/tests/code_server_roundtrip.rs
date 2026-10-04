@@ -335,11 +335,8 @@ fn gen_call_all_loaded_returns_live_modules_over_reply_gen_call() {
         Atom,
         Vec<(Atom, dreamvm_resources::Resource<FilenameResource>)>,
     )>;
-    let (tag, rows): (dreamvm_term::OwnedTerm, FilenameRows) = decode_owned(reply);
-    assert_eq!(
-        dreamvm_etf::owned_to_etf(tag).expect("reference tag"),
-        EtfTerm::Reference(mref)
-    );
+    let (tag, rows): (dreamvm_term::Ref, FilenameRows) = decode_owned(reply);
+    assert_eq!(tag.to_erly(), mref, "retain the exact caller reference");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0, atom("arith"));
     assert_eq!(rows[0].1.len(), 1);
