@@ -1320,6 +1320,7 @@ impl RunningNativeEncodeBuild {
         Self::Fatal(source)
     }
 
+    #[cfg(feature = "beam")]
     fn retry(
         owned: &mut Option<Vec<dreamvm_term::OwnedTerm>>,
         plan: &mut Option<dreamvm_term::PreparedTermBuildPlan>,
