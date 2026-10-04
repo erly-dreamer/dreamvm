@@ -1315,7 +1315,6 @@ impl HostAttachmentStore {
 
     /// Return one active host's exact root-scope identity without exposing its
     /// attachment payload.
-    #[cfg(any(feature = "beam", test))]
     pub(crate) fn active_identity(
         &self,
         pid: &Pid,

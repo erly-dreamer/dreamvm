@@ -7066,6 +7066,7 @@ pub(crate) enum SelectedInboundChannelAliasPublication {
 enum ResidentStagedDrainIntent {
     Service,
     OwnerExit,
+    #[cfg(feature = "beam")]
     RetainedLoadBinaryControl,
 }
 
@@ -8095,7 +8096,7 @@ fn install_native_selected_resident_inbox_publication<'roots, 'owner>(
                 |admission| {
                     let (roots, zero) = admit_native_selected_process_roots(
                         process, state, store, holder, admission,
-                    )?;
+                    ).map_err(|_| ())?;
                     retained_zero_roots = Some(zero);
                     Ok::<_, ()>(roots)
                 },
@@ -11966,7 +11967,7 @@ fn build_native_selected_process_exit_reason<'roots, 'owner>(
             |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
             |admission| {
                 let (roots, zero) =
-                    admit_native_selected_process_roots(process, state, store, holder, admission)?;
+                    admit_native_selected_process_roots(process, state, store, holder, admission).map_err(|_| ())?;
                 retained_zero_roots = Some(zero);
                 Ok::<_, ()>(roots)
             },
@@ -11998,7 +11999,7 @@ fn build_native_selected_process_exit_reason<'roots, 'owner>(
             |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
             |admission| {
                 let (roots, zero) =
-                    admit_native_selected_process_roots(process, state, store, holder, admission)?;
+                    admit_native_selected_process_roots(process, state, store, holder, admission).map_err(|_| ())?;
                 retained_zero_roots = Some(zero);
                 Ok::<_, ()>(roots)
             },
@@ -12275,6 +12276,24 @@ impl NativeSelectedZeroRoots<'_, '_> {
 }
 
 #[cfg(not(feature = "beam"))]
+enum NativeSelectedRootAdmissionFailure {
+    Allocation,
+    Root(dreamvm_term::RegionRootValidationRejection),
+    Inventory,
+}
+
+#[cfg(not(feature = "beam"))]
+impl core::fmt::Debug for NativeSelectedRootAdmissionFailure {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Allocation => formatter.write_str("Allocation"),
+            Self::Root(rejection) => formatter.debug_tuple("Root").field(rejection).finish(),
+            Self::Inventory => formatter.write_str("Inventory"),
+        }
+    }
+}
+
+#[cfg(not(feature = "beam"))]
 fn admit_native_selected_process_roots<'roots, 'owner>(
     process: &'roots mut dreamvm_process::Process,
     state: ProcessStateRootAuthorities,
@@ -12286,23 +12305,29 @@ fn admit_native_selected_process_roots<'roots, 'owner>(
         dreamvm_gc::Rootset<'roots>,
         NativeSelectedZeroRoots<'roots, 'owner>,
     ),
-    (),
+    NativeSelectedRootAdmissionFailure,
 > {
     let expected = process.execution_root_counts().total();
     let mut slots = Vec::new();
-    slots.try_reserve_exact(expected).map_err(|_| ())?;
+    slots.try_reserve_exact(expected)
+        .map_err(|_| NativeSelectedRootAdmissionFailure::Allocation)?;
     if slots.capacity() < expected {
-        return Err(());
+        return Err(NativeSelectedRootAdmissionFailure::Inventory);
     }
-    let mut invalid = false;
+    let mut rejection = None;
     let census = process.visit_execution_roots_mut(|_, slot| {
-        invalid |= admission.admit(*slot).is_err();
+        if let Err(failure) = admission.admit(*slot) {
+            rejection.get_or_insert(failure);
+        }
         slots.push(Some(slot));
     });
-    if invalid || slots.len() != expected {
-        return Err(());
+    if let Some(rejection) = rejection {
+        return Err(NativeSelectedRootAdmissionFailure::Root(rejection));
     }
-    let roots = dreamvm_gc::Rootset::from_complete_slots(slots).ok_or(())?;
+    if slots.len() != expected {
+        return Err(NativeSelectedRootAdmissionFailure::Inventory);
+    }
+    let roots = dreamvm_gc::Rootset::from_complete_slots(slots).ok_or(NativeSelectedRootAdmissionFailure::Inventory)?;
     let (detached, distribution, timers) = state.into_parts();
     let zero = NativeSelectedZeroRoots {
         detached,
@@ -65365,7 +65390,7 @@ impl ProcessKernel {
                             store_roots,
                             holder,
                             admission,
-                        )?;
+                        ).map_err(|_| ())?;
                         retained_zero_roots = Some(zero);
                         Ok::<_, ()>(roots)
                     },
@@ -71856,7 +71881,6 @@ impl ProcessKernel {
                                 |residents| host.drive(residents),
                             )
                         });
-                        #[cfg(feature = "beam")]
                         if matches!(outcome.stop, dreamvm_rust_process::SelectedRustProcessDriveStop::MessageDispatched) {
                             // The callback already consumed its detached owner. A
                             // later collection retry must not replay that callback.
@@ -71945,7 +71969,6 @@ impl ProcessKernel {
             )
         };
         progressed |= host_progressed;
-        #[cfg(feature = "beam")]
         self.collect_drained_rust_host_heaps();
 
         for (pid, selected) in selected_exits {
@@ -71982,7 +72005,7 @@ impl ProcessKernel {
             let Some((directory, key)) = self.host_attachments.active_identity(&pid) else {
                 continue;
             };
-            let Ok((state, residents, mut native_owner)) = self.split_rust_host_gc_owner(
+            let Ok((state, residents, native_owner)) = self.split_rust_host_gc_owner(
                 &pid, directory, crate::host_attachment::RustHostEffectPurpose::Live,
             ) else {
                 continue;
@@ -72007,6 +72030,7 @@ impl ProcessKernel {
                 };
                 let scope = RootScope::split_rust_host(process, authorities, native_owner.reborrow());
                 let inventory = RustHostRootInventory::new(scope, plan);
+                let commit = {
                 let mut zero_roots = None;
                 let commit = heap.collect_with_region_root_inventory_and_max_heap_semantics(
                     term_lease, dreamvm_term::RegionSetCollectionKind::Full,
@@ -72016,16 +72040,159 @@ impl ProcessKernel {
                         zero_roots = Some(zero);
                         Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((roots, post_collection, None))
                     },
-                ).ok()?;
-                drop(zero_roots);
+                );
+                match commit {
+                    Ok(commit) => commit,
+                    Err(dreamvm_gc::ProcessRegionCollectionFailure::Collection(
+                        dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
+                    )) => return None,
+                    Err(failure) => return Some(Err(failure)),
+                }
+                };
                 let _ = process.take_gc_request();
-                Some((commit.stats, commit.retirement_incident))
+                let observation = heap.observation();
+                let max_heap = process.flags.max_heap_size.and_then(|limit| {
+                    let excluded = commit.excluded;
+                    let off_heap = process.flags.message_queue_data_off_heap;
+                    let excluded_before = if off_heap { excluded.young_direct_words_before
+                        .saturating_add(excluded.old_direct_words_before) } else { 0 };
+                    let excluded_after = if off_heap { excluded.young_direct_words_after
+                        .saturating_add(excluded.old_direct_words_after) } else { 0 };
+                    let peak = commit.stats.young_kept.saturating_add(commit.stats.young_dropped)
+                        .saturating_add(commit.stats.old_kept).saturating_add(commit.stats.old_dropped)
+                        .saturating_sub(excluded_before);
+                    let live = observation.young_len.saturating_add(observation.old_len)
+                        .saturating_sub(excluded_after);
+                    let logical = live.max(peak).saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
+                    let reservation = if off_heap { observation.max_heap_young_limit
+                        .saturating_add(observation.old_len.saturating_sub(excluded.old_direct_words_after))
+                    } else { 0 };
+                    let mut total = reservation.max(logical);
+                    // The admitted drain has no mailbox roots or message cells.
+                    if process.flags.max_heap_size_include_shared_binaries {
+                        let shared = observation.bin_vheap.saturating_add(observation.bin_old_vheap)
+                            .saturating_sub(if off_heap { excluded.young_binary_words_after
+                                .saturating_add(excluded.old_binary_words_after) } else { 0 });
+                        total = total.saturating_add(shared);
+                    }
+                    (total > limit).then_some((total, limit,
+                        process.flags.max_heap_size_error_logger, process.flags.max_heap_size_kill))
+                });
+                Some(Ok((commit.stats, commit.retirement_incident, max_heap)))
             });
             lease.restore_origin().expect("host collection restores its exact membership");
-            if let Ok(Some((stats, retirement_incident))) = collected {
+            let collected = collected.expect("an exact RustHost collection retains its execution authority");
+            if let Some(collected) = collected {
+                let (stats, retirement_incident, max_heap) = collected.expect("canonical RustHost collection preserves its complete root invariant");
                 accounting.record(&stats);
                 if retirement_incident {
                     tracing::error!(target: "dreamvm_sched::rust_host", "host collection committed after contained owner retirement panic");
+                }
+                if let Some((total, limit, error_logger, kill)) = max_heap {
+                    if error_logger {
+                        tracing::error!(total_heap_words = total, limit_words = limit,
+                            kill, "max_heap_size limit reached");
+                    }
+                    if kill {
+                        self.exit_process(&pid, ExitReason::Killed);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Native-only composition uses the same collector and its existing
+    /// complete native process-word and zero-root holder admission.
+    #[cfg(not(feature = "beam"))]
+    fn collect_drained_rust_host_heaps(&mut self) {
+        let mut hosts = Vec::new();
+        if hosts.try_reserve_exact(self.host_attachments.pids().count()).is_err() { return; }
+        hosts.extend(self.host_attachments.pids().cloned());
+        for pid in hosts {
+            let Some((directory, _)) = self.host_attachments.active_identity(&pid) else { continue; };
+            let Self { state, residents, host_attachments, fibers, .. } = self;
+            let Some(holder) = native_selected_holder_root_authority(
+                ResidentExecutionKind::RustHost, &pid, directory, host_attachments, fibers,
+            ) else { continue; };
+            let Some(mut lease) = residents.lease_pid(&pid)
+                .expect("an active native host has coherent resident authority") else { continue; };
+            let term_lease = state.term_domain_lease();
+            let collected = lease.with_native_selected_action_gc_scope(|process, mut heap, store, _action| {
+                if process.flags.gc_request.is_none() || process.inbox.message_len() != 0
+                    || process.has_deferred_message_builders()
+                    || matches!(process.status, ProcessStatus::Exiting(_) | ProcessStatus::Exited) { return None; }
+                let min_heap_size = process.flags.min_heap_size;
+                let commit = {
+                let mut zero_roots = None;
+                let commit = heap.collect_with_region_root_inventory_and_max_heap_semantics(
+                    term_lease, dreamvm_term::RegionSetCollectionKind::Full, min_heap_size, 0,
+                    |admission| {
+                        let (roots, zero) = admit_native_selected_process_roots(
+                            process, state.gc_root_authorities(), store, holder, admission,
+                        )?;
+                        zero_roots = Some(zero);
+                        Ok::<_, NativeSelectedRootAdmissionFailure>((roots, dreamvm_gc::ProcessRegionPostCollection::none(), None))
+                    },
+                );
+                match commit {
+                    Ok(commit) => commit,
+                    Err(dreamvm_gc::ProcessRegionCollectionFailure::Collection(
+                        dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
+                    )) => return None,
+                    // Only scratch refusal retries the unchanged collection request.
+                    Err(dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                        NativeSelectedRootAdmissionFailure::Allocation,
+                    )) => return None,
+                    Err(failure) => return Some(Err(failure)),
+                }
+                };
+                let _ = process.take_gc_request();
+                let observation = heap.observation();
+                let max_heap = process.flags.max_heap_size.and_then(|limit| {
+                    let excluded = commit.excluded;
+                    let off_heap = process.flags.message_queue_data_off_heap;
+                    let excluded_before = if off_heap { excluded.young_direct_words_before
+                        .saturating_add(excluded.old_direct_words_before) } else { 0 };
+                    let excluded_after = if off_heap { excluded.young_direct_words_after
+                        .saturating_add(excluded.old_direct_words_after) } else { 0 };
+                    let peak = commit.stats.young_kept.saturating_add(commit.stats.young_dropped)
+                        .saturating_add(commit.stats.old_kept).saturating_add(commit.stats.old_dropped)
+                        .saturating_sub(excluded_before);
+                    let live = observation.young_len.saturating_add(observation.old_len)
+                        .saturating_sub(excluded_after);
+                    let logical = live.max(peak).saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
+                    let reservation = if off_heap { observation.max_heap_young_limit
+                        .saturating_add(observation.old_len.saturating_sub(excluded.old_direct_words_after))
+                    } else { 0 };
+                    let mut total = reservation.max(logical);
+                    // The admitted drain has no mailbox roots or message cells.
+                    if process.flags.max_heap_size_include_shared_binaries {
+                        let shared = observation.bin_vheap.saturating_add(observation.bin_old_vheap)
+                            .saturating_sub(if off_heap { excluded.young_binary_words_after
+                                .saturating_add(excluded.old_binary_words_after) } else { 0 });
+                        total = total.saturating_add(shared);
+                    }
+                    (total > limit).then_some((total, limit,
+                        process.flags.max_heap_size_error_logger, process.flags.max_heap_size_kill))
+                });
+                Some(Ok((commit.stats, commit.retirement_incident, max_heap)))
+            });
+            lease.restore_origin().expect("native host collection restores exact membership");
+            let collected = collected.expect("native host collection retains its execution authority");
+            if let Some(collected) = collected {
+                let (stats, retirement_incident, max_heap) = collected.expect("native host collection preserves its complete root invariant");
+                let _ = stats;
+                if retirement_incident {
+                    tracing::error!(target: "dreamvm_sched::rust_host", "native host collection committed after contained owner retirement panic");
+                }
+                if let Some((total, limit, error_logger, kill)) = max_heap {
+                    if error_logger {
+                        tracing::error!(total_heap_words = total, limit_words = limit,
+                            kill, "max_heap_size limit reached");
+                    }
+                    if kill {
+                        self.exit_process(&pid, ExitReason::Killed);
+                    }
                 }
             }
         }
@@ -73649,7 +73816,7 @@ impl ProcessKernel {
                             store_roots,
                             holder,
                             admission,
-                        )?;
+                        ).map_err(|_| ())?;
                         retained_zero_roots = Some(zero);
                         Ok::<_, ()>(roots)
                     },
