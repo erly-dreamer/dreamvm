@@ -1572,7 +1572,7 @@ pub fn publish_selected_call_pattern_options_if_generation(
         preparation
             .keys
             .len()
-            .saturating_mul(4)
+            .saturating_mul(5)
             .saturating_add(1)
             .saturating_mul(core::mem::size_of::<MatchSpecValue>())
             .saturating_add(
@@ -1585,7 +1585,7 @@ pub fn publish_selected_call_pattern_options_if_generation(
     let mut retired_patterns = Vec::new();
     let mut retired_meta_patterns = Vec::new();
     if retired_patterns
-        .try_reserve_exact(preparation.keys.len().saturating_mul(4).saturating_add(1))
+        .try_reserve_exact(preparation.keys.len().saturating_mul(5).saturating_add(1))
         .is_err()
         || retired_meta_patterns
             .try_reserve_exact(preparation.keys.len())
@@ -1694,6 +1694,36 @@ pub fn publish_selected_call_pattern_options_if_generation(
     for (count_key, global_key, local_key, meta_key, covering) in
         core::mem::take(&mut preparation.keys)
     {
+        // OTP updates every matched function, including exact rows beneath a
+        // wildcard. A broad row alone cannot replace earlier exact overrides.
+        if ordinary {
+            let patterns = if options.local {
+                &mut registry.local_patterns
+            } else {
+                &mut registry.patterns
+            };
+            let exact = if options.local {
+                &local_key
+            } else {
+                &global_key
+            };
+            retired_patterns.extend(patterns.insert(exact.clone(), value.clone()));
+        }
+        // Every nonzero breakpoint operation clears export tracing, even
+        // pause/restart of a class with no existing function breakpoint.
+        if enabling
+            && (options.local
+                || options.meta
+                || options.call_count.is_some()
+                || options.call_time.is_some()
+                || options.call_memory.is_some())
+        {
+            retired_patterns.extend(
+                registry
+                    .patterns
+                    .insert(global_key.clone(), MatchSpecValue::Disable),
+            );
+        }
         if !options.local
             && !options.meta
             && options.call_count.is_none()
@@ -1772,19 +1802,6 @@ pub fn publish_selected_call_pattern_options_if_generation(
                 registry.call_counts.remove(&count_key);
             }
             registry.call_count_patterns.insert(count_key.clone(), next);
-            if next != ProfilePatternState::Disabled {
-                retired_patterns.extend(
-                    registry
-                        .patterns
-                        .insert(global_key.clone(), MatchSpecValue::Disable),
-                );
-            }
-        } else if options.local && enabling {
-            retired_patterns.extend(
-                registry
-                    .patterns
-                    .insert(global_key.clone(), MatchSpecValue::Disable),
-            );
         }
         if let Some(operation) = options.call_time {
             let previous = state(&registry.call_time_patterns, &covering).copied();
@@ -1818,13 +1835,6 @@ pub fn publish_selected_call_pattern_options_if_generation(
                     .retain(|_, frame| frame.mfa != count_key);
             }
             registry.call_time_patterns.insert(count_key.clone(), next);
-            if next != ProfilePatternState::Disabled {
-                retired_patterns.extend(
-                    registry
-                        .patterns
-                        .insert(global_key.clone(), MatchSpecValue::Disable),
-                );
-            }
         }
         if let Some(operation) = options.call_memory {
             let previous = state(&registry.call_memory_patterns, &covering).copied();
@@ -1858,13 +1868,6 @@ pub fn publish_selected_call_pattern_options_if_generation(
                     .retain(|_, frame| frame.mfa != count_key);
             }
             registry.call_memory_patterns.insert(count_key, next);
-            if next != ProfilePatternState::Disabled {
-                retired_patterns.extend(
-                    registry
-                        .patterns
-                        .insert(global_key, MatchSpecValue::Disable),
-                );
-            }
         }
     }
     let is_calls = registry

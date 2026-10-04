@@ -5540,7 +5540,10 @@ enum SelectedTracePatternCompileState {
 
 /// Detached pattern state awaiting guard-free contained retirement.
 #[doc(hidden)]
-#[allow(clippy::large_enum_variant, reason = "cleanup moves the admitted workspace without a fallible allocation")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "cleanup moves the admitted workspace without a fallible allocation"
+)]
 pub enum OwnedTracePatternStateRetirement {
     /// Detached source and unfinished compilation scratch.
     Compiling(SelectedTraceMatchCompileWorkspace),
@@ -5994,7 +5997,10 @@ impl ResidentTraceRetirement {
                 self.meta_pattern = Some(pattern);
             }
             ResidentCodeMutationRetirement::OwnedTracePatternState(state) => {
-                assert!(self.owned_trace_pattern.is_none(), "one pattern state retires before another producer");
+                assert!(
+                    self.owned_trace_pattern.is_none(),
+                    "one pattern state retires before another producer"
+                );
                 self.owned_trace_pattern = Some(state);
             }
             ResidentCodeMutationRetirement::OwnedBuildRecipe(owned, plan) => {
@@ -6051,7 +6057,9 @@ impl ResidentTraceRetirement {
                     self.absorb(ResidentCodeMutationRetirement::Incident(incident));
                 }
                 if let Some(state) = other.owned_trace_pattern {
-                    self.absorb(ResidentCodeMutationRetirement::OwnedTracePatternState(state));
+                    self.absorb(ResidentCodeMutationRetirement::OwnedTracePatternState(
+                        state,
+                    ));
                 }
                 if let Some((owned, plan)) = other.owned_build_recipe {
                     self.absorb(ResidentCodeMutationRetirement::OwnedBuildRecipe(
@@ -16606,7 +16614,9 @@ fn decode_selected_trace_pattern_subject(
                     return Ok(None);
                 }
                 let value = value.as_small().ok_or(())?;
-                u32::try_from(value).map(Some).map_err(|_| ())
+                // Signed small arities outside the callable range match no
+                // functions. Keep them distinct from the wildcard sentinel.
+                Ok(Some(u32::try_from(value).unwrap_or(u32::MAX - 1)))
             })
             .map_err(|_| ())?
             .ok_or(())??;
@@ -34685,15 +34695,23 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     fn retire_selected_trace_pattern_state(&mut self, state: SelectedTracePatternCompileState) {
         let owned = match state {
-            SelectedTracePatternCompileState::Compiling(workspace) => Some(OwnedTracePatternStateRetirement::Compiling(workspace)),
-            SelectedTracePatternCompileState::Ready(program) => Some(OwnedTracePatternStateRetirement::Ready(program)),
-            SelectedTracePatternCompileState::Publication(publication) => Some(OwnedTracePatternStateRetirement::Publication(publication)),
+            SelectedTracePatternCompileState::Compiling(workspace) => {
+                Some(OwnedTracePatternStateRetirement::Compiling(workspace))
+            }
+            SelectedTracePatternCompileState::Ready(program) => {
+                Some(OwnedTracePatternStateRetirement::Ready(program))
+            }
+            SelectedTracePatternCompileState::Publication(publication) => {
+                Some(OwnedTracePatternStateRetirement::Publication(publication))
+            }
             SelectedTracePatternCompileState::AwaitingDetach
             | SelectedTracePatternCompileState::Flags { .. }
             | SelectedTracePatternCompileState::Detaching(_) => None,
         };
         if let Some(owned) = owned {
-            self.retain_resident_code_mutation_retirement(ResidentCodeMutationRetirement::OwnedTracePatternState(owned));
+            self.retain_resident_code_mutation_retirement(
+                ResidentCodeMutationRetirement::OwnedTracePatternState(owned),
+            );
         }
     }
 
@@ -58621,15 +58639,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Ok(source) => source,
                 Err(()) => return Err(self.selected_trace_pattern_badarg(module, arity)),
             };
-            if matches!(
-                source,
-                SelectedTracePatternSourceKind::Pause | SelectedTracePatternSourceKind::Restart
-            ) && options.call_count.is_none()
-                && options.call_time.is_none()
-                && options.call_memory.is_none()
-            {
-                return Err(self.selected_trace_pattern_badarg(module, arity));
-            }
             if options.call_count.is_some() {
                 use dreamvm_bif_erlang::trace::SelectedCallCountOperation as Operation;
                 options.call_count = Some(match source {
@@ -58847,7 +58856,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .selected_trace_pattern_compile
                         .take()
                         .expect("failed selected trace compiler remains installed");
-                    self.process.retire_selected_trace_pattern_state(holder.state);
+                    self.process
+                        .retire_selected_trace_pattern_state(holder.state);
                     if system_limit {
                         return Err(self
                             .process
@@ -59150,7 +59160,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Err(conflict) => {
                 if conflict.missing_session {
                     self.process.retire_selected_trace_pattern_state(
-                        SelectedTracePatternCompileState::Publication(conflict.publication));
+                        SelectedTracePatternCompileState::Publication(conflict.publication),
+                    );
                     if let Some(admission) = holder.plan.meta_admission.take() {
                         self.process.retain_resident_code_mutation_retirement(
                             ResidentCodeMutationRetirement::TraceAdmission(admission),

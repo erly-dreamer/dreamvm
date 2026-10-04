@@ -2173,8 +2173,12 @@ records atomically. A meta record never activates the ordinary call surface.
 Global and local ordinary patterns are also independent surfaces. Global
 `false` preserves a local pattern, while local, meta, and profile `false`
 operations preserve a global pattern. Activating any breakpoint surface
-clears the selected functions' global pattern, and activating a global
-pattern clears their local, meta, and profile breakpoints.
+clears the selected functions' global pattern, including `pause` and
+`restart` when the requested profile class is absent. A global `pause` or
+`restart` without breakpoint flags installs global tracing just like `true`.
+Activating a global pattern clears local, meta, and profile breakpoints.
+Wildcard publication replaces each matched function's earlier exact ordinary
+row as well as the wildcard row, preserving unrelated functions.
 Profile state follows OTP's per-function wildcard coverage. Clearing or
 pausing one concrete MFA under a broader active profile wildcard affects only
 that MFA; sibling functions remain active. This applies independently to
