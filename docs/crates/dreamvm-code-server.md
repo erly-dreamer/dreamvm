@@ -839,3 +839,8 @@ occurs before token withdrawal, preserving the caller's staged vector for its
 existing retry or retirement protocol. Once admitted, ordinary validation and
 abort behavior remain unchanged. Other canonical writer joins and the tracer
 consumer remain required before the exclusion gate is active.
+
+Current-generation deletion also requires the same exact mutation permission.
+Its permission check precedes activation reconciliation or generation movement,
+so rejection preserves the complete current, old and pending state. Caller
+admission remains nonblocking and separate from authored deletion outcomes.

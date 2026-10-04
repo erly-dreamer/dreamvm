@@ -190,7 +190,22 @@ fn prepare_on_load_distinguishes_absent_from_registered_without_candidate() {
     ));
 
     assert_eq!(
-        server.delete_current(&name),
+        {
+            let permission = match server
+                .try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
+            {
+                dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
+                dreamvm_code_server::CodePermissionAdmission::Busy(_) => {
+                    panic!("isolated delete fixture has no concurrent code permission")
+                }
+                dreamvm_code_server::CodePermissionAdmission::Closed => {
+                    panic!("delete fixture code server remains open")
+                }
+            };
+            server
+                .delete_current(&permission, &name)
+                .expect("the exact mutation permit admits fixture deletion")
+        },
         dreamvm_code_server::DeleteResult::Deleted,
     );
     assert!(server.has_old_code(&name));

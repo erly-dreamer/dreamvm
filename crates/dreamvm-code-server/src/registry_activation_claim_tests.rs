@@ -256,7 +256,27 @@ fn malformed_portable_metadata_is_silent_and_retires_its_owner() {
         LoadResult::Loaded,
     );
     assert!(harness.server.observed_nif_interceptions().contains("zstd"));
-    assert_eq!(harness.server.delete_current(&name), DeleteResult::Deleted);
+    assert_eq!(
+        {
+            let permission = match harness
+                .server
+                .try_code_permission(crate::CodePermissionPurpose::Mutation)
+            {
+                crate::CodePermissionAdmission::Acquired(permission) => permission,
+                crate::CodePermissionAdmission::Busy(_) => {
+                    panic!("isolated delete fixture has no concurrent code permission")
+                }
+                crate::CodePermissionAdmission::Closed => {
+                    panic!("delete fixture code server remains open")
+                }
+            };
+            harness
+                .server
+                .delete_current(&permission, &name)
+                .expect("the exact mutation permit admits fixture deletion")
+        },
+        DeleteResult::Deleted
+    );
     harness.server.complete_old_callable_purge_for_test(&name);
     assert!(owner.upgrade().is_none());
 }
@@ -277,7 +297,24 @@ async fn single_claim_is_invisible_exclusive_burned_and_terminally_wakeable() {
     assert!(harness.server.current_module(&module_name).is_none());
     assert!(harness.server.pending_module(&module_name).is_none());
     assert_eq!(
-        harness.server.delete_current(&module_name),
+        {
+            let permission = match harness
+                .server
+                .try_code_permission(crate::CodePermissionPurpose::Mutation)
+            {
+                crate::CodePermissionAdmission::Acquired(permission) => permission,
+                crate::CodePermissionAdmission::Busy(_) => {
+                    panic!("isolated delete fixture has no concurrent code permission")
+                }
+                crate::CodePermissionAdmission::Closed => {
+                    panic!("delete fixture code server remains open")
+                }
+            };
+            harness
+                .server
+                .delete_current(&permission, &module_name)
+                .expect("the exact mutation permit admits fixture deletion")
+        },
         DeleteResult::ActivationReserved,
     );
     let dropped_retry = harness
@@ -380,7 +417,24 @@ async fn single_claim_is_invisible_exclusive_burned_and_terminally_wakeable() {
             .expect("reservation leaves the prior current readable"),
     ));
     assert_eq!(
-        harness.server.delete_current(&module_name),
+        {
+            let permission = match harness
+                .server
+                .try_code_permission(crate::CodePermissionPurpose::Mutation)
+            {
+                crate::CodePermissionAdmission::Acquired(permission) => permission,
+                crate::CodePermissionAdmission::Busy(_) => {
+                    panic!("isolated delete fixture has no concurrent code permission")
+                }
+                crate::CodePermissionAdmission::Closed => {
+                    panic!("delete fixture code server remains open")
+                }
+            };
+            harness
+                .server
+                .delete_current(&permission, &module_name)
+                .expect("the exact mutation permit admits fixture deletion")
+        },
         DeleteResult::ActivationReserved,
     );
     upgrade

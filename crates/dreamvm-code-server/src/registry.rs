@@ -5215,22 +5215,29 @@ impl CodeServer {
     ///
     /// Pending candidates are independent and remain staged. Callers map the
     /// typed outcome to `code:delete/1` or raw `erlang:delete_module/1` terms.
-    pub fn delete_current(&mut self, name: &Atom) -> DeleteResult {
+    /// The exact mutation permission is checked before any module state changes.
+    /// Permission refusal leaves current, old and pending generations untouched.
+    pub fn delete_current(
+        &mut self,
+        permission: &crate::CodePermission,
+        name: &Atom,
+    ) -> Result<DeleteResult, crate::CodePermissionRejection> {
+        self.require_mutation_permission(permission)?;
         if self.module_activation_is_reserved(name) {
-            return DeleteResult::ActivationReserved;
+            return Ok(DeleteResult::ActivationReserved);
         }
         self.reconcile_abandoned_hard_purge(name);
         let Some(entry) = self.modules.get_mut(name) else {
-            return DeleteResult::NotLoaded;
+            return Ok(DeleteResult::NotLoaded);
         };
         if entry.old.is_some() {
-            return DeleteResult::OldOccupied;
+            return Ok(DeleteResult::OldOccupied);
         }
         if entry.curr.is_none() {
-            return DeleteResult::NotLoaded;
+            return Ok(DeleteResult::NotLoaded);
         }
         if entry.nif.as_ref().is_some_and(ModuleNifBinding::is_loading) {
-            return DeleteResult::NifLoadInFlight;
+            return Ok(DeleteResult::NifLoadInFlight);
         }
         if let Some(callable) = entry.callable.take() {
             // A deleted module keeps running the generation it was deleted
@@ -5254,7 +5261,7 @@ impl CodeServer {
                 .then_some(seal)
         });
         entry.debug_assert_callable_pairing();
-        DeleteResult::Deleted
+        Ok(DeleteResult::Deleted)
     }
 
     /// Reverse the most recent [`LoadResult::Upgraded`] swap: re-promote `old`

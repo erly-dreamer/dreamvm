@@ -294,7 +294,25 @@ fn delete_and_purge_move_and_drop_the_generation_binding() {
     let current_owner = current_lease(&server, &name);
     load_successfully(&mut server, current_owner.module());
 
-    assert_eq!(server.delete_current(&name), DeleteResult::Deleted);
+    assert_eq!(
+        {
+            let permission = match server
+                .try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
+            {
+                dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
+                dreamvm_code_server::CodePermissionAdmission::Busy(_) => {
+                    panic!("isolated delete fixture has no concurrent code permission")
+                }
+                dreamvm_code_server::CodePermissionAdmission::Closed => {
+                    panic!("delete fixture code server remains open")
+                }
+            };
+            server
+                .delete_current(&permission, &name)
+                .expect("the exact mutation permit admits fixture deletion")
+        },
+        DeleteResult::Deleted
+    );
     assert_eq!(
         server.begin_module_nif_load(current_owner.module()),
         ModuleNifLoadResult::OldCode
@@ -470,7 +488,22 @@ fn resource_only_and_callback_only_declarations_begin_without_owned_bifs() {
 
     let resource_only_name = atom(RESOURCE_ONLY_MODULE);
     assert_eq!(
-        server.delete_current(&resource_only_name),
+        {
+            let permission = match server
+                .try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
+            {
+                dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
+                dreamvm_code_server::CodePermissionAdmission::Busy(_) => {
+                    panic!("isolated delete fixture has no concurrent code permission")
+                }
+                dreamvm_code_server::CodePermissionAdmission::Closed => {
+                    panic!("delete fixture code server remains open")
+                }
+            };
+            server
+                .delete_current(&permission, &resource_only_name)
+                .expect("the exact mutation permit admits fixture deletion")
+        },
         DeleteResult::Deleted
     );
     assert!(
