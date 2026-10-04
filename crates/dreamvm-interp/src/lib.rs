@@ -54187,7 +54187,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let selected_where_is_file = selected_where_is_file_operation.is_some();
 
         let selected_module_status_operation =
-            if module_name == "code" && func_name == "module_status" && arity == 1 {
+            if module_name == "code" && func_name == "module_status" && arity == 0 {
+                Some(CodeServiceOperation::ModuleStatus(ModuleStatusRequest::All))
+            } else if module_name == "code" && func_name == "module_status" && arity == 1 {
                 let terms = self.proc_ctx.as_deref()?.term_context?;
                 let request =
                     match with_selected_resident_term(terms, self.process.x_regs[0], |value| {
