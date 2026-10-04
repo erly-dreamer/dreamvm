@@ -1222,6 +1222,52 @@ impl CodePath {
         first_error.map_or(Ok(None), Err)
     }
 
+    /// Resolve an application's private directory from the current path.
+    ///
+    /// The first named path entry wins, matching code_server's name lookup.
+    /// A private directory inside an application archive keeps its virtual path.
+    pub fn priv_dir(&self, application: &str) -> Option<PathBuf> {
+        let entry = self.dirs.iter().find(|entry| {
+            let name = entry_app_name(entry);
+            if matches!(name.as_ref(), "ebin" | ".") {
+                return std::env::current_dir()
+                    .ok()
+                    .map(|current| current.join(entry))
+                    .is_some_and(|absolute| entry_app_name(&absolute) == application);
+            }
+            name == application
+        })?;
+        let mut directory = if entry.file_name() == Some(OsStr::new("ebin")) {
+            entry.parent()?.to_path_buf()
+        } else {
+            entry.clone()
+        };
+        if directory.is_relative() {
+            directory = std::env::current_dir().ok()?.join(directory);
+        }
+        if let Some(archive) = directory
+            .parent()
+            .filter(|parent| parent.extension() == Some(OsStr::new("ez")))
+        {
+            directory = archive.with_extension("");
+        }
+        let base = directory.file_name()?.to_string_lossy();
+        let archive = PathBuf::from(format!("{}.ez", directory.to_string_lossy()));
+        // OTP selects the first archive root that can be listed, then tests
+        // its subdirectories. A later root cannot supply a missing priv dir.
+        for name in [application, base.as_ref()] {
+            let root = archive.join(name);
+            if let Some(Some(names)) = self.loader_virtual_list_dir(&root) {
+                let candidate = root.join("priv");
+                if names.iter().any(|name| name == "priv") && self.is_valid_path_entry(&candidate) {
+                    return Some(candidate);
+                }
+                break;
+            }
+        }
+        Some(directory.join("priv"))
+    }
+
     /// Resolve an arbitrary filename on the code path, the `code:where_is_file/1`
     /// primitive (as distinct from `which/1`, which only resolves `<module>.beam`).
     ///

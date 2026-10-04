@@ -2150,3 +2150,9 @@ its caller holder retires. The receipt combines caller and displaced cohort
 references with the exact source and first owned incident. Its source retains
 mutation exclusion until guard-free retirement and final acknowledgement.
 Accepted requests remain target-owned through caller cancellation.
+
+Public `code:priv_dir/1` queries resolve atom and list application names from
+that VM's canonical CodePath and build the path through the retained selected
+compatibility result. Missing or invalid names return `{error, bad_name}`;
+other argument classes execute the genuine OTP wrapper's clause error.
+Local calls in the activated `code` module use the same query producer.

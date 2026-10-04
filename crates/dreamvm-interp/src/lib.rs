@@ -53948,7 +53948,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
         let name = owner.atom(function.name).atom().clone();
-        if !matches!(name.as_str(), "which" | "where_is_file") {
+        if !matches!(name.as_str(), "which" | "where_is_file" | "priv_dir") {
             return None;
         }
         self.try_intercept_code(
@@ -54329,6 +54329,63 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .expect("the process term context retains admitted boolean atoms");
             trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(self.finish_intercept_value(answer, is_tail));
+        }
+
+        if module_name == "code" && func_name == "priv_dir" && arity == 1 {
+            let class = match self.selected_operand_class(&Operand::Register(Register::X(0))) {
+                Ok(class) => class,
+                Err(error) => return Some(Err(error)),
+            };
+            if !matches!(
+                class,
+                LexicalTermClass::Atom | LexicalTermClass::Nil | LexicalTermClass::ListCell
+            ) {
+                return None;
+            }
+            let ctx = self.proc_ctx.as_deref()?;
+            let terms = ctx.term_context?;
+            let path = ctx.code_path.as_ref()?;
+            let owner = self.cur_module.owner().dispatch_borrow();
+            let resident_site = if is_tail {
+                ResidentStatelessBifSite::CallExtOnly
+            } else {
+                ResidentStatelessBifSite::CallExt
+            };
+            if self.process.selected_compatibility_build_replay_ready(
+                resident_site,
+                is_tail,
+                &owner,
+            ) {
+                return Some(
+                    self.process
+                        .replay_selected_compatibility_build(resident_site, is_tail, owner)
+                        .and_then(|()| self.finish_resident_stateless_bif_replay()),
+                );
+            }
+            let application = with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                match value.as_atom().map_err(|_| ())? {
+                    Some(atom) => Ok(atom.as_str().to_owned()),
+                    None => decode_selected_charlist_ref(value),
+                }
+            });
+            let directory = application
+                .ok()
+                .and_then(|application| path.read().ok()?.priv_dir(&application));
+            let answer = match directory {
+                Some(directory) => ResidentCompatibilityBuildAnswer::Charlist(
+                    directory.to_string_lossy().into_owned(),
+                ),
+                None => ResidentCompatibilityBuildAnswer::Tuple2Atoms(
+                    Atom::known("error"),
+                    Atom::known("bad_name"),
+                ),
+            };
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            return Some(
+                self.process
+                    .prepare_selected_compatibility_build(resident_site, is_tail, owner, answer)
+                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
+            );
         }
 
         if module_name == "code"
