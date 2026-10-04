@@ -82504,7 +82504,7 @@ mod tests {
         );
         // A large byte-sized tail beginning between bytes must retain its
         // window rather than repack, and must not advance the live cursor.
-        let mut context_source = sliced_source.clone();
+        let mut context_source = sliced_source;
         context_source.bit_position = 3;
         context_source.bit_end = 635;
         let prepare = |plan: PreparedTermBuildPlan| {
