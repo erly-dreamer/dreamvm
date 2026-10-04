@@ -4370,6 +4370,9 @@ impl Scheduler {
                     task.interp.ip = timeout_ip;
                 }
                 let erl_pid = active_kernel.process().pid.clone();
+                let _call_time_slot = dreamvm_bif_erlang::trace::SelectedCallTimeSlot::enter(
+                    std::sync::Arc::clone(&slot.env.vm_registries), erl_pid.clone(),
+                );
                 slot.apply_autoload_completion(&active_kernel, task, &erl_pid);
                 let mut post_effect = PostBeamSlotEffect::None;
                 let mut on_load_returned = false;

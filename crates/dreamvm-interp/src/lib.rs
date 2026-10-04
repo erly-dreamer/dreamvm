@@ -16737,9 +16737,12 @@ fn decode_selected_trace_pattern_flag(
         } else if value.atom_name_is("call_count").unwrap_or(false) && !options.global {
             options.call_count =
                 Some(dreamvm_bif_erlang::trace::SelectedCallCountOperation::Enable);
+        } else if value.atom_name_is("call_time").unwrap_or(false) && !options.global {
+            options.call_time = Some(dreamvm_bif_erlang::trace::SelectedCallCountOperation::Enable);
         } else if value.atom_name_is("global").unwrap_or(false)
             && !options.local
             && options.call_count.is_none()
+            && options.call_time.is_none()
         {
             options.global = true;
         } else {
@@ -57983,7 +57986,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 });
             };
             if matches!(&subject, SelectedTracePatternSubject::Message(_))
-                && (options.global || options.local || options.call_count.is_some())
+                && (options.global
+                    || options.local
+                    || options.call_count.is_some()
+                    || options.call_time.is_some())
             {
                 return Err(self.selected_trace_pattern_badarg(module, arity));
             }
@@ -57998,12 +58004,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 source,
                 SelectedTracePatternSourceKind::Pause | SelectedTracePatternSourceKind::Restart
             ) && options.call_count.is_none()
+                && options.call_time.is_none()
             {
                 return Err(self.selected_trace_pattern_badarg(module, arity));
             }
             if options.call_count.is_some() {
                 use dreamvm_bif_erlang::trace::SelectedCallCountOperation as Operation;
                 options.call_count = Some(match source {
+                    SelectedTracePatternSourceKind::Disable => Operation::Disable,
+                    SelectedTracePatternSourceKind::Pause => Operation::Pause,
+                    SelectedTracePatternSourceKind::Restart => Operation::Restart,
+                    _ => Operation::Enable,
+                });
+            }
+            if options.call_time.is_some() {
+                use dreamvm_bif_erlang::trace::SelectedCallCountOperation as Operation;
+                options.call_time = Some(match source {
                     SelectedTracePatternSourceKind::Disable => Operation::Disable,
                     SelectedTracePatternSourceKind::Pause => Operation::Pause,
                     SelectedTracePatternSourceKind::Restart => Operation::Restart,
@@ -58181,7 +58197,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .as_ref()
             .is_some_and(|holder| {
                 matches!(holder.state, SelectedTracePatternCompileState::Ready(_))
-                    && holder.plan.options.call_count.is_some()
+                    && (holder.plan.options.call_count.is_some()
+                        || holder.plan.options.call_time.is_some())
                     && !holder.plan.options.local
             })
         {
@@ -58227,7 +58244,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             call.module.as_ref(),
                             call.function.as_ref(),
                             call.arity,
-                            plan.options.local || plan.options.call_count.is_some(),
+                            plan.options.local
+                                || plan.options.call_count.is_some()
+                                || plan.options.call_time.is_some(),
                             &mut |work| {
                                 *fcalls =
                                     fcalls.saturating_sub(i32::try_from(work).unwrap_or(i32::MAX))

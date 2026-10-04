@@ -747,6 +747,8 @@ pub struct SelectedTraceCallPatternOptions {
     pub local: bool,
     /// Operate on the independent call-count breakpoint class.
     pub call_count: Option<SelectedCallCountOperation>,
+    /// Operate on the independent call-time breakpoint class.
+    pub call_time: Option<SelectedCallCountOperation>,
 }
 
 /// A selected trace publication raced a newer registry generation.
@@ -942,9 +944,10 @@ pub fn publish_selected_on_load_pattern_if_generation(
     }
     let registry = sessions.get_or_default_mut(session_id);
     let previous = registry.on_load.is_on;
-    let breakpoint = options.local || options.call_count.is_some();
+    let breakpoint = options.local || options.call_count.is_some() || options.call_time.is_some();
     let on = !matches!(publication, SelectedTracePatternPublication::Disable);
     let enable_count = matches!(options.call_count, Some(SelectedCallCountOperation::Enable));
+    let enable_time = matches!(options.call_time, Some(SelectedCallCountOperation::Enable));
     let mut retired_match = None;
     let mut retired_meta = None;
     let mut retired_tracer = None;
@@ -963,10 +966,12 @@ pub fn publish_selected_on_load_pattern_if_generation(
         (true, true) if on => {
             pattern.local |= options.local;
             pattern.call_count |= enable_count;
+            pattern.call_time |= enable_time;
         }
         (true, true) => {
             pattern.local &= !options.local;
             pattern.call_count &= options.call_count.is_none();
+            pattern.call_time &= options.call_time.is_none();
             pattern.breakpoint = pattern.local
                 || pattern.meta
                 || pattern.call_count
@@ -990,9 +995,9 @@ pub fn publish_selected_on_load_pattern_if_generation(
             pattern.local = options.local;
             pattern.call_count = enable_count;
             pattern.meta = false;
-            pattern.call_time = false;
+            pattern.call_time = enable_time;
             pattern.call_memory = false;
-            pattern.breakpoint = pattern.local || pattern.call_count;
+            pattern.breakpoint = pattern.local || pattern.call_count || pattern.call_time;
             pattern.is_on = pattern.breakpoint;
         }
         _ => {}
@@ -1089,6 +1094,7 @@ struct SelectedModuleReplay {
     global: Vec<(MfaKey, MatchSpecValue)>,
     local: Vec<(MfaKey, MatchSpecValue)>,
     count: Vec<(MfaKey, ProfilePatternState)>,
+    time: Vec<(MfaKey, ProfilePatternState)>,
 }
 
 /// Allocation-complete deferred replay for one successful code publication.
@@ -1118,6 +1124,7 @@ impl PreparedSelectedModuleTracePublication<'_> {
                 .expect("prepared session remains locked");
             let before = ordinary_patterns_active(registry);
             let count_before = profile_patterns_have_active(&registry.call_count_patterns);
+            let time_before = profile_patterns_have_active(&registry.call_time_patterns);
             for replay in modules {
                 let name = replay.module.as_str();
                 let retired = &mut self.retired;
@@ -1137,9 +1144,15 @@ impl PreparedSelectedModuleTracePublication<'_> {
                 });
                 registry.call_count_patterns.retain(|k, _| k.module != name);
                 registry.call_counts.retain(|k, _| k.module != name);
+                registry.call_time_patterns.retain(|k, _| k.module != name);
+                registry.call_times.retain(|k, _| k.module != name);
+                registry
+                    .call_time_cursors
+                    .retain(|_, frame| frame.mfa.module != name);
                 registry.patterns.extend(replay.global);
                 registry.local_patterns.extend(replay.local);
                 registry.call_count_patterns.extend(replay.count);
+                registry.call_time_patterns.extend(replay.time);
             }
             for (before, after, gate) in [
                 (
@@ -1151,6 +1164,11 @@ impl PreparedSelectedModuleTracePublication<'_> {
                     count_before,
                     profile_patterns_have_active(&registry.call_count_patterns),
                     &self.vm.sessions_with_call_count,
+                ),
+                (
+                    time_before,
+                    profile_patterns_have_active(&registry.call_time_patterns),
+                    &self.vm.sessions_with_call_time,
                 ),
             ] {
                 match (before, after) {
@@ -1246,6 +1264,7 @@ pub fn prepare_selected_module_trace_publication<'a>(
         let mut global_capacity = 0usize;
         let mut local_capacity = 0usize;
         let mut count_capacity = 0usize;
+        let mut time_capacity = 0usize;
         for (module, functions, exports) in modules {
             let m = module.as_str();
             let pattern = &registry.on_load;
@@ -1263,6 +1282,12 @@ pub fn prepare_selected_module_trace_publication<'a>(
             })?;
             let mut count = Vec::new();
             count.try_reserve_exact(if pattern.is_on && pattern.call_count {
+                functions.len()
+            } else {
+                0
+            })?;
+            let mut time = Vec::new();
+            time.try_reserve_exact(if pattern.is_on && pattern.call_time {
                 functions.len()
             } else {
                 0
@@ -1308,16 +1333,21 @@ pub fn prepare_selected_module_trace_publication<'a>(
                     if pattern.call_count {
                         count.push((key(m, f.as_str(), *a)?, ProfilePatternState::Active));
                     }
+                    if pattern.call_time {
+                        time.push((key(m, f.as_str(), *a)?, ProfilePatternState::Active));
+                    }
                 }
             }
             global_capacity = global_capacity.saturating_add(global.len());
             local_capacity = local_capacity.saturating_add(local.len());
             count_capacity = count_capacity.saturating_add(count.len());
+            time_capacity = time_capacity.saturating_add(time.len());
             rows.push(SelectedModuleReplay {
                 module: module.clone(),
                 global,
                 local,
                 count,
+                time,
             });
         }
         retired_capacity = retired_capacity
@@ -1327,6 +1357,7 @@ pub fn prepare_selected_module_trace_publication<'a>(
         registry.patterns.try_reserve(global_capacity)?;
         registry.local_patterns.try_reserve(local_capacity)?;
         registry.call_count_patterns.try_reserve(count_capacity)?;
+        registry.call_time_patterns.try_reserve(time_capacity)?;
         replays.push((*id, rows));
     }
     Ok(PreparedSelectedModuleTracePublication {
@@ -1381,6 +1412,7 @@ pub fn publish_selected_call_pattern_options_if_generation(
         .len()
         .saturating_add(registry.local_patterns.len())
         .saturating_add(registry.call_count_patterns.len())
+        .saturating_add(registry.call_time_patterns.len())
         .saturating_mul(2);
     charge(registry_work.saturating_add(function_count.saturating_mul(16)));
     if registry.patterns.try_reserve(function_count + 1).is_err()
@@ -1393,6 +1425,11 @@ pub fn publish_selected_call_pattern_options_if_generation(
             .try_reserve(function_count)
             .is_err()
         || registry.call_counts.try_reserve(function_count).is_err()
+        || registry
+            .call_time_patterns
+            .try_reserve(function_count)
+            .is_err()
+        || registry.call_times.try_reserve(function_count).is_err()
     {
         return Err(SelectedTracePatternPublicationConflict {
             publication,
@@ -1407,8 +1444,9 @@ pub fn publish_selected_call_pattern_options_if_generation(
         .chain(registry.local_patterns.values())
         .any(|value| !matches!(value, MatchSpecValue::Disable));
     let was_count = profile_patterns_have_active(&registry.call_count_patterns);
+    let was_time = profile_patterns_have_active(&registry.call_time_patterns);
     let enabling = !matches!(&publication, SelectedTracePatternPublication::Disable);
-    let ordinary = options.local || options.call_count.is_none();
+    let ordinary = options.local || (options.call_count.is_none() && options.call_time.is_none());
     if ordinary {
         let value = match publication {
             SelectedTracePatternPublication::Enable => MatchSpecValue::Enable,
@@ -1422,10 +1460,18 @@ pub fn publish_selected_call_pattern_options_if_generation(
         }
     }
     for (count_key, global_key, local_key, covering) in core::mem::take(&mut preparation.keys) {
-        if !options.local && options.call_count.is_none() && enabling {
+        if !options.local && options.call_count.is_none() && options.call_time.is_none() && enabling
+        {
             registry
                 .local_patterns
                 .insert(local_key, MatchSpecValue::Disable);
+            registry.call_times.remove(&count_key);
+            registry
+                .call_time_cursors
+                .retain(|_, frame| frame.mfa != count_key);
+            registry
+                .call_time_patterns
+                .insert(count_key.clone(), ProfilePatternState::Disabled);
             registry.call_counts.remove(&count_key);
             registry
                 .call_count_patterns
@@ -1460,16 +1506,54 @@ pub fn publish_selected_call_pattern_options_if_generation(
             if !matches!(operation, SelectedCallCountOperation::Pause) || !installed {
                 registry.call_counts.remove(&count_key);
             }
-            registry.call_count_patterns.insert(count_key, next);
+            registry.call_count_patterns.insert(count_key.clone(), next);
+            if next != ProfilePatternState::Disabled {
+                registry
+                    .patterns
+                    .insert(global_key.clone(), MatchSpecValue::Disable);
+            }
+        } else if options.local && enabling {
+            registry
+                .patterns
+                .insert(global_key.clone(), MatchSpecValue::Disable);
+        }
+        if let Some(operation) = options.call_time {
+            let previous = state(&registry.call_time_patterns, &covering).copied();
+            let installed = matches!(
+                previous,
+                Some(ProfilePatternState::Active | ProfilePatternState::Paused)
+            );
+            let shared_breakpoint = installed
+                || state(&registry.local_patterns, &covering)
+                    .is_some_and(|v| !matches!(v, MatchSpecValue::Disable))
+                || state(&registry.call_count_patterns, &covering)
+                    .is_some_and(|v| !matches!(v, ProfilePatternState::Disabled))
+                || state(&registry.meta_patterns, &covering)
+                    .is_some_and(|v| !matches!(v.match_spec, MatchSpecValue::Disable))
+                || state(&registry.call_memory_patterns, &covering)
+                    .is_some_and(|v| !matches!(v, ProfilePatternState::Disabled));
+            let next = match operation {
+                SelectedCallCountOperation::Disable => ProfilePatternState::Disabled,
+                SelectedCallCountOperation::Pause if installed => ProfilePatternState::Paused,
+                SelectedCallCountOperation::Pause | SelectedCallCountOperation::Restart
+                    if !shared_breakpoint =>
+                {
+                    continue;
+                }
+                _ => ProfilePatternState::Active,
+            };
+            if !matches!(operation, SelectedCallCountOperation::Pause) || !installed {
+                registry.call_times.remove(&count_key);
+                registry
+                    .call_time_cursors
+                    .retain(|_, frame| frame.mfa != count_key);
+            }
+            registry.call_time_patterns.insert(count_key, next);
             if next != ProfilePatternState::Disabled {
                 registry
                     .patterns
                     .insert(global_key, MatchSpecValue::Disable);
             }
-        } else if options.local && enabling {
-            registry
-                .patterns
-                .insert(global_key, MatchSpecValue::Disable);
         }
     }
     let is_calls = registry
@@ -1481,6 +1565,11 @@ pub fn publish_selected_call_pattern_options_if_generation(
     for (before, after, counter) in [
         (was_calls, is_calls, &vm.sessions_with_patterns),
         (was_count, is_count, &vm.sessions_with_call_count),
+        (
+            was_time,
+            profile_patterns_have_active(&registry.call_time_patterns),
+            &vm.sessions_with_call_time,
+        ),
     ] {
         match (before, after) {
             (false, true) => {
@@ -5623,6 +5712,56 @@ fn call_memory_flush_cursor(reg: &mut TraceRegistry, pid: &DreamPid, now_words: 
     }
 }
 
+/// Exact slot accounting for the existing call-time cursors.
+///
+/// Schedule-in resets the open timestamp; schedule-out charges only execution
+/// in this slot. The guard also closes the interval during slot unwinding.
+/// OTP: `beam_bp.c::erts_schedule_time_break`.
+#[doc(hidden)]
+pub struct SelectedCallTimeSlot {
+    vm: std::sync::Arc<crate::vm_registries::VmRegistries>,
+    pid: DreamPid,
+}
+
+impl SelectedCallTimeSlot {
+    /// Begin accounting for the exact VM and process admitted to this slot.
+    pub fn enter(vm: std::sync::Arc<crate::vm_registries::VmRegistries>, pid: DreamPid) -> Self {
+        if vm.sessions_with_call_time.load(Ordering::Relaxed) != 0 {
+            let now = monotonic_micros();
+            let mut sessions = vm
+                .trace
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for registry in sessions.0.values_mut() {
+                if let Some(frame) = registry.call_time_cursors.get_mut(&pid) {
+                    frame.entered_us = now;
+                }
+            }
+        }
+        Self { vm, pid }
+    }
+}
+
+impl Drop for SelectedCallTimeSlot {
+    fn drop(&mut self) {
+        if self.vm.sessions_with_call_time.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let now = monotonic_micros();
+        let mut sessions = self
+            .vm
+            .trace
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for registry in sessions.0.values_mut() {
+            call_time_flush_cursor(registry, &self.pid, now);
+            if let Some(frame) = registry.call_time_cursors.get_mut(&self.pid) {
+                frame.entered_us = now;
+            }
+        }
+    }
+}
+
 /// Record a call-enter for `(pid, module, function, arity)` under any session
 /// that has `call_memory` tracking covering that MFA, charging the process's
 /// cumulative allocated-word count `now_words` so the heap WORDS allocated from
@@ -5897,9 +6036,10 @@ fn call_time_flush_cursor(reg: &mut TraceRegistry, pid: &DreamPid, now: u64) {
 /// (`process_breakpoint_trace_t`) of the currently-running instrumented MFA
 /// plus its entry timestamp; on each call-enter the previously-active MFA's
 /// elapsed time is flushed and the cursor advances. DREAM mirrors that enter-
-/// side flush with a single per-pid slot (no return-restore, to stay out of the
-/// interpreter's tail-call machinery). The COUNT is matched against OTP exactly;
-/// the microseconds are wall-volatile (asserted present, never by value).
+/// side flush with a single per-pid slot. [`SelectedCallTimeSlot`] excludes
+/// scheduled-out intervals. The return hook currently clears rather than
+/// restores the caller cursor, so nested-return attribution remains a separate
+/// parity obligation; publication and slot accounting do not establish it.
 ///
 /// **`process_trace_flags` gate:** OTP only fires the call_time breakpoint when
 /// the calling process has `F_TRACE_CALLS` set (`beam_bp.c::do_session_breakpoint`:

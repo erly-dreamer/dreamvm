@@ -1742,15 +1742,20 @@ side: its loader installs on-load breakpoints once the staging code index is
 committed, so the generation that becomes current starts with no breakpoints and
 an on-load pattern is the one thing entitled to arm it again. Successive
 requests MERGE into the stored one rather than replacing it. Adding
-`[call_count]` to a `[local]` pattern keeps the local scope and its match spec,
+`[call_count]` or `[call_time]` to a `[local]` pattern keeps the local scope and its match spec,
 `pause` neither arms nor clears a class, and a later global request replaces
 every breakpoint class at once, so `trace_info(on_load, Item)` reads back state
 a single request cannot describe. The subject is not exotic: `eprof` and
 `fprof` each install one beside their `{'_','_','_'}` wildcard, so a module
-loaded inside a profiling window is in the profile because of it. Meta remains
-the standing limitation: the request is stored and read back, and the ordinary
-and meta surfaces share one match-spec value at replay, because meta events are
-retained without being executed.
+loaded inside a profiling window is in the profile because of it. Call-time
+publication resets covered accumulators for enable, restart, and clear, while
+pause retains readable counts. Successful module publication replaces the old
+generation's time rows and cursors before installing deferred active rows.
+Slot entry resets open cursor timestamps and slot exit charges elapsed execution,
+so time spent parked or running another process is excluded. The existing
+return hook clears its open cursor rather than restoring a caller frame; this
+cut does not establish complete nested-return timing parity. Meta option
+admission and independent event execution remain unfinished.
 
 That prune retracts a pattern, so it must run exactly once per generation that
 becomes current, and never again for the same one. It is reached from the export
