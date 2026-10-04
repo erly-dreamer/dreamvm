@@ -363,7 +363,7 @@ fn gen_one_location(
 
         let mut sources_section = String::new();
         for (stem, hash) in &source_hashes {
-            sources_section.push_str(&format!("{stem} = \"{hash}\"\n"));
+            sources_section.push_str(&source_hash_entry(stem, hash)?);
         }
 
         let provenance = format!(
@@ -426,6 +426,12 @@ fn gen_one_location(
             compiled
         ))
     }
+}
+
+// Serialize the key as TOML rather than treating dots as table separators.
+fn source_hash_entry(stem: &str, hash: &str) -> Result<String, String> {
+    toml::to_string(&HashMap::from([(stem, hash)]))
+        .map_err(|error| format!("serializing fixture source hash: {error}"))
 }
 
 /// Compute the SHA-256 of a file's bytes and return it as a lowercase hex string.
@@ -1718,7 +1724,7 @@ fn refresh_one_location(loc: &FixtureLocation, workspace_root: &Path) -> Result<
 
     let mut sources_section = String::new();
     for (stem, hash) in &source_hashes {
-        sources_section.push_str(&format!("{stem} = \"{hash}\"\n"));
+        sources_section.push_str(&source_hash_entry(stem, hash)?);
     }
 
     let provenance = format!(
@@ -2141,6 +2147,29 @@ arith     = \"cafebabe\"\n\
             hashes.get("arith").map(String::as_str),
             Some("cafebabe"),
             "arith hash must match"
+        );
+    }
+
+    #[test]
+    fn generated_source_hashes_roundtrip_literal_dotted_module_name() {
+        let directory = tempfile::tempdir().expect("create provenance test directory");
+        let path = directory.path().join("provenance.toml");
+        let ordinary = source_hash_entry("ordinary_module", "ordinary_hash")
+            .expect("serialize bare source key");
+        assert_eq!(ordinary, "ordinary_module = \"ordinary_hash\"\n");
+        let dotted = source_hash_entry("Elixir.PortedNif.Native", "native_hash")
+            .expect("serialize literal dotted source key");
+        std::fs::write(&path, format!("[sources]\n{ordinary}{dotted}"))
+            .expect("write generated source hashes");
+        assert_eq!(
+            read_existing_source_hashes(&path),
+            HashMap::from([
+                ("ordinary_module".to_owned(), "ordinary_hash".to_owned()),
+                (
+                    "Elixir.PortedNif.Native".to_owned(),
+                    "native_hash".to_owned()
+                ),
+            ]),
         );
     }
 
