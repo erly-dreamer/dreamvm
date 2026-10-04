@@ -15733,7 +15733,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         match &target {
             PendingResidentFiberGenCallTarget::Pid(target)
                 if target.local_parts(self.identity_domain()).is_none()
-                    || ResidentCallbackContext::is_alive(&self.context, target) => {}
+                    || self.context.is_alive_observed(target) => {}
             PendingResidentFiberGenCallTarget::Pid(_) => {
                 if let Some(incident) = retire_selected_send_values(source) {
                     crate::host_attachment::retire_panic_contained(incident);
