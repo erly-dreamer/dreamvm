@@ -252,7 +252,7 @@ fn gen_call_all_loaded_returns_live_modules_over_reply_gen_call() {
     let _ = sched.run_one();
     let reply_term = poll_for_reply(&mut sched, &caller_pid, 200);
 
-    // The reply is {Mref, [{arith, Filename}]} -- the bare-Mref tag form.
+    // The reply is {Mref, Modules}, using the caller's bare-Mref tag.
     let EtfTerm::Tuple(pair) = &reply_term else {
         panic!("reply must be a 2-tuple {{Tag, Reply}}, got {reply_term:?}");
     };
@@ -261,23 +261,48 @@ fn gen_call_all_loaded_returns_live_modules_over_reply_gen_call() {
         EtfTerm::Reference(r) => assert_eq!(r, &mref, "reply tag must be the caller's Mref"),
         other => panic!("reply tag must be the bare Mref, got {other:?}"),
     }
-    // [{arith, Filename}] -- a one-element proper list of a 2-tuple.
+    // Current and canonical preloaded rows all remain visible.
     let EtfTerm::List { elements, tail } = &pair[1] else {
         panic!("all_loaded reply must be a list, got {:?}", pair[1]);
     };
-    assert_eq!(elements.len(), 1, "one current module");
-    let EtfTerm::Tuple(entry) = &elements[0] else {
-        panic!("list element must be a {{Module, Filename}} tuple");
-    };
-    assert_eq!(entry.len(), 2, "{{Module, Filename}} arity");
-    assert!(
-        matches!(&entry[0], EtfTerm::Atom(a) if a.as_str() == "arith"),
-        "all_loaded must list the current module, got {:?}",
-        entry[0]
+    let preloaded: Vec<_> = sched
+        .arc_environment()
+        .code_server
+        .lock()
+        .expect("code registry")
+        .preloaded_names()
+        .cloned()
+        .collect();
+    assert_eq!(
+        elements.len(),
+        preloaded.len() + 1,
+        "current and preloaded modules"
     );
+    let find_row = |name: &Atom| {
+        elements
+            .iter()
+            .find_map(|value| match value {
+                EtfTerm::Tuple(fields)
+                    if fields.len() == 2
+                        && matches!(&fields[0], EtfTerm::Atom(module) if module == name) =>
+                {
+                    Some(fields)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing all_loaded module {name}"))
+    };
+    let _ = find_row(&atom("arith"));
+    for module in &preloaded {
+        assert_eq!(
+            find_row(module)[1],
+            atom_term("preloaded"),
+            "preloaded filename"
+        );
+    }
     assert!(
         matches!(tail.as_ref(), EtfTerm::Nil),
-        "one current module -> a single-element proper list"
+        "proper live module list"
     );
 
     // A filename can be an arbitrary proper list, including a native resource.
@@ -331,23 +356,55 @@ fn gen_call_all_loaded_returns_live_modules_over_reply_gen_call() {
         "query the live resource filename"
     );
     let reply = poll_for_owned_reply(&mut sched, &caller_pid, 200);
-    type FilenameRows = Vec<(
-        Atom,
-        Vec<(Atom, dreamvm_resources::Resource<FilenameResource>)>,
-    )>;
-    let (tag, rows): (dreamvm_term::Ref, FilenameRows) = decode_owned(reply);
+    let root = dreamvm_term::OwnedTermRolePath::root();
+    let tag: dreamvm_term::Ref = decode_owned(select_owned_role(
+        &reply,
+        root.tuple_field(0).expect("reply tag path"),
+    ));
     assert_eq!(tag.to_erly(), mref, "retain the exact caller reference");
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].0, atom("arith"));
-    assert_eq!(rows[0].1.len(), 1);
-    assert_eq!(rows[0].1[0].0, atom("filename_resource"));
+    let mut cursor = root.tuple_field(1).expect("module list path");
+    let mut modules = Vec::new();
+    let mut resource_filename = None;
+    for _ in 0..preloaded.len() + 1 {
+        let row = cursor.cons_head().expect("module row path");
+        let module: Atom = decode_owned(select_owned_role(
+            &reply,
+            row.tuple_field(0).expect("module name path"),
+        ));
+        let name = select_owned_role(&reply, row.tuple_field(1).expect("filename path"));
+        if module == atom("arith") {
+            assert!(resource_filename.replace(name).is_none(), "one arith row");
+        } else {
+            assert!(preloaded.contains(&module), "canonical preloaded module");
+            assert_eq!(decode_owned::<Atom>(name), atom("preloaded"));
+        }
+        modules.push(module);
+        cursor = cursor.cons_tail().expect("next module row path");
+    }
     assert!(
-        rows[0].1[0]
+        decode_owned::<Vec<Atom>>(select_owned_role(&reply, cursor)).is_empty(),
+        "proper list with no omitted rows"
+    );
+    modules.sort();
+    let mut expected_modules = preloaded;
+    expected_modules.push(atom("arith"));
+    expected_modules.sort();
+    assert_eq!(
+        modules, expected_modules,
+        "all live module rows are retained"
+    );
+    let rows: Vec<(Atom, dreamvm_resources::Resource<FilenameResource>)> =
+        decode_owned(resource_filename.expect("arith resource filename"));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, atom("filename_resource"));
+    assert!(
+        rows[0]
             .1
             .with_value(|probe| Arc::ptr_eq(&probe.identity, &identity))
             .expect("resource remains open"),
         "the reply preserves resource identity"
     );
+    drop(reply);
     assert_eq!(drops.load(Ordering::SeqCst), 0);
     drop(rows);
     drop(filename);
@@ -450,4 +507,17 @@ fn decode_owned<T: dreamvm_nif::Decode>(source: dreamvm_term::OwnedTerm) -> T {
             _ => panic!("decode exact owned filename reply"),
         };
     }
+}
+
+fn select_owned_role(
+    source: &dreamvm_term::OwnedTerm,
+    path: dreamvm_term::OwnedTermRolePath,
+) -> dreamvm_term::OwnedTerm {
+    source
+        .clone()
+        .select_same_backing_roles(vec![path].into_boxed_slice())
+        .expect("exact reply role")
+        .into_roles()
+        .pop()
+        .expect("one reply role")
 }
