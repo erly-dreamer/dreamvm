@@ -712,7 +712,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .is_some_and(|ets| ets.operation == ResidentEtsOperation::Select);
         if selecting {
             self.process
-                .validate_ets_request(&request)
+                .validate_ets_request_geometry(
+                    &request,
+                    request
+                        .owner
+                        .same_dispatch_owner(&self.cur_module.owner().dispatch_borrow()),
+                )
                 .map_err(InterpError::EtsSettlementFailed)?;
             let ets = self
                 .process
