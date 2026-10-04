@@ -994,8 +994,12 @@ fn fiber_via_send_runs_the_real_resolver_before_common_delivery() {
     let (reason, _) = drive_until_exit(&mut sched, &fiber, 200_000)
         .expect("the via send resumes after common delivery");
     assert!(matches!(reason, SchedulerExitReason::Normal));
-    let message =
-        take_message(&mut sched, &collector).expect("the resolved collector receives the message");
+    let message = (0..200_000)
+        .find_map(|_| {
+            let _ = sched.run_one();
+            take_message(&mut sched, &collector)
+        })
+        .expect("the resolved collector receives the message");
     assert_eq!(
         dreamvm_etf::owned_to_etf(message).unwrap(),
         erly_etf::Term::SmallInteger(47)
