@@ -4759,6 +4759,7 @@ impl ProcessTermScope<'_> {
             capability,
             &rewritten[..complete_count],
         );
+        self.heap.account_constructed_words(commit.constructed_words);
         self.heap.settle_region_set_binary_usage(
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,
@@ -4837,6 +4838,7 @@ impl ProcessTermScope<'_> {
         ) {
             Ok(Ok(commit)) => {
                 debug_assert!(commit.rewritten_existing_roots.is_none());
+                self.heap.account_constructed_words(commit.constructed_words);
                 self.heap.settle_region_set_binary_usage(
                     commit.replacement_young_binary_words,
                     commit.replacement_old_binary_words,
