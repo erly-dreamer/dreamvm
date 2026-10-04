@@ -298,7 +298,7 @@ fn scalar_atom_resolution_closing_the_domain_retains_the_unpublished_plan() {
             failure:
                 ProcessRegionTermBuildPreparationFailure::TermDomain(TermDomainClockRejection::Closing),
         }) => plan,
-        other => panic!("closing atom resolution must refuse publication: {other:?}"),
+        _ => panic!("closing atom resolution must refuse publication"),
     };
     assert_eq!(resolutions, 1);
     assert_eq!(heap.observation(), before);
