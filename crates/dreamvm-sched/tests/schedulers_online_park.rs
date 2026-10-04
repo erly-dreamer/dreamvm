@@ -9,100 +9,47 @@ use std::sync::atomic::Ordering;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{
-    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage, Register,
-    lower,
-};
+use dreamvm_ir::lower;
 use dreamvm_process::ProcessStatus;
-use dreamvm_resources::DistEvent;
+use dreamvm_resources::{DistEvent, OwnedMessageEnvelope, SelectedMessageFrom, StagedToken};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
-use dreamvm_term::{OffHeapTerm, ReprView, Term};
+use dreamvm_term::OwnedTerm;
 
-fn busy_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let module_atom: erly_symbols::Atom = format!("pinned_busy_{suffix}")
-        .parse()
-        .expect("module atom");
-    let function_atom: erly_symbols::Atom = "loop".parse().expect("function atom");
-    let atom_image =
-        PortableModuleAtomImage::deduplicated([module_atom.clone(), function_atom.clone()])
-            .expect("portable atom image");
-    let module_name = atom_image.locus_of(&module_atom).expect("module locus");
-    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
-    let function = atoms.intern("loop").expect("intern function name");
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::CallOnly {
-            arity: 0,
-            label: Label(1),
-        },
-    ];
-    let mut label_offsets = LabelOffsets::new();
-    label_offsets.insert(Label(1), 0);
-    let module = DreamModule::with_defaults(
-        atom_image,
-        module_name,
-        vec![FunctionIr {
-            name: function_locus,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-    (module, function)
+fn on_beam_stack(name: &str, run: fn()) {
+    let outcome = std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(dreamvm_interp::BEAM_INTERP_STACK_SIZE)
+        .spawn(run)
+        .expect("spawn BEAM interpreter thread")
+        .join();
+    if let Err(incident) = outcome {
+        std::panic::resume_unwind(incident);
+    }
 }
 
-fn receive_once_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let module_atom: erly_symbols::Atom = format!("pinned_receive_{suffix}")
-        .parse()
-        .expect("module atom");
-    let function_atom: erly_symbols::Atom = "loop".parse().expect("function atom");
-    let atom_image =
-        PortableModuleAtomImage::deduplicated([module_atom.clone(), function_atom.clone()])
-            .expect("portable atom image");
-    let module_name = atom_image.locus_of(&module_atom).expect("module locus");
-    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
-    let function = atoms.intern("loop").expect("intern function name");
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::LoopRec {
-            fail: Label(2),
-            dst: Register::X(0),
-        },
-        Instruction::RemoveMessage,
-        Instruction::Return,
-        Instruction::Label { n: 2 },
-        Instruction::Wait { start: Label(1) },
-    ];
-    let mut label_offsets = LabelOffsets::new();
-    label_offsets.insert(Label(1), 0);
-    label_offsets.insert(Label(2), 4);
-    let module = DreamModule::with_defaults(
-        atom_image,
-        module_name,
-        vec![FunctionIr {
-            name: function_locus,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-    (module, function)
-}
-
-fn spawn_parked_receiver(scheduler: &mut Scheduler, suffix: &str) -> dreamvm_term::Pid {
-    let (module, function) = receive_once_module(scheduler.atom_table(), suffix);
+fn spawn_fixture(
+    scheduler: &mut Scheduler,
+    fixture: &str,
+    entry: &str,
+    args: Vec<OwnedTerm>,
+) -> dreamvm_term::Pid {
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
+        .expect("parse committed fixture");
+    let module = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower committed fixture");
     let module = scheduler
         .activate_portable_module(std::sync::Arc::new(module))
-        .expect("activate parked receiver module");
-    let pid = scheduler.spawn_activated_module(
-        module,
-        EntryPoint {
-            function,
-            args: Vec::new(),
-        },
-        SpawnOpts::default(),
+        .expect("activate committed fixture");
+    let function = scheduler.atom_table().intern(entry).expect("entry atom");
+    scheduler.spawn_activated_module(module, EntryPoint { function, args }, SpawnOpts::default())
+}
+
+fn spawn_parked_receiver(scheduler: &mut Scheduler) -> dreamvm_term::Pid {
+    let pid = spawn_fixture(
+        scheduler,
+        "selected_send_destinations",
+        "receive_one",
+        vec![],
     );
     for _ in 0..16 {
         if matches!(scheduler.run_one(), RunResult::Drained) {
@@ -132,19 +79,15 @@ fn set_online(scheduler: &Scheduler, count: usize) {
 
 #[test]
 fn reported_offline_owner_runs_pinned_runnable_residue() {
-    let mut schedulers = build_schedulers(2);
-    let (module, function) = busy_loop_module(schedulers[1].atom_table(), "offline");
-    let module = schedulers[1]
-        .activate_portable_module(std::sync::Arc::new(module))
-        .expect("activate offline-owner module");
-    let pid = schedulers[1].spawn_activated_module(
-        module,
-        EntryPoint {
-            function,
-            args: Vec::new(),
-        },
-        SpawnOpts::default(),
+    on_beam_stack(
+        "reported_offline_owner_runs_pinned_runnable_residue",
+        reported_offline_owner_runs_pinned_runnable_residue_on_stack,
     );
+}
+
+fn reported_offline_owner_runs_pinned_runnable_residue_on_stack() {
+    let mut schedulers = build_schedulers(2);
+    let pid = spawn_fixture(&mut schedulers[1], "signal_drain_sites", "spin", vec![]);
 
     set_online(&schedulers[0], 1);
     assert!(!schedulers[1].is_online());
@@ -170,6 +113,13 @@ fn reported_offline_owner_runs_pinned_runnable_residue() {
 
 #[test]
 fn empty_reported_offline_owner_drains_and_online_readback_changes() {
+    on_beam_stack(
+        "empty_reported_offline_owner_drains_and_online_readback_changes",
+        empty_reported_offline_owner_drains_and_online_readback_changes_on_stack,
+    );
+}
+
+fn empty_reported_offline_owner_drains_and_online_readback_changes_on_stack() {
     let mut schedulers = build_schedulers(2);
     set_online(&schedulers[0], 1);
     assert!(!schedulers[1].is_online());
@@ -177,18 +127,7 @@ fn empty_reported_offline_owner_drains_and_online_readback_changes() {
 
     set_online(&schedulers[0], 2);
     assert!(schedulers[1].is_online());
-    let (module, function) = busy_loop_module(schedulers[1].atom_table(), "reported_online");
-    let module = schedulers[1]
-        .activate_portable_module(std::sync::Arc::new(module))
-        .expect("activate online-owner module");
-    let pid = schedulers[1].spawn_activated_module(
-        module,
-        EntryPoint {
-            function,
-            args: Vec::new(),
-        },
-        SpawnOpts::default(),
-    );
+    let pid = spawn_fixture(&mut schedulers[1], "signal_drain_sites", "spin", vec![]);
     for _ in 0..8 {
         let _ = schedulers[1].run_one();
     }
@@ -202,15 +141,34 @@ fn empty_reported_offline_owner_drains_and_online_readback_changes() {
 
 #[test]
 fn reported_offline_owner_drains_due_timer_for_waiting_resident() {
+    on_beam_stack(
+        "reported_offline_owner_drains_due_timer_for_waiting_resident",
+        reported_offline_owner_drains_due_timer_for_waiting_resident_on_stack,
+    );
+}
+
+fn reported_offline_owner_drains_due_timer_for_waiting_resident_on_stack() {
     let mut schedulers = build_schedulers(2);
-    let pid = spawn_parked_receiver(&mut schedulers[1], "timer");
+    let pid = spawn_parked_receiver(&mut schedulers[1]);
     set_online(&schedulers[0], 1);
 
+    let reference = schedulers[1]
+        .vm_identity_domain()
+        .mint_ref([73, 0, 0])
+        .expect("VM-qualified timer reference");
     schedulers[1]
-        .test_with_resident_ops(|residents| {
-            residents.arm_native_timer(&Term::pid(pid.clone()), 0, &Term::from(73i64), true)
-        })
-        .expect("arm resident timer");
+        .host_op_sender()
+        .send_selected_native_timer_source(
+            pid.clone(),
+            reference,
+            dreamvm_node_substrate::SelectedNativeTimerDestination::Pid(pid.clone()),
+            0,
+            dreamvm_node_substrate::SelectedHostSendSource::from_typed(73_i64),
+            false,
+            false,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("arm exact resident timer source"));
 
     let mut exited = false;
     for _ in 0..8 {
@@ -224,13 +182,24 @@ fn reported_offline_owner_drains_due_timer_for_waiting_resident() {
 
 #[test]
 fn reported_offline_owner_drains_distribution_ingress_for_waiting_resident() {
+    on_beam_stack(
+        "reported_offline_owner_drains_distribution_ingress_for_waiting_resident",
+        reported_offline_owner_drains_distribution_ingress_for_waiting_resident_on_stack,
+    );
+}
+
+fn reported_offline_owner_drains_distribution_ingress_for_waiting_resident_on_stack() {
     let mut schedulers = build_schedulers(2);
-    let pid = spawn_parked_receiver(&mut schedulers[1], "dist");
+    let pid = spawn_parked_receiver(&mut schedulers[1]);
     set_online(&schedulers[0], 1);
     schedulers[1].dist_inbox_sender().push(DistEvent::Send {
         to: pid.clone(),
-        msg: OffHeapTerm::detach(&Term::from(91i64)),
-        trace_token: None,
+        message: OwnedMessageEnvelope::new(
+            OwnedTerm::portable_small(91).expect("portable distribution payload"),
+            StagedToken::Preserve,
+            false,
+            SelectedMessageFrom::Process(pid.clone()),
+        ),
     });
 
     let mut returned = None;
@@ -243,13 +212,20 @@ fn reported_offline_owner_drains_distribution_ingress_for_waiting_resident() {
         }
     }
     assert!(
-        matches!(returned.as_ref().map(Term::view), Some(ReprView::Int(91))),
+        returned.as_ref().and_then(OwnedTerm::as_portable_small) == Some(91),
         "a reported-offline owner must drain distribution ingress and run the target"
     );
 }
 
 #[test]
 fn reported_offline_resident_can_admit_a_local_child() {
+    on_beam_stack(
+        "reported_offline_resident_can_admit_a_local_child",
+        reported_offline_resident_can_admit_a_local_child_on_stack,
+    );
+}
+
+fn reported_offline_resident_can_admit_a_local_child_on_stack() {
     let mut schedulers = build_schedulers(2);
     let repr =
         dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("fairness_spawn_burst"))
@@ -267,7 +243,7 @@ fn reported_offline_resident_can_admit_a_local_child() {
         module,
         EntryPoint {
             function,
-            args: vec![Term::int(1)],
+            args: vec![OwnedTerm::portable_small(1).expect("portable spawn count")],
         },
         SpawnOpts::default(),
     );
