@@ -32,6 +32,11 @@ owning Term adapters and OffHeapTerm delivery carriers are deleted. Port tests
 exercise canonical identity, source-owned open, command, exit and framing
 boundaries directly.
 
+Linked inet bind and listen control replies are proper byte lists, including
+private error replies, independently of the port's binary data mode. Selected
+host effects retain their fixed reply bytes across destination retries, so a
+reply allocation refusal never repeats the bind or listen syscall.
+
 Classic and modern network sockets belong to
 [`dreamvm-bif-inet`](dreamvm-bif-inet.md). This crate only owns the generic port
 mechanism and the linked-in drivers described below.

@@ -581,13 +581,14 @@ impl dreamvm_error::ResumeRecipe for SelectedInetControlResumeRecipe {
             if !roots.is_empty() {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
-            let mut bytes = Vec::new();
-            bytes
-                .try_reserve_exact(reply.as_bytes().len())
-                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            bytes.extend_from_slice(reply.as_bytes());
-            let binary = builder.binary(OwnedBinaryBytes::from_vec(bytes))?;
-            builder.select_result(binary)
+            // inet_drv leaves PORT_CONTROL_FLAG_BINARY unset: control replies
+            // are byte lists independently of the port's binary data mode.
+            let mut list = builder.nil()?;
+            for byte in reply.as_bytes().iter().rev() {
+                let head = builder.small(i64::from(*byte))?;
+                list = builder.cons(head, list)?;
+            }
+            builder.select_result(list)
         })
     }
 }
@@ -30019,17 +30020,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     ) -> Result<RunningResidentStatelessBuild, dreamvm_interp::ResidentStatelessBifFailure> {
         use dreamvm_interp::ResidentStatelessBifFailure;
 
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(reply.as_bytes().len())
-            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-        bytes.extend_from_slice(reply.as_bytes());
         let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
             if !roots.is_empty() {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
-            let binary = builder.binary(OwnedBinaryBytes::from_vec(bytes))?;
-            builder.select_result(binary)
+            let mut list = builder.nil()?;
+            for byte in reply.as_bytes().iter().rev() {
+                let head = builder.small(i64::from(*byte))?;
+                list = builder.cons(head, list)?;
+            }
+            builder.select_result(list)
         })
         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
         self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())
