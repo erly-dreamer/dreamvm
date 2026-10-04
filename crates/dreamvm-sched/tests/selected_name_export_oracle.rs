@@ -424,10 +424,22 @@ fn selected_whereis_and_function_exported_match_current_otp_authority() {
     );
 
     let target = Atom::known("export_table_gate");
-    assert!(matches!(
-        scenario.scheduler.code_server().delete_current(&target),
-        dreamvm_code_server::DeleteResult::Deleted,
-    ));
+    let permission = {
+        let mut code = scenario.scheduler.code_server();
+        let dreamvm_code_server::CodePermissionAdmission::Acquired(permission) = code
+            .try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
+        else {
+            panic!("fixture deletion must acquire mutation permission");
+        };
+        assert!(matches!(
+            code.delete_current(&permission, &target),
+            Ok(dreamvm_code_server::DeleteResult::Deleted),
+        ));
+        permission
+    };
+    permission
+        .release()
+        .expect("release fixture mutation permission outside the code guard");
     let target_index = scenario
         .scheduler
         .atom_table()

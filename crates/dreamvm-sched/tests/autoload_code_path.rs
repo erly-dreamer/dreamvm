@@ -2169,11 +2169,16 @@ fn purged_local_tail_fun_uses_lambda_undef_frame_after_waiting() {
     };
 
     let source = erly_symbols::Atom::from_utf8(b"d1b_tail_local_source").unwrap();
-    {
+    let permission = {
         let mut code_server = sched.code_server();
+        let dreamvm_code_server::CodePermissionAdmission::Acquired(permission) = code_server
+            .try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
+        else {
+            panic!("fixture deletion must acquire mutation permission");
+        };
         assert!(matches!(
-            code_server.delete_current(&source),
-            dreamvm_code_server::DeleteResult::Deleted
+            code_server.delete_current(&permission, &source),
+            Ok(dreamvm_code_server::DeleteResult::Deleted)
         ));
         let token = match code_server.prepare_old_callable_purge(&source) {
             dreamvm_code_server::PrepareCallablePurge::Prepared(token) => token,
@@ -2182,7 +2187,11 @@ fn purged_local_tail_fun_uses_lambda_undef_frame_after_waiting() {
         code_server
             .complete_old_callable_purge(token)
             .expect("complete exact local-fun purge");
-    }
+        permission
+    };
+    permission
+        .release()
+        .expect("release fixture mutation permission outside the code guard");
     let source_index = sched
         .atom_table()
         .intern("d1b_tail_local_source")
@@ -2298,11 +2307,16 @@ fn apply_local_fun_ignores_configured_external_handler() {
     };
 
     let source = erly_symbols::Atom::from_utf8(b"d1b_apply_local_source").unwrap();
-    {
+    let permission = {
         let mut code_server = sched.code_server();
+        let dreamvm_code_server::CodePermissionAdmission::Acquired(permission) = code_server
+            .try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
+        else {
+            panic!("fixture deletion must acquire mutation permission");
+        };
         assert!(matches!(
-            code_server.delete_current(&source),
-            dreamvm_code_server::DeleteResult::Deleted
+            code_server.delete_current(&permission, &source),
+            Ok(dreamvm_code_server::DeleteResult::Deleted)
         ));
         let token = match code_server.prepare_old_callable_purge(&source) {
             dreamvm_code_server::PrepareCallablePurge::Prepared(token) => token,
@@ -2311,7 +2325,11 @@ fn apply_local_fun_ignores_configured_external_handler() {
         code_server
             .complete_old_callable_purge(token)
             .expect("complete exact local-fun purge");
-    }
+        permission
+    };
+    permission
+        .release()
+        .expect("release fixture mutation permission outside the code guard");
     let source_index = sched
         .atom_table()
         .intern("d1b_apply_local_source")
