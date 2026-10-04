@@ -342,11 +342,18 @@ fn run(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> String {
         .env("RUST_LOG", "off")
         .output()
         .expect("run probe");
-    format!(
+    let output = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
-    )
+    );
+    assert!(
+        out.status.success(),
+        "{} map probe exited with {} before its complete verdicts:\n{output}",
+        if dream { "DREAM" } else { "OTP" },
+        out.status,
+    );
+    output
 }
 
 #[test]
