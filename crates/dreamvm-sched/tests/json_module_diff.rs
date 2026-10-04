@@ -18,7 +18,7 @@
 //! Erlang*. The fixture returns `[]` when every case matches, or a list of
 //! `{Category, Label, Got, Expected}` tuples for the mismatches. The Rust
 //! side asserts the returned term is the empty list, rendering the mismatch
-//! list (which `Display`s as proper Erlang) on failure.
+//! list through the canonical ETF projection on failure.
 //!
 //! Because the expected values are committed OTP-captured constants -- not a
 //! re-run of `json:encode` on the same VM -- a DREAM divergence cannot hide:
@@ -37,8 +37,8 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::Term;
+use dreamvm_sched::{RunResult, Scheduler};
+use erly_etf::Term;
 
 // ---------------------------------------------------------------------------
 // Harness (mirrors stdlib_autoload_smoke.rs)
@@ -97,7 +97,12 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 /// register `<name>:run/0`, and drive it to a terminal state, returning the
 /// process's exit value (the mismatch list).
 fn drive(dir: &Path, name: &str, max_slots: usize) -> Term {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut sched = Scheduler::new(AtomTable::default(), bifs);
 
     // Register lists + maps eagerly (json depends on them).
     for mod_name in &["lists", "maps"] {
@@ -105,7 +110,7 @@ fn drive(dir: &Path, name: &str, max_slots: usize) -> Term {
         if beam.is_file()
             && let Ok(bytes) = std::fs::read(&beam)
             && let Ok(repr) = dreamvm_loader::parse_beam(&bytes)
-            && let Ok(module) = lower(&repr, &BifTable::new())
+            && let Ok(module) = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
         {
             sched
                 .activate_portable_module(Arc::new(module))
@@ -113,31 +118,44 @@ fn drive(dir: &Path, name: &str, max_slots: usize) -> Term {
         }
     }
 
-    sched.code_path_mut().add_pathz(stdlib_ebin());
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP runtime");
+    for application in ["kernel", "stdlib", "erts"] {
+        sched.code_path_mut().add_pathz(
+            otp.app_ebin(application)
+                .expect("pinned OTP application dependencies"),
+        );
+    }
     sched.code_path_mut().add_pathz(dir.to_path_buf());
 
     let bytes = std::fs::read(dir.join(format!("{name}.beam"))).expect("read smoke .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse smoke .beam");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower smoke .beam");
+    let module: DreamModule =
+        lower(&repr, sched.arc_environment().bifs.bif_table.as_ref()).expect("lower smoke .beam");
     let module = sched
         .activate_portable_module(Arc::new(module))
         .expect("activate exact smoke owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn_activated_module(
-        module,
-        EntryPoint {
-            function: run_fn,
-            args: vec![],
-        },
-        SpawnOpts::default(),
-    );
+    let prepared = sched
+        .prepare_selected_direct_entry(run_fn, &[])
+        .expect("prepare JSON battery entry");
+    let entry = sched.spawn_activated_module(module, prepared, SpawnOpts::default());
 
     let mut idle_parks = 0;
     for _ in 0..max_slots {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if pid == entry => return value,
+            RunResult::Exited(pid, _, value) if pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).expect("project JSON battery result");
+            }
             RunResult::Exception(pid, err) if pid == entry => {
+                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &err {
+                    panic!(
+                        "json battery raised {:?}: {:?}, stack {:?}",
+                        exception.class(),
+                        dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                        dreamvm_etf::owned_to_etf(exception.stacktrace().clone())
+                    );
+                }
                 panic!("json battery process raised: {err:?}")
             }
             RunResult::Drained => {
@@ -406,6 +424,16 @@ deep() ->
 /// compiled against the same OTP that produced the oracle constants).
 #[test]
 fn json_module_differential_battery() {
+    std::thread::Builder::new()
+        .name("json-module-differential".into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(json_module_differential_battery_on_scheduler_stack)
+        .expect("start JSON battery on the production scheduler stack")
+        .join()
+        .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+}
+
+fn json_module_differential_battery_on_scheduler_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -418,8 +446,8 @@ fn json_module_differential_battery() {
     let _ = std::fs::remove_dir_all(&dir);
 
     assert!(
-        result.is_nil(),
+        matches!(result, Term::Nil),
         "json differential battery found divergences vs OTP 29.0.5 \
-         (list of {{Category, Label, Got, Expected}}):\n{result}"
+         (list of {{Category, Label, Got, Expected}}):\n{result:?}"
     );
 }
