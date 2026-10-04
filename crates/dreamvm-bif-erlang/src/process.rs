@@ -249,6 +249,7 @@ fn bif_system_info_selected<'call>(
             "outstanding_system_requests_limit" => Query::Vm(Vm::OutstandingSystemRequestsLimit),
             "system_logger" => Query::Vm(Vm::SystemLogger),
             "trace_control_word" => Query::Vm(Vm::TraceControlWord),
+            "dist_buf_busy_limit" => Query::Vm(Vm::DistBufBusyLimit),
             "multi_scheduling" => Query::Vm(Vm::MultiScheduling),
             "port_parallelism" => Query::Vm(Vm::PortParallelism),
             "threads" => Query::Vm(Vm::Threads),
@@ -331,7 +332,6 @@ fn bif_system_info_selected<'call>(
             | "cpu_quota"
             | "decentralized_counter_groups_map"
             | "delayed_node_table_gc"
-            | "dist_buf_busy_limit"
             | "dist_ctrl"
             | "eager_check_io"
             | "embedded_3pps"

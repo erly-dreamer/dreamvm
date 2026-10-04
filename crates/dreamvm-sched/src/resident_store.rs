@@ -3516,6 +3516,19 @@ impl ResidentStore {
         }
     }
 
+    /// Observe the phase of the exact canonical owner-exit holder.
+    pub(crate) fn pending_owner_exit_is_admission(&self, pid: &Pid) -> bool {
+        self.pending_owner_exit.order.iter().any(|address| {
+            self.prevalidate_pending_owner_exit_address(*address)
+                .is_ok()
+                && self.resident_body(*address).process.pid == *pid
+                && matches!(
+                    self.resident_body(*address).pending_owner_exit,
+                    Some(crate::process_kernel::PendingSelectedResidentTerminal::Admission(_))
+                )
+        })
+    }
+
     /// Whether the indexed owner-exit front already owns its directory close.
     pub(crate) fn pending_owner_exit_front_is_closing(&self) -> Result<bool, ResidentSeatError> {
         let Some(address) = self.pending_owner_exit.order.first().copied() else {

@@ -154,22 +154,21 @@ impl CounterRecipe {
     pub(super) fn begin_result_plan(
         &self,
         root_count: usize,
-        field_roles: Vec<usize>,
+        field_count: usize,
         key_override: Option<(usize, usize)>,
     ) -> Result<CounterResultPlan, CounterFailure> {
         if self.next != self.updates.len() {
             return Err(CounterFailure::NotReady);
         }
-        if field_roles.len() != self.fields.len()
-            || field_roles.iter().any(|role| *role >= root_count)
-            || key_override
-                .is_some_and(|(field, role)| field >= field_roles.len() || role >= root_count)
+        if field_count != self.fields.len()
+            || field_count > root_count
+            || key_override.is_some_and(|(field, role)| field >= field_count || role >= root_count)
         {
             return Err(CounterFailure::Badarg);
         }
         Ok(CounterResultPlan {
             session: SelectedTermBuildSession::with_source_root_count(root_count),
-            field_roles,
+            field_count,
             key_override,
             next: 0,
             magnitude: None,
@@ -181,7 +180,7 @@ impl CounterRecipe {
 /// final validation resume through the canonical bounded build session.
 pub(super) struct CounterResultPlan {
     session: SelectedTermBuildSession,
-    field_roles: Vec<usize>,
+    field_count: usize,
     key_override: Option<(usize, usize)>,
     next: usize,
     magnitude: Option<CounterMagnitude>,
@@ -198,7 +197,7 @@ impl CounterResultPlan {
         recipe: &CounterRecipe,
         budget: usize,
     ) -> Result<(Option<PreparedTermBuildPlan>, usize), CounterFailure> {
-        let fields = self.field_roles.len();
+        let fields = self.field_count;
         let results = recipe.results.len();
         let result_start = fields.checked_add(1).ok_or(CounterFailure::Allocation)?;
         let result_end = result_start
@@ -226,8 +225,7 @@ impl CounterResultPlan {
                     let value = recipe.fields[field].as_ref().expect("updated integer");
                     stage_integer(&mut self.session, &mut self.magnitude, value, budget)?
                 } else {
-                    self.session
-                        .apply_existing_source_root(self.field_roles[field])?;
+                    self.session.apply_existing_source_root(field)?;
                     SelectedTermBuildProgress::Complete { work: 1 }
                 }
             } else if self.next == fields {

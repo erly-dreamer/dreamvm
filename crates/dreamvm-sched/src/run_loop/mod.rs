@@ -4362,7 +4362,8 @@ impl Scheduler {
             let on_load_terminal_effect = std::cell::RefCell::new(None);
             let selected_schedule_out_retained = std::cell::Cell::new(false);
             let selected_gc_start_trace = std::cell::Cell::new(false);
-            let driven = kernel.drive_next_beam(|scope| {
+            let query_environment = slot.env;
+            let driven = kernel.drive_next_beam(&query_environment.dist_buf_busy_limit, |scope| {
 
                 let (task, mut heap_scope, mut active_kernel) = scope.into_parts();
 

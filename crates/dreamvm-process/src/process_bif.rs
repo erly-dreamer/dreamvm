@@ -420,6 +420,8 @@ pub enum SelectedSystemInfoHostQuery {
 pub enum SelectedSystemInfoVmQuery {
     /// Current node creation from the calling VM's distribution identity.
     Creation,
+    /// Configured distribution buffer busy limit in bytes from this VM.
+    DistBufBusyLimit,
     /// Actual normal scheduler execution mode.
     MultiScheduling,
     /// Whether the port owner implements parallel port execution.

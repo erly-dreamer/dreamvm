@@ -3,7 +3,9 @@ The selected `system_info/1` producer forwards port parallelism, thread and
 kernel polling capabilities and multi-scheduling mode to the canonical
 scheduler owner. `system_info(creation)` reads the calling VM's canonical
 node creation, initialized to zero and seeded by distribution registration.
-It does not synthesize an OTP platform configuration.
+It does not synthesize an OTP platform configuration. The distribution
+buffer busy limit is read in bytes from the calling VM's current Environment
+atomic, including updates through the existing scheduler setter.
 
 
 Layer: 6 (`crates/xtask/src/main.rs::layer_map`)
