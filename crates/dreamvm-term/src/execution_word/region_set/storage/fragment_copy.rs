@@ -593,6 +593,7 @@ pub(super) struct FragmentCopyPlan {
     by_locus: HashMap<FragmentLocus, usize>,
     exported: Box<[usize]>,
     pub(super) direct_words: usize,
+    pub(super) imported_tuple_cons_words: usize,
     pub(super) direct_starts: Box<[DirectStartShape]>,
     pub(super) descriptor_inputs: Box<[Option<PreparedFragmentDescriptor>]>,
     pub(super) binary_inputs: Box<[Option<PreparedFragmentBinary>]>,
@@ -1210,6 +1211,7 @@ impl FragmentCopyPlan {
             return Err(FragmentHeapCopyRejection::Allocation);
         }
         let mut direct_words = 0_usize;
+        let mut imported_tuple_cons_words = 0_usize;
         let mut binary_inputs = Vec::new();
         binary_inputs
             .try_reserve_exact(object_count)
@@ -1269,6 +1271,11 @@ impl FragmentCopyPlan {
                     direct_words = direct_words
                         .checked_add(object_words)
                         .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    if LiveB5Source::literal_origin_for_fragment(source, root).is_none() {
+                        imported_tuple_cons_words = imported_tuple_cons_words
+                            .checked_add(object_words)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    }
                     FragmentCopyPlacement::Direct {
                         index,
                         kind: if root.shape() == FragmentObjectShape::Cons {
@@ -2194,6 +2201,7 @@ impl FragmentCopyPlan {
             exported: finish_exact_box(exported, root_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
             direct_words,
+            imported_tuple_cons_words,
             direct_starts: finish_exact_box(direct_starts, direct_words)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
             descriptor_inputs: finish_exact_box(descriptor_inputs, descriptor_count)

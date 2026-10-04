@@ -1967,6 +1967,7 @@ struct FragmentHeapCopySuccess {
     replacement_young_binary_words: usize,
     replacement_old_binary_words: usize,
     retirement_incident: Option<B5RetirementIncident>,
+    imported_tuple_cons_words: usize,
 }
 
 struct FragmentHeapCopyFailure {
@@ -2188,6 +2189,8 @@ pub struct RegionSetFragmentInstallReport {
     pub imported_young_binary_words: usize,
     /// Fresh BinRef-equivalent lease records imported from the Fragment.
     pub imported_young_binary_leases: usize,
+    /// Newly copied tuple/cons semantic words, excluding reused coordinates.
+    pub imported_tuple_cons_words: usize,
 }
 
 /// Irreversible successful Fragment root-batch publication.
@@ -20341,6 +20344,7 @@ struct PreparedFragmentHeapCopy {
     replacement_young_binary_words: usize,
     replacement_old_binary_words: usize,
     retirement: B5RetirementPlan,
+    imported_tuple_cons_words: usize,
 }
 
 enum PreparedMultiFragmentHeapCopy {
@@ -20365,6 +20369,7 @@ struct PreparedDirectLiteralAppend {
     existing_roots: Box<[ExecutionWord]>,
     exported_roots: Box<[ExecutionWord]>,
     binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+    imported_tuple_cons_words: usize,
 }
 
 struct MultiFragmentHeapCopySuccess {
@@ -20376,6 +20381,7 @@ struct MultiFragmentHeapCopySuccess {
     replacement_young_binary_words: usize,
     replacement_old_binary_words: usize,
     retirement_incident: Option<B5RetirementIncident>,
+    imported_tuple_cons_words: usize,
 }
 
 struct MultiFragmentHeapCopyFailure {
@@ -27553,6 +27559,7 @@ impl RegionSetOwner {
                     rewritten_existing_roots: Some(success.existing_roots),
                     exported_roots: success.exported_roots,
                     report: RegionSetFragmentInstallReport {
+                        imported_tuple_cons_words: success.imported_tuple_cons_words,
                         exported_roots: selected_count,
                         replacement_young_binary_words: success.replacement_young_binary_words,
                         replacement_old_binary_words: success.replacement_old_binary_words,
@@ -27664,6 +27671,7 @@ impl RegionSetOwner {
                     rewritten_existing_roots: None,
                     exported_root,
                     report: RegionSetFragmentInstallReport {
+                        imported_tuple_cons_words: 0,
                         exported_roots: 1,
                         replacement_young_binary_words: binary_vheap_base.young_binary_words,
                         replacement_old_binary_words: binary_vheap_base.old_binary_words,
@@ -27724,6 +27732,7 @@ impl RegionSetOwner {
                     rewritten_existing_roots: None,
                     exported_root,
                     report: RegionSetFragmentInstallReport {
+                        imported_tuple_cons_words: 0,
                         exported_roots: 1,
                         replacement_young_binary_words: binary_vheap_base.young_binary_words,
                         replacement_old_binary_words: binary_vheap_base.old_binary_words,
@@ -28175,6 +28184,7 @@ impl RegionSetOwner {
                     rewritten_existing_roots: None,
                     exported_roots: outputs,
                     report: RegionSetFragmentInstallReport {
+                        imported_tuple_cons_words: 0,
                         exported_roots: roles.len(),
                         replacement_young_binary_words: binary_base.young_binary_words,
                         replacement_old_binary_words: binary_base.old_binary_words,
@@ -28320,6 +28330,7 @@ impl RegionSetOwner {
                 rewritten_existing_roots: None,
                 exported_roots: outputs,
                 report: RegionSetFragmentInstallReport {
+                    imported_tuple_cons_words: 0,
                     exported_roots: 0,
                     replacement_young_binary_words: binary_vheap_base.young_binary_words,
                     replacement_old_binary_words: binary_vheap_base.old_binary_words,
@@ -28474,6 +28485,7 @@ impl RegionSetOwner {
                     rewritten_existing_roots: Some(success.existing_roots),
                     exported_roots: outputs,
                     report: RegionSetFragmentInstallReport {
+                        imported_tuple_cons_words: success.imported_tuple_cons_words,
                         exported_roots: selected_root_count,
                         replacement_young_binary_words: success.replacement_young_binary_words,
                         replacement_old_binary_words: success.replacement_old_binary_words,
@@ -28766,6 +28778,7 @@ impl RegionSetOwner {
                         rewritten_existing_roots: existing_roots,
                         exported_root: commit.exported_root,
                         report: RegionSetFragmentInstallReport {
+                            imported_tuple_cons_words: 0,
                             exported_roots: 0,
                             replacement_young_binary_words: commit.replacement_young_binary_words,
                             replacement_old_binary_words: commit.replacement_old_binary_words,
@@ -28810,6 +28823,7 @@ impl RegionSetOwner {
                     rewritten_existing_roots: success.existing_roots,
                     exported_root: *exported_root,
                     report: RegionSetFragmentInstallReport {
+                        imported_tuple_cons_words: success.imported_tuple_cons_words,
                         exported_roots: selected_root_count,
                         replacement_young_binary_words: success.replacement_young_binary_words,
                         replacement_old_binary_words: success.replacement_old_binary_words,
@@ -29839,6 +29853,7 @@ impl RegionSetOwner {
                 rewritten_existing_roots: None,
                 exported_roots: outputs,
                 report: RegionSetFragmentInstallReport {
+                    imported_tuple_cons_words: 0,
                     exported_roots: 0,
                     replacement_young_binary_words: binary_vheap_base.young_binary_words,
                     replacement_old_binary_words: binary_vheap_base.old_binary_words,
@@ -30011,6 +30026,7 @@ impl RegionSetOwner {
                 rewritten_existing_roots: None,
                 exported_roots: outputs,
                 report: RegionSetFragmentInstallReport {
+                    imported_tuple_cons_words: 0,
                     exported_roots: 0,
                     replacement_young_binary_words: binary_vheap_base.young_binary_words,
                     replacement_old_binary_words: binary_vheap_base.old_binary_words,
@@ -30160,6 +30176,7 @@ impl RegionSetOwner {
                     rewritten_existing_roots: Some(success.existing_roots),
                     exported_roots: outputs,
                     report: RegionSetFragmentInstallReport {
+                        imported_tuple_cons_words: success.imported_tuple_cons_words,
                         exported_roots: compound_count,
                         replacement_young_binary_words: success.replacement_young_binary_words,
                         replacement_old_binary_words: success.replacement_old_binary_words,
@@ -30242,6 +30259,7 @@ impl RegionSetOwner {
                     .expect("an all-inline mailbox cohort owns an inline payload"),
                 live_label_root: live_label_inline,
                 report: RegionSetFragmentInstallReport {
+                    imported_tuple_cons_words: 0,
                     exported_roots: 0,
                     replacement_young_binary_words: binary_vheap_base.young_binary_words,
                     replacement_old_binary_words: binary_vheap_base.old_binary_words,
@@ -30953,6 +30971,7 @@ impl RegionSetOwner {
                 Ok(RegionSetFragmentInstallCommit {
                     rewritten_existing_roots: success.existing_roots,
                     report: RegionSetFragmentInstallReport {
+                        imported_tuple_cons_words: success.imported_tuple_cons_words,
                         exported_roots: success.exported_roots.len(),
                         replacement_young_binary_words: success.replacement_young_binary_words,
                         replacement_old_binary_words: success.replacement_old_binary_words,
@@ -31384,6 +31403,7 @@ impl RegionSetOwner {
             .then_some(B5RetirementIncident::FragmentSource);
         let retirement_incident = retirement_incident.or(source_incident);
         Ok(FragmentHeapCopySuccess {
+            imported_tuple_cons_words: prepared.imported_tuple_cons_words,
             owner: self,
             existing_roots: prepared.existing_roots,
             exported_roots: prepared.exported_roots,
@@ -31574,6 +31594,7 @@ impl RegionSetOwner {
             existing_roots,
             exported_roots,
             imported_binary_vheap,
+            imported_tuple_cons_words,
             replacement_young_binary_words,
             replacement_old_binary_words,
             retirement_incident,
@@ -31589,6 +31610,7 @@ impl RegionSetOwner {
                     prepared.existing_roots,
                     prepared.exported_roots,
                     prepared.imported_binary_vheap,
+                    prepared.imported_tuple_cons_words,
                     prepared.replacement_young_binary_words,
                     prepared.replacement_old_binary_words,
                     incident,
@@ -31604,6 +31626,7 @@ impl RegionSetOwner {
                     prepared.existing_roots,
                     prepared.exported_roots,
                     B5BinaryVHeapScan::default(),
+                    prepared.imported_tuple_cons_words,
                     prepared.binary_vheap_base.young_binary_words,
                     prepared.binary_vheap_base.old_binary_words,
                     None,
@@ -31630,6 +31653,7 @@ impl RegionSetOwner {
                     prepared.existing_roots,
                     prepared.exported_roots,
                     B5BinaryVHeapScan::default(),
+                    0,
                     prepared.binary_vheap_base.young_binary_words,
                     prepared.binary_vheap_base.old_binary_words,
                     None,
@@ -31641,6 +31665,7 @@ impl RegionSetOwner {
         let source_incident =
             retire_sources(sources).then_some(B5RetirementIncident::FragmentSource);
         Ok(MultiFragmentHeapCopySuccess {
+            imported_tuple_cons_words,
             owner: self,
             existing_roots,
             exported_roots,
@@ -41264,6 +41289,7 @@ impl RegionSetOwner {
         let replacement_old_binary_words = binary_vheap_base.old_binary_words;
         copy_faults.check(FragmentHeapCopyFaultPoint::AfterCandidateValidation)?;
         Ok(PreparedFragmentHeapCopy {
+            imported_tuple_cons_words: plan.imported_tuple_cons_words,
             candidate,
             existing_roots,
             exported_roots,
@@ -41520,6 +41546,7 @@ impl RegionSetOwner {
         }
 
         let source_count = fragments.len();
+        let mut imported_tuple_cons_words = 0usize;
         let mut plans = Vec::new();
         plans
             .try_reserve_exact(source_count)
@@ -41548,6 +41575,9 @@ impl RegionSetOwner {
                 fragment.module_literal_hamt_states().is_some(),
                 Some((&fragments[..source_index], &plans)),
             )?;
+            imported_tuple_cons_words = imported_tuple_cons_words
+                .checked_add(plan.imported_tuple_cons_words)
+                .ok_or(FragmentHeapCopyRejection::Capacity)?;
             let root_count = plan.exported().len();
             exported_root_count = exported_root_count
                 .checked_add(root_count)
@@ -41936,6 +41966,7 @@ impl RegionSetOwner {
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
             return Ok((
                 PreparedMultiFragmentHeapCopy::DirectGraphAppend(PreparedDirectLiteralAppend {
+                    imported_tuple_cons_words,
                     literal_origins: source
                         .prepare_nonmoving_literal_origins(lease, fragments, &plans)?,
                     tail,
@@ -42498,6 +42529,7 @@ impl RegionSetOwner {
         copy_faults.check(FragmentHeapCopyFaultPoint::AfterCandidateValidation)?;
         Ok((
             PreparedMultiFragmentHeapCopy::Replacement(PreparedFragmentHeapCopy {
+                imported_tuple_cons_words,
                 candidate,
                 existing_roots: rewritten_existing_roots,
                 exported_roots,
@@ -63369,6 +63401,7 @@ mod tests {
         );
         assert_eq!(binary_free_commit.report.imported_young_binary_words, 0);
         assert_eq!(binary_free_commit.report.imported_young_binary_leases, 0);
+        assert_eq!(binary_free_commit.report.imported_tuple_cons_words, 4);
         assert_eq!(owner_projection_state(&owner).descriptor.cold_len, 1);
 
         let existing_roots = binary_free_commit.exported_roots;
@@ -63396,6 +63429,7 @@ mod tests {
         );
         assert_eq!(imported.report.imported_young_binary_words, imported_words);
         assert_eq!(imported.report.imported_young_binary_leases, 1);
+        assert_eq!(imported.report.imported_tuple_cons_words, 0);
         assert_eq!(owner_projection_state(&owner).descriptor.cold_len, 2);
 
         let all_roots = imported
@@ -64609,6 +64643,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(one_commit.report.exported_roots, 1);
+        assert_eq!(one_commit.report.imported_tuple_cons_words, 0);
         assert_eq!(one_commit.rewritten_existing_roots.len(), 1);
         let identity = owner.root_scan_identity(&domain.lease).unwrap();
         assert!(owner.shallow_validate_root_word(&identity, stale).is_err());
