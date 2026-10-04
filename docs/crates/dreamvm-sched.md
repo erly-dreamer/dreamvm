@@ -2730,9 +2730,15 @@ receivers prepare the same batch through their own resident heap scope, so the
 bookmarked message remains rooted through copying and every refusal. The
 batch retires on normal, contained, or halted process close, and the bookmark
 blocks a second arrival until its event completes. The built-in `erl_tracer`
-module's process or local Port State uses the same cohort. Nonempty receive
-match specs and other module tracer callbacks remain pending without
-publishing a route prefix.
+module's process or local Port State uses the same cohort. Custom module
+routes retain their detached State and event arguments in this same batch.
+Every argument document and built-in destination is admitted before the first
+effect. The batch then advances its original ordered cursor outside resident,
+heap, trace, and code guards. A pending callback retains that exact cursor and
+its completed enabled result; previously committed routes are never replayed.
+Target close explicitly retires the remaining event owners outside guards.
+Nonempty receive match specs remain pending. Custom producer admission remains
+inactive until every ordinary event consumer is joined.
 
 Selected BEAM sends use one destination transaction for the `Send` opcode and
 `erlang:send/2,3`. It retains the authored target for ordinary tracing while

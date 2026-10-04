@@ -937,7 +937,12 @@ impl Scheduler {
             }
             let outcome = self
                 .kernel
-                .drain_selected_resident_staging(&pid, Some(&mut self.io.port_table));
+                .drain_selected_resident_staging_with_tracer_context(
+                    &pid,
+                    Some(&mut self.io.port_table),
+                    &crate::selected_tracer_event::SelectedTracerEventContext::new(&self.env),
+                    self.id.0,
+                );
             match outcome {
                 crate::process_kernel::ResidentStagedDrainOutcome::Missing => {}
                 crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
@@ -1758,8 +1763,12 @@ impl Scheduler {
             }
             let completed = match self
                 .kernel
-                .drain_selected_resident_staging(&pid, Some(&mut self.io.port_table))
-            {
+                .drain_selected_resident_staging_with_tracer_context(
+                    &pid,
+                    Some(&mut self.io.port_table),
+                    &crate::selected_tracer_event::SelectedTracerEventContext::new(&self.env),
+                    self.id.0,
+                ) {
                 crate::process_kernel::ResidentStagedDrainOutcome::Missing => true,
                 crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
                 | crate::process_kernel::ResidentStagedDrainOutcome::Parked => false,
@@ -10729,8 +10738,12 @@ impl Scheduler {
             if self.kernel.resident_has_staged_ingress(pid) {
                 match self
                     .kernel
-                    .drain_selected_resident_staging(pid, Some(&mut self.io.port_table))
-                {
+                    .drain_selected_resident_staging_with_tracer_context(
+                        pid,
+                        Some(&mut self.io.port_table),
+                        &crate::selected_tracer_event::SelectedTracerEventContext::new(&self.env),
+                        self.id.0,
+                    ) {
                     crate::process_kernel::ResidentStagedDrainOutcome::Missing => return,
                     crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
                     | crate::process_kernel::ResidentStagedDrainOutcome::Parked
@@ -11939,9 +11952,12 @@ impl Scheduler {
                 // complete without folding that signal or unrelated FIFO
                 // entries. Install the accepted prefix through the same
                 // guarded arrival owner before selecting those replies.
-                let outcome = self
-                    .kernel
-                    .drain_retained_load_binary_control_staging(pid, &mut self.io.port_table);
+                let outcome = self.kernel.drain_retained_load_binary_control_staging(
+                    pid,
+                    &mut self.io.port_table,
+                    &crate::selected_tracer_event::SelectedTracerEventContext::new(&self.env),
+                    self.id.0,
+                );
                 match outcome {
                     crate::process_kernel::ResidentStagedDrainOutcome::Fatal(fatal) => {
                         self.kernel.finish_resident_staged_fatal(pid, fatal);

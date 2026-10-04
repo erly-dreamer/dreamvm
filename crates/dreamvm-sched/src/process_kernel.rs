@@ -6892,7 +6892,8 @@ enum ResidentStagedDrainTransaction {
 #[cfg(feature = "beam")]
 struct PendingSelectedReceiveTraceBatch {
     bookmark: dreamvm_process::inbox::SelectedInboxMessageBookmark,
-    routes: Vec<PendingSelectedReceiveTraceRoute>,
+    routes: Vec<Option<PendingSelectedReceiveTraceRoute>>,
+    next_route: usize,
     port_batch: Option<dreamvm_port::PreparedSelectedTracePortBatch>,
 }
 
@@ -6903,6 +6904,26 @@ struct PendingSelectedReceiveTraceBatch {
 enum PendingSelectedReceiveTraceRoute {
     Process(dreamvm_process::PreparedResidentSignalDelivery),
     Port(crate::task::PendingSelectedPortTrace),
+    Custom(crate::selected_tracer_event::SelectedTracerEvent),
+}
+
+#[cfg(feature = "beam")]
+impl PendingSelectedReceiveTraceBatch {
+    fn retire(self) -> std::thread::Result<()> {
+        let mut first = None;
+        for route in self.routes.into_iter().flatten() {
+            let result = match route {
+                PendingSelectedReceiveTraceRoute::Custom(event) => event.retire(),
+                route => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(route))),
+            };
+            retain_first_panic(result, &mut first);
+        }
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.port_batch))),
+            &mut first,
+        );
+        first.map_or(Ok(()), Err)
+    }
 }
 
 #[cfg(feature = "beam")]
@@ -6933,6 +6954,7 @@ fn prepare_selected_receive_trace_batch(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
     port_table: Option<&dreamvm_port::PortTable>,
+    scheduler_id: Option<u32>,
 ) -> SelectedReceiveTracePreparation {
     use dreamvm_trace::registry::SelectedTraceDestination;
 
@@ -6991,6 +7013,28 @@ fn prepare_selected_receive_trace_batch(
             .as_ref()
             .expect("one copied receive message remains owned")
             .clone();
+        if let SelectedTraceDestination::Module { module, state } = &route.destination
+            && module.as_str() != "erl_tracer"
+        {
+            let Some(scheduler_id) = scheduler_id else {
+                return SelectedReceiveTracePreparation::Pending;
+            };
+            routes.push(Some(PendingSelectedReceiveTraceRoute::Custom(
+                crate::selected_tracer_event::SelectedTracerEvent::new(
+                    module.clone(),
+                    state.clone(),
+                    dreamvm_process::ResidentSendTraceRecipe::receive(
+                        message,
+                        tracee.clone(),
+                        timestamp,
+                    )
+                    .into_selected_port_parts(),
+                    route.flags,
+                    scheduler_id,
+                ),
+            )));
+            continue;
+        }
         let destination =
             match selected_builtin_tracer_destination(&route.destination, &tracee, port_table) {
                 Ok(Some(destination)) => destination,
@@ -7006,7 +7050,7 @@ fn prepare_selected_receive_trace_batch(
                 };
                 match delivery_route.prepare_receive_trace(message, tracee.clone(), timestamp) {
                     Ok(delivery) => {
-                        routes.push(PendingSelectedReceiveTraceRoute::Process(delivery))
+                        routes.push(Some(PendingSelectedReceiveTraceRoute::Process(delivery)))
                     }
                     Err(failure) => {
                         drop(failure.into_recipe());
@@ -7015,7 +7059,7 @@ fn prepare_selected_receive_trace_batch(
                 }
             }
             SelectedTraceDestination::Port(port) => {
-                routes.push(PendingSelectedReceiveTraceRoute::Port(
+                routes.push(Some(PendingSelectedReceiveTraceRoute::Port(
                     crate::task::PendingSelectedPortTrace::new(
                         port,
                         dreamvm_process::ResidentSendTraceRecipe::receive(
@@ -7025,7 +7069,7 @@ fn prepare_selected_receive_trace_batch(
                         )
                         .into_selected_port_parts(),
                     ),
-                ));
+                )));
             }
             SelectedTraceDestination::Module { .. } => unreachable!("built-in tracer resolved"),
         }
@@ -7039,6 +7083,7 @@ fn prepare_selected_receive_trace_batch(
     SelectedReceiveTracePreparation::Ready(PendingSelectedReceiveTraceBatch {
         bookmark,
         routes,
+        next_route: 0,
         port_batch: None,
     })
 }
@@ -46754,6 +46799,8 @@ impl ProcessKernel {
         &mut self,
         target: &DreamPid,
         port_table: Option<&mut dreamvm_port::PortTable>,
+        context: Option<&crate::selected_tracer_event::SelectedTracerEventContext>,
+        scheduler_id: Option<u32>,
     ) -> SelectedReceiveTraceService {
         if !self.pending_selected_receive_traces.contains_key(target) {
             if !self
@@ -46789,6 +46836,7 @@ impl ProcessKernel {
                                     &mut heap_scope,
                                     term_lease,
                                     port_table.as_deref(),
+                                    scheduler_id,
                                 )
                             })
                             .map_err(|_| ()),
@@ -46800,6 +46848,7 @@ impl ProcessKernel {
                                     &mut heap_scope,
                                     term_lease,
                                     port_table.as_deref(),
+                                    scheduler_id,
                                 )
                             })
                             .map_err(|_| ()),
@@ -46834,6 +46883,7 @@ impl ProcessKernel {
                                 &mut heap_scope,
                                 term_lease,
                                 port_table.as_deref(),
+                                scheduler_id,
                             )
                         })
                         .map_err(|_| ());
@@ -46862,7 +46912,7 @@ impl ProcessKernel {
             );
         }
 
-        self.advance_selected_receive_trace_batch(target, port_table)
+        self.advance_selected_receive_trace_batch(target, port_table, context)
     }
 
     /// Advance one bounded IP encoding window, then admit every port frame
@@ -46872,6 +46922,7 @@ impl ProcessKernel {
         &mut self,
         target: &DreamPid,
         mut port_table: Option<&mut dreamvm_port::PortTable>,
+        context: Option<&crate::selected_tracer_event::SelectedTracerEventContext>,
     ) -> SelectedReceiveTraceService {
         use crate::task::SelectedPortTraceAdvance;
 
@@ -46890,7 +46941,15 @@ impl ProcessKernel {
             })
             .unwrap_or(false);
         if !still_owned {
-            self.pending_selected_receive_traces.remove(target);
+            if let Some(batch) = self.pending_selected_receive_traces.remove(target)
+                && let Err(incident) = batch.retire()
+            {
+                crate::host_attachment::retire_panic_contained(incident);
+                return SelectedReceiveTraceService::Fatal(contain_failed_resident_staged_front(
+                    Vec::new(),
+                    None,
+                ));
+            }
             return SelectedReceiveTraceService::Completed;
         }
 
@@ -46900,7 +46959,7 @@ impl ProcessKernel {
             .expect("one observed receive batch remains indexed");
         if batch.port_batch.is_none() {
             let mut encode_failure = None;
-            for route in &mut batch.routes {
+            for route in batch.routes.iter_mut().flatten() {
                 let PendingSelectedReceiveTraceRoute::Port(event) = route else {
                     continue;
                 };
@@ -46920,7 +46979,11 @@ impl ProcessKernel {
             }
             if let Some(error) = encode_failure {
                 tracing::error!(?error, "selected receive IP trace encoding rejected");
-                self.pending_selected_receive_traces.remove(target);
+                if let Some(batch) = self.pending_selected_receive_traces.remove(target)
+                    && let Err(incident) = batch.retire()
+                {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
                 return SelectedReceiveTraceService::Fatal(contain_failed_resident_staged_front(
                     Vec::new(),
                     None,
@@ -46931,7 +46994,7 @@ impl ProcessKernel {
         let port_count = batch
             .routes
             .iter()
-            .filter(|route| matches!(route, PendingSelectedReceiveTraceRoute::Port(_)))
+            .filter(|route| matches!(route, Some(PendingSelectedReceiveTraceRoute::Port(_))))
             .count();
         if port_count != 0 && batch.port_batch.is_none() {
             let Some(table) = port_table.as_deref_mut() else {
@@ -46941,7 +47004,7 @@ impl ProcessKernel {
             if payloads.try_reserve_exact(port_count).is_err() {
                 return SelectedReceiveTraceService::Pending;
             }
-            for route in &mut batch.routes {
+            for route in batch.routes.iter_mut().flatten() {
                 if let PendingSelectedReceiveTraceRoute::Port(event) = route {
                     payloads.push((
                         event.port.clone(),
@@ -46953,7 +47016,7 @@ impl ProcessKernel {
                 Ok(admission) => batch.port_batch = Some(admission),
                 Err((error, payloads)) => {
                     let mut restored = payloads.into_iter();
-                    for route in &mut batch.routes {
+                    for route in batch.routes.iter_mut().flatten() {
                         if let PendingSelectedReceiveTraceRoute::Port(event) = route {
                             let (port, payload) =
                                 restored.next().expect("one restored port frame per route");
@@ -46966,7 +47029,11 @@ impl ProcessKernel {
                         SelectedReceiveTraceService::Pending
                     } else {
                         tracing::error!(?error, "selected receive IP trace admission rejected");
-                        self.pending_selected_receive_traces.remove(target);
+                        if let Some(batch) = self.pending_selected_receive_traces.remove(target)
+                            && let Err(incident) = batch.retire()
+                        {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
                         SelectedReceiveTraceService::Fatal(contain_failed_resident_staged_front(
                             Vec::new(),
                             None,
@@ -46979,46 +47046,98 @@ impl ProcessKernel {
         if port_count != 0 && port_table.is_none() {
             return SelectedReceiveTraceService::Pending;
         }
+        let mut custom_failure = None;
+        for route in batch.routes.iter_mut().flatten() {
+            let PendingSelectedReceiveTraceRoute::Custom(event) = route else {
+                continue;
+            };
+            match event.prepare(4_096) {
+                Ok(crate::selected_tracer_event::SelectedTracerEventProgress::Complete {
+                    ..
+                }) => {}
+                Ok(crate::selected_tracer_event::SelectedTracerEventProgress::Pending {
+                    ..
+                }) => return SelectedReceiveTraceService::Pending,
+                Err(failure) => {
+                    custom_failure = Some(failure);
+                    break;
+                }
+            }
+        }
+        if let Some(failure) = custom_failure {
+            tracing::error!(?failure, "selected receive callback arguments rejected");
+            if let Some(batch) = self.pending_selected_receive_traces.remove(target)
+                && let Err(incident) = batch.retire()
+            {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return SelectedReceiveTraceService::Fatal(contain_failed_resident_staged_front(
+                Vec::new(),
+                None,
+            ));
+        }
         let mut batch = self
             .pending_selected_receive_traces
             .remove(target)
             .expect("one admitted receive batch remains indexed");
-        let cleared = self.residents.with_resident_mut(target, |process| {
-            process.take_selected_receive_trace_holder()
-        });
-        match cleared {
-            Ok(Some(Some(holder))) if holder.bookmark == batch.bookmark => drop(holder),
-            Ok(Some(Some(holder))) => {
-                self.with_resident_mut(target, |process| {
-                    process.restore_selected_receive_trace_holder(holder)
-                });
-                return SelectedReceiveTraceService::Fatal(contain_failed_resident_staged_front(
-                    Vec::new(),
-                    None,
-                ));
-            }
-            Ok(Some(None)) | Ok(None) => return SelectedReceiveTraceService::Completed,
-            Err(_) => {
-                assert!(
-                    self.pending_selected_receive_traces
-                        .insert(target.clone(), batch)
-                        .is_none()
-                );
-                return SelectedReceiveTraceService::Pending;
-            }
-        }
-        for route in batch.routes {
-            match route {
-                PendingSelectedReceiveTraceRoute::Process(delivery) => {
-                    if let Err(incident) = self.with_resident_owner(|owner| {
-                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
-                    }) {
-                        crate::host_attachment::retire_panic_contained(incident);
+        while batch.next_route < batch.routes.len() {
+            if let Some(PendingSelectedReceiveTraceRoute::Custom(event)) =
+                batch.routes[batch.next_route].as_mut()
+            {
+                let Some(context) = context else {
+                    assert!(
+                        self.pending_selected_receive_traces
+                            .insert(target.clone(), batch)
+                            .is_none()
+                    );
+                    return SelectedReceiveTraceService::Pending;
+                };
+                let mut environment = crate::SchedulerResourceCallbackEnv {
+                    kernel: self,
+                    _scope: std::marker::PhantomData,
+                };
+                match event.advance(context, &mut environment, 4_096) {
+                    Ok(Ok(
+                        crate::selected_tracer_event::SelectedTracerEventProgress::Complete {
+                            ..
+                        },
+                    )) => {}
+                    Ok(Ok(
+                        crate::selected_tracer_event::SelectedTracerEventProgress::Pending {
+                            ..
+                        },
+                    )) => {
+                        assert!(
+                            self.pending_selected_receive_traces
+                                .insert(target.clone(), batch)
+                                .is_none()
+                        );
+                        return SelectedReceiveTraceService::Pending;
+                    }
+                    outcome => {
+                        if let Err(incident) = outcome {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        if let Err(incident) = batch.retire() {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
                         return SelectedReceiveTraceService::Fatal(
                             contain_failed_resident_staged_front(Vec::new(), None),
                         );
                     }
                 }
+            }
+            let route = batch.routes[batch.next_route]
+                .take()
+                .expect("one unconsumed ordered receive route");
+            batch.next_route += 1;
+            let result = match route {
+                PendingSelectedReceiveTraceRoute::Process(delivery) => {
+                    self.with_resident_owner(|owner| {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                    })
+                }
+                PendingSelectedReceiveTraceRoute::Custom(event) => event.retire(),
                 PendingSelectedReceiveTraceRoute::Port(event) => {
                     let delivered = batch
                         .port_batch
@@ -47030,19 +47149,65 @@ impl ProcessKernel {
                                 .expect("one admitted port batch has its table"),
                         )
                         .expect("one admitted frame per port route");
-                    let incident = if delivered {
-                        event.finish_after_port_commit().err()
+                    if delivered {
+                        event.finish_after_port_commit()
                     } else {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event))).err()
-                    };
-                    if let Some(incident) = incident {
-                        crate::host_attachment::retire_panic_contained(incident);
-                        return SelectedReceiveTraceService::Fatal(
-                            contain_failed_resident_staged_front(Vec::new(), None),
-                        );
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event)))
                     }
                 }
+            };
+            if let Err(incident) = result {
+                crate::host_attachment::retire_panic_contained(incident);
+                if let Err(incident) = batch.retire() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return SelectedReceiveTraceService::Fatal(contain_failed_resident_staged_front(
+                    Vec::new(),
+                    None,
+                ));
             }
+        }
+        let cleared = self.residents.with_resident_mut(target, |process| {
+            process.take_selected_receive_trace_holder()
+        });
+        match cleared {
+            Ok(Some(Some(holder))) if holder.bookmark == batch.bookmark => drop(holder),
+            Ok(Some(Some(holder))) => {
+                self.with_resident_mut(target, |process| {
+                    process.restore_selected_receive_trace_holder(holder)
+                });
+                if let Err(incident) = batch.retire() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return SelectedReceiveTraceService::Fatal(contain_failed_resident_staged_front(
+                    Vec::new(),
+                    None,
+                ));
+            }
+            Ok(Some(None)) | Ok(None) => {
+                if let Err(incident) = batch.retire() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    return SelectedReceiveTraceService::Fatal(
+                        contain_failed_resident_staged_front(Vec::new(), None),
+                    );
+                }
+                return SelectedReceiveTraceService::Completed;
+            }
+            Err(_) => {
+                assert!(
+                    self.pending_selected_receive_traces
+                        .insert(target.clone(), batch)
+                        .is_none()
+                );
+                return SelectedReceiveTraceService::Pending;
+            }
+        }
+        if let Err(incident) = batch.retire() {
+            crate::host_attachment::retire_panic_contained(incident);
+            return SelectedReceiveTraceService::Fatal(contain_failed_resident_staged_front(
+                Vec::new(),
+                None,
+            ));
         }
         SelectedReceiveTraceService::Completed
     }
@@ -47063,6 +47228,25 @@ impl ProcessKernel {
             target,
             port_table,
             ResidentStagedDrainIntent::Service,
+            None,
+            None,
+        )
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn drain_selected_resident_staging_with_tracer_context(
+        &mut self,
+        target: &DreamPid,
+        port_table: Option<&mut dreamvm_port::PortTable>,
+        context: &crate::selected_tracer_event::SelectedTracerEventContext,
+        scheduler_id: u32,
+    ) -> ResidentStagedDrainOutcome {
+        self.drain_selected_resident_staging_with_intent(
+            target,
+            port_table,
+            ResidentStagedDrainIntent::Service,
+            Some(context),
+            Some(scheduler_id),
         )
     }
 
@@ -47074,6 +47258,8 @@ impl ProcessKernel {
         &mut self,
         target: &DreamPid,
         port_table: &mut dreamvm_port::PortTable,
+        context: &crate::selected_tracer_event::SelectedTracerEventContext,
+        scheduler_id: u32,
     ) -> ResidentStagedDrainOutcome {
         let qualified = self
             .with_resident(target, |process| {
@@ -47094,6 +47280,8 @@ impl ProcessKernel {
             target,
             Some(port_table),
             ResidentStagedDrainIntent::RetainedLoadBinaryControl,
+            Some(context),
+            Some(scheduler_id),
         )
     }
 
@@ -47103,8 +47291,10 @@ impl ProcessKernel {
         target: &DreamPid,
         port_table: Option<&mut dreamvm_port::PortTable>,
         intent: ResidentStagedDrainIntent,
+        context: Option<&crate::selected_tracer_event::SelectedTracerEventContext>,
+        scheduler_id: Option<u32>,
     ) -> ResidentStagedDrainOutcome {
-        match self.service_selected_receive_trace(target, port_table) {
+        match self.service_selected_receive_trace(target, port_table, context, scheduler_id) {
             SelectedReceiveTraceService::None | SelectedReceiveTraceService::Completed => {}
             SelectedReceiveTraceService::Pending => return ResidentStagedDrainOutcome::Parked,
             SelectedReceiveTraceService::Fatal(fatal) => {
@@ -54016,7 +54206,7 @@ impl ProcessKernel {
         let mut first = prepared.holder_drop_panic.take();
         #[cfg(feature = "beam")]
         retain_first_panic(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pending_receive_trace))),
+            pending_receive_trace.map_or(Ok(()), PendingSelectedReceiveTraceBatch::retire),
             &mut first,
         );
         #[cfg(feature = "beam")]
@@ -56012,7 +56202,7 @@ impl ProcessKernel {
         let mut first = prepared.holder_drop_panic.take();
         #[cfg(feature = "beam")]
         retain_first_panic(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pending_receive_trace))),
+            pending_receive_trace.map_or(Ok(()), PendingSelectedReceiveTraceBatch::retire),
             &mut first,
         );
         #[cfg(feature = "beam")]
@@ -56105,7 +56295,7 @@ impl ProcessKernel {
         let mut first = prepared.holder_drop_panic.take();
         #[cfg(feature = "beam")]
         retain_first_panic(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pending_receive_trace))),
+            pending_receive_trace.map_or(Ok(()), PendingSelectedReceiveTraceBatch::retire),
             &mut first,
         );
         #[cfg(feature = "beam")]
@@ -72195,7 +72385,7 @@ mod tests {
                 Some(true),
             );
             assert!(matches!(
-                kernel.service_selected_receive_trace(target, None),
+                kernel.service_selected_receive_trace(target, None, None, None),
                 SelectedReceiveTraceService::Completed
             ));
             assert_eq!(
