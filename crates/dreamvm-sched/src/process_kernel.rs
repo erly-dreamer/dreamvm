@@ -6821,14 +6821,19 @@ pub(crate) struct PreparedResidentTerminal {
     selected_prefix_drained: bool,
     #[cfg(feature = "beam")]
     schedule_exit_entry_published: bool,
+    holder_drop_panic: Option<crate::host_attachment::HostPanic>,
     cleanup: PreparedResidentTerminalCleanupOwner,
 }
 
 /// One fallibly admitted cleanup cohort, moved unchanged through terminal retries.
-struct PreparedResidentTerminalCleanupOwner(Vec<PreparedResidentTerminalCleanup>);
+enum PreparedResidentTerminalCleanupOwner {
+    /// No retry fanout is admitted after VM halt has committed.
+    Halt,
+    /// Ordinary terminal cleanup has one fallibly admitted storage element.
+    Admitted(Vec<PreparedResidentTerminalCleanup>),
+}
 
 struct PreparedResidentTerminalCleanup {
-    holder_drop_panic: Option<crate::host_attachment::HostPanic>,
     #[cfg(feature = "beam")]
     nif_init_retirement: Option<dreamvm_interp::ResidentCodeMutationRetirement>,
     #[cfg(feature = "beam")]
@@ -6840,19 +6845,69 @@ struct PreparedResidentTerminalCleanup {
     #[cfg(feature = "beam")]
     active_reason_replacement: Option<OwnedTerm>,
     #[cfg(feature = "beam")]
+    active_reason_retirement: Option<OwnedTerm>,
+    #[cfg(feature = "beam")]
     active_status_replacement: Option<ExitStatusReason>,
     #[cfg(feature = "beam")]
     exit_traces: Vec<dreamvm_process::SelectedExitTraceRequest>,
 }
 
+#[cfg(all(test, feature = "beam"))]
+std::thread_local! {
+    static REJECT_NEXT_TERMINAL_CLEANUP_ALLOCATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl PreparedResidentTerminalCleanupOwner {
+    /// Halt does not enter ordinary fanout and must not allocate after commit.
+    fn empty_for_halt() -> Self {
+        Self::Halt
+    }
+
+    fn into_cleanup(self) -> PreparedResidentTerminalCleanup {
+        match self {
+            Self::Halt => PreparedResidentTerminalCleanup::empty(),
+            Self::Admitted(mut storage) => storage
+                .pop()
+                .expect("ordinary terminal cleanup retains its admitted cohort"),
+        }
+    }
+
     fn try_new() -> Result<Self, ResidentTerminalPrepareError> {
+        #[cfg(all(test, feature = "beam"))]
+        if REJECT_NEXT_TERMINAL_CLEANUP_ALLOCATION.with(|reject| reject.replace(false)) {
+            return Err(ResidentTerminalPrepareError::CleanupAllocation);
+        }
         let mut storage = Vec::new();
         storage
             .try_reserve_exact(1)
             .map_err(|_| ResidentTerminalPrepareError::CleanupAllocation)?;
-        storage.push(PreparedResidentTerminalCleanup {
-            holder_drop_panic: None,
+        storage.push(PreparedResidentTerminalCleanup::empty());
+        Ok(Self::Admitted(storage))
+    }
+}
+
+impl std::ops::Deref for PreparedResidentTerminalCleanupOwner {
+    type Target = PreparedResidentTerminalCleanup;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Admitted(storage) => &storage[0],
+            Self::Halt => panic!("VM halt cannot enter ordinary terminal cleanup"),
+        }
+    }
+}
+
+impl std::ops::DerefMut for PreparedResidentTerminalCleanupOwner {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Admitted(storage) => &mut storage[0],
+            Self::Halt => panic!("VM halt cannot enter ordinary terminal cleanup"),
+        }
+    }
+}
+
+impl PreparedResidentTerminalCleanup {
+    fn empty() -> Self {
+        Self {
             #[cfg(feature = "beam")]
             nif_init_retirement: None,
             #[cfg(feature = "beam")]
@@ -6864,24 +6919,12 @@ impl PreparedResidentTerminalCleanupOwner {
             #[cfg(feature = "beam")]
             active_reason_replacement: None,
             #[cfg(feature = "beam")]
+            active_reason_retirement: None,
+            #[cfg(feature = "beam")]
             active_status_replacement: None,
             #[cfg(feature = "beam")]
             exit_traces: Vec::new(),
-        });
-        Ok(Self(storage))
-    }
-}
-
-impl std::ops::Deref for PreparedResidentTerminalCleanupOwner {
-    type Target = PreparedResidentTerminalCleanup;
-    fn deref(&self) -> &Self::Target {
-        &self.0[0]
-    }
-}
-
-impl std::ops::DerefMut for PreparedResidentTerminalCleanupOwner {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0[0]
+        }
     }
 }
 
@@ -8791,12 +8834,34 @@ pub(crate) struct TerminalCleanupAdmission {
     payload: TerminalCleanupAdmissionPayload,
     incident: Option<crate::host_attachment::HostPanic>,
     force_immediate: bool,
+    containment: bool,
     pending_work_overflow: Option<PendingWorkOverflowReason>,
     #[cfg(feature = "beam")]
     port_signal_terminal: bool,
     schedule_exit_entry_published: bool,
     attempt: u8,
     retry_not_before_ms: u64,
+}
+
+impl TerminalCleanupAdmission {
+    pub(crate) fn retire(mut self) -> std::thread::Result<()> {
+        let mut first = self.incident.take();
+        match self.payload {
+            TerminalCleanupAdmissionPayload::ResidentReason => {}
+            #[cfg(feature = "beam")]
+            TerminalCleanupAdmissionPayload::Active { reason, completion } => {
+                retain_first_panic(
+                    retire_selected_send_values(reason).map_or(Ok(()), Err),
+                    &mut first,
+                );
+                retain_first_panic(
+                    retire_selected_send_values(completion).map_or(Ok(()), Err),
+                    &mut first,
+                );
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
 }
 
 enum TerminalCleanupAdmissionPayload {
@@ -10147,7 +10212,8 @@ fn admit_pending_terminal_cleanup(
         unreachable!("accepted admission consumes one retained purpose")
     };
     prepared.force_immediate = admission.force_immediate;
-    prepared.cleanup.holder_drop_panic = admission.incident.take();
+    prepared.absorb_holder_drop_panic = admission.containment;
+    prepared.holder_drop_panic = admission.incident.take();
     #[cfg(feature = "beam")]
     {
         prepared.port_signal_terminal = admission.port_signal_terminal;
@@ -10157,7 +10223,7 @@ fn admit_pending_terminal_cleanup(
                 prepared.cleanup.exit_traces = routes;
                 retain_first_panic(
                     incident.map_or(Ok(()), Err),
-                    &mut prepared.cleanup.holder_drop_panic,
+                    &mut prepared.holder_drop_panic,
                 );
             }
             Err(()) => prepared.exit_trace_snapshot_pending = true,
@@ -10206,12 +10272,22 @@ fn admit_pending_terminal_cleanup(
                     (Some(reason), ExitStatusReason { is_normal: false })
                 }
             };
-            prepared.cleanup.active_reason_replacement = replacement;
+            if admission.containment {
+                prepared.cleanup.active_reason_retirement = replacement;
+            } else {
+                prepared.cleanup.active_reason_replacement = replacement;
+            }
             prepared.cleanup.active_status_replacement = Some(status.clone());
             prepared.cleanup.active_completion = Some(completion);
             prepared.selected_prefix_drained = false;
             lease.process_mut().transition_to_exiting(status);
-            ExitReason::Normal
+            lease.process_mut().seal_running_resident_inbox_admission();
+            if admission.containment {
+                prepared.cleanup.active_status_replacement = None;
+                ExitReason::SystemLimit
+            } else {
+                ExitReason::Normal
+            }
         }
     };
     claim.work = Some(ClaimedSelectedOwnerExitWork::Prepare {
@@ -10221,7 +10297,7 @@ fn admit_pending_terminal_cleanup(
             halted: false,
             retry: None,
         }),
-        containment: false,
+        containment: admission.containment,
         pending_work_overflow: admission.pending_work_overflow,
         attempt: admission.attempt,
         retry_not_before_ms: now_ms,
@@ -10917,8 +10993,8 @@ impl PreparedSelectedResidentTerminal {
     /// notification and physical close before replaying the chronological
     /// first panic.
     pub(crate) fn retain_preclose_panic(&mut self, result: std::thread::Result<()>) {
-        if self.prepared.cleanup.holder_drop_panic.is_none() {
-            self.prepared.cleanup.holder_drop_panic = result.err();
+        if self.prepared.holder_drop_panic.is_none() {
+            self.prepared.holder_drop_panic = result.err();
         }
     }
 
@@ -10928,7 +11004,7 @@ impl PreparedSelectedResidentTerminal {
         &mut self,
         incident: crate::host_attachment::HostPanic,
     ) {
-        if let Some(later) = self.prepared.cleanup.holder_drop_panic.replace(incident) {
+        if let Some(later) = self.prepared.holder_drop_panic.replace(incident) {
             crate::host_attachment::retire_panic_contained(later);
         }
         self.prepared.absorb_holder_drop_panic = true;
@@ -10965,7 +11041,7 @@ impl PreparedSelectedResidentTerminal {
         } else if let Some(reason) = self.owner_exit.take_startup_close_reason() {
             let (selected, incident) = lease.select_owned_startup_fanout_terminal(reason);
             if let Some(incident) = incident {
-                retain_first_panic(Err(incident), &mut self.prepared.cleanup.holder_drop_panic);
+                retain_first_panic(Err(incident), &mut self.prepared.holder_drop_panic);
                 self.mark_contained();
             }
             if !selected {
@@ -11155,7 +11231,10 @@ impl SelectedResidentTerminal {
         self.reason = reason;
         #[cfg(feature = "beam")]
         {
-            self.prepared.cleanup.active_reason_replacement = None;
+            if let Some(previous) = self.prepared.cleanup.active_reason_replacement.take() {
+                assert!(self.prepared.cleanup.active_reason_retirement.is_none());
+                self.prepared.cleanup.active_reason_retirement = Some(previous);
+            }
             self.prepared.cleanup.active_status_replacement = None;
         }
     }
@@ -11170,7 +11249,7 @@ impl SelectedResidentTerminal {
         &mut self,
         incident: crate::host_attachment::HostPanic,
     ) {
-        if let Some(later) = self.prepared.cleanup.holder_drop_panic.replace(incident) {
+        if let Some(later) = self.prepared.holder_drop_panic.replace(incident) {
             crate::host_attachment::retire_panic_contained(later);
         }
         self.prepared.absorb_holder_drop_panic = true;
@@ -11247,10 +11326,7 @@ fn take_reprojected_pending_terminal_for_halt(
         _ => unreachable!("halt consumes only the validated unprepared purpose"),
     };
     lease.clear_taken_owner_exit_pending();
-    retain_first_panic(
-        retired.map_or(Ok(()), Err),
-        &mut prepared.cleanup.holder_drop_panic,
-    );
+    retain_first_panic(retired.map_or(Ok(()), Err), &mut prepared.holder_drop_panic);
     Ok(Some(prepared))
 }
 
@@ -11263,6 +11339,16 @@ fn prepare_resident_terminal(
     lease: &RunLease<'_>,
     hosts: &HostAttachmentStore,
     fibers: &NativeFiberRegistry,
+) -> Result<PreparedResidentTerminal, ResidentTerminalPrepareError> {
+    let cleanup = PreparedResidentTerminalCleanupOwner::try_new()?;
+    prepare_resident_terminal_with_cleanup(lease, hosts, fibers, cleanup)
+}
+
+fn prepare_resident_terminal_with_cleanup(
+    lease: &RunLease<'_>,
+    hosts: &HostAttachmentStore,
+    fibers: &NativeFiberRegistry,
+    cleanup: PreparedResidentTerminalCleanupOwner,
 ) -> Result<PreparedResidentTerminal, ResidentTerminalPrepareError> {
     lease
         .prevalidate_close()
@@ -11303,10 +11389,10 @@ fn prepare_resident_terminal(
             PreparedTerminalAttachment::Fiber(key)
         }
     };
-    let cleanup = PreparedResidentTerminalCleanupOwner::try_new()?;
     Ok(PreparedResidentTerminal {
         pid,
         cleanup,
+        holder_drop_panic: None,
         directory,
         attachment,
         startup_selected: false,
@@ -11331,6 +11417,17 @@ fn prepare_active_resident_terminal(
     resident: &ActiveBeamResidentScope<'_>,
     hosts: &HostAttachmentStore,
     fibers: &NativeFiberRegistry,
+) -> Result<PreparedResidentTerminal, ResidentTerminalPrepareError> {
+    let cleanup = PreparedResidentTerminalCleanupOwner::try_new()?;
+    prepare_active_resident_terminal_with_cleanup(resident, hosts, fibers, cleanup)
+}
+
+#[cfg(feature = "beam")]
+fn prepare_active_resident_terminal_with_cleanup(
+    resident: &ActiveBeamResidentScope<'_>,
+    hosts: &HostAttachmentStore,
+    fibers: &NativeFiberRegistry,
+    cleanup: PreparedResidentTerminalCleanupOwner,
 ) -> Result<PreparedResidentTerminal, ResidentTerminalPrepareError> {
     resident
         .prevalidate_close()
@@ -11371,10 +11468,10 @@ fn prepare_active_resident_terminal(
             PreparedTerminalAttachment::Fiber(key)
         }
     };
-    let cleanup = PreparedResidentTerminalCleanupOwner::try_new()?;
     Ok(PreparedResidentTerminal {
         pid,
         cleanup,
+        holder_drop_panic: None,
         directory,
         attachment,
         startup_selected: false,
@@ -11527,13 +11624,13 @@ impl PreparedResidentTerminal {
             (None, None) => Ok(()),
             (Some(_), Some(_)) => unreachable!("one resident has one execution holder"),
         };
-        if self.cleanup.holder_drop_panic.is_none() {
-            self.cleanup.holder_drop_panic = attachment_drop.err();
+        if self.holder_drop_panic.is_none() {
+            self.holder_drop_panic = attachment_drop.err();
         }
         if let Some(prior) = prior {
             let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(prior)));
-            if self.cleanup.holder_drop_panic.is_none() {
-                self.cleanup.holder_drop_panic = dropped.err();
+            if self.holder_drop_panic.is_none() {
+                self.holder_drop_panic = dropped.err();
             }
         }
         Ok(())
@@ -11644,18 +11741,29 @@ fn finish_prepared_resident_close(
     fibers: &mut NativeFiberRegistry,
 ) -> std::thread::Result<()> {
     let mut prepared = prepared;
+    let mut cleanup = std::mem::replace(
+        &mut prepared.cleanup,
+        PreparedResidentTerminalCleanupOwner::empty_for_halt(),
+    )
+    .into_cleanup();
     #[cfg(feature = "beam")]
     if let Some(retirement) = close.take_nif_init_retirement() {
-        assert!(prepared.cleanup.nif_init_retirement.is_none());
-        prepared.cleanup.nif_init_retirement = Some(retirement);
+        assert!(cleanup.nif_init_retirement.is_none());
+        cleanup.nif_init_retirement = Some(retirement);
     }
 
     #[cfg(feature = "beam")]
     if let Some(retirement) = close.take_ets_clear_retirement() {
-        assert!(prepared.cleanup.ets_clear_retirement.is_none());
-        prepared.cleanup.ets_clear_retirement = Some(retirement);
+        assert!(cleanup.ets_clear_retirement.is_none());
+        cleanup.ets_clear_retirement = Some(retirement);
     }
 
+    #[cfg(feature = "beam")]
+    if let Some(retirement) = close.take_trace_callback_retirement() {
+        assert!(cleanup.trace_callback_retirement.is_none());
+        cleanup.trace_callback_retirement = Some(retirement);
+    }
+    let mut admission_retirement = close.take_terminal_cleanup_admission();
     #[cfg(feature = "beam")]
     let gc_trace_retirement = close.take_gc_trace_retirement();
     #[cfg(feature = "beam")]
@@ -11668,7 +11776,10 @@ fn finish_prepared_resident_close(
     );
     let mut startup_cleanup = close.take_startup_cleanup();
 
-    let mut first = prepared.cleanup.holder_drop_panic.take();
+    let mut first = prepared.holder_drop_panic.take();
+    if let Some(admission) = admission_retirement.as_mut() {
+        retain_first_panic(admission.incident.take().map_or(Ok(()), Err), &mut first);
+    }
 
     let detached =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match prepared.attachment {
@@ -11691,6 +11802,9 @@ fn finish_prepared_resident_close(
         retain_first_panic(cleanup.drop_runtime_contained(), &mut first);
     }
     retain_first_panic(close.finish_contained(), &mut first);
+    if let Some(admission) = admission_retirement {
+        retain_first_panic(admission.retire(), &mut first);
+    }
     #[cfg(feature = "beam")]
     if let Some(event) = relationship_trace_retirement {
         retain_first_panic(event.retire(), &mut first);
@@ -11701,15 +11815,15 @@ fn finish_prepared_resident_close(
     }
 
     #[cfg(feature = "beam")]
-    if let Some(retirement) = prepared.cleanup.ets_clear_retirement.take() {
+    if let Some(retirement) = cleanup.ets_clear_retirement.take() {
         retain_first_panic(retirement.retire(), &mut first);
     }
     #[cfg(feature = "beam")]
-    if let Some(retirement) = prepared.cleanup.nif_init_retirement.take() {
+    if let Some(retirement) = cleanup.nif_init_retirement.take() {
         retain_first_panic(retirement.retire(), &mut first);
     }
     #[cfg(feature = "beam")]
-    if let Some(retirement) = prepared.cleanup.trace_callback_retirement.take() {
+    if let Some(retirement) = cleanup.trace_callback_retirement.take() {
         match retirement {
             crate::task::PendingResidentMaterialization::FailedNativeBuild(pending) => {
                 retain_first_panic(pending.retire(), &mut first)
@@ -11732,6 +11846,29 @@ fn finish_prepared_resident_close(
                 retain_first_panic(pending.retire(), &mut first)
             }
             _ => unreachable!("only trace callback holders enter terminal retirement"),
+        }
+    }
+    #[cfg(feature = "beam")]
+    {
+        retain_first_panic(
+            retire_selected_send_values(cleanup.active_completion.take()).map_or(Ok(()), Err),
+            &mut first,
+        );
+        retain_first_panic(
+            retire_selected_send_values(cleanup.active_reason_replacement.take())
+                .map_or(Ok(()), Err),
+            &mut first,
+        );
+        retain_first_panic(
+            retire_selected_send_values(cleanup.active_reason_retirement.take())
+                .map_or(Ok(()), Err),
+            &mut first,
+        );
+        for route in cleanup.exit_traces.drain(..) {
+            retain_first_panic(
+                retire_selected_send_values(route).map_or(Ok(()), Err),
+                &mut first,
+            );
         }
     }
     if let Some(cleanup) = startup_cleanup {
@@ -22062,7 +22199,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if self_signal_drain {
             self.context.residents.request_self_signal_drain();
         }
-        if containment.terminal.cleanup.holder_drop_panic.is_some() {
+        if containment.terminal.holder_drop_panic.is_some() {
             let completion = crate::run_loop::PendingActiveBeamCompletion::new(
                 self.process().pid.clone(),
                 OwnedTerm::portable_small(0).expect("zero belongs to the portable small domain"),
@@ -22311,19 +22448,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Ok(_) => {}
                     Err(incident) => retain_first_panic(
                         Err(incident),
-                        &mut containment.terminal.cleanup.holder_drop_panic,
+                        &mut containment.terminal.holder_drop_panic,
                     ),
                 }
             }
             for source in [command_data, return_message].into_iter().flatten() {
                 retain_first_panic(
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
-                    &mut containment.terminal.cleanup.holder_drop_panic,
+                    &mut containment.terminal.holder_drop_panic,
                 );
             }
             retain_first_panic(
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(badsig))),
-                &mut containment.terminal.cleanup.holder_drop_panic,
+                &mut containment.terminal.holder_drop_panic,
             );
             return self.finish_selected_beam_send_after_publication(
                 task,
@@ -22407,7 +22544,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     drop(source)
                                 })),
-                                &mut containment.terminal.cleanup.holder_drop_panic,
+                                &mut containment.terminal.holder_drop_panic,
                             );
                         }
                         return self.finish_selected_beam_send_after_publication(
@@ -22492,7 +22629,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     drop(source)
                                 })),
-                                &mut containment.terminal.cleanup.holder_drop_panic,
+                                &mut containment.terminal.holder_drop_panic,
                             );
                         }
                         let settlement = self.finish_selected_beam_send_after_publication(
@@ -22540,7 +22677,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         {
                             retain_first_panic(
                                 Err(incident),
-                                &mut containment.terminal.cleanup.holder_drop_panic,
+                                &mut containment.terminal.holder_drop_panic,
                             );
                             drop(prepared);
                             let completion = crate::run_loop::PendingActiveBeamCompletion::new(
@@ -22667,12 +22804,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 {
                     retain_first_panic(
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
-                        &mut containment.terminal.cleanup.holder_drop_panic,
+                        &mut containment.terminal.holder_drop_panic,
                     );
                 }
                 retain_first_panic(
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(normal))),
-                    &mut containment.terminal.cleanup.holder_drop_panic,
+                    &mut containment.terminal.holder_drop_panic,
                 );
                 let settlement = self.finish_selected_beam_send_after_publication(
                     task,
@@ -22737,7 +22874,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 for source in [command_data, return_message].into_iter().flatten() {
                     retain_first_panic(
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
-                        &mut containment.terminal.cleanup.holder_drop_panic,
+                        &mut containment.terminal.holder_drop_panic,
                     );
                 }
                 let settlement = self.finish_selected_beam_send_after_publication(
@@ -33684,10 +33821,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }))
             .and_then(|publication| publication)
         };
-        retain_first_panic(
-            publication,
-            &mut containment.terminal.cleanup.holder_drop_panic,
-        );
+        retain_first_panic(publication, &mut containment.terminal.holder_drop_panic);
         retain_first_panic(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop((
@@ -33698,10 +33832,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     retired_associations,
                 ));
             })),
-            &mut containment.terminal.cleanup.holder_drop_panic,
+            &mut containment.terminal.holder_drop_panic,
         );
         report_running_resident_stateless_build_retirement(retirement_incident, "local-spawn");
-        if containment.terminal.cleanup.holder_drop_panic.is_some() {
+        if containment.terminal.holder_drop_panic.is_some() {
             Ok(RunningSelectedProcessBifSettlement::PostpublicationIncident(containment))
         } else {
             Ok(RunningSelectedProcessBifSettlement::Continue)
@@ -33949,10 +34083,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &mut self.context,
                     delivery,
                 ) {
-                    retain_first_panic(
-                        Err(incident),
-                        &mut containment.terminal.cleanup.holder_drop_panic,
-                    );
+                    retain_first_panic(Err(incident), &mut containment.terminal.holder_drop_panic);
                 }
                 if self_target {
                     self.context.residents.request_self_signal_drain();
@@ -33963,13 +34094,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .state_mut()
                 .commit_owned_dist_exit(admission, payload),
         }
-        Ok(
-            if containment.terminal.cleanup.holder_drop_panic.is_some() {
-                RunningSelectedProcessBifSettlement::PostpublicationIncident(containment)
-            } else {
-                RunningSelectedProcessBifSettlement::Continue
-            },
-        )
+        Ok(if containment.terminal.holder_drop_panic.is_some() {
+            RunningSelectedProcessBifSettlement::PostpublicationIncident(containment)
+        } else {
+            RunningSelectedProcessBifSettlement::Continue
+        })
     }
 
     /// Install the private terminal before publishing OTP's authored event.
@@ -34115,15 +34244,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }))
             .and_then(|publication| publication);
             if let Err(incident) = publication {
-                retain_first_panic(
-                    Err(incident),
-                    &mut containment.terminal.cleanup.holder_drop_panic,
-                );
+                retain_first_panic(Err(incident), &mut containment.terminal.holder_drop_panic);
                 retain_first_panic(
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         drop(prepared);
                     })),
-                    &mut containment.terminal.cleanup.holder_drop_panic,
+                    &mut containment.terminal.holder_drop_panic,
                 );
             } else {
                 let publication = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -34134,10 +34260,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     )
                 }))
                 .and_then(|publication| publication);
-                retain_first_panic(
-                    publication,
-                    &mut containment.terminal.cleanup.holder_drop_panic,
-                );
+                retain_first_panic(publication, &mut containment.terminal.holder_drop_panic);
             }
         }
         drop(sessions);
@@ -34145,9 +34268,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop((authored, routes));
             })),
-            &mut containment.terminal.cleanup.holder_drop_panic,
+            &mut containment.terminal.holder_drop_panic,
         );
-        if containment.terminal.cleanup.holder_drop_panic.is_some() {
+        if containment.terminal.holder_drop_panic.is_some() {
             Ok(RunningSelectedProcessBifSettlement::PostpublicationIncident(containment))
         } else {
             Ok(RunningSelectedProcessBifSettlement::Continue)
@@ -35165,9 +35288,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .and_then(|publication| publication);
             retain_first_panic(
                 publication.map(|_| ()),
-                &mut containment.terminal.cleanup.holder_drop_panic,
+                &mut containment.terminal.holder_drop_panic,
             );
-            if containment.terminal.cleanup.holder_drop_panic.is_some() {
+            if containment.terminal.holder_drop_panic.is_some() {
                 return Ok(
                     RunningSelectedProcessBifSettlement::PostpublicationIncident(containment),
                 );
@@ -39964,11 +40087,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 };
                 task.interp.finish_direct_port_return_word(armed, word);
                 let retirement = prepared.commit().retire();
-                retain_first_panic(
-                    retirement,
-                    &mut containment.terminal.cleanup.holder_drop_panic,
-                );
-                if containment.terminal.cleanup.holder_drop_panic.is_some() {
+                retain_first_panic(retirement, &mut containment.terminal.holder_drop_panic);
+                if containment.terminal.holder_drop_panic.is_some() {
                     return Ok(RunningSelectedPortSettlement::PostpublicationIncident(
                         containment,
                     ));
@@ -40040,9 +40160,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         task.interp.finish_direct_port_return_word(armed, word);
                         retain_first_panic(
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
-                            &mut containment.terminal.cleanup.holder_drop_panic,
+                            &mut containment.terminal.holder_drop_panic,
                         );
-                        if containment.terminal.cleanup.holder_drop_panic.is_some() {
+                        if containment.terminal.holder_drop_panic.is_some() {
                             return Ok(RunningSelectedPortSettlement::PostpublicationIncident(
                                 containment,
                             ));
@@ -40132,7 +40252,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         Ok(_) => {}
                         Err(payload) => retain_first_panic(
                             Err(payload),
-                            &mut containment.terminal.cleanup.holder_drop_panic,
+                            &mut containment.terminal.holder_drop_panic,
                         ),
                     }
                 }
@@ -40140,19 +40260,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let (_closed_port, _owner, port_data) = closed.into_parts();
                 retain_first_panic(
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port_data))),
-                    &mut containment.terminal.cleanup.holder_drop_panic,
+                    &mut containment.terminal.holder_drop_panic,
                 );
                 retain_first_panic(
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))),
-                    &mut containment.terminal.cleanup.holder_drop_panic,
+                    &mut containment.terminal.holder_drop_panic,
                 );
                 retain_first_panic(
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         drop(replaced_reason)
                     })),
-                    &mut containment.terminal.cleanup.holder_drop_panic,
+                    &mut containment.terminal.holder_drop_panic,
                 );
-                if containment.terminal.cleanup.holder_drop_panic.is_some() {
+                if containment.terminal.holder_drop_panic.is_some() {
                     return Ok(RunningSelectedPortSettlement::PostpublicationIncident(
                         containment,
                     ));
@@ -40342,10 +40462,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if let Some(pending_down) = pending_down {
                     retain_first_panic(
                         pending_down.retire(),
-                        &mut containment.terminal.cleanup.holder_drop_panic,
+                        &mut containment.terminal.holder_drop_panic,
                     );
                 }
-                if containment.terminal.cleanup.holder_drop_panic.is_some() {
+                if containment.terminal.holder_drop_panic.is_some() {
                     return Ok(RunningSelectedPortSettlement::PostpublicationIncident(
                         containment,
                     ));
@@ -40751,9 +40871,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 retain_first_panic(
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
-                    &mut containment.terminal.cleanup.holder_drop_panic,
+                    &mut containment.terminal.holder_drop_panic,
                 );
-                if containment.terminal.cleanup.holder_drop_panic.is_some() {
+                if containment.terminal.holder_drop_panic.is_some() {
                     return Ok(
                         RunningSelectedProcessBifSettlement::PostpublicationIncident(containment),
                     );
@@ -40833,27 +40953,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     self.context.residents.request_self_signal_drain();
                 }
                 Ok(_) => {}
-                Err(payload) => retain_first_panic(
-                    Err(payload),
-                    &mut containment.terminal.cleanup.holder_drop_panic,
-                ),
+                Err(payload) => {
+                    retain_first_panic(Err(payload), &mut containment.terminal.holder_drop_panic)
+                }
             }
         }
         let (closed, reason, replaced_reason) = committed.into_parts();
         let (_closed_port, _owner, port_data) = closed.into_parts();
         retain_first_panic(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port_data))),
-            &mut containment.terminal.cleanup.holder_drop_panic,
+            &mut containment.terminal.holder_drop_panic,
         );
         retain_first_panic(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))),
-            &mut containment.terminal.cleanup.holder_drop_panic,
+            &mut containment.terminal.holder_drop_panic,
         );
         retain_first_panic(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(replaced_reason))),
-            &mut containment.terminal.cleanup.holder_drop_panic,
+            &mut containment.terminal.holder_drop_panic,
         );
-        if containment.terminal.cleanup.holder_drop_panic.is_some() {
+        if containment.terminal.holder_drop_panic.is_some() {
             return Ok(RunningSelectedProcessBifSettlement::PostpublicationIncident(containment));
         }
         Ok(if profiled {
@@ -40949,9 +41068,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 task.interp.finish_direct_port_return_word(armed, word);
                 retain_first_panic(
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
-                    &mut containment.terminal.cleanup.holder_drop_panic,
+                    &mut containment.terminal.holder_drop_panic,
                 );
-                if containment.terminal.cleanup.holder_drop_panic.is_some() {
+                if containment.terminal.holder_drop_panic.is_some() {
                     return Ok(RunningSelectedPortSettlement::PostpublicationIncident(
                         containment,
                     ));
@@ -41036,27 +41155,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     self.context.residents.request_self_signal_drain();
                 }
                 Ok(_) => {}
-                Err(payload) => retain_first_panic(
-                    Err(payload),
-                    &mut containment.terminal.cleanup.holder_drop_panic,
-                ),
+                Err(payload) => {
+                    retain_first_panic(Err(payload), &mut containment.terminal.holder_drop_panic)
+                }
             }
         }
         let (closed, reason, replaced_reason) = committed.into_parts();
         let (_closed_port, _owner, port_data) = closed.into_parts();
         retain_first_panic(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port_data))),
-            &mut containment.terminal.cleanup.holder_drop_panic,
+            &mut containment.terminal.holder_drop_panic,
         );
         retain_first_panic(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))),
-            &mut containment.terminal.cleanup.holder_drop_panic,
+            &mut containment.terminal.holder_drop_panic,
         );
         retain_first_panic(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(replaced_reason))),
-            &mut containment.terminal.cleanup.holder_drop_panic,
+            &mut containment.terminal.holder_drop_panic,
         );
-        if containment.terminal.cleanup.holder_drop_panic.is_some() {
+        if containment.terminal.holder_drop_panic.is_some() {
             return Ok(RunningSelectedPortSettlement::PostpublicationIncident(
                 containment,
             ));
@@ -43754,7 +43872,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 selected.retain_contained_publication_incident(incident)
             }
             Some(PreparedBeamTerminal::Admission { admission, .. }) => {
-                retain_first_panic(Err(incident), &mut admission.incident)
+                admission.containment = true;
+                admission.force_immediate = true;
+                retain_first_panic(Err(incident), &mut admission.incident);
             }
             None => panic!("a selected publication incident requires an active terminal purpose"),
         }
@@ -43773,6 +43893,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             self.terminal.is_none(),
             "one BEAM slot selects terminal once"
         );
+        // Resident seating reserves OwnerExit index capacity for every live
+        // owner. This exact current insertion performs no later allocation.
         let pid = self.process().pid.clone();
         let retry = match &mut self.context.residents {
             ResidentAccess::Current(resident) => resident
@@ -43795,6 +43917,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             payload: TerminalCleanupAdmissionPayload::Active { reason, completion },
                             incident: None,
                             force_immediate: false,
+                            containment: false,
                             pending_work_overflow: None,
                             port_signal_terminal: false,
                             schedule_exit_entry_published: false,
@@ -43811,7 +43934,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         match snapshot_selected_exit_trace(self.vm_registries, self.process()) {
             Ok((exit_traces, trace_incident)) => {
                 prepared.cleanup.exit_traces = exit_traces;
-                prepared.cleanup.holder_drop_panic = trace_incident;
+                prepared.holder_drop_panic = trace_incident;
             }
             Err(()) => prepared.exit_trace_snapshot_pending = true,
         }
@@ -43859,7 +43982,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if let Some(preclose_panic) = preclose_panic {
                     retain_first_panic(
                         Err(preclose_panic),
-                        &mut selected.prepared.cleanup.holder_drop_panic,
+                        &mut selected.prepared.holder_drop_panic,
                     );
                 }
                 selected.prepared.selected_prefix_drained = true;
@@ -43868,14 +43991,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if let Some(preclose_panic) = preclose_panic {
                     retain_first_panic(
                         Err(preclose_panic),
-                        &mut selected.prepared.cleanup.holder_drop_panic,
+                        &mut selected.prepared.holder_drop_panic,
                     );
                 }
             }
             ActiveSelectedStagingDrain::Fatal(containment) => {
                 retain_first_panic(
                     failure.expect("fatal prefix settlement produces one result"),
-                    &mut selected.prepared.cleanup.holder_drop_panic,
+                    &mut selected.prepared.holder_drop_panic,
                 );
                 selected.prepared.selected_prefix_drained = true;
                 selected.replace_reason(containment.reason);
@@ -43914,13 +44037,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Ok((exit_traces, trace_incident)) => {
                 terminal.cleanup.exit_traces = exit_traces;
                 if let Some(incident) = trace_incident {
-                    retain_first_panic(Err(incident), &mut terminal.cleanup.holder_drop_panic);
+                    retain_first_panic(Err(incident), &mut terminal.holder_drop_panic);
                 }
             }
             Err(()) => terminal.exit_trace_snapshot_pending = true,
         }
         if let Some(retirement) = pending_trap_retirement {
-            retain_first_panic(retirement, &mut terminal.cleanup.holder_drop_panic);
+            retain_first_panic(retirement, &mut terminal.holder_drop_panic);
         }
         let status = ExitStatusReason { is_normal: false };
         let reason = {
@@ -43967,7 +44090,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if let Some(preclose_panic) = preclose_panic {
                     retain_first_panic(
                         Err(preclose_panic),
-                        &mut selected.prepared.cleanup.holder_drop_panic,
+                        &mut selected.prepared.holder_drop_panic,
                     );
                 }
                 selected.prepared.selected_prefix_drained = true;
@@ -43976,13 +44099,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if let Some(preclose_panic) = preclose_panic {
                     retain_first_panic(
                         Err(preclose_panic),
-                        &mut selected.prepared.cleanup.holder_drop_panic,
+                        &mut selected.prepared.holder_drop_panic,
                     );
                 }
             }
             ActiveSelectedStagingDrain::Fatal(fatal) => {
                 if let Some(failure) = failure {
-                    retain_first_panic(failure, &mut selected.prepared.cleanup.holder_drop_panic);
+                    retain_first_panic(failure, &mut selected.prepared.holder_drop_panic);
                 }
                 selected.prepared.selected_prefix_drained = true;
                 selected.replace_reason(fatal.reason);
@@ -44000,7 +44123,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let ResidentAccess::Current(resident) = &mut self.context.residents else {
                 unreachable!("an active BEAM terminal owns its current resident")
             };
-            prepare_active_resident_terminal(resident, self.hosts, self.fibers)?
+            prepare_active_resident_terminal_with_cleanup(
+                resident,
+                self.hosts,
+                self.fibers,
+                PreparedResidentTerminalCleanupOwner::empty_for_halt(),
+            )?
         };
         {
             let ResidentAccess::Current(resident) = &mut self.context.residents else {
@@ -56911,6 +57039,7 @@ impl ProcessKernel {
                     payload: TerminalCleanupAdmissionPayload::ResidentReason,
                     incident: preclose_panic,
                     force_immediate: reason.is_kill() || mode.force_immediate(),
+                    containment: false,
                     pending_work_overflow,
                     #[cfg(feature = "beam")]
                     port_signal_terminal,
@@ -56936,8 +57065,8 @@ impl ProcessKernel {
         }
         #[cfg(not(feature = "beam"))]
         let _ = port_signal_terminal;
-        if prepared.cleanup.holder_drop_panic.is_none() {
-            prepared.cleanup.holder_drop_panic = preclose_panic;
+        if prepared.holder_drop_panic.is_none() {
+            prepared.holder_drop_panic = preclose_panic;
         }
         #[cfg(feature = "beam")]
         {
@@ -56945,7 +57074,7 @@ impl ProcessKernel {
                 Ok((exit_traces, trace_incident)) => {
                     prepared.cleanup.exit_traces = exit_traces;
                     if let Some(incident) = trace_incident {
-                        retain_first_panic(Err(incident), &mut prepared.cleanup.holder_drop_panic);
+                        retain_first_panic(Err(incident), &mut prepared.holder_drop_panic);
                     }
                 }
                 Err(()) => prepared.exit_trace_snapshot_pending = true,
@@ -57048,7 +57177,12 @@ impl ProcessKernel {
         )
         .and_then(|pending| match pending {
             Some(prepared) => Ok(prepared),
-            None => prepare_resident_terminal(&lease, &self.host_attachments, &self.fibers),
+            None => prepare_resident_terminal_with_cleanup(
+                &lease,
+                &self.host_attachments,
+                &self.fibers,
+                PreparedResidentTerminalCleanupOwner::empty_for_halt(),
+            ),
         });
         let mut prepared = match prepared {
             Ok(prepared) => prepared,
@@ -57469,7 +57603,7 @@ impl ProcessKernel {
         let pending_receive_trace = self.pending_selected_receive_traces.remove(&pid);
         self.retire_selected_native_timers_for(&pid, prepared.directory);
         let absorb_holder_drop_panic = prepared.absorb_holder_drop_panic;
-        let mut first = prepared.cleanup.holder_drop_panic.take();
+        let mut first = prepared.holder_drop_panic.take();
         #[cfg(feature = "beam")]
         retain_first_panic(
             pending_receive_trace.map_or(Ok(()), PendingSelectedReceiveTraceBatch::retire),
@@ -57630,7 +57764,7 @@ impl ProcessKernel {
                         if let Some(incident) = incident {
                             retain_first_panic(
                                 Err(incident),
-                                &mut selected.prepared.cleanup.holder_drop_panic,
+                                &mut selected.prepared.holder_drop_panic,
                             );
                         }
                     }
@@ -57723,7 +57857,7 @@ impl ProcessKernel {
                     let incident = self.with_resident_owner(|owner| {
                         commit_contained_staged_failures(owner, &mut fatal)
                     });
-                    retain_first_panic(incident, &mut selected.prepared.cleanup.holder_drop_panic);
+                    retain_first_panic(incident, &mut selected.prepared.holder_drop_panic);
                     selected.replace_reason(fatal.reason);
                     containment = true;
                 }
@@ -58775,7 +58909,7 @@ impl ProcessKernel {
                     selected: Some(selected),
                     ..
                 } => {
-                    retain_first_panic(incident, &mut selected.prepared.cleanup.holder_drop_panic);
+                    retain_first_panic(incident, &mut selected.prepared.holder_drop_panic);
                     selected.replace_reason(reason);
                 }
                 _ => unreachable!("only unprepared owner exit drains a stable prefix"),
@@ -59067,7 +59201,7 @@ impl ProcessKernel {
                 }) => selected,
                 _ => unreachable!("a fatal arrival prefix retains an unprepared exit"),
             };
-            retain_first_panic(incident, &mut selected.prepared.cleanup.holder_drop_panic);
+            retain_first_panic(incident, &mut selected.prepared.holder_drop_panic);
             selected.replace_reason(reason);
         }
         if matches!(
@@ -59541,7 +59675,7 @@ impl ProcessKernel {
         let pending_receive_trace = self.pending_selected_receive_traces.remove(&pid);
         self.retire_selected_native_timers_for(&pid, prepared.directory);
         let absorb_holder_drop_panic = prepared.absorb_holder_drop_panic;
-        let mut first = prepared.cleanup.holder_drop_panic.take();
+        let mut first = prepared.holder_drop_panic.take();
         #[cfg(feature = "beam")]
         retain_first_panic(
             pending_receive_trace.map_or(Ok(()), PendingSelectedReceiveTraceBatch::retire),
@@ -59634,7 +59768,7 @@ impl ProcessKernel {
         let pending_receive_trace = self.pending_selected_receive_traces.remove(&pid);
         self.retire_selected_native_timers_for(&pid, prepared.directory);
         let absorb_holder_drop_panic = prepared.absorb_holder_drop_panic;
-        let mut first = prepared.cleanup.holder_drop_panic.take();
+        let mut first = prepared.holder_drop_panic.take();
         #[cfg(feature = "beam")]
         retain_first_panic(
             pending_receive_trace.map_or(Ok(()), PendingSelectedReceiveTraceBatch::retire),
@@ -76432,6 +76566,89 @@ mod tests {
             Some(2),
             "taskless and RustHost arrivals each publish one receive event"
         );
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn terminal_cleanup_refusal_retains_inputs_until_once_only_close() {
+        let mut kernel = claimed_kernel();
+        let pid = kernel.spawn_resident(SpawnOpts::default());
+        let directory = kernel.state().pid_directory_handle();
+        let generation = directory.directory_generation(&pid).unwrap();
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let exits = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let attachment = kernel
+            .host_attachments
+            .prepare_active(
+                Box::new(TraceBlockedSelectedHost {
+                    pid: pid.clone(),
+                    pending_message: None,
+                    callbacks: Arc::clone(&callbacks),
+                    exits: Arc::clone(&exits),
+                    drops: Arc::clone(&drops),
+                    retired_messages: Arc::new(AtomicUsize::new(0)),
+                }),
+                generation,
+            )
+            .unwrap();
+        let key = kernel.host_attachments.install_prepared_active(attachment);
+        let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+        lease.replace_execution_for_test(ResidentExecution::Active(ActiveExecution::RustHost(key)));
+        lease.finish_parked();
+
+        REJECT_NEXT_TERMINAL_CLEANUP_ALLOCATION.with(|reject| reject.set(true));
+        assert!(matches!(
+            kernel.select_resident_exit(&pid, ExitReason::Normal),
+            Ok(ResidentTerminalStart::Deferred)
+        ));
+        assert!(kernel.residents.pending_owner_exit_is_admission(&pid));
+        assert_eq!(kernel.pending_owner_exit_retry_len(), 1);
+        assert_eq!(exits.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(directory.directory_generation(&pid), Some(generation));
+
+        REJECT_NEXT_TERMINAL_CLEANUP_ALLOCATION.with(|reject| reject.set(true));
+        let due = kernel.pending_owner_exit_retry_deadline().unwrap();
+        assert!(matches!(
+            kernel.drive_due_pending_owner_exit(due),
+            Some(PendingSelectedOwnerExitDrive::Reparked)
+        ));
+        assert!(kernel.residents.pending_owner_exit_is_admission(&pid));
+        assert_eq!(exits.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(kernel.pending_owner_exit_retry_len(), 1);
+
+        let mut prepared = None;
+        for _ in 0..8 {
+            let due = kernel.pending_owner_exit_retry_deadline().unwrap();
+            match kernel.drive_due_pending_owner_exit(due) {
+                Some(PendingSelectedOwnerExitDrive::Prepared(terminal)) => {
+                    prepared = Some(terminal);
+                    break;
+                }
+                Some(PendingSelectedOwnerExitDrive::Reparked) => {}
+                _ => panic!("the retained normal terminal must complete normally"),
+            }
+        }
+        let prepared = prepared.expect("bounded terminal admission and fanout complete");
+        assert_eq!(exits.load(Ordering::SeqCst), 1);
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        kernel.finish_prepared_selected_resident_terminal(prepared);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(directory.directory_generation(&pid).is_none());
+        assert_eq!(kernel.pending_owner_exit_retry_len(), 0);
+
+        // A committed halt must close even while ordinary cold allocation refuses.
+        let halted = kernel.spawn_resident(SpawnOpts::default());
+        REJECT_NEXT_TERMINAL_CLEANUP_ALLOCATION.with(|reject| reject.set(true));
+        let selected = match kernel.select_resident_halt(&halted).unwrap() {
+            ResidentTerminalStart::Ready(selected) => selected,
+            _ => panic!("halt selects an allocation-free close"),
+        };
+        assert!(REJECT_NEXT_TERMINAL_CLEANUP_ALLOCATION.with(|reject| reject.replace(false)));
+        kernel.finish_selected_resident_terminal(selected);
+        assert!(directory.directory_generation(&halted).is_none());
     }
 
     #[cfg(feature = "beam")]

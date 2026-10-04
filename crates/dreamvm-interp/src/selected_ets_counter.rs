@@ -39,6 +39,7 @@ pub(super) struct CounterRecipe {
     results: Vec<BigInt>,
     next: usize,
     list_result: bool,
+    arithmetic_remaining: Option<usize>,
 }
 
 impl CounterRecipe {
@@ -116,37 +117,69 @@ impl CounterRecipe {
             results,
             next: 0,
             list_result: matches!(input, CounterInput::Many(_)),
+            arithmetic_remaining: None,
         })
     }
 
-    /// Advance at most `budget` ordered operations. Full integer arithmetic
-    /// uses the same BigInt representation as the selected arithmetic BIFs.
+    /// Debit at most `budget` retained limb-work units before the next ordered
+    /// operation. Arithmetic uses the selected BIFs' shared BigInt primitives.
     /// No refused result plan can replay an already computed operation.
     pub(super) fn resume(&mut self, budget: usize) -> (bool, usize) {
-        let end = self.updates.len().min(self.next.saturating_add(budget));
-        let start = self.next;
-        while self.next < end {
-            let update = &self.updates[self.next];
-            let field = usize::try_from(update.position).expect("validated position") - 1;
-            let old = self.fields[field]
-                .as_ref()
-                .expect("validated integer field");
-            let mut value = old + &update.increment;
-            if let Some((threshold, set_value)) = &update.threshold {
-                let wraps = if update.increment.sign() == Sign::Minus {
-                    &value < threshold
-                } else {
-                    &value > threshold
-                };
-                if wraps {
-                    value = set_value.clone();
-                }
-            }
-            self.results.push(value.clone());
-            self.fields[field] = Some(value);
-            self.next += 1;
+        if self.next == self.updates.len() {
+            return (true, 0);
         }
-        (self.next == self.updates.len(), self.next - start)
+        let update = &self.updates[self.next];
+        let field = usize::try_from(update.position).expect("validated position") - 1;
+        let old = self.fields[field]
+            .as_ref()
+            .expect("validated integer field");
+        let limbs = |value: &BigInt| {
+            usize::try_from(value.magnitude().bits().div_ceil(64))
+                .unwrap_or(usize::MAX)
+                .max(1)
+        };
+        // Charge operand scans, the possible result carry limb, comparison,
+        // replacement and result copies before invoking the shared primitive.
+        // This is a semantic upper bound, independent of allocator retries.
+        let cost = limbs(old)
+            .saturating_add(limbs(&update.increment))
+            .saturating_add(
+                limbs(old)
+                    .max(limbs(&update.increment))
+                    .saturating_add(1)
+                    .saturating_mul(2),
+            )
+            .saturating_add(
+                update
+                    .threshold
+                    .as_ref()
+                    .map_or(0, |(threshold, replacement)| {
+                        limbs(threshold).saturating_add(limbs(replacement))
+                    }),
+            )
+            .saturating_add(1);
+        let left = self.arithmetic_remaining.get_or_insert(cost);
+        let work = (*left).min(budget.max(1));
+        *left -= work;
+        if *left != 0 {
+            return (false, work);
+        }
+        let mut value = old + &update.increment;
+        if let Some((threshold, set_value)) = &update.threshold {
+            let wraps = if update.increment.sign() == Sign::Minus {
+                &value < threshold
+            } else {
+                &value > threshold
+            };
+            if wraps {
+                value = set_value.clone();
+            }
+        }
+        self.results.push(value.clone());
+        self.fields[field] = Some(value);
+        self.next += 1;
+        self.arithmetic_remaining = None;
+        (self.next == self.updates.len(), work)
     }
 
     /// Retain a postfix builder for `{ReplacementTuple, Answer}`. Original

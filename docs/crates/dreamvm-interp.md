@@ -2132,6 +2132,23 @@ all equal bag copies are removed. Missing or unequal objects return `true`
 without changing the table. Result preparation precedes publication, and stale
 versions requery without exposing a partial mutation.
 
+Selected `ets:update_counter/3,4` retains its authored operations and exact
+Set or OrderedSet route in the existing ETS call holder. Write access precedes
+`/4` default tuple validation, which also applies to an existing key. Missing
+row resolution precedes operation validation. Every operation validates before
+publication; repeated positions apply in list order with arbitrary integers
+and OTP threshold wrapping. An empty operation list still inserts an absent
+qualified default with the supplied key.
+
+Counter list decoding and tuple projection retain explicit execution-word
+seats in the same complete root inventory. Numeric conversion, recipe copying
+and shared BigInt arithmetic use retained precharged limb work; aggregate
+construction and sealing use the canonical bounded term builder. The rooted
+replacement and numeric answer precede the exact directory/version commit.
+A stale version restarts from the retained table, while a successful commit
+cannot replay. Original sources, rejected point receipts and displaced
+versions retire through the existing ETS cleanup seat after the resident lease.
+
 Selected process trace mutation retains one target-owner acknowledgement for
 both the public wrapper's internal trace/3 call and session trace/4. Their
 single yielding holder keeps preadmitted return alternatives in the existing

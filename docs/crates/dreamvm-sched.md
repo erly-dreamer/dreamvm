@@ -5,6 +5,16 @@ reactor. The existing multi-scheduling block and unblock flags do not yet
 suspend scheduler owners; the observation does not invent a blocked state.
 
 
+Ordinary owner exit admits its cold cleanup cohort before withdrawing terminal
+sources or invoking callbacks. A refused admission keeps the original resident
+reason or detached active completion in the existing owner-exit holder and FIFO.
+The resident seating transaction already reserves discovery capacity for each
+live owner. Retries move the same admitted cohort through preparation and close;
+no second cleanup queue or source owner exists. VM halt uses an allocation-free
+terminal purpose, withdrawing cancellation receipts into lexical cleanup and
+retiring them after physical resident close. The first incident remains retained
+until every independent cleanup completes.
+
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 Interactive boot completion transfers the admitted detached subscriber targets

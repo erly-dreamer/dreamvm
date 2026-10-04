@@ -8403,6 +8403,50 @@ impl CloseTransaction<'_> {
             .expect("an armed close owns its resident body")
     }
 
+    /// Withdraw pre-effect terminal inputs for retirement after physical close.
+    pub(crate) fn take_terminal_cleanup_admission(
+        &mut self,
+    ) -> Option<crate::process_kernel::TerminalCleanupAdmission> {
+        if !matches!(
+            self.body_mut().pending_owner_exit,
+            Some(crate::process_kernel::PendingSelectedResidentTerminal::Admission(_))
+        ) {
+            return None;
+        }
+        match self.body_mut().pending_owner_exit.take() {
+            Some(crate::process_kernel::PendingSelectedResidentTerminal::Admission(admission)) => {
+                Some(admission)
+            }
+            _ => unreachable!("the close retains its exact admission purpose"),
+        }
+    }
+
+    /// Withdraw accepted trace sources from the exact closing Task.
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_trace_callback_retirement(
+        &mut self,
+    ) -> Option<crate::task::PendingResidentMaterialization> {
+        let ResidentExecution::Active(ActiveExecution::Beam(task)) = &mut self.body_mut().execution
+        else {
+            return None;
+        };
+        if matches!(
+            task.pending_resident_materialization,
+            Some(
+                crate::task::PendingResidentMaterialization::CallTrace(_)
+                    | crate::task::PendingResidentMaterialization::ExceptionFrom(_)
+                    | crate::task::PendingResidentMaterialization::Send(_)
+                    | crate::task::PendingResidentMaterialization::NameRegistry(_)
+                    | crate::task::PendingResidentMaterialization::RootlessTrace(_)
+                    | crate::task::PendingResidentMaterialization::FailedNativeBuild(_)
+            )
+        ) {
+            task.pending_resident_materialization.take()
+        } else {
+            None
+        }
+    }
+
     /// Withdraw NIF cancellation through the exact close-owned execution body.
     /// The returned owner retires after resident and directory destruction.
     #[cfg(feature = "beam")]

@@ -3867,6 +3867,8 @@ struct ResidentEtsCounterSourceRetirement {
     recipe: Option<selected_ets_counter::CounterRecipe>,
     plan: Option<selected_ets_counter::CounterResultPlan>,
     prepared_plan: Option<PreparedTermBuildPlan>,
+    decoded_values: Option<[Option<num_bigint::BigInt>; 3]>,
+    original_integers: Option<Vec<Option<num_bigint::BigInt>>>,
 }
 
 impl ResidentEtsClearRetirementOwner {
@@ -3880,6 +3882,20 @@ impl ResidentEtsClearRetirementOwner {
         let mut point = self.point.take();
         let mut counter_source = self.counter_source.take();
         for result in [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(
+                    counter_source
+                        .as_mut()
+                        .and_then(|source| source.original_integers.take()),
+                )
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(
+                    counter_source
+                        .as_mut()
+                        .and_then(|source| source.decoded_values.take()),
+                )
+            })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(
                     counter_source
@@ -4335,10 +4351,22 @@ pub enum ResidentEtsDetachSource {
 enum ResidentEtsCounterPhase {
     Project,
     Decode,
+    Prepare,
     Compute,
     Build,
     Import,
     Mutation,
+}
+
+struct ResidentEtsCounterOperation {
+    fields: [ProcessWord; 4],
+    arity: usize,
+    position: i64,
+    next: usize,
+    values: [Option<num_bigint::BigInt>; 3],
+    copy_remaining: Option<usize>,
+    increment: bool,
+    list: bool,
 }
 
 struct ResidentEtsCounter {
@@ -4357,6 +4385,10 @@ struct ResidentEtsCounter {
     phase: ResidentEtsCounterPhase,
     missing: bool,
     prepared_plan: Option<PreparedTermBuildPlan>,
+    operation_decode: Option<ResidentEtsCounterOperation>,
+    field_copy_remaining: Option<usize>,
+    preparation_work: usize,
+    operation_copy_work: usize,
 }
 
 impl ResidentEtsCounter {
@@ -4364,6 +4396,13 @@ impl ResidentEtsCounter {
         self.fields
             .len()
             .checked_add(1)
+            .and_then(|count| {
+                count.checked_add(if self.operation_decode.is_some() {
+                    4
+                } else {
+                    0
+                })
+            })
             .and_then(|count| count.checked_add(usize::from(self.operations_cursor.is_some())))
             .and_then(|count| count.checked_add(usize::from(self.pending_operation.is_some())))
             .and_then(|count| count.checked_add(usize::from(self.replacement_root.is_some())))
@@ -4371,6 +4410,11 @@ impl ResidentEtsCounter {
     }
 
     fn visit_roots_mut<'roots>(&'roots mut self, mut visit: impl FnMut(&'roots mut ProcessWord)) {
+        if let Some(operation) = self.operation_decode.as_mut() {
+            for field in &mut operation.fields {
+                visit(field);
+            }
+        }
         visit(&mut self.operations_root);
         if let Some(cursor) = self.operations_cursor.as_mut() {
             visit(cursor);
@@ -19486,6 +19530,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 phase: ResidentEtsCounterPhase::Project,
                 missing: false,
                 prepared_plan: None,
+                operation_decode: None,
+                field_copy_remaining: None,
+                preparation_work: 0,
+                operation_copy_work: 0,
             }),
             select_delete_table: None,
             select_delete: None,
@@ -19553,12 +19601,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 recipe: counter.recipe.take(),
                 plan: counter.plan.take(),
                 prepared_plan: counter.prepared_plan.take(),
+                decoded_values: counter
+                    .operation_decode
+                    .as_mut()
+                    .map(|operation| std::mem::take(&mut operation.values)),
+                original_integers: (!counter.original_integers.is_empty())
+                    .then(|| std::mem::take(&mut counter.original_integers)),
             };
             if source.stage.is_some()
                 || source.input.is_some()
                 || source.recipe.is_some()
                 || source.plan.is_some()
                 || source.prepared_plan.is_some()
+                || source.decoded_values.is_some()
+                || source.original_integers.is_some()
             {
                 let retirement = self.pending_ets_clear_retirement.get_or_insert_with(|| {
                     ResidentEtsClearRetirementOwner {
@@ -21555,6 +21611,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         | ResidentEtsStage::MissingOrderedInsert { .. }
                 );
                 if missing && operation == ResidentEtsOperation::UpdateCounter {
+                    self.finish_ets_badarg(request)?;
                     return Ok(ResidentEtsAction::Badarg);
                 }
                 let mut owned = Vec::new();
@@ -23029,7 +23086,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if arity < counter.keypos.expect("checked key position") {
             return Err(ResidentEtsFailure::Badarg);
         }
-        let count = budget.min(arity.saturating_sub(counter.next_field));
+        let count = budget.min(1).min(arity.saturating_sub(counter.next_field));
         counter
             .fields
             .try_reserve(count)
@@ -23039,83 +23096,90 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .try_reserve(count)
             .map_err(|_| ResidentEtsFailure::Allocation)?;
         let start = counter.next_field;
+        let mut charged_work = 0;
         while counter.next_field < start + count {
             let mut field = row;
             scope
                 .project_tuple_element_into(row, counter.next_field, &mut field)
                 .map_err(|_| ResidentEtsFailure::Projection)?;
-            let integer = scope
-                .with_term_ref(field, |term| term.as_number())
-                .map_err(|_| ResidentEtsFailure::Projection)?
-                .map_err(|_| ResidentEtsFailure::Projection)?;
-            let integer = match integer {
-                Some(dreamvm_term::RegionSetNumber::Small(value)) => {
-                    Some(num_bigint::BigInt::from(value))
-                }
-                Some(dreamvm_term::RegionSetNumber::BigInt(value)) => Some(value),
-                _ => None,
+            let (integer, work, copy_work) = Self::decode_ets_counter_integer(
+                scope,
+                field,
+                &mut counter.field_copy_remaining,
+                budget.max(1).min(64),
+            )?;
+            let Some(integer) = integer else {
+                return Ok((false, work));
             };
+            counter.preparation_work = counter
+                .preparation_work
+                .checked_add(copy_work)
+                .and_then(|work| work.checked_add(1))
+                .ok_or(ResidentEtsFailure::Allocation)?;
+            charged_work = work;
             counter.fields.push(field);
             counter.original_integers.push(integer);
             counter.next_field += 1;
         }
-        Ok((counter.next_field == arity, counter.next_field - start))
+        Ok((counter.next_field == arity, charged_work))
     }
 
-    /// Decode one authored counter operation per turn after selecting the
-    /// original row. A projected list head stays rooted on storage refusal.
+    fn decode_ets_counter_integer(
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        word: ProcessWord,
+        remaining: &mut Option<usize>,
+        budget: usize,
+    ) -> Result<(Option<Option<num_bigint::BigInt>>, usize, usize), ResidentEtsFailure> {
+        let limbs = scope
+            .with_term_ref(word, |term| term.copy_integer_limb_window(0, &mut []))
+            .map_err(|_| ResidentEtsFailure::Projection)?
+            .map_err(|_| ResidentEtsFailure::Projection)?;
+        let Some(limbs) = limbs else {
+            return Ok((Some(None), 1, 0));
+        };
+        let copy_work = limbs
+            .checked_mul(3)
+            .and_then(|work| work.checked_add(1))
+            .ok_or(ResidentEtsFailure::Allocation)?;
+        let left = remaining.get_or_insert(copy_work);
+        let work = (*left).min(budget.max(1));
+        if *left > work {
+            *left -= work;
+            return Ok((None, work, 0));
+        }
+        let value = scope
+            .with_term_ref(word, |term| term.as_number())
+            .map_err(|_| ResidentEtsFailure::Projection)?
+            .map_err(|failure| {
+                if matches!(
+                    failure,
+                    dreamvm_term::RegionSetTermProjectionRejection::Allocation
+                ) {
+                    ResidentEtsFailure::Allocation
+                } else {
+                    ResidentEtsFailure::Projection
+                }
+            })?;
+        let value = match value {
+            Some(dreamvm_term::RegionSetNumber::Small(value)) => Some(value.into()),
+            Some(dreamvm_term::RegionSetNumber::BigInt(value)) => Some(value),
+            _ => return Err(ResidentEtsFailure::Projection),
+        };
+        *remaining = None;
+        Ok((Some(value), work, copy_work))
+    }
+
+    /// Decode a retained fixed operation or one proper-list cell. Numeric
+    /// projection is charged before its owned conversion, and previously
+    /// decoded operands survive later storage refusal without being recopied.
     #[doc(hidden)]
     pub fn decode_ets_counter_operation(
         &mut self,
         request: &ResidentEtsRequest,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) -> Result<bool, ResidentEtsFailure> {
-        fn integer(
-            scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-            word: ProcessWord,
-        ) -> Result<num_bigint::BigInt, ResidentEtsFailure> {
-            match scope
-                .with_term_ref(word, |term| term.as_number())
-                .map_err(|_| ResidentEtsFailure::Projection)?
-                .map_err(|_| ResidentEtsFailure::Projection)?
-            {
-                Some(dreamvm_term::RegionSetNumber::Small(value)) => Ok(value.into()),
-                Some(dreamvm_term::RegionSetNumber::BigInt(value)) => Ok(value),
-                _ => Err(ResidentEtsFailure::Badarg),
-            }
-        }
-        fn operation(
-            scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-            word: ProcessWord,
-        ) -> Result<selected_ets_counter::CounterUpdate, ResidentEtsFailure> {
-            let arity = scope
-                .with_term_ref(word, |term| term.tuple_arity())
-                .map_err(|_| ResidentEtsFailure::Projection)?
-                .map_err(|_| ResidentEtsFailure::Projection)?;
-            let Some(arity @ (2 | 4)) = arity else {
-                return Err(ResidentEtsFailure::Badarg);
-            };
-            let mut fields = [word; 4];
-            for (index, field) in fields.iter_mut().take(arity).enumerate() {
-                scope
-                    .project_tuple_element_into(word, index, field)
-                    .map_err(|_| ResidentEtsFailure::Projection)?;
-            }
-            let position = scope
-                .with_term_ref(fields[0], |term| term.as_small())
-                .map_err(|_| ResidentEtsFailure::Projection)?
-                .ok_or(ResidentEtsFailure::Badarg)?;
-            Ok(selected_ets_counter::CounterUpdate {
-                position,
-                increment: integer(scope, fields[1])?,
-                threshold: if arity == 4 {
-                    Some((integer(scope, fields[2])?, integer(scope, fields[3])?))
-                } else {
-                    None
-                },
-            })
-        }
         self.validate_ets_request(request)?;
+        let budget = self.fcalls.max(1).min(64) as usize;
         let holder = self.resident_ets.as_mut().expect("validated holder");
         let counter = holder
             .counter
@@ -23124,70 +23188,167 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if holder.candidate_root.is_none() || !counter.default_checked {
             return Err(ResidentEtsFailure::StaleRequest);
         }
-        if counter.input.is_none() {
-            let word = counter.operations_root;
-            let shape = scope
+        if counter.operation_decode.is_none() {
+            let list = matches!(
+                counter.input,
+                Some(selected_ets_counter::CounterInput::Many(_))
+            );
+            let word = if list {
+                let Some(cursor) = counter.operations_cursor.as_mut() else {
+                    return Ok(true);
+                };
+                let Some(selected_ets_counter::CounterInput::Many(updates)) =
+                    counter.input.as_mut()
+                else {
+                    unreachable!()
+                };
+                updates
+                    .try_reserve(1)
+                    .map_err(|_| ResidentEtsFailure::Allocation)?;
+                if counter.pending_operation.is_none() {
+                    let mut head = *cursor;
+                    match scope
+                        .project_list_cell_into(cursor, &mut head)
+                        .map_err(|_| ResidentEtsFailure::Projection)?
+                    {
+                        dreamvm_term::RegionSetResidentListCell::Nil => {
+                            counter.operations_cursor = None;
+                            return Ok(true);
+                        }
+                        dreamvm_term::RegionSetResidentListCell::Improper => {
+                            return Err(ResidentEtsFailure::Badarg);
+                        }
+                        dreamvm_term::RegionSetResidentListCell::Cons => {
+                            counter.pending_operation = Some(head)
+                        }
+                    }
+                }
+                counter.pending_operation.expect("retained list head")
+            } else if counter.input.is_some() {
+                return Ok(true);
+            } else {
+                counter.operations_root
+            };
+            let (integer, arity) = scope
                 .with_term_ref(word, |term| {
                     Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>((
-                        term.integer_sign_magnitude()?,
+                        term.copy_integer_limb_window(0, &mut [])?.is_some(),
                         term.tuple_arity()?,
                     ))
                 })
                 .map_err(|_| ResidentEtsFailure::Projection)?
                 .map_err(|_| ResidentEtsFailure::Projection)?;
-            if !matches!(
-                shape.0,
-                dreamvm_term::RegionSetIntegerSignMagnitude::NotInteger
-                    | dreamvm_term::RegionSetIntegerSignMagnitude::Float
-            ) {
-                counter.input = Some(selected_ets_counter::CounterInput::Increment(integer(
-                    scope, word,
-                )?));
-                return Ok(true);
+            let increment = integer && !list;
+            if !increment && arity.is_none() && !list {
+                counter.input = Some(selected_ets_counter::CounterInput::Many(Vec::new()));
+                counter.operations_cursor = Some(word);
+                self.charge_reductions(1);
+                return Ok(false);
             }
-            if shape.1.is_some() {
-                counter.input = Some(selected_ets_counter::CounterInput::Single(operation(
-                    scope, word,
-                )?));
-                return Ok(true);
+            let arity = if increment {
+                0
+            } else {
+                arity
+                    .filter(|arity| matches!(arity, 2 | 4))
+                    .ok_or(ResidentEtsFailure::Badarg)?
+            };
+            let mut fields = [word; 4];
+            for (index, field) in fields.iter_mut().take(arity).enumerate() {
+                scope
+                    .project_tuple_element_into(word, index, field)
+                    .map_err(|_| ResidentEtsFailure::Projection)?;
             }
-            counter.input = Some(selected_ets_counter::CounterInput::Many(Vec::new()));
-            counter.operations_cursor = Some(word);
+            let position = if increment {
+                0
+            } else {
+                scope
+                    .with_term_ref(fields[0], |term| term.as_small())
+                    .map_err(|_| ResidentEtsFailure::Projection)?
+                    .ok_or(ResidentEtsFailure::Badarg)?
+            };
+            counter.operation_decode = Some(ResidentEtsCounterOperation {
+                fields,
+                arity,
+                position,
+                next: 0,
+                values: [None, None, None],
+                copy_remaining: None,
+                increment,
+                list,
+            });
         }
-        let Some(cursor) = counter.operations_cursor.as_mut() else {
-            return Ok(true);
+        let operation = counter
+            .operation_decode
+            .as_mut()
+            .expect("retained operation");
+        let word = operation.fields[if operation.increment {
+            0
+        } else {
+            operation.next + 1
+        }];
+        let (value, work, copy_work) =
+            Self::decode_ets_counter_integer(scope, word, &mut operation.copy_remaining, budget)?;
+        let Some(value) = value else {
+            self.charge_reductions(work as u32);
+            return Ok(false);
         };
-        let Some(selected_ets_counter::CounterInput::Many(updates)) = counter.input.as_mut() else {
-            return Err(ResidentEtsFailure::StaleRequest);
-        };
-        updates
-            .try_reserve(1)
-            .map_err(|_| ResidentEtsFailure::Allocation)?;
-        if counter.pending_operation.is_none() {
-            let mut head = *cursor;
-            match scope
-                .project_list_cell_into(cursor, &mut head)
-                .map_err(|_| ResidentEtsFailure::Projection)?
-            {
-                dreamvm_term::RegionSetResidentListCell::Nil => {
-                    counter.operations_cursor = None;
-                    return Ok(true);
-                }
-                dreamvm_term::RegionSetResidentListCell::Improper => {
-                    return Err(ResidentEtsFailure::Badarg);
-                }
-                dreamvm_term::RegionSetResidentListCell::Cons => {
-                    counter.pending_operation = Some(head)
+        operation.values[operation.next] = Some(value.ok_or(ResidentEtsFailure::Badarg)?);
+        operation.next += 1;
+        counter.preparation_work = counter
+            .preparation_work
+            .checked_add(copy_work)
+            .ok_or(ResidentEtsFailure::Allocation)?;
+        counter.operation_copy_work = counter
+            .operation_copy_work
+            .checked_add(copy_work)
+            .ok_or(ResidentEtsFailure::Allocation)?;
+        let complete = operation.next == if operation.arity == 4 { 3 } else { 1 };
+        if complete {
+            let mut operation = counter
+                .operation_decode
+                .take()
+                .expect("completed operation");
+            if operation.increment {
+                counter.input = Some(selected_ets_counter::CounterInput::Increment(
+                    operation.values[0].take().unwrap(),
+                ));
+            } else {
+                let update = selected_ets_counter::CounterUpdate {
+                    position: operation.position,
+                    increment: operation.values[0].take().unwrap(),
+                    threshold: if operation.arity == 4 {
+                        Some((
+                            operation.values[1].take().unwrap(),
+                            operation.values[2].take().unwrap(),
+                        ))
+                    } else {
+                        None
+                    },
+                };
+                if operation.list {
+                    let Some(selected_ets_counter::CounterInput::Many(updates)) =
+                        counter.input.as_mut()
+                    else {
+                        unreachable!()
+                    };
+                    updates.push(update);
+                    counter.pending_operation = None;
+                } else {
+                    counter.input = Some(selected_ets_counter::CounterInput::Single(update));
                 }
             }
         }
-        let update = operation(
-            scope,
-            counter.pending_operation.expect("retained operation"),
-        )?;
-        updates.push(update);
-        counter.pending_operation = None;
-        Ok(false)
+        self.charge_reductions(work as u32);
+        Ok(complete
+            && self
+                .resident_ets
+                .as_ref()
+                .unwrap()
+                .counter
+                .as_ref()
+                .unwrap()
+                .operations_cursor
+                .is_none())
     }
 
     /// Advance the retained counter recipe without any table publication.
@@ -23222,15 +23383,28 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
             ResidentEtsCounterPhase::Decode => {
                 let ready = self.decode_ets_counter_operation(request, scope)?;
-                self.charge_reductions(1);
                 if ready {
-                    let counter = self
-                        .resident_ets
+                    self.resident_ets
                         .as_mut()
                         .unwrap()
                         .counter
                         .as_mut()
-                        .unwrap();
+                        .unwrap()
+                        .phase = ResidentEtsCounterPhase::Prepare;
+                }
+            }
+            ResidentEtsCounterPhase::Prepare => {
+                let counter = self
+                    .resident_ets
+                    .as_mut()
+                    .unwrap()
+                    .counter
+                    .as_mut()
+                    .unwrap();
+                let work = counter.preparation_work.min(budget);
+                counter.preparation_work -= work;
+                self.fcalls = self.fcalls.saturating_sub(work as i32);
+                if counter.preparation_work == 0 {
                     counter.recipe = Some(
                         selected_ets_counter::CounterRecipe::prepare(
                             counter
@@ -23511,6 +23685,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     counter.replacement_root = None;
                     counter.phase = ResidentEtsCounterPhase::Project;
                     counter.prepared_plan = None;
+                    counter.operation_decode = None;
+                    counter.field_copy_remaining = None;
+                    counter.preparation_work = counter.operation_copy_work;
                 }
                 holder.stage = if let Some(ordered) = table.ordered() {
                     ResidentEtsStage::OrderedCandidates {
@@ -61571,6 +61748,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("take", 2) => (ResidentEtsOperation::Take, "take"),
                 ("delete", 2) => (ResidentEtsOperation::DeleteKey, "delete"),
                 ("delete_object", 2) => (ResidentEtsOperation::DeleteObject, "delete_object"),
+                ("update_counter", 3) => (ResidentEtsOperation::UpdateCounter, "update_counter"),
+                ("update_counter", 4) => {
+                    (ResidentEtsOperation::UpdateCounterDefault, "update_counter")
+                }
                 ("insert", 2) => (ResidentEtsOperation::Insert, "insert"),
                 ("insert_new", 2) => (ResidentEtsOperation::InsertNew, "insert_new"),
                 ("foldl", 3) => (ResidentEtsOperation::FoldLeft, "foldl"),
@@ -62595,7 +62776,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         step @ ResidentEtsOrderedTableQueryStep::Missing { .. } => {
                             if matches!(
                                 operation,
-                                ResidentEtsOperation::Insert | ResidentEtsOperation::InsertNew
+                                ResidentEtsOperation::Insert
+                                    | ResidentEtsOperation::InsertNew
+                                    | ResidentEtsOperation::UpdateCounter
+                                    | ResidentEtsOperation::UpdateCounterDefault
                             ) {
                                 ResidentEtsStage::MissingOrderedInsert { table, step }
                             } else {
@@ -62710,7 +62894,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     );
                     let inserting = matches!(
                         operation,
-                        ResidentEtsOperation::Insert | ResidentEtsOperation::InsertNew
+                        ResidentEtsOperation::Insert
+                            | ResidentEtsOperation::InsertNew
+                            | ResidentEtsOperation::UpdateCounter
+                            | ResidentEtsOperation::UpdateCounterDefault
                     );
                     let purpose = if hash_candidates {
                         if inserting {
