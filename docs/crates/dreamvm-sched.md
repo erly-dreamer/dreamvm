@@ -16,6 +16,8 @@ Each queued request retains its reply reference for exact cancellation;
 a flushed request commits its reserved demonitor. The current scatter
 holder inventories the request and every slot until the ordinary receive
 or terminal cleanup consumes them.
+A committed one-shot DOWN retires its monitor origin before fiber delivery;
+subsequent call cleanup retires the reserved demonitor without republishing it.
 
 `dreamvm-sched` is the runtime composition point between DREAM's
 process model and its optional BEAM engine. It owns runnable work, drives

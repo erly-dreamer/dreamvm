@@ -21831,6 +21831,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if monitor.is_some() {
                     return retire_selected_send_values((monitor.take(), demonitor.take()));
                 }
+                // A committed one-shot DOWN already retired the exact origin.
+                // Its reserved teardown must retire without another wire event.
+                if self
+                    .process_mut()
+                    .take_selected_process_monitor_origin(reply_ref)
+                    .is_none()
+                {
+                    return retire_selected_send_values(demonitor.take());
+                }
                 let cancelled = self
                     .context
                     .state
@@ -21844,8 +21853,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         None
                     }
                 };
-                self.process_mut()
-                    .take_selected_process_monitor_origin(reply_ref);
                 incident
             }
         }

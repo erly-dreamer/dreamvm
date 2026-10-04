@@ -6549,6 +6549,23 @@ fn cleanup_prepared_selected_owner_exit_metadata(
         if cancelled_mailbox_monitor.as_ref() == Some(reference) {
             continue;
         }
+        let server = match target {
+            OutgoingMonitorTarget::Pid(target) => FiberCallTarget::Pid(target.clone()),
+            OutgoingMonitorTarget::Name { name, node, .. } => FiberCallTarget::RemoteName {
+                name: *name,
+                node: *node,
+            },
+        };
+        if let Some(send) = owner
+            .state_mut()
+            .cancel_pending_owned_dist_gen_call(pid, &server, reference)
+        {
+            retain_first_selected_incident(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(send))),
+                &mut incident,
+            );
+            continue;
+        }
         let target = match target {
             OutgoingMonitorTarget::Pid(target) => DistMonitorTarget::Pid(target.clone()),
             OutgoingMonitorTarget::Name { name, node, .. } => DistMonitorTarget::Name {

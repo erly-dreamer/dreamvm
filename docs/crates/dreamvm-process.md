@@ -5,6 +5,10 @@ heap authority.
 
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
+Owner terminal cleanup cancels an unpublished fiber gen-call monitor and its
+owned request together by caller, target, and reply reference. A flushed
+monitor instead retains the ordinary distributed demonitor publication.
+
 The process term context forwards Flat insertion ordering through its existing
 scoped heap loan. A decided comparison returns only scalar order and charged
 work; unsupported candidates retain the ordinary root-admission need. No child
