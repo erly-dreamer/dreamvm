@@ -168,7 +168,7 @@ fn selected_process_dictionary_matches_exact_otp_semantics() {
     for _ in 0..DRIVE_BUDGET {
         match scheduler.run_one() {
             RunResult::Exited(pid, SchedulerExitReason::Normal, value)
-                if pending.iter().any(|entry| *entry == pid) =>
+                if pending.contains(&pid) =>
             {
                 let mut visitor = AtomVisitor::default();
                 assert!(
@@ -192,10 +192,10 @@ fn selected_process_dictionary_matches_exact_otp_semantics() {
                     return;
                 }
             }
-            RunResult::Exited(pid, reason, _) if pending.iter().any(|entry| *entry == pid) => {
+            RunResult::Exited(pid, reason, _) if pending.contains(&pid) => {
                 panic!("selected process-dictionary fixture exited abnormally: {reason:?}")
             }
-            RunResult::Exception(pid, error) if pending.iter().any(|entry| *entry == pid) => {
+            RunResult::Exception(pid, error) if pending.contains(&pid) => {
                 panic!("selected process-dictionary fixture raised: {error:?}")
             }
             RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {

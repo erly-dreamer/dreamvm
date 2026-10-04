@@ -138,7 +138,7 @@ fn bench_interp(c: &mut Criterion) {
                     atom,
                     black_box(std::slice::from_ref(&arg20)),
                 );
-                black_box(result);
+                let _ = black_box(result);
             },
             BatchSize::SmallInput,
         );
@@ -156,7 +156,7 @@ fn bench_interp(c: &mut Criterion) {
                     atom,
                     black_box(std::slice::from_ref(&arg5)),
                 );
-                black_box(result);
+                let _ = black_box(result);
             },
             BatchSize::SmallInput,
         );
@@ -191,7 +191,7 @@ fn bench_fib(c: &mut Criterion) {
                     atom,
                     black_box(std::slice::from_ref(&arg)),
                 );
-                black_box(result);
+                let _ = black_box(result);
             },
             BatchSize::SmallInput,
         );
@@ -230,7 +230,7 @@ fn bench_list_walk(c: &mut Criterion) {
                     atom,
                     black_box(std::slice::from_ref(&arg)),
                 );
-                black_box(result);
+                let _ = black_box(result);
             },
             BatchSize::SmallInput,
         );
@@ -338,7 +338,7 @@ fn bench_select_val(c: &mut Criterion) {
                     atom,
                     black_box(&[]),
                 );
-                black_box(result);
+                let _ = black_box(result);
             },
             BatchSize::SmallInput,
         );
@@ -354,7 +354,7 @@ fn bench_select_val(c: &mut Criterion) {
                     atom,
                     black_box(&[]),
                 );
-                black_box(result);
+                let _ = black_box(result);
             },
             BatchSize::SmallInput,
         );

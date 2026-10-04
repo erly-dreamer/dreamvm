@@ -180,7 +180,7 @@ fn invoke(input: Input, terminal: &mut RecordingCall) -> bool {
     let brand = NativeCallBrand::new();
     let argument_backend = resident_argument(input);
     let args = BifArgs::from_scope(TermScope::from_backend(&brand, &argument_backend));
-    let returned = {
+    {
         let mut call = NativeCall::from_backend(&brand, terminal);
         matches!(
             table
@@ -188,8 +188,7 @@ fn invoke(input: Input, terminal: &mut RecordingCall) -> bool {
                 .expect("selected list_to_tuple dispatch contract"),
             NativeOutcome::Return(_)
         )
-    };
-    returned
+    }
 }
 
 #[test]
