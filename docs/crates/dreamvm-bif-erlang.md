@@ -2730,3 +2730,8 @@ refunded as speculative instruction work. Capture remains synchronous under
 the canonical module writer, and budget exhaustion preserves captured rows.
 The final generation-qualified registry commit admits map storage before
 mutation and never yields while holding its write lock.
+
+Trace session readback distinguishes the legacy `default` marker from every
+numeric custom weak index, including zero. The ordered process snapshot and
+selected result builder preserve that distinction explicitly; the canonical
+session registry and its monotonic identity allocation remain unchanged.

@@ -2414,7 +2414,7 @@ enum SelectedTraceInfoAnswer {
         item: Atom,
         snapshot: dreamvm_resources::ResidentTraceInfoSnapshot,
     },
-    Sessions(Vec<(Atom, u64)>),
+    Sessions(Vec<(Atom, Option<u64>)>),
     Event {
         on: bool,
         source: Option<dreamvm_term::OwnedTerm>,
@@ -2442,7 +2442,7 @@ fn selected_trace_info_destination(
 fn selected_trace_info_sessions(
     map: &SessionMap,
     include: impl Fn(u64, &TraceRegistry) -> bool,
-) -> Result<Vec<(Atom, u64)>, ExceptionSpec> {
+) -> Result<Vec<(Atom, Option<u64>)>, ExceptionSpec> {
     let mut sessions = Vec::new();
     sessions
         .try_reserve_exact(map.0.len() + 1)
@@ -2457,22 +2457,17 @@ fn selected_trace_info_sessions(
             Atom::from_utf8(registry.name.as_deref().unwrap_or("session").as_bytes())
                 .map_err(|_| ExceptionSpec::RustPanic)?
         };
-        sessions.push((name, id));
+        sessions.push((name, (id != SESSION_DEFAULT).then_some(id)));
     }
-    sessions.sort_unstable_by_key(|(_, id)| {
-        if *id == SESSION_DEFAULT {
-            u64::MAX
-        } else {
-            *id
-        }
-    });
+    sessions.sort_unstable_by_key(|(_, id)| (id.is_none(), id.unwrap_or_default()));
     for (_, id) in &mut sessions {
-        if *id != SESSION_DEFAULT {
-            *id = map
-                .selected_session_handle(*id)
-                .ok_or(ExceptionSpec::Badarg)?
-                .identity()
-                .weak_id();
+        if let Some(canonical_id) = *id {
+            *id = Some(
+                map.selected_session_handle(canonical_id)
+                    .ok_or(ExceptionSpec::Badarg)?
+                    .identity()
+                    .weak_id(),
+            );
         }
     }
     Ok(sessions)
@@ -2749,15 +2744,14 @@ fn selected_trace_info_tracer<'build>(
 
 fn selected_trace_info_sessions_build<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
-    sessions: &[(Atom, u64)],
+    sessions: &[(Atom, Option<u64>)],
 ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
     let mut list = builder.nil()?;
     for (name, id) in sessions.iter().rev() {
         let name = builder.atom(name.clone())?;
-        let index = if *id == SESSION_DEFAULT {
-            builder.atom(Atom::known("default"))?
-        } else {
-            builder.unsigned_integer(*id)?
+        let index = match id {
+            None => builder.atom(Atom::known("default"))?,
+            Some(id) => builder.unsigned_integer(*id)?,
         };
         let pair = builder.tuple(&[name, index])?;
         list = builder.cons(pair, list)?;
@@ -3320,9 +3314,9 @@ fn selected_trace_info_query<'call>(
                         return Err(ExceptionSpec::Badarg);
                     }
                     if matches!(atom.as_str(), "any" | "send" | "receive")
-                        && !sessions.iter().any(|(_, id)| *id == SESSION_DEFAULT)
+                        && !sessions.iter().any(|(_, id)| id.is_none())
                     {
-                        sessions.push((Atom::known("legacy"), SESSION_DEFAULT));
+                        sessions.push((Atom::known("legacy"), None));
                     }
                     Ok(SelectedTraceInfoAnswer::Sessions(sessions))
                 }

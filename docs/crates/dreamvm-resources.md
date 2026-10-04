@@ -41,6 +41,11 @@ enqueue, so a retired issuing call cannot publish a new control operation.
 
 ## Cross-scheduler coordination
 
+An ordered trace-info snapshot transports custom numeric weak indices separately
+from the legacy `default` marker. Its optional index represents the latter as
+`None`, so the first custom weak index `Some(0)` remains numeric through reply
+publication. This carrier owns no session registry or session lifetime.
+
 `cross_sched` owns the runtime-neutral transport and activity primitives shared
 by the process and scheduler layers. `Channel<T>` carries scheduler-owned
 control records through a minimal MPSC queue. `CrossSchedulerActivity` tracks

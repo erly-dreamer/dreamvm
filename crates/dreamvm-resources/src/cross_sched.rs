@@ -1652,8 +1652,10 @@ pub struct ResidentTraceInfoSnapshot {
     pub flags: u32,
     /// Exact selected tracer association, when present.
     pub tracer: Option<ResidentTraceInfoTracer>,
-    /// Weak session name and identity pairs, in session enumeration order.
-    pub sessions: Vec<(erly_symbols::Atom, u64)>,
+    /// Weak session name and index pairs, in session enumeration order.
+    /// `None` denotes the legacy `default` atom; `Some(0)` is the first
+    /// custom session's numeric weak index, not the legacy session.
+    pub sessions: Vec<(erly_symbols::Atom, Option<u64>)>,
 }
 
 /// One selected process-introspection result after caller-owned ingress.
