@@ -4555,11 +4555,13 @@ impl Scheduler {
                 running_slot.drain_high_priority_signals_before_dispatch =
                     terminal_signal_pending;
                 let service_retry_pending = active_kernel.has_pending_resident_service();
-                // A posted notice may still own an accepted prefix after
-                // activation. Retain the run nomination through General
-                // Service until ordinary notice intake seats and drains it.
-                // Suspension remains FIFO ordered, never high priority.
-                if active_kernel.has_current_staged_arrival() {
+                // Action intake may already have moved the accepted prefix
+                // into the resident Inbox, or a posted notice may still own it.
+                // General Service folds either FIFO before user execution.
+                // Suspension remains arrival ordered, never high priority.
+                if active_kernel.process().has_pending_signals()
+                    || active_kernel.has_current_staged_arrival()
+                {
                     active_kernel.process_mut().status = ProcessStatus::Waiting;
                     selected_signal_service.replace(Some(erl_pid.clone()));
                     finish_slot!(RunResult::Waiting(erl_pid));
