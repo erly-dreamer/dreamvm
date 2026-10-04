@@ -35496,6 +35496,25 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         .then_some(holder.arity as usize))
     }
 
+    /// Read one original argument only for the current synthetic source build.
+    ///
+    /// # Errors
+    /// Returns a stale request refusal for a different phase or argument extent.
+    #[doc(hidden)]
+    pub fn selected_call_trace_source_argument_word(
+        &self,
+        request: &SelectedCallTraceSourceRequest,
+        index: usize,
+    ) -> Result<ProcessWord, SelectedCallTraceEmissionFailure> {
+        let arity = self.selected_call_trace_source_build_arity(request)?
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        if index >= arity {
+            return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+        }
+        self.x_regs.get(index).copied()
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)
+    }
+
     #[doc(hidden)]
     pub fn install_selected_call_trace_source_list(
         &mut self,

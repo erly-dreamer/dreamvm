@@ -16064,6 +16064,41 @@ impl<'build> TermBuilder<'build> {
         self.push_value(TermBuildValue::Node(node))
     }
 
+    /// Publish the immutable remaining bits of a qualified match context.
+    /// Large windows retain their exact backing without an unbounded repack.
+    ///
+    /// # Errors
+    /// Returns a typed allocation or checked extent rejection.
+    #[doc(hidden)]
+    pub fn binary_match_tail(
+        &mut self,
+        source: &PreparedResidentBinaryMatchSource,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let bit_len = source.bits_remaining();
+        if bit_len <= BINARY_INLINE_BITS_LIMIT {
+            return self.stage_binary_match_range(source, source.bit_position, bit_len);
+        }
+        let PreparedResidentBinaryMatchBacking::Leased { descriptor, .. } = &source.backing else {
+            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+        };
+        let bit_start = source.backing_bit_start().checked_add(source.bit_position)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        self.nodes.try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let node = self.nodes.len();
+        self.nodes.push(TermBuildNode::Binary {
+            kind: if bit_len.is_multiple_of(8) { ObjectKind::Binary } else { ObjectKind::BitBinary },
+            bit_start,
+            bit_len,
+            payload: Some(TermBuildBinaryPayload::Leased(
+                ResidentBinaryLeaseDescriptor::from_validated_owner(
+                    BinaryLeaseGeneration::Young, descriptor.owner.clone_exact(),
+                ),
+            )),
+        });
+        self.push_value(TermBuildValue::Node(node))
+    }
+
     /// Stage one value extracted from the same prepared match source.
     #[doc(hidden)]
     pub fn binary_match_value(

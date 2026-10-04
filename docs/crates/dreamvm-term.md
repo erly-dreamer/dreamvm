@@ -23,6 +23,13 @@ registered backing extent before discovery. Unsupported families decline
 before map or descriptor payload preparation; no unrelated owner census is
 needed for that charge.
 
+Call-trace argument publication can normalize a qualified match context's
+remaining bits through the term builder. Small tails copy at most the inline
+binary limit. Larger tails retain the exact immutable binary lease and checked
+bit window, including unaligned windows, without repacking in the scheduler
+slot. Original argument roots remain admitted through publication and detach;
+this does not change ordinary binary extraction's copy policy.
+
 ## Purpose
 
 `dreamvm-term` owns DREAM's BEAM value representation and VM identity

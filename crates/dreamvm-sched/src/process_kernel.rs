@@ -18154,13 +18154,40 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         else {
             return Ok(true);
         };
+        // OTP copy.c copies a match context's unconsumed bits into an ordinary
+        // bitstring before exposing call arguments to either PAM or the tracer.
+        // Capture only immutable backing/cursor facts; the original X roots
+        // remain in the same complete build inventory.
+        let mut tails = Vec::new();
+        if tails.try_reserve_exact(arity).is_err() {
+            return Ok(false);
+        }
+        for index in 0..arity {
+            let word = task.interp.selected_call_trace_source_argument_word(request, index)?;
+            let tail = heap_scope.with_term_ref(word, |argument| {
+                if matches!(word.decode(), Ok(dreamvm_term::DecodedExecutionWord::External(_))) {
+                    argument.prepare_binary_match_source()
+                } else {
+                    Ok(None)
+                }
+            });
+            match tail {
+                Ok(Ok(tail)) => tails.push(tail),
+                Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation)) => return Ok(false),
+                _ => return Err(dreamvm_interp::SelectedCallTraceEmissionFailure::Publication),
+            }
+        }
         let plan = match PreparedTermBuildPlan::build(arity, |builder, roots| {
             let mut tail = builder.nil()?;
             for index in (0..roots.len()).rev() {
                 let root = roots
                     .get(index)
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                let argument = builder.existing(root)?;
+                let argument = if let Some(source) = &tails[index] {
+                    builder.binary_match_tail(source)?
+                } else {
+                    builder.existing(root)?
+                };
                 tail = builder.cons(argument, tail)?;
             }
             builder.select_result(tail)
