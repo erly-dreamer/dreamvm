@@ -18,7 +18,7 @@ use dreamvm_term::OwnedTerm;
 fn on_beam_stack(name: &str, run: fn()) {
     let outcome = std::thread::Builder::new()
         .name(name.into())
-        .stack_size(dreamvm_interp::BEAM_INTERP_STACK_SIZE)
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
         .spawn(run)
         .expect("spawn BEAM interpreter thread")
         .join();
