@@ -12,9 +12,10 @@ mod selected_value;
 /// Proper-list length via an iterative cons walk (the result itself can be long;
 /// no native recursion in the checker).
 fn list_len(t: dreamvm::VmRunValue) -> usize {
-    match selected_value::into_etf(t) {
+    let value = selected_value::into_etf(t);
+    match &value {
         EtfTerm::Nil => 0,
-        EtfTerm::List { elements, tail } if matches!(*tail, EtfTerm::Nil) => elements.len(),
+        EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => elements.len(),
         other => panic!("sieve must return a proper list, got {other:?}"),
     }
 }

@@ -152,40 +152,34 @@ fn phase3_otp_ac_kernelprocess_boot() {
         "AC process must remain alive after kernelProcess directive completes"
     );
 
-    // Assertions 2 + 4 share a borrow of the ETS registry.
-    use dreamvm_term::Term;
-    let env_key = Term::tuple(vec![
-        Term::atom_indexed(atoms.intern("env").expect("atom")),
-        Term::atom_indexed(atoms.intern("kernel").expect("atom")),
-        Term::atom_indexed(atoms.intern("logger_level").expect("atom")),
-    ]);
-    let tab = Term::atom_indexed(atoms.intern("ac_tab").expect("atom"));
-    // Assertions 2 + 4 use the live OTP-owned table.
-    {
-        let ets = sched
-            .ets_registry()
-            .read()
-            .expect("ets registry lock poisoned");
-        // Assertion 2: ac_tab is the real OTP-created public named ETS table.
-        // OTP creates it via `ets:new(ac_tab, [set, public, named_table,
-        // {read_concurrency,true}])` (application_controller.erl:544).
-        assert!(
-            ets.get_by_name("ac_tab").is_some(),
-            "ac_tab must exist (real OTP `ets:new` in application_controller:init/2)"
-        );
-        // Assertion 4: kernel env is queryable through the real path.
-        // After items 1-5 land, env lookup goes through real ETS lookup_element
-        // per `application_controller.erl:355`:
-        //   ets:lookup_element(ac_tab, {env, kernel, Key}, 2, NotFound)
-        // The probe checks `logger_level` (one of kernel's standard env keys),
-        // tolerating either the .app default or any sys.config override; the
-        // assertion is that the lookup *succeeds*, not the specific value.
-        let result = ets.lookup(&tab, &ac_pid, env_key);
-        assert!(
-            result.is_ok(),
-            "ac_tab lookup of {{env, kernel, logger_level}} must succeed once AC \
-             is running with its kernel descriptor loaded"
-        );
+    // Observe the real OTP-owned table and environment through its immutable owner.
+    let environment = sched.arc_environment();
+    assert!(
+        matches!(
+            environment
+                .resident_ets_registry
+                .resolve_name(&atom("ac_tab")),
+            dreamvm_ets::ResidentEtsTableLookup::Live(_)
+        ),
+        "real ac_tab must exist"
+    );
+    let mut query = environment
+        .resident_ets_registry
+        .begin_ac_tab_host_query(
+            &ac_pid,
+            dreamvm_ets::ResidentAcTabHostKey::Environment {
+                application: atom("kernel"),
+                key: atom("logger_level"),
+            },
+        )
+        .expect("kernel env lookup must succeed")
+        .expect("real ac_tab must exist");
+    loop {
+        match query.advance().expect("kernel env lookup must succeed") {
+            dreamvm_ets::ResidentAcTabHostQueryStep::Pending => {}
+            dreamvm_ets::ResidentAcTabHostQueryStep::Found { .. }
+            | dreamvm_ets::ResidentAcTabHostQueryStep::Missing => break,
+        }
     }
 
     // Assertion 5: `file_server_2` is registered.

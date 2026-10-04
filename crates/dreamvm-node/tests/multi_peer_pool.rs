@@ -41,7 +41,7 @@ use dreamvm_resources::DistInbox;
 use dreamvm_rust_process::RustProcess;
 use dreamvm_sched::{RootRustHostConfig, RunResult, Scheduler};
 use dreamvm_term::OwnedTerm;
-use dreamvm_term::{Pid as DreamPid, Term};
+use dreamvm_term::Pid as DreamPid;
 use erly_erldist_tokio::{
     AcceptOptions, AsyncAdapter, ConnectOptions, DFlag, DFlags, DistMessage, HandshakeIdentity,
     HandshakeRole, bind, connect,

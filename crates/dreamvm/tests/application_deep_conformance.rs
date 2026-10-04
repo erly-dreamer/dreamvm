@@ -91,9 +91,6 @@ use dreamvm_sched::{
     BootExecutor, EntryPoint, InterpError, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_symbols::Atom;
 
@@ -135,25 +132,17 @@ fn compile_erl(erlc: &Path, dir: &Path, name: &str, src: &str) {
 /// `run_entry` driver (so `timer:sleep` / `receive ... after` park correctly).
 /// Returns `(value, node_terminated)`.
 ///
-/// A start-type node-down verdict is surfaced by `run_entry` as an *exit*-class
-/// exception (`RunResult::NodeTerminated` -> `Err(Exception::exit(Reason))`).
-/// The reason term differs by path: the native AC shim yields the OTP
-/// `{application_terminated, App, Reason}` tuple, while the real OTP
-/// `application_controller.beam` stops with a flattened-string reason. Both are
-/// exit-class, so the *class* is the robust node-down signal here -- the probes
-/// that use this driver contain no pattern matches that could raise an
-/// exit-class exception of their own, so any exit-class exception is node-down.
-/// A non-exit (error/throw) exception is a genuine probe failure.
+/// Node termination is surfaced by `run_entry` as `InterpError::OwnedExit`.
+/// The selected terminal retains the actual reason owner. These probes use
+/// the terminal kind to distinguish node shutdown from an authored result;
+/// any other interpreter failure remains a probe failure.
 fn drive_entry_node_aware(
     sched: &mut Scheduler,
     entry: &dreamvm_term::Pid,
 ) -> (dreamvm::VmRunValue, bool) {
     match sched.run_entry(entry) {
         Ok(value) => (value, false),
-        #[cfg(feature = "term-heap-kernel-migration")]
         Err(InterpError::OwnedExit { .. }) => (dreamvm::OwnedTerm::portable_nil(), true),
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        Err(InterpError::Exception(exc)) if exc.class.as_str() == "exit" => (Term::nil(), true),
         Err(other) => panic!("scheduler driver error: {other:?}"),
     }
 }
@@ -242,10 +231,7 @@ fn assert_pass(sched: &mut Scheduler, erlc: &Path, module_name: &str, src: &str)
         !node_down,
         "{module_name}:run/0 unexpectedly took the node down"
     );
-    #[cfg(feature = "term-heap-kernel-migration")]
     let atom = value.as_portable_atom().map(erly_symbols::Atom::as_str);
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let atom = value.as_atom().map(|index| index.atom().as_str());
     if atom != Some("pass") {
         panic!(
             "{module_name}:run/0 expected atom `pass`; got: {value:?}\n\

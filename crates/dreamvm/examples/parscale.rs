@@ -37,8 +37,8 @@ use dreamvm_ir::{
     DreamModule, FunctionIr, Instruction, Label, LabelOffsets, ModuleValue, Operand,
     PortableModuleAtomImage, Register,
 };
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
-use dreamvm_term::Term;
+use dreamvm_sched::{RunResult, Scheduler, SchedulerSet, SpawnOpts};
+use erly_etf::Term;
 use erly_symbols::Atom;
 
 /// A terminating CPU-bound countdown: `loop(N)` runs `N` iterations then returns.
@@ -127,14 +127,18 @@ fn run_scaling(n: usize, m: usize, k: i64) -> u128 {
     // Clump all workers on scheduler 0.
     for i in 0..m {
         let (module, func) = countdown_module(schedulers[0].atom_table(), minus, &format!("w{i}"));
-        schedulers[0].spawn(
-            module,
-            EntryPoint {
-                function: func,
-                args: vec![Term::int(k)],
-            },
-            SpawnOpts::default(),
-        );
+        let argument = if let Ok(value) = i32::try_from(k) {
+            Term::Integer(value)
+        } else {
+            Term::BigInt(erly_etf::BigInt {
+                sign: if k < 0 { erly_etf::Sign::Negative } else { erly_etf::Sign::Positive },
+                digits: k.unsigned_abs().to_le_bytes().to_vec(),
+            })
+        };
+        let entry = schedulers[0]
+            .prepare_selected_direct_entry(func, &[argument])
+            .expect("admit countdown input");
+        schedulers[0].spawn(module, entry, SpawnOpts::default());
     }
 
     let completed = Arc::new(AtomicUsize::new(0));

@@ -22,7 +22,7 @@
 use std::process::ExitCode;
 
 use dreamvm::Vm;
-use dreamvm_term::Term;
+use erly_etf::Term;
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
@@ -33,16 +33,29 @@ fn main() -> ExitCode {
     vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("callext_bif_loop"))
         .expect("callext_bif_loop.beam must load");
 
-    let args = [Term::from(n), Term::cons(Term::from(0_i64), Term::nil())];
+    let args = [
+        if let Ok(n) = i32::try_from(n) {
+            Term::Integer(n)
+        } else {
+            Term::BigInt(erly_etf::BigInt {
+                sign: if n < 0 { erly_etf::Sign::Negative } else { erly_etf::Sign::Positive },
+                digits: n.unsigned_abs().to_le_bytes().to_vec(),
+            })
+        },
+        Term::List {
+            elements: vec![Term::SmallInteger(0)],
+            tail: Box::new(Term::Nil),
+        },
+    ];
 
     // Warm-up rep (not counted if you subtract; malloc-count.so counts
     // everything, so keep REPS fixed across A/B and compare totals directly).
-    let mut last = Term::int(0);
+    let mut last = dreamvm::OwnedTerm::portable_small(0).expect("portable zero");
     for _ in 0..reps {
         last = vm
-            .call("callext_bif_loop", "run", &args)
+            .run_scheduled_etf("callext_bif_loop", "run", &args)
             .expect("callext_bif_loop:run/2 must not fail");
     }
-    std::hint::black_box(last);
+    let _ = std::hint::black_box(last);
     ExitCode::SUCCESS
 }

@@ -4931,6 +4931,15 @@ impl Scheduler {
                 deleted_modules,
                 slot_elapsed,
             ) = loop {
+                if task.pending_hibernate_collection.is_some()
+                    && active_kernel.process().has_pending_signals()
+                {
+                    // Retain the prepared hibernate continuation while its
+                    // exact owner folds the arrival prefix, including fatal exits.
+                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                    selected_signal_service.replace(Some(erl_pid.clone()));
+                    finish_slot!(RunResult::Waiting(erl_pid));
+                }
                 if let Some(continuation) = task.pending_hibernate_collection {
                     break (Err(InterpError::Hibernate { continuation }),
                         slot.take_default_message_wakes(), slot.take_default_signal_wakes(),
@@ -10306,6 +10315,18 @@ mod suspended_signal_service_tests {
     use dreamvm_process::{GcRequest, Signal, SystemTaskKind};
     use erly_symbols::Atom;
 
+    fn on_beam_stack(run: fn()) {
+        let outcome = std::thread::Builder::new()
+            .name("suspended-signal-service".into())
+            .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+            .spawn(run)
+            .expect("spawn canonical interpreter stack")
+            .join();
+        if let Err(incident) = outcome {
+            std::panic::resume_unwind(incident);
+        }
+    }
+
     fn new_scheduler() -> Scheduler {
         Scheduler::new(AtomTable::default(), BifTable::new())
     }
@@ -10438,6 +10459,10 @@ mod suspended_signal_service_tests {
 
     #[test]
     fn trap_waiting_liveness_barrier_drains_without_resuming_trap() {
+        on_beam_stack(trap_waiting_liveness_barrier_drains_without_resuming_trap_on_stack);
+    }
+
+    fn trap_waiting_liveness_barrier_drains_without_resuming_trap_on_stack() {
         let mut sched = new_scheduler();
         let target = park_receiver(&mut sched, "alive_trap_target");
         let requester = sched.test_admit_resident(SpawnOpts::default());
@@ -10462,6 +10487,10 @@ mod suspended_signal_service_tests {
 
     #[test]
     fn suspended_liveness_barrier_is_owner_served_without_bytecode() {
+        on_beam_stack(suspended_liveness_barrier_is_owner_served_without_bytecode_on_stack);
+    }
+
+    fn suspended_liveness_barrier_is_owner_served_without_bytecode_on_stack() {
         let mut sched = new_scheduler();
         let target = park_receiver(&mut sched, "alive_suspended_target");
         let suspender = sched.test_admit_resident(SpawnOpts::default());
@@ -10489,6 +10518,10 @@ mod suspended_signal_service_tests {
 
     #[test]
     fn fatal_signal_prefix_retires_liveness_barrier_as_false() {
+        on_beam_stack(fatal_signal_prefix_retires_liveness_barrier_as_false_on_stack);
+    }
+
+    fn fatal_signal_prefix_retires_liveness_barrier_as_false_on_stack() {
         let mut sched = new_scheduler();
         let target = park_receiver(&mut sched, "alive_fatal_target");
         let from = sched.test_admit_resident(SpawnOpts::default());
@@ -10518,6 +10551,10 @@ mod suspended_signal_service_tests {
 
     #[test]
     fn hibernated_liveness_barrier_is_served_off_lane() {
+        on_beam_stack(hibernated_liveness_barrier_is_served_off_lane_on_stack);
+    }
+
+    fn hibernated_liveness_barrier_is_served_off_lane_on_stack() {
         let mut sched = new_scheduler();
         let target = park_receiver(&mut sched, "alive_hibernated_target");
         let requester = sched.test_admit_resident(SpawnOpts::default());
@@ -10541,6 +10578,10 @@ mod suspended_signal_service_tests {
     /// second serve pass finds nothing (no double reply, no leaked request).
     #[test]
     fn suspended_service_serves_system_gc_once_and_consumes_the_one_shot() {
+        on_beam_stack(suspended_service_serves_system_gc_once_and_consumes_the_one_shot_on_stack);
+    }
+
+    fn suspended_service_serves_system_gc_once_and_consumes_the_one_shot_on_stack() {
         let mut sched = new_scheduler();
         let target = park_receiver(&mut sched, "svc_gc_target");
         let suspender = sched.test_admit_resident(SpawnOpts::default());
@@ -10640,6 +10681,10 @@ mod suspended_signal_service_tests {
     /// immediately: no resume, no bytecode, task and table entry both gone.
     #[test]
     fn suspended_fatal_exit_terminates_without_running_bytecode() {
+        on_beam_stack(suspended_fatal_exit_terminates_without_running_bytecode_on_stack);
+    }
+
+    fn suspended_fatal_exit_terminates_without_running_bytecode_on_stack() {
         let mut sched = new_scheduler();
         let target = park_receiver(&mut sched, "svc_kill_target");
         let suspender = sched.test_admit_resident(SpawnOpts::default());
@@ -10687,6 +10732,10 @@ mod suspended_signal_service_tests {
     /// true arrival order, while the process stays `Suspended` and unpublished.
     #[test]
     fn suspended_trappable_signals_convert_in_arrival_order() {
+        on_beam_stack(suspended_trappable_signals_convert_in_arrival_order_on_stack);
+    }
+
+    fn suspended_trappable_signals_convert_in_arrival_order_on_stack() {
         let mut sched = new_scheduler();
         let target = park_receiver(&mut sched, "svc_order_target");
         let suspender = sched.test_admit_resident(SpawnOpts::default());
@@ -10805,6 +10854,10 @@ mod suspended_signal_service_tests {
     /// consumes the retained message.
     #[test]
     fn resume_with_message_delivered_under_hold_publishes_exactly_one_wake() {
+        on_beam_stack(resume_with_message_delivered_under_hold_publishes_exactly_one_wake_on_stack);
+    }
+
+    fn resume_with_message_delivered_under_hold_publishes_exactly_one_wake_on_stack() {
         let mut sched = new_scheduler();
         let target = park_receiver(&mut sched, "svc_resume_target");
         let suspender = sched.test_admit_resident(SpawnOpts::default());

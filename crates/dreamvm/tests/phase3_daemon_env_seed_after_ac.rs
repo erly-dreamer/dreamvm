@@ -112,7 +112,6 @@ fn phase3_daemon_env_seed_after_ac() {
     // We look up the seeded value via a direct ETS lookup on the named table.
     // The key in the set table is the first element of the tuple: {env, myapp, mykey}.
     use dreamvm_process::RegName;
-    use dreamvm_term::{ReprView, Term};
 
     let atoms = sched.arc_atom_table();
 
@@ -125,44 +124,30 @@ fn phase3_daemon_env_seed_after_ac() {
         }
     };
 
-    let tab = Term::atom_indexed(atoms.intern("ac_tab").expect("atom"));
-    let lookup_key = Term::tuple(vec![
-        Term::atom_indexed(atoms.intern("env").expect("atom")),
-        Term::atom_indexed(atoms.intern("myapp").expect("atom")),
-        Term::atom_indexed(atoms.intern("mykey").expect("atom")),
-    ]);
-
-    let ets = sched
-        .ets_registry()
-        .read()
-        .expect("ets registry lock poisoned");
-
-    let result = ets
-        .lookup(&tab, &ac_pid, lookup_key)
-        .expect("ac_tab lookup must not fail (table exists, pid is owner)");
-
-    // Extract the value from the result list: [{{{env,myapp,mykey},42}}].
-    // The lookup returns a list of matching objects; each object is the full
-    // tuple `{{env,myapp,mykey}, 42}`. We extract the second element (42).
-    let found_val: Option<Term> = {
-        let mut cur = &result;
-        let mut val = None;
-        while let ReprView::Cons(pair_h, pair_t) = cur.view() {
-            if let ReprView::Tuple(elems) = pair_h.view()
-                && elems.len() >= 2
-            {
-                val = Some(elems[1].clone());
-                break;
-            }
-            cur = pair_t;
+    let environment = sched.arc_environment();
+    let mut query = environment
+        .resident_ets_registry
+        .begin_ac_tab_host_query(
+            &ac_pid,
+            dreamvm_ets::ResidentAcTabHostKey::Environment {
+                application: atom("myapp"),
+                key: atom("mykey"),
+            },
+        )
+        .expect("ac_tab query admission")
+        .expect("real application-controller table exists");
+    let found_val = loop {
+        match query.advance().expect("ac_tab lookup must succeed") {
+            dreamvm_ets::ResidentAcTabHostQueryStep::Pending => {}
+            dreamvm_ets::ResidentAcTabHostQueryStep::Found { value } => break value,
+            dreamvm_ets::ResidentAcTabHostQueryStep::Missing => break None,
         }
-        val
     };
-
     assert_eq!(
-        found_val,
-        Some(Term::int(42)),
-        "env tuple seeded via Apply(ets:insert) after AC must be readable from ac_tab; \
-         expected {{{{env, myapp, mykey}}, 42}}, got: {found_val:?}"
+        found_val
+            .as_ref()
+            .and_then(|value| value.as_portable_small()),
+        Some(42),
+        "env tuple seeded after AC must retain its exact value"
     );
 }

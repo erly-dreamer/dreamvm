@@ -7,8 +7,8 @@
 use std::{path::Path, process::Command};
 
 use dreamvm::Vm;
-use dreamvm_term::Term;
 use dreamvm_test_toolchain::OtpInstallation;
+use erly_etf::Term;
 
 #[path = "support/selected_value.rs"]
 mod selected_value;
@@ -43,7 +43,7 @@ fn otp_result(erl: &Path, fixture_dir: &Path) -> Term {
         .lines()
         .last()
         .expect("OTP remote-monitor oracle emitted ETF hex");
-    dreamvm_etf::binary_to_term(&decode_hex(hex)).expect("decode OTP remote-monitor oracle ETF")
+    erly_etf::decode_with_prefix(&decode_hex(hex)).expect("decode OTP remote-monitor oracle ETF")
 }
 
 #[test]
@@ -65,7 +65,7 @@ fn remote_monitor_semantics_on_unnamed_node_match_pinned_otp() {
 
     assert_eq!(
         selected_value::into_etf(actual),
-        dreamvm_etf::dream_to_etf(&expected).expect("OTP result projects to ETF"),
+        expected,
         "external-pid and named remote monitors must preserve OTP's distinct unnamed-node semantics"
     );
 }

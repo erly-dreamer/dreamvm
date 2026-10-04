@@ -104,13 +104,8 @@ fn drive_entry(sched: &mut Scheduler, entry: &dreamvm_term::Pid, max_slots: usiz
     let mut idle_parks = 0;
     for _ in 0..max_slots {
         match sched.run_one() {
-            #[cfg(feature = "term-heap-kernel-migration")]
             RunResult::Exited(pid, _, value) if &pid == entry => {
                 return dreamvm_etf::owned_to_etf(value).expect("portable application result");
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            RunResult::Exited(pid, _, value) if &pid == entry => {
-                return dreamvm_etf::dream_to_etf(&value).expect("portable application result");
             }
             RunResult::Exception(pid, exc) if &pid == entry => {
                 panic!("probe process raised an exception: {exc:?}")

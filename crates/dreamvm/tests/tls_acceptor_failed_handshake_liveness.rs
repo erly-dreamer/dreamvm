@@ -36,7 +36,7 @@
 //! immediately, so the acceptor becomes a process that is runnable at every
 //! slot boundary and never exits. `run_entry` used to keep driving after the
 //! entry process had already exited, waiting for the run queue to empty, which
-//! that acceptor guaranteed would never happen -- the entry's `ok` was computed
+//! that acceptor guaranteed would never happen, the entry's `ok` was computed
 //! in about two seconds and then withheld while a scheduler thread spun at 100%
 //! CPU. `run_entry` now returns at the entry's normal exit, which is where OTP
 //! ends an equivalent run (`escript:run/2` in `lib/stdlib/src/escript.erl` is
@@ -55,11 +55,7 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::DreamModule;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_sched::EntryPoint;
 use dreamvm_sched::{Scheduler, SpawnOpts};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
 
 fn lower_module(_sched: &Scheduler, label: &str, bytes: &[u8]) -> DreamModule {
@@ -134,12 +130,6 @@ fn tls_acceptor_survives_failed_handshake() {
         let _guard = runtime.handle().enter();
 
         let run_fn = sched.atom_table().intern("run").expect("intern run");
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let cert_arg = Term::binary(cert_pem.to_string_lossy().as_bytes().to_vec());
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let key_arg = Term::binary(key_pem.to_string_lossy().as_bytes().to_vec());
-
-        #[cfg(feature = "term-heap-kernel-migration")]
         let entry_point = sched
             .prepare_selected_direct_entry(
                 run_fn,
@@ -149,11 +139,6 @@ fn tls_acceptor_survives_failed_handshake() {
                 ],
             )
             .expect("TLS fixture paths prepare as selected arguments");
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let entry_point = EntryPoint {
-            function: run_fn,
-            args: vec![cert_arg, key_arg],
-        };
 
         let entry = sched.spawn_activated_module(module, entry_point, SpawnOpts::default());
 
@@ -165,7 +150,7 @@ fn tls_acceptor_survives_failed_handshake() {
     });
 
     // The fixture's internal receives are bounded (~30s collect, ~15s
-    // accept/connect timers -- sized for full-workspace parallel load so the
+    // accept/connect timers, sized for full-workspace parallel load so the
     // wall-clock-based `receive after` budgets do not fire falsely under host
     // CPU contention); a healthy run completes in under a second. Cap the whole
     // thing at 120 s so a regression that idles-until-timer surfaces as a

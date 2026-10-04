@@ -74,7 +74,6 @@ fn nested_foldl_inner_outer_both_complete() {
     );
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[test]
 fn foldr_uses_the_selected_parked_call_fun_continuation() {
     let mut vm = Vm::new();
