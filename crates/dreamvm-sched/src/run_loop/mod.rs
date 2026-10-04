@@ -3842,7 +3842,7 @@ impl Scheduler {
         let Some((context, scheduler_id)) = self.kernel.selected_tracer_runtime() else {
             return;
         };
-        let mut event = match self
+        let event = match self
             .kernel
             .take_selected_call_trace_event(pid, scheduler_id)
         {
@@ -3863,6 +3863,8 @@ impl Scheduler {
                 return;
             }
         };
+        // Allocate the move-only transport before entering foreign probe code.
+        let mut event = Box::new(event);
         let outcome = {
             let mut environment = crate::SchedulerResourceCallbackEnv::new(&mut self.kernel);
             event.advance(&context, &mut environment, 256)

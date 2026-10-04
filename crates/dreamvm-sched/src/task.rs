@@ -2629,13 +2629,20 @@ impl PendingResidentCallTrace {
                 state,
                 parts,
                 flags,
-            } => crate::selected_tracer_event::SelectedTracerEvent::new(
-                module,
-                state,
-                parts,
-                flags,
-                scheduler_id,
-            ),
+            } => {
+                let event = crate::selected_tracer_event::SelectedTracerEvent::new(
+                    module,
+                    state,
+                    parts,
+                    flags,
+                    scheduler_id,
+                );
+                if self.request.is_meta_probe() {
+                    event.into_meta_probe()
+                } else {
+                    event
+                }
+            }
             PendingResidentCustomCallTrace::Event(event) => event,
             state => {
                 self.custom = Some(state);

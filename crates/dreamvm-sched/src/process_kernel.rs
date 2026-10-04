@@ -14456,6 +14456,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 custom,
                 crate::task::PendingResidentCustomCallTrace::Completed
             ) {
+                if pending.request.is_meta_probe()
+                    && task
+                        .interp
+                        .selected_meta_trace_probe_is_accepted(&pending.request)
+                {
+                    return RunningResidentMaterialization::Installed;
+                }
                 return match task
                     .interp
                     .complete_selected_call_trace_emission(pending.request)
@@ -55700,7 +55707,7 @@ impl ProcessKernel {
     pub(crate) fn restore_selected_call_trace_event(
         &mut self,
         pid: &DreamPid,
-        event: crate::selected_tracer_event::SelectedTracerEvent,
+        event: Box<crate::selected_tracer_event::SelectedTracerEvent>,
         complete: bool,
         work: usize,
     ) -> SelectedTraceEventLoan {
@@ -55710,12 +55717,12 @@ impl ProcessKernel {
             .map(|vm| Arc::clone(&vm.runtime_metrics));
         let mut event = Some(event);
         if let Err(error) = self.residents.claim_current_thread() {
-            return Err((error, event));
+            return Err((error, event.map(|event| *event)));
         }
         let mut lease = match self.residents.lease_pid(pid) {
             Ok(Some(lease)) => lease,
-            Ok(None) => return Ok(event),
-            Err(error) => return Err((error, event)),
+            Ok(None) => return Ok(event.map(|event| *event)),
+            Err(error) => return Err((error, event.map(|event| *event))),
         };
         let _ = lease.with_active_beam(|scope| {
             let (task, _heap, _roots, mut resident) = scope.into_parts();
@@ -55742,10 +55749,26 @@ impl ProcessKernel {
             match task.pending_resident_materialization.as_mut() {
                 Some(crate::task::PendingResidentMaterialization::CallTrace(pending)) => {
                     if complete {
-                        pending.complete_custom_trace_event();
+                        if event.as_ref().is_some_and(|event| matches!(
+                            event.meta_probe_decision(),
+                            Some(crate::selected_tracer_event::SelectedMetaTraceProbeDecision::Accepted)
+                        )) {
+                            let owner = event.take().expect("accepted probe retains its callback owner");
+                            match task.interp.accept_selected_meta_trace_probe(&pending.request, owner) {
+                                Ok(()) => pending.complete_custom_trace_event(),
+                                Err(owner) => {
+                                    task.interp.retain_resident_code_mutation_retirement(
+                                        dreamvm_interp::ResidentCodeMutationRetirement::MetaCallback(owner),
+                                    );
+                                    let _ = task.interp.abort_selected_call_trace_emission(&pending.request);
+                                    pending.complete_custom_trace_event();
+                                }
+                            }
+                        } else {
+                            pending.complete_custom_trace_event();
+                        }
                     } else {
-                        pending
-                            .restore_custom_trace_event(event.take().expect("one callback event"));
+                        pending.restore_custom_trace_event(*event.take().expect("one callback event"));
                     }
                 }
                 Some(crate::task::PendingResidentMaterialization::ExceptionFrom(pending)) => {
@@ -55753,15 +55776,15 @@ impl ProcessKernel {
                         pending.complete_custom_trace_event();
                     } else {
                         pending
-                            .restore_custom_trace_event(event.take().expect("one callback event"));
+                            .restore_custom_trace_event(*event.take().expect("one callback event"));
                     }
                 }
                 _ => {}
             }
         });
         match lease.restore_origin() {
-            Ok(()) => Ok(event),
-            Err(error) => Err((error, event)),
+            Ok(()) => Ok(event.map(|event| *event)),
+            Err(error) => Err((error, event.map(|event| *event))),
         }
     }
 

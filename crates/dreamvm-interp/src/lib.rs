@@ -1627,6 +1627,7 @@ pub enum SelectedCallTraceEmissionFailure {
 #[doc(hidden)]
 #[must_use = "a selected call-trace request must publish or terminate"]
 pub struct SelectedCallTraceEmissionRequest {
+    meta_probe: bool,
     generation: core::num::NonZeroU64,
     resume_ip: usize,
     _thread_bound: core::marker::PhantomData<std::cell::Cell<()>>,
@@ -1786,6 +1787,15 @@ impl core::fmt::Debug for RuntimeDebuggerSendRequest {
             .field("generation", &self.generation)
             .field("resume_ip", &self.resume_ip)
             .finish_non_exhaustive()
+    }
+}
+
+impl SelectedCallTraceEmissionRequest {
+    /// Whether this retained request probes meta status before match evaluation.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_meta_probe(&self) -> bool {
+        self.meta_probe
     }
 }
 
@@ -5516,6 +5526,7 @@ mod selected_trace_pattern_call_cost_tests {
 }
 
 struct SelectedCallTracePendingEmission {
+    meta_probe: bool,
     flags: u32,
     destination: dreamvm_trace::registry::SelectedTraceDestination,
     recipe: dreamvm_process::ResidentCallTraceRecipe,
@@ -5591,6 +5602,8 @@ struct SelectedCallTraceEvaluationHolder {
     next_route: usize,
     workspace: Option<SelectedTraceMatchEvaluationWorkspace>,
     pending_emission: Option<SelectedCallTracePendingEmission>,
+    meta_callback: Option<Box<dyn dreamvm_bif_traits::SelectedMetaTraceCallbackOwner>>,
+    meta_probe_accepted: bool,
     armed_return_trace: Option<Box<ReturnTraceMark>>,
     arguments_source: Option<SelectedCallTraceSource>,
     exact_inputs: Option<selected_call_trace::SourceRequest>,
@@ -5817,6 +5830,7 @@ pub struct ResidentNifInitResultReceipt {
 pub enum ResidentCodeMutationRetirement {
     TraceAdmission(Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>),
     TraceCleanup(ResidentTraceRetirement),
+    MetaCallback(Box<dyn dreamvm_bif_traits::SelectedMetaTraceCallbackOwner>),
     InitNotification(ResidentInitNotificationRetirement),
     Incident(Box<dyn std::any::Any + Send>),
     Permission(dreamvm_code_server::CodePermission),
@@ -5833,6 +5847,7 @@ pub struct ResidentTraceRetirement {
     source: Option<dreamvm_process::SelectedTraceChangeRequest>,
     incident: Option<Box<dyn std::any::Any + Send>>,
     notification: Option<ResidentInitNotificationRetirement>,
+    meta_callback: Option<Box<dyn dreamvm_bif_traits::SelectedMetaTraceCallbackOwner>>,
     permission: Option<dreamvm_code_server::CodePermission>,
     attempt: Option<(
         dreamvm_code_server::ModuleNifLoadAttempt,
@@ -5847,6 +5862,7 @@ impl ResidentTraceRetirement {
             source: None,
             incident: None,
             notification: None,
+            meta_callback: None,
             permission: None,
             attempt: None,
         }
@@ -5861,6 +5877,13 @@ impl ResidentTraceRetirement {
                     .find(|slot| slot.is_none())
                     .expect("one yielding slice retires at most its displaced and current cohorts");
                 *slot = Some(admission);
+            }
+            ResidentCodeMutationRetirement::MetaCallback(owner) => {
+                assert!(
+                    self.meta_callback.is_none(),
+                    "one call route retains one meta callback owner"
+                );
+                self.meta_callback = Some(owner);
             }
             ResidentCodeMutationRetirement::Incident(incident) => {
                 assert!(
@@ -5901,6 +5924,9 @@ impl ResidentTraceRetirement {
                 if let Some(incident) = other.incident {
                     self.absorb(ResidentCodeMutationRetirement::Incident(incident));
                 }
+                if let Some(owner) = other.meta_callback {
+                    self.absorb(ResidentCodeMutationRetirement::MetaCallback(owner));
+                }
                 if let Some(notification) = other.notification {
                     self.absorb(ResidentCodeMutationRetirement::InitNotification(
                         notification,
@@ -5926,6 +5952,9 @@ impl ResidentTraceRetirement {
             .map(|admission| admission.map_or(Ok(()), |admission| admission.retire()))
             .chain(std::iter::once_with(|| {
                 self.source.map_or(Ok(()), |source| source.retire())
+            }))
+            .chain(std::iter::once_with(|| {
+                self.meta_callback.map_or(Ok(()), |owner| owner.retire())
             }))
             .chain(std::iter::once_with(|| {
                 self.notification.map_or(Ok(()), |owner| owner.retire())
@@ -5965,6 +5994,7 @@ impl ResidentCodeMutationRetirement {
         match self {
             Self::TraceAdmission(admission) => admission.retire(),
             Self::TraceCleanup(retirement) => retirement.retire(),
+            Self::MetaCallback(owner) => owner.retire(),
             Self::InitNotification(retirement) => retirement.retire(),
             Self::Incident(incident) => Err(incident),
             Self::Permission(permission) => permission.release(),
@@ -17523,6 +17553,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let _: &Option<ProcessWord> = _pending_dynamic_apply_ready_result;
         let _: &Option<PendingModuleActivationRetry> = _pending_module_activation_retry;
         let _: &Option<ResidentCodeMutationRetirement> = _resident_code_mutation_retirement;
+        if let Some(holder) = _selected_call_trace.as_ref() {
+            // The transport owns detached documents and its callback cohort,
+            // never an execution word or an unvisited resident source.
+            let _: &Option<Box<dyn dreamvm_bif_traits::SelectedMetaTraceCallbackOwner>> =
+                &holder.meta_callback;
+        }
 
         let _: &Option<ResidentReceiveCandidateHolder> = _resident_receive_candidate;
 
@@ -20289,7 +20325,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             {
                 self.yielding_bif = None;
             }
-            self.selected_call_trace = None;
+            self.clear_selected_call_trace();
         }
         self.resident_ets = None;
         Ok(())
@@ -24059,6 +24095,23 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.resident_code_mutation_retirement = Some(retirement);
     }
 
+    fn withdraw_selected_meta_callback(&mut self) {
+        if let Some(owner) = self
+            .selected_call_trace
+            .as_mut()
+            .and_then(|holder| holder.meta_callback.take())
+        {
+            self.retain_resident_code_mutation_retirement(
+                ResidentCodeMutationRetirement::MetaCallback(owner),
+            );
+        }
+    }
+
+    fn clear_selected_call_trace(&mut self) {
+        self.withdraw_selected_meta_callback();
+        self.selected_call_trace = None;
+    }
+
     /// Transfer the unique inert cleanup receipt before finishing the lease.
     #[doc(hidden)]
     pub fn take_resident_code_mutation_retirement(
@@ -24074,6 +24127,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
     ) -> Option<ResidentCodeMutationRetirement> {
         self.withdraw_resident_init_notification();
+        self.withdraw_selected_meta_callback();
         let source = self
             .yielding_bif
             .as_mut()
@@ -35556,7 +35610,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .provider_generation
             != current_provider_generation
         {
-            self.selected_call_trace = None;
+            self.clear_selected_call_trace();
             return Err(SelectedCallTraceEmissionFailure::ProgramGeneration);
         }
         let pending = self
@@ -35567,6 +35621,51 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .take()
             .expect("a validated call-trace request retains its recipe");
         Ok((pending.destination, pending.recipe, pending.flags))
+    }
+
+    /// Retain the accepted, root-free meta callback while the match body resumes.
+    ///
+    /// # Errors
+    /// Returns the unchanged owner if the exact probe request no longer qualifies.
+    #[doc(hidden)]
+    pub fn accept_selected_meta_trace_probe(
+        &mut self,
+        request: &SelectedCallTraceEmissionRequest,
+        owner: Box<dyn dreamvm_bif_traits::SelectedMetaTraceCallbackOwner>,
+    ) -> Result<(), Box<dyn dreamvm_bif_traits::SelectedMetaTraceCallbackOwner>> {
+        let Some(holder) = self.selected_call_trace.as_mut() else {
+            return Err(owner);
+        };
+        if !request.meta_probe
+            || holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || holder.resume_ip != self.ip
+            || holder.pending_emission.is_some()
+            || holder.meta_probe_accepted
+            || holder.meta_callback.is_some()
+        {
+            return Err(owner);
+        }
+        holder.meta_callback = Some(owner);
+        holder.meta_probe_accepted = true;
+        Ok(())
+    }
+
+    /// Inspect only the exact retained probe's scalar acceptance state.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_meta_trace_probe_is_accepted(
+        &self,
+        request: &SelectedCallTraceEmissionRequest,
+    ) -> bool {
+        self.selected_call_trace.as_ref().is_some_and(|holder| {
+            request.meta_probe
+                && holder.generation == request.generation
+                && holder.resume_ip == request.resume_ip
+                && holder.resume_ip == self.ip
+                && holder.meta_probe_accepted
+                && holder.meta_callback.is_some()
+        })
     }
 
     /// Restore an unpublished recipe before yielding the exact call boundary.
@@ -35594,6 +35693,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err((SelectedCallTraceEmissionFailure::StaleRequest, recipe));
         }
         holder.pending_emission = Some(SelectedCallTracePendingEmission {
+            meta_probe: request.meta_probe,
             flags,
             destination,
             recipe,
@@ -35641,8 +35741,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
             }
         }
+        holder.meta_probe_accepted = false;
         holder.workspace = None;
         holder.source_cache = Default::default();
+        self.withdraw_selected_meta_callback();
         Ok(())
     }
 
@@ -35659,7 +35761,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if holder.generation != request.generation || holder.resume_ip != request.resume_ip {
             return Err(SelectedCallTraceEmissionFailure::StaleRequest);
         }
-        self.selected_call_trace = None;
+        self.clear_selected_call_trace();
         Ok(())
     }
 
@@ -51735,6 +51837,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 next_route: 0,
                 workspace: None,
                 pending_emission: None,
+                meta_callback: None,
+                meta_probe_accepted: false,
                 armed_return_trace: Some(mark),
                 arguments_source: needs_value
                     .then(|| SelectedCallTraceSource::AwaitingDetach(self.process.x_regs[0])),
@@ -51753,6 +51857,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if holder.pending_emission.is_some() {
                 return Err(InterpError::SelectedCallTraceEmissionRequested {
                     request: SelectedCallTraceEmissionRequest {
+                        meta_probe: holder
+                            .pending_emission
+                            .as_ref()
+                            .expect("retained emission")
+                            .meta_probe,
                         generation: holder.generation,
                         resume_ip: holder.resume_ip,
                         _thread_bound: core::marker::PhantomData,
@@ -51803,7 +51912,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     &self.process.pid,
                     profiles,
                 );
-                self.process.selected_call_trace = None;
+                self.process.clear_selected_call_trace();
                 return Ok(());
             }
             let vm = self
@@ -51859,6 +51968,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
             if let Some((destination, recipe)) = event {
                 holder.pending_emission = Some(SelectedCallTracePendingEmission {
+                    meta_probe: false,
                     flags: frozen.flags(),
                     destination,
                     recipe,
@@ -52565,7 +52675,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .accept_reply(reply)
                         .is_err()
                     {
-                        self.process.selected_call_trace = None;
+                        self.process.clear_selected_call_trace();
                         return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
                     }
                     self.process.charge_reductions(
@@ -52594,7 +52704,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .accept_reply(reply)
                         .is_err()
                     {
-                        self.process.selected_call_trace = None;
+                        self.process.clear_selected_call_trace();
                         return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
                     }
                     self.process
@@ -52605,7 +52715,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     });
                 }
                 Err(failure) => {
-                    self.process.selected_call_trace = None;
+                    self.process.clear_selected_call_trace();
                     return Err(match failure {
                         selected_call_trace::Failure::Resource => {
                             SelectedCallTraceEmissionFailure::SourceResource
@@ -52730,7 +52840,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .saturating_add(semantic_work),
                 );
                 if accepted.is_err() {
-                    self.process.selected_call_trace = None;
+                    self.process.clear_selected_call_trace();
                     return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
                 }
                 Err(InterpError::SelectedTraceSemanticService {
@@ -52756,7 +52866,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     || ((outcome.return_trace || outcome.exception_trace)
                         && !supports_exception_trace)
                 {
-                    self.process.selected_call_trace = None;
+                    self.process.clear_selected_call_trace();
                     return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
                 }
                 Ok((
@@ -52768,7 +52878,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Err(failure) => {
                 self.process
                     .charge_reductions(u32::try_from(failure.work_charged).unwrap_or(u32::MAX));
-                self.process.selected_call_trace = None;
+                self.process.clear_selected_call_trace();
                 Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into())
             }
         }
@@ -52801,7 +52911,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 || holder.include_global != include_global
                 || holder.tail_call != tail_call
             {
-                self.process.selected_call_trace = None;
+                self.process.clear_selected_call_trace();
                 return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
             }
         } else {
@@ -52926,6 +53036,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 next_route: 0,
                 workspace: None,
                 pending_emission: None,
+                meta_callback: None,
+                meta_probe_accepted: false,
                 armed_return_trace: Some(Box::new(ReturnTraceMark {
                     routes: terminal_routes,
                     profile_returns: Vec::new(),
@@ -52961,6 +53073,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if holder.pending_emission.is_some() {
                 return Err(InterpError::SelectedCallTraceEmissionRequested {
                     request: SelectedCallTraceEmissionRequest {
+                        meta_probe: holder
+                            .pending_emission
+                            .as_ref()
+                            .expect("retained emission")
+                            .meta_probe,
                         generation: holder.generation,
                         resume_ip: holder.resume_ip,
                         _thread_bound: core::marker::PhantomData,
@@ -52991,6 +53108,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .selected_call_trace
                     .take()
                     .expect("a completed selected call preflight retains its holder");
+                if let Some(owner) = holder.meta_callback.take() {
+                    self.process.retain_resident_code_mutation_retirement(
+                        ResidentCodeMutationRetirement::MetaCallback(owner),
+                    );
+                }
                 if let Some(mark) = holder.armed_return_trace.as_mut() {
                     mark.profile_returns = profiles;
                 }
@@ -52999,13 +53121,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .filter(|mark| !mark.routes.is_empty() || !mark.profile_returns.is_empty()));
             }
             let Some(vm) = self.proc_ctx.as_deref().and_then(|ctx| ctx.vm_registries) else {
-                self.process.selected_call_trace = None;
+                self.process.clear_selected_call_trace();
                 return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
             };
             if dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm)
                 != holder.provider_generation
             {
-                self.process.selected_call_trace = None;
+                self.process.clear_selected_call_trace();
                 return Err(InterpError::SelectedTraceSemanticService {
                     resume_ip: self.process.ip,
                     allocation_retry: false,
@@ -53013,6 +53135,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
 
             let route = holder.routes[holder.next_route].clone();
+            if route.purpose == dreamvm_trace::registry::SelectedCallTraceRoutePurpose::Meta
+                && !holder.meta_probe_accepted
+                && matches!(&route.destination, dreamvm_trace::registry::SelectedTraceDestination::Module { module, .. } if module.as_str() != "erl_tracer")
+            {
+                let holder = self
+                    .process
+                    .selected_call_trace
+                    .as_mut()
+                    .expect("meta probe retains the exact call holder");
+                holder.pending_emission = Some(SelectedCallTracePendingEmission {
+                    meta_probe: true,
+                    flags: route.flags,
+                    destination: route.destination,
+                    recipe: dreamvm_process::ResidentCallTraceRecipe::new(
+                        holder.tracee.clone(),
+                        holder.module.clone(),
+                        holder.function.clone(),
+                        holder.arity,
+                        dreamvm_trace::message::snapshot_timestamp(dreamvm_trace::flags::ts_type(
+                            route.flags,
+                        )),
+                    ),
+                });
+                continue;
+            }
             let (emit, arm_return_trace, arm_exception_trace) = match route.pattern {
                 dreamvm_trace::registry::SelectedCallTracePattern::Enable => (true, false, false),
                 dreamvm_trace::registry::SelectedCallTracePattern::Program(program) => {
@@ -53099,9 +53246,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 holder.workspace = None;
                 holder.source_cache = Default::default();
                 holder.expression_result = None;
+                holder.meta_probe_accepted = false;
+                let retires_meta_callback = holder.meta_callback.is_some();
+                self.process.withdraw_selected_meta_callback();
+                if retires_meta_callback {
+                    // Close this owner before a later route can accept another.
+                    return Err(InterpError::SelectedTraceSemanticService {
+                        resume_ip: self.process.ip,
+                        allocation_retry: false,
+                    });
+                }
                 continue;
             }
             holder.pending_emission = Some(SelectedCallTracePendingEmission {
+                meta_probe: false,
                 flags,
                 destination: route.destination,
                 recipe: dreamvm_process::ResidentCallTraceRecipe::new(
