@@ -95,14 +95,17 @@ fn every_advertised_hash_and_cipher_info_matches_pinned_otp() {
         Default::default(),
     );
     let ordering = (0..100_000)
-        .find_map(
-            |_| match comparison.resume(256).expect("exact comparison succeeds") {
+        .find_map(|_| {
+            match comparison
+                .resume(256)
+                .unwrap_or_else(|_| panic!("exact comparison fails"))
+            {
                 dreamvm_term::OwnedTermExactCompareProgress::Pending { .. } => None,
                 dreamvm_term::OwnedTermExactCompareProgress::Ready { ordering, .. } => {
                     Some(ordering)
                 }
-            },
-        )
+            }
+        })
         .expect("exact comparison completes within its bounded drive");
     assert_eq!(
         ordering,
