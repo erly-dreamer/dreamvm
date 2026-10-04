@@ -2766,6 +2766,11 @@ mod tests {
     // -----------------------------------------------------------------------
 
     fn load_otp_ets(vm: &mut Vm) {
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+            .expect("pinned OTP must be installed");
+        vm.configure_code_path(CodePath::from_dirs(
+            otp.ebin_dirs().expect("pinned OTP code path"),
+        ));
         vm.load_bytes(
             dreamvm_test_fixtures::otp_fixture_bytes("ets")
                 .expect("ets fixture must be registered"),
@@ -2810,7 +2815,20 @@ mod tests {
 
         let result = vm
             .run_scheduled("ets_magic_ref_test", "run", &[])
-            .expect("ets_magic_ref_test:run/0 must complete without error");
+            .unwrap_or_else(|error| {
+                if let VmError::CallError(inner) = &error
+                    && let dreamvm_interp::InterpError::OwnedUncaughtException(exception) =
+                        inner.as_ref()
+                {
+                    panic!(
+                        "ets_magic_ref_test:run/0 raised {:?}: {:?}, stack {:?}",
+                        exception.class(),
+                        dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                        dreamvm_etf::owned_to_etf(exception.stacktrace().clone()),
+                    );
+                }
+                panic!("ets_magic_ref_test:run/0 failed: {error}");
+            });
 
         assert_eq!(
             run_value_atom(&result),
@@ -2874,7 +2892,20 @@ mod tests {
 
         let result = vm
             .run_scheduled("compiled_magic_ref_test", "run", &[])
-            .expect("compiled_magic_ref_test:run/0 must complete without error");
+            .unwrap_or_else(|error| {
+                if let VmError::CallError(inner) = &error
+                    && let dreamvm_interp::InterpError::OwnedUncaughtException(exception) =
+                        inner.as_ref()
+                {
+                    panic!(
+                        "compiled_magic_ref_test:run/0 raised {:?}: {:?}, stack {:?}",
+                        exception.class(),
+                        dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                        dreamvm_etf::owned_to_etf(exception.stacktrace().clone()),
+                    );
+                }
+                panic!("compiled_magic_ref_test:run/0 failed: {error}");
+            });
 
         assert_eq!(
             run_value_atom(&result),
