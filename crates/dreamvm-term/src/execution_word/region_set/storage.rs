@@ -43904,99 +43904,131 @@ impl LiveRegionSemanticSource<'_> {
             }
             DecodedExecutionWord::External(reference) => {
                 let (qualified, projected) = self.qualified_descriptor_view(reference)?;
-                match projected {
-                    Ok(ResidentDescriptorView::BigInt(value)) => Ok(SemanticValue::Scalar(
-                        SemanticScalar::BigInt(CanonicalBigInt::from_borrowed(
-                            value.sign == ResidentBigIntSign::Negative,
-                            &value.limbs,
-                        )?),
-                    )),
-                    Ok(ResidentDescriptorView::Float(value)) => Ok(SemanticValue::Scalar(
-                        SemanticScalar::Float(ExactFiniteFloat::from_bits(value.bits)?),
-                    )),
-                    Ok(ResidentDescriptorView::Ref(value)) => Ok(SemanticValue::Scalar(
-                        SemanticScalar::CanonicalIdentity(SemanticCanonicalIdentity::reference(
-                            &value.identity,
-                            self.local_node.clone(),
-                            self.local_creation,
-                        )?),
-                    )),
-                    Ok(ResidentDescriptorView::MagicRef(value)) => Ok(SemanticValue::Scalar(
-                        SemanticScalar::CanonicalIdentity(SemanticCanonicalIdentity::reference(
-                            &value.identity,
-                            self.local_node.clone(),
-                            self.local_creation,
-                        )?),
-                    )),
-                    Ok(ResidentDescriptorView::Port(value)) => Ok(SemanticValue::Scalar(
-                        SemanticScalar::CanonicalIdentity(SemanticCanonicalIdentity::port(
-                            &value.identity,
-                            self.local_node.clone(),
-                            self.local_creation,
-                        )),
-                    )),
-                    Ok(ResidentDescriptorView::Resource(value)) => {
-                        Ok(SemanticValue::Scalar(SemanticScalar::Resource(
-                            SemanticResourceIdentity::Borrowed(&value.resource),
-                        )))
-                    }
-                    Ok(ResidentDescriptorView::Pid(value)) => Ok(SemanticValue::Scalar(
-                        SemanticScalar::CanonicalIdentity(SemanticCanonicalIdentity::pid(
-                            &value.identity,
-                            self.local_node.clone(),
-                            self.local_creation,
-                        )),
-                    )),
-                    Ok(ResidentDescriptorView::FlatMap(map)) => {
-                        if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
-                            return Err(PersistentMapRejection::SemanticContract {
-                                message: "live resident flat map is not canonical at build",
-                            });
-                        }
-                        Ok(SemanticValue::Object(LiveSemanticObject::Resident(
-                            LiveResidentSemanticObject::Descriptor(qualified),
-                        )))
-                    }
-                    Ok(ResidentDescriptorView::NativeRecord(_)) => {
-                        Ok(SemanticValue::Object(LiveSemanticObject::Resident(
-                            LiveResidentSemanticObject::Descriptor(qualified),
-                        )))
-                    }
-                    Ok(
-                        ResidentDescriptorView::BinaryLease(_)
-                        | ResidentDescriptorView::MatchContext(_),
-                    ) => Err(PersistentMapRejection::InvalidFragmentProjection),
-                    Err(B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection {
-                        kind: DescriptorRecordKind::ResidentFun,
-                    }) => Ok(SemanticValue::Object(LiveSemanticObject::Resident(
-                        LiveResidentSemanticObject::Descriptor(qualified),
-                    ))),
-                    Err(B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection {
-                        kind: DescriptorRecordKind::HamtMap,
-                    }) => {
-                        let descriptor = self
-                            .owner
-                            .project_hamt_descriptor_in_source(qualified, Some(&self.source))
-                            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                        match &descriptor.semantic {
-                            HamtSemanticAuthority::Detached { .. } => {
-                                let (semantic, semantic_root) = descriptor.detached_semantic()?;
-                                Ok(Self::wrap_store_value(
-                                    qualified,
-                                    semantic.root_value_at(semantic_root)?,
-                                ))
-                            }
-                            HamtSemanticAuthority::Hybrid { .. } => {
-                                Ok(SemanticValue::Object(LiveSemanticObject::Resident(
-                                    LiveResidentSemanticObject::Descriptor(qualified),
-                                )))
-                            }
-                        }
-                    }
-                    Err(_) => Err(PersistentMapRejection::InvalidFragmentProjection),
-                }
+                self.descriptor_value(qualified, projected)
             }
         }
+    }
+
+    fn descriptor_value<'value>(
+        &'value self,
+        qualified: DescriptorReference,
+        projected: Result<ResidentDescriptorView<'value>, B5ProjectionRejection>,
+    ) -> Result<SemanticValue<'value, LiveSemanticObject>, PersistentMapRejection> {
+        match projected {
+            Ok(ResidentDescriptorView::BigInt(value)) => Ok(SemanticValue::Scalar(
+                SemanticScalar::BigInt(CanonicalBigInt::from_borrowed(
+                    value.sign == ResidentBigIntSign::Negative,
+                    &value.limbs,
+                )?),
+            )),
+            Ok(ResidentDescriptorView::Float(value)) => Ok(SemanticValue::Scalar(
+                SemanticScalar::Float(ExactFiniteFloat::from_bits(value.bits)?),
+            )),
+            Ok(ResidentDescriptorView::Ref(value)) => Ok(SemanticValue::Scalar(
+                SemanticScalar::CanonicalIdentity(SemanticCanonicalIdentity::reference(
+                    &value.identity,
+                    self.local_node.clone(),
+                    self.local_creation,
+                )?),
+            )),
+            Ok(ResidentDescriptorView::MagicRef(value)) => Ok(SemanticValue::Scalar(
+                SemanticScalar::CanonicalIdentity(SemanticCanonicalIdentity::reference(
+                    &value.identity,
+                    self.local_node.clone(),
+                    self.local_creation,
+                )?),
+            )),
+            Ok(ResidentDescriptorView::Port(value)) => Ok(SemanticValue::Scalar(
+                SemanticScalar::CanonicalIdentity(SemanticCanonicalIdentity::port(
+                    &value.identity,
+                    self.local_node.clone(),
+                    self.local_creation,
+                )),
+            )),
+            Ok(ResidentDescriptorView::Resource(value)) => Ok(SemanticValue::Scalar(
+                SemanticScalar::Resource(SemanticResourceIdentity::Borrowed(&value.resource)),
+            )),
+            Ok(ResidentDescriptorView::Pid(value)) => Ok(SemanticValue::Scalar(
+                SemanticScalar::CanonicalIdentity(SemanticCanonicalIdentity::pid(
+                    &value.identity,
+                    self.local_node.clone(),
+                    self.local_creation,
+                )),
+            )),
+            Ok(ResidentDescriptorView::FlatMap(map)) => {
+                if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
+                    return Err(PersistentMapRejection::SemanticContract {
+                        message: "live resident flat map is not canonical at build",
+                    });
+                }
+                Ok(SemanticValue::Object(LiveSemanticObject::Resident(
+                    LiveResidentSemanticObject::Descriptor(qualified),
+                )))
+            }
+            Ok(ResidentDescriptorView::NativeRecord(_)) => Ok(SemanticValue::Object(
+                LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(qualified)),
+            )),
+            Ok(
+                ResidentDescriptorView::BinaryLease(_) | ResidentDescriptorView::MatchContext(_),
+            ) => Err(PersistentMapRejection::InvalidFragmentProjection),
+            Err(B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection {
+                kind: DescriptorRecordKind::ResidentFun,
+            }) => Ok(SemanticValue::Object(LiveSemanticObject::Resident(
+                LiveResidentSemanticObject::Descriptor(qualified),
+            ))),
+            Err(B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection {
+                kind: DescriptorRecordKind::HamtMap,
+            }) => {
+                let descriptor = self
+                    .owner
+                    .project_hamt_descriptor_in_source(qualified, Some(&self.source))
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                match &descriptor.semantic {
+                    HamtSemanticAuthority::Detached { .. } => {
+                        let (semantic, semantic_root) = descriptor.detached_semantic()?;
+                        Ok(Self::wrap_store_value(
+                            qualified,
+                            semantic.root_value_at(semantic_root)?,
+                        ))
+                    }
+                    HamtSemanticAuthority::Hybrid { .. } => {
+                        Ok(SemanticValue::Object(LiveSemanticObject::Resident(
+                            LiveResidentSemanticObject::Descriptor(qualified),
+                        )))
+                    }
+                }
+            }
+            Err(_) => Err(PersistentMapRejection::InvalidFragmentProjection),
+        }
+    }
+
+    fn rooted_object_field_value(
+        &self,
+        word: ExecutionWord,
+        index: usize,
+    ) -> Result<SemanticValue<'_, LiveSemanticObject>, PersistentMapRejection> {
+        let parent = match word
+            .decode()
+            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
+        {
+            DecodedExecutionWord::External(reference) => {
+                let (qualified, projected) = self.qualified_descriptor_view(reference)?;
+                match projected {
+                    Ok(ResidentDescriptorView::FlatMap(map)) => {
+                        // The exact rooted parent remains immutably borrowed
+                        // through field selection and ordinary child projection.
+                        let child = Self::flat_map_field_word(map, index)?;
+                        return self.word_value(child);
+                    }
+                    projected => self.descriptor_value(qualified, projected)?,
+                }
+            }
+            _ => self.word_value(word)?,
+        };
+        let SemanticValue::Object(object) = parent else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        self.object_field_value(object, index)
     }
 
     fn resident_object_header(
@@ -44099,6 +44131,33 @@ impl LiveRegionSemanticSource<'_> {
         }
     }
 
+    fn flat_map_field_word(
+        map: &ResidentFlatMapDescriptor,
+        index: usize,
+    ) -> Result<ExecutionWord, PersistentMapRejection> {
+        if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "live resident flat map is not canonical at build",
+            });
+        }
+        let physical = if index < map.pair_count {
+            index
+                .checked_mul(2)
+                .ok_or(PersistentMapRejection::CounterOverflow)?
+        } else {
+            index
+                .checked_sub(map.pair_count)
+                .and_then(|pair| pair.checked_mul(2))
+                .and_then(|offset| offset.checked_add(1))
+                .ok_or(PersistentMapRejection::CounterOverflow)?
+        };
+        map.children
+            .slots
+            .get(physical)
+            .copied()
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+    }
+
     fn resident_field_word(
         &self,
         object: LiveResidentSemanticObject,
@@ -44153,27 +44212,7 @@ impl LiveRegionSemanticSource<'_> {
                     else {
                         return Err(PersistentMapRejection::InvalidFragmentProjection);
                     };
-                    if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
-                        return Err(PersistentMapRejection::SemanticContract {
-                            message: "live resident flat map is not canonical at build",
-                        });
-                    }
-                    let physical = if index < map.pair_count {
-                        index
-                            .checked_mul(2)
-                            .ok_or(PersistentMapRejection::CounterOverflow)?
-                    } else {
-                        index
-                            .checked_sub(map.pair_count)
-                            .and_then(|pair| pair.checked_mul(2))
-                            .and_then(|offset| offset.checked_add(1))
-                            .ok_or(PersistentMapRejection::CounterOverflow)?
-                    };
-                    map.children
-                        .slots
-                        .get(physical)
-                        .copied()
-                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+                    Self::flat_map_field_word(map, index)
                 }
                 DescriptorRecordKind::ResidentNativeRecord => {
                     let ResidentDescriptorView::NativeRecord(record) = self
@@ -44779,8 +44818,11 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                 object: PreparedLexicalSemanticObjectLocus::RootedResident(role),
                 index,
             } => {
-                let object = self.live_root_object(role)?;
-                self.wrap_child_value(role, self.source.object_field_value(object, index)?)
+                let word = self
+                    .roots
+                    .word(role)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                self.wrap_child_value(role, self.source.rooted_object_field_value(word, index)?)
             }
             PreparedLexicalSemanticValueLocus::Child {
                 object: PreparedLexicalSemanticObjectLocus::RootedStore { role, object },
