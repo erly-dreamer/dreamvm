@@ -47967,7 +47967,7 @@ impl ProcessKernel {
         ),
         RustHostGcBlock,
     > {
-        self.split_rust_host_gc_owner_for_source(pid, directory, purpose, None)
+        self.split_rust_host_gc_owner_for_source(pid, directory, purpose, None, None)
     }
 
     #[cfg(feature = "beam")]
@@ -47977,6 +47977,7 @@ impl ProcessKernel {
         directory: DirectoryGeneration,
         purpose: crate::host_attachment::RustHostEffectPurpose,
         retained_send: Option<HostAttachmentKey>,
+        owner_exit_prefix: Option<HostAttachmentKey>,
     ) -> Result<
         (
             &'scope mut ProcessState,
@@ -48037,15 +48038,24 @@ impl ProcessKernel {
         if fibers.contains(pid) {
             return Err(RustHostGcBlock::NativeFiber);
         }
-        let attachment = match purpose {
-            crate::host_attachment::RustHostEffectPurpose::Live => match retained_send {
-                Some(key) => {
-                    host_attachments.exact_retained_send_root_authority(pid, directory, key)
+        let attachment = if let Some(key) = owner_exit_prefix {
+            assert!(
+                purpose == crate::host_attachment::RustHostEffectPurpose::Live
+                    && retained_send.is_none(),
+                "owner-exit prefix roots do not grant callback or retained-send authority"
+            );
+            host_attachments.exact_owner_exit_root_authority(pid, directory, key)
+        } else {
+            match purpose {
+                crate::host_attachment::RustHostEffectPurpose::Live => match retained_send {
+                    Some(key) => {
+                        host_attachments.exact_retained_send_root_authority(pid, directory, key)
+                    }
+                    None => host_attachments.exact_active_root_authority(pid, directory),
+                },
+                crate::host_attachment::RustHostEffectPurpose::TerminalCallback => {
+                    host_attachments.exact_callback_root_authority(pid, directory)
                 }
-                None => host_attachments.exact_active_root_authority(pid, directory),
-            },
-            crate::host_attachment::RustHostEffectPurpose::TerminalCallback => {
-                host_attachments.exact_callback_root_authority(pid, directory)
             }
         }
         .ok_or(RustHostGcBlock::MissingAttachment)?;
@@ -48136,27 +48146,32 @@ impl ProcessKernel {
         let installed_detach = source_state.detach_request();
         let ordinary_trace_count = preflight.ordinary_trace_count();
         let atom_table = Arc::clone(&self.atom_table);
-        let (state_owner, residents, native_owner) =
-            match self.split_rust_host_gc_owner_for_source(pid, directory, purpose, Some(key)) {
-                Ok(parts) => parts,
-                Err(_) => {
-                    if let Some(request) = installed_detach {
-                        let _ = self.with_resident_mut(pid, |process| {
-                            process.cancel_resident_send_source_detach(request)
-                        });
-                    }
-                    let pending = PendingSelectedRustHostSend::from_state_for(
-                        purpose,
-                        source_state.with_preflight(preflight),
-                    );
-                    let incident = pending.retire_with_incident();
-                    return RustHostSendSourceSettlement::Fatal {
-                        failure: Failure::StaleRequest,
-                        retirement_incident: incident.is_some(),
-                        incident,
-                    };
+        let (state_owner, residents, native_owner) = match self.split_rust_host_gc_owner_for_source(
+            pid,
+            directory,
+            purpose,
+            Some(key),
+            None,
+        ) {
+            Ok(parts) => parts,
+            Err(_) => {
+                if let Some(request) = installed_detach {
+                    let _ = self.with_resident_mut(pid, |process| {
+                        process.cancel_resident_send_source_detach(request)
+                    });
                 }
-            };
+                let pending = PendingSelectedRustHostSend::from_state_for(
+                    purpose,
+                    source_state.with_preflight(preflight),
+                );
+                let incident = pending.retire_with_incident();
+                return RustHostSendSourceSettlement::Fatal {
+                    failure: Failure::StaleRequest,
+                    retirement_incident: incident.is_some(),
+                    incident,
+                };
+            }
+        };
         if native_owner.attachment_key() != key || native_owner.receive_trace_pending() {
             return RustHostSendSourceSettlement::Retry(
                 PendingSelectedRustHostSend::from_state_for(
@@ -49632,16 +49647,34 @@ impl ProcessKernel {
                     transaction
                 }
                 ResidentExecutionKind::RustHost => {
-                    let Some((directory, key)) = self.host_attachments.active_identity(target)
-                    else {
+                    let owner_exit = matches!(intent, ResidentStagedDrainIntent::OwnerExit);
+                    let identity = if owner_exit {
+                        self.residents
+                            .observe(target)
+                            .ok()
+                            .flatten()
+                            .and_then(|observation| {
+                                let directory = observation.directory_generation();
+                                self.host_attachments
+                                    .owner_exit_identity(target, directory)
+                                    .map(|key| (directory, key))
+                            })
+                    } else {
+                        self.host_attachments.active_identity(target)
+                    };
+                    let Some((directory, key)) = identity else {
                         return ResidentStagedDrainOutcome::Parked;
                     };
                     let atom_table = Arc::clone(&self.atom_table);
-                    let Ok((state, residents, native_owner)) = self.split_rust_host_gc_owner(
-                        target,
-                        directory,
-                        RustHostEffectPurpose::Live,
-                    ) else {
+                    let Ok((state, residents, native_owner)) = self
+                        .split_rust_host_gc_owner_for_source(
+                            target,
+                            directory,
+                            RustHostEffectPurpose::Live,
+                            None,
+                            owner_exit.then_some(key),
+                        )
+                    else {
                         return ResidentStagedDrainOutcome::Parked;
                     };
                     let Some(mut lease) = residents

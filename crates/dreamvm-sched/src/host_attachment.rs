@@ -552,6 +552,7 @@ pub(crate) struct RustHostAttachmentRootAuthority<'scope> {
     entry: &'scope HostAttachmentEntry,
     purpose: RustHostEffectPurpose,
     retained_send: bool,
+    owner_exit_prefix: bool,
 }
 
 impl RustHostAttachmentRootAuthority<'_> {
@@ -575,6 +576,8 @@ impl RustHostAttachmentRootAuthority<'_> {
             match self.purpose {
                 RustHostEffectPurpose::Live =>
                     matches!(phase, HostAttachmentPhase::Active(_))
+                        || (self.owner_exit_prefix
+                            && matches!(phase, HostAttachmentPhase::ActiveGated { .. }))
                         || (self.retained_send
                             && matches!(
                                 phase,
@@ -601,6 +604,7 @@ impl RustHostAttachmentRootAuthority<'_> {
             entry: self.entry,
             purpose: self.purpose,
             retained_send: self.retained_send,
+            owner_exit_prefix: self.owner_exit_prefix,
         }
     }
 
@@ -1001,6 +1005,7 @@ impl HostAttachmentStore {
             entry,
             purpose: RustHostEffectPurpose::Live,
             retained_send: false,
+            owner_exit_prefix: false,
         })
     }
 
@@ -1031,6 +1036,7 @@ impl HostAttachmentStore {
             entry,
             purpose: RustHostEffectPurpose::Live,
             retained_send: true,
+            owner_exit_prefix: false,
         })
     }
 
@@ -1056,6 +1062,47 @@ impl HostAttachmentStore {
             entry,
             purpose: RustHostEffectPurpose::TerminalCallback,
             retained_send: false,
+            owner_exit_prefix: false,
+        })
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn owner_exit_identity(
+        &self,
+        pid: &Pid,
+        directory: DirectoryGeneration,
+    ) -> Option<HostAttachmentKey> {
+        let key = self.key_for(pid, directory)?;
+        self.exact_owner_exit_root_authority(pid, directory, key)
+            .map(|authority| authority.key())
+    }
+
+    /// Retain an exact live or activation-gated host only for closing its inbox prefix.
+    #[cfg(feature = "beam")]
+    pub(crate) fn exact_owner_exit_root_authority(
+        &self,
+        pid: &Pid,
+        directory: DirectoryGeneration,
+        key: HostAttachmentKey,
+    ) -> Option<RustHostAttachmentRootAuthority<'_>> {
+        if self.key_for(pid, directory) != Some(key) {
+            return None;
+        }
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| Self::entry_matches(entry, pid, key))?;
+        if !matches!(
+            entry.phase,
+            HostAttachmentPhase::Active(_) | HostAttachmentPhase::ActiveGated { .. }
+        ) {
+            return None;
+        }
+        Some(RustHostAttachmentRootAuthority {
+            entry,
+            purpose: RustHostEffectPurpose::Live,
+            retained_send: false,
+            owner_exit_prefix: true,
         })
     }
 

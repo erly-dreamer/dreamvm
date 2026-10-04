@@ -375,6 +375,10 @@ resident store rather than one arena or map entry. Normal dispositions
 prevalidate while the body remains armed and end in an infallible consuming
 tail. Armed `Drop` restores the exact slot as `RecoveryPending` without queue
 publication. The owner must restore or close that state before another lease.
+Owner-exit inbox folding qualifies the exact activation-gated Rust-host
+attachment independently of its body-drive gate. Losing a delivered activation
+claim therefore closes the admitted resident without opening user execution.
+The ordinary live effect and callback paths still require activation release.
 One resident close is a two-phase `CloseTransaction`: the lease claims
 `Closing`, the body's fields are destroyed under per-field containment, the
 directory publishes `Dead`, and the `+P` seat is released exactly once. Peer
