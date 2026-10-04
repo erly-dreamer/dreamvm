@@ -3416,6 +3416,10 @@ pub struct Task<P: SchedulingPolicy> {
     /// All escaping values are already canonical owned sources, not heap words.
     pub(crate) pending_post_dispatch_gc: Option<crate::run_loop::GcRetrySeat>,
 
+    /// Already prepared hibernate continuation awaiting only collection admission.
+    /// Registers and stack remain in the ordinary complete root inventory.
+    pub(crate) pending_hibernate_collection: Option<dreamvm_interp::HibernateContinuation>,
+
     /// Original typed operation destination, absent from ordinary processes.
     pub(crate) on_load_destination: Option<OnLoadCoordinatorDestination>,
 
@@ -3496,6 +3500,7 @@ impl<P: SchedulingPolicy> Task<P> {
             profile_runnable: false,
             pending_schedule_in: None,
             pending_post_dispatch_gc: None,
+            pending_hibernate_collection: None,
             on_load_destination: None,
 
             pending_resident_materialization: None,
@@ -3524,6 +3529,7 @@ impl<P: SchedulingPolicy> Task<P> {
             profile_runnable,
             pending_schedule_in,
             pending_post_dispatch_gc,
+            pending_hibernate_collection,
             on_load_destination,
 
             pending_resident_materialization,
@@ -3544,6 +3550,7 @@ impl<P: SchedulingPolicy> Task<P> {
         let _: &Option<dreamvm_process::DirectoryGeneration> = pending_schedule_in;
         // The GC continuation retains only owned values and scalar phase metadata.
         let _: &Option<crate::run_loop::GcRetrySeat> = pending_post_dispatch_gc;
+        let _: &Option<dreamvm_interp::HibernateContinuation> = pending_hibernate_collection;
         let _: &Option<OnLoadCoordinatorDestination> = on_load_destination;
 
         let _: &Option<PendingResidentMaterialization> = pending_resident_materialization;

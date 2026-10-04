@@ -3374,7 +3374,13 @@ maintain a per-message accounting sidecar or a second off-heap mailbox arm. Nati
 hosts mark consumed-message reclamation after a completed callback and run
 the same full collector once their inbox drains. The exact attachment,
 process metadata, Store and native state participate in the complete root
-inventory. Prepublication refusal retains the collection request without
+inventory. Root scratch reservation is fallible before mutable enumeration;
+allocation refusal retains the collection request, while root and census
+violations remain structural failures. Running collection restores its original
+minor or major request on allocation refusal. Hibernate retains the already
+prepared scalar continuation in its existing Task and retries collection
+before executing the resumed caller or MFA; its registers and stack remain
+in the complete inventory. Prepublication refusal retries without
 replaying callbacks; committed statistics and contained retirement are
 settled after the resident lease ends.
 

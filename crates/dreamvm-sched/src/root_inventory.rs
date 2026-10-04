@@ -937,6 +937,8 @@ pub(crate) enum WritableConstructionRootOrdinalRejection {
 /// Fail-closed rejection from exact execution-word admission.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RootInventoryAdmissionError {
+    /// Complete root scratch could not be reserved before mutable enumeration.
+    Allocation,
     /// One root word does not belong to the active process RegionSet.
     Region {
         category: RootCategory,
@@ -1955,7 +1957,7 @@ impl RootCountPlan {
 }
 
 impl<'roots, Word> RootCategorySeal<'roots, Word> {
-    fn new(plan: RootCountPlan) -> Self {
+    fn new(plan: RootCountPlan) -> Result<Self, RootInventoryAdmissionError> {
         let capacity = plan.capacity();
         let mut starts = [0usize; RootCategory::COUNT];
         let mut next = 0usize;
@@ -1989,9 +1991,11 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
             "category ranges must cover the exact root reservation"
         );
 
-        let mut slots = Vec::with_capacity(capacity);
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(capacity)
+            .map_err(|_| RootInventoryAdmissionError::Allocation)?;
         slots.resize_with(capacity, || None);
-        Self {
+        Ok(Self {
             plan,
             slots,
             starts,
@@ -1999,7 +2003,7 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
             inbox_start,
             inbox_end,
             error: None,
-        }
+        })
     }
 
     fn record_error(&mut self, error: RootInventoryError) {
@@ -5595,7 +5599,7 @@ impl<'roots> RootInventory<'roots> {
         admission: &mut ProcessRegionRootAdmission<'_>,
     ) -> Result<Self, RootInventoryAdmissionError> {
         let (lifecycle, x_extent, y_extent) = scope.metadata();
-        let mut seal = RootCategorySeal::new(plan);
+        let mut seal = RootCategorySeal::new(plan)?;
         let mut sink = ExecutionWordAdmissionSink {
             seal: &mut seal,
             admission,
@@ -6134,7 +6138,7 @@ mod selected_tests {
         let mut slots: Vec<_> = slots.into_iter().collect();
         let mut plan = RootCountPlan::new(RootLifecycle::Running, 0, 0);
         plan.counts.set_slot_count(category, slots.len());
-        let mut seal = RootCategorySeal::new(plan);
+        let mut seal = RootCategorySeal::new(plan)?;
         let error = {
             let mut sink = ExecutionWordAdmissionSink {
                 seal: &mut seal,

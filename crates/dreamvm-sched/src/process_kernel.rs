@@ -72055,6 +72055,9 @@ impl ProcessKernel {
                     Err(dreamvm_gc::ProcessRegionCollectionFailure::Collection(
                         dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
                     )) => return None,
+                    Err(dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                        crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                    )) => return None,
                     Err(failure) => return Some(Err(failure)),
                 }
                 };
@@ -79162,12 +79165,17 @@ mod tests {
             kernel.drain_native_selected_resident_staging(&pid, ResidentStagedDrainIntent::Service),
             ResidentStagedDrainOutcome::Drained { .. }
         ));
-        assert!(kernel.drive_hosts());
+        for _ in 0..4 {
+            let _ = kernel.drive_hosts();
+            if seen.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+        }
         assert_eq!(seen.load(Ordering::SeqCst), 1);
     }
 
     #[test]
-    fn native_host_collection_applies_max_heap_kill_policy_after_callback() {
+    fn native_host_collection_applies_max_heap_policy_to_drained_owner() {
         struct RecordingHost(Arc<AtomicUsize>);
 
         impl dreamvm_rust_process::RustProcess for RecordingHost {
@@ -79189,14 +79197,6 @@ mod tests {
                 RootRustHostConfig::new(SpawnOpts::default(), "resident-ops-drive-test"),
             )
             .expect("test process capacity");
-        {
-            let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
-            let process = lease.process_mut();
-            process.flags.max_heap_size = Some(1);
-            process.flags.max_heap_size_kill = kill;
-            process.flags.max_heap_size_error_logger = false;
-            lease.restore_origin().unwrap();
-        }
         let route = kernel
             .state()
             .prepare_resident_delivery_route(&pid)
@@ -79229,9 +79229,47 @@ mod tests {
             kernel.drain_native_selected_resident_staging(&pid, ResidentStagedDrainIntent::Service),
             ResidentStagedDrainOutcome::Drained { .. }
         ));
-        assert!(kernel.drive_hosts());
+        for _ in 0..4 {
+            let _ = kernel.drive_hosts();
+            if seen.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+        }
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        // Exercise the collector policy after actual callback consumption.
+        // A tiny limit during message detachment would test admission instead.
+        {
+            let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+            let process = lease.process_mut();
+            process.flags.max_heap_size = Some(1);
+            process.flags.max_heap_size_kill = kill;
+            process.flags.max_heap_size_error_logger = false;
+            process.request_gc(dreamvm_process::GcRequest::Major);
+            lease.restore_origin().unwrap();
+        }
+        kernel.collect_drained_rust_host_heaps();
         assert_eq!(seen.load(Ordering::SeqCst), 1,
             "collection and terminal settlement must not replay the callback");
+        if kill {
+            for _ in 0..4 {
+                let Some(due) = kernel.pending_owner_exit_retry_deadline() else { break; };
+                #[cfg(feature = "beam")]
+                let exit = kernel.drive_due_pending_owner_exit(due);
+                #[cfg(not(feature = "beam"))]
+                let exit = kernel.drive_due_native_owner_exit(due);
+                match exit {
+                    Some(PendingSelectedOwnerExitDrive::Prepared(prepared))
+                    | Some(PendingSelectedOwnerExitDrive::Contained(prepared)) => {
+                        kernel.finish_prepared_selected_resident_terminal(prepared);
+                    }
+                    Some(PendingSelectedOwnerExitDrive::Reparked) => {
+                        let _ = kernel.drive_hosts();
+                    }
+                    Some(PendingSelectedOwnerExitDrive::Deferred) | None => {}
+                }
+            }
+            assert_eq!(seen.load(Ordering::SeqCst), 1);
+        }
         let observation = kernel.residents.process_heap_observation(&pid).unwrap();
         if kill {
             assert!(observation.is_none(), "max heap kill closes the actual host owner");

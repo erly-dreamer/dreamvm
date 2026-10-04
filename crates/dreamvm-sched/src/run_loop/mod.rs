@@ -1801,11 +1801,16 @@ impl BeamSlotDriver<'_> {
     ) -> RunResult {
         let pid = active.process().pid.clone();
 
-        task.interp.prepare_hibernate_collection(continuation);
+        if let Some(prepared) = task.pending_hibernate_collection {
+            assert_eq!(prepared, continuation, "hibernate retry retains its prepared continuation");
+        } else {
+            task.interp.prepare_hibernate_collection(continuation);
+        }
         // OTP erts_hibernate tests the message count returned by
         // erts_proc_sig_fetch, not the presence of control signals. Service
         // those signals while retaining the hibernate continuation.
         if !active.process().inbox.message_is_empty() {
+            task.pending_hibernate_collection = None;
             active.process_mut().status = ProcessStatus::Runnable;
             return RunResult::Yielded(pid);
         }
@@ -1833,8 +1838,21 @@ impl BeamSlotDriver<'_> {
                     drop(retained_zero_roots);
                     commit
                 })
-                .expect("an active interpreter task has no native execution owner")
-                .expect("the exact hibernate inventory must collect");
+                .expect("an active interpreter task has no native execution owner");
+            let commit = match commit {
+                Ok(commit) => commit,
+                Err(dreamvm_gc::ProcessRegionCollectionFailure::Collection(
+                    dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
+                )) | Err(dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                    crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                )) => {
+                    task.pending_hibernate_collection = Some(continuation);
+                    active.process_mut().status = ProcessStatus::Runnable;
+                    return RunResult::Yielded(pid);
+                }
+                Err(failure) => panic!("the exact hibernate inventory must collect: {failure:?}"),
+            };
+            task.pending_hibernate_collection = None;
             if commit.retirement_incident {
                 panic!("hibernate collection retired a contained destructor panic");
             }
@@ -4913,6 +4931,11 @@ impl Scheduler {
                 deleted_modules,
                 slot_elapsed,
             ) = loop {
+                if let Some(continuation) = task.pending_hibernate_collection {
+                    break (Err(InterpError::Hibernate { continuation }),
+                        slot.take_default_message_wakes(), slot.take_default_signal_wakes(),
+                        std::mem::take(slot.deleted_modules_scratch), None);
+                }
 
                 msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Emulator);
                 slot_timing_on = long_schedule_timing_on;
@@ -8201,6 +8224,7 @@ impl Scheduler {
                         .current_dispatch_literal_semantic_authority()
                         .expect("a running selected dispatch retains lexical authority");
 
+                    let allocation_retry = std::cell::Cell::new(None);
                     let should_gc = lexical_authority
                         .consume(|capability| active_kernel.with_running_root_inventory(
                             task,
@@ -8218,7 +8242,7 @@ impl Scheduler {
                                 );
                                 if !should_gc {
                                     let _ = inventory;
-                                    return false;
+                                    return Ok(false);
                                 }
                                 gc_peak_cell.set(
                                     observation.young_len.saturating_add(observation.old_len),
@@ -8241,7 +8265,7 @@ impl Scheduler {
                                 let mut retained_zero_roots = None;
                                 #[cfg(feature = "test-observability")]
                                 let mut committed_root_report = None;
-                                let commit = heap_scope
+                                let commit = match heap_scope
                                     .collect_with_region_root_inventory_and_max_heap_semantics_lexical(
                                         term_lease,
                                         &capability,
@@ -8268,7 +8292,20 @@ impl Scheduler {
                                             )
                                         },
                                     )
-                                    .expect("the admitted running inventory must collect");
+                                {
+                                    Ok(commit) => commit,
+                                    Err(dreamvm_gc::ProcessRegionCollectionFailure::Collection(
+                                        dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
+                                    )) | Err(dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                                        crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                                    )) => {
+                                        allocation_retry.set(Some(if kind == dreamvm_term::RegionSetCollectionKind::Full {
+                                            dreamvm_process::GcRequest::Major
+                                        } else { dreamvm_process::GcRequest::Minor }));
+                                        return Ok(false);
+                                    }
+                                    Err(failure) => return Err(failure),
+                                };
                                 drop(retained_zero_roots);
                                 #[cfg(feature = "test-observability")]
                                 committed_root_report
@@ -8281,10 +8318,14 @@ impl Scheduler {
                                 gc_excluded_cell.set(commit.excluded);
                                 gc_reds_cell.set(commit.stats.reduction_cost());
                                 did_gc_cell.set(true);
-                                true
+                                Ok(true)
                             },
                         ))
-                        .expect("an active BEAM resident cannot have a native execution owner");
+                        .expect("an active BEAM resident cannot have a native execution owner")
+                        .expect("the admitted running inventory must collect");
+                    if let Some(mode) = allocation_retry.get() {
+                        active_kernel.process_mut().request_gc(mode);
+                    }
                         if let Some(start) = gc_start {
                             gc_elapsed = start.elapsed();
                         }
