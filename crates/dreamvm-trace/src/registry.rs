@@ -145,10 +145,21 @@ impl SelectedTraceeAssociation {
     }
 }
 
+/// Authority selecting one call event and its terminal marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedCallTraceRoutePurpose {
+    /// The tracee's process association supplies flags.
+    Ordinary,
+    /// The breakpoint supplies its own tracer and fixed call/timestamp flags.
+    Meta,
+}
+
 /// One process-mailbox call route frozen for a selected call site.
 #[derive(Clone, Debug)]
 #[doc(hidden)]
 pub struct SelectedCallTraceRoute {
+    pub purpose: SelectedCallTraceRoutePurpose,
     /// Session whose tracee membership and pattern selected this event.
     pub session_id: u64,
     /// Exact provider generation observed with this route.
@@ -2159,38 +2170,77 @@ impl SessionMap {
         };
         let mut routes = Vec::new();
         for (session_id, registry) in &self.0 {
-            let (flags, destination) = match registry.selected_tracees.get(tracee) {
-                Some((flags, association, _)) if flags & crate::flags::TRACE_CALLS != 0 => {
-                    let Some(destination) = association.destination() else {
-                        continue;
-                    };
-                    (*flags, destination)
+            let ordinary = || {
+                let (flags, destination) = match registry.selected_tracees.get(tracee) {
+                    Some((flags, association, _)) if flags & crate::flags::TRACE_CALLS != 0 => {
+                        let Some(destination) = association.destination() else {
+                            return None;
+                        };
+                        (*flags, destination)
+                    }
+                    Some(_) => return None,
+                    None => return None,
+                };
+                if matches!(&destination, SelectedTraceDestination::Process(tracer) if tracer == tracee)
+                {
+                    return None;
                 }
-                Some(_) => continue,
-                None => continue,
+                let Some((value, local)) = selected_covering_call_pattern(registry, &key) else {
+                    return None;
+                };
+                let pattern = match value {
+                    MatchSpecValue::Enable => SelectedCallTracePattern::Enable,
+                    MatchSpecValue::MatchSpec(program) => {
+                        SelectedCallTracePattern::Program(program.clone())
+                    }
+                    MatchSpecValue::Disable => return None,
+                };
+                Some(SelectedCallTraceRoute {
+                    purpose: SelectedCallTraceRoutePurpose::Ordinary,
+                    session_id: *session_id,
+                    generation: 0,
+                    destination,
+                    flags,
+                    pattern,
+                    local,
+                })
             };
-            if matches!(&destination, SelectedTraceDestination::Process(tracer) if tracer == tracee)
-            {
-                continue;
+            if let Some(route) = ordinary() {
+                routes.push(route);
             }
-            let Some((value, local)) = selected_covering_call_pattern(registry, &key) else {
-                continue;
-            };
-            let pattern = match value {
-                MatchSpecValue::Enable => SelectedCallTracePattern::Enable,
-                MatchSpecValue::MatchSpec(program) => {
-                    SelectedCallTracePattern::Program(program.clone())
+            if let Some(meta) = registry.meta_patterns.get(&key) {
+                let destination = match &meta.tracer {
+                    MetaTracer::Default => None,
+                    MetaTracer::Process(pid) => {
+                        Some(SelectedTraceDestination::Process(pid.clone()))
+                    }
+                    MetaTracer::Port(port) => Some(SelectedTraceDestination::Port(port.clone())),
+                    MetaTracer::Module { module, state } => {
+                        Some(SelectedTraceDestination::Module {
+                            module: module.clone(),
+                            state: state.clone(),
+                        })
+                    }
+                };
+                let pattern = match &meta.match_spec {
+                    MatchSpecValue::Enable => Some(SelectedCallTracePattern::Enable),
+                    MatchSpecValue::Disable => None,
+                    MatchSpecValue::MatchSpec(program) => {
+                        Some(SelectedCallTracePattern::Program(program.clone()))
+                    }
+                };
+                if let (Some(destination), Some(pattern)) = (destination, pattern) {
+                    routes.push(SelectedCallTraceRoute {
+                        purpose: SelectedCallTraceRoutePurpose::Meta,
+                        session_id: *session_id,
+                        generation: 0,
+                        destination,
+                        flags: crate::flags::TRACE_CALLS | crate::flags::TRACE_TS_NOW,
+                        pattern,
+                        local: true,
+                    });
                 }
-                MatchSpecValue::Disable => continue,
-            };
-            routes.push(SelectedCallTraceRoute {
-                session_id: *session_id,
-                generation: 0,
-                destination,
-                flags,
-                pattern,
-                local,
-            });
+            }
         }
         // OTP walks the implicit default session first, then the custom
         // session list whose head is the newest created session.
@@ -2198,6 +2248,7 @@ impl SessionMap {
             (
                 route.session_id != SESSION_DEFAULT,
                 std::cmp::Reverse(route.session_id),
+                route.purpose == SelectedCallTraceRoutePurpose::Meta,
             )
         });
         routes

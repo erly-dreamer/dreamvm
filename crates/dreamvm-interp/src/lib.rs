@@ -3353,6 +3353,7 @@ struct SelectedCompletedCallTraceEntry {
 /// One session's immutable call snapshot and terminal actions.
 #[derive(Debug)]
 struct SelectedReturnTraceRoute {
+    purpose: dreamvm_trace::registry::SelectedCallTraceRoutePurpose,
     session_id: u64,
     mark: Option<dreamvm_bif_erlang::trace::SelectedExceptionFromTraceMark>,
     exception: bool,
@@ -51790,12 +51791,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .mark
                 .as_ref()
                 .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
-            let silent = dreamvm_bif_erlang::trace::selected_session_process_flags(
-                vm,
-                route.session_id,
-                &holder.tracee,
-            )
-            .is_some_and(|flags| flags & dreamvm_trace::flags::TRACE_SILENT != 0);
+            let silent = route.purpose
+                == dreamvm_trace::registry::SelectedCallTraceRoutePurpose::Ordinary
+                && dreamvm_bif_erlang::trace::selected_session_process_flags(
+                    vm,
+                    route.session_id,
+                    &holder.tracee,
+                )
+                .is_some_and(|flags| flags & dreamvm_trace::flags::TRACE_SILENT != 0);
             let event = if silent {
                 None
             } else if *return_to_phase {
@@ -52750,9 +52753,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
             }
         } else {
-            if self.process.trace_flags & dreamvm_trace::flags::TRACE_CALLS == 0 {
-                return Ok(None);
-            }
             let Some(ctx) = self.proc_ctx.as_deref() else {
                 return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
             };
@@ -52923,18 +52923,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // OTP re-reads this session's flags after the match body. A removed
             // reference has no flags; silent suppresses terminal marks as well
             // as the triggering call (erl_trace.c, erts_call_trace).
-            let flags = self
-                .proc_ctx
-                .as_deref()
-                .and_then(|ctx| ctx.vm_registries)
-                .and_then(|vm| {
-                    dreamvm_bif_erlang::trace::selected_session_process_flags(
-                        vm,
-                        route.session_id,
-                        &self.process.pid,
-                    )
-                })
-                .unwrap_or(0);
+            let flags = match route.purpose {
+                dreamvm_trace::registry::SelectedCallTraceRoutePurpose::Meta => route.flags,
+                dreamvm_trace::registry::SelectedCallTraceRoutePurpose::Ordinary => self
+                    .proc_ctx
+                    .as_deref()
+                    .and_then(|ctx| ctx.vm_registries)
+                    .and_then(|vm| {
+                        dreamvm_bif_erlang::trace::selected_session_process_flags(
+                            vm,
+                            route.session_id,
+                            &self.process.pid,
+                        )
+                    })
+                    .unwrap_or(0),
+            };
             let silent = flags & dreamvm_trace::flags::TRACE_SILENT != 0;
             let timestamp =
                 dreamvm_trace::message::snapshot_timestamp(dreamvm_trace::flags::ts_type(flags));
@@ -52955,6 +52958,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .expect("entry admission reserves terminal route storage");
                 debug_assert!(terminal.routes.len() < terminal.routes.capacity());
                 terminal.routes.push(SelectedReturnTraceRoute {
+                    purpose: route.purpose,
                     session_id: route.session_id,
                     mark: Some(
                         dreamvm_bif_erlang::trace::SelectedExceptionFromTraceMark::new(

@@ -107,6 +107,7 @@ fn generation_conflict_returns_exact_program_before_atomic_retry() {
     assert!(matches!(
         before_retry.as_slice(),
         [SelectedCallTraceRoute {
+            purpose: dreamvm_trace::registry::SelectedCallTraceRoutePurpose::Ordinary,
             generation,
             session_id: SESSION_DEFAULT,
             destination: SelectedTraceDestination::Process(route_tracer),
