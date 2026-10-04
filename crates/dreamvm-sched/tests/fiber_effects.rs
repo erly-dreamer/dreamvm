@@ -1774,7 +1774,7 @@ fn fiber_remote_registered_send_uses_the_distribution_queue() {
 
 #[test]
 fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
-    let (mut sched, sibling_mod) = build_fiber_sched();
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
     let _distributed = DistributedVmGuard::install(&sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let service = erly_symbols::Atom::known("worker");
@@ -1833,7 +1833,7 @@ fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
 
 #[test]
 fn fiber_remote_registered_call_timeout_cancels_both_unflushed_halves() {
-    let (mut sched, sibling_mod) = build_fiber_sched();
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
     let _distributed = DistributedVmGuard::install(&sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let destination = (
@@ -1866,7 +1866,7 @@ fn fiber_remote_registered_call_timeout_cancels_both_unflushed_halves() {
 
 #[test]
 fn fiber_remote_registered_call_timeout_after_flush_keeps_name_demonitor() {
-    let (mut sched, sibling_mod) = build_fiber_sched();
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
     let _distributed = DistributedVmGuard::install(&sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let service = erly_symbols::Atom::known("worker");
@@ -1929,7 +1929,7 @@ fn fiber_remote_registered_call_timeout_after_flush_keeps_name_demonitor() {
 
 #[test]
 fn fiber_remote_registered_call_matches_name_target_down() {
-    let (mut sched, sibling_mod) = build_fiber_sched();
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
     let _distributed = DistributedVmGuard::install(&sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let service = erly_symbols::Atom::known("worker");
@@ -2035,7 +2035,8 @@ fn fiber_remote_call_uses_distribution_monitor_and_send_queues() {
 
 #[test]
 fn fiber_remote_call_timeout_cancels_unflushed_monitor_and_request() {
-    let (mut sched, sibling_mod) = build_fiber_sched();
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
+    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let remote = DreamPid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::known("peer@host"),
@@ -2075,7 +2076,8 @@ fn fiber_remote_call_timeout_cancels_unflushed_monitor_and_request() {
 
 #[test]
 fn fiber_remote_call_timeout_after_flush_queues_demonitor_and_clears_monitor() {
-    let (mut sched, sibling_mod) = build_fiber_sched();
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
+    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let remote = DreamPid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::known("peer@host"),
@@ -2144,7 +2146,8 @@ fn fiber_remote_call_timeout_after_flush_queues_demonitor_and_clears_monitor() {
 
 #[test]
 fn fiber_remote_call_noconnection_down_clears_without_redundant_demonitor() {
-    let (mut sched, sibling_mod) = build_fiber_sched();
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
+    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let remote = DreamPid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::known("peer@host"),
@@ -2191,7 +2194,8 @@ fn fiber_remote_call_noconnection_down_clears_without_redundant_demonitor() {
 
 #[test]
 fn fiber_remote_call_surfaces_remote_exit_reason() {
-    let (mut sched, sibling_mod) = build_fiber_sched();
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
+    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let remote = DreamPid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::known("peer@host"),
@@ -2241,7 +2245,8 @@ fn fiber_remote_call_surfaces_remote_exit_reason() {
 
 #[test]
 fn dropping_parked_remote_call_removes_unflushed_distribution_work() {
-    let (mut sched, sibling_mod) = build_fiber_sched();
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
+    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let remote = DreamPid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::known("peer@host"),
@@ -2274,7 +2279,8 @@ fn dropping_parked_remote_call_removes_unflushed_distribution_work() {
 
 #[test]
 fn dropping_parked_remote_call_after_flush_queues_demonitor() {
-    let (mut sched, sibling_mod) = build_fiber_sched();
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
+    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let remote = DreamPid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::known("peer@host"),
@@ -2354,7 +2360,8 @@ fn dropping_parked_multi_call_removes_every_local_monitor() {
 
 #[test]
 fn dropping_parked_remote_multi_call_cancels_unflushed_requests() {
-    let (mut sched, sibling_mod) = build_fiber_sched();
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
+    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let first = DreamPid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::known("peer@host"),
@@ -2712,7 +2719,8 @@ fn fiber_multi_call_empty_input_completes_immediately() {
 
 #[test]
 fn fiber_remote_multi_call_preserves_noconnection_as_server_down() {
-    let (mut sched, sibling_mod) = build_fiber_sched();
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
+    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let remote = DreamPid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::known("peer@host"),
