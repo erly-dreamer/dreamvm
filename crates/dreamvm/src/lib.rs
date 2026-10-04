@@ -138,6 +138,7 @@ fn build_bif_table_with_capabilities_and_cost_overlay(
         dreamvm_bif_jiffy::selected_stateless_bif_link_anchor(),
         dreamvm_bif_lists::selected_stateless_bif_link_anchor(),
         dreamvm_bif_maps::selected_stateless_bif_link_anchor(),
+        dreamvm_bif_password::selected_stateless_bif_link_anchor(),
         dreamvm_bif_zstd::selected_stateless_bif_link_anchor(),
         dreamvm_logging::selected_stateless_bif_link_anchor(),
         dreamvm_persistent_term::BIF_REGISTRY.len(),

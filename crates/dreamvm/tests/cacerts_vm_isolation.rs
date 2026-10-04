@@ -13,6 +13,12 @@ use std::{fs, io::Write};
 
 fn boot() -> SchedulerRuntime {
     let mut vm = Vm::new();
+    // Captured-function spawn and library calls execute their genuine OTP wrappers.
+    let otp =
+        dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP must be installed");
+    vm.configure_code_path(dreamvm::CodePath::from_dirs(
+        otp.ebin_dirs().expect("pinned OTP code path"),
+    ));
     vm.load_bytes(fixture_bytes("cacerts_vm_isolation_probe"))
         .expect("load CA-cache probe");
     SchedulerRuntime::spawn(

@@ -103,6 +103,12 @@ fn drive_to_exit(
 #[test]
 fn tcp_client_active_probe() {
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    // The probe's captured-function spawn uses the real erlang:spawn/1 wrapper.
+    let otp =
+        dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP must be installed");
+    for ebin in otp.ebin_dirs().expect("pinned OTP code path") {
+        sched.code_path_mut().add_pathz(ebin);
+    }
 
     let probe_bytes = dreamvm_test_fixtures::fixture_bytes("tcp_client_active_probe");
     preload_bytes(&mut sched, "tcp_client_active_probe", probe_bytes);

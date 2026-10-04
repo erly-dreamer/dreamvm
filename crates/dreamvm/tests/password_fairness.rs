@@ -15,6 +15,12 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn boot() -> SchedulerRuntime {
     let mut vm = Vm::new();
+    // Captured-function spawn and library calls execute their genuine OTP wrappers.
+    let otp =
+        dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP must be installed");
+    vm.configure_code_path(dreamvm::CodePath::from_dirs(
+        otp.ebin_dirs().expect("pinned OTP code path"),
+    ));
     vm.load_bytes(fixture_bytes("password_bcrypt_stub"))
         .expect("load bcrypt NIF wrapper stub");
     vm.load_bytes(fixture_bytes("password_argon2_stub"))
