@@ -1955,7 +1955,7 @@ fn system_flag_fullsweep_after_round_trips_and_system_info_reflects_it() {
 }
 
 /// `erlang:system_flag(min_heap_size, N)` returns the previous value and
-/// `system_info(min_heap_size)` reflects the new value.
+/// `system_info(min_heap_size)` reflects the rounded heap size.
 ///
 /// OTP source: `bif.c::system_flag_2` `am_min_heap_size` arm.
 #[test]
@@ -1994,8 +1994,9 @@ fn system_flag_min_heap_size_round_trips_and_system_info_reflects_it() {
         panic!("new min_heap_size must be int, got {:?}", elems[1]);
     };
     assert_eq!(
-        new_mhs, 512,
-        "system_info(min_heap_size) must reflect 512, got {new_mhs}"
+        // OTP 29.0.5 rounds 512 through erts_next_heap_size to 610.
+        new_mhs, 610,
+        "system_info(min_heap_size) must reflect OTP's rounded size, got {new_mhs}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
