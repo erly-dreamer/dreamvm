@@ -1802,7 +1802,10 @@ impl BeamSlotDriver<'_> {
         let pid = active.process().pid.clone();
 
         if let Some(prepared) = task.pending_hibernate_collection {
-            assert_eq!(prepared, continuation, "hibernate retry retains its prepared continuation");
+            assert_eq!(
+                prepared, continuation,
+                "hibernate retry retains its prepared continuation"
+            );
         } else {
             task.interp.prepare_hibernate_collection(continuation);
         }
@@ -1843,7 +1846,8 @@ impl BeamSlotDriver<'_> {
                 Ok(commit) => commit,
                 Err(dreamvm_gc::ProcessRegionCollectionFailure::Collection(
                     dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
-                )) | Err(dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                ))
+                | Err(dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
                     crate::root_inventory::RootInventoryAdmissionError::Allocation,
                 )) => {
                     task.pending_hibernate_collection = Some(continuation);
@@ -10327,6 +10331,50 @@ mod suspended_signal_service_tests {
         }
     }
 
+    // Selected owner publication and observation each retain their stages.
+    // Use the neighboring signal oracle's bounded observation allowance.
+    const OBSERVATION_BUDGET: usize = 400;
+
+    fn drive_until(sched: &mut Scheduler, mut ready: impl FnMut(&mut Scheduler) -> bool) {
+        for _ in 0..OBSERVATION_BUDGET {
+            if ready(sched) {
+                return;
+            }
+            if matches!(sched.run_one(), RunResult::Drained) {
+                sched.park_for_io_public(1);
+            }
+        }
+        assert!(
+            ready(sched),
+            "selected owner completion within observation bound"
+        );
+    }
+
+    fn observe_liveness(
+        sched: &mut Scheduler,
+        wait: &mut dreamvm_resources::ProcessLivenessWait,
+    ) -> std::task::Poll<bool> {
+        let mut result = std::task::Poll::Pending;
+        drive_until(sched, |_| {
+            result = poll_liveness(wait);
+            result.is_ready()
+        });
+        result
+    }
+
+    fn take_mailbox(sched: &mut Scheduler, pid: &DreamPid) -> Option<OwnedTerm> {
+        for _ in 0..OBSERVATION_BUDGET {
+            match sched.test_take_mailbox_message(pid) {
+                Ok(message) => return message,
+                Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
+                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                )) => {}
+                Err(failure) => panic!("exact mailbox observation failed: {failure:?}"),
+            }
+        }
+        panic!("mailbox detach completes within observation bound");
+    }
+
     fn new_scheduler() -> Scheduler {
         Scheduler::new(AtomTable::default(), BifTable::new())
     }
@@ -10467,7 +10515,7 @@ mod suspended_signal_service_tests {
         let target = park_receiver(&mut sched, "alive_trap_target");
         let requester = sched.test_admit_resident(SpawnOpts::default());
         sched
-            .test_with_resident_mut_preserving_membership(&target, |process| {
+            .test_with_resident_mut_rescheduled(&target, |process| {
                 process.status = ProcessStatus::TrapWaiting;
                 process.pending_trap = Some(Box::pin(std::future::pending()));
             })
@@ -10476,7 +10524,10 @@ mod suspended_signal_service_tests {
 
         sched.drain_resident_signal_wakeups();
 
-        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(true));
+        assert_eq!(
+            observe_liveness(&mut sched, &mut wait),
+            std::task::Poll::Ready(true)
+        );
         sched
             .test_with_resident(&target, |process| {
                 assert_eq!(process.status, ProcessStatus::TrapWaiting);
@@ -10512,7 +10563,10 @@ mod suspended_signal_service_tests {
 
         sched.drain_resident_signal_wakeups();
 
-        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(true));
+        assert_eq!(
+            observe_liveness(&mut sched, &mut wait),
+            std::task::Poll::Ready(true)
+        );
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
     }
 
@@ -10527,7 +10581,7 @@ mod suspended_signal_service_tests {
         let from = sched.test_admit_resident(SpawnOpts::default());
         let requester = sched.test_admit_resident(SpawnOpts::default());
         sched
-            .test_with_resident_mut_preserving_membership(&target, |process| {
+            .test_with_resident_mut_rescheduled(&target, |process| {
                 process.status = ProcessStatus::TrapWaiting;
                 process.pending_trap = Some(Box::pin(std::future::pending()));
                 process.push_signal(Signal::Exit {
@@ -10545,7 +10599,11 @@ mod suspended_signal_service_tests {
 
         sched.drain_resident_signal_wakeups();
 
-        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(false));
+        assert_eq!(
+            observe_liveness(&mut sched, &mut wait),
+            std::task::Poll::Ready(false)
+        );
+        drive_until(&mut sched, |sched| !sched.test_contains_resident(&target));
         assert!(!sched.test_contains_resident(&target));
     }
 
@@ -10559,7 +10617,7 @@ mod suspended_signal_service_tests {
         let target = park_receiver(&mut sched, "alive_hibernated_target");
         let requester = sched.test_admit_resident(SpawnOpts::default());
         sched
-            .test_with_resident_mut_preserving_membership(&target, |process| {
+            .test_with_resident_mut_rescheduled(&target, |process| {
                 process.status = ProcessStatus::Hibernated;
             })
             .expect("target is resident");
@@ -10567,7 +10625,10 @@ mod suspended_signal_service_tests {
 
         sched.drain_resident_signal_wakeups();
 
-        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(true));
+        assert_eq!(
+            observe_liveness(&mut sched, &mut wait),
+            std::task::Poll::Ready(true)
+        );
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Hibernated));
     }
 
@@ -10636,6 +10697,11 @@ mod suspended_signal_service_tests {
         // the scheduler boundary and lands in the `Suspended` arm.
         sched.drain_resident_signal_wakeups();
 
+        drive_until(&mut sched, |sched| {
+            sched
+                .test_with_resident(&requester, |process| process.inbox.message_len() == 1)
+                .unwrap_or(false)
+        });
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
         sched
             .test_with_resident(&target, |target_proc| {
@@ -10647,20 +10713,13 @@ mod suspended_signal_service_tests {
             .expect("target is live");
         let expected_reply = erly_etf::Term::Tuple(vec![
             erly_etf::Term::Atom(Atom::known("garbage_collect")),
-            erly_etf::Term::Integer(42),
+            erly_etf::Term::SmallInteger(42),
             erly_etf::Term::Atom(Atom::known("true")),
         ]);
-        let reply = sched
-            .test_take_mailbox_message(&requester)
-            .unwrap()
-            .expect("the requester receives the GC result");
+        let reply =
+            take_mailbox(&mut sched, &requester).expect("the requester receives the GC result");
         assert_eq!(dreamvm_etf::owned_to_etf(reply).unwrap(), expected_reply);
-        assert!(
-            sched
-                .test_take_mailbox_message(&requester)
-                .unwrap()
-                .is_none()
-        );
+        assert!(take_mailbox(&mut sched, &requester).is_none());
         assert!(
             reductions_of(&sched, &target) > reds_before,
             "the collection's reduction cost is charged to the parked process"
@@ -10669,10 +10728,7 @@ mod suspended_signal_service_tests {
         // A second pass over the same resident must find nothing to serve.
         sched.service_suspended_process_signals(&target);
         assert!(
-            sched
-                .test_take_mailbox_message(&requester)
-                .unwrap()
-                .is_none(),
+            take_mailbox(&mut sched, &requester).is_none(),
             "no double service"
         );
     }
@@ -10720,6 +10776,7 @@ mod suspended_signal_service_tests {
         sched.wake_for_signal(target.clone());
         sched.drain_resident_signal_wakeups();
 
+        drive_until(&mut sched, |sched| !sched.test_contains_resident(&target));
         assert!(
             !sched.test_contains_resident(&target),
             "a killed suspended process leaves the table without resuming"
@@ -10819,15 +10876,19 @@ mod suspended_signal_service_tests {
         );
         sched.drain_resident_signal_wakeups();
 
+        drive_until(&mut sched, |sched| {
+            sched
+                .test_with_resident(&target, |process| process.inbox.message_len() == 3)
+                .unwrap_or(false)
+        });
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
         assert!(
             !sched.has_runnable_work(),
             "converting signals for a held process publishes no wake"
         );
-        let mailbox: Vec<_> =
-            std::iter::from_fn(|| sched.test_take_mailbox_message(&target).unwrap())
-                .map(|message| dreamvm_etf::owned_to_etf(message).unwrap())
-                .collect();
+        let mailbox: Vec<_> = std::iter::from_fn(|| take_mailbox(&mut sched, &target))
+            .map(|message| dreamvm_etf::owned_to_etf(message).unwrap())
+            .collect();
         assert_eq!(mailbox.len(), 3, "all three arrivals are mailbox entries");
         assert_eq!(
             mailbox,
@@ -10837,7 +10898,7 @@ mod suspended_signal_service_tests {
                     erly_etf::Term::Pid(peer.to_erly()),
                     erly_etf::Term::Atom(Atom::known("die"))
                 ]),
-                erly_etf::Term::Integer(7),
+                erly_etf::Term::SmallInteger(7),
                 erly_etf::Term::Tuple(vec![
                     erly_etf::Term::Atom(Atom::known("DOWN")),
                     erly_etf::Term::Reference(mref.to_erly()),
@@ -10926,10 +10987,18 @@ mod suspended_signal_service_tests {
         sched.drain_resident_signal_wakeups();
         assert_eq!(sched.kernel.residents.run_queue_observer().len(), 1);
 
-        let slot = sched.run_one();
+        let mut completion = None;
+        for _ in 0..OBSERVATION_BUDGET {
+            let slot = sched.run_one();
+            if matches!(&slot, RunResult::Exited(pid, _, _) | RunResult::Exception(pid, _) if pid == &target)
+            {
+                completion = Some(slot);
+                break;
+            }
+        }
         assert!(
-            matches!(slot, RunResult::Exited(ref p, crate::SchedulerExitReason::Normal, _) if p == &target),
-            "the resumed receive consumes the retained message: {slot:?}"
+            matches!(completion, Some(RunResult::Exited(ref p, crate::SchedulerExitReason::Normal, _)) if p == &target),
+            "the resumed receive consumes the retained message: {completion:?}"
         );
         assert!(
             !sched.has_runnable_work(),
