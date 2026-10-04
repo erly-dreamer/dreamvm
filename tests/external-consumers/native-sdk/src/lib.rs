@@ -1566,7 +1566,8 @@ mod tests {
         let result = vm
             .call("native_sdk_lexical_probe", "run", &[])
             .expect("real BEAM calls lexical providers");
-        let observed: EtfTerm = vm.decode(&result).expect("decode exact probe result");
+        let observed: sdk::process::raw::EtfTerm =
+            vm.decode(&result).expect("decode exact probe result");
         assert_eq!(
             result.as_portable_atom().map(Atom::as_str),
             Some("true"),
