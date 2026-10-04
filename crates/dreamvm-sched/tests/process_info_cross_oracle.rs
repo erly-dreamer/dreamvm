@@ -1,44 +1,10 @@
 //! Cross-process `process_info/2` snapshot differential oracle (ADR 0016 and
 //! `docs/design/observability/observability-o4-introspection.md`).
 //!
-//! # What this covers
-//!
-//! The owner-routed introspection protocol end-to-end through the real
-//! interpreter + scheduler: process A calls `process_info(B, current_stacktrace)`
-//! on a *live, non-self* process B. The value lives in B's layer-7 `ProcessImpl`
-//! (`call_stack` / `ip`), reachable only from B's own dispatch context, so the
-//! request is parked onto B (`pending_introspect`), A traps, B serves the
-//! snapshot at its next slot via the SAME `process_info_self_exec_state` builder
-//! the self-case uses, and A resumes with the reply.
-//!
-//! This exercises the requester-side trap and resume,
-//! parked-request deferral, the yield-safe serve point, and the N=1 inbox-hop
-//! elision (A and B share one scheduler; the request is parked directly onto B).
-//!
-//! # Differential discipline (ADR 0008)
-//!
-//! The fixture `process_info_cross_stacktrace.beam` is compiled against the
-//! `mise.toml`-pinned OTP 29.0.5. OTP 29.0.5, run live, returns for B parked in
-//! the innermost receive of the fixture's non-tail call chain:
-//!
-//! ```text
-//! {current_stacktrace,
-//!  [{process_info_cross_stacktrace, innermost,   1, [{file, _}, {line, _}]},
-//!   {process_info_cross_stacktrace, deeper,      1, [{file, _}, {line, _}]},
-//!   {process_info_cross_stacktrace, worker_loop, 1, [{file, _}, {line, _}]}]}
-//! ```
-//!
-//! The oracle pins the stable structure while allowing volatile and
-//! layout-dependent fields to differ:
-//!
-//! - the `current_stacktrace` wrapper tuple,
-//! - the exact MFA chain `[innermost/1, deeper/1, worker_loop/1]`;
-//! - B's pid pinned by position (the fixture returns `{ok, B, Stacktrace}`; B is
-//!   asserted to be a live pid that differs from A, not by exact value),
-//! - the per-frame location slot is a list (DREAM emits `[]`, OTP emits
-//!   `[{file,_},{line,_}]`; line/file are layout-dependent and DREAM has no
-//!   source-location metadata; the oracle pins the MFA rather than the location
-//!   contents).
+//! Real committed fixtures exercise owner-routed snapshots of a distinct live
+//! process and a taskless resident. The assertions retain the pinned OTP MFA,
+//! status, dictionary, error and list-form contracts. Source location lists and
+//! layout-dependent sizes are checked structurally.
 
 use std::sync::Arc;
 
@@ -47,20 +13,55 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{OwnedTermVisitEvent, OwnedTermVisitor, Pid};
+use erly_etf::Term;
+
+#[derive(Default)]
+struct SnapshotPids(Vec<Pid>);
+impl OwnedTermVisitor for SnapshotPids {
+    type Error = std::convert::Infallible;
+    fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
+        if let OwnedTermVisitEvent::Pid(pid) = event {
+            self.0.push(pid);
+        }
+        Ok(())
+    }
+}
 
 /// Load a fixture, spawn `Module:run/0`, drive to completion, return the exit
 /// value. Mirrors `process_model_flags::run_fixture` (the established
 /// real-`.beam` scheduler-driven harness).
 fn run_fixture(fixture_name: &str) -> Term {
+    let fixture_name = fixture_name.to_owned();
+    std::thread::Builder::new()
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(move || run_fixture_on_beam_stack(&fixture_name))
+        .expect("spawn BEAM oracle")
+        .join()
+        .unwrap_or_else(|incident| std::panic::resume_unwind(incident))
+}
+
+fn run_fixture_on_beam_stack(fixture_name: &str) -> Term {
     let bytes = dreamvm_test_fixtures::fixture_bytes(fixture_name);
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
 
     let atom_table = AtomTable::default();
-    let bif_table = BifTable::new();
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+    let mut bif_table = BifTable::new();
+    bif_table.extend_process_bif_resolver();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
 
     let mut sched = Scheduler::new(atom_table, bif_table);
+    for name in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse pinned snapshot dependency");
+        let module = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower pinned snapshot dependency");
+        sched
+            .activate_portable_module(Arc::new(module))
+            .expect("activate pinned snapshot dependency");
+    }
     let arc_mod = sched
         .activate_portable_module(Arc::new(module))
         .expect("activate exact fixture owner");
@@ -78,10 +79,38 @@ fn run_fixture(fixture_name: &str) -> Term {
     let mut consecutive_drains = 0;
     for _ in 0..5_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if pid == entry_pid => return value,
-            RunResult::Exception(pid, err) if pid == entry_pid => {
-                panic!("fixture {fixture_name}: entry pid raised: {err:?}")
+            RunResult::Exited(pid, reason, value) if pid == entry_pid => {
+                assert!(matches!(reason, dreamvm_sched::SchedulerExitReason::Normal));
+                let mut pids = SnapshotPids::default();
+                value
+                    .clone()
+                    .visit_consuming(&mut pids)
+                    .unwrap_or_else(|_| panic!("visit snapshot PID identities"));
+                if let Some(target) = pids.0.first() {
+                    assert_ne!(
+                        *target, entry_pid,
+                        "cross-process snapshot targets a distinct PID"
+                    );
+                }
+                for pid in pids.0 {
+                    assert!(
+                        pid.local_parts(sched.vm_identity_domain()).is_some(),
+                        "snapshot PID must belong to the current VM"
+                    );
+                }
+                return dreamvm_etf::owned_to_etf(value).expect("project exact snapshot result");
             }
+            RunResult::Exception(pid, err) if pid == entry_pid => match err {
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                    let (class, _, reason, stack) = exception.into_parts();
+                    panic!(
+                        "fixture {fixture_name}: {class:?}, reason={:?}, stack={:?}",
+                        dreamvm_etf::owned_to_etf(reason),
+                        dreamvm_etf::owned_to_etf(stack)
+                    );
+                }
+                other => panic!("fixture {fixture_name}: entry pid raised: {other:?}"),
+            },
             RunResult::Drained => {
                 consecutive_drains += 1;
                 if consecutive_drains >= 50 {
@@ -97,14 +126,14 @@ fn run_fixture(fixture_name: &str) -> Term {
 }
 
 /// Decompose an Erlang proper list term into its elements. Panics on improper
-/// lists -- the oracle expects well-formed stacktrace lists.
+/// lists; the oracle expects well-formed stacktrace lists.
 fn list_elems(mut term: &Term) -> Vec<Term> {
     let mut out = Vec::new();
     loop {
-        match term.view() {
-            ReprView::Nil => return out,
-            ReprView::Cons(head, tail) => {
-                out.push(head.clone());
+        match &term {
+            Term::Nil => return out,
+            Term::List { elements, tail } => {
+                out.extend(elements.iter().cloned());
                 term = tail;
             }
             other => panic!("expected proper list, found {other:?}"),
@@ -112,23 +141,39 @@ fn list_elems(mut term: &Term) -> Vec<Term> {
     }
 }
 
+fn integer(term: &Term, what: &str) -> i64 {
+    match term {
+        Term::SmallInteger(n) => i64::from(*n),
+        Term::Integer(n) => i64::from(*n),
+        Term::BigInt(n) => {
+            let mut bytes = [0; 8];
+            assert!(n.digits.len() <= bytes.len(), "{what} must fit i64");
+            bytes[..n.digits.len()].copy_from_slice(&n.digits);
+            let magnitude = i128::from(u64::from_le_bytes(bytes));
+            let value = match n.sign {
+                erly_etf::Sign::Positive => magnitude,
+                erly_etf::Sign::Negative => -magnitude,
+            };
+            i64::try_from(value).expect("integer fits i64")
+        }
+        other => panic!("{what} must be an integer, got {other:?}"),
+    }
+}
+
 /// Pull `{M, F, A, Loc}` out of a stacktrace frame, returning the names + arity
 /// + the raw location term. Panics if the frame is not the 4-tuple OTP shape.
 fn frame_mfa(frame: &Term) -> (String, String, i64, Term) {
-    match frame.view() {
-        ReprView::Tuple(elems) if elems.len() == 4 => {
-            let m = match elems[0].view() {
-                ReprView::Atom(a) => a.atom().as_str().to_owned(),
+    match &frame {
+        Term::Tuple(elems) if elems.len() == 4 => {
+            let m = match &elems[0] {
+                Term::Atom(a) => a.as_str().to_owned(),
                 other => panic!("frame module must be an atom, got {other:?}"),
             };
-            let f = match elems[1].view() {
-                ReprView::Atom(a) => a.atom().as_str().to_owned(),
+            let f = match &elems[1] {
+                Term::Atom(a) => a.as_str().to_owned(),
                 other => panic!("frame function must be an atom, got {other:?}"),
             };
-            let a = match elems[2].view() {
-                ReprView::Int(n) => n,
-                other => panic!("frame arity must be an integer, got {other:?}"),
-            };
+            let a = integer(&elems[2], "arity");
             (m, f, a, elems[3].clone())
         }
         other => panic!("stacktrace frame must be a 4-tuple {{M,F,A,Loc}}, got {other:?}"),
@@ -141,31 +186,31 @@ fn process_info_cross_current_stacktrace_matches_otp() {
     // `process_info(B, current_stacktrace)` served through owner routing.
     let result = run_fixture("process_info_cross_stacktrace");
 
-    let top = match result.view() {
-        ReprView::Tuple(elems) if elems.len() == 3 => elems,
+    let top = match &result {
+        Term::Tuple(elems) if elems.len() == 3 => elems,
         other => panic!("run/0 must return {{ok, B, Stacktrace}}, got {other:?}"),
     };
 
     // elems[0] = ok
-    match top[0].view() {
-        ReprView::Atom(a) if a.atom().as_str() == "ok" => {}
+    match &top[0] {
+        Term::Atom(a) if a.as_str() == "ok" => {}
         other => panic!("expected leading `ok`, got {other:?}"),
     }
 
     // elems[1] = B's pid, pinned by position: a live pid distinct from A. We do
     // not assert its volatile exact value.
-    let b_pid = match top[1].view() {
-        ReprView::Pid(_) => top[1].clone(),
+    let b_pid = match &top[1] {
+        Term::Pid(_) => top[1].clone(),
         other => panic!("expected B to be a pid, got {other:?}"),
     };
 
     // elems[2] = {current_stacktrace, [Frame | ...]}
-    let st = match top[2].view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => elems,
+    let st = match &top[2] {
+        Term::Tuple(elems) if elems.len() == 2 => elems,
         other => panic!("expected {{current_stacktrace, List}}, got {other:?}"),
     };
-    match st[0].view() {
-        ReprView::Atom(a) if a.atom().as_str() == "current_stacktrace" => {}
+    match &st[0] {
+        Term::Atom(a) if a.as_str() == "current_stacktrace" => {}
         other => panic!("expected `current_stacktrace` key, got {other:?}"),
     }
 
@@ -179,7 +224,7 @@ fn process_info_cross_current_stacktrace_matches_otp() {
             // a list -- DREAM's structural shape is well-formed -- without
             // pinning the layout-dependent contents.
             assert!(
-                matches!(loc.view(), ReprView::Nil | ReprView::Cons(_, _)),
+                matches!(&loc, Term::Nil | Term::List { .. }),
                 "frame location must be a list (DREAM: [], OTP: [{{file,_}},{{line,_}}]); got {:?}",
                 loc
             );
@@ -220,13 +265,13 @@ fn process_info_cross_current_stacktrace_matches_otp() {
 
 /// Construct an atom term from a string (test-local convenience).
 fn mk_atom(s: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
+    Term::Atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
 }
 
 /// The atom name of a `Repr::Atom`, or a panic with context.
 fn atom_str(term: &Term, what: &str) -> String {
-    match term.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_owned(),
+    match &term {
+        Term::Atom(a) => a.as_str().to_owned(),
         other => panic!("{what} must be an atom, got {other:?}"),
     }
 }
@@ -236,7 +281,7 @@ fn atom_str(term: &Term, what: &str) -> String {
 /// fixture/serve bug worth failing loud on).
 fn proplist_get(list: &Term, key: &str) -> Term {
     for entry in list_elems(list) {
-        if let ReprView::Tuple(pair) = entry.view()
+        if let Term::Tuple(pair) = &entry
             && pair.len() == 2
             && atom_str(&pair[0], "proplist key") == key
         {
@@ -248,8 +293,8 @@ fn proplist_get(list: &Term, key: &str) -> Term {
 
 /// Decompose a `{Key, Value}` 2-tuple, returning `(key_string, value)`.
 fn key_value(term: &Term, what: &str) -> (String, Term) {
-    match term.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => (
+    match &term {
+        Term::Tuple(elems) if elems.len() == 2 => (
             atom_str(&elems[0], &format!("{what} key")),
             elems[1].clone(),
         ),
@@ -263,8 +308,8 @@ fn key_value(term: &Term, what: &str) -> (String, Term) {
 fn dict_pairs_sorted(list: &Term) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = list_elems(list)
         .iter()
-        .map(|entry| match entry.view() {
-            ReprView::Tuple(pair) if pair.len() == 2 => {
+        .map(|entry| match &entry {
+            Term::Tuple(pair) if pair.len() == 2 => {
                 (format!("{:?}", pair[0]), format!("{:?}", pair[1]))
             }
             other => panic!("dictionary entry must be a {{K, V}} 2-tuple, got {other:?}"),
@@ -283,14 +328,14 @@ fn process_info_cross_o4b_keys_match_otp() {
     // values captured live from OTP 29.0.5.
     let result = run_fixture("process_info_cross_o4b");
 
-    let top = match result.view() {
-        ReprView::Tuple(elems) if elems.len() == 3 => elems,
+    let top = match &result {
+        Term::Tuple(elems) if elems.len() == 3 => elems,
         other => panic!("run/0 must return {{ok, B, Proplist}}, got {other:?}"),
     };
     assert_eq!(atom_str(&top[0], "leading tag"), "ok");
     // B is a live pid; its volatile value is pinned only by position.
     assert!(
-        matches!(top[1].view(), ReprView::Pid(_)),
+        matches!(&top[1], Term::Pid(_)),
         "expected B to be a pid, got {:?}",
         top[1]
     );
@@ -307,13 +352,13 @@ fn process_info_cross_o4b_keys_match_otp() {
         ),
         (
             format!("{:?}", mk_atom("count")),
-            format!("{:?}", Term::int(7)),
+            format!("{:?}", Term::SmallInteger(7)),
         ),
         (
             format!("{:?}", mk_atom("$process_label")),
             format!(
                 "{:?}",
-                Term::tuple(vec![mk_atom("my_worker"), Term::int(1)])
+                Term::Tuple(vec![mk_atom("my_worker"), Term::SmallInteger(1)])
             ),
         ),
     ];
@@ -326,10 +371,10 @@ fn process_info_cross_o4b_keys_match_otp() {
 
     // {dictionary, colour}: {{dictionary, colour}, blue}.
     let dict_colour = proplist_get(pl, "dict_colour");
-    match dict_colour.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => {
-            match elems[0].view() {
-                ReprView::Tuple(kt) if kt.len() == 2 => {
+    match &dict_colour {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            match &elems[0] {
+                Term::Tuple(kt) if kt.len() == 2 => {
                     assert_eq!(atom_str(&kt[0], "dict-key tag"), "dictionary");
                     assert_eq!(atom_str(&kt[1], "dict lookup key"), "colour");
                 }
@@ -342,8 +387,8 @@ fn process_info_cross_o4b_keys_match_otp() {
 
     // {dictionary, no_such_key}: {{dictionary, no_such_key}, undefined}.
     let dict_absent = proplist_get(pl, "dict_absent");
-    match dict_absent.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => {
+    match &dict_absent {
+        Term::Tuple(elems) if elems.len() == 2 => {
             assert_eq!(
                 atom_str(&elems[1], "absent dict value"),
                 "undefined",
@@ -358,29 +403,24 @@ fn process_info_cross_o4b_keys_match_otp() {
     // count, using the same structural rule as garbage_collection_info.
     let (k, ss_val) = key_value(&proplist_get(pl, "stack_size"), "stack_size reply");
     assert_eq!(k, "stack_size");
-    match ss_val.view() {
-        ReprView::Int(n) => assert!(n >= 0, "stack_size must be non-negative, got {n}"),
-        other => panic!("stack_size value must be an integer, got {other:?}"),
-    }
+    let n = integer(&ss_val, "stack_size");
+    assert!(n >= 0, "stack_size must be non-negative, got {n}");
 
     // catchlevel: {catchlevel, 1}. B is parked inside one `try` -> exactly one
     // catch frame. This is a SEMANTIC count (active catch/try frames), identical
     // in DREAM and OTP -- pinned exactly.
     let (k, cl_val) = key_value(&proplist_get(pl, "catchlevel"), "catchlevel reply");
     assert_eq!(k, "catchlevel");
-    match cl_val.view() {
-        ReprView::Int(n) => assert_eq!(n, 1, "B has one live `try` -> catchlevel 1 (OTP 29.0.5)"),
-        other => panic!("catchlevel value must be an integer, got {other:?}"),
-    }
+    assert_eq!(integer(&cl_val, "catchlevel"), 1, "B has one live try");
 
     // label: {label, {my_worker, 1}} -- the '$process_label' pdict entry.
     let (k, label_val) = key_value(&proplist_get(pl, "label"), "label reply");
     assert_eq!(k, "label");
-    match label_val.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => {
+    match &label_val {
+        Term::Tuple(elems) if elems.len() == 2 => {
             assert_eq!(atom_str(&elems[0], "label tag"), "my_worker");
             assert!(
-                matches!(elems[1].view(), ReprView::Int(1)),
+                integer(&elems[1], "label value") == 1,
                 "label tuple must be {{my_worker, 1}}, got {:?}",
                 elems[1]
             );
@@ -393,8 +433,8 @@ fn process_info_cross_o4b_keys_match_otp() {
     // than allocator-dependent bytes.
     let (k, bt_val) = key_value(&proplist_get(pl, "backtrace"), "backtrace reply");
     assert_eq!(k, "backtrace");
-    let bt_bytes: Vec<u8> = match bt_val.view() {
-        ReprView::Binary(b) => b.to_vec(),
+    let bt_bytes: Vec<u8> = match &bt_val {
+        Term::Binary(b) => b.to_vec(),
         other => panic!("backtrace value must be a binary, got {other:?}"),
     };
     assert!(!bt_bytes.is_empty(), "backtrace binary must be non-empty");
@@ -420,8 +460,8 @@ fn process_info_cross_o4b_keys_match_otp() {
     // self_dict: {{dictionary, run_marker}, found} -- A's own live pdict via the
     // self-intercept's {dictionary, Key} path.
     let self_dict = proplist_get(pl, "self_dict");
-    match self_dict.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => {
+    match &self_dict {
+        Term::Tuple(elems) if elems.len() == 2 => {
             assert_eq!(
                 atom_str(&elems[1], "self dict value"),
                 "found",
@@ -438,14 +478,11 @@ fn process_info_cross_o4b_keys_match_otp() {
 
 /// Pull `{M, F, A}` out of a 3-tuple MFA term. Panics on the wrong shape.
 fn mfa_3tuple(term: &Term, what: &str) -> (String, String, i64) {
-    match term.view() {
-        ReprView::Tuple(elems) if elems.len() == 3 => (
+    match &term {
+        Term::Tuple(elems) if elems.len() == 3 => (
             atom_str(&elems[0], &format!("{what} module")),
             atom_str(&elems[1], &format!("{what} function")),
-            match elems[2].view() {
-                ReprView::Int(n) => n,
-                other => panic!("{what} arity must be an integer, got {other:?}"),
-            },
+            integer(&elems[2], "arity"),
         ),
         other => panic!("{what} must be a {{M, F, A}} 3-tuple, got {other:?}"),
     }
@@ -467,14 +504,14 @@ fn process_info_cross_o4c_keys_match_otp() {
     //     {bin_old_vheap_size,_}, {bin_old_vheap_block_size,_}]}  (11 keys, fixed order)
     let result = run_fixture("process_info_cross_o4c");
 
-    let top = match result.view() {
-        ReprView::Tuple(elems) if elems.len() == 3 => elems,
+    let top = match &result {
+        Term::Tuple(elems) if elems.len() == 3 => elems,
         other => panic!("run/0 must return {{ok, B, Proplist}}, got {other:?}"),
     };
     assert_eq!(atom_str(&top[0], "leading tag"), "ok");
     // B is a live pid; its volatile value is pinned only by position.
     assert!(
-        matches!(top[1].view(), ReprView::Pid(_)),
+        matches!(&top[1], Term::Pid(_)),
         "expected B to be a pid, got {:?}",
         top[1]
     );
@@ -504,21 +541,18 @@ fn process_info_cross_o4c_keys_match_otp() {
         "current_location reply",
     );
     assert_eq!(k, "current_location");
-    match cl_val.view() {
-        ReprView::Tuple(elems) if elems.len() == 4 => {
+    match &cl_val {
+        Term::Tuple(elems) if elems.len() == 4 => {
             let m = atom_str(&elems[0], "current_location module");
             let f = atom_str(&elems[1], "current_location function");
-            let a = match elems[2].view() {
-                ReprView::Int(n) => n,
-                other => panic!("current_location arity must be an integer, got {other:?}"),
-            };
+            let a = integer(&elems[2], "arity");
             assert_eq!(
                 (m, f, a),
                 ("process_info_cross_o4c".to_owned(), "inner".to_owned(), 1),
                 "cross-process current_location MFA must match OTP 29.0.5"
             );
             assert!(
-                matches!(elems[3].view(), ReprView::Nil | ReprView::Cons(_, _)),
+                matches!(&elems[3], Term::Nil | Term::List { .. }),
                 "current_location Loc must be a list (DREAM: [], OTP: [{{file,_}},{{line,_}}]); \
                  got {:?}",
                 elems[3]
@@ -529,10 +563,7 @@ fn process_info_cross_o4c_keys_match_otp() {
 
     // garbage_collection_info: {garbage_collection_info, [{K, V} x 11]}. Pin
     // the 11 keys in OTP's fixed order with integer values present, not the
-    // exact byte counts (allocator-dependent; DREAM's
-    // generational-Vec heap legitimately differs, and several values are
-    // documented DREAM-specific approximations -- mbuf_size/recent_size/the
-    // bin-vheap quartet).
+    // exact byte counts, which depend on the resident heap layout.
     let expected_gc_keys = [
         "old_heap_block_size",
         "heap_block_size",
@@ -562,7 +593,7 @@ fn process_info_cross_o4c_keys_match_otp() {
                 "{what}: garbage_collection_info key order must match OTP's fixed order"
             );
             assert!(
-                matches!(value.view(), ReprView::Int(n) if n >= 0),
+                integer(&value, "GC value") >= 0,
                 "{what}: garbage_collection_info `{key}` value must be a non-negative \
                  integer, got {:?}",
                 value
@@ -605,13 +636,13 @@ fn process_info_cross_list_form_matches_otp() {
     // dictionary seeded `{marker, found}`.
     let result = run_fixture("process_info_cross_list");
 
-    let top = match result.view() {
-        ReprView::Tuple(elems) if elems.len() == 3 => elems,
+    let top = match &result {
+        Term::Tuple(elems) if elems.len() == 3 => elems,
         other => panic!("run/0 must return {{ok, B, ListResult}}, got {other:?}"),
     };
     assert_eq!(atom_str(&top[0], "leading tag"), "ok");
-    let b_pid = match top[1].view() {
-        ReprView::Pid(_) => top[1].clone(),
+    let b_pid = match &top[1] {
+        Term::Pid(_) => top[1].clone(),
         other => panic!("expected B to be a pid, got {other:?}"),
     };
 
@@ -687,7 +718,7 @@ fn process_info_cross_list_form_matches_otp() {
     // no pending messages). Proves layer-6 keys are merged in OTP order.
     let msgs = proplist_get(&top[2], "messages");
     assert!(
-        matches!(msgs.view(), ReprView::Nil),
+        matches!(&msgs, Term::Nil),
         "B has no pending messages -> {{messages, []}}, got {msgs:?}"
     );
 
@@ -696,7 +727,7 @@ fn process_info_cross_list_form_matches_otp() {
     // bare `[]`). This is the OTP ERTS_PI_FLAG_ALWAYS_WRAP contract.
     let reg = proplist_get(&top[2], "registered_name");
     assert!(
-        matches!(reg.view(), ReprView::Nil),
+        matches!(&reg, Term::Nil),
         "unregistered B -> {{registered_name, []}} under ALWAYS_WRAP, got {reg:?}"
     );
 
@@ -746,16 +777,13 @@ fn process_info_taskless_target_does_not_hang() {
     // process answered).
     let result = run_fixture("process_info_taskless");
 
-    let top = match result.view() {
-        ReprView::Tuple(elems) if elems.len() == 4 => elems,
+    let top = match &result {
+        Term::Tuple(elems) if elems.len() == 4 => elems,
         other => panic!("run/0 must return {{ok, NProcs, NCf, NList}}, got {other:?}"),
     };
     assert_eq!(atom_str(&top[0], "leading tag"), "ok");
 
-    let int_at = |i: usize, what: &str| match top[i].view() {
-        ReprView::Int(n) => n,
-        other => panic!("{what} must be an integer, got {other:?}"),
-    };
+    let int_at = |i: usize, what: &str| integer(&top[i], what);
     let n_procs = int_at(1, "NProcs");
     let n_cf = int_at(2, "NCurrentFunction");
     let n_list = int_at(3, "NList");

@@ -9,7 +9,6 @@ use dreamvm_error::Class;
 use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{RunResult, Scheduler};
-use dreamvm_term::BifResolver;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 

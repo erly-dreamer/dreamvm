@@ -1129,7 +1129,7 @@ fn erlang_system_info_extended_v06_keys_have_correct_shapes() {
     let gc_list = &elems[7];
     let cur = gc_list.clone();
     let mut gc_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for head in collect_list(&cur).iter() {
+    for head in collect_list(cur).iter() {
         match head {
             Term::Tuple(pair) if pair.len() == 2 => match (&pair[0], term_to_i64(&pair[1])) {
                 (Term::Atom(k), Some(v)) => {
@@ -1530,10 +1530,7 @@ fn erlang_microstate_accounting_enable_gather_disable() {
         .map(|e| {
             let counters = map_lookup(e, "counters").expect("counters");
             match map_lookup(&counters, "emulator") {
-                Some(t) => match term_to_i64(&t) {
-                    Some(n) => n,
-                    _ => 0,
-                },
+                Some(t) => term_to_i64(&t).unwrap_or_default(),
                 None => 0,
             }
         })
@@ -1605,7 +1602,7 @@ fn erlang_statistics_active_tasks_returns_list() {
         // Unwrap a proper list and assert each element is a non-negative integer.
         let cur = term;
         let mut count = 0;
-        for head in collect_list(&cur).iter() {
+        for head in collect_list(cur).iter() {
             let pair_h = head;
 
             match term_to_i64(pair_h) {
@@ -1656,7 +1653,7 @@ fn erlang_statistics_total_active_tasks_returns_integer() {
         ("total_active_tasks", &elems[0]),
         ("total_active_tasks_all", &elems[1]),
     ] {
-        match term_to_i64(&term) {
+        match term_to_i64(term) {
             Some(n) => assert!(n >= 0, "{label} must be >= 0, got {n}"),
             other => panic!("{label} must be a scalar int, got {other:?}"),
         }
@@ -1702,7 +1699,7 @@ fn erlang_statistics_run_queue_lengths_returns_list() {
     ] {
         let cur = term;
         let mut count = 0;
-        for head in collect_list(&cur).iter() {
+        for head in collect_list(cur).iter() {
             let pair_h = head;
 
             match term_to_i64(pair_h) {
@@ -1753,7 +1750,7 @@ fn erlang_statistics_total_run_queue_lengths_all_returns_integer() {
         ("total_run_queue_lengths", &elems[0]),
         ("total_run_queue_lengths_all", &elems[1]),
     ] {
-        match term_to_i64(&term) {
+        match term_to_i64(term) {
             Some(n) => assert!(n >= 0, "{label} must be >= 0, got {n}"),
             other => panic!("{label} must be a scalar int, got {other:?}"),
         }
@@ -2916,7 +2913,7 @@ fn scheduler_wall_time_enable_returns_accumulator_list() {
     // SWT must be a non-empty list of {SchedId, ActiveUs, TotalUs} tuples.
     let cur = &elems[1];
     let mut count = 0usize;
-    for head in collect_list(&cur).iter() {
+    for head in collect_list(cur).iter() {
         match head {
             Term::Tuple(t) if t.len() == 3 => {
                 let id = match term_to_i64(&t[0]) {
@@ -2987,10 +2984,10 @@ fn scheduler_wall_time_reports_all_schedulers_at_plus_s3() {
     };
     let expected = term_to_i64(&fields[1]).expect("scheduler count");
     let cur = fields[0].clone();
-    for head in collect_list(&cur).iter() {
+    for head in collect_list(cur).iter() {
         match head {
             Term::Tuple(t) if t.len() == 3 => {
-                let int = |x: &Term| match term_to_i64(&x) {
+                let int = |x: &Term| match term_to_i64(x) {
                     Some(n) => n,
                     other => panic!("triple field must be int, got {other:?}"),
                 };
@@ -3046,7 +3043,7 @@ fn scheduler_statistics_include_offline_schedulers_at_plus_s4_2() {
     };
     let values: Vec<i64> = fields
         .iter()
-        .map(|field| match term_to_i64(&field) {
+        .map(|field| match term_to_i64(field) {
             Some(value) => value,
             other => panic!("statistics fixture field must be an integer, got {other:?}"),
         })
@@ -3087,7 +3084,7 @@ fn scheduler_statistics_charge_each_snapshot_record_through_external_fun() {
 
     let one = drive_caller_with_scheduler_count(&dir, "statistics_reductions", 1);
     let four = drive_caller_with_scheduler_count(&dir, "statistics_reductions", 4);
-    let int = |term: Term| match term_to_i64(&term) {
+    let int = |term: Term| match term_to_i64(term) {
         Some(value) => value,
         other => panic!("reduction fixture must return an integer, got {other:?}"),
     };
@@ -3389,7 +3386,7 @@ fn erlang_system_info_wordsize_tuple_form_returns_integer() {
         ("wordsize_internal", &elems[0]),
         ("wordsize_external", &elems[1]),
     ] {
-        match term_to_i64(&elem) {
+        match term_to_i64(elem) {
             Some(n) => {
                 assert!(n == 4 || n == 8, "{label} must be 4 or 8, got {n}");
             }
