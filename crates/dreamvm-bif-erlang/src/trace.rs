@@ -379,6 +379,8 @@ impl YieldingBifSeed for SelectedTraceSessionCreateSeed {
             state_root: None,
             module,
             handle: None,
+            transaction_admitted: false,
+            module_qualified: false,
         }))
     }
 }
@@ -393,6 +395,8 @@ struct SelectedTraceSessionCreate {
     state_root: Option<YieldingRootId>,
     module: Option<Atom>,
     handle: Option<Arc<SelectedTraceSessionHandle>>,
+    transaction_admitted: bool,
+    module_qualified: bool,
 }
 
 impl YieldingBifContinuation for SelectedTraceSessionCreate {
@@ -400,6 +404,33 @@ impl YieldingBifContinuation for SelectedTraceSessionCreate {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if !self.transaction_admitted {
+            match context.admit_trace_transaction()? {
+                dreamvm_error::YieldingTracerModuleQualification::Pending => {
+                    return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                }
+                dreamvm_error::YieldingTracerModuleQualification::Rejected => {
+                    return selected_trace4_raise(context, SelectedTrace4Error::Badarg, 1);
+                }
+                dreamvm_error::YieldingTracerModuleQualification::Qualified => {
+                    self.transaction_admitted = true
+                }
+            }
+        }
+        if !self.module_qualified {
+            if let Some(module) = self.module.as_ref() {
+                match context.qualify_tracer_module(module)? {
+                    dreamvm_error::YieldingTracerModuleQualification::Pending => {
+                        return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                    }
+                    dreamvm_error::YieldingTracerModuleQualification::Rejected => {
+                        return selected_trace4_raise(context, SelectedTrace4Error::Badarg, 1);
+                    }
+                    dreamvm_error::YieldingTracerModuleQualification::Qualified => {}
+                }
+            }
+            self.module_qualified = true;
+        }
         if let Some(tracer_root) = self.tracer_root {
             if self.state_root.is_none() {
                 match context.retain_tuple_element(tracer_root, 1) {
@@ -1587,6 +1618,7 @@ struct SelectedTrace4FlagParser {
     cpu_timestamp: bool,
     explicit_tracer: Option<dreamvm_trace::registry::SelectedTraceDestination>,
     terminal: bool,
+    transaction_admitted: bool,
 }
 
 impl SelectedTrace4FlagParser {
@@ -1600,6 +1632,7 @@ impl SelectedTrace4FlagParser {
             cpu_timestamp: false,
             explicit_tracer: None,
             terminal: false,
+            transaction_admitted: false,
         }
     }
 
@@ -1620,6 +1653,20 @@ impl SelectedTrace4FlagParser {
         use dreamvm_error::{YieldingListCell, YieldingResumeFailure};
         if self.terminal {
             return Err(YieldingResumeFailure::AlreadyTerminal);
+        }
+        if !self.transaction_admitted {
+            match context.admit_trace_transaction()? {
+                dreamvm_error::YieldingTracerModuleQualification::Pending => {
+                    return Ok(SelectedTrace4ParseStep::Pending { elements: 0 });
+                }
+                dreamvm_error::YieldingTracerModuleQualification::Rejected => {
+                    self.terminal = true;
+                    return Ok(SelectedTrace4ParseStep::BadOption);
+                }
+                dreamvm_error::YieldingTracerModuleQualification::Qualified => {
+                    self.transaction_admitted = true
+                }
+            }
         }
         let mut elements = 0_u32;
         let work_budget = work_budget.clamp(1, 64);
@@ -1696,6 +1743,16 @@ impl SelectedTrace4FlagParser {
                     if module.as_str() != "erl_tracer" {
                         self.terminal = true;
                         return Ok(SelectedTrace4ParseStep::BadOption);
+                    }
+                    match context.qualify_tracer_module(&module)? {
+                        dreamvm_error::YieldingTracerModuleQualification::Pending => {
+                            return Ok(SelectedTrace4ParseStep::Pending { elements });
+                        }
+                        dreamvm_error::YieldingTracerModuleQualification::Rejected => {
+                            self.terminal = true;
+                            return Ok(SelectedTrace4ParseStep::BadOption);
+                        }
+                        dreamvm_error::YieldingTracerModuleQualification::Qualified => {}
                     }
                     match context.retain_tuple_element(head, 2) {
                         Ok(state_root) => self.pending_module_state = Some((module, state_root)),
@@ -1848,10 +1905,9 @@ impl YieldingBifContinuation for SelectedTrace4Continuation {
                             Some(SelectedTraceDestination::Module { module, state }) => {
                                 Some(YieldingTraceDestination::Module { module, state })
                             }
-                            None
-                                if self.handle.as_ref().is_none_or(|handle| {
-                                    matches!(handle.tracer(), SelectedSessionTracer::Undefined)
-                                }) =>
+                            None if self.handle.as_ref().is_none_or(|handle| {
+                                matches!(handle.tracer(), SelectedSessionTracer::Undefined)
+                            }) =>
                             {
                                 Some(YieldingTraceDestination::Process(self.caller.clone()))
                             }

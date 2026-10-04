@@ -2935,6 +2935,14 @@ pub trait YieldingBinaryWindowPairVisitor {
 /// changed roots and policy state or leaves them byte-for-byte unchanged.
 #[doc(hidden)]
 pub trait YieldingResumeDestination {
+    /// Admit the exact trace transaction without installing a BIF terminal.
+    /// The destination retains its code permission in this yielding owner.
+    fn admit_trace_transaction(
+        &mut self,
+    ) -> Result<YieldingTracerModuleQualification, YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Qualify the current module option without installing a BIF terminal.
     ///
     /// A qualified answer requires a retained callback cohort for this exact
@@ -3466,6 +3474,17 @@ pub struct YieldingResumeContext<'resume> {
     destination: &'resume mut dyn YieldingResumeDestination,
     terminal: YieldingResumeTerminal,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Retain mutation exclusion for this exact trace continuation.
+///
+/// # Errors
+/// Returns a failure when this context is terminal or admission fails.
+pub fn admit_trace_transaction(
+    &mut self,
+) -> Result<YieldingTracerModuleQualification, YieldingResumeFailure> {
+    self.require_active()?;
+    self.destination.admit_trace_transaction()
 }
 
 impl<'resume> YieldingResumeContext<'resume> {
