@@ -310,6 +310,14 @@ fn application_start_phases_matches_otp() {
     let Some((otp, erlc)) = skip_unless_otp() else {
         return;
     };
+    // OTP application reports use selected asynchronous diagnostic output.
+    // Keep its host runtime entered through boot, execution, and teardown.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("application oracle host runtime");
+    let _runtime_context = runtime.enter();
     let app_dir = unique_tmpdir("app-sp-ebin");
     compile_erl(&erlc, &app_dir, "sp_app", SP_APP_ERL);
     compile_erl(&erlc, &app_dir, "sp_sup", SP_SUP_ERL);
@@ -419,6 +427,14 @@ fn application_included_applications_matches_otp() {
     let Some((otp, erlc)) = skip_unless_otp() else {
         return;
     };
+    // OTP application reports use selected asynchronous diagnostic output.
+    // Keep its host runtime entered through boot, execution, and teardown.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("application oracle host runtime");
+    let _runtime_context = runtime.enter();
     let app_dir = unique_tmpdir("app-inc-ebin");
     compile_erl(&erlc, &app_dir, "inc_app", INC_APP_ERL);
     compile_erl(&erlc, &app_dir, "inc_sup", INC_SUP_ERL);
@@ -510,6 +526,14 @@ fn application_env_precedence_and_prep_stop_matches_otp() {
     let Some((otp, erlc)) = skip_unless_otp() else {
         return;
     };
+    // OTP application reports use selected asynchronous diagnostic output.
+    // Keep its host runtime entered through boot, execution, and teardown.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("application oracle host runtime");
+    let _runtime_context = runtime.enter();
     let app_dir = unique_tmpdir("app-env-ebin");
     compile_erl(&erlc, &app_dir, "env_app", ENV_APP_ERL);
     compile_erl(&erlc, &app_dir, "env_sup", ENV_SUP_ERL);
@@ -583,6 +607,14 @@ fn application_config_change_matches_otp() {
     let Some((otp, erlc)) = skip_unless_otp() else {
         return;
     };
+    // OTP application reports use selected asynchronous diagnostic output.
+    // Keep its host runtime entered through boot, execution, and teardown.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("application oracle host runtime");
+    let _runtime_context = runtime.enter();
     let app_dir = unique_tmpdir("app-cc-ebin");
     compile_erl(&erlc, &app_dir, "cc_app", CC_APP_ERL);
     compile_erl(&erlc, &app_dir, "cc_sup", CC_SUP_ERL);
@@ -684,6 +716,14 @@ fn application_crash_matrix_matches_otp() {
     let Some((otp, erlc)) = skip_unless_otp() else {
         return;
     };
+    // OTP application reports use selected asynchronous diagnostic output.
+    // Keep its host runtime entered through boot, execution, and teardown.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("application oracle host runtime");
+    let _runtime_context = runtime.enter();
 
     // (start_type, reason_term, expected_node_down)
     let cases: &[(&str, &str, bool)] = &[

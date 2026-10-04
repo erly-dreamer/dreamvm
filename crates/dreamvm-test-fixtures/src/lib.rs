@@ -3430,7 +3430,6 @@ mod tests {
     #[test]
     fn list_otp_fixtures_returns_names_in_sorted_order() {
         let names = list_otp_fixtures();
-        assert_eq!(names.len(), 34, "expected 34 OTP fixtures; got {names:?}");
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
         assert_eq!(

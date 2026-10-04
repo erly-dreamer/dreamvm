@@ -416,6 +416,14 @@ fn application_lifecycle_matches_otp() {
     let Some((otp, erlc)) = otp_tools() else {
         return;
     };
+    // OTP application reports use selected asynchronous diagnostic output.
+    // Keep its host runtime entered through boot, execution, and teardown.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("application oracle host runtime");
+    let _runtime_context = runtime.enter();
 
     // Compile the fixture (callback + supervisor modules) and write the .app
     // resource files into a fresh app ebin dir.
@@ -446,6 +454,14 @@ fn application_start_error_propagation_matches_otp() {
     let Some((otp, erlc)) = otp_tools() else {
         return;
     };
+    // OTP application reports use selected asynchronous diagnostic output.
+    // Keep its host runtime entered through boot, execution, and teardown.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("application oracle host runtime");
+    let _runtime_context = runtime.enter();
 
     let app_dir = unique_tmpdir("app-bad-ebin");
     compile_erl(&erlc, &app_dir, "bad_app", BAD_APP_ERL);

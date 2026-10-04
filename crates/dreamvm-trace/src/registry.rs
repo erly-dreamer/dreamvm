@@ -2185,9 +2185,7 @@ impl SessionMap {
             let ordinary = || {
                 let (flags, destination) = match registry.selected_tracees.get(tracee) {
                     Some((flags, association, _)) if flags & crate::flags::TRACE_CALLS != 0 => {
-                        let Some(destination) = association.destination() else {
-                            return None;
-                        };
+                        let destination = association.destination()?;
                         (*flags, destination)
                     }
                     Some(_) => return None,
@@ -2197,9 +2195,7 @@ impl SessionMap {
                 {
                     return None;
                 }
-                let Some((value, local)) = selected_covering_call_pattern(registry, &key) else {
-                    return None;
-                };
+                let (value, local) = selected_covering_call_pattern(registry, &key)?;
                 let pattern = match value {
                     MatchSpecValue::Enable => SelectedCallTracePattern::Enable,
                     MatchSpecValue::MatchSpec(program) => {

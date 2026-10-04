@@ -3322,13 +3322,12 @@ the moment `trace:send/3` reports what it set.
 
 `erts/emulator/test/trace_call_count_SUITE.erl`
 
-- **`combo`** - ADDRESS. STALE MECHANISM, PENDING RE-RECORD. The last
+- **`combo`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. The last
 measurement fails at line 268 because `trace_info(MFA, meta)` returns
 `false`. Canonical meta publication, event delivery, and tracer read-back
 now use the installed per-MFA record. The focused deferred-meta and custom
 Rustler tracer differentials cover that mechanism. This Common Test case
 has not been re-recorded, so its recorded verdict remains unchanged.
-
 - **`combo #2`** — UNCLASSIFIED. 
 
 ### `trace_call_memory_SUITE.erl`

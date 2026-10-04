@@ -2377,13 +2377,10 @@ mod tests {
     // Merged BIF table resolution
     //
     // build_bif_table() merges erlang:*, lists:*, maps:*, crypto:*,
-    // persistent_term:*, asn1rt_nif:*, gen_tcp:*/inet:*, and the scheduler
-    // fiber bootstrap into a single BifTable. Each test here verifies that a
-    // representative MFA from each wired crate resolves via the merged table.
-    //
-    // ETS BIFs (ets:*) are NOT in the pure BifTable; they route through
-    // EtsBifTable in the interpreter's ProcessBifCtx fallback chain.
-    // code:* BIFs are deferred pending CodeBifCtx design.
+    // persistent_term:*, asn1rt_nif:*, and inet providers into one table.
+    // Genuine OTP bytecode owns wrappers such as maps:new/0 and crypto:hash/2;
+    // private NIF providers resolve only through the loader interception path.
+    // Scheduler construction installs its own canonical fiber bootstrap.
     // -----------------------------------------------------------------------
 
     #[test]
@@ -2398,17 +2395,30 @@ mod tests {
 
     #[test]
     fn merged_table_resolves_scheduler_fiber_bootstrap() {
-        let table = build_bif_table();
-        assert!(
-            table
-                .lookup(
-                    dreamvm_sched::fiber::FIBER_MODULE,
-                    dreamvm_sched::fiber::FIBER_BOOT_TRAP_FN,
-                    1,
-                )
-                .is_some(),
-            "lowering and scheduler construction must share the fiber BIF ABI"
-        );
+        std::thread::Builder::new()
+            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+            .spawn(|| {
+                let scheduler = dreamvm_sched::Scheduler::new(
+                    dreamvm_atom_table::AtomTable::default(),
+                    build_bif_table(),
+                );
+                assert!(
+                    scheduler
+                        .arc_environment()
+                        .bifs
+                        .bif_table
+                        .lookup(
+                            dreamvm_sched::fiber::FIBER_MODULE,
+                            dreamvm_sched::fiber::FIBER_BOOT_TRAP_FN,
+                            1,
+                        )
+                        .is_some(),
+                    "scheduler construction installs the canonical fiber bootstrap"
+                );
+            })
+            .expect("spawn canonical interpreter stack")
+            .join()
+            .expect("fiber bootstrap assertion completes");
     }
 
     #[test]
@@ -2430,21 +2440,25 @@ mod tests {
     }
 
     #[test]
-    fn merged_table_resolves_maps_new() {
+    fn merged_table_resolves_selected_maps_provider() {
         let table = build_bif_table();
         assert!(
-            table.lookup("maps", "new", 0).is_some(),
-            "maps:new/0 must resolve in the merged BIF table"
+            table.lookup("maps", "from_list", 1).is_some(),
+            "the selected maps:from_list/1 provider must resolve"
         );
     }
 
     #[test]
-    fn merged_table_resolves_crypto_hash() {
+    fn merged_table_resolves_private_crypto_hash_provider() {
         let table = build_bif_table();
         assert!(
-            table.lookup("crypto", "hash", 2).is_some(),
-            "crypto:hash/2 must resolve in the merged BIF table"
+            table
+                .lookup_nif_intercept("crypto", "hash_nif", 2)
+                .is_some(),
+            "the genuine crypto wrapper must resolve its private NIF provider"
         );
+        assert!(table.lookup("crypto", "hash", 2).is_none());
+        assert!(table.lookup("crypto", "hash_nif", 2).is_none());
     }
 
     #[test]
@@ -2765,12 +2779,16 @@ mod tests {
     //   ets:is_compiled_ms(ets:match_spec_compile([{'_',[],[true]}])) =:= true
     // -----------------------------------------------------------------------
 
-    fn load_otp_ets(vm: &mut Vm) {
+    fn configure_pinned_otp_code_path(vm: &mut Vm) {
         let otp = dreamvm_test_toolchain::OtpInstallation::discover()
             .expect("pinned OTP must be installed");
         vm.configure_code_path(CodePath::from_dirs(
             otp.ebin_dirs().expect("pinned OTP code path"),
         ));
+    }
+
+    fn load_otp_ets(vm: &mut Vm) {
+        configure_pinned_otp_code_path(vm);
         vm.load_bytes(
             dreamvm_test_fixtures::otp_fixture_bytes("ets")
                 .expect("ets fixture must be registered"),
@@ -2840,13 +2858,14 @@ mod tests {
 
     #[test]
     fn nif_resources_are_references_on_every_predicate_path() {
-        // atomics:new/2 yields an OTP NIF resource and a DREAM legacy
-        // ResourceRef. The fixture checks the same observable contract through
+        // atomics:new/2 uses the genuine OTP wrapper and selected resource
+        // provider. The fixture checks the same observable contract through
         // a guard and dynamic apply(erlang, is_reference, [Resource]), keeping
         // the compiler from folding both checks to one opcode.
         //
         // Differential oracle: OTP 29.0.5 returns `pass` for the same source.
         let mut vm = Vm::new();
+        configure_pinned_otp_code_path(&mut vm);
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
             "resource_reference_test",
         ))
@@ -3867,8 +3886,9 @@ mod tests {
         //      send to wake the process. Exercise both hibernate arities.
         //
         // The fixture self-asserts against OTP 29.0.5 (verified green there) and
-        // is deliberately OTP-module-free, so it runs on a bare VM.
+        // uses the genuine erlang:spawn/1 wrapper for its captured functions.
         let mut vm = Vm::new();
+        configure_pinned_otp_code_path(&mut vm);
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("hibernate_reclaim"))
             .expect("hibernate_reclaim.beam must load");
         let result = vm

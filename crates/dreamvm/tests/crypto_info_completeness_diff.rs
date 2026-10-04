@@ -74,9 +74,39 @@ fn every_advertised_hash_and_cipher_info_matches_pinned_otp() {
         .run_scheduled("crypto_info_completeness", "run", &[])
         .expect("crypto_info_completeness:run/0 must complete on DREAM");
 
+    // ETF maps preserve wire association order, which is not BEAM map identity.
+    // Import both trees under one VM and compare their exact semantic values.
+    let scheduler = dreamvm_sched::Scheduler::new(
+        dreamvm_atom_table::AtomTable::default(),
+        dreamvm::build_bif_table(),
+    );
+    let function = scheduler
+        .atom_table()
+        .intern("comparison")
+        .expect("comparison atom");
+    let prepared = scheduler
+        .prepare_selected_direct_entry(function, &[selected_value::into_etf(actual), expected])
+        .expect("build comparison operands under one exact VM");
+    let mut values = prepared.args.into_iter();
+    let mut comparison = dreamvm_term::OwnedTermExactCompareWorkspace::new(
+        values.next().expect("DREAM value"),
+        values.next().expect("OTP value"),
+        Default::default(),
+        Default::default(),
+    );
+    let ordering = (0..100_000)
+        .find_map(
+            |_| match comparison.resume(256).expect("exact comparison succeeds") {
+                dreamvm_term::OwnedTermExactCompareProgress::Pending { .. } => None,
+                dreamvm_term::OwnedTermExactCompareProgress::Ready { ordering, .. } => {
+                    Some(ordering)
+                }
+            },
+        )
+        .expect("exact comparison completes within its bounded drive");
     assert_eq!(
-        selected_value::into_etf(actual),
-        expected,
+        ordering,
+        std::cmp::Ordering::Equal,
         "every algorithm advertised by crypto:supports/1 must have the exact \
          pinned-OTP hash_info/1 or cipher_info/1 map"
     );

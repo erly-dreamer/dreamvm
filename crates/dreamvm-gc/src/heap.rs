@@ -5015,6 +5015,10 @@ impl ProcessTermScope<'_> {
     /// safe to retry. Exact-domain, plan-resolution, scratch, pin, and later
     /// build failures remain terminal and retire the plan normally.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "inventory refusal preserves the exact move-only plan without allocating"
+    )]
     pub fn prepare_rootless_term_build_recovering_inventory<
         'heap,
         'roots,
@@ -7437,6 +7441,10 @@ pub struct PreparedProcessRegionRootlessPidBuild {
 /// A nonmoving result or the exact prepared full-inventory fallback.
 #[doc(hidden)]
 #[must_use = "a tail result must publish or its pending receipt must settle"]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the capacity miss retains its exact prepared cohort without another allocation"
+)]
 pub enum ProcessRegionTermTailBuildAttempt {
     /// Vacant capacity committed without moving existing roots.
     Appended(ProcessBuiltTerm),
@@ -7555,6 +7563,10 @@ impl<InventoryError>
 /// Result of a bounded cons build before any moving-root admission.
 #[doc(hidden)]
 #[must_use = "a cons result must publish or its growth receipt must be consumed"]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the capacity miss retains its exact prepared cohort without another allocation"
+)]
 pub enum ProcessRegionConsBuildAttempt {
     /// Vacant direct capacity committed without moving existing roots.
     Appended(ProcessBuiltTerm),
