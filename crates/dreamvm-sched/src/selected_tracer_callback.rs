@@ -42,11 +42,11 @@ pub(crate) enum SelectedTracerQualificationFailure {
 
 /// One source-free transaction, shared only across its caller and target work.
 pub(crate) struct SelectedTracerAdmission {
-    module: Atom,
+    module: Option<Atom>,
     vm: VmIdentityDomain,
     code: Arc<Mutex<CodeServer>>,
     permission: Arc<CodePermission>,
-    callbacks: SelectedTracerCallbacks,
+    callbacks: Option<SelectedTracerCallbacks>,
     bifs: Arc<BifTable>,
     process_bifs: Arc<ProcessBifTable>,
 }
@@ -57,62 +57,42 @@ pub(crate) enum SelectedTracerAdmissionProgress {
     Admitted(Arc<SelectedTracerAdmission>),
 }
 
-/// Acquire exclusion before selecting current code, with refusal cleanup outside
-/// the registry guard. The caller retains all parser and State sources on Busy.
-pub(crate) fn admit_selected_tracer(
+/// Acquire one tracer transaction before parsing or selecting a callback module.
+/// Busy admission leaves every parser, State and target source with its caller.
+pub(crate) fn admit_selected_trace_transaction(
     code: &Arc<Mutex<CodeServer>>,
     bifs: &Arc<BifTable>,
     process_bifs: &Arc<ProcessBifTable>,
-    module: &Atom,
     vm: &VmIdentityDomain,
 ) -> std::thread::Result<SelectedTracerAdmissionProgress> {
-    enum Selection {
-        Busy(CodePermissionRetry),
-        Rejected(SelectedTracerQualificationFailure),
-        Qualified(SelectedTracerCallbacks),
-    }
-    let mut permission = None;
-    let selected = {
+    let admission = {
         let registry = code
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match registry.try_code_permission(CodePermissionPurpose::TracerAdmission) {
-            CodePermissionAdmission::Closed => {
-                Selection::Rejected(SelectedTracerQualificationFailure::Closed)
-            }
-            CodePermissionAdmission::Busy(retry) => Selection::Busy(retry),
-            CodePermissionAdmission::Acquired(admitted) => {
-                permission = Some(admitted);
-                match qualify_selected_tracer_callbacks(&registry, bifs, process_bifs, module, vm) {
-                    Ok(callbacks) => Selection::Qualified(callbacks),
-                    Err(reason) => Selection::Rejected(reason),
-                }
-            }
+        if !registry.vm_identity_domain().same_vm(vm) {
+            return Ok(SelectedTracerAdmissionProgress::Rejected(
+                SelectedTracerQualificationFailure::ForeignVm,
+            ));
         }
+        registry.try_code_permission(CodePermissionPurpose::TracerAdmission)
     };
-    let progress = match selected {
-        Selection::Qualified(callbacks) => {
+    Ok(match admission {
+        CodePermissionAdmission::Closed => {
+            SelectedTracerAdmissionProgress::Rejected(SelectedTracerQualificationFailure::Closed)
+        }
+        CodePermissionAdmission::Busy(retry) => SelectedTracerAdmissionProgress::Busy(retry),
+        CodePermissionAdmission::Acquired(permission) => {
             SelectedTracerAdmissionProgress::Admitted(Arc::new(SelectedTracerAdmission {
-                module: module.clone(),
+                module: None,
                 vm: vm.clone(),
                 code: Arc::clone(code),
-                permission: Arc::new(
-                    permission
-                        .take()
-                        .expect("qualification owns code permission"),
-                ),
-                callbacks,
+                permission: Arc::new(permission),
+                callbacks: None,
                 bifs: Arc::clone(bifs),
                 process_bifs: Arc::clone(process_bifs),
             }))
         }
-        Selection::Busy(retry) => SelectedTracerAdmissionProgress::Busy(retry),
-        Selection::Rejected(reason) => SelectedTracerAdmissionProgress::Rejected(reason),
-    };
-    if let Some(permission) = permission {
-        permission.release()?;
-    }
-    Ok(progress)
+    })
 }
 
 impl SelectedTracerAdmission {
@@ -136,11 +116,11 @@ impl SelectedTracerAdmission {
             qualify_selected_tracer_callbacks(&code, bifs, process_bifs, module, &self.vm)?
         };
         Ok(Arc::new(Self {
-            module: module.clone(),
+            module: Some(module.clone()),
             vm: self.vm.clone(),
             code: Arc::clone(&self.code),
             permission: Arc::clone(&self.permission),
-            callbacks,
+            callbacks: Some(callbacks),
             bifs: Arc::clone(&self.bifs),
             process_bifs: Arc::clone(&self.process_bifs),
         }))
@@ -152,17 +132,20 @@ impl SelectedTracerAdmission {
         }
         if !code.owns_code_permission(&self.permission)
             || self.permission.purpose() != CodePermissionPurpose::TracerAdmission
-            || !self.callbacks.is_current(code, &self.module)
         {
             return Err(SelectedTraceAdmissionFailure::StaleGeneration);
         }
-        Ok(())
+        match (&self.callbacks, &self.module) {
+            (Some(callbacks), Some(module)) if callbacks.is_current(code, module) => Ok(()),
+            (None, None) => Ok(()),
+            _ => Err(SelectedTraceAdmissionFailure::StaleGeneration),
+        }
     }
 }
 
 impl SelectedTraceAdmissionCohort for SelectedTracerAdmission {
-    fn module(&self) -> &Atom {
-        &self.module
+    fn module(&self) -> Option<&Atom> {
+        self.module.as_ref()
     }
 
     fn qualify_old_module(
@@ -197,12 +180,9 @@ impl SelectedTraceAdmissionCohort for SelectedTracerAdmission {
             bifs,
             process_bifs,
         } = admission;
-        let SelectedTracerCallbacks {
-            generation,
-            resources,
-            enabled: _,
-            trace: _,
-        } = callbacks;
+        let (generation, resources) = callbacks.map_or((None, None), |callbacks| {
+            (Some(callbacks.generation), Some(callbacks.resources))
+        });
         let mut first = None;
         for result in [
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(resources))),
@@ -234,9 +214,12 @@ impl SelectedTraceAdmissionCohort for SelectedTracerAdmission {
         if !self.vm.same_vm(&environment.resource_identity_domain()) {
             return Ok(Err(SelectedTraceAdmissionFailure::ForeignVm));
         }
+        let Some(callbacks) = self.callbacks.as_ref() else {
+            return Ok(Err(SelectedTraceAdmissionFailure::StaleGeneration));
+        };
         let arity = match operation {
-            SelectedTracerCallbackOperation::Enabled => self.callbacks.enabled.arity,
-            SelectedTracerCallbackOperation::Trace => self.callbacks.trace.arity,
+            SelectedTracerCallbackOperation::Enabled => callbacks.enabled.arity,
+            SelectedTracerCallbackOperation::Trace => callbacks.trace.arity,
         };
         if usize::try_from(arity).ok() != Some(arguments.len()) {
             return Ok(Err(SelectedTraceAdmissionFailure::InvalidArguments));
@@ -252,7 +235,7 @@ impl SelectedTraceAdmissionCohort for SelectedTracerAdmission {
         }
         // The owned permission spans this out-of-lock call. Canonical writers
         // must honor it before producer activation; a lease alone is insufficient.
-        invoke_selected_tracer_callback(&self.callbacks, operation, environment, arguments).map(Ok)
+        invoke_selected_tracer_callback(callbacks, operation, environment, arguments).map(Ok)
     }
 
     fn with_publication_permission(

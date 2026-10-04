@@ -53,8 +53,8 @@ pub type SelectedTracePublicationResult =
 /// retirement and acknowledgement happen outside registry and resident guards.
 #[doc(hidden)]
 pub trait SelectedTraceAdmissionCohort: Send + Sync {
-    /// Borrow the exact module identity qualified by this cohort.
-    fn module(&self) -> &Atom;
+    /// Borrow a selected callback module, or `None` for admission before selection.
+    fn module(&self) -> Option<&Atom>;
 
     /// Qualify an old tracer module under this transaction's existing permission.
     ///
