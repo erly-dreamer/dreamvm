@@ -52759,6 +52759,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             resident_ets_fold: None,
         });
         self.process.ip = target_ip;
+        if let Some(result) = self.try_intercept_local_code_query(*arity, *label, target_ip) {
+            return result;
+        }
         if let Some(result) = self.try_intercept_local_runtime_debugger(*arity, *label, target_ip) {
             return result;
         }
@@ -52766,6 +52769,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return self.op_nif_start_bif_intercept(bif, *arity);
         }
         Ok(DispatchStep::Continue)
+    }
+
+    // Public OTP code wrappers call their queries locally. Admit the exact
+    // activated callee after normal trace/frame setup; the existing trap's
+    // tail return resumes that frame without entering code_server's protocol.
+    fn try_intercept_local_code_query(
+        &mut self,
+        arity: u32,
+        label: Label,
+        target_ip: usize,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        let owner = self.cur_module.owner().dispatch_borrow();
+        let function = owner.function_at_ip(target_ip)?;
+        if function.entry != label
+            || function.arity != arity
+            || arity != 1
+            || resolve_label(&self.cur_module, label).ok()? != target_ip
+            || owner.module().module_name().as_str() != "code"
+        {
+            return None;
+        }
+        let name = owner.atom(function.name).atom().clone();
+        if !matches!(name.as_str(), "which" | "where_is_file") {
+            return None;
+        }
+        self.try_intercept_code("code", name.as_str(), arity, arity, DispatchSite::CallExtOnly)
     }
 
     // The pinned breakpoint wrapper calls its runtime-only notify primitive
@@ -52895,6 +52924,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         self.push_tail_trace_return_frame(mark);
         self.process.ip = target_ip;
+        if let Some(result) = self.try_intercept_local_code_query(*arity, *label, target_ip) {
+            return result;
+        }
         if let Some(result) = self.try_intercept_local_runtime_debugger(*arity, *label, target_ip) {
             return result;
         }

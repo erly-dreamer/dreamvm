@@ -32,6 +32,12 @@ attempt cleanup remain in one source-free retirement receipt until the slot
 releases its code, heap and resident guards; another opcode cannot overwrite
 that receipt.
 
+Local calls to the real `code:which/1` and `code:where_is_file/1` entries
+admit their existing selected query after normal tracing and frame setup.
+The exact activated entry and argument guards qualify admission. The existing
+asynchronous trap returns through the callee's frame, so service retries do
+not resubmit the query or enter OTP's separate code-server request loop.
+
 The OTP `code_server:is_loaded/1` leaf uses the same selected code-service
 query as public `code:is_loaded/1`. This lets local calls within the real
 `code` wrapper observe the canonical loaded-module authority without an ETS
