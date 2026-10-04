@@ -21,6 +21,8 @@ Unpublished sources retire through their existing containment on refusal.
 
 A sealed rootless scalar result resolves through the canonical plan and atom
 resolver after exact process lease qualification. Small integers, atoms and nil
+revalidate ordinary destination publication admission after resolution, so a
+callback that closes the domain returns the original unpublished plan. They
 need no destination scratch, heap mutation or allocation debit. Every other
 plan retains the ordinary selected tail installation and complete-root fallback.
 
