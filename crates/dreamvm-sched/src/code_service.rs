@@ -3300,13 +3300,26 @@ impl Scheduler {
         permission: &dreamvm_code_server::CodePermission,
         module: Atom,
     ) -> CodeServiceOutcome {
+        self.publish_on_load_candidate(permission, module, None)
+    }
+
+    pub(super) fn publish_on_load_candidate(
+        &self,
+        permission: &dreamvm_code_server::CodePermission,
+        module: Atom,
+        token: Option<StagedModuleToken>,
+    ) -> CodeServiceOutcome {
         let missing = {
             let server = code_server_lock!(
                 self.env.code_server,
                 self.env.code_service_observation,
                 self.active_code_service_observation_kind()
             );
-            let lease = match server.acquire_pending_on_load(&module) {
+            let lease = match token.as_ref() {
+                Some(token) => server.acquire_pending_on_load_for_token(token),
+                None => server.acquire_pending_on_load(&module),
+            };
+            let lease = match lease {
                 Ok(lease) => lease,
                 Err(_) => {
                     return Err(badarg_code_service_failure());
@@ -3325,13 +3338,21 @@ impl Scheduler {
             self.env.code_service_observation,
             self.active_code_service_observation_kind()
         );
-        let (_, generation_receipt) =
-            match server.commit_pending_on_load_for_publication(permission, &module) {
-                Ok(committed) => committed,
-                Err(_) => {
-                    return Err(badarg_code_service_failure());
-                }
-            };
+        let committed = match token {
+            Some(token) => {
+                let mut tokens = vec![token];
+                server
+                    .commit_staged_modules_for_publication(permission, &mut tokens)
+                    .map(|(results, receipt)| (results.into_iter().next(), receipt))
+            }
+            None => server
+                .commit_pending_on_load_for_publication(permission, &module)
+                .map(|(result, receipt)| (Some(result), receipt)),
+        };
+        let (_, generation_receipt) = match committed {
+            Ok(committed) => committed,
+            Err(_) => return Err(badarg_code_service_failure()),
+        };
         let activated = server
             .acquire_current_for_dispatch(&module)
             .expect("the exact pending on-load commit installs current dispatch authority");
@@ -4486,37 +4507,60 @@ impl Scheduler {
             );
             return;
         }
-        let publication = match phase {
-            dreamvm_interp::OnLoadCoordinatorPhase::PublishReady => {
-                Some(self.publish_pending_on_load(
-                    self.active_code_permission(),
-                    terminal_module.clone(),
-                ))
-            }
-            _ => None,
-        };
-        let active = self
-            .code_operations
-            .active
-            .as_ref()
-            .expect("validated coordinator");
-        let ActivePhase::AwaitingOnLoadCoordinator {
-            module, reductions, ..
-        } = &active.phase
-        else {
-            unreachable!("validated coordinator phase")
-        };
-        let (module, reductions) = (module.clone(), *reductions);
-        debug_assert_eq!(module, terminal_module);
         let mut active = self
             .code_operations
             .active
             .take()
             .expect("validated coordinator operation remains active");
         let active_phase = std::mem::replace(&mut active.phase, ActivePhase::Preparing);
-        let ActivePhase::AwaitingOnLoadCoordinator { continuation, .. } = active_phase else {
+        let ActivePhase::AwaitingOnLoadCoordinator {
+            candidate,
+            runner,
+            module,
+            continuation,
+            reductions,
+        } = active_phase
+        else {
             unreachable!("coordinator phase was validated before publication")
         };
+        let publication = if phase == dreamvm_interp::OnLoadCoordinatorPhase::PublishReady {
+            let token = match Arc::try_unwrap(candidate) {
+                Ok(token) => token,
+                Err(candidate) => {
+                    if let Some(permission) = active.permission.take() {
+                        if let Err(incident) = permission.release() {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                    }
+                    active.phase = ActivePhase::AwaitingOnLoadCoordinator {
+                        candidate,
+                        runner,
+                        module,
+                        continuation,
+                        reductions,
+                    };
+                    self.code_operations.active = Some(active);
+                    return;
+                }
+            };
+            Some(
+                self.publish_on_load_candidate(
+                    active
+                        .permission
+                        .as_ref()
+                        .expect("admitted on-load publication"),
+                    module,
+                    Some(token),
+                ),
+            )
+        } else {
+            None
+        };
+        if let Some(permission) = active.permission.take() {
+            if let Err(incident) = permission.release() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
         match continuation {
             OnLoadContinuation::Single { success, failure } => {
                 let outcome = match publication {

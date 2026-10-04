@@ -741,7 +741,20 @@ impl Scheduler {
                         return;
                     }
                 };
-                let publication = self.publish_pending_on_load(&permission, module.clone());
+                let token = self
+                    .env
+                    .autoload
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take_coordinator_candidate(&module_index, flight);
+                let Some(token) = token else {
+                    if let Err(incident) = permission.release() {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    return;
+                };
+                let publication =
+                    self.publish_on_load_candidate(&permission, module.clone(), Some(token));
                 if let Err(incident) = permission.release() {
                     crate::host_attachment::retire_panic_contained(incident);
                 }

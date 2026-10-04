@@ -9,6 +9,10 @@ Asynchronous code operations and autoload flights retain their exact prepared
 inputs while mutation admission is busy. On-load execution releases permission;
 its terminal publication reacquires it without rerunning the hook. Purge and
 subsequent ensure continuations also reacquire before withdrawing their sources.
+Hidden on-load coordinators retain the original staged token in their flight or
+code-operation holder. Hook execution borrows that token's exact pending lease;
+terminal publication consumes the original token after coordinator loans retire.
+The public OTP finish-after-on-load operation remains module-keyed.
 
 Selected BEAM, native and Rust-host sends preserve their admitted ordinary
 trace destinations and flags through source preparation and publication

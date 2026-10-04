@@ -315,6 +315,25 @@ impl AutoloadCoordinator {
             .flatten()
     }
 
+    pub(crate) fn take_coordinator_candidate(
+        &mut self,
+        module: &AtomIndex,
+        flight_id: FlightId,
+    ) -> Option<dreamvm_code_server::StagedModuleToken> {
+        let flight = self.flights.get_mut(module)?;
+        if flight.id != flight_id || !matches!(flight.phase, FlightPhase::CoordinatorRunning) {
+            return None;
+        }
+        let candidate = flight.candidate.take()?;
+        match Arc::try_unwrap(candidate) {
+            Ok(token) => Some(token),
+            Err(candidate) => {
+                flight.candidate = Some(candidate);
+                None
+            }
+        }
+    }
+
     /// Qualify the exact completed hook before any code publication side effect.
     pub(crate) fn accepts_coordinator_terminal(
         &self,
