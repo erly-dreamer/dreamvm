@@ -18163,17 +18163,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return Ok(false);
         }
         for index in 0..arity {
-            let word = task.interp.selected_call_trace_source_argument_word(request, index)?;
-            let tail = heap_scope.with_term_ref(word, |argument| {
-                if matches!(word.decode(), Ok(dreamvm_term::DecodedExecutionWord::External(_))) {
-                    argument.prepare_binary_match_source()
-                } else {
-                    Ok(None)
-                }
-            });
+            let word = task
+                .interp
+                .selected_call_trace_source_argument_word(request, index)?;
+            let tail =
+                heap_scope.with_term_ref(word, |argument| argument.prepare_match_context_source());
             match tail {
                 Ok(Ok(tail)) => tails.push(tail),
-                Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation)) => return Ok(false),
+                Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation)) => {
+                    return Ok(false);
+                }
                 _ => return Err(dreamvm_interp::SelectedCallTraceEmissionFailure::Publication),
             }
         }

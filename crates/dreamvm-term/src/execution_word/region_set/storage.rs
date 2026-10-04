@@ -12411,6 +12411,21 @@ impl RegionSetTermRef<'_> {
         lexical_exact_f64(&source).map_err(map_live_semantic_rejection)
     }
 
+    /// Capture only a match context's immutable backing and current cursor.
+    /// Ordinary binary arguments retain their original identity.
+    ///
+    /// # Errors
+    /// Returns a typed source qualification or allocation rejection.
+    #[doc(hidden)]
+    pub fn prepare_match_context_source(
+        &self,
+    ) -> Result<Option<PreparedResidentBinaryMatchSource>, RegionSetTermProjectionRejection> {
+        if !matches!(self.word.decode(), Ok(DecodedExecutionWord::External(_))) {
+            return Ok(None);
+        }
+        self.prepare_binary_match_source()
+    }
+
     /// Capture one binary, bitstring, or match context for selected matching.
     ///
     /// Inline bytes copy at most the fixed resident threshold. A leased value
@@ -16081,18 +16096,26 @@ impl<'build> TermBuilder<'build> {
         let PreparedResidentBinaryMatchBacking::Leased { descriptor, .. } = &source.backing else {
             return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
         };
-        let bit_start = source.backing_bit_start().checked_add(source.bit_position)
+        let bit_start = source
+            .backing_bit_start()
+            .checked_add(source.bit_position)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        self.nodes.try_reserve(1)
+        self.nodes
+            .try_reserve(1)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         let node = self.nodes.len();
         self.nodes.push(TermBuildNode::Binary {
-            kind: if bit_len.is_multiple_of(8) { ObjectKind::Binary } else { ObjectKind::BitBinary },
+            kind: if bit_len.is_multiple_of(8) {
+                ObjectKind::Binary
+            } else {
+                ObjectKind::BitBinary
+            },
             bit_start,
             bit_len,
             payload: Some(TermBuildBinaryPayload::Leased(
                 ResidentBinaryLeaseDescriptor::from_validated_owner(
-                    BinaryLeaseGeneration::Young, descriptor.owner.clone_exact(),
+                    BinaryLeaseGeneration::Young,
+                    descriptor.owner.clone_exact(),
                 ),
             )),
         });
@@ -82478,6 +82501,95 @@ mod tests {
         assert_eq!(
             slice.replacement_young_binary_words,
             original.replacement_young_binary_words + bytes.len() / BEAM_WORD_BYTES,
+        );
+        // A large byte-sized tail beginning between bytes must retain its
+        // window rather than repack, and must not advance the live cursor.
+        let mut context_source = sliced_source.clone();
+        context_source.bit_position = 3;
+        context_source.bit_end = 635;
+        let prepare = |plan: PreparedTermBuildPlan| {
+            plan.prepare_same_vm_process_term_build(
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+            )
+            .unwrap()
+        };
+        let context_plan = prepare(
+            PreparedTermBuildPlan::build(1, |builder, _| {
+                let context = builder.binary_match_context(&context_source)?;
+                builder.select_result(context)
+            })
+            .unwrap(),
+        );
+        let context = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([slice.exported_root]),
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: slice.replacement_young_binary_words,
+                    old_binary_words: slice.replacement_old_binary_words,
+                },
+                context_plan,
+            )
+            .unwrap();
+        let tail_source = owner
+            .with_owner_term_ref(context.exported_root, |term| {
+                term.prepare_binary_match_source().unwrap().unwrap()
+            })
+            .unwrap();
+        let tail_plan = prepare(
+            PreparedTermBuildPlan::build(1, |builder, _| {
+                let tail = builder.binary_match_tail(&tail_source)?;
+                builder.select_result(tail)
+            })
+            .unwrap(),
+        );
+        let tail = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([context.exported_root]),
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: context.replacement_young_binary_words,
+                    old_binary_words: context.replacement_old_binary_words,
+                },
+                tail_plan,
+            )
+            .unwrap();
+        let saved_context = tail
+            .rewritten_existing_roots
+            .as_ref()
+            .map_or(context.exported_root, |roots| roots[0]);
+        owner
+            .with_owner_term_ref(saved_context, |term| {
+                let unchanged = term.prepare_binary_match_source().unwrap().unwrap();
+                assert_eq!(unchanged.bit_position(), 3);
+                assert_eq!(unchanged.bit_end(), 635);
+            })
+            .unwrap();
+        owner
+            .with_owner_term_ref(tail.exported_root, |term| {
+                assert_eq!(term.bitstring_bit_len().unwrap(), Some(632));
+                let expected = bytes[16..96]
+                    .windows(2)
+                    .map(|pair| (pair[0] << 3) | (pair[1] >> 5))
+                    .collect::<Vec<_>>();
+                assert_eq!(term.as_binary_bytes().unwrap().unwrap(), expected);
+                let normalized = term.prepare_binary_match_source().unwrap().unwrap();
+                let PreparedResidentBinaryMatchBacking::Leased {
+                    descriptor,
+                    bit_start,
+                } = &normalized.backing
+                else {
+                    panic!("large unaligned tail retains the source backing");
+                };
+                assert_eq!(*bit_start, 131);
+                assert_eq!(descriptor.owner.storage().refc_info().id, backing_id);
+                assert_eq!(descriptor.owner.retained_byte_charge(), bytes.len());
+            })
+            .unwrap();
+        assert_eq!(
+            tail.replacement_young_binary_words,
+            context.replacement_young_binary_words + bytes.len() / BEAM_WORD_BYTES
         );
         owner.close();
     }
