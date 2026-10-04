@@ -11553,9 +11553,7 @@ impl Scheduler {
                 if target
                     .local_parts(self.kernel.state().identity_domain())
                     .is_none()
-                {
-                    PendingResidentFiberGenCallTarget::Unsupported
-                } else if self.kernel.resident_is_alive(&target)
+                    || self.kernel.resident_is_alive(&target)
                     || self.kernel.resident_is_alive_observed(&target)
                 {
                     PendingResidentFiberGenCallTarget::Pid(target)
