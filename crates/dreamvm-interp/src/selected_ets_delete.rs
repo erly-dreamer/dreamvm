@@ -695,6 +695,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     },
                 ),
                 pending_emission: None,
+                meta_callback: None,
+                meta_probe_accepted: false,
                 armed_return_trace: None,
                 arguments_source: Some(SelectedCallTraceSource::Ready(source)),
                 exact_inputs: None,
@@ -791,7 +793,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 matched,
             )
             .map_err(InterpError::EtsSettlementFailed)?;
-        self.process.selected_call_trace = None;
+        self.process.clear_selected_call_trace();
         if selecting {
             return Err(InterpError::SelectedTraceSemanticService {
                 resume_ip: self.process.ip,
