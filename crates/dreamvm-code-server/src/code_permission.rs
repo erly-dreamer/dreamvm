@@ -129,6 +129,11 @@ impl CodePermission {
     ///
     /// Returns the first wake or control-retirement panic payload intact so
     /// the transaction owner can join its normal contained cleanup protocol.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first panic payload raised while waking retry observers or
+    /// retiring the released control. Exclusion is released before these steps.
     pub fn release(mut self) -> std::thread::Result<()> {
         self.release_inner()
     }

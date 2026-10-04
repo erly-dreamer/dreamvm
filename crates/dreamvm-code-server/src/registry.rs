@@ -2193,6 +2193,11 @@ pub struct ModuleNifLoadAttempt {
 impl ModuleNifLoadAttempt {
     /// Retire permission and retained callback owners outside registry guards.
     /// The first cleanup panic is returned; subsequent incidents are contained.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first panic payload from retained-owner cleanup or permission
+    /// release. Remaining owners are still retired under containment.
     pub fn retire(mut self) -> std::thread::Result<()> {
         self.retire_inner()
     }
@@ -5003,16 +5008,16 @@ impl CodeServer {
         match self.modules.get(name) {
             None => true,
             Some(entry) => {
-                entry
+                !(entry
                     .activation_reservation
                     .as_ref()
-                    .is_none_or(|reservation| reservation.control.resolution().is_some())
-                    && !entry.effective_pending_present()
-                    && !entry
+                    .is_some_and(|reservation| reservation.control.resolution().is_none())
+                    || entry.effective_pending_present()
+                    || entry
                         .callable_old
                         .as_ref()
                         .is_some_and(|old| old.is_retiring() && old.has_live_leases())
-                    && !(entry.curr.is_some() && self.has_old_code(name))
+                    || (entry.curr.is_some() && self.has_old_code(name)))
             }
         }
     }
@@ -5393,6 +5398,11 @@ impl CodeServer {
     /// typed outcome to `code:delete/1` or raw `erlang:delete_module/1` terms.
     /// The exact mutation permission is checked before any module state changes.
     /// Permission refusal leaves current, old and pending generations untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns a permission rejection if the server is closed or the token does
+    /// not own this server's active mutation permission. No state is changed.
     pub fn delete_current(
         &mut self,
         permission: &crate::CodePermission,
@@ -5462,6 +5472,11 @@ impl CodeServer {
     /// transaction is distinct from `on_load`, whose exact pending token
     /// commits or aborts before publication.
     /// Permission refusal leaves both generations and their metadata untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns a permission rejection if the server is closed or the token does
+    /// not own this server's active mutation permission. No state is changed.
     pub fn rollback_to_old(
         &mut self,
         permission: &crate::CodePermission,
