@@ -244,8 +244,9 @@ backlog](../../process/backlog.md). The limits that affect this design are:
 - A concrete port trace target is accepted but does not install live port
   tracing. The `ports`, `running_procs`, `running_ports`, and `scheduler_id`
   flags are stored and read back without their corresponding event behavior.
-- `trace_pattern` validates meta-tracer tuple shapes, but meta breakpoints and
-  OTP's linked-in tracer-module lookup are not implemented yet.
+- Custom meta tracer modules use the mandatory `enabled/3` and `trace/5`
+  callbacks. The optional meta callback ABI has no accepted compatibility
+  proof yet.
 - A few match-spec edge semantics remain: enable/disable actions that reshape
   the current event take effect on the next event, three-argument trace actions
   resolve only PID targets, and uncaught exception tracing does not cover every

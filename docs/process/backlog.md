@@ -443,8 +443,8 @@ alone.
   - maintain smoke tests for `observer_cli` and `etop`;
   - add the `trace_file_drv` linked-in driver needed by
     `dbg:trace_port(file, ...)`, `fprof:apply/3`, and `mix profile.fprof`;
-  - implement `trace_pattern` meta breakpoints and validate meta tracer modules
-    against the available tracer implementation;
+  - qualify the optional custom meta callback ABI against pinned OTP before
+    extending the current mandatory `enabled/3` and `trace/5` contract;
   - implement concrete port trace targets and event behavior for the accepted
     `ports`, `running_procs`, `running_ports`, and `scheduler_id` flags;
   - extend `trace_delivered/1` only when another complete producer and consumer
