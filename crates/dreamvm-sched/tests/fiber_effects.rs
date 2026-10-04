@@ -217,6 +217,15 @@ fn spawn_call_server(sched: &mut Scheduler) -> (DreamPid, CallServerMessages) {
     (server, messages)
 }
 
+fn take_call_server_message(messages: &CallServerMessages) -> Option<dreamvm_term::OwnedTerm> {
+    let mut messages = messages.lock().expect("call server mailbox poisoned");
+    if messages.is_empty() {
+        None
+    } else {
+        Some(messages.remove(0))
+    }
+}
+
 fn take_message(sched: &mut Scheduler, pid: &DreamPid) -> Option<dreamvm_term::OwnedTerm> {
     match sched.test_take_mailbox_message(pid) {
         Ok(message) => message,
@@ -2600,9 +2609,9 @@ fn fiber_multi_call_scatters_and_gathers_typed_replies() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 12_000_000);
 
-    // Two plain-process servers.
-    let s1 = sched.test_admit_resident(SpawnOpts::default());
-    let s2 = sched.test_admit_resident(SpawnOpts::default());
+    // Both actual hosts retain their distinct selected reply capabilities.
+    let (s1, s1_messages) = spawn_call_server(&mut sched);
+    let (s2, s2_messages) = spawn_call_server(&mut sched);
     let servers = [
         local_pid(&sched, &s1),
         local_pid(&sched, &s2),
@@ -2641,12 +2650,12 @@ fn fiber_multi_call_scatters_and_gathers_typed_replies() {
     for _ in 0..40_000 {
         let _ = sched.run_one();
         if first_server.len() < 2
-            && let Some(envelope) = take_message(&mut sched, &s1)
+            && let Some(envelope) = take_call_server_message(&s1_messages)
         {
             first_server.push(envelope);
         }
         if second_server.is_none() {
-            second_server = take_message(&mut sched, &s2);
+            second_server = take_call_server_message(&s2_messages);
         }
         if first_server.len() == 2 && second_server.is_some() {
             break;
@@ -2692,7 +2701,7 @@ fn fiber_multi_call_preserves_server_down_reasons_and_decode_errors() {
         "the missing input physically retires"
     );
     let doomed = sched.test_admit_resident(SpawnOpts::default());
-    let bad_reply = sched.test_admit_resident(SpawnOpts::default());
+    let (bad_reply, bad_messages) = spawn_call_server(&mut sched);
     let servers = [
         local_pid(&sched, &missing),
         local_pid(&sched, &doomed),
@@ -2736,14 +2745,16 @@ fn fiber_multi_call_preserves_server_down_reasons_and_decode_errors() {
         FiberFuture::from_body(build("multi-errors"), body).expect("stack alloc"),
     );
 
+    let mut bad_envelope = None;
     for _ in 0..40_000 {
         let _ = sched.run_one();
+        if bad_envelope.is_none() {
+            bad_envelope = take_call_server_message(&bad_messages);
+        }
         let doomed_received = sched
             .test_with_resident(&doomed, |p| p.inbox.message_len() != 0)
             .unwrap_or(false);
-        let bad_received = sched
-            .test_with_resident(&bad_reply, |p| p.inbox.message_len() != 0)
-            .unwrap_or(false);
+        let bad_received = bad_envelope.is_some();
         if doomed_received && bad_received {
             break;
         }
@@ -2768,8 +2779,7 @@ fn fiber_multi_call_preserves_server_down_reasons_and_decode_errors() {
             break;
         }
     }
-    let bad_envelope = take_message(&mut sched, &bad_reply)
-        .expect("the bad-reply server retains its exact request");
+    let bad_envelope = bad_envelope.expect("the bad-reply server retains its exact request");
     answer_envelope(
         &mut sched,
         &bad_reply,
@@ -2888,10 +2898,9 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 12_000_000);
 
-    // A plain process standing in for the pg scope `data_publisher` gen_server,
-    // registered under the scope name so pg_monitor resolves it by whereis.
+    // The actual host owns the pg scope reply, registered for whereis.
     let scope_name = erly_symbols::Atom::from_utf8(b"pg").expect("atom");
-    let scope = sched.test_admit_resident(SpawnOpts::default());
+    let (scope, scope_messages) = spawn_call_server(&mut sched);
     let scope_index = sched
         .atom_table()
         .intern(scope_name.as_str())
@@ -2944,7 +2953,7 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
     let mut envelope = None;
     for _ in 0..40_000 {
         let _ = sched.run_one();
-        if let Some(t) = take_message(&mut sched, &scope) {
+        if let Some(t) = take_call_server_message(&scope_messages) {
             envelope = Some(t);
             break;
         }
