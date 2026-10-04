@@ -416,7 +416,7 @@ fn direct_term_builder_commits_complete_inventory_and_unpublished_result_once() 
         .unwrap();
     second_commit.into_parts().0.publish_into(&mut second);
 
-    let stale = [first, second];
+    let original_roots = [first, second];
     let policy_before = heap.observation();
     let mut output = heap.with_term_scope(|scope| scope.small(97).unwrap());
     let output_before = output;
@@ -471,8 +471,13 @@ fn direct_term_builder_commits_complete_inventory_and_unpublished_result_once() 
     );
 
     heap.with_term_scope(|mut scope| {
-        for word in stale {
-            assert!(scope.with_term_ref(word, |_| ()).is_err());
+        // Fitting builds retain coordinates; moving builds rewrite the full
+        // inventory and reject the old coordinates. Both preserve exact roots.
+        for (original, current) in original_roots.into_iter().zip([first, second]) {
+            assert_eq!(
+                scope.with_term_ref(original, |_| ()).is_ok(),
+                original == current,
+            );
         }
         for word in [first, second] {
             scope.with_term_ref(word, |_| ()).unwrap();

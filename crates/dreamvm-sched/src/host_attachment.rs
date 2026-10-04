@@ -2241,6 +2241,7 @@ mod selected_tests {
     #[test]
     fn pending_host_send_retry_restores_the_same_semantic_source_head() {
         let Fixture {
+            kernel: _kernel,
             mut store,
             pid,
             key,
@@ -2289,6 +2290,7 @@ mod selected_tests {
     #[test]
     fn receive_settlement_retry_blocks_callback_until_a_later_pass() {
         let Fixture {
+            kernel: _kernel,
             mut store,
             pid,
             tracer,
@@ -2351,6 +2353,7 @@ mod selected_tests {
     #[test]
     fn exact_root_authority_observes_the_receive_trace_gate() {
         let Fixture {
+            kernel: _kernel,
             mut store,
             pid,
             directory,
@@ -2375,6 +2378,7 @@ mod selected_tests {
     #[test]
     fn trace_blocked_exit_becomes_ready_without_dispatching_callback() {
         let Fixture {
+            kernel: _kernel,
             mut store,
             pid,
             key,
