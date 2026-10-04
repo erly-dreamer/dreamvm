@@ -1092,7 +1092,9 @@ impl<'resume> ResumeContext<'resume> {
         self.begin_attempt()?;
         self.destination.install_trace_admission_ready()?;
         self.terminal = ResumeContextTerminal::Continued;
-        Ok(ResumeDisposition { kind: ResumeDispositionKind::Continued })
+        Ok(ResumeDisposition {
+            kind: ResumeDispositionKind::Continued,
+        })
     }
 
     /// Restore one completed regex result builder without repeating engine work.
@@ -3492,18 +3494,18 @@ pub struct YieldingResumeContext<'resume> {
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
-/// Retain mutation exclusion for this exact trace continuation.
-///
-/// # Errors
-/// Returns a failure when this context is terminal or admission fails.
-pub fn admit_trace_transaction(
-    &mut self,
-) -> Result<YieldingTracerModuleQualification, YieldingResumeFailure> {
-    self.require_active()?;
-    self.destination.admit_trace_transaction()
-}
-
 impl<'resume> YieldingResumeContext<'resume> {
+    /// Retain mutation exclusion for this exact trace continuation.
+    ///
+    /// # Errors
+    /// Returns a failure when this context is terminal or admission fails.
+    pub fn admit_trace_transaction(
+        &mut self,
+    ) -> Result<YieldingTracerModuleQualification, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.admit_trace_transaction()
+    }
+
     /// Qualify one current module tracer option while leaving parsing active.
     ///
     /// The scheduler retains the callback admission; this scalar answer is
