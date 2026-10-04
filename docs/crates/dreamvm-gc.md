@@ -31,11 +31,15 @@ allocation words separately from physical direct storage and reservation
 sizes. Tuple, cons and canonical identity costs advance the counter once after
 successful publication, including a commit whose subsequent detach fails.
 Preparation, reservation, reuse and collection relocation do not advance it.
-Fresh imported tuple, cons and identity words advance the same counter through
-the existing import report. Reused coordinates and canonical literal origins
-do not advance it. Binary and other cold-object semantic accounting remain
-explicitly uncovered; physical backing or descriptor bytes cannot substitute
-for OTP's allocation quantity.
+Fresh imported tuple, cons, identity and binary words advance the same counter
+through the existing import report. OTP's `erl_bits.h` defines the binary
+quantity: an inline HeapBits uses two header words plus its rounded machine-word
+payload; a leased window uses five SubBits words, with three BinRef words for
+the first admitted carrier. Aliases preserve the existing copy plan's carrier
+deduplication. Reused coordinates and canonical literal origins do not advance
+the counter. Direct binary construction and other cold-object semantic
+accounting remain explicitly uncovered; physical backing or descriptor bytes
+cannot substitute for OTP's allocation quantity.
 
 ## Purpose
 

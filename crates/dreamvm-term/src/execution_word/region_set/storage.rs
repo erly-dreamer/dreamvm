@@ -2189,8 +2189,8 @@ pub struct RegionSetFragmentInstallReport {
     pub imported_young_binary_words: usize,
     /// Fresh BinRef-equivalent lease records imported from the Fragment.
     pub imported_young_binary_leases: usize,
-    /// Newly copied tuple/cons and identity semantic words, excluding reused
-    /// coordinates and activated module literals.
+    /// Newly copied tuple/cons, identity and binary semantic words, excluding
+    /// reused coordinates and activated module literals.
     pub imported_allocation_words: usize,
 }
 
@@ -59183,6 +59183,10 @@ mod tests {
                 .install_fragment_copy(&domain.lease, Box::new([]), transit)
                 .unwrap_or_else(|_| panic!("inline Fragment binary copy must succeed"));
             assert_eq!(success.exported_roots.len(), 1);
+            assert_eq!(
+                success.imported_allocation_words,
+                2 + usize::try_from(bit_len.div_ceil(64)).unwrap()
+            );
             let root = success.exported_roots[0];
             assert!(matches!(
                 root.decode().unwrap(),
@@ -59195,9 +59199,9 @@ mod tests {
             assert_eq!(
                 projection.requested_bytes,
                 match data.len() {
-                    0 => 112,
-                    1 => 120,
-                    8 => 176,
+                    0 => 136,
+                    1 => 144,
+                    8 => 200,
                     _ => unreachable!("the inline boundary cohort is closed"),
                 }
             );
@@ -59249,6 +59253,7 @@ mod tests {
         let success = owner
             .install_fragment_copy(&domain.lease, Box::new([]), transit)
             .unwrap_or_else(|_| panic!("leased Fragment binary copy must succeed"));
+        assert_eq!(success.imported_allocation_words, 8);
         assert_eq!(success.exported_roots.len(), 2);
         assert_eq!(success.exported_roots[0], success.exported_roots[1]);
         let projection = owner_projection_state(&success.owner);
@@ -60796,6 +60801,7 @@ mod tests {
             let success = owner
                 .install_fragment_copy(&domain.lease, Box::new([]), transit)
                 .unwrap_or_else(|_| panic!("unaligned leased BitBinary copy must succeed"));
+            assert_eq!(success.imported_allocation_words, 8);
             let projection = owner_projection_state(&success.owner);
             assert_eq!(projection.requested_bytes, 224);
             assert_eq!(
@@ -60823,6 +60829,7 @@ mod tests {
             let success = owner
                 .install_fragment_copy(&domain.lease, Box::new([]), transit)
                 .unwrap_or_else(|_| panic!("distinct leased loci must copy"));
+            assert_eq!(success.imported_allocation_words, 16);
             let projection = owner_projection_state(&success.owner);
             assert_eq!(projection.requested_bytes, 336);
             assert_eq!(projection.descriptor.young_len, 12);
@@ -63501,7 +63508,7 @@ mod tests {
         );
         assert_eq!(imported.report.imported_young_binary_words, imported_words);
         assert_eq!(imported.report.imported_young_binary_leases, 1);
-        assert_eq!(imported.report.imported_allocation_words, 0);
+        assert_eq!(imported.report.imported_allocation_words, 8);
         assert_eq!(owner_projection_state(&owner).descriptor.cold_len, 2);
 
         let all_roots = imported

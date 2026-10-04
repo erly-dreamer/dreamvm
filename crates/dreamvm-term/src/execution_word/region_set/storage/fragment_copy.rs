@@ -509,6 +509,7 @@ pub(super) struct PlannedFragmentObject {
     pub(super) reused: Option<LiteralResidentCoordinate>,
     pub(super) binary_lease_slot: Option<usize>,
     pub(super) initializes_binary_lease: bool,
+    allocation_binary_carrier: Option<FragmentLocus>,
 }
 
 pub(super) enum PreparedFragmentBinary {
@@ -1227,6 +1228,7 @@ impl FragmentCopyPlan {
             let mut binary_input = None;
             let mut binary_lease_slot = None;
             let mut initializes_binary_lease = false;
+            let mut allocation_binary_carrier = None;
             let reused = reused_by_locus.get(&FragmentLocus::from(root)).copied();
             if let Some(coordinate) = reused {
                 let placement = match coordinate {
@@ -1247,6 +1249,7 @@ impl FragmentCopyPlan {
                     reused,
                     binary_lease_slot: None,
                     initializes_binary_lease: false,
+                    allocation_binary_carrier: None,
                 });
                 binary_inputs.push(None);
                 continue;
@@ -1720,6 +1723,17 @@ impl FragmentCopyPlan {
                             direct_words = direct_words
                                 .checked_add(word_count)
                                 .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                            // OTP erl_bits.h heap_bits_size: header, bit size and
+                            // payload machine words. C1's window tag is physical.
+                            if LiveB5Source::literal_origin_for_fragment(source, root).is_none() {
+                                let words = usize::try_from(bit_len.div_ceil(64))
+                                    .map_err(|_| FragmentHeapCopyRejection::Capacity)?
+                                    .checked_add(2)
+                                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                                imported_allocation_words = imported_allocation_words
+                                    .checked_add(words)
+                                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                            }
                             PreparedFragmentBinary::Inline {
                                 kind,
                                 bit_len,
@@ -1733,7 +1747,7 @@ impl FragmentCopyPlan {
                             carrier,
                         } => {
                             let zero_based_slot = match binary_slot_by_carrier.get(&carrier) {
-                                Some(slot) => *slot,
+                                Some((slot, _)) => *slot,
                                 None => {
                                     let zero_based_slot = first_descriptor_slot
                                         .checked_add(descriptor_inputs.len())
@@ -1747,7 +1761,7 @@ impl FragmentCopyPlan {
                                         ),
                                     ));
                                     if binary_slot_by_carrier
-                                        .insert(carrier, zero_based_slot)
+                                        .insert(carrier, (zero_based_slot, false))
                                         .is_some()
                                     {
                                         return Err(FragmentHeapCopyRejection::InvalidBinary);
@@ -1760,6 +1774,38 @@ impl FragmentCopyPlan {
                             direct_words = direct_words
                                 .checked_add(6)
                                 .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                            // OTP allocates one five-word SubBits per window
+                            // and one three-word BinRef per admitted carrier.
+                            if LiveB5Source::literal_origin_for_fragment(source, root).is_none() {
+                                // A literal window may have initialized the physical
+                                // seat without admitting a semantic BinRef debit.
+                                // Only charged carrier loci in the same immutable
+                                // backing qualify a prior plan's debit.
+                                let previous_debit = reuse
+                                    .and_then(|(_, _, previous)| previous)
+                                    .is_some_and(|(sources, plans)| {
+                                        sources.iter().zip(plans).any(|(previous_source, plan)| {
+                                            previous_source.fragment_identity()
+                                                == source.fragment_identity()
+                                                && plan.objects.iter().any(|object| {
+                                                    object.allocation_binary_carrier
+                                                        == Some(carrier)
+                                                })
+                                        })
+                                    });
+                                let (_, charged) = binary_slot_by_carrier
+                                    .get_mut(&carrier)
+                                    .expect("the admitted carrier retains its physical seat");
+                                let first_debit = !*charged && !previous_debit;
+                                *charged = true;
+                                if first_debit {
+                                    allocation_binary_carrier = Some(carrier);
+                                }
+                                let words = 5 + 3 * usize::from(first_debit);
+                                imported_allocation_words = imported_allocation_words
+                                    .checked_add(words)
+                                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                            }
                             PreparedFragmentBinary::Leased {
                                 kind,
                                 bit_len,
@@ -1784,6 +1830,7 @@ impl FragmentCopyPlan {
                 reused,
                 binary_lease_slot,
                 initializes_binary_lease,
+                allocation_binary_carrier,
             });
             binary_inputs.push(binary_input);
         }
@@ -2024,7 +2071,7 @@ impl FragmentCopyPlan {
                     bytes.checked_add(
                         planning_payload_bytes(
                             binary_slot_by_carrier.capacity(),
-                            size_of::<(FragmentLocus, usize)>(),
+                            size_of::<(FragmentLocus, (usize, bool))>(),
                         )
                         .ok()?,
                     )
@@ -2148,7 +2195,7 @@ impl FragmentCopyPlan {
                 + size_of::<Vec<VisitFrame>>()
                 + size_of::<HashMap<FragmentLocus, UnplacedFragmentBinary>>()
                 + size_of::<HashMap<FragmentLocus, ResidentBinaryLeaseDescriptor>>()
-                + size_of::<HashMap<FragmentLocus, usize>>()
+                + size_of::<HashMap<FragmentLocus, (usize, bool)>>()
                 + size_of::<HashMap<FragmentLocus, ContainedResourceDescriptor>>()
                 + size_of::<HashMap<FragmentLocus, ContainedMagicRefDescriptor>>()
                 + size_of::<HashMap<FragmentLocus, usize>>()
