@@ -46,6 +46,10 @@ run() ->
     %% --- compiled match-spec round-trip via match_spec_run/2 ---
     List = [1, 2, 3],
     [true, true, true] = ets:match_spec_run(List, MS),
+    Copy = binary_to_term(term_to_binary(MS)),
+    true = MS =:= Copy,
+    true = ets:is_compiled_ms(Copy),
+    [true, true, true] = ets:match_spec_run(List, Copy),
 
     %% The internal runner preserves an arbitrary accumulator as the tail.
     tail_atom = ets:match_spec_run_r([], MS, tail_atom),
