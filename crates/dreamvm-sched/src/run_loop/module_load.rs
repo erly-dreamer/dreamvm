@@ -492,6 +492,19 @@ impl Scheduler {
         for (module, flight, prepared) in ready {
             self.install_prepared_autoload(module, flight, prepared);
         }
+        let publications = self
+            .env
+            .autoload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .poll_publication_retries(&mut context);
+        for (module, flight) in publications {
+            self.finish_autoload_coordinator(
+                module.atom().clone(),
+                flight,
+                dreamvm_interp::OnLoadCoordinatorPhase::PublishReady,
+            );
+        }
     }
 
     fn advance_autoload_coordinator_admission(&mut self) {
@@ -686,9 +699,53 @@ impl Scheduler {
             .atom_table
             .existing(module.as_str())
             .expect("an autoload coordinator module belongs to the VM atom table");
+        if !self
+            .env
+            .autoload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .accepts_coordinator_terminal(&module_index, flight)
+        {
+            return;
+        }
         let completion = match phase {
             dreamvm_interp::OnLoadCoordinatorPhase::PublishReady => {
-                match self.publish_pending_on_load(module.clone()) {
+                let admission = self
+                    .env
+                    .code_server
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation);
+                let permission = match admission {
+                    dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => {
+                        permission
+                    }
+                    dreamvm_code_server::CodePermissionAdmission::Busy(retry) => {
+                        self.env
+                            .autoload
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .install_publication_retry(
+                                &module_index,
+                                flight,
+                                Box::pin(retry.wait()),
+                            );
+                        return;
+                    }
+                    dreamvm_code_server::CodePermissionAdmission::Closed => {
+                        self.finish_autoload_flight(
+                            &module_index,
+                            flight,
+                            AutoloadCompletion::Failed("code server closed".to_owned()),
+                        );
+                        return;
+                    }
+                };
+                let publication = self.publish_pending_on_load(&permission, module.clone());
+                if let Err(incident) = permission.release() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                match publication {
                     Ok(result) if crate::code_service::code_value_is_true(&result) => {
                         AutoloadCompletion::Loaded
                     }
@@ -1337,7 +1394,9 @@ mod tests {
             dreamvm_code_server::LoadResult::Loaded
         );
 
-        drop(permission);
+        permission
+            .release()
+            .expect("fixture permission releases outside the registry guard");
         let waiter = caller(&scheduler, 4);
         let flight = match scheduler
             .env

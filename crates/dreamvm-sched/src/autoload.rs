@@ -73,6 +73,9 @@ enum FlightPhase {
     },
     CoordinatorAdmission,
     CoordinatorRunning,
+    PublicationRetry {
+        retry: crate::code_service::ModuleActivationRetryFuture,
+    },
 }
 
 struct Flight {
@@ -267,7 +270,8 @@ impl AutoloadCoordinator {
                     .poll(context)
                     .is_ready()
                     .then(|| module.clone()),
-                FlightPhase::Loading
+                FlightPhase::PublicationRetry { .. }
+                | FlightPhase::Loading
                 | FlightPhase::CoordinatorAdmission
                 | FlightPhase::CoordinatorRunning => None,
             })
@@ -289,6 +293,53 @@ impl AutoloadCoordinator {
             prepared.push((module, flight.id, candidate));
         }
         prepared
+    }
+
+    /// Qualify the exact completed hook before any code publication side effect.
+    pub(crate) fn accepts_coordinator_terminal(
+        &self,
+        module: &AtomIndex,
+        flight_id: FlightId,
+    ) -> bool {
+        self.flights.get(module).is_some_and(|flight| {
+            flight.id == flight_id && matches!(flight.phase, FlightPhase::CoordinatorRunning)
+        })
+    }
+
+    pub(crate) fn install_publication_retry(
+        &mut self,
+        module: &AtomIndex,
+        flight_id: FlightId,
+        retry: crate::code_service::ModuleActivationRetryFuture,
+    ) -> bool {
+        let Some(flight) = self.flights.get_mut(module) else {
+            return false;
+        };
+        if flight.id != flight_id || !matches!(flight.phase, FlightPhase::CoordinatorRunning) {
+            return false;
+        }
+        // The hook is already complete. Only its publication resumes.
+        flight.phase = FlightPhase::PublicationRetry { retry };
+        true
+    }
+
+    pub(crate) fn poll_publication_retries(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+    ) -> Vec<(AtomIndex, FlightId)> {
+        self.flights
+            .iter_mut()
+            .filter_map(|(module, flight)| {
+                let FlightPhase::PublicationRetry { retry } = &mut flight.phase else {
+                    return None;
+                };
+                if retry.as_mut().poll(context).is_pending() {
+                    return None;
+                }
+                flight.phase = FlightPhase::CoordinatorRunning;
+                Some((module.clone(), flight.id))
+            })
+            .collect()
     }
 
     /// Whether an off-thread preparation still belongs to the active flight.

@@ -3430,9 +3430,19 @@ impl Scheduler {
             );
             return;
         }
-        let outcome = server
-            .delete_current(self.active_code_permission(), &module)
-            .expect("the retained operation owns the exact Mutation permission");
+        let outcome = match server.delete_current(self.active_code_permission(), &module) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                drop(server);
+                self.finish_code_operation(code_reply(
+                    Err(code_service_exception(&format!(
+                        "code deletion refused: {error:?}"
+                    ))),
+                    reductions,
+                ));
+                return;
+            }
+        };
         drop(server);
         let result = match outcome {
             DeleteResult::Deleted => {
