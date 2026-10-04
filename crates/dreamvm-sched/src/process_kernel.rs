@@ -2141,7 +2141,7 @@ enum PreparedSelectedRelationshipTraceEvent {
 }
 
 #[cfg(feature = "beam")]
-struct PreparedSelectedRelationshipTrace {
+pub(crate) struct PreparedSelectedRelationshipTrace {
     cursor: usize,
     events: Vec<PreparedSelectedRelationshipTraceEvent>,
     ports: Option<dreamvm_port::PreparedSelectedTracePortBatch>,
@@ -2156,7 +2156,7 @@ impl PreparedSelectedRelationshipTrace {
             .any(|event| matches!(event, PreparedSelectedRelationshipTraceEvent::Module(_)))
     }
 
-    fn retire(mut self) -> std::thread::Result<()> {
+    pub(crate) fn retire(mut self) -> std::thread::Result<()> {
         let mut first = None;
         for event in self.events.drain(..) {
             let retired = match event {

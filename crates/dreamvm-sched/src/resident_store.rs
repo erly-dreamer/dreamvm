@@ -755,6 +755,9 @@ pub(crate) struct ResidentBody {
     pub(crate) pending_owner_exit: Option<crate::process_kernel::PendingSelectedResidentTerminal>,
     /// Coalesced stable-ingress and selected system-task retry nomination.
     pending_service: Option<PendingResidentServiceRetry>,
+    /// One accepted relationship event retained by the same Service membership.
+    #[cfg(feature = "beam")]
+    pending_relationship_trace: Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
     /// Fully prepared selected close retained while a Rust host finishes one
     /// deferred terminal callback. This heap-independent owner drops before
     /// the resident process and its heap.
@@ -943,6 +946,8 @@ impl ResidentBody {
             pending_owner_exit,
 
             pending_service,
+            #[cfg(feature = "beam")]
+            pending_relationship_trace,
 
             deferred_owner_exit,
             process,
@@ -963,6 +968,9 @@ impl ResidentBody {
         let _: &Option<crate::process_kernel::PendingSelectedResidentTerminal> = pending_owner_exit;
 
         let _: &Option<PendingResidentServiceRetry> = pending_service;
+        #[cfg(feature = "beam")]
+        let _: &Option<crate::process_kernel::PreparedSelectedRelationshipTrace> =
+            pending_relationship_trace;
 
         let _: &Option<crate::process_kernel::PreparedSelectedResidentTerminal> =
             deferred_owner_exit;
@@ -1027,6 +1035,8 @@ impl ResidentBody {
             pending_owner_exit: None,
 
             pending_service: None,
+            #[cfg(feature = "beam")]
+            pending_relationship_trace: None,
 
             deferred_owner_exit: None,
             process,
@@ -3673,6 +3683,69 @@ impl ResidentStore {
         lease.restore_origin()
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_pending_relationship_trace(
+        &mut self,
+        pid: &Pid,
+    ) -> Result<
+        Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
+        (
+            ResidentSeatError,
+            Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
+        ),
+    > {
+        self.claim_current_thread().map_err(|error| (error, None))?;
+        let Some(mut lease) = self.lease_pid(pid).map_err(|error| (error, None))? else {
+            return Ok(None);
+        };
+        let trace = lease.body_mut().pending_relationship_trace.take();
+        match lease.restore_origin() {
+            Ok(()) => Ok(trace),
+            Err(error) => Err((error, trace)),
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn retain_pending_relationship_trace(
+        &mut self,
+        pid: &Pid,
+        source: &mut Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
+    ) -> Result<(), ResidentSeatError> {
+        self.claim_current_thread()?;
+        let Some(mut lease) = self.lease_pid(pid)? else {
+            return Err(ResidentSeatError::StaleDirectory);
+        };
+        assert!(
+            lease.body().pending_relationship_trace.is_none(),
+            "one Service owns one relationship trace front"
+        );
+        // Validate the only fallible restoration edge before transferring the
+        // resource-bearing source into the exact resident body.
+        if let LeaseOrigin::Queued(gap) = lease.origin {
+            let slot = lease.address.slot;
+            lease.store_mut().prevalidate_withdrawn_gap(slot, gap)?;
+        }
+        lease.body_mut().pending_relationship_trace = source.take();
+        lease
+            .restore_origin()
+            .expect("the validated origin remains unchanged during source attachment");
+        Ok(())
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn resident_has_pending_relationship_trace(
+        &mut self,
+        pid: &Pid,
+    ) -> Result<bool, ResidentSeatError> {
+        self.claim_current_thread()?;
+        let Some(lease) = self.lease_pid(pid)? else {
+            return Ok(false);
+        };
+        let pending = lease.body().pending_relationship_trace.is_some();
+        lease.restore_origin()?;
+        Ok(pending)
+    }
+
     /// Whether one exact live resident already has a service retry authority.
     pub(crate) fn resident_has_pending_service(
         &self,
@@ -5382,6 +5455,8 @@ impl<'store> RunLease<'store> {
             pending_owner_exit: _,
 
             pending_service,
+            #[cfg(feature = "beam")]
+            pending_relationship_trace,
 
             deferred_owner_exit: _,
             process: _,
@@ -5399,6 +5474,9 @@ impl<'store> RunLease<'store> {
         let _: &bool = pending_self_signal_drain;
 
         let _: &Option<PendingResidentServiceRetry> = pending_service;
+        #[cfg(feature = "beam")]
+        let _: &Option<crate::process_kernel::PreparedSelectedRelationshipTrace> =
+            pending_relationship_trace;
         let _: fn(&ResidentBody) = ResidentBody::assert_gc_field_contract;
         Ok(())
     }
@@ -5459,6 +5537,8 @@ impl<'store> RunLease<'store> {
             process,
 
             heap,
+            #[cfg(feature = "beam")]
+            pending_relationship_trace: _,
         } = self
             .body
             .as_deref_mut()
@@ -5863,6 +5943,8 @@ impl<'store> RunLease<'store> {
             deferred_owner_exit: _,
             process,
             heap,
+            #[cfg(feature = "beam")]
+            pending_relationship_trace: _,
         } = self
             .body
             .as_deref_mut()
@@ -8339,6 +8421,15 @@ impl CloseTransaction<'_> {
         trace.take()
     }
 
+    /// Withdraw an accepted relationship event from the close-owned body.
+    /// Its callback sources retire after resident and directory destruction.
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_relationship_trace_retirement(
+        &mut self,
+    ) -> Option<crate::process_kernel::PreparedSelectedRelationshipTrace> {
+        self.body_mut().pending_relationship_trace.take()
+    }
+
     pub(crate) fn take_startup_cleanup(&mut self) -> Option<ExactChildCleanup> {
         self.body_mut().startup_cleanup.take()
     }
@@ -8394,6 +8485,8 @@ fn drop_terminal_resident_body(body: Box<ResidentBody>) -> std::thread::Result<(
         pending_owner_exit,
 
         pending_service,
+        #[cfg(feature = "beam")]
+        pending_relationship_trace,
 
         deferred_owner_exit,
         process,
@@ -8424,6 +8517,17 @@ fn drop_terminal_resident_body(body: Box<ResidentBody>) -> std::thread::Result<(
     catch_terminal_drop(pending_owner_exit, &mut first);
 
     catch_terminal_drop(pending_service, &mut first);
+    #[cfg(feature = "beam")]
+    if let Some(trace) = pending_relationship_trace {
+        let retired = trace.retire();
+        if let Err(incident) = retired {
+            if first.is_none() {
+                first = Some(incident);
+            } else {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+    }
 
     catch_terminal_drop(deferred_owner_exit, &mut first);
     catch_terminal_drop(process, &mut first);
