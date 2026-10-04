@@ -43,8 +43,10 @@ Three modules, all pure (no per-VM container, no I/O):
   - `MetaPattern` and `MetaTracer`: the validated per-MFA meta source and its
     process, port, or module tracer selection. Meta records live in a table
     distinct from ordinary call patterns, matching OTP's separate
-    `ERTS_BPF_META_TRACE` class. DREAM retains this state but does not yet
-    execute meta events or expose meta `trace_info` read-back.
+    `ERTS_BPF_META_TRACE` class. The call boundary consumes the canonical
+    record independently of ordinary process call flags. Meta read-back uses
+    the same record; a status callback that removes the tracer preserves the
+    match source and leaves an explicit removed selection.
   - `MfaKey`: the `{module, function, arity}` pattern-table key (`arity =
     u32::MAX` is the wildcard).
   - `OnLoadPattern`: the session's deferred `trace_pattern(on_load, ...)`

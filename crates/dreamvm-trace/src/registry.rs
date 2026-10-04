@@ -297,7 +297,8 @@ pub enum ProfilePatternState {
 /// OTP keeps this identity beside the meta match program in
 /// `BpMetaTracer`. DREAM retains the same state separately from ordinary call
 /// patterns so a meta install cannot activate the ordinary call-trace path.
-/// Meta-event execution and `trace_info` read-back are not implemented yet.
+/// The call boundary emits meta events independently of ordinary process
+/// call flags. `trace_info` reads this selection and its match source.
 #[derive(Debug, Clone)]
 pub enum MetaTracer {
     /// Installed meta breakpoint whose status callback cleared its tracer.
@@ -323,7 +324,7 @@ pub enum MetaTracer {
 /// This record is deliberately distinct from [`TraceRegistry::patterns`].
 /// The ordinary call emitter and `trace_info(MFA, traced | match_spec)` consult
 /// only that ordinary table, so retained meta state cannot leak into the
-/// ordinary call surface while meta execution remains unfinished.
+/// ordinary call surface.
 #[derive(Debug, Clone)]
 pub struct MetaPattern {
     /// Non-repeating publication generation of this exact canonical row.
