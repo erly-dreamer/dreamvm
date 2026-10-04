@@ -12609,13 +12609,6 @@ struct ResidentYieldingTraceChange {
     continuation: dreamvm_process::SelectedTraceChangeContinuation,
 }
 
-struct SelectedProcessTraceChange {
-    owner: ExecutionModuleDispatchBorrow,
-    resume_ip: usize,
-    dispatch: SelectedTracePatternDispatch,
-    continuation: dreamvm_process::SelectedTraceChangeContinuation,
-}
-
 /// Canonical process-resident owner of one selected yielding continuation and
 /// every value it retains across slices.
 struct ResidentYieldingBif {
@@ -13409,7 +13402,6 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
 
     /// Selected trace-pattern source detach and compiler continuation.
     selected_trace_pattern_compile: Option<SelectedTracePatternCompileHolder>,
-    selected_process_trace_change: Option<SelectedProcessTraceChange>,
 
     /// Root-free selected call matcher and its destination-build baton.
     selected_call_trace: Option<SelectedCallTraceEvaluationHolder>,
@@ -15795,8 +15787,7 @@ fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arity: u32) -> 
             }
             matches!(
                 (func_name, arity),
-                ("trace", 3)
-                    | ("trace_pattern", 2)
+                ("trace_pattern", 2)
                     | ("trace_pattern", 3)
                     | ("module_loaded", 1)
                     | ("loaded", 0)
@@ -15834,52 +15825,6 @@ enum SelectedTracePatternSourceKind {
     Pause,
     Restart,
     Compile,
-}
-
-struct SelectedProcessTraceFlags {
-    flags: u32,
-    tracer: dreamvm_trace::registry::SelectedTraceDestination,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SelectedProcessTraceFlagsRejection {
-    Badarg,
-    UnsupportedTracer,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SelectedProcessTraceFlagDisposition {
-    Supported,
-    UnsupportedTracer,
-    Badarg,
-}
-
-#[derive(Default)]
-struct SelectedProcessTraceFlagScan {
-    unsupported_tracer: bool,
-    badarg: bool,
-}
-
-impl SelectedProcessTraceFlagScan {
-    fn observe(&mut self, disposition: SelectedProcessTraceFlagDisposition) {
-        match disposition {
-            SelectedProcessTraceFlagDisposition::Supported => {}
-            SelectedProcessTraceFlagDisposition::UnsupportedTracer => {
-                self.unsupported_tracer = true;
-            }
-            SelectedProcessTraceFlagDisposition::Badarg => self.badarg = true,
-        }
-    }
-
-    fn finish(self, proper: bool) -> Option<SelectedProcessTraceFlagsRejection> {
-        if self.badarg || !proper {
-            Some(SelectedProcessTraceFlagsRejection::Badarg)
-        } else if self.unsupported_tracer {
-            Some(SelectedProcessTraceFlagsRejection::UnsupportedTracer)
-        } else {
-            None
-        }
-    }
 }
 
 struct SelectedTracePatternCallSubject {
@@ -16539,198 +16484,6 @@ fn decode_selected_boolean(
             Err(())
         }
     })
-}
-
-fn selected_trace_has_module_option(
-    context: &dreamvm_process::ProcessTermContext<'_>,
-    word: ExecutionWord,
-) -> bool {
-    with_selected_resident_term(context, word, |flags| {
-        let mut found = false;
-        flags
-            .visit_list(usize::MAX, |item| {
-                let RegionSetListItem::Element(item) = item else {
-                    return false;
-                };
-                found = item.tuple_arity().ok().flatten() == Some(3)
-                    && item
-                        .with_tuple_element(0, |tag| tag.atom_name_is("tracer"))
-                        .ok()
-                        .flatten()
-                        .and_then(Result::ok)
-                        .unwrap_or(false);
-                !found
-            })
-            .map_err(|_| ())?;
-        Ok(found)
-    })
-    .unwrap_or(false)
-}
-
-fn decode_selected_process_trace_flags(
-    context: &dreamvm_process::ProcessTermContext<'_>,
-    word: ExecutionWord,
-    default_tracer: &Pid,
-) -> Result<SelectedProcessTraceFlags, SelectedProcessTraceFlagsRejection> {
-    with_selected_resident_term(context, word, |flag_list| {
-        let mut flags = 0_u32;
-        let mut tracer = None;
-        let mut scan = SelectedProcessTraceFlagScan::default();
-        let visit = flag_list
-            .visit_list(usize::MAX, |item| {
-                let RegionSetListItem::Element(item) = item else {
-                    scan.observe(SelectedProcessTraceFlagDisposition::Badarg);
-                    return false;
-                };
-                let arity = item.tuple_arity().ok().flatten();
-                if arity == Some(2) {
-                    let tag_is_tracer = item
-                        .with_tuple_element(0, |tag| tag.atom_name_is("tracer"))
-                        .ok()
-                        .flatten()
-                        .and_then(Result::ok)
-                        .unwrap_or(false);
-                    if !tag_is_tracer {
-                        scan.observe(SelectedProcessTraceFlagDisposition::Badarg);
-                        return true;
-                    }
-                    let decoded = item
-                        .with_tuple_element(1, |value| {
-                            if let Ok(Some(pid)) = value.with_pid(Clone::clone) {
-                                Ok(Some(
-                                    dreamvm_trace::registry::SelectedTraceDestination::Process(pid),
-                                ))
-                            } else if let Some(port) = value.as_port().ok().flatten() {
-                                Ok(Some(
-                                    dreamvm_trace::registry::SelectedTraceDestination::Port(port),
-                                ))
-                            } else {
-                                Err(SelectedProcessTraceFlagsRejection::Badarg)
-                            }
-                        })
-                        .ok()
-                        .flatten();
-                    match decoded {
-                        Some(Ok(Some(pid))) => tracer = Some(pid),
-                        Some(Err(error)) => {
-                            scan.observe(match error {
-                                SelectedProcessTraceFlagsRejection::Badarg => {
-                                    SelectedProcessTraceFlagDisposition::Badarg
-                                }
-                                SelectedProcessTraceFlagsRejection::UnsupportedTracer => {
-                                    SelectedProcessTraceFlagDisposition::UnsupportedTracer
-                                }
-                            });
-                        }
-                        _ => {
-                            scan.observe(SelectedProcessTraceFlagDisposition::Badarg);
-                        }
-                    }
-                    return true;
-                }
-                if arity == Some(3) {
-                    let module_tracer = item
-                        .with_tuple_element(0, |tag| tag.atom_name_is("tracer"))
-                        .ok()
-                        .flatten()
-                        .and_then(Result::ok)
-                        .unwrap_or(false)
-                        && item
-                            .with_tuple_element(1, |module| module.as_atom())
-                            .ok()
-                            .flatten()
-                            .and_then(Result::ok)
-                            .flatten()
-                            .is_some();
-                    scan.observe(if module_tracer {
-                        SelectedProcessTraceFlagDisposition::UnsupportedTracer
-                    } else {
-                        SelectedProcessTraceFlagDisposition::Badarg
-                    });
-                    return true;
-                }
-                let atom = item.as_atom().ok().flatten();
-                let Some(atom) = atom else {
-                    scan.observe(SelectedProcessTraceFlagDisposition::Badarg);
-                    return true;
-                };
-                let Some(flag) = dreamvm_trace::flags::flag_from_atom(atom.as_str()) else {
-                    scan.observe(SelectedProcessTraceFlagDisposition::Badarg);
-                    return true;
-                };
-                let supported = dreamvm_trace::flags::TRACE_CALLS
-                    | dreamvm_trace::flags::TRACE_ARITY_ONLY
-                    | dreamvm_trace::flags::TRACE_SEND
-                    | dreamvm_trace::flags::TRACE_RECEIVE
-                    | dreamvm_trace::flags::TRACE_GC
-                    | dreamvm_trace::flags::TRACE_TS_TYPE_MASK;
-                if flag & !supported != 0 {
-                    scan.observe(SelectedProcessTraceFlagDisposition::Badarg);
-                    return true;
-                }
-                flags |= flag;
-                scan.observe(SelectedProcessTraceFlagDisposition::Supported);
-                true
-            })
-            .map_err(|_| ())?;
-        if let Some(rejection) = scan.finish(matches!(visit, RegionSetListVisit::Proper { .. })) {
-            return Ok(Err(rejection));
-        }
-        Ok(Ok(SelectedProcessTraceFlags {
-            flags,
-            tracer: tracer.unwrap_or_else(|| {
-                dreamvm_trace::registry::SelectedTraceDestination::Process(default_tracer.clone())
-            }),
-        }))
-    })
-    .map_err(|_| SelectedProcessTraceFlagsRejection::Badarg)?
-}
-
-#[cfg(test)]
-mod selected_process_trace_flag_tests {
-    use super::{
-        SelectedProcessTraceFlagDisposition as Disposition, SelectedProcessTraceFlagScan,
-        SelectedProcessTraceFlagsRejection as Rejection,
-    };
-
-    fn classify(dispositions: &[Disposition], proper: bool) -> Option<Rejection> {
-        let mut scan = SelectedProcessTraceFlagScan::default();
-        for disposition in dispositions {
-            scan.observe(*disposition);
-        }
-        scan.finish(proper)
-    }
-
-    #[test]
-    fn malformed_trace_options_override_unsupported_targets_in_every_order() {
-        assert_eq!(
-            classify(&[Disposition::UnsupportedTracer, Disposition::Badarg], true),
-            Some(Rejection::Badarg)
-        );
-        assert_eq!(
-            classify(&[Disposition::Badarg, Disposition::UnsupportedTracer], true),
-            Some(Rejection::Badarg)
-        );
-    }
-
-    #[test]
-    fn improper_trace_tail_overrides_an_unsupported_target() {
-        assert_eq!(
-            classify(&[Disposition::UnsupportedTracer], false),
-            Some(Rejection::Badarg)
-        );
-    }
-
-    #[test]
-    fn wholly_valid_unsupported_target_remains_notsup() {
-        assert_eq!(
-            classify(
-                &[Disposition::Supported, Disposition::UnsupportedTracer],
-                true
-            ),
-            Some(Rejection::UnsupportedTracer)
-        );
-    }
 }
 
 fn decode_selected_trace_pattern_subject(
@@ -17525,7 +17278,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             next_resident_module_info_generation: _next_resident_module_info_generation,
 
             selected_trace_pattern_compile: _selected_trace_pattern_compile,
-            selected_process_trace_change: _selected_process_trace_change,
 
             selected_call_trace: _selected_call_trace,
 
@@ -17873,7 +17625,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             next_resident_module_info_generation: Some(core::num::NonZeroU64::MIN),
 
             selected_trace_pattern_compile: None,
-            selected_process_trace_change: None,
 
             selected_call_trace: None,
 
@@ -23799,12 +23550,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .yielding_bif
             .as_mut()
             .and_then(|wrapper| wrapper.trace_change.as_mut())
-            .and_then(|holder| holder.continuation.take_unsubmitted_source())
-            .or_else(|| {
-                self.selected_process_trace_change
-                    .as_mut()
-                    .and_then(|holder| holder.continuation.take_unsubmitted_source())
-            });
+            .and_then(|holder| holder.continuation.take_unsubmitted_source());
         if let Some(source) = source {
             self.retain_unsubmitted_trace_source(source);
         }
@@ -23837,15 +23583,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.retain_resident_code_mutation_retirement(
             ResidentCodeMutationRetirement::TraceCleanup(cleanup),
         );
-    }
-
-    fn retire_selected_process_trace_change(&mut self) {
-        if let Some(mut holder) = self.selected_process_trace_change.take() {
-            if let Some(source) = holder.continuation.take_unsubmitted_source() {
-                self.retain_unsubmitted_trace_source(source);
-            }
-            contain_inline_owned_drop(holder);
-        }
     }
 
     fn prevalidate_selected_nif_init(&self) -> Result<(), ResidentNifInitFailure> {
@@ -45337,7 +45074,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         contain_inline_owned_drop(self.resident_port_source.take());
         contain_inline_owned_drop(self.parked_port_request.take());
         self.parked_resident_ets_folds.clear();
-        self.retire_selected_process_trace_change();
         self.selected_trace_pattern_compile = None;
         self.exception = Some(exception);
     }
@@ -56763,22 +56499,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Some(self.try_intercept_selected_module_info(arity, site, dest_arity));
         }
 
-        if module_name == "erlang" && func_name == "trace" && arity == 3 {
-            // Module tracers run the actual public wrapper's loading and error
-            // normalization before the rooted selected internal trace producer.
-            if self
-                .proc_ctx
-                .as_deref()
-                .and_then(|ctx| ctx.term_context)
-                .is_some_and(|terms| {
-                    selected_trace_has_module_option(terms, self.process.x_regs[2])
-                })
-            {
-                return None;
-            }
-            return Some(self.try_intercept_selected_trace(site, dest_arity));
-        }
-
         if func_name == "trace_pattern"
             && ((module_name == "erlang" && matches!(arity, 2 | 3))
                 || (module_name == "erts_internal" && matches!(arity, 3 | 4)))
@@ -57165,196 +56885,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.process
             .request_bif_session_materialization("erts_internal", "trace_pattern", 4)
             .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)
-    }
-
-    fn selected_trace_badarg(&mut self) -> InterpError {
-        self.process
-            .request_bif_badarg_materialization("erlang", "trace", 3)
-            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)
-    }
-
-    fn selected_trace_notsup(&mut self) -> InterpError {
-        self.process
-            .request_bif_atom_materialization("notsup", 17, "erlang", "trace", 3)
-            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)
-    }
-
-    fn finish_selected_trace_count(
-        &mut self,
-        dispatch: SelectedTracePatternDispatch,
-        count: i64,
-    ) -> Result<DispatchStep, InterpError> {
-        let value = self
-            .proc_ctx
-            .as_deref()
-            .and_then(|ctx| ctx.term_context)
-            .ok_or(SelectedTracePatternSourceFailure::SourceUnavailable)?
-            .small_word(count)
-            .map_err(|_| {
-                InterpError::SelectedTracePatternSourceFailed(
-                    SelectedTracePatternSourceFailure::SourceUnavailable,
-                )
-            })?;
-        let tail = matches!(
-            dispatch.site,
-            ModuleInfoDispatchSite::CallExtOnly
-                | ModuleInfoDispatchSite::ApplyLast
-                | ModuleInfoDispatchSite::CallFunLast
-                | ModuleInfoDispatchSite::Apply2Last
-                | ModuleInfoDispatchSite::Apply3Last
-        );
-        trace_call_ext_intercept(tail, "erlang", "trace", dispatch.destination_arity);
-        self.process.x_regs[0] = value;
-        if tail {
-            self.tail_return_step()
-        } else {
-            self.process.ip += 1;
-            Ok(DispatchStep::Continue)
-        }
-    }
-
-    fn try_intercept_selected_trace(
-        &mut self,
-        site: DispatchSite,
-        destination_arity: u32,
-    ) -> Result<DispatchStep, InterpError> {
-        let dispatch = SelectedTracePatternDispatch {
-            site: site.into(),
-            destination_arity,
-        };
-        if self.process.selected_process_trace_change.is_some() {
-            return self.resume_selected_process_trace_change(dispatch);
-        }
-        let Some(ctx) = self.proc_ctx.as_deref() else {
-            return Err(self.selected_trace_badarg());
-        };
-        let (Some(_), Some(terms)) = (ctx.vm_registries, ctx.term_context) else {
-            return Err(self.selected_trace_badarg());
-        };
-        let target = match decode_selected_pid(terms, self.process.x_regs[0]) {
-            Ok(target) => target,
-            Err(()) => return Err(self.selected_trace_badarg()),
-        };
-        let enable = match decode_selected_boolean(terms, self.process.x_regs[1]) {
-            Ok(enable) => enable,
-            Err(()) => return Err(self.selected_trace_badarg()),
-        };
-        let parsed = match decode_selected_process_trace_flags(
-            terms,
-            self.process.x_regs[2],
-            &self.process.pid,
-        ) {
-            Ok(parsed) => parsed,
-            Err(SelectedProcessTraceFlagsRejection::Badarg) => {
-                return Err(self.selected_trace_badarg());
-            }
-            Err(SelectedProcessTraceFlagsRejection::UnsupportedTracer) => {
-                return Err(self.selected_trace_notsup());
-            }
-        };
-        if let dreamvm_trace::registry::SelectedTraceDestination::Port(port) = &parsed.tracer {
-            // A table observation qualifies the handle against this exact VM
-            // and checks its current admitted lifecycle before any flag write.
-            let alive = self
-                .proc_ctx
-                .as_deref()
-                .and_then(|ctx| ctx.port_table.as_deref())
-                .and_then(|table| table.is_port_open(port).ok());
-            if alive != Some(true) {
-                return Err(self.selected_trace_badarg());
-            }
-        }
-        let selected_events = parsed.flags
-            & (dreamvm_trace::flags::TRACE_CALLS
-                | dreamvm_trace::flags::TRACE_SEND
-                | dreamvm_trace::flags::TRACE_RECEIVE
-                | dreamvm_trace::flags::TRACE_GC);
-        if selected_events == 0 {
-            return Err(self.selected_trace_badarg());
-        }
-        let destination = match parsed.tracer {
-            dreamvm_trace::registry::SelectedTraceDestination::Process(pid) => {
-                dreamvm_error::YieldingTraceDestination::Process(pid)
-            }
-            dreamvm_trace::registry::SelectedTraceDestination::Port(port) => {
-                dreamvm_error::YieldingTraceDestination::Port(port)
-            }
-            dreamvm_trace::registry::SelectedTraceDestination::Module { module, state } => {
-                dreamvm_error::YieldingTraceDestination::Module { module, state }
-            }
-        };
-        self.process.selected_process_trace_change = Some(SelectedProcessTraceChange {
-            owner: self.cur_module.owner().dispatch_borrow(),
-            resume_ip: self.process.ip,
-            dispatch,
-            continuation: dreamvm_process::SelectedTraceChangeContinuation::new(
-                target.clone(),
-                dreamvm_error::YieldingTrace4Request {
-                    purpose: dreamvm_error::YieldingTrace4Purpose::Ordinary,
-                    session_id: dreamvm_trace::registry::SESSION_DEFAULT,
-                    target: dreamvm_error::YieldingTraceTarget::Process(target),
-                    enable,
-                    flags: parsed.flags,
-                    destination: Some(destination),
-                },
-                None,
-            ),
-        });
-        self.resume_selected_process_trace_change(dispatch)
-    }
-
-    fn resume_selected_process_trace_change(
-        &mut self,
-        dispatch: SelectedTracePatternDispatch,
-    ) -> Result<DispatchStep, InterpError> {
-        use dreamvm_error::SelectedTraceChangeOutcome as Outcome;
-        let holder = self
-            .process
-            .selected_process_trace_change
-            .as_mut()
-            .expect("trace replay retains its exact request");
-        if holder.resume_ip != self.process.ip
-            || holder.dispatch != dispatch
-            || !holder.owner.same_owner(self.cur_module.owner())
-        {
-            return Err(InterpError::SelectedTracePatternSourceFailed(
-                SelectedTracePatternSourceFailure::SourceUnavailable,
-            ));
-        }
-        let context =
-            self.proc_ctx
-                .as_deref_mut()
-                .ok_or(InterpError::SelectedTracePatternSourceFailed(
-                    SelectedTracePatternSourceFailure::SourceUnavailable,
-                ))?;
-        let outcome = match holder.continuation.step(&mut context.resident_ops) {
-            Ok(Some(outcome)) => outcome,
-            Ok(None) => {
-                return Err(InterpError::SelectedTraceSemanticService {
-                    resume_ip: self.process.ip,
-                    allocation_retry: false,
-                });
-            }
-            Err(incident) => {
-                contain_inline_owned_drop(incident);
-                Outcome::Retired
-            }
-        };
-        if matches!(outcome, Outcome::Applied { .. }) {
-            if let Some(flags) = context.resident_ops.process_trace_flags(&self.process.pid) {
-                self.process.trace_flags = flags;
-            }
-            self.process.retire_selected_process_trace_change();
-            return self.finish_selected_trace_count(dispatch, 1);
-        }
-        self.process.retire_selected_process_trace_change();
-        Err(match outcome {
-            Outcome::TargetGone | Outcome::Badarg => self.selected_trace_badarg(),
-            _ => self
-                .process
-                .request_system_limit_materialization()
-                .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed),
-        })
     }
 
     fn finish_selected_trace_pattern(

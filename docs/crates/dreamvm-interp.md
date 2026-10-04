@@ -120,14 +120,15 @@ before the scheduler installs its owner-minted failure.
 This split is load-bearing. An opcode handler must never block a scheduler
 thread while waiting for I/O, another process, or module loading.
 
-Legacy-session `erlang:trace/3` accepts process and local live port tracer
-identities. Its lexical decoder retains the canonical destination, and the
-exact caller context validates port liveness against its existing table.
-SessionMap prepares conflicting-tracer validation, partial-disable association
-preservation, and aggregate process flags before either authority changes.
-Port events use the existing scheduler trace publication and driver framing.
-Garbage-collection tracing uses the same flag admission and registry aggregate
-publication; self-tracer event suppression remains an event-delivery decision.
+Public `erlang:trace/3` executes the loaded OTP wrapper, including tracer
+module loading and public error normalization. Its call to selected
+`erts_internal:trace/3` enters the same rooted, bounded producer as session
+trace/4. That producer retains the canonical destination and code transaction
+before parsing flags or changing target associations. SessionMap prepares
+conflicting-tracer validation, partial-disable association preservation, and
+aggregate process flags before either authority changes. Port events use the
+existing scheduler trace publication and driver framing; self-tracer event
+suppression remains an event-delivery decision.
 
 The selected hidden fiber bootstrap has one purpose constructor in
 `ProcessImpl`. It initializes the nil register bank and scalar deposit token
@@ -2087,12 +2088,12 @@ without changing the table. Result preparation precedes publication, and stale
 versions requery without exposing a partial mutation.
 
 Selected process trace mutation retains one target-owner acknowledgement for
-both public trace/3 and yielding trace/4. Public trace replay checks the exact
-activated dispatch owner, instruction position, and dispatch form. Yielding
-trace keeps its preadmitted return alternatives in the existing root slab and
-retains only their qualified IDs with the request. A pending target completion
-is nonterminal and cannot resubmit an accepted effect. Exception retirement
-releases these caller holders through the existing contained cleanup path.
+both the public wrapper's internal trace/3 call and session trace/4. Their
+single yielding holder keeps preadmitted return alternatives in the existing
+root slab and retains only qualified IDs with the request. A pending target
+completion is nonterminal and cannot resubmit an accepted effect. Exception
+retirement releases this caller holder through the existing contained cleanup
+path.
 
 Trace parsers retain their source-free admission cohort in the same yielding
 wrapper as argument roots. A busy code permission parks that wrapper without
