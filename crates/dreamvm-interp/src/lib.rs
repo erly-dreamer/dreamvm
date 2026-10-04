@@ -3810,6 +3810,10 @@ pub enum ResidentEtsOperation {
     DeleteTable,
     /// Atomically remove every object while retaining the table identity.
     ClearObjects,
+    /// Update integer fields of an existing set or ordered-set row.
+    UpdateCounter,
+    /// Update integer fields, supplying a tuple when the key is absent.
+    UpdateCounterDefault,
     Lookup,
     LookupElement,
     LookupElementDefault,
@@ -4264,6 +4268,9 @@ struct ResidentEtsCounter {
     recipe: Option<selected_ets_counter::CounterRecipe>,
     plan: Option<selected_ets_counter::CounterResultPlan>,
     next_field: usize,
+    original_integers: Vec<Option<num_bigint::BigInt>>,
+    keypos: Option<usize>,
+    default_checked: bool,
 }
 
 impl ResidentEtsCounter {
@@ -19314,7 +19321,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .or_else(|| {
                 matches!(
                     operation,
-                    ResidentEtsOperation::MatchObject
+                    ResidentEtsOperation::UpdateCounter
+                        | ResidentEtsOperation::UpdateCounterDefault
+                        | ResidentEtsOperation::MatchObject
                         | ResidentEtsOperation::Match
                         | ResidentEtsOperation::Select
                         | ResidentEtsOperation::SelectDelete
@@ -19325,8 +19334,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .then_some(self.x_regs[1])
             }),
             candidate_root: None,
-            default_root: (operation == ResidentEtsOperation::LookupElementDefault)
-                .then_some(self.x_regs[3]),
+            default_root: matches!(
+                operation,
+                ResidentEtsOperation::LookupElementDefault
+                    | ResidentEtsOperation::UpdateCounterDefault
+            )
+            .then_some(self.x_regs[3]),
             result_root: None,
             heir_data_root: None,
             fold_fun_root: matches!(
@@ -19356,7 +19369,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             match_result_steps: Vec::new(),
             source_detach: None,
             insert_batch: None,
-            counter: None,
+            counter: matches!(
+                operation,
+                ResidentEtsOperation::UpdateCounter | ResidentEtsOperation::UpdateCounterDefault
+            )
+            .then(|| ResidentEtsCounter {
+                operations_root: self.x_regs[2],
+                fields: Vec::new(),
+                replacement_root: None,
+                input: None,
+                recipe: None,
+                plan: None,
+                next_field: 0,
+                original_integers: Vec::new(),
+                keypos: None,
+                default_checked: operation == ResidentEtsOperation::UpdateCounter,
+            }),
             select_delete_table: None,
             select_delete: None,
             tail_call: false,
@@ -22683,6 +22711,103 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         *slot = Some(owned);
         Ok(())
+    }
+
+    /// Validate the authored default immediately after exact write access,
+    /// including when the selected key already exists. No row is published.
+    #[doc(hidden)]
+    pub fn check_ets_counter_default(
+        &mut self,
+        request: &ResidentEtsRequest,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        keypos: usize,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        let counter = holder
+            .counter
+            .as_mut()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        if keypos == 0 || counter.keypos.is_some_and(|previous| previous != keypos) {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        if !counter.default_checked {
+            let default = holder
+                .default_root
+                .ok_or(ResidentEtsFailure::StaleRequest)?;
+            let arity = scope
+                .with_term_ref(default, |term| term.tuple_arity())
+                .map_err(|_| ResidentEtsFailure::Projection)?
+                .map_err(|_| ResidentEtsFailure::Projection)?;
+            if arity.is_none_or(|arity| arity < keypos) {
+                return Err(ResidentEtsFailure::Badarg);
+            }
+            counter.default_checked = true;
+        }
+        counter.keypos = Some(keypos);
+        Ok(())
+    }
+
+    /// Project original row fields into the existing complete ETS inventory.
+    /// Capacity is admitted before any field cursor or root seat changes.
+    #[doc(hidden)]
+    pub fn project_ets_counter_fields(
+        &mut self,
+        request: &ResidentEtsRequest,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        budget: usize,
+    ) -> Result<(bool, usize), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        let row = holder
+            .candidate_root
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        let counter = holder
+            .counter
+            .as_mut()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        if !counter.default_checked || counter.keypos.is_none() {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        let arity = scope
+            .with_term_ref(row, |term| term.tuple_arity())
+            .map_err(|_| ResidentEtsFailure::Projection)?
+            .map_err(|_| ResidentEtsFailure::Projection)?
+            .ok_or(ResidentEtsFailure::Badarg)?;
+        if arity < counter.keypos.expect("checked key position") {
+            return Err(ResidentEtsFailure::Badarg);
+        }
+        let count = budget.min(arity.saturating_sub(counter.next_field));
+        counter
+            .fields
+            .try_reserve(count)
+            .map_err(|_| ResidentEtsFailure::Allocation)?;
+        counter
+            .original_integers
+            .try_reserve(count)
+            .map_err(|_| ResidentEtsFailure::Allocation)?;
+        let start = counter.next_field;
+        while counter.next_field < start + count {
+            let mut field = row;
+            scope
+                .project_tuple_element_into(row, counter.next_field, &mut field)
+                .map_err(|_| ResidentEtsFailure::Projection)?;
+            let integer = scope
+                .with_term_ref(field, |term| term.as_number())
+                .map_err(|_| ResidentEtsFailure::Projection)?
+                .map_err(|_| ResidentEtsFailure::Projection)?;
+            let integer = match integer {
+                Some(dreamvm_term::RegionSetNumber::Small(value)) => {
+                    Some(num_bigint::BigInt::from(value))
+                }
+                Some(dreamvm_term::RegionSetNumber::BigInt(value)) => Some(value),
+                _ => None,
+            };
+            counter.fields.push(field);
+            counter.original_integers.push(integer);
+            counter.next_field += 1;
+        }
+        Ok((counter.next_field == arity, counter.next_field - start))
     }
 
     /// Publish one allocation-complete set or ordered-set insert.
