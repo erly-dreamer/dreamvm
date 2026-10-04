@@ -26349,9 +26349,13 @@ impl RegionSetOwner {
             let identity = self
                 .root_scan_identity(lease)
                 .map_err(RegionSetTermBuildRejection::TermDomain)?;
-            for (index, word) in local_roots.iter().copied().enumerate() {
-                self.shallow_validate_root_word(&identity, word)
-                    .map_err(|rejection| RegionSetTermBuildRejection::Root { index, rejection })?;
+            {
+                let mut admission = self.root_admission_view();
+                for (index, word) in local_roots.iter().copied().enumerate() {
+                    admission
+                        .admit(&identity, word)
+                        .map_err(|rejection| RegionSetTermBuildRejection::Root { index, rejection })?;
+                }
             }
             if plan.active_writable_alias.is_some() {
                 return Ok(None);
