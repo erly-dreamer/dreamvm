@@ -5228,6 +5228,14 @@ impl Scheduler {
                                 ProcessStatus::TrapWaiting
                             );
                             debug_assert!(active_kernel.process().pending_trap.is_some());
+                            // The final ack waiter replaces the consumed I/O trap.
+                            // Parking does not nominate it for completion polling.
+                            active_kernel.with_resident_ops(&mut heap_scope, |residents| {
+                                assert!(
+                                    residents.publish_pending_trap(&erl_pid),
+                                    "the retained inet ack wait has prepared trap publication"
+                                );
+                            });
                             finish_slot!(RunResult::Waiting(erl_pid));
                         }
                         PendingResidentMaterializationAttempt::InetSignalFirst(pending) => {
