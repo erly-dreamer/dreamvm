@@ -265,17 +265,29 @@ fn gen_call_all_loaded_returns_live_modules_over_reply_gen_call() {
     let EtfTerm::List { elements, tail } = &pair[1] else {
         panic!("all_loaded reply must be a list, got {:?}", pair[1]);
     };
-    let preloaded: Vec<_> = sched
-        .arc_environment()
-        .code_server
-        .lock()
-        .expect("code registry")
-        .preloaded_names()
-        .cloned()
+    let environment = sched.arc_environment();
+    let registry = environment.code_server.lock().expect("code registry");
+    let mut expected_modules: std::collections::BTreeSet<_> = registry
+        .iter()
+        .filter(|(_, entry)| entry.current_module().is_some())
+        .map(|(module, _)| module.clone())
         .collect();
+    expected_modules.extend(registry.preloaded_names().cloned());
+    // This fixture activates arith and the canonical native-entry stubs without
+    // filesystem filenames. Their live metadata therefore uses preloaded.
+    for module in &expected_modules {
+        assert!(
+            registry.source_path(module).is_none()
+                || matches!(registry.source_path(module), Some(dreamvm_code_server::LoadedFilename::Atom(name))
+                if name == "preloaded"),
+            "fixture filename metadata for {module}"
+        );
+    }
+    drop(registry);
+    drop(environment);
     assert_eq!(
         elements.len(),
-        preloaded.len() + 1,
+        expected_modules.len(),
         "current and preloaded modules"
     );
     let find_row = |name: &Atom| {
@@ -293,11 +305,11 @@ fn gen_call_all_loaded_returns_live_modules_over_reply_gen_call() {
             .unwrap_or_else(|| panic!("missing all_loaded module {name}"))
     };
     let _ = find_row(&atom("arith"));
-    for module in &preloaded {
+    for module in &expected_modules {
         assert_eq!(
             find_row(module)[1],
             atom_term("preloaded"),
-            "preloaded filename"
+            "live fixture filename"
         );
     }
     assert!(
@@ -365,7 +377,7 @@ fn gen_call_all_loaded_returns_live_modules_over_reply_gen_call() {
     let mut cursor = root.tuple_field(1).expect("module list path");
     let mut modules = Vec::new();
     let mut resource_filename = None;
-    for _ in 0..preloaded.len() + 1 {
+    for _ in 0..expected_modules.len() {
         let row = cursor.cons_head().expect("module row path");
         let module: Atom = decode_owned(select_owned_role(
             &reply,
@@ -375,7 +387,10 @@ fn gen_call_all_loaded_returns_live_modules_over_reply_gen_call() {
         if module == atom("arith") {
             assert!(resource_filename.replace(name).is_none(), "one arith row");
         } else {
-            assert!(preloaded.contains(&module), "canonical preloaded module");
+            assert!(
+                expected_modules.contains(&module),
+                "canonical current or preloaded module"
+            );
             assert_eq!(decode_owned::<Atom>(name), atom("preloaded"));
         }
         modules.push(module);
@@ -386,9 +401,7 @@ fn gen_call_all_loaded_returns_live_modules_over_reply_gen_call() {
         "proper list with no omitted rows"
     );
     modules.sort();
-    let mut expected_modules = preloaded;
-    expected_modules.push(atom("arith"));
-    expected_modules.sort();
+    let expected_modules: Vec<_> = expected_modules.into_iter().collect();
     assert_eq!(
         modules, expected_modules,
         "all live module rows are retained"
