@@ -1112,6 +1112,9 @@ impl SelectedOnLoadTraceRetirement {
     }
 
     /// Retire each source outside the running lease, retaining the first panic.
+    ///
+    /// # Errors
+    /// Returns the first cleanup panic after attempting every retained owner.
     pub fn retire(self) -> std::thread::Result<()> {
         fn fold(
             first: &mut Option<Box<dyn std::any::Any + Send>>,
@@ -1200,6 +1203,10 @@ pub struct SelectedModuleTraceRetirement {
 
 impl PreparedSelectedModuleTracePublication<'_> {
     /// Commit admitted rows without allocation, then release the trace guard.
+    ///
+    /// # Panics
+    /// Panics if an admitted session disappears while its write guard is held,
+    /// or if the supplied dispatch publication callback panics.
     pub fn commit(mut self, publish_dispatch: impl FnOnce()) -> SelectedModuleTraceRetirement {
         for (id, modules) in self.replays.drain(..) {
             let registry = self
@@ -1309,6 +1316,9 @@ impl PreparedSelectedModuleTracePublication<'_> {
 
 impl SelectedModuleTraceRetirement {
     /// Retire each displaced program independently, retaining the first panic.
+    ///
+    /// # Errors
+    /// Returns the first cleanup panic after attempting every displaced owner.
     pub fn retire(self) -> std::thread::Result<()> {
         let mut first = None;
         for value in self.programs {
@@ -1349,6 +1359,7 @@ impl SelectedModuleTraceRetirement {
 /// Reserve exact deferred rows before the joined callable publication.
 /// Only successful current owners enter this cohort, including successful hooks.
 #[doc(hidden)]
+#[allow(clippy::type_complexity)] // One callable snapshot carries names, functions, and exports.
 pub fn prepare_selected_module_trace_publication<'a>(
     vm: &'a crate::vm_registries::VmRegistries,
     modules: &[(Atom, Vec<(Atom, u32)>, Vec<(Atom, u32)>)],
@@ -1459,23 +1470,22 @@ pub fn prepare_selected_module_trace_publication<'a>(
             }
             if pattern.is_on {
                 for (f, a) in functions {
-                    if pattern.local || !pattern.breakpoint {
-                        if pattern.local
+                    if (pattern.local || !pattern.breakpoint)
+                        && (pattern.local
                             || exports
                                 .iter()
-                                .any(|(export, arity)| export == f && arity == a)
-                        {
-                            let value = pattern
-                                .match_spec
-                                .as_ref()
-                                .map_or(MatchSpecValue::Enable, |p| {
-                                    MatchSpecValue::MatchSpec(p.clone())
-                                });
-                            if pattern.local {
-                                local.push((key(m, f.as_str(), *a)?, value));
-                            } else {
-                                global.push((key(m, f.as_str(), *a)?, value));
-                            }
+                                .any(|(export, arity)| export == f && arity == a))
+                    {
+                        let value = pattern
+                            .match_spec
+                            .as_ref()
+                            .map_or(MatchSpecValue::Enable, |p| {
+                                MatchSpecValue::MatchSpec(p.clone())
+                            });
+                        if pattern.local {
+                            local.push((key(m, f.as_str(), *a)?, value));
+                        } else {
+                            global.push((key(m, f.as_str(), *a)?, value));
                         }
                     }
                     if pattern.breakpoint {
@@ -6112,6 +6122,8 @@ pub fn admit_selected_call_profiles(
         {
             registry.call_times.try_reserve(1)?;
             registry.call_time_cursors.try_reserve(1)?;
+            // Canonical PID hashing and equality use immutable identity fields.
+            #[allow(clippy::mutable_key_type)]
             let mut fresh = std::collections::HashMap::new();
             if let Some(values) = registry.call_times.get_mut(&concrete) {
                 values.try_reserve(1)?;
@@ -6150,6 +6162,8 @@ pub fn admit_selected_call_profiles(
         {
             registry.call_memories.try_reserve(1)?;
             registry.call_memory_cursors.try_reserve(1)?;
+            // Canonical PID hashing and equality use immutable identity fields.
+            #[allow(clippy::mutable_key_type)]
             let mut fresh = std::collections::HashMap::new();
             if let Some(values) = registry.call_memories.get_mut(&concrete) {
                 values.try_reserve(1)?;
