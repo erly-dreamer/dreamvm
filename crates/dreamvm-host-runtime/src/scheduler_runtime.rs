@@ -77,6 +77,13 @@ pub(crate) fn finish_async_shutdown(
 /// Infrastructure failure while starting a scheduler runtime.
 #[derive(Debug, thiserror::Error)]
 pub enum SchedulerRuntimeError {
+    /// DREAM could not create the thread which constructs the embedded VM.
+    #[error("DREAM could not start its VM construction thread: {source}")]
+    StartupThread {
+        /// The thread builder's operating-system error.
+        #[source]
+        source: std::io::Error,
+    },
     /// DREAM could not build the Tokio runtime used by scheduler services.
     #[error("DREAM could not build its scheduler Tokio runtime: {source}")]
     TokioRuntime {

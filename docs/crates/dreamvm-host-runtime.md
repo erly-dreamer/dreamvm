@@ -84,7 +84,11 @@ The crate has two additive feature levels:
 | Default `beam` | Everything above, plus eval, code paths, runtime and application bundles, BEAM environment configuration, ETS, distribution-facing hosts, native import validation, and BEAM-triggered native child registration |
 
 `beam` implies `native-processes`. Selecting neither feature is a compile
-error. Native-only `Vm::start` constructs `ProcessKernel` directly and does
+error. BEAM-capable embedded startup constructs the scheduler on a dedicated
+canonical-stack startup thread before its existing worker handoff. The caller's
+Tokio handle is entered there when present; only the completed public VM handle
+returns, and construction panics and thread creation failures remain typed.
+Native-only `Vm::start` constructs `ProcessKernel` directly and does
 not expose BEAM operations that fail later at runtime. The dependency contract
 and shared ownership boundary are documented in the
 [native process capability boundary](../design/native/native-process-capability-boundary.md).

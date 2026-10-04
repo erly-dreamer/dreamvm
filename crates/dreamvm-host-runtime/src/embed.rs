@@ -39,8 +39,9 @@
 //! [`VmConfig::tokio_handle`]; that runtime must outlive the [`Vm`]. DREAM
 //! does not replace the host's global allocator.
 //!
-//! `Vm::start_blocking` and `Vm::stop_blocking` run directly on ordinary OS
-//! threads and in `tokio::task::spawn_blocking`. A direct call from a
+//! `Vm::start_blocking` and `Vm::stop_blocking` accept ordinary OS threads
+//! and `tokio::task::spawn_blocking`. Startup constructs the VM on a dedicated
+//! thread with the scheduler's stack size. A direct call from a
 //! multi-thread Tokio task hands its worker off for the duration. A direct call
 //! on a current-thread runtime, DREAM scheduler slot, or fiber panics. Prefer
 //! [`Vm::start`] and [`Vm::stop`] in async code.
@@ -826,7 +827,9 @@ impl Vm {
     /// Start an embedded VM and block until its scheduler is ready.
     ///
     /// This is the blocking form of [`Self::start`] for callers outside an
-    /// async runtime.
+    /// async runtime. VM construction runs on a dedicated startup thread with
+    /// the scheduler's stack size, so the caller need not provide a BEAM-sized
+    /// stack. A borrowed Tokio runtime remains available during construction.
     ///
     /// # Errors
     ///
@@ -839,13 +842,30 @@ impl Vm {
     pub fn start_blocking(config: VmConfig) -> Result<Self, BootError> {
         crate::blocking::run(|| {
             check_panic_strategy(cfg!(panic = "abort"))?;
-            let (runtime, child_commands, test_clock) = Self::boot(&config)?;
-
-            Ok(Self {
-                runtime,
-                shutdown_timeout: config.shutdown_timeout,
-                _child_commands: child_commands,
-                test_clock,
+            let caller_runtime = tokio::runtime::Handle::try_current().ok();
+            std::thread::scope(|scope| {
+                let startup = std::thread::Builder::new()
+                    .name("dreamvm-startup".to_owned())
+                    .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+                    .spawn_scoped(scope, move || {
+                        // Keep borrowed host-runtime context while constructing all
+                        // scheduler state on its canonical stack. Only the completed
+                        // public handle crosses back to the caller.
+                        let _entered = caller_runtime.as_ref().map(|handle| handle.enter());
+                        let (runtime, child_commands, test_clock) = Self::boot(&config)?;
+                        Ok(Self {
+                            runtime,
+                            shutdown_timeout: config.shutdown_timeout,
+                            _child_commands: child_commands,
+                            test_clock,
+                        })
+                    })
+                    .map_err(|source| BootError::Runtime {
+                        source: crate::scheduler_runtime::SchedulerRuntimeError::StartupThread {
+                            source,
+                        },
+                    })?;
+                startup.join().unwrap_or(Err(BootError::BootPanicked))
             })
         })
     }
