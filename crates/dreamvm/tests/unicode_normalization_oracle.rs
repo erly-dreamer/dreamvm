@@ -841,15 +841,8 @@ fn is_whitespace_codepoint_boundary() {
         (0x41, false),
         (0x200B, false),
     ] {
-        let got = run_terms(
-            &vm,
-            "unicode_util",
-            "is_whitespace",
-            &[Term::Integer(
-                i32::try_from(cp).expect("codepoint fits ETF integer"),
-            )],
-        )
-        .unwrap_or_else(|e| panic!("is_whitespace({cp:#x}) raised: {e:?}"));
+        let got = run_terms(&vm, "unicode_util", "is_whitespace", &[Term::Integer(cp)])
+            .unwrap_or_else(|e| panic!("is_whitespace({cp:#x}) raised: {e:?}"));
         let got = to_expect(&got);
         assert_eq!(
             got,

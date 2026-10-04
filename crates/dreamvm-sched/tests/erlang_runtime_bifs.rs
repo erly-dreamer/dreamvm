@@ -1129,7 +1129,7 @@ fn erlang_system_info_extended_v06_keys_have_correct_shapes() {
     let gc_list = &elems[7];
     let cur = gc_list.clone();
     let mut gc_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for head in collect_list(cur).iter() {
+    for head in collect_list(&cur).iter() {
         match head {
             Term::Tuple(pair) if pair.len() == 2 => match (&pair[0], term_to_i64(&pair[1])) {
                 (Term::Atom(k), Some(v)) => {
@@ -2984,7 +2984,7 @@ fn scheduler_wall_time_reports_all_schedulers_at_plus_s3() {
     };
     let expected = term_to_i64(&fields[1]).expect("scheduler count");
     let cur = fields[0].clone();
-    for head in collect_list(cur).iter() {
+    for head in collect_list(&cur).iter() {
         match head {
             Term::Tuple(t) if t.len() == 3 => {
                 let int = |x: &Term| match term_to_i64(x) {
@@ -3084,7 +3084,7 @@ fn scheduler_statistics_charge_each_snapshot_record_through_external_fun() {
 
     let one = drive_caller_with_scheduler_count(&dir, "statistics_reductions", 1);
     let four = drive_caller_with_scheduler_count(&dir, "statistics_reductions", 4);
-    let int = |term: Term| match term_to_i64(term) {
+    let int = |term: Term| match term_to_i64(&term) {
         Some(value) => value,
         other => panic!("reduction fixture must return an integer, got {other:?}"),
     };

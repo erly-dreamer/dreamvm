@@ -208,7 +208,7 @@ impl TargetNode {
     }
 
     /// Admit the actual inbound request and flush its selected reply.
-    async fn drain_one_spawn_request_and_reply(&mut self) -> dreamvm_term::Pid {
+    async fn drain_one_spawn_request_and_reply(&mut self, requester: &ErlPid) -> dreamvm_term::Pid {
         for _ in 0..200 {
             self.node
                 .drive_scheduler_boot_once(&mut self.scheduler)
@@ -217,7 +217,23 @@ impl TargetNode {
             for _ in 0..32 {
                 let _ = self.scheduler.run_one();
             }
-            let children = self.scheduler.test_resident_pids();
+            // Autoload may also admit an internal coordinator. The request's
+            // exact group leader distinguishes its child from that owner.
+            let children: Vec<_> = self
+                .scheduler
+                .test_resident_pids()
+                .into_iter()
+                .filter(|pid| {
+                    self.scheduler
+                        .test_with_resident(pid, |process| {
+                            process
+                                .group_leader
+                                .as_ref()
+                                .is_some_and(|leader| leader.to_erly() == *requester)
+                        })
+                        .unwrap_or(false)
+                })
+                .collect();
             if !children.is_empty() {
                 assert_eq!(children.len(), 1, "only the requested child is resident");
                 let child = children.into_iter().next().unwrap();
@@ -274,8 +290,14 @@ fn spawn_ref(peer_node: &str, id: &[u32]) -> ErlRef {
 async fn await_spawn_reply(
     conn: &mut DistConnection,
     request_ref: &ErlRef,
+    target: &mut TargetNode,
 ) -> (bool, bool, ErlPid) {
     for _ in 0..100 {
+        target
+            .node
+            .drive_scheduler_boot_once(&mut target.scheduler)
+            .await
+            .expect("retained spawn reply publication");
         if let Ok(events) = conn.poll_with_timeout(Duration::from_millis(20)).await {
             for event in events {
                 if let WireEvent::Message(msg) = event
@@ -352,11 +374,11 @@ async fn spawn_request_link_into_dream_then_child_exit_delivers_exit_body() {
         .expect("SPAWN_REQUEST [link] must flush");
 
     // A drains the inbound request and replies through the daemon sequence.
-    let child = target.drain_one_spawn_request_and_reply().await;
+    let child = target.drain_one_spawn_request_and_reply(&requester).await;
 
     // B reads the reply: the link flag bit must be set, monitor clear.
     let (link_flag, monitor_flag, reply_child) =
-        await_spawn_reply(&mut initiator, &request_ref).await;
+        await_spawn_reply(&mut initiator, &request_ref, &mut target).await;
     assert!(
         link_flag,
         "[link] spawn reply must set ERTS_DIST_SPAWN_FLAG_LINK (bit 0)"
@@ -375,7 +397,7 @@ async fn spawn_request_link_into_dream_then_child_exit_delivers_exit_body() {
     target.kill_child(&child).await;
 
     // B observes the reverse DOP_EXIT on the wire (the differential oracle).
-    let saw_exit = await_wire_exit(&mut initiator, &requester).await;
+    let saw_exit = await_wire_exit(&mut initiator, &requester, &mut target).await;
     assert!(
         saw_exit,
         "killing a [link]-spawned child must deliver a DOP_EXIT back to the \
@@ -389,8 +411,13 @@ async fn spawn_request_link_into_dream_then_child_exit_delivers_exit_body() {
 /// Poll the initiator for a `DistMessage::PayloadExit` addressed to `to`
 /// (the peer negotiated `DFLAG_EXIT_PAYLOAD`). Returns true
 /// if seen within the budget.
-async fn await_wire_exit(conn: &mut DistConnection, to: &ErlPid) -> bool {
+async fn await_wire_exit(conn: &mut DistConnection, to: &ErlPid, target: &mut TargetNode) -> bool {
     for _ in 0..100 {
+        target
+            .node
+            .drive_scheduler_boot_once(&mut target.scheduler)
+            .await
+            .expect("retained terminal notification publication");
         if let Ok(events) = conn.poll_with_timeout(Duration::from_millis(20)).await {
             for event in events {
                 if let WireEvent::Message(msg) = event
@@ -457,13 +484,13 @@ async fn spawn_request_monitor_into_dream_then_child_exit_delivers_down_body() {
         .await
         .expect("SPAWN_REQUEST [monitor] must flush");
 
-    let child = target.drain_one_spawn_request_and_reply().await;
+    let child = target.drain_one_spawn_request_and_reply(&requester).await;
 
     // B reads the reply: the monitor flag bit must be set, link clear. The
     // monitor "ref" the requester correlates the eventual DOWN on is the spawn
     // ref itself (OTP keys ERTS_MON_TYPE_DIST_PROC on the spawn ref).
     let (link_flag, monitor_flag, reply_child) =
-        await_spawn_reply(&mut initiator, &request_ref).await;
+        await_spawn_reply(&mut initiator, &request_ref, &mut target).await;
     assert!(
         monitor_flag,
         "[monitor] spawn reply must set ERTS_DIST_SPAWN_FLAG_MONITOR (bit 1)"
@@ -485,7 +512,8 @@ async fn spawn_request_monitor_into_dream_then_child_exit_delivers_down_body() {
     // B observes the reverse DOP_MONITOR_P_EXIT on the wire, keyed on the spawn
     // ref -- the differential oracle for the {'DOWN', Ref, process, Child, _}
     // mailbox message a real requester would receive.
-    let saw_down = await_wire_monitor_p_exit(&mut initiator, &request_ref, &requester).await;
+    let saw_down =
+        await_wire_monitor_p_exit(&mut initiator, &request_ref, &requester, &mut target).await;
     assert!(
         saw_down,
         "killing a [monitor]-spawned child must deliver a DOP_MONITOR_P_EXIT \
@@ -502,8 +530,18 @@ async fn spawn_request_monitor_into_dream_then_child_exit_delivers_down_body() {
 /// the dying child resolved to the node's `(node, creation)` at encode time, so
 /// we correlate on the stable monitor ref (exactly the key OTP uses) and assert
 /// only that `from` is a pid.
-async fn await_wire_monitor_p_exit(conn: &mut DistConnection, ref_: &ErlRef, to: &ErlPid) -> bool {
+async fn await_wire_monitor_p_exit(
+    conn: &mut DistConnection,
+    ref_: &ErlRef,
+    to: &ErlPid,
+    target: &mut TargetNode,
+) -> bool {
     for _ in 0..100 {
+        target
+            .node
+            .drive_scheduler_boot_once(&mut target.scheduler)
+            .await
+            .expect("retained terminal notification publication");
         if let Ok(events) = conn.poll_with_timeout(Duration::from_millis(20)).await {
             for event in events {
                 if let WireEvent::Message(msg) = event

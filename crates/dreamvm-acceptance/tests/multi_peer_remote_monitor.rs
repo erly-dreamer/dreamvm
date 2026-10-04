@@ -263,8 +263,15 @@ impl MonitorNode {
     }
     fn owner_slots(&mut self) {
         for _ in 0..64 {
-            if matches!(self.scheduler.run_one(), dreamvm_sched::RunResult::Drained) {
-                self.scheduler.park_for_io_public(1);
+            match self.scheduler.run_one() {
+                dreamvm_sched::RunResult::Drained => self.scheduler.park_for_io_public(1),
+                dreamvm_sched::RunResult::Exception(pid, error) => {
+                    panic!("monitor owner {pid:?} faulted: {error:?}");
+                }
+                dreamvm_sched::RunResult::NodeTerminated(reason) => {
+                    panic!("monitor node terminated: {reason:?}")
+                }
+                _ => {}
             }
         }
     }
@@ -311,8 +318,13 @@ impl MonitorNode {
     fn monitor_receipt(&mut self, watcher: &Pid) -> Ref {
         match self
             .take(|event| matches!(event, Observation::Monitored(who, _) if who == watcher))
-            .expect("monitor receipt")
-        {
+            .unwrap_or_else(|| {
+                panic!(
+                    "monitor receipt absent for {watcher:?}; observations={:?}; {}",
+                    self.observations.lock().unwrap(),
+                    self.scheduler.render_process_snapshot()
+                );
+            }) {
             Observation::Monitored(_, reference) => reference,
             _ => unreachable!(),
         }

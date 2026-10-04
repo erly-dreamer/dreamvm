@@ -424,7 +424,7 @@ fn ftp_deep_command_surface_byte_identical_to_otp() {
 
     let result = drive_to_exit_timed(&mut sched, &entry).expect("ftp deep probe must complete");
     let rendered = match &result {
-        EtfTerm::Binary(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        EtfTerm::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
         other => panic!("ftp_deep_probe:run/0 must return a binary; got {other:?}"),
     };
 

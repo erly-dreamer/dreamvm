@@ -82,18 +82,17 @@ fn run_terms(
             eprintln!("{module}:{fun}/{} exception reason: {reason:?}", args.len());
             if let Ok(EtfTerm::List { ref elements, .. }) =
                 dreamvm_etf::owned_to_etf(exception.stacktrace().clone())
+                && let Some(EtfTerm::Tuple(frame)) = elements.first()
             {
-                if let Some(EtfTerm::Tuple(frame)) = elements.first() {
-                    // Argument graphs can be large; report only the frame identity.
-                    if let [module, function, arity_or_args, ..] = frame.as_slice() {
-                        let arity = match arity_or_args {
-                            EtfTerm::List { elements, .. } => Some(elements.len()),
-                            EtfTerm::Nil => Some(0),
-                            value => selected_value::etf_int(value)
-                                .and_then(|arity| usize::try_from(arity).ok()),
-                        };
-                        eprintln!("first exception frame: {module:?}:{function:?}/{arity:?}");
-                    }
+                // Argument graphs can be large; report only the frame identity.
+                if let [module, function, arity_or_args, ..] = frame.as_slice() {
+                    let arity = match arity_or_args {
+                        EtfTerm::List { elements, .. } => Some(elements.len()),
+                        EtfTerm::Nil => Some(0),
+                        value => selected_value::etf_int(value)
+                            .and_then(|arity| usize::try_from(arity).ok()),
+                    };
+                    eprintln!("first exception frame: {module:?}:{function:?}/{arity:?}");
                 }
             }
         })

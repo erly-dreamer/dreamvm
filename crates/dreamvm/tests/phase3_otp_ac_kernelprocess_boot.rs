@@ -174,13 +174,9 @@ fn phase3_otp_ac_kernelprocess_boot() {
         )
         .expect("kernel env lookup must succeed")
         .expect("real ac_tab must exist");
-    loop {
-        match query.advance().expect("kernel env lookup must succeed") {
-            dreamvm_ets::ResidentAcTabHostQueryStep::Pending => {}
-            dreamvm_ets::ResidentAcTabHostQueryStep::Found { .. }
-            | dreamvm_ets::ResidentAcTabHostQueryStep::Missing => break,
-        }
-    }
+    while let dreamvm_ets::ResidentAcTabHostQueryStep::Pending =
+        query.advance().expect("kernel env lookup must succeed")
+    {}
 
     // Assertion 5: `file_server_2` is registered.
     // `application:ensure_all_started(kernel)` starts kernel_sup which starts

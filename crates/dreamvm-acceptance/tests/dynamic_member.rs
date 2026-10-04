@@ -49,7 +49,7 @@
 mod harness;
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -60,10 +60,9 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_distribution::DistTlsConfig;
 use dreamvm_host_runtime::{PgHostHandle, PgSchedulerWiring};
-use dreamvm_node::{DreamNode, PendingDistSendBatch};
+use dreamvm_node::DreamNode;
 use dreamvm_node_substrate::{HostOp, QuiescenceAck, QuiescenceWaitOutcome};
 use dreamvm_process::SpawnOpts;
-use dreamvm_resources::{DistEvent, DistInbox, DistInboxReceiver, DistInboxSender};
 use dreamvm_rust_process::RustProcess;
 use dreamvm_sched::{RootRustHostConfig, RunResult, Scheduler};
 use dreamvm_term::{
@@ -151,21 +150,46 @@ enum SchedulerCommand {
         subscriber: DreamPid,
         reply: SyncSender<usize>,
     },
-    RouteDist {
-        events: Vec<DistEvent>,
-        reply: SyncSender<PendingDistSendBatch>,
+    ListenNode {
+        name: NodeName,
+        epmd: SocketAddr,
+        cert: PathBuf,
+        key: PathBuf,
+        ca: PathBuf,
+        reply: SyncSender<()>,
     },
+    AttachPg {
+        pg: PgHostHandle,
+        reply: SyncSender<()>,
+    },
+    Dial {
+        peers: Vec<NodeName>,
+        reply: tokio::sync::oneshot::Sender<Vec<String>>,
+    },
+    Accept(tokio::sync::oneshot::Sender<()>),
+    Drive(tokio::sync::oneshot::Sender<()>),
+    Disconnect {
+        peer: NodeName,
+        reply: tokio::sync::oneshot::Sender<()>,
+    },
+    Nodes {
+        connected: bool,
+        reply: SyncSender<Vec<NodeName>>,
+    },
+    StopListening(SyncSender<()>),
+    RemoveNode(SyncSender<()>),
     Shutdown,
 }
 
 impl PumpedScheduler {
-    fn start() -> Self {
+    fn start(runtime: tokio::runtime::Handle) -> Self {
         let (commands, command_rx) = mpsc::channel();
         let (ready, startup_rx) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("dynamic-member-scheduler-pump".to_owned())
+            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
             .spawn(move || {
-                run_scheduler_owner(ready, command_rx);
+                run_scheduler_owner(ready, command_rx, runtime);
             })
             .expect("mesh scheduler pump thread spawns");
         let startup = match startup_rx.recv() {
@@ -241,16 +265,6 @@ impl PumpedScheduler {
             .recv()
             .expect("mesh scheduler owner returns monitor_nodes subscriber count")
     }
-
-    fn route_dist(&self, events: Vec<DistEvent>) -> PendingDistSendBatch {
-        let (reply, response) = mpsc::sync_channel(1);
-        self.commands
-            .send(SchedulerCommand::RouteDist { events, reply })
-            .expect("mesh scheduler owner accepts distribution events");
-        response
-            .recv()
-            .expect("mesh scheduler owner returns distribution outbox")
-    }
 }
 
 impl Drop for PumpedScheduler {
@@ -286,9 +300,14 @@ impl Drop for PumpedScheduler {
     }
 }
 
-fn run_scheduler_owner(ready: SyncSender<SchedulerStartup>, commands: Receiver<SchedulerCommand>) {
+fn run_scheduler_owner(
+    ready: SyncSender<SchedulerStartup>,
+    commands: Receiver<SchedulerCommand>,
+    runtime: tokio::runtime::Handle,
+) {
     let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
     let mut observations = Vec::new();
+    let mut node = None;
     ready
         .send(SchedulerStartup {
             atom_table: scheduler.arc_atom_table(),
@@ -301,7 +320,13 @@ fn run_scheduler_owner(ready: SyncSender<SchedulerStartup>, commands: Receiver<S
         loop {
             match commands.try_recv() {
                 Ok(command) => {
-                    if serve_scheduler_command(command, &mut scheduler, &mut observations) {
+                    if serve_scheduler_command(
+                        command,
+                        &mut scheduler,
+                        &mut observations,
+                        &mut node,
+                        &runtime,
+                    ) {
                         break 'owner;
                     }
                 }
@@ -312,7 +337,13 @@ fn run_scheduler_owner(ready: SyncSender<SchedulerStartup>, commands: Receiver<S
         if matches!(scheduler.run_one(), RunResult::Drained) {
             match commands.recv_timeout(Duration::from_millis(1)) {
                 Ok(command) => {
-                    if serve_scheduler_command(command, &mut scheduler, &mut observations) {
+                    if serve_scheduler_command(
+                        command,
+                        &mut scheduler,
+                        &mut observations,
+                        &mut node,
+                        &runtime,
+                    ) {
                         break;
                     }
                 }
@@ -327,6 +358,8 @@ fn serve_scheduler_command(
     command: SchedulerCommand,
     scheduler: &mut Scheduler,
     observations: &mut Vec<(DreamPid, MemberMessages)>,
+    node: &mut Option<DreamNode>,
+    runtime: &tokio::runtime::Handle,
 ) -> bool {
     match command {
         SchedulerCommand::Admit(reply) => {
@@ -377,15 +410,213 @@ fn serve_scheduler_command(
             let _ = reply.send(subscribers);
             false
         }
-        SchedulerCommand::RouteDist { events, reply } => {
-            for event in events {
-                scheduler.dist_inbox_sender().push(event);
+        SchedulerCommand::ListenNode {
+            name,
+            epmd,
+            cert,
+            key,
+            ca,
+            reply,
+        } => {
+            assert!(node.is_none(), "one node per scheduler owner");
+            let mut candidate = DreamNode::with_epmd_in_domain(
+                name,
+                COOKIE,
+                scheduler.arc_atom_table(),
+                epmd,
+                scheduler.vm_identity_domain().clone(),
+            )
+            .expect("node identity")
+            .with_visibility(true)
+            .with_tls(DistTlsConfig::mutual_auth(cert, key, ca));
+            runtime
+                .block_on(candidate.listen("127.0.0.1:0".parse().unwrap()))
+                .expect("mesh listener and EPMD registration");
+            *node = Some(candidate);
+            let _ = reply.send(());
+            false
+        }
+        SchedulerCommand::AttachPg { pg, reply } => {
+            node.as_mut()
+                .expect("node installed")
+                .attach_pg_host(pg)
+                .expect("same VM pg attachment");
+            let _ = reply.send(());
+            false
+        }
+        SchedulerCommand::Dial { peers, reply } => {
+            let outcome =
+                runtime.block_on(node.as_mut().expect("node installed").dial_seeds(&peers));
+            let _ = reply.send(
+                outcome
+                    .failed
+                    .into_iter()
+                    .map(|failure| format!("{failure:?}"))
+                    .collect(),
+            );
+            false
+        }
+        SchedulerCommand::Accept(reply) => {
+            let node = node.as_mut().expect("node installed");
+            if let Some(acceptor) = node.detach_acceptor() {
+                let (acceptor, result) = runtime.block_on(acceptor.accept());
+                node.reattach_acceptor(acceptor)
+                    .expect("return source acceptor");
+                if let Ok((peer, connection)) = result {
+                    runtime
+                        .block_on(node.register_inbound_peer(peer, connection))
+                        .expect("register inbound peer");
+                }
             }
+            let _ = reply.send(());
+            false
+        }
+        SchedulerCommand::Drive(reply) => {
+            runtime
+                .block_on(
+                    node.as_mut()
+                        .expect("node installed")
+                        .drive_scheduler_boot_once(scheduler),
+                )
+                .expect("same-owner selected distribution drive");
             let _ = scheduler.run_one();
-            let _ = reply.send(PendingDistSendBatch::take_from(scheduler));
+            let _ = reply.send(());
+            false
+        }
+        SchedulerCommand::Disconnect { peer, reply } => {
+            runtime.block_on(node.as_mut().expect("node installed").disconnect(&peer));
+            let _ = reply.send(());
+            false
+        }
+        SchedulerCommand::Nodes { connected, reply } => {
+            let node = node.as_ref().expect("node installed");
+            let _ = reply.send(if connected {
+                node.nodes_connected()
+            } else {
+                node.nodes()
+            });
+            false
+        }
+        SchedulerCommand::StopListening(reply) => {
+            node.as_mut().expect("node installed").stop_listening();
+            let _ = reply.send(());
+            false
+        }
+        SchedulerCommand::RemoveNode(reply) => {
+            // Release the attached host on its exact owner before the external
+            // host handle closes and the scheduler quiescence fence runs.
+            drop(node.take());
+            let _ = reply.send(());
             false
         }
         SchedulerCommand::Shutdown => true,
+    }
+}
+
+/// Scalar commands address the node on the same thread as its scheduler.
+/// No resident borrow, scheduler, or durable FIFO head crosses this boundary.
+struct NodeProxy {
+    commands: Sender<SchedulerCommand>,
+}
+struct DialOutcome {
+    failed: Vec<String>,
+}
+impl NodeProxy {
+    fn listen(
+        commands: Sender<SchedulerCommand>,
+        name: NodeName,
+        epmd: SocketAddr,
+        cert: &Path,
+        key: &Path,
+        ca: &Path,
+    ) -> Self {
+        let (reply, response) = mpsc::sync_channel(1);
+        commands
+            .send(SchedulerCommand::ListenNode {
+                name,
+                epmd,
+                cert: cert.to_owned(),
+                key: key.to_owned(),
+                ca: ca.to_owned(),
+                reply,
+            })
+            .expect("node owner accepts listen");
+        response.recv().expect("node owner listened");
+        Self { commands }
+    }
+    fn attach_pg_host(&self, pg: PgHostHandle) {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.commands
+            .send(SchedulerCommand::AttachPg { pg, reply })
+            .expect("node owner accepts pg");
+        response.recv().expect("node owner attached pg");
+    }
+    async fn dial_seeds(&mut self, peers: &[NodeName]) -> DialOutcome {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(SchedulerCommand::Dial {
+                peers: peers.to_vec(),
+                reply,
+            })
+            .expect("node owner accepts dial");
+        DialOutcome {
+            failed: response.await.expect("node owner dialled"),
+        }
+    }
+    async fn accept(&mut self) {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(SchedulerCommand::Accept(reply))
+            .expect("node owner accepts inbound work");
+        response.await.expect("node owner accepted peer");
+    }
+    async fn drive(&mut self) {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(SchedulerCommand::Drive(reply))
+            .expect("node owner accepts drive");
+        response.await.expect("node owner drove selected FIFO");
+    }
+    async fn disconnect(&mut self, peer: &NodeName) {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(SchedulerCommand::Disconnect {
+                peer: peer.clone(),
+                reply,
+            })
+            .expect("node owner accepts disconnect");
+        response.await.expect("node owner disconnected peer");
+    }
+    fn snapshot(&self, connected: bool) -> Vec<NodeName> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.commands
+            .send(SchedulerCommand::Nodes { connected, reply })
+            .expect("node owner accepts observation");
+        response.recv().expect("node owner returns peer snapshot")
+    }
+    fn nodes(&self) -> Vec<NodeName> {
+        self.snapshot(false)
+    }
+    fn nodes_connected(&self) -> Vec<NodeName> {
+        self.snapshot(true)
+    }
+    fn stop_listening(&mut self) {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.commands
+            .send(SchedulerCommand::StopListening(reply))
+            .expect("node owner accepts listener stop");
+        response.recv().expect("node owner stopped listener");
+    }
+}
+impl Drop for NodeProxy {
+    fn drop(&mut self) {
+        let (reply, response) = mpsc::sync_channel(1);
+        let sent = self.commands.send(SchedulerCommand::RemoveNode(reply));
+        if sent.is_ok() {
+            let _ = response.recv();
+        } else if !std::thread::panicking() {
+            panic!("node owner exited before withdrawal");
+        }
     }
 }
 
@@ -399,12 +630,10 @@ struct MeshPgNode {
     // Drop order is contractual: the node releases its attached host clone,
     // then the explicit pg handle closes, and only then may the scheduler
     // fence and stop its owner thread.
-    node: DreamNode,
+    node: NodeProxy,
     pg: PgHostHandle,
     sched: PumpedScheduler,
     name: NodeName,
-    dist_tx: DistInboxSender,
-    dist_rx: DistInboxReceiver,
     runtime: tokio::runtime::Handle,
 }
 
@@ -424,25 +653,19 @@ impl MeshPgNode {
         // The scheduler is built first so its own resident state is the node's:
         // its identity domain is the authority the coordinator, the pg host,
         // and every pid in this test share.
-        let sched = PumpedScheduler::start();
+        let sched = PumpedScheduler::start(runtime.clone());
         let atoms = sched.atom_table();
         let identity_domain = sched.identity_domain().clone();
 
-        let tls = DistTlsConfig::mutual_auth(cert, key, ca);
         let name = NodeName::parse(node_name).expect("valid node name");
-        let mut node = DreamNode::with_epmd_in_domain(
+        let node = NodeProxy::listen(
+            sched.commands.clone(),
             name.clone(),
-            COOKIE,
-            Arc::clone(&atoms),
             epmd_addr,
-            identity_domain.clone(),
-        )
-        .expect("valid node name")
-        .with_visibility(true)
-        .with_tls(tls);
-        runtime
-            .block_on(node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap()))
-            .expect("mesh node must listen + register with EPMD");
+            cert,
+            key,
+            ca,
+        );
 
         // Spawn the pg host task (block_on-safe outside async).
         let scope_atom = erl_atom(SCOPE);
@@ -471,18 +694,13 @@ impl MeshPgNode {
             assert!(bound, "the pg host never registered its scope name");
         }
 
-        node.attach_pg_host(pg.clone())
-            .expect("pg host shares the node's exact identity");
-
-        let (dist_tx, dist_rx) = DistInbox::new_in_domain(identity_domain);
+        node.attach_pg_host(pg.clone());
 
         Self {
             node,
             pg,
             sched,
             name,
-            dist_tx,
-            dist_rx,
             runtime: runtime.clone(),
         }
     }
@@ -504,42 +722,14 @@ impl MeshPgNode {
         self.sched.mailbox(pid)
     }
 
-    /// One drive cycle: poll wire, route events into the scope process's
-    /// mailbox, and flush the scope's own outbound sends.
-    ///
-    /// The scheduler pump drains that mailbox into the host. The outbound leg
-    /// needs the explicit flush: a scope's `discover` / `local_data` /
-    /// `update` is a `HostOp::Send` with a remote `SendDest`, so it parks on
-    /// the scheduler's pending distribution sends exactly like a BEAM `!` to a
-    /// remote pid, and nothing moves it to the wire until someone drains that
-    /// queue.
-    /// Production drains it inside `DreamNode::drive_scheduler_once`; this
-    /// hand-rolled pump reaches the same routing through
-    /// `PendingDistSendBatch` + `flush_dist_send_batch`. A typed command claims
-    /// the batch on the owner thread, then the async test flushes that detached
-    /// batch without making the scheduler wait on a socket.
+    /// Advance the actual selected node FIFO beside its resident scheduler.
     async fn pump(&mut self) {
-        let _ = self.node.poll_all(&self.dist_tx).await;
-        let outbound = self.sched.route_dist(self.dist_rx.drain());
-        self.node.flush_dist_send_batch(outbound).await;
+        self.node.drive().await;
     }
 
-    /// Accept one inbound peer via the C8 off-tick path (same as partition_heal.rs).
+    /// Accept on the exact node owner while another owner dials concurrently.
     async fn accept_off_tick(&mut self) {
-        let Some(acceptor) = self.node.detach_acceptor() else {
-            return;
-        };
-        let handle = tokio::spawn(acceptor.accept());
-        let (acceptor, result) = handle.await.expect("accept task joins");
-        self.node
-            .reattach_acceptor(acceptor)
-            .expect("acceptor returns to its source node");
-        if let Ok((peer, conn)) = result {
-            self.node
-                .register_inbound_peer(peer, conn)
-                .await
-                .expect("register inbound peer");
-        }
+        self.node.accept().await;
     }
 
     /// pg `get_members` for `GROUP`.

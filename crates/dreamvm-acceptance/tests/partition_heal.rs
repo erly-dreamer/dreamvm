@@ -221,8 +221,7 @@ fn is_notification(msg: &(String, String), expected: &str, victim: &str) -> bool
 /// 7. Heal: n2 redials n1; n1 accepts.
 /// 8. Assert n1 receives `{nodeup, ph2@127.0.0.1}` within 10s.
 /// 9. Assert n2 reappears in n1's `nodes()` list.
-#[tokio::test(flavor = "multi_thread")]
-async fn partition_and_heal_delivers_nodedown_then_nodeup() {
+async fn partition_and_heal_delivers_nodedown_then_nodeup_body() {
     if !epmd_available() {
         return;
     }
@@ -425,4 +424,21 @@ async fn partition_and_heal_delivers_nodedown_then_nodeup() {
         }
         mn.node.stop_listening();
     }
+}
+
+#[test]
+fn partition_and_heal_delivers_nodedown_then_nodeup() {
+    std::thread::Builder::new()
+        .name("partition-heal".to_owned())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime")
+                .block_on(partition_and_heal_delivers_nodedown_then_nodeup_body())
+        })
+        .expect("production scheduler stack")
+        .join()
+        .expect("partition scenario");
 }

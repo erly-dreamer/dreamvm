@@ -289,7 +289,7 @@ fn r4_releases_file_bytes_match_c_beam_after_each_transition() {
                 );
                 let run_fn = sched.atom_table().intern("run").expect("intern run");
                 let entry_point = sched
-                    .prepare_selected_direct_entry(run_fn, &[rel_dir_arg.clone()])
+                    .prepare_selected_direct_entry(run_fn, std::slice::from_ref(&rel_dir_arg))
                     .expect("portable release directory entry argument");
                 let entry =
                     sched.spawn_activated_module(driver_mod, entry_point, SpawnOpts::default());
@@ -423,7 +423,7 @@ fn r4_rename_and_make_link_are_callable_in_release_handler_context() {
                     .intern("rename_and_link_smoke")
                     .expect("intern rename_and_link_smoke");
                 let entry_point = sched
-                    .prepare_selected_direct_entry(smoke_fn, &[rel_dir_arg.clone()])
+                    .prepare_selected_direct_entry(smoke_fn, std::slice::from_ref(&rel_dir_arg))
                     .expect("portable release directory entry argument");
                 let entry =
                     sched.spawn_activated_module(driver_mod, entry_point, SpawnOpts::default());
