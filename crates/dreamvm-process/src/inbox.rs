@@ -8542,23 +8542,53 @@ pub struct RoutedArrivalOwnerClaim {
     action: PreparedArrivalOwnerAction,
 }
 
+/// Sole cold storage for an owner-local arrival frontier.
+struct OwnerLocalArrivalState(Box<[ArrivalIngressState; 1]>);
+
+impl OwnerLocalArrivalState {
+    fn try_new() -> Result<Self, ()> {
+        let mut storage = Vec::new();
+        storage.try_reserve_exact(1).map_err(|_| ())?;
+        // Conversion must not shrink or allocate after admission.
+        if storage.capacity() != 1 {
+            return Err(());
+        }
+        storage.push(ArrivalIngressState::new(false));
+        let storage = storage
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("one admitted arrival state retains one slot"));
+        Ok(Self(storage))
+    }
+}
+
+impl std::ops::Deref for OwnerLocalArrivalState {
+    type Target = ArrivalIngressState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0[0]
+    }
+}
+
+impl std::ops::DerefMut for OwnerLocalArrivalState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0[0]
+    }
+}
+
 /// Sole selected arrival authority retained by one resident until its next
 /// Action drain.
 ///
 /// Routed arrivals keep the immutable cross-scheduler ingress claim. A
 /// routes-disabled single-scheduler VM keeps the already prepared batch
-/// directly in the resident instead, so local delivery installs neither a
-/// shared route nor an `Arc<Mutex<_>>` producer.
+/// in one fallibly admitted cold state instead, so local delivery installs
+/// neither a shared route nor an `Arc<Mutex<_>>` producer.
 #[doc(hidden)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "the staged publication transfers its complete admitted owner without allocation"
-)]
 enum ArrivalOwnerClaimKind {
     Routed(RoutedArrivalOwnerClaim),
     OwnerLocal {
         target: dreamvm_term::Pid,
-        state: ArrivalIngressState,
+        state: OwnerLocalArrivalState,
     },
 }
 
@@ -8671,9 +8701,12 @@ impl ArrivalOwnerClaim {
     pub(crate) fn new_owner_local(
         target: dreamvm_term::Pid,
         batch: PreparedOwnerLocalArrivalBatch,
-    ) -> Self {
+    ) -> Result<Self, PreparedOwnerLocalArrivalBatch> {
+        let mut state = match OwnerLocalArrivalState::try_new() {
+            Ok(state) => state,
+            Err(()) => return Err(batch),
+        };
         let exact_target = target.clone();
-        let mut state = ArrivalIngressState::new(false);
         state.wake = ArrivalWakeState::OwnerClaimed(1);
         let mut owner = Self {
             inner: ArrivalOwnerClaimKind::OwnerLocal { target, state },
@@ -8681,7 +8714,7 @@ impl ArrivalOwnerClaim {
         owner
             .append_owner_local(&exact_target, batch)
             .unwrap_or_else(|_| panic!("a fresh local arrival owner accepts its first batch"));
-        owner
+        Ok(owner)
     }
 
     pub(crate) fn append_owner_local(
@@ -14806,7 +14839,8 @@ mod migration_tests {
         let mut owner = ArrivalOwnerClaim::new_owner_local(
             target.clone(),
             owner_local_identity_batch(first.clone()),
-        );
+        )
+        .unwrap_or_else(|_| panic!("the fixture admits its owner-local state"));
         assert_eq!(
             (owner.pending_message_len(), owner.pending_signal_len()),
             (0, 1)

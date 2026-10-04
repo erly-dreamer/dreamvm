@@ -4961,8 +4961,9 @@ impl Process {
     /// Append one routes-disabled local arrival to the sole resident holder.
     ///
     /// The caller has already reserved its Action seat and withdrawn this
-    /// exact resident. The prepared batch therefore joins the holder without
-    /// allocation; an existing local claim coalesces the Action.
+    /// exact resident. A new holder admits its cold state fallibly before
+    /// accepting the batch; refusal returns the unchanged source. An existing
+    /// local claim appends without allocation and coalesces the Action.
     #[doc(hidden)]
     pub fn commit_owner_local_arrival(
         &mut self,
@@ -4981,7 +4982,7 @@ impl Process {
         self.arrival_owner = Some(crate::ArrivalOwnerClaim::new_owner_local(
             self.pid.clone(),
             batch,
-        ));
+        )?);
         Ok(true)
     }
 

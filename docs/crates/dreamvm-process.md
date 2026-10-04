@@ -1976,7 +1976,11 @@ features:
   multi-scheduler route first needs external admission. An empty routed process
   therefore avoids the ingress allocation and lock. A single-scheduler runtime
   uses the same stable liveness cells with empty route fields and retains
-  owner-local batches in the process's arrival-owner slot. Exact routed lookup
+  owner-local batches behind one cold state in the process's arrival-owner
+  slot. Cold storage is admitted fallibly before accepting the first batch;
+  refusal returns that unchanged batch. Existing claims append without another
+  allocation and retain the same FIFO front and restoration authority.
+  Exact routed lookup
   clones the cell once, and a prepared selected publication lazily opens and
   clones the cell-owned ingress into its notice or resident claim. The default
   runtime retains its cfg-isolated `InboxProducer`. The separate sixteen-shard
