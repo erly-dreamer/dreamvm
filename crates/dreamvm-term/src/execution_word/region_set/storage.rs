@@ -19181,9 +19181,11 @@ impl PreparedTermBuildPlan {
     ///
     /// Immutable compound owners are cloned only into unpublished preparation
     /// state. The caller's exact ordered roles and semantic plan remain intact
-    /// until atom resolution and every host-only preparation allocation have
-    /// succeeded. Success retires the originals and transfers only the
-    /// prepared same-backing authorities into the destination transaction.
+    /// on success and rejection for the caller's retirement boundary. Supplied
+    /// roles are available roots; only roles referenced by the selected result
+    /// enter the prepared import. Their original ordinal positions are kept.
+    /// The destination transaction receives only the prepared same-backing
+    /// authorities.
     #[doc(hidden)]
     #[allow(
         clippy::result_large_err,
@@ -19207,10 +19209,63 @@ impl PreparedTermBuildPlan {
             rejection,
         };
         let role_count = owned.len();
+        // Available source roles need not occur in the selected result. Keep
+        // their ordinals and original owners, but do not copy unused graphs.
+        if self.local_root_count != role_count {
+            let expected = self.local_root_count;
+            return Err(reject(
+                owned,
+                self,
+                OwnedTermTermBuildPreparationRejection::Plan(
+                    TermBuildPlanPreparationRejection::RootMapArity {
+                        expected,
+                        observed: role_count,
+                    },
+                ),
+            ));
+        }
+        let mut used = Vec::new();
+        let mut selected = Vec::new();
+        if used.try_reserve_exact(role_count).is_err()
+            || selected.try_reserve_exact(role_count).is_err()
+        {
+            return Err(reject(
+                owned,
+                self,
+                OwnedTermTermBuildPreparationRejection::Plan(
+                    TermBuildPlanPreparationRejection::Allocation,
+                ),
+            ));
+        }
+        used.resize(role_count, false);
+        let mut mark = |value: usize| {
+            if let TermBuildValue::ExistingRoot(role) = self.values[value] {
+                used[role] = true;
+            }
+        };
+        mark(self.root);
+        for node in &self.nodes {
+            let count = node
+                .selected_census_child_count()
+                .expect("a prepared node retains its checked child extent");
+            for index in 0..count {
+                mark(
+                    node.selected_census_child(index)
+                        .expect("prepared node child count matches its fields"),
+                );
+            }
+        }
+        for (source, used) in owned.iter().zip(used) {
+            selected.push(if used {
+                source.clone()
+            } else {
+                OwnedTerm::portable_nil()
+            });
+        }
         let prepared = if owned.is_empty() {
             None
         } else {
-            match OwnedTerm::prepare_same_vm_process_import_batch_borrowed(&owned, |atom| {
+            match OwnedTerm::prepare_same_vm_process_import_batch_borrowed(&selected, |atom| {
                 OwnedTermCohortAtomResolver::resolve(&mut resolve_atom, atom)
             }) {
                 Ok(prepared) => Some(prepared),
@@ -65454,6 +65509,62 @@ mod tests {
         );
         assert_eq!(first, second, "retry preserves same-backing aliases");
         drop((retained_owned, retained_plan));
+        // Supplied roles are available, not mandatory output roots. An unused
+        // fresh compound must not fail copied-object reachability or renumber
+        // the following used role.
+        let unused = fragments
+            .sealed_tuple(&[91])
+            .0
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let used = fragments
+            .sealed_tuple(&[97])
+            .0
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let plan = PreparedTermBuildPlan::build(2, |builder, roots| {
+            let chosen = builder.existing(roots.get(1).unwrap())?;
+            let result = builder.tuple(&[chosen])?;
+            builder.select_result(result)
+        })
+        .unwrap();
+        let recoverable = plan
+            .prepare_same_vm_owned_term_term_build_recoverable(vec![unused, used], |atom| {
+                Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+            })
+            .unwrap();
+        let (prepared, original_roles, original_plan) = recoverable.into_parts();
+        assert_eq!(original_roles.len(), 2);
+        let mut destination = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let result = destination
+            .install_prepared_same_vm_owned_term_term_build(
+                &domain.lease,
+                Box::new([]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        let mut chosen = ExecutionWord::nil();
+        assert!(
+            destination
+                .project_owner_tuple_element_into(result.exported_root, 0, &mut chosen)
+                .unwrap()
+        );
+        let mut value = ExecutionWord::nil();
+        assert!(
+            destination
+                .project_owner_tuple_element_into(chosen, 0, &mut value)
+                .unwrap()
+        );
+        assert_eq!(value, ExecutionWord::small(97).unwrap());
+        destination.close();
+        drop((original_roles, original_plan));
         owner.close();
     }
 
