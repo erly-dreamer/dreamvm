@@ -1013,9 +1013,10 @@ impl Scheduler {
         let service_already_pending = self.kernel.resident_has_pending_service(pid);
 
         let may_service_selected_tasks = service_authority || !service_already_pending;
-        let Some((status, wake_eligible)) = self.kernel.with_resident(pid, |process| {
-            (process.status.clone(), process.wake_eligible())
-        }) else {
+        let Some(status) = self
+            .kernel
+            .with_resident(pid, |process| process.status.clone())
+        else {
             return true;
         };
         let execution_kind = self.kernel.resident_execution_kind(pid);
@@ -1228,6 +1229,13 @@ impl Scheduler {
                 ParkedFoldOutcome::Terminated => return true,
             }
         }
+        // The FIFO fold can install a suspension hold, restore a trap wait,
+        // or select exit. Wake selection must observe that committed state.
+        let Some((status, wake_eligible)) = self.kernel.with_resident(pid, |process| {
+            (process.status.clone(), process.wake_eligible())
+        }) else {
+            return true;
+        };
         match status {
             // Wake-eligible: a plain `Waiting` (Category B producer) OR a
             // mailbox-aware trap (`TrapWaiting` + `trap_wants_mailbox`). The
