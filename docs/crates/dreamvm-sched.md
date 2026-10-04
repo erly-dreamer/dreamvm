@@ -2,6 +2,16 @@
 
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
+Interactive boot completion transfers the admitted detached subscriber targets
+once to the registered BEAM init relay. The relay sends `{init, started}` in
+reverse subscription order through ordinary selected send execution. Names
+resolve at delivery, repeated subscriptions remain distinct, and destination
+errors follow the init owner's normal terminal path. The gate retains no
+resident execution words. Completion requires the genuine registered init
+relay; absence leaves the boot gate armed and returns a typed boot failure.
+Closed notification admission retires the unsent source outside guards and
+returns a typed failure to the CLI.
+
 Synchronous portable batch activation owns the code writer permission before
 staging any input. Busy admission returns the unchanged portable cohort with
 its exact wakeable retry; publication holds that permission through sealing.

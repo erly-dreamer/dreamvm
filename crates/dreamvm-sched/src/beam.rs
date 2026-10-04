@@ -54,6 +54,18 @@ pub use routing::{Channel, CrossSchedSignal, Receiver, Sender, StagedToken};
 pub use scheduler_set::{SchedulerSet, home_index};
 pub use task::Task;
 
+/// Failure to hand interactive boot completion to its init relay.
+#[doc(hidden)]
+#[derive(Debug, thiserror::Error)]
+pub enum InitStartedCompletionError {
+    /// No registered init process can perform the notifications.
+    #[error("interactive boot completion requires the registered init relay")]
+    MissingInit,
+    /// The scheduler rejected the notification cohort before publication.
+    #[error("interactive boot notification queue is closed")]
+    QueueClosed,
+}
+
 /// Failure to publish OTP's dynamic-name key in this VM's persistent-term table.
 #[derive(Debug, thiserror::Error)]
 pub enum DynamicNodeNameKeyError {
@@ -2469,39 +2481,52 @@ impl Scheduler {
         self.env.init_started_gate.arm();
     }
 
-    /// Complete interactive boot and wake every live local subscriber.
+    /// Complete interactive boot through the registered init relay.
     ///
-    /// The gate becomes started before resident delivery begins. A concurrent
-    /// late subscriber therefore observes `started` immediately, while the
-    /// drained subscriber list uses OTP's reverse subscription order. Dead or moved
-    /// subscribers are inert. Each accepted delivery uses the subscriber as
-    /// the sender and wakes the parked process.
+    /// The relay sends each notification with ordinary BEAM destination
+    /// validation, tracing and late name lookup. Subscribers retain OTP's
+    /// reverse subscription order, including repeated subscriptions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if init is absent or notification admission is closed.
     #[doc(hidden)]
-    pub fn complete_interactive_init_started_gate(&mut self) {
-        let subscribers = self.env.init_started_gate.mark_started();
+    pub fn complete_interactive_init_started_gate(
+        &mut self,
+    ) -> Result<(), InitStartedCompletionError> {
+        let Some(name) = self.env.atom_table.existing("init") else {
+            return Err(InitStartedCompletionError::MissingInit);
+        };
+        let Some(RegName::Pid(init)) = self.kernel.services.whereis_name(&name) else {
+            return Err(InitStartedCompletionError::MissingInit);
+        };
+        let mut subscribers = self.env.init_started_gate.mark_started();
         if subscribers.is_empty() {
-            return;
+            return Ok(());
         }
-
+        subscribers.reverse();
+        let source = dreamvm_node_substrate::SelectedHostSendSource::from_typed((
+            erly_symbols::Atom::from_utf8(b"dreamvm_init_started").expect("static atom"),
+            subscribers,
+        ));
+        if let Err(rejected) =
+            self.host_op_sender()
+                .send_recovering(dreamvm_node_substrate::HostOp::OffVmSendSource {
+                    from: init.clone(),
+                    dest: dreamvm_node_substrate::SendDest::LocalPid(init),
+                    source,
+                })
         {
-            let sender = self.host_op_sender();
-            for pid in subscribers.into_iter().rev() {
-                let source = dreamvm_node_substrate::SelectedHostSendSource::from_typed((
-                    erly_symbols::Atom::known("init"),
-                    erly_symbols::Atom::known("started"),
-                ));
-                if sender
-                    .send(dreamvm_node_substrate::HostOp::OffVmSendSource {
-                        from: pid.clone(),
-                        dest: dreamvm_node_substrate::SendDest::LocalPid(pid),
-                        source,
-                    })
-                    .is_err()
-                {
-                    tracing::warn!("failed to queue {{init, started}} for a parked shell");
-                }
+            let dreamvm_node_substrate::HostOp::OffVmSendSource { source, .. } = rejected.into_op()
+            else {
+                unreachable!("rejected notification preserves its operation");
+            };
+            if let Some(incident) = source.retire_with_incident() {
+                crate::host_attachment::retire_panic_contained(incident);
             }
+            return Err(InitStartedCompletionError::QueueClosed);
         }
+        Ok(())
     }
 
     /// BEAM-visible scalar settings owned by this VM.

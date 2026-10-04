@@ -362,8 +362,9 @@ start_init_sink() ->
     register(init, Pid),
     Pid.
 
-%% Relay io_requests to `user`; discard everything else. Never exit -- the
-%% `init` name stays live so that fire-and-forget sends (`init ! Msg`) succeed.
+%% Relay io_requests to `user` and deliver admitted startup notifications.
+%% Ordinary sends validate each startup target in this init owner, including
+%% normal terminal errors for invalid destinations. Discard other messages.
 %% A `{'EXIT', _, _}` from a linked process is discarded with the rest (no
 %% `trap_exit`, and we never link from this process, so none will arrive).
 -spec init_sink_loop() -> no_return().
@@ -377,10 +378,19 @@ init_sink_loop() ->
                 undefined -> ok;
                 User -> User ! IoReq
             end;
+        {dreamvm_init_started, Targets} ->
+            notify_started_targets(Targets);
         _Any ->
             ok
     end,
     init_sink_loop().
+
+%% The scheduler supplies subscription order reversed, as OTP init does.
+%% Keep ordinary send validation, name lookup and tracing in this init owner.
+notify_started_targets([]) -> ok;
+notify_started_targets([Target | Targets]) ->
+    Target ! {init, started},
+    notify_started_targets(Targets).
 
 %% `ShellStarted` mirrors OTP's `#state.shell_started` field: `false` while no
 %% real shell has been started (the non-interactive steady state -- repeated

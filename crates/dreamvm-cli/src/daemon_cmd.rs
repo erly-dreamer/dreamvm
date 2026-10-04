@@ -4713,7 +4713,11 @@ async fn run_node(
         // `wait_until_started/0`. Inert on the `-noshell` path (no shell parks;
         // the gate was never armed unless `args.shell`).
         if args.shell {
-            scheduler.complete_interactive_init_started_gate();
+            scheduler
+                .complete_interactive_init_started_gate()
+                .map_err(|error| {
+                    DaemonError::load(format!("init boot completion failed: {error}"))
+                })?;
         }
     }
 
