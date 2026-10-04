@@ -3849,6 +3849,7 @@ pub struct ResidentEtsClearRetirementOwner {
     receipt: Option<dreamvm_ets::ResidentEtsPreparedClear>,
     displaced: Option<dreamvm_ets::ResidentEtsClearRetirement>,
     point: Option<ResidentEtsPointRetirement>,
+    counter_source: Option<ResidentEtsCounterSourceRetirement>,
 }
 
 struct ResidentEtsPointRetirement {
@@ -3856,6 +3857,15 @@ struct ResidentEtsPointRetirement {
     route: Option<ResidentEtsInsertRoute>,
     key: Option<dreamvm_term::OwnedTerm>,
     object: Option<dreamvm_term::OwnedTerm>,
+}
+
+// The stage carries only immutable owners, cursors and root-index recipes.
+// Counter execution words stay in the separately inventoried holder seats.
+struct ResidentEtsCounterSourceRetirement {
+    stage: Option<ResidentEtsStage>,
+    input: Option<selected_ets_counter::CounterInput>,
+    recipe: Option<selected_ets_counter::CounterRecipe>,
+    plan: Option<selected_ets_counter::CounterResultPlan>,
 }
 
 impl ResidentEtsClearRetirementOwner {
@@ -3867,7 +3877,36 @@ impl ResidentEtsClearRetirementOwner {
     pub fn retire(mut self) -> std::thread::Result<()> {
         let mut incident = None;
         let mut point = self.point.take();
+        let mut counter_source = self.counter_source.take();
         for result in [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(
+                    counter_source
+                        .as_mut()
+                        .and_then(|source| source.stage.take()),
+                )
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(
+                    counter_source
+                        .as_mut()
+                        .and_then(|source| source.input.take()),
+                )
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(
+                    counter_source
+                        .as_mut()
+                        .and_then(|source| source.recipe.take()),
+                )
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(
+                    counter_source
+                        .as_mut()
+                        .and_then(|source| source.plan.take()),
+                )
+            })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(point.as_mut().and_then(|point| point.route.take()))
             })),
@@ -19466,6 +19505,42 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let Some(holder) = self.resident_ets.as_mut() else {
             return;
         };
+        if let Some(counter) = holder.counter.as_mut() {
+            let stage = if matches!(
+                holder.stage,
+                ResidentEtsStage::Ready | ResidentEtsStage::Badarg | ResidentEtsStage::SystemLimit
+            ) {
+                None
+            } else {
+                Some(std::mem::replace(
+                    &mut holder.stage,
+                    ResidentEtsStage::Badarg,
+                ))
+            };
+            let source = ResidentEtsCounterSourceRetirement {
+                stage,
+                input: counter.input.take(),
+                recipe: counter.recipe.take(),
+                plan: counter.plan.take(),
+            };
+            if source.stage.is_some()
+                || source.input.is_some()
+                || source.recipe.is_some()
+                || source.plan.is_some()
+            {
+                let retirement = self.pending_ets_clear_retirement.get_or_insert_with(|| {
+                    ResidentEtsClearRetirementOwner {
+                        receipt: None,
+                        displaced: None,
+                        point: None,
+                        counter_source: None,
+                    }
+                });
+                assert!(retirement.counter_source.is_none());
+                retirement.counter_source = Some(source);
+            }
+            return;
+        }
         let receipt = match &mut holder.stage {
             ResidentEtsStage::ClearBuildCount { receipt }
             | ResidentEtsStage::ClearCommit { receipt } => receipt.take(),
@@ -19477,6 +19552,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 receipt: Some(receipt),
                 displaced: None,
                 point: None,
+                counter_source: None,
             });
         }
     }
@@ -20387,6 +20463,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             receipt: Some(receipt),
             displaced: None,
             point: None,
+            counter_source: None,
         });
         match outcome {
             Ok(displaced) => {
@@ -23050,6 +23127,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             receipt: None,
             displaced: None,
             point: Some(retirement),
+            counter_source: None,
         });
         match outcome {
             Ok(displaced) => {
