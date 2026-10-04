@@ -27963,10 +27963,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
         };
         match action {
-            Action::BuildInfo => {
+            action @ (Action::BuildInfo | Action::BuildCompiledMatchSpecCons) => {
                 use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as BuildFailure;
-
-                let plan = match task.interp.ets_info_build_plan(&request) {
+                let cons = matches!(action, Action::BuildCompiledMatchSpecCons);
+                let plan = match if cons {
+                    task.interp.ets_compiled_run_cons_plan(&request)
+                } else {
+                    task.interp.ets_info_build_plan(&request)
+                } {
                     Ok(plan) => plan,
                     Err(Failure::Allocation | Failure::RootInventory) => {
                         return RunningResidentMaterialization::Retry(request);
@@ -27976,9 +27980,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let root_plan =
                     RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-                let root_map = match root_plan.terminal_term_build_root_map() {
-                    Ok(root_map) => root_map,
-                    Err(_) => return RunningResidentMaterialization::Retry(request),
+                let root_map = if cons {
+                    let local = match task.interp.ets_compiled_run_cons_root_ordinals(&request) {
+                        Ok(local) => local,
+                        Err(failure) => return abort(task, request, failure),
+                    };
+                    match root_plan.resident_ets_term_build_root_map(local) {
+                        Ok(root_map) => root_map,
+                        Err(
+                            crate::root_inventory::ResidentEtsTermBuildRootMapRejection::Allocation,
+                        ) => return RunningResidentMaterialization::Retry(request),
+                        Err(_) => return abort(task, request, Failure::RootInventory),
+                    }
+                } else {
+                    match root_plan.terminal_term_build_root_map() {
+                        Ok(root_map) => root_map,
+                        Err(_) => return RunningResidentMaterialization::Retry(request),
+                    }
                 };
                 let atom_table = self.context.state.arc_atom_table();
                 let attempt = self.with_running_root_inventory(
@@ -28036,7 +28054,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Ok(Ok(built)) => {
                         let mut result = heap_scope.nil();
                         built.publish_into(&mut result);
-                        match task.interp.finish_ets_info(&request, result) {
+                        match if cons {
+                            task.interp.finish_ets_compiled_run_cons(&request, result)
+                        } else {
+                            task.interp.finish_ets_info(&request, result)
+                        } {
                             Ok(()) => RunningResidentMaterialization::Installed,
                             Err(failure) => abort(task, request, failure),
                         }
@@ -28293,6 +28315,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             action @ (Action::DetachHeirData
             | Action::DetachMatchPattern
+            | Action::DetachCompiledMatchSpecSource
             | Action::DetachInsertKey
             | Action::DetachInsertObject
             | Action::DetachDeleteObject) => {
@@ -28304,6 +28327,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let source = match action {
                     Action::DetachHeirData => Source::HeirData,
                     Action::DetachMatchPattern => Source::MatchPattern,
+                    Action::DetachCompiledMatchSpecSource => {
+                        match task.interp.ets_compiled_run_detach_source(&request) {
+                            Ok(source) => source,
+                            Err(failure) => return abort(task, request, failure),
+                        }
+                    }
                     Action::DetachInsertKey => Source::InsertKey,
                     Action::DetachInsertObject => Source::InsertObject,
                     Action::DetachDeleteObject => Source::DeleteObject,
@@ -28474,6 +28503,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 Err(failure) => abort(task, request, failure),
             },
+            Action::AdvanceCompiledMatchSpecRun => {
+                let mut tail = match task.interp.ets_compiled_run_cursor(&request) {
+                    Ok(cursor) => cursor,
+                    Err(failure) => return abort(task, request, failure),
+                };
+                let mut head = heap_scope.nil();
+                let cell = match heap_scope.project_list_cell_into(&mut tail, &mut head) {
+                    Ok(cell) => cell,
+                    Err(_) => return abort(task, request, Failure::Projection),
+                };
+                match task
+                    .interp
+                    .finish_ets_compiled_run_cell(&request, cell, tail, head)
+                {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err(failure) => abort(task, request, failure),
+                }
+            }
             Action::BuildCompiledMatchSpec => {
                 let vm = self.context.state.identity_domain().clone();
                 let identity = self.context.state.mint_magic_ref();

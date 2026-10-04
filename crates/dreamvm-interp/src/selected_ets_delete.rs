@@ -574,11 +574,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
         if module != "ets"
             || !matches!(
-                (function, ets.operation),
-                ("select", ResidentEtsOperation::Select)
-                    | ("internal_select_delete", ResidentEtsOperation::SelectDelete)
+                (function, ets.operation, arity),
+                ("select", ResidentEtsOperation::Select, 2)
+                    | (
+                        "internal_select_delete",
+                        ResidentEtsOperation::SelectDelete,
+                        2
+                    )
+                    | ("match_spec_run_r", ResidentEtsOperation::RunMatchSpec, 3)
             )
-            || arity != 2
             || ets.generation != *ets_generation
             || ets.resume_ip != self.process.ip
             || holder.resume_ip != self.process.ip
@@ -604,9 +608,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .map_err(InterpError::EtsSettlementFailed)?;
         if !matches!(
             ets.operation,
-            ResidentEtsOperation::Select | ResidentEtsOperation::SelectDelete
-        ) || !matches!(ets.stage, ResidentEtsStage::FoldCallback { .. })
-        {
+            ResidentEtsOperation::Select
+                | ResidentEtsOperation::SelectDelete
+                | ResidentEtsOperation::RunMatchSpec
+        ) || !matches!(
+            ets.stage,
+            ResidentEtsStage::FoldCallback { .. } | ResidentEtsStage::RunCallback
+        ) {
             return Err(InterpError::EtsSettlementFailed(
                 ResidentEtsFailure::StaleRequest,
             ));
@@ -657,12 +665,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 provider_generation: 0,
                 tracee: self.process.pid.clone(),
                 module: Atom::known("ets"),
-                function: Atom::known(if ets.operation == ResidentEtsOperation::Select {
-                    "select"
-                } else {
-                    "internal_select_delete"
+                function: Atom::known(match ets.operation {
+                    ResidentEtsOperation::Select => "select",
+                    ResidentEtsOperation::RunMatchSpec => "match_spec_run_r",
+                    _ => "internal_select_delete",
                 }),
-                arity: 2,
+                arity: if ets.operation == ResidentEtsOperation::RunMatchSpec {
+                    3
+                } else {
+                    2
+                },
                 routes: Vec::new(),
                 supports_exception_trace: false,
                 include_global: false,
@@ -672,11 +684,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 caller_line: None,
                 stack_frames: Vec::new(),
                 next_route: 0,
-                workspace: Some(if ets.operation == ResidentEtsOperation::Select {
-                    SelectedTraceMatchEvaluationWorkspace::new_ets_select(program)
-                } else {
-                    SelectedTraceMatchEvaluationWorkspace::new(program)
-                }),
+                workspace: Some(
+                    if matches!(
+                        ets.operation,
+                        ResidentEtsOperation::Select | ResidentEtsOperation::RunMatchSpec
+                    ) {
+                        SelectedTraceMatchEvaluationWorkspace::new_ets_select(program)
+                    } else {
+                        SelectedTraceMatchEvaluationWorkspace::new(program)
+                    },
+                ),
                 pending_emission: None,
                 armed_return_trace: None,
                 arguments_source: Some(SelectedCallTraceSource::Ready(source)),
@@ -705,11 +722,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
         }
-        let selecting = self
-            .process
-            .resident_ets
-            .as_ref()
-            .is_some_and(|ets| ets.operation == ResidentEtsOperation::Select);
+        let selecting = self.process.resident_ets.as_ref().is_some_and(|ets| {
+            matches!(
+                ets.operation,
+                ResidentEtsOperation::Select | ResidentEtsOperation::RunMatchSpec
+            )
+        });
         if selecting {
             self.process
                 .validate_ets_request_geometry(
@@ -727,7 +745,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if !ets
                 .owner
                 .same_dispatch_owner(&self.cur_module.owner().dispatch_borrow())
-                || !matches!(ets.stage, ResidentEtsStage::FoldCallback { .. })
+                || !matches!(
+                    ets.stage,
+                    ResidentEtsStage::FoldCallback { .. } | ResidentEtsStage::RunCallback
+                )
                 || ets.match_candidate.is_none()
                 || ets.match_retirement.is_some()
             {

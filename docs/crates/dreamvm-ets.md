@@ -43,6 +43,16 @@ result import builds the reference before the source holder retires.
 the original VM domain. Ordinary references and other magic payloads return
 `false`. The payload owns its immutable syntax source directly and publishes
 no directory entry or serialized recovery association.
+`match_spec_run_r/3` retains the exact compiled program, input cursor, and
+arbitrary accumulator through the same ETS holder. Each projected head is
+detached through the complete-root source transaction and evaluated with the
+table result dialect. The detached original head retires after the running
+lease ends. Matched values enter the complete-root result import in forward order.
+Bounded fixed cons builds then prepend each imported head onto the original
+resident accumulator through its exact inventory seat, preserving compound
+tail identity. Empty input returns the
+original accumulator after validating the compiled program. The ordinary
+`match_spec_run/2` OTP wrapper reverses this primitive's result.
 
 `select/2` shares the table match-specification compiler and bounded semantic
 evaluator with `internal_select_delete/2`. It uses the same frozen read-access

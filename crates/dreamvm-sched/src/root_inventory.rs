@@ -893,6 +893,17 @@ pub(crate) enum ProcessDictionaryTermBuildRootMapRejection {
     Map(TermBuildRootMapRejection),
 }
 
+/// Failure binding the current ETS holder's fixed cons operands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ResidentEtsTermBuildRootMapRejection {
+    /// The admitted current holder cannot supply the selected seats.
+    OrdinalOutOfRange,
+    /// Exact ordinal scratch or category arithmetic was refused.
+    Allocation,
+    /// The term owner rejected the complete-inventory projection.
+    Map(TermBuildRootMapRejection),
+}
+
 /// Why a root-free scheduler terminal build could not be bound to the
 /// complete running inventory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1469,6 +1480,40 @@ impl RootCountPlan {
         .map_err(ProcessDictionaryTermBuildRootMapRejection::Map)
     }
 
+    /// Map the active ETS holder's qualified fixed cons operands. The active
+    /// holder precedes parked fold holders in the canonical root visitor.
+    pub(crate) fn resident_ets_term_build_root_map(
+        self,
+        local: [usize; 2],
+    ) -> Result<TermBuildRootMap, ResidentEtsTermBuildRootMapRejection> {
+        let available = self.counts.get(RootCategory::ResidentEts);
+        let start = self
+            .category_start(RootCategory::ResidentEts)
+            .ok_or(ResidentEtsTermBuildRootMapRejection::Allocation)?;
+        let mut ordinals = Vec::new();
+        ordinals
+            .try_reserve_exact(2)
+            .map_err(|_| ResidentEtsTermBuildRootMapRejection::Allocation)?;
+        if ordinals.capacity() != 2 {
+            return Err(ResidentEtsTermBuildRootMapRejection::Allocation);
+        }
+        for ordinal in local {
+            if ordinal >= available {
+                return Err(ResidentEtsTermBuildRootMapRejection::OrdinalOutOfRange);
+            }
+            ordinals.push(
+                start
+                    .checked_add(ordinal)
+                    .ok_or(ResidentEtsTermBuildRootMapRejection::Allocation)?,
+            );
+        }
+        TermBuildRootMap::from_complete_inventory_ordinals(
+            self.capacity(),
+            ordinals.into_boxed_slice(),
+        )
+        .map_err(ResidentEtsTermBuildRootMapRejection::Map)
+    }
+
     /// Bind a scalar-only scheduler terminal build to this complete inventory.
     ///
     /// The build receives no process value as a semantic input. The complete
@@ -1992,7 +2037,8 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
         );
 
         let mut slots = Vec::new();
-        slots.try_reserve_exact(capacity)
+        slots
+            .try_reserve_exact(capacity)
             .map_err(|_| RootInventoryAdmissionError::Allocation)?;
         slots.resize_with(capacity, || None);
         Ok(Self {
