@@ -23112,12 +23112,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if !matches!(holder.stage, ResidentEtsStage::FoldCallback { .. }) {
             return Err(ResidentEtsFailure::StaleRequest);
         }
-        if self
-            .call_stack
-            .last()
-            .is_some_and(|frame| frame.return_ip == APPLY_FUN_RETURN_SENTINEL)
+        if let Some(frame) = self.call_stack.last()
+            && frame.return_ip == APPLY_FUN_RETURN_SENTINEL
         {
-            return Err(ResidentEtsFailure::StaleRequest);
+            let Some(parent) = frame.resident_ets_fold else {
+                return Err(ResidentEtsFailure::StaleRequest);
+            };
+            if parent.call_depth.checked_add(1) != Some(self.call_stack.len())
+                || self.parked_resident_ets_folds.last().is_none_or(|outer| {
+                    outer.generation != parent.generation
+                        || !matches!(outer.stage, ResidentEtsStage::FoldCallback { .. })
+                })
+            {
+                return Err(ResidentEtsFailure::StaleRequest);
+            }
         }
         let sentinel = ResidentEtsFoldSentinel {
             generation: holder.generation,
