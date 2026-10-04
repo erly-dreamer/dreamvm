@@ -1,11 +1,16 @@
 //! Scheduled BEAM execution preserves call arguments across heap checks and recursive calls.
 
-use dreamvm::Vm;
+use dreamvm::{CodePath, Vm};
+use dreamvm_test_toolchain::OtpInstallation;
 #[path = "support/selected_value.rs"]
 mod selected_value;
 
 fn check(rounds: i64, len: i64) {
     let mut vm = Vm::new();
+    let otp = OtpInstallation::discover().expect("pinned OTP must be installed");
+    vm.configure_code_path(CodePath::from_dirs(
+        otp.ebin_dirs().expect("pinned OTP code path"),
+    ));
     vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
         "jit_heap_exit_call_args",
     ))
