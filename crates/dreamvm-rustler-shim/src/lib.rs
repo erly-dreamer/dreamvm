@@ -2678,7 +2678,8 @@ mod tests {
             None
         }
         fn self_pid(&self) -> Option<dreamvm_term::Pid> {
-            Some(self.0.pid())
+            // Return/atom admission fixtures have capabilities but no caller.
+            None
         }
         fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
             self.0.local_pid_domain()
