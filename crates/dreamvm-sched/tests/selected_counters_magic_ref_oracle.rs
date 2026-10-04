@@ -758,7 +758,7 @@ fn magic_ref_crosses_owner_and_survives_major_gc_before_exact_mutation() {
             .gc_accounting
             .totals()
             .0
-            >= collections_before + 1,
+            > collections_before,
         "the real system-task reply follows one completed major collection",
     );
     assert_eq!(
