@@ -13911,25 +13911,40 @@ impl InitStartedGate {
         state.subscribers.clear();
     }
 
-    /// Handle `init:notify_when_started/1` for this VM.
-    ///
-    /// Returns `true` when the caller should receive `started` immediately.
-    /// Returns `false` after recording the caller for the eventual
-    /// `{init, started}` notification.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the gate's mutex is poisoned, which only happens if a
-    /// prior holder of that lock panicked while it was held.
-    pub fn notify_when_started(&self, pid: Pid) -> bool {
+    // Admit the selected answer before publishing a subscriber. The lock also
+    // keeps the answer consistent with a concurrent boot-complete transition.
+    fn prepare_notification<R>(
+        &self,
+        pid: Result<Option<Pid>, ()>,
+        prepare: impl FnOnce(bool) -> Result<R, InterpError>,
+    ) -> Result<Option<R>, InterpError> {
         let mut state = self.state.lock().expect("init-started gate poisoned");
-        if !state.gating || state.started {
-            return true;
+        let started = !state.gating || state.started;
+        let pid = if started {
+            None
+        } else {
+            match pid {
+                Ok(Some(pid)) => Some(pid),
+                Ok(None) => return Ok(None),
+                Err(()) => return Err(ResidentStatelessBifFailure::ForeignOperand.into()),
+            }
+        };
+        let subscribe = pid
+            .as_ref()
+            .is_some_and(|pid| !state.subscribers.contains(pid));
+        if subscribe {
+            state
+                .subscribers
+                .try_reserve(1)
+                .map_err(|_| InterpError::from(ResidentStatelessBifFailure::HolderAllocation))?;
         }
-        if !state.subscribers.contains(&pid) {
-            state.subscribers.push(pid);
+        let result = prepare(started)?;
+        if subscribe {
+            state
+                .subscribers
+                .push(pid.expect("subscription has a qualified PID"));
         }
-        false
+        Ok(Some(result))
     }
 
     /// Mark this VM's boot complete and drain its waiting subscribers.
@@ -52267,11 +52282,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             holder.provider_generation,
                             route.session_id,
                             route.destination.clone(),
-                            (
-                                holder.module.clone(),
-                                holder.function.clone(),
-                                holder.arity,
-                            ),
+                            (holder.module.clone(), holder.function.clone(), holder.arity),
                             flags,
                             timestamp,
                         ),
@@ -54564,6 +54575,56 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         {
+            if func_name == "notify_when_started" && arity == 1 {
+                let site = if is_tail {
+                    ResidentStatelessBifSite::CallExtOnly
+                } else {
+                    ResidentStatelessBifSite::CallExt
+                };
+                let owner = self.cur_module.owner().dispatch_borrow();
+                if self
+                    .process
+                    .selected_compatibility_build_replay_ready(site, is_tail, &owner)
+                {
+                    return Some(
+                        self.process
+                            .replay_selected_compatibility_build(site, is_tail, owner)
+                            .and_then(|()| self.finish_resident_stateless_bif_replay()),
+                    );
+                }
+                let context = self.proc_ctx.as_deref()?;
+                let terms = context.term_context.as_ref()?;
+                // Started answers do not depend on the argument's shape.
+                let pid = with_selected_resident_term(terms, self.process.x_regs[0], |term| {
+                    term.with_pid(Clone::clone).map_err(|_| ())
+                });
+                let gate = Arc::clone(&context.init_started_gate);
+                trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+                let admitted = gate.prepare_notification(pid, |started| {
+                    let result = self.process.prepare_selected_compatibility_build(
+                        site,
+                        is_tail,
+                        owner,
+                        ResidentCompatibilityBuildAnswer::Atom(erly_symbols::Atom::known(
+                            if started { "started" } else { "ok" },
+                        )),
+                    );
+                    match result {
+                        Ok(()) => Ok(Ok(())),
+                        Err(error @ InterpError::StatelessBifDispatchRequested { .. }) => {
+                            Ok(Err(error))
+                        }
+                        Err(error) => Err(error),
+                    }
+                });
+                return match admitted {
+                    Ok(None) => None,
+                    Ok(Some(result)) => {
+                        Some(result.and_then(|()| self.finish_resident_stateless_bif_replay()))
+                    }
+                    Err(error) => Some(Err(error)),
+                };
+            }
             if func_name == "code_path_choice" && arity == 0 {
                 // init.erl accepts only one occurrence with one exact value.
                 let relaxed = self
