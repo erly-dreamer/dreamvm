@@ -1,29 +1,13 @@
-//! #54: yieldable native HO BIFs -- preemption, park-survival, and the
-//! mid-iteration exception (stacktrace fidelity) pins.
+//! Real OTP higher-order functions preserve receive parking, scheduler
+//! interleaving, and callback exception semantics.
 //!
-//! The native higher-order `lists:*` / `maps:*` BIFs (`sort/2`, `usort/2`,
-//! `merge/3`, `umerge/3`, `filtermap/2`, `zipwith/3`, `zipwith3/4`,
-//! `merge_with/3`, `intersect_with/3`, `iterator/2`-fun) now run each user-fun
-//! call as a reduction-counted, preemptible dispatch step (trap+resume) instead
-//! of a synchronous `apply_fun` loop. This file pins three properties:
+//! The committed fixture runs genuine `lists` and `maps` bytecode with local
+//! and external funs. Its sibling cases also exercise OTP's `erlang:spawn/1`
+//! wrapper, resolved through the pinned OTP code path. Park tests check exact
+//! results, interleaving tests require sibling progress before completion, and
+//! exception tests retain the original class and reason assertions.
 //!
-//! 1. PARK survival -- a fun that does `receive after 0` inside the HO BIF
-//!    parks and resumes (one cycle per call) and the BIF completes with the
-//!    OTP-correct value. Pre-#54 this tripped `apply_fun_interp_fault` (the
-//!    EtsFold migration fixed the same class for `ets:foldl`, see
-//!    `ets_foldl_receive_park.rs`). One test per continuation group.
-//!
-//! 2. INTERLEAVING -- a long `lists:sort/2` yields the scheduler so a sibling
-//!    process makes progress before the sort returns (it no longer monopolises
-//!    the slot).
-//!
-//! 3. Mid-iteration EXCEPTION -- a fun that raises propagates the correct
-//!    class/reason (`error:boom`) through the normal exception machinery; the
-//!    partially-built result is discarded with the continuation. The trap+resume
-//!    path runs the fun as a genuine call frame, which is MORE OTP-faithful than
-//!    the old sync path's synthesised trace.
-//!
-//! ADR 0008: real `.beam` fixture compiled against OTP 29.0.5.
+//! The fixture is compiled against the mise-pinned OTP toolchain.
 
 use dreamvm::Vm;
 use erly_etf::Term as EtfTerm;
@@ -33,6 +17,11 @@ mod selected_value;
 
 fn build_vm() -> Vm {
     let mut vm = Vm::new();
+    let otp =
+        dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP must be installed");
+    vm.configure_code_path(dreamvm_code_server::CodePath::from_dirs(
+        otp.ebin_dirs().expect("pinned OTP code path"),
+    ));
     vm.load_bytes(
         dreamvm_test_fixtures::otp_fixture_bytes("lists").expect("otp/lists fixture present"),
     )
@@ -49,13 +38,7 @@ fn build_vm() -> Vm {
 fn run(vm: &mut Vm, fun: &str) -> EtfTerm {
     selected_value::into_etf(
         vm.run_scheduled("ho_bif_preempt", fun, &[])
-            .unwrap_or_else(|e| {
-                panic!(
-                    "ho_bif_preempt:{fun}/0 failed: {e:?}\n\
-             A crash here means the receive-park inside the HO BIF still \
-             promotes to apply_fun_interp_fault (pre-#54 bug)."
-                )
-            }),
+            .unwrap_or_else(|e| panic!("ho_bif_preempt:{fun}/0 must complete: {e:?}")),
     )
 }
 
