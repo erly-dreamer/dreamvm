@@ -492,10 +492,12 @@ fn full_rollback_re_promotes_the_prior_generation() {
         ] => {
             assert_eq!(module, MODULE);
             // Driver leg: re-promote old -> curr.
+            let permission = mutation_permission(&cs);
             assert_eq!(
-                cs.rollback_to_old(&module_atom()),
+                cs.rollback_to_old(&permission, &module_atom()).unwrap(),
                 RollbackResult::RolledBack
             );
+            permission.release().expect("retire rollback permission");
         }
         other => panic!("expected [RollbackCommit, DriveCodeChange(Down)]; got {other:?}"),
     }
@@ -573,10 +575,14 @@ fn rollback_with_no_prior_generation_fails_loud() {
     assert!(part.is_idle(), "a rejected rollback stages nothing");
 
     // Belt-and-braces: the registry itself reports nothing to roll back to.
+    let permission = mutation_permission(&cs);
     assert_eq!(
-        cs.rollback_to_old(&module_atom()),
+        cs.rollback_to_old(&permission, &module_atom()).unwrap(),
         RollbackResult::NoPriorGeneration
     );
+    permission
+        .release()
+        .expect("retire rejected rollback permission");
     assert!(
         cs.is_loaded(&module_atom()),
         "the broken state is left intact (curr untouched) -- not silently corrupted"
@@ -586,6 +592,18 @@ fn rollback_with_no_prior_generation_fails_loud() {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+fn mutation_permission(cs: &CodeServer) -> dreamvm_code_server::CodePermission {
+    match cs.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation) {
+        dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
+        dreamvm_code_server::CodePermissionAdmission::Busy(_) => {
+            panic!("the isolated fixture has no concurrent code transaction")
+        }
+        dreamvm_code_server::CodePermissionAdmission::Closed => {
+            panic!("the fixture code server remains open")
+        }
+    }
+}
 
 fn module_atom() -> Atom {
     Atom::from_utf8(MODULE.as_bytes()).expect("valid atom")
