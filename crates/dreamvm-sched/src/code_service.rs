@@ -2546,9 +2546,41 @@ impl Scheduler {
         } else {
             None
         };
-        let (_, generation_receipt) = server
-            .commit_staged_modules_for_publication(permission, &mut tokens)
-            .map_err(|error| error.to_string())?;
+        let prepared_registration = match self
+            .env
+            .modules
+            .prepare_registration_batch(&activated, true)
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                for token in tokens {
+                    let _ = server.abort_staged_module(token);
+                }
+                drop(server);
+                drop(activated);
+                return Err(match error {
+                    crate::module_registry::ModuleRegistrationBatchPreparationError::Foreign(
+                        error,
+                    ) => error.to_string(),
+                    crate::module_registry::ModuleRegistrationBatchPreparationError::Storage => {
+                        "module trace publication storage refused".into()
+                    }
+                });
+            }
+        };
+        let (_, generation_receipt) =
+            match server.commit_staged_modules_for_publication(permission, &mut tokens) {
+                Ok(committed) => committed,
+                Err(error) => {
+                    // Replay clones retire while the trace guard still pins the
+                    // canonical deferred source. Original candidates retire only
+                    // after the code guard has ended.
+                    drop(prepared_registration);
+                    drop(server);
+                    drop(activated);
+                    return Err(error.to_string());
+                }
+            };
         if let Some(module) = activated.iter().find(|module| {
             matches!(
                 server.module_nif_interception_ready(module.module().module_name()),
@@ -2561,12 +2593,6 @@ impl Scheduler {
                 "module {module} committed without a committed native binding"
             ));
         }
-        self.env
-            .modules
-            .register_batch(activated, true)
-            .unwrap_or_else(|error| {
-                panic!("CodeServer activated a foreign dispatch owner: {error}")
-            });
         if let Some(notice) = boot_notice {
             server
                 .commit_boot_loaded_notification(notice)
@@ -2582,7 +2608,13 @@ impl Scheduler {
             .unwrap_or_else(|error| {
                 panic!("committed code-service generation must seal under its lock: {error}")
             });
+        // Seal and record the callable generation before displacing any
+        // pattern source, so a failure above retains an empty retirement bag.
+        let (_, trace_retirement) = prepared_registration.commit();
         drop(server);
+        trace_retirement
+            .retire()
+            .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
         Ok(())
     }
 
@@ -3338,6 +3370,32 @@ impl Scheduler {
             self.env.code_service_observation,
             self.active_code_service_observation_kind()
         );
+        let pending_lease = match token.as_ref() {
+            Some(token) => server.acquire_pending_on_load_for_token(token),
+            None => server.acquire_pending_on_load(&module),
+        };
+        let pending_lease = match pending_lease {
+            Ok(lease) => lease,
+            Err(_) => return Err(badarg_code_service_failure()),
+        };
+        let activated = [Arc::clone(pending_lease.activated_owner())];
+        let prepared_registration = match self
+            .env
+            .modules
+            .prepare_registration_batch(&activated, true)
+        {
+            Ok(prepared) => prepared,
+            Err(crate::module_registry::ModuleRegistrationBatchPreparationError::Foreign(
+                error,
+            )) => {
+                panic!("CodeServer staged a foreign dispatch owner: {error}")
+            }
+            Err(crate::module_registry::ModuleRegistrationBatchPreparationError::Storage) => {
+                drop(server);
+                drop(pending_lease);
+                return Err(system_limit_code_service_failure());
+            }
+        };
         let committed = match token {
             Some(token) => {
                 let mut tokens = vec![token];
@@ -3351,17 +3409,20 @@ impl Scheduler {
         };
         let (_, generation_receipt) = match committed {
             Ok(committed) => committed,
-            Err(_) => return Err(badarg_code_service_failure()),
+            Err(_) => {
+                drop(prepared_registration);
+                drop(server);
+                drop(pending_lease);
+                return Err(badarg_code_service_failure());
+            }
         };
-        let activated = server
+        let current = server
             .acquire_current_for_dispatch(&module)
             .expect("the exact pending on-load commit installs current dispatch authority");
-        self.env
-            .modules
-            .register_batch(vec![activated], true)
-            .unwrap_or_else(|error| {
-                panic!("CodeServer activated a foreign dispatch owner: {error}")
-            });
+        assert!(
+            Arc::ptr_eq(&current, &activated[0]),
+            "prepared pending owner becomes current"
+        );
         self.env
             .native_imports
             .record_module_reload(module.as_str(), &missing);
@@ -3370,7 +3431,12 @@ impl Scheduler {
             .unwrap_or_else(|error| {
                 panic!("committed on-load generation must seal under its lock: {error}")
             });
+        let (_, trace_retirement) = prepared_registration.commit();
         drop(server);
+        trace_retirement
+            .retire()
+            .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+        drop(pending_lease);
         Ok(atom("true"))
     }
 

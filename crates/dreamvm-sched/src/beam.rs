@@ -3558,8 +3558,11 @@ impl Scheduler {
                 "the callable and dispatch publications retain one exact owner",
             );
         }
-        let snapshot = prepared_registration.commit();
+        let (snapshot, trace_retirement) = prepared_registration.commit();
         drop(server);
+        trace_retirement
+            .retire()
+            .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
         Ok(snapshot.dispatch)
     }
 

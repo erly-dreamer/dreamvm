@@ -4168,3 +4168,16 @@ Pending child activation retains the original arrival-ordered Service prefix
 before user execution. Canonical suspension holds park ready native trap
 completions without polling them; releasing the last hold restores the retained
 trap wait rather than dispatching its unfinished BEAM continuation.
+
+Selected deferred `trace_pattern(on_load, ...)` count, local and global
+configuration uses the session's canonical on-load pattern. Successful module
+publication prepares all pattern storage before the callable commit, retains
+the trace publication guard through that commit, and exposes the matching
+module pattern cohort without allocation. Failed on-load hooks do not publish
+a current owner and receive no deferred pattern. Displaced program owners
+retire after both code and trace guards are released. Deferred configuration
+replacement also retains displaced detached sources in one root-free
+interpreter slot and yields after committing its result; the scheduler retires
+that slot after the running lease, before another instruction can replace it.
+Selected call-time and
+meta option producers remain separate unfinished boundaries.

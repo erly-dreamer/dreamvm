@@ -71,15 +71,30 @@ pub(crate) struct PreparedModuleRegistrationBatch<'a> {
     owner: &'a ModulePublicationOwner,
     _writer: MutexGuard<'a, ()>,
     next: Arc<ModulePublicationSnapshot>,
+    trace: dreamvm_bif_erlang::trace::PreparedSelectedModuleTracePublication<'a>,
 }
 
 impl PreparedModuleRegistrationBatch<'_> {
     /// Publish the allocation-complete snapshot and return its exact dispatch.
-    pub(crate) fn commit(self) -> CurrentDispatchSnapshot {
-        let dispatch = Arc::clone(&self.next.dispatch);
-        self.owner.current.store(self.next);
-        self.owner.code_load_epoch.bump();
-        CurrentDispatchSnapshot { dispatch }
+    pub(crate) fn commit(
+        self,
+    ) -> (
+        CurrentDispatchSnapshot,
+        dreamvm_bif_erlang::trace::SelectedModuleTraceRetirement,
+    ) {
+        let Self {
+            owner,
+            _writer,
+            next,
+            trace,
+        } = self;
+        let dispatch = Arc::clone(&next.dispatch);
+        let retirement = trace.commit(|| {
+            owner.current.store(next);
+            owner.code_load_epoch.bump();
+        });
+        drop(_writer);
+        (CurrentDispatchSnapshot { dispatch }, retirement)
     }
 }
 
@@ -382,7 +397,10 @@ impl ModuleRegistry {
                 panic!("module registry successor storage allocation failed")
             }
         };
-        prepared.commit();
+        let (_, retirement) = prepared.commit();
+        retirement
+            .retire()
+            .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
         Ok(())
     }
 
@@ -551,16 +569,48 @@ impl ModuleRegistry {
             dispatch.insert(dispatch_name, Arc::clone(activated));
         }
 
-        // Breakpoint retirement is the final preparation step. The caller of
-        // the joined portable publication retains the CodeServer lock from
-        // here through both commits, so no callable replacement can become
-        // visible between this pruning and the successor swap.
+        // Retain exact module metadata before borrowing the trace registry.
+        // Only this successful-current publication cohort receives deferred
+        // patterns; staged or failed on-load owners never reach this seam.
+        let mut trace_modules = Vec::new();
+        trace_modules
+            .try_reserve_exact(activated.len())
+            .map_err(|_| ModuleRegistrationBatchPreparationError::Storage)?;
         for activated in activated {
-            dreamvm_bif_erlang::trace::forget_module_breakpoints_on(
-                &self.owner.registries,
-                activated.module().module_name().as_str(),
-            );
+            let module = activated.module();
+            let mut functions = Vec::new();
+            functions
+                .try_reserve_exact(module.functions.len())
+                .map_err(|_| ModuleRegistrationBatchPreparationError::Storage)?;
+            for function in &module.functions {
+                functions.push((
+                    module
+                        .atom(function.name)
+                        .expect("a function belongs to its module atom image")
+                        .clone(),
+                    function.arity,
+                ));
+            }
+            let mut exported = Vec::new();
+            exported
+                .try_reserve_exact(module.metadata.exports.len())
+                .map_err(|_| ModuleRegistrationBatchPreparationError::Storage)?;
+            for (function, arity) in &module.metadata.exports {
+                exported.push((
+                    module
+                        .atom(*function)
+                        .expect("an export belongs to its module atom image")
+                        .clone(),
+                    *arity,
+                ));
+            }
+            trace_modules.push((module.module_name().clone(), functions, exported));
         }
+        let trace = dreamvm_bif_erlang::trace::prepare_selected_module_trace_publication(
+            &self.owner.registries,
+            &trace_modules,
+        )
+        .map_err(|_| ModuleRegistrationBatchPreparationError::Storage)?;
 
         let generation = current
             .generation
@@ -569,6 +619,7 @@ impl ModuleRegistry {
         Ok(PreparedModuleRegistrationBatch {
             owner: &self.owner,
             _writer: writer,
+            trace,
             next: Arc::new(ModulePublicationSnapshot {
                 generation,
                 dispatch: Arc::new(dispatch),

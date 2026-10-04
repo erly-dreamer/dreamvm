@@ -13523,6 +13523,10 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// Selected trace-pattern source detach and compiler continuation.
     selected_trace_pattern_compile: Option<SelectedTracePatternCompileHolder>,
 
+    /// Root-free displaced on-load sources, retired after the running lease.
+    pending_on_load_trace_retirement:
+        Option<dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement>,
+
     /// Root-free selected call matcher and its destination-build baton.
     selected_call_trace: Option<SelectedCallTraceEvaluationHolder>,
 
@@ -15997,6 +16001,7 @@ struct SelectedTracePatternCallSubject {
 }
 
 enum SelectedTracePatternSubject {
+    OnLoad,
     Call(SelectedTracePatternCallSubject),
     Message(dreamvm_trace::registry::SelectedMessageTraceClass),
 }
@@ -16004,7 +16009,7 @@ enum SelectedTracePatternSubject {
 impl SelectedTracePatternSubject {
     fn target(&self) -> dreamvm_bif_traits::TraceMatchSpecTarget {
         match self {
-            Self::Call(_) => dreamvm_bif_traits::TraceMatchSpecTarget::Call,
+            Self::Call(_) | Self::OnLoad => dreamvm_bif_traits::TraceMatchSpecTarget::Call,
             Self::Message(dreamvm_trace::registry::SelectedMessageTraceClass::Send) => {
                 dreamvm_bif_traits::TraceMatchSpecTarget::Send
             }
@@ -16653,6 +16658,9 @@ fn decode_selected_trace_pattern_subject(
     word: ExecutionWord,
 ) -> Result<SelectedTracePatternSubject, ()> {
     with_selected_resident_term(context, word, |subject| {
+        if subject.atom_name_is("on_load").map_err(|_| ())? {
+            return Ok(SelectedTracePatternSubject::OnLoad);
+        }
         if subject.atom_name_is("receive").map_err(|_| ())? {
             return Ok(SelectedTracePatternSubject::Message(
                 dreamvm_trace::registry::SelectedMessageTraceClass::Receive,
@@ -17440,6 +17448,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             next_resident_module_info_generation: _next_resident_module_info_generation,
 
             selected_trace_pattern_compile: _selected_trace_pattern_compile,
+            pending_on_load_trace_retirement: _pending_on_load_trace_retirement,
 
             selected_call_trace: _selected_call_trace,
 
@@ -17492,6 +17501,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             _policy,
         } = self;
         let _ = _policy;
+        let _: &Option<dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement> =
+            _pending_on_load_trace_retirement;
         let _: &Option<CallablePurgeToken> = _callable_purge_token;
         let _: &Option<OnLoadCoordinatorState> = _on_load_coordinator;
         let _: &Option<PendingLoadBinaryPurge> = _pending_load_binary_purge;
@@ -17787,6 +17798,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             next_resident_module_info_generation: Some(core::num::NonZeroU64::MIN),
 
             selected_trace_pattern_compile: None,
+            pending_on_load_trace_retirement: None,
 
             selected_call_trace: None,
 
@@ -19232,6 +19244,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             },
         });
         Ok(())
+    }
+
+    /// Withdraw detached on-load pattern sources after the running owner ends.
+    #[doc(hidden)]
+    pub fn take_on_load_trace_retirement(
+        &mut self,
+    ) -> Option<dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement> {
+        self.pending_on_load_trace_retirement.take()
     }
 
     /// Withdraw the original selected table row after the running owner ends.
@@ -57748,7 +57768,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         plan: &mut SelectedTracePatternPlan,
         publication: dreamvm_bif_erlang::trace::SelectedTracePatternPublication,
         mut charge: impl FnMut(usize),
-    ) -> Result<u64, dreamvm_bif_erlang::trace::SelectedTracePatternPublicationConflict> {
+    ) -> Result<
+        (
+            u64,
+            Option<dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement>,
+        ),
+        dreamvm_bif_erlang::trace::SelectedTracePatternPublicationConflict,
+    > {
         let session_id = plan
             .session_handle
             .as_ref()
@@ -57772,6 +57798,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     publication,
                     charge,
                 )
+                .map(|generation| (generation, None))
+            }
+            SelectedTracePatternSubject::OnLoad => {
+                dreamvm_bif_erlang::trace::publish_selected_on_load_pattern_if_generation(
+                    vm,
+                    plan.expected_vm_generation,
+                    session_id,
+                    plan.options,
+                    publication,
+                )
+                .map(|(generation, retirement)| {
+                    (generation, (!retirement.is_empty()).then_some(retirement))
+                })
             }
             SelectedTracePatternSubject::Message(class) => {
                 dreamvm_bif_erlang::trace::publish_selected_message_pattern_if_generation(
@@ -57781,6 +57820,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     *class,
                     publication,
                 )
+                .map(|generation| (generation, None))
             }
         }
     }
@@ -58199,7 +58239,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         })?,
                     None => Vec::new(),
                 },
-                SelectedTracePatternSubject::Message(_) => Vec::new(),
+                SelectedTracePatternSubject::Message(_) | SelectedTracePatternSubject::OnLoad => {
+                    Vec::new()
+                }
             };
             if dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm)
                 != current_generation
@@ -58218,6 +58260,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             plan.match_count = match &plan.subject {
                 SelectedTracePatternSubject::Call(_) => functions.len(),
                 SelectedTracePatternSubject::Message(_) => 1,
+                SelectedTracePatternSubject::OnLoad => 0,
             };
             plan.functions = functions;
             plan.preparation = Default::default();
@@ -58271,16 +58314,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process
                 .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX))
         }) {
-            Ok(_) => {
+            Ok((_, retirement)) => {
+                assert!(
+                    self.process.pending_on_load_trace_retirement.is_none(),
+                    "slot retires the prior on-load source before another update"
+                );
+                self.process.pending_on_load_trace_retirement = retirement;
                 if let Some(barrier) = ctx.resident_ops.trace_code_barrier() {
                     barrier();
                 }
-                self.finish_selected_trace_pattern(
+                match self.finish_selected_trace_pattern(
                     module,
                     arity,
                     holder.plan.dispatch,
                     holder.plan.match_count,
-                )
+                ) {
+                    Ok(DispatchStep::Continue)
+                        if self.process.pending_on_load_trace_retirement.is_some() =>
+                    {
+                        Ok(DispatchStep::Yield {
+                            resume_ip: self.process.ip,
+                        })
+                    }
+                    result => result,
+                }
             }
             Err(conflict) => {
                 if conflict.missing_session {

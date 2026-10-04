@@ -150,6 +150,9 @@ fn retire_selected_trace_session_locked(
     if profile_patterns_have_active(&registry.call_memory_patterns) {
         decrement_session_counter(&vm.sessions_with_call_memory);
     }
+    if registry.on_load.is_on {
+        decrement_session_counter(&vm.sessions_with_on_load);
+    }
     vm.system_monitor_features.store(
         sessions.0.values().fold(0, |mask, session| {
             mask | system_monitor_snapshot_mask(&session.system_monitor)
@@ -903,6 +906,436 @@ impl SelectedTraceCallPatternPreparation {
         }
         Ok(self.keys.len() == functions.len())
     }
+}
+
+/// Publish the deferred call pattern for modules that become current later.
+/// OTP's breakpoint/global merge leaves existing sibling classes intact.
+#[doc(hidden)]
+pub fn publish_selected_on_load_pattern_if_generation(
+    vm: &crate::vm_registries::VmRegistries,
+    expected_generation: u64,
+    session_id: u64,
+    options: SelectedTraceCallPatternOptions,
+    publication: SelectedTracePatternPublication,
+) -> Result<(u64, SelectedOnLoadTraceRetirement), SelectedTracePatternPublicationConflict> {
+    let mut sessions = vm
+        .trace
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let generation = vm.selected_trace_pattern_generation.load(Ordering::Relaxed);
+    let missing_session = session_id != SESSION_DEFAULT && sessions.get(session_id).is_none();
+    if missing_session || generation != expected_generation {
+        return Err(SelectedTracePatternPublicationConflict {
+            publication,
+            current_generation: generation,
+            missing_session,
+            storage_refused: false,
+        });
+    }
+    if !sessions.0.contains_key(&session_id) && sessions.0.try_reserve(1).is_err() {
+        return Err(SelectedTracePatternPublicationConflict {
+            publication,
+            current_generation: generation,
+            missing_session: false,
+            storage_refused: true,
+        });
+    }
+    let registry = sessions.get_or_default_mut(session_id);
+    let previous = registry.on_load.is_on;
+    let breakpoint = options.local || options.call_count.is_some();
+    let on = !matches!(publication, SelectedTracePatternPublication::Disable);
+    let enable_count = matches!(options.call_count, Some(SelectedCallCountOperation::Enable));
+    let mut retired_match = None;
+    let mut retired_meta = None;
+    let mut retired_tracer = None;
+    if options.local || !breakpoint {
+        retired_match = registry.on_load.match_spec.take();
+        if let SelectedTracePatternPublication::Program(program) = &publication {
+            registry.on_load.match_spec = Some(program.clone());
+        }
+    }
+    if !breakpoint {
+        retired_meta = registry.on_load.meta_match_spec.take();
+        retired_tracer = registry.on_load.meta_tracer.take();
+    }
+    let pattern = &mut registry.on_load;
+    match (pattern.breakpoint, breakpoint) {
+        (true, true) if on => {
+            pattern.local |= options.local;
+            pattern.call_count |= enable_count;
+        }
+        (true, true) => {
+            pattern.local &= !options.local;
+            pattern.call_count &= options.call_count.is_none();
+            pattern.breakpoint = pattern.local
+                || pattern.meta
+                || pattern.call_count
+                || pattern.call_time
+                || pattern.call_memory;
+            if !pattern.breakpoint {
+                pattern.is_on = false;
+            }
+        }
+        (false, false) => pattern.is_on = on,
+        (true, false) if on => {
+            pattern.breakpoint = false;
+            pattern.local = false;
+            pattern.meta = false;
+            pattern.call_count = false;
+            pattern.call_time = false;
+            pattern.call_memory = false;
+            pattern.is_on = true;
+        }
+        (false, true) if on => {
+            pattern.local = options.local;
+            pattern.call_count = enable_count;
+            pattern.meta = false;
+            pattern.call_time = false;
+            pattern.call_memory = false;
+            pattern.breakpoint = pattern.local || pattern.call_count;
+            pattern.is_on = pattern.breakpoint;
+        }
+        _ => {}
+    }
+    match (previous, pattern.is_on) {
+        (false, true) => {
+            vm.sessions_with_on_load.fetch_add(1, Ordering::Relaxed);
+        }
+        (true, false) => decrement_session_counter(&vm.sessions_with_on_load),
+        _ => {}
+    }
+    let next = generation
+        .checked_add(1)
+        .expect("selected trace-pattern generation exhausted");
+    vm.selected_trace_pattern_generation
+        .store(next, Ordering::Release);
+    drop(sessions);
+    // The interpreter moves displaced source owners to its existing slot's
+    // guard-free retirement phase before executing another instruction.
+    let accepted_program = match publication {
+        SelectedTracePatternPublication::Program(program) => Some(program),
+        SelectedTracePatternPublication::Enable | SelectedTracePatternPublication::Disable => None,
+    };
+    Ok((
+        next,
+        SelectedOnLoadTraceRetirement {
+            retired_match,
+            retired_meta,
+            retired_tracer,
+            accepted_program,
+        },
+    ))
+}
+
+/// Detached sources displaced by one committed deferred-pattern update.
+/// This owner contains no resident execution words.
+#[doc(hidden)]
+pub struct SelectedOnLoadTraceRetirement {
+    retired_match: Option<SelectedTraceMatchProgramRef>,
+    retired_meta: Option<SelectedTraceMatchProgramRef>,
+    retired_tracer: Option<MetaTracer>,
+    accepted_program: Option<SelectedTraceMatchProgramRef>,
+}
+
+impl SelectedOnLoadTraceRetirement {
+    /// Whether the publication displaced any source owner.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.retired_match.is_none()
+            && self.retired_meta.is_none()
+            && self.retired_tracer.is_none()
+            && self.accepted_program.is_none()
+    }
+
+    /// Retire each source outside the running lease, retaining the first panic.
+    pub fn retire(self) -> std::thread::Result<()> {
+        fn fold(
+            first: &mut Option<Box<dyn std::any::Any + Send>>,
+            result: std::thread::Result<()>,
+        ) {
+            if let Err(incident) = result {
+                if first.is_none() {
+                    *first = Some(incident);
+                } else if let Err(replacement) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                {
+                    std::mem::forget(replacement);
+                }
+            }
+        }
+        let mut first = None;
+        fold(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.retired_match))),
+        );
+        fold(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.retired_meta))),
+        );
+        fold(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.retired_tracer))),
+        );
+        fold(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.accepted_program))),
+        );
+        first.map_or(Ok(()), Err)
+    }
+}
+
+struct SelectedModuleReplay {
+    module: Atom,
+    global: Vec<(MfaKey, MatchSpecValue)>,
+    local: Vec<(MfaKey, MatchSpecValue)>,
+    count: Vec<(MfaKey, ProfilePatternState)>,
+}
+
+/// Allocation-complete deferred replay for one successful code publication.
+#[doc(hidden)]
+pub struct PreparedSelectedModuleTracePublication<'a> {
+    vm: &'a crate::vm_registries::VmRegistries,
+    next_generation: u64,
+    replays: Vec<(u64, Vec<SelectedModuleReplay>)>,
+    retired: Vec<MatchSpecValue>,
+    // Field order keeps the canonical deferred source locked while aborted
+    // replay clones drop. No clone can become its program's final owner.
+    sessions: std::sync::RwLockWriteGuard<'a, SessionMap>,
+}
+
+/// Displaced source owners, retired after code and trace publication guards.
+#[doc(hidden)]
+pub struct SelectedModuleTraceRetirement(Vec<MatchSpecValue>);
+
+impl PreparedSelectedModuleTracePublication<'_> {
+    /// Commit admitted rows without allocation, then release the trace guard.
+    pub fn commit(mut self, publish_dispatch: impl FnOnce()) -> SelectedModuleTraceRetirement {
+        for (id, modules) in self.replays.drain(..) {
+            let registry = self
+                .sessions
+                .0
+                .get_mut(&id)
+                .expect("prepared session remains locked");
+            let before = ordinary_patterns_active(registry);
+            let count_before = profile_patterns_have_active(&registry.call_count_patterns);
+            for replay in modules {
+                let name = replay.module.as_str();
+                let retired = &mut self.retired;
+                registry.patterns.retain(|key, value| {
+                    if key.module != name {
+                        return true;
+                    }
+                    retired.push(std::mem::replace(value, MatchSpecValue::Disable));
+                    false
+                });
+                registry.local_patterns.retain(|key, value| {
+                    if key.module != name {
+                        return true;
+                    }
+                    retired.push(std::mem::replace(value, MatchSpecValue::Disable));
+                    false
+                });
+                registry.call_count_patterns.retain(|k, _| k.module != name);
+                registry.call_counts.retain(|k, _| k.module != name);
+                registry.patterns.extend(replay.global);
+                registry.local_patterns.extend(replay.local);
+                registry.call_count_patterns.extend(replay.count);
+            }
+            for (before, after, gate) in [
+                (
+                    before,
+                    ordinary_patterns_active(registry),
+                    &self.vm.sessions_with_patterns,
+                ),
+                (
+                    count_before,
+                    profile_patterns_have_active(&registry.call_count_patterns),
+                    &self.vm.sessions_with_call_count,
+                ),
+            ] {
+                match (before, after) {
+                    (false, true) => {
+                        gate.fetch_add(1, Ordering::Relaxed);
+                    }
+                    (true, false) => decrement_session_counter(gate),
+                    _ => {}
+                }
+            }
+        }
+        self.vm
+            .selected_trace_pattern_generation
+            .store(self.next_generation, Ordering::Release);
+        // Keep readers excluded until the already-prepared dispatch snapshot
+        // is visible, including readers that first observe a new fast gate.
+        publish_dispatch();
+        let retired = std::mem::take(&mut self.retired);
+        drop(self);
+        SelectedModuleTraceRetirement(retired)
+    }
+}
+
+impl SelectedModuleTraceRetirement {
+    /// Retire each displaced program independently, retaining the first panic.
+    pub fn retire(self) -> std::thread::Result<()> {
+        let mut first = None;
+        for value in self.0 {
+            if let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value)))
+            {
+                if first.is_none() {
+                    first = Some(incident);
+                } else if let Err(replacement) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                {
+                    std::mem::forget(replacement);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+}
+
+/// Reserve exact deferred rows before the joined callable publication.
+/// Only successful current owners enter this cohort, including successful hooks.
+#[doc(hidden)]
+pub fn prepare_selected_module_trace_publication<'a>(
+    vm: &'a crate::vm_registries::VmRegistries,
+    modules: &[(Atom, Vec<(Atom, u32)>, Vec<(Atom, u32)>)],
+) -> Result<PreparedSelectedModuleTracePublication<'a>, std::collections::TryReserveError> {
+    fn key(
+        module: &str,
+        function: &str,
+        arity: u32,
+    ) -> Result<MfaKey, std::collections::TryReserveError> {
+        let mut m = String::new();
+        m.try_reserve_exact(module.len())?;
+        m.push_str(module);
+        let mut f = String::new();
+        f.try_reserve_exact(function.len())?;
+        f.push_str(function);
+        Ok(MfaKey {
+            module: m,
+            function: f,
+            arity,
+        })
+    }
+    let mut sessions = vm
+        .trace
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Admit generation space before any row can be displaced. The retained
+    // trace guard keeps this exact successor current through commit.
+    let next_generation = vm
+        .selected_trace_pattern_generation
+        .load(Ordering::Relaxed)
+        .checked_add(1)
+        .expect("selected trace-pattern generation exhausted");
+    let mut replays = Vec::new();
+    replays.try_reserve_exact(sessions.0.len())?;
+    let retired_capacity = sessions.0.values().fold(0usize, |total, registry| {
+        total
+            .saturating_add(registry.patterns.len())
+            .saturating_add(registry.local_patterns.len())
+    });
+    let mut retired = Vec::new();
+    let mut retired_capacity = retired_capacity;
+    retired.try_reserve_exact(retired_capacity)?;
+    for (id, registry) in &mut sessions.0 {
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(modules.len())?;
+        let mut global_capacity = 0usize;
+        let mut local_capacity = 0usize;
+        let mut count_capacity = 0usize;
+        for (module, functions, exports) in modules {
+            let m = module.as_str();
+            let pattern = &registry.on_load;
+            let mut global = Vec::new();
+            global.try_reserve_exact(if pattern.is_on {
+                functions.len().saturating_add(1)
+            } else {
+                1
+            })?;
+            let mut local = Vec::new();
+            local.try_reserve_exact(if pattern.is_on && pattern.local {
+                functions.len().saturating_add(1)
+            } else {
+                1
+            })?;
+            let mut count = Vec::new();
+            count.try_reserve_exact(if pattern.is_on && pattern.call_count {
+                functions.len()
+            } else {
+                0
+            })?;
+            if registry
+                .patterns
+                .iter()
+                .any(|(k, v)| k.module == "$all$" && !matches!(v, MatchSpecValue::Disable))
+            {
+                global.push((key(m, "$all$", u32::MAX)?, MatchSpecValue::Disable));
+            }
+            if registry
+                .local_patterns
+                .iter()
+                .any(|(k, v)| k.module == "$all$" && !matches!(v, MatchSpecValue::Disable))
+            {
+                local.push((key(m, "$all$", u32::MAX)?, MatchSpecValue::Disable));
+            }
+            if pattern.is_on {
+                for (f, a) in functions {
+                    if pattern.local || !pattern.breakpoint {
+                        if pattern.local
+                            || exports
+                                .iter()
+                                .any(|(export, arity)| export == f && arity == a)
+                        {
+                            let value = pattern
+                                .match_spec
+                                .as_ref()
+                                .map_or(MatchSpecValue::Enable, |p| {
+                                    MatchSpecValue::MatchSpec(p.clone())
+                                });
+                            if pattern.local {
+                                local.push((key(m, f.as_str(), *a)?, value));
+                            } else {
+                                global.push((key(m, f.as_str(), *a)?, value));
+                            }
+                        }
+                    }
+                    if pattern.breakpoint {
+                        global.push((key(m, f.as_str(), *a)?, MatchSpecValue::Disable));
+                    }
+                    if pattern.call_count {
+                        count.push((key(m, f.as_str(), *a)?, ProfilePatternState::Active));
+                    }
+                }
+            }
+            global_capacity = global_capacity.saturating_add(global.len());
+            local_capacity = local_capacity.saturating_add(local.len());
+            count_capacity = count_capacity.saturating_add(count.len());
+            rows.push(SelectedModuleReplay {
+                module: module.clone(),
+                global,
+                local,
+                count,
+            });
+        }
+        retired_capacity = retired_capacity
+            .saturating_add(global_capacity)
+            .saturating_add(local_capacity);
+        retired.try_reserve_exact(retired_capacity)?;
+        registry.patterns.try_reserve(global_capacity)?;
+        registry.local_patterns.try_reserve(local_capacity)?;
+        registry.call_count_patterns.try_reserve(count_capacity)?;
+        replays.push((*id, rows));
+    }
+    Ok(PreparedSelectedModuleTracePublication {
+        vm,
+        next_generation,
+        replays,
+        retired,
+        sessions,
+    })
 }
 
 /// Publish ordinary call and count state for one qualified function snapshot.

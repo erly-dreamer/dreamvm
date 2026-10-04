@@ -229,6 +229,14 @@ impl PendingOnLoadExecutionLease {
         &self.record.module
     }
 
+    /// Retain the exact activated owner for joined dispatch preparation.
+    /// The pending invocation lease remains the generation qualification.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn activated_owner(&self) -> &Arc<ActivatedExecutionModule> {
+        &self.record.module
+    }
+
     /// Entry instruction of the candidate's validated zero-arity hook.
     #[must_use]
     pub fn entry_ip(&self) -> usize {
