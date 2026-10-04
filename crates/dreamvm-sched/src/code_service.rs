@@ -4515,7 +4515,7 @@ impl Scheduler {
         let active_phase = std::mem::replace(&mut active.phase, ActivePhase::Preparing);
         let ActivePhase::AwaitingOnLoadCoordinator {
             candidate,
-            runner,
+            runner: _,
             module,
             continuation,
             reductions,
@@ -4524,35 +4524,20 @@ impl Scheduler {
             unreachable!("coordinator phase was validated before publication")
         };
         let publication = if phase == dreamvm_interp::OnLoadCoordinatorPhase::PublishReady {
-            let token = match Arc::try_unwrap(candidate) {
-                Ok(token) => token,
-                Err(candidate) => {
-                    if let Some(permission) = active.permission.take() {
-                        if let Err(incident) = permission.release() {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
-                    }
-                    active.phase = ActivePhase::AwaitingOnLoadCoordinator {
-                        candidate,
-                        runner,
-                        module,
-                        continuation,
-                        reductions,
-                    };
-                    self.code_operations.active = Some(active);
-                    return;
-                }
-            };
-            Some(
-                self.publish_on_load_candidate(
-                    active
-                        .permission
-                        .as_ref()
-                        .expect("admitted on-load publication"),
-                    module,
-                    Some(token),
-                ),
-            )
+            let token = Arc::try_unwrap(candidate).unwrap_or_else(|_| {
+                panic!("a terminal coordinator has retired its original candidate loan")
+            });
+            // Keep the operation's observation identity visible through all
+            // publication locks, then take it again for terminal completion.
+            self.code_operations.active = Some(active);
+            let outcome =
+                self.publish_on_load_candidate(self.active_code_permission(), module, Some(token));
+            active = self
+                .code_operations
+                .active
+                .take()
+                .expect("publication retains its exact active operation");
+            Some(outcome)
         } else {
             None
         };

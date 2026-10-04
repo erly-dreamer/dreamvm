@@ -4080,7 +4080,7 @@ impl Scheduler {
                         let result = $result;
                         if let Some(retirement) = task.interp.take_resident_code_mutation_retirement() {
                             assert!(selected_nif_init_retirement.borrow().is_none());
-                            selected_nif_init_retirement.replace(Some((erl_pid.clone(), retirement)));
+                            selected_nif_init_retirement.replace(Some((active_kernel.process().pid.clone(), retirement)));
                         }
                         if schedule_trace_armed {
                             selected_schedule_out_retained.set(slot.retain_schedule_out(&active_kernel, task));

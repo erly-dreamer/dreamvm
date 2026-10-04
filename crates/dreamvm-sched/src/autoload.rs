@@ -327,10 +327,7 @@ impl AutoloadCoordinator {
         let candidate = flight.candidate.take()?;
         match Arc::try_unwrap(candidate) {
             Ok(token) => Some(token),
-            Err(candidate) => {
-                flight.candidate = Some(candidate);
-                None
-            }
+            Err(_) => panic!("a terminal coordinator has retired its original candidate loan"),
         }
     }
 
