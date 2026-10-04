@@ -684,8 +684,9 @@ impl<'call> Env<'call> {
     ///
     /// # Panics
     ///
-    /// Panics at the shim boundary when called from a direct off-slot
-    /// environment rather than fabricating an identity.
+    /// Panics at the shim boundary when this environment has no calling
+    /// process, matching Rustler's process-independent environment contract.
+    /// No tracee or scheduler identity is substituted.
     #[inline]
     pub fn pid(self) -> LocalPid {
         let process = self.process_capability();
@@ -1084,7 +1085,10 @@ impl ReferenceCapability for SelectedProcessTimeslice<'_> {
 impl ProcessCapability for SelectedProcessTimeslice<'_> {
     #[inline]
     fn pid(&self) -> dreamvm_term::Pid {
-        self.process.borrow().self_pid()
+        self.process
+            .borrow()
+            .self_pid()
+            .expect("environment is process-independent")
     }
 
     #[inline]
@@ -2672,8 +2676,8 @@ mod tests {
         ) -> Option<(Arc<SelectedCallTerm>, usize)> {
             None
         }
-        fn self_pid(&self) -> dreamvm_term::Pid {
-            self.0.pid()
+        fn self_pid(&self) -> Option<dreamvm_term::Pid> {
+            Some(self.0.pid())
         }
         fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
             self.0.local_pid_domain()
@@ -3972,8 +3976,8 @@ mod tests {
                 .decode_nif_external_term_selected(data, safe)
         }
 
-        fn self_pid(&self) -> dreamvm_term::Pid {
-            self.caller.clone()
+        fn self_pid(&self) -> Option<dreamvm_term::Pid> {
+            Some(self.caller.clone())
         }
 
         fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {

@@ -1125,8 +1125,8 @@ impl rustler::__private::bif_traits::NifLoadProcessEnv for TestLoadProcess {
         None
     }
 
-    fn self_pid(&self) -> dreamvm_term::Pid {
-        self.caller.clone()
+    fn self_pid(&self) -> Option<dreamvm_term::Pid> {
+        Some(self.caller.clone())
     }
 
     fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {

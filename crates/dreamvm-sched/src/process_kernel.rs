@@ -12081,8 +12081,8 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for RustlerWorkerProcessEnv {
     fn make_ref(&mut self) -> dreamvm_term::Ref {
         self.services.mint_ref()
     }
-    fn self_pid(&self) -> dreamvm_term::Pid {
-        self.caller.clone()
+    fn self_pid(&self) -> Option<dreamvm_term::Pid> {
+        Some(self.caller.clone())
     }
     fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
         self.services.local_pid_domain()
@@ -12248,8 +12248,8 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for ResidentNifInitProcessEnv<'_, '_>
         )
     }
 
-    fn self_pid(&self) -> dreamvm_term::Pid {
-        self.caller.clone()
+    fn self_pid(&self) -> Option<dreamvm_term::Pid> {
+        Some(self.caller.clone())
     }
 
     fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
@@ -12375,7 +12375,7 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for RustlerNormalProcessEnv<'_, '_, '
     ) -> Option<(Arc<dreamvm_bif_traits::NifCallTermDocument>, usize)> {
         self.base.decode_nif_external_term_selected(data, safe)
     }
-    fn self_pid(&self) -> dreamvm_term::Pid {
+    fn self_pid(&self) -> Option<dreamvm_term::Pid> {
         self.base.self_pid()
     }
     fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {

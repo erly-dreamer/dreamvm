@@ -22,8 +22,11 @@ pub trait NifLoadProcessEnv {
         data: &[u8],
         safe: bool,
     ) -> Option<(Arc<NifCallTermDocument>, usize)>;
-    /// Return the process that entered the callback.
-    fn self_pid(&self) -> Pid;
+    /// Return the process that entered the callback, if this environment has one.
+    ///
+    /// Process-independent callbacks return `None`, matching OTP's `enif_self`
+    /// refusal. Consumers must not substitute a tracee or scheduler identity.
+    fn self_pid(&self) -> Option<Pid>;
     /// Return VM membership proof for retained Rustler local pids.
     fn local_pid_domain(&mut self) -> LocalPidDomain;
     /// Admit one UTF-8 atom name into this VM.

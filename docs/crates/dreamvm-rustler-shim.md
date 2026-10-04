@@ -562,3 +562,9 @@ asks Cargo to resolve the declined `allocator` feature and requires that
 resolution to fail.
 The detailed boundary and certification matrix lives in
 [`18-rustler-shim-roadmap.md`](../plans/rustler-shim-ledger.md).
+
+The selected native callback identity query can represent a process-independent
+environment without inventing a PID. `Env::pid` retains Rustler's documented
+panic for that environment; ordinary and dirty callbacks retain their actual
+calling process. Custom tracer callback admission remains a separate runtime
+join and is not enabled by this identity representation.

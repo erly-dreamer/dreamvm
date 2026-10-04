@@ -64,7 +64,7 @@ feature or alternate owning-value callback vocabulary.
   preserve the observed VM atom indices and arrange document children in field
   definition order, including nested records; portable hashing uses the same
   indices to recover OTP's value order.
-- `NifLoadProcessEnv` lends native callbacks process identity, atom
+- `NifLoadProcessEnv` lends native callbacks optional process identity, atom
   admission, source-free ETF decoding, and document sends without exposing a
   resident word or process table. Module initialization stages its sends until
   admission commits; ordinary normal and dirty callbacks settle sends before
@@ -154,3 +154,8 @@ running slot before performing that work. Publication still holds one trace
 write lock through its generation-qualified commit; it never yields while
 locked. Retaining budget-limited preparation across service turns remains
 unfinished.
+
+Process-independent selected NIF environments expose no caller identity.
+The optional self query follows OTP's `enif_self` refusal; the Rustler facade
+preserves its documented panic when `Env::pid` is called without a process.
+This representation does not activate custom tracer callback execution.
