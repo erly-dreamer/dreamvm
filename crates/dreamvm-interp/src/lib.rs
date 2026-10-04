@@ -13913,6 +13913,9 @@ impl InitStartedGate {
 
     // Admit the selected answer before publishing a subscriber. The lock also
     // keeps the answer consistent with a concurrent boot-complete transition.
+    // The selected dispatch error carries its move-only request without another
+    // allocation between answer admission and subscription publication.
+    #[allow(clippy::result_large_err)]
     fn prepare_notification<R>(
         &self,
         pid: Result<Option<Pid>, ()>,
@@ -13929,9 +13932,7 @@ impl InitStartedGate {
                 Err(()) => return Err(ResidentStatelessBifFailure::ForeignOperand.into()),
             }
         };
-        let subscribe = pid
-            .as_ref()
-            .is_some_and(|pid| !state.subscribers.contains(pid));
+        let subscribe = pid.is_some();
         if subscribe {
             state
                 .subscribers

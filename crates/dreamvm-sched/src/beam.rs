@@ -2473,7 +2473,7 @@ impl Scheduler {
     ///
     /// The gate becomes started before resident delivery begins. A concurrent
     /// late subscriber therefore observes `started` immediately, while the
-    /// drained subscriber list retains its insertion order. Dead or moved
+    /// drained subscriber list uses OTP's reverse subscription order. Dead or moved
     /// subscribers are inert. Each accepted delivery uses the subscriber as
     /// the sender and wakes the parked process.
     #[doc(hidden)]
@@ -2485,17 +2485,17 @@ impl Scheduler {
 
         {
             let sender = self.host_op_sender();
-            for pid in subscribers {
+            for pid in subscribers.into_iter().rev() {
                 let source = dreamvm_node_substrate::SelectedHostSendSource::from_typed((
                     erly_symbols::Atom::known("init"),
                     erly_symbols::Atom::known("started"),
                 ));
                 if sender
-                    .send_selected_host_source(
-                        pid.clone(),
-                        dreamvm_node_substrate::SendDest::LocalPid(pid),
+                    .send(dreamvm_node_substrate::HostOp::OffVmSendSource {
+                        from: pid.clone(),
+                        dest: dreamvm_node_substrate::SendDest::LocalPid(pid),
                         source,
-                    )
+                    })
                     .is_err()
                 {
                     tracing::warn!("failed to queue {{init, started}} for a parked shell");
