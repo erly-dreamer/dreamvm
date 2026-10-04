@@ -460,6 +460,13 @@ fn crashdump_atom_output_uses_its_vms_admission_order() {
 
 #[test]
 fn two_scheduler_crashdump_includes_every_scheduler() {
+    on_beam_stack(
+        "two_scheduler_crashdump_includes_every_scheduler",
+        two_scheduler_crashdump_includes_every_scheduler_on_beam_stack,
+    );
+}
+
+fn two_scheduler_crashdump_includes_every_scheduler_on_beam_stack() {
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     // The daemon installs its signal and panic handlers before SchedulerSet is
     // built. A handle cloned at that point must observe the later N-way wiring.
@@ -471,12 +478,16 @@ fn two_scheduler_crashdump_includes_every_scheduler() {
         .into_iter()
         .map(|mut scheduler| {
             let stop = Arc::clone(&stop);
-            std::thread::spawn(move || {
-                while !stop.load(std::sync::atomic::Ordering::Acquire) {
-                    let _ = scheduler.run_one();
-                    std::thread::yield_now();
-                }
-            })
+            std::thread::Builder::new()
+                .name("crashdump-scheduler-worker".into())
+                .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+                .spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                        let _ = scheduler.run_one();
+                        std::thread::yield_now();
+                    }
+                })
+                .expect("spawn production-sized crashdump worker")
         })
         .collect();
     let mut dump = CrashDump::new("two scheduler crash", "now", "DREAM test");
@@ -573,6 +584,13 @@ fn crashdump_run_queue_excludes_a_parked_task() {
 
 #[test]
 fn crashdump_deadline_omits_a_stalled_scheduler() {
+    on_beam_stack(
+        "crashdump_deadline_omits_a_stalled_scheduler",
+        crashdump_deadline_omits_a_stalled_scheduler_on_beam_stack,
+    );
+}
+
+fn crashdump_deadline_omits_a_stalled_scheduler_on_beam_stack() {
     let set = SchedulerSet::build(Scheduler::new(AtomTable::default(), BifTable::new()), 2);
     let handle = set.primary().crashdump_handle();
     let mut schedulers = set.into_schedulers();
@@ -580,12 +598,16 @@ fn crashdump_deadline_omits_a_stalled_scheduler() {
     let _stalled = schedulers.remove(0);
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker_stop = Arc::clone(&stop);
-    let worker = std::thread::spawn(move || {
-        while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
-            let _ = responsive.run_one();
-            std::thread::yield_now();
-        }
-    });
+    let worker = std::thread::Builder::new()
+        .name("crashdump-responsive-worker".into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(move || {
+            while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = responsive.run_one();
+                std::thread::yield_now();
+            }
+        })
+        .expect("spawn production-sized crashdump worker");
     let mut dump = CrashDump::new("stalled sibling", "now", "DREAM test");
     let started = std::time::Instant::now();
 
@@ -609,6 +631,13 @@ fn crashdump_deadline_omits_a_stalled_scheduler() {
 
 #[test]
 fn crashdump_skips_the_faulting_scheduler_without_waiting_for_it() {
+    on_beam_stack(
+        "crashdump_skips_the_faulting_scheduler_without_waiting_for_it",
+        crashdump_skips_the_faulting_scheduler_without_waiting_for_it_on_beam_stack,
+    );
+}
+
+fn crashdump_skips_the_faulting_scheduler_without_waiting_for_it_on_beam_stack() {
     let set = SchedulerSet::build(Scheduler::new(AtomTable::default(), BifTable::new()), 2);
     let handle = set.primary().crashdump_handle();
     let mut schedulers = set.into_schedulers();
@@ -616,12 +645,16 @@ fn crashdump_skips_the_faulting_scheduler_without_waiting_for_it() {
     let mut healthy = schedulers.remove(0);
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker_stop = Arc::clone(&stop);
-    let worker = std::thread::spawn(move || {
-        while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
-            let _ = healthy.run_one();
-            std::thread::yield_now();
-        }
-    });
+    let worker = std::thread::Builder::new()
+        .name("crashdump-healthy-worker".into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(move || {
+            while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = healthy.run_one();
+                std::thread::yield_now();
+            }
+        })
+        .expect("spawn production-sized crashdump worker");
     let mut dump = CrashDump::new("faulting primary", "now", "DREAM test");
     let started = std::time::Instant::now();
 
