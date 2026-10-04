@@ -53,7 +53,7 @@ fn selected_resource_round_trips_through_bytecode_and_decodes_typed() {
         .eval_blocking(
             "nif_resource_fixture",
             "echo",
-            &[ticket.clone()],
+            std::slice::from_ref(&ticket),
             Duration::from_secs(2),
         )
         .expect("echo/1 preserves the selected resource owner");

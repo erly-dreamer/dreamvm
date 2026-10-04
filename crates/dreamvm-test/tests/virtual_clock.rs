@@ -75,12 +75,13 @@ fn frozen_time_holds_a_receive_after_timeout_until_virtual_time_advances() {
     assert!(clock.is_frozen());
 
     // Start the monitor: it announces `armed` and parks on the 30-second timer.
-    vm.eval_erl_with(
-        "heartbeat_monitor:start(Sink).",
-        &[("Sink", OwnedTerm::portable_atom(sink.clone()))],
-        Duration::from_secs(5),
-    )
-    .expect("start the heartbeat monitor");
+    let _ = vm
+        .eval_erl_with(
+            "heartbeat_monitor:start(Sink).",
+            &[("Sink", OwnedTerm::portable_atom(sink.clone()))],
+            Duration::from_secs(5),
+        )
+        .expect("start the heartbeat monitor");
 
     // `armed` proves the receive-after timer is parked at its virtual deadline.
     let armed: erly_symbols::Atom = vm.assert_received_within(Duration::from_secs(5));
@@ -131,18 +132,19 @@ fn timeout_compression_collapses_a_retry_loop_of_backoffs_to_milliseconds() {
     assert!(clock.is_compressing());
 
     let started = Instant::now();
-    vm.eval_erl_with(
-        "retry_worker:start(Sink, Attempts).",
-        &[
-            ("Sink", OwnedTerm::portable_atom(sink.clone())),
-            (
-                "Attempts",
-                OwnedTerm::portable_small(RETRY_ATTEMPTS).unwrap(),
-            ),
-        ],
-        Duration::from_secs(5),
-    )
-    .expect("start the retry worker");
+    let _ = vm
+        .eval_erl_with(
+            "retry_worker:start(Sink, Attempts).",
+            &[
+                ("Sink", OwnedTerm::portable_atom(sink.clone())),
+                (
+                    "Attempts",
+                    OwnedTerm::portable_small(RETRY_ATTEMPTS).unwrap(),
+                ),
+            ],
+            Duration::from_secs(5),
+        )
+        .expect("start the retry worker");
 
     // The worker sleeps RETRY_ATTEMPTS * 30 s of virtual time in total; with
     // compression it reports exhaustion in milliseconds.

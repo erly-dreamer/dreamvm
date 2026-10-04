@@ -44,12 +44,13 @@ fn dreamvm_test_module_is_absent_on_a_production_vm() {
 
     // function_exported/3 is false: the capability-gated BIF is not in this VM's
     // table, so introspection agrees it is absent.
-    vm.eval_erl_with(
-        "Sink ! erlang:function_exported(dreamvm_test, freeze, 0).",
-        &[("Sink", OwnedTerm::portable_atom(sink.clone()))],
-        Duration::from_secs(5),
-    )
-    .expect("function_exported eval");
+    let _ = vm
+        .eval_erl_with(
+            "Sink ! erlang:function_exported(dreamvm_test, freeze, 0).",
+            &[("Sink", OwnedTerm::portable_atom(sink.clone()))],
+            Duration::from_secs(5),
+        )
+        .expect("function_exported eval");
     assert!(
         !vm.assert_received::<bool>(),
         "dreamvm_test:freeze/0 must not be function_exported on a production VM"
@@ -57,12 +58,13 @@ fn dreamvm_test_module_is_absent_on_a_production_vm() {
 
     // code:ensure_loaded/1 (what Code.ensure_loaded?/1 calls) answers nofile:
     // no .beam, and no L2 native-module advertisement without the capability.
-    vm.eval_erl_with(
-        "Sink ! code:ensure_loaded(dreamvm_test).",
-        &[("Sink", OwnedTerm::portable_atom(sink.clone()))],
-        Duration::from_secs(5),
-    )
-    .expect("ensure_loaded eval");
+    let _ = vm
+        .eval_erl_with(
+            "Sink ! code:ensure_loaded(dreamvm_test).",
+            &[("Sink", OwnedTerm::portable_atom(sink.clone()))],
+            Duration::from_secs(5),
+        )
+        .expect("ensure_loaded eval");
     let (tag, reason): (Atom, Atom) = vm.assert_received();
     assert_eq!(
         (tag.as_str(), reason.as_str()),
@@ -99,15 +101,17 @@ fn clock_companion_drives_a_beam_timeout_deterministically_on_a_capable_vm() {
     let call_companion = |verb: &str| format!("'{CLOCK_COMPANION_MODULE}':{verb}.");
 
     // Freeze virtual time through the Elixir companion, before the monitor arms.
-    vm.eval_erl(&call_companion("freeze()"), Duration::from_secs(5))
+    let _ = vm
+        .eval_erl(&call_companion("freeze()"), Duration::from_secs(5))
         .expect("companion freeze");
 
-    vm.eval_erl_with(
-        "heartbeat_monitor:start(Sink).",
-        &[("Sink", OwnedTerm::portable_atom(sink.clone()))],
-        Duration::from_secs(5),
-    )
-    .expect("start the heartbeat monitor");
+    let _ = vm
+        .eval_erl_with(
+            "heartbeat_monitor:start(Sink).",
+            &[("Sink", OwnedTerm::portable_atom(sink.clone()))],
+            Duration::from_secs(5),
+        )
+        .expect("start the heartbeat monitor");
 
     // `armed` proves the receive-after timer is parked at its virtual deadline.
     let armed: Atom = vm.assert_received_within(Duration::from_secs(5));
@@ -118,7 +122,8 @@ fn clock_companion_drives_a_beam_timeout_deterministically_on_a_capable_vm() {
 
     // Advance across the deadline through the companion; the timeout fires in ms.
     let started = Instant::now();
-    vm.eval_erl(&call_companion("advance(30000)"), Duration::from_secs(5))
+    let _ = vm
+        .eval_erl(&call_companion("advance(30000)"), Duration::from_secs(5))
         .expect("companion advance");
 
     let (tag, seq): (Atom, i64) = vm.assert_received_within(Duration::from_secs(5));
@@ -148,12 +153,13 @@ fn rust_double_verb_is_absent_without_the_doubles_capability() {
 
     let sink_term = OwnedTerm::portable_atom(sink.clone());
 
-    vm.eval_erl_with(
-        "Sink ! erlang:function_exported(dreamvm_test, rust, 2).",
-        &[("Sink", sink_term)],
-        Duration::from_secs(5),
-    )
-    .expect("function_exported eval");
+    let _ = vm
+        .eval_erl_with(
+            "Sink ! erlang:function_exported(dreamvm_test, rust, 2).",
+            &[("Sink", sink_term)],
+            Duration::from_secs(5),
+        )
+        .expect("function_exported eval");
     assert!(
         !vm.assert_received::<bool>(),
         "dreamvm_test:rust/2 must not be function_exported without the doubles capability"

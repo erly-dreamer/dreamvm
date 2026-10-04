@@ -260,12 +260,13 @@ fn inline_erlang_calls_a_native_rust_gen_server_on_a_live_vm() {
     // driven by the scheduler) registered under a name. Inline Erlang sends to
     // it by name, and the Rust side observes the delivery.
     let sink = vm.sink();
-    vm.eval_erl_with(
-        "Name ! {hello, 42}.",
-        &[("Name", OwnedTerm::portable_atom(sink.clone()))],
-        Duration::from_secs(2),
-    )
-    .expect("inline send to the native process");
+    let _ = vm
+        .eval_erl_with(
+            "Name ! {hello, 42}.",
+            &[("Name", OwnedTerm::portable_atom(sink.clone()))],
+            Duration::from_secs(2),
+        )
+        .expect("inline send to the native process");
 
     vm.drain();
     let (tag, n): (erly_symbols::Atom, i64) = vm.assert_received();
