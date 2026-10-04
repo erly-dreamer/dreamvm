@@ -1030,6 +1030,30 @@ impl ResidentEtsOrderedTable {
         &self,
         mutation: ResidentEtsOrderedTableMutation,
     ) -> Result<ResidentEtsOrderedCommitOutcome, ResidentEtsOrderedCommitFailure> {
+        let (outcome, retired) = self.commit_retaining_version(mutation)?;
+        drop(retired);
+        Ok(outcome)
+    }
+
+    /// Publish an allocation-complete mutation and return its displaced version.
+    /// The caller must retire that version after releasing its resident lease.
+    ///
+    /// # Errors
+    /// Returns the intact mutation for a foreign table, stale generation, or
+    /// exhausted publication generation, without changing the table.
+    ///
+    /// # Panics
+    /// Panics if the publication lock is poisoned.
+    pub fn commit_retaining_version(
+        &self,
+        mutation: ResidentEtsOrderedTableMutation,
+    ) -> Result<
+        (
+            ResidentEtsOrderedCommitOutcome,
+            ResidentEtsOrderedStoreVersion,
+        ),
+        ResidentEtsOrderedCommitFailure,
+    > {
         let mut publication = self
             .publication
             .write()
@@ -1057,8 +1081,10 @@ impl ResidentEtsOrderedTable {
         let retired = core::mem::replace(&mut publication.version, mutation.prepared.version);
         publication.generation = generation;
         drop(publication);
-        drop(retired);
-        Ok(ResidentEtsOrderedCommitOutcome { generation, kind })
+        Ok((
+            ResidentEtsOrderedCommitOutcome { generation, kind },
+            retired,
+        ))
     }
 }
 

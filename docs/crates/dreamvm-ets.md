@@ -25,7 +25,10 @@ immutable ordered versions. Mutations prepare an unpublished version; the
 scheduler imports a result into the caller's process heap before committing
 that version. Publication swaps the prepared version under the table lock,
 then releases that lock before retiring the previous version or unused source
-owners, so resource destructors can reenter table observations. A refusal
+owners, so resource destructors can reenter table observations. The registry's
+retaining point-commit API validates the exact indexed table and returns
+displaced storage for cleanup after the resident lease ends. Its caller must
+retain that cleanup owner; refusal returns the complete unpublished mutation. A refusal
 preserves the source and route for retry. Owner exit
 removes unheired tables and returns typed heir transfers for scheduler
 publication. The isolated boot `ac_tab` seed is prepared and published through

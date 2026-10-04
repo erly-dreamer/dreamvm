@@ -2554,6 +2554,113 @@ impl ResidentEtsRegistry {
         }
     }
 
+    /// Publish one hash mutation against the exact indexed table.
+    /// Success returns displaced storage for retirement after the resident lease.
+    ///
+    /// # Errors
+    /// Returns the complete mutation for a missing or different table, stale
+    /// object generation, exhausted generation, or structural refusal.
+    ///
+    /// # Panics
+    /// Panics if the table publication lock is poisoned.
+    pub fn commit_hash_mutation(
+        &self,
+        table: &Arc<ResidentEtsTable>,
+        mutation: crate::ResidentEtsHashPreparedTableMutation,
+    ) -> Result<
+        (
+            crate::ResidentEtsHashCommitOutcome,
+            ResidentEtsClearRetirement,
+        ),
+        (
+            crate::ResidentEtsHashPreparedTableMutation,
+            ResidentEtsClearRejection,
+        ),
+    > {
+        let tables = self.tables();
+        let Some(current) = tables.get(&table.id()) else {
+            return Err((mutation, ResidentEtsClearRejection::Missing));
+        };
+        if !Arc::ptr_eq(current, table) {
+            return Err((mutation, ResidentEtsClearRejection::Invariant));
+        }
+        let ResidentEtsTableStorage::Hash(storage) = &table.storage else {
+            return Err((mutation, ResidentEtsClearRejection::Invariant));
+        };
+        storage
+            .commit_retaining_version(mutation)
+            .map(|(outcome, retired)| (outcome, ResidentEtsClearRetirement::Hash(retired)))
+            .map_err(|failure| {
+                let (mutation, reason) = failure.into_parts();
+                let rejection = match reason {
+                    crate::ResidentEtsSetCommitRejection::StalePublication => {
+                        ResidentEtsClearRejection::StalePublication
+                    }
+                    crate::ResidentEtsSetCommitRejection::SystemLimit => {
+                        ResidentEtsClearRejection::SystemLimit
+                    }
+                    crate::ResidentEtsSetCommitRejection::Invariant => {
+                        ResidentEtsClearRejection::Invariant
+                    }
+                };
+                (mutation, rejection)
+            })
+    }
+
+    /// Publish one ordered mutation against the exact indexed table.
+    /// Success returns displaced storage for retirement after the resident lease.
+    ///
+    /// # Errors
+    /// Returns the complete mutation for a missing or different table, stale
+    /// object generation, exhausted generation, or structural refusal.
+    ///
+    /// # Panics
+    /// Panics if the table publication lock is poisoned.
+    pub fn commit_ordered_mutation(
+        &self,
+        table: &Arc<ResidentEtsTable>,
+        mutation: crate::ResidentEtsOrderedTableMutation,
+    ) -> Result<
+        (
+            crate::ResidentEtsOrderedCommitOutcome,
+            ResidentEtsClearRetirement,
+        ),
+        (
+            crate::ResidentEtsOrderedTableMutation,
+            ResidentEtsClearRejection,
+        ),
+    > {
+        let tables = self.tables();
+        let Some(current) = tables.get(&table.id()) else {
+            return Err((mutation, ResidentEtsClearRejection::Missing));
+        };
+        if !Arc::ptr_eq(current, table) {
+            return Err((mutation, ResidentEtsClearRejection::Invariant));
+        }
+        let ResidentEtsTableStorage::Ordered(storage) = &table.storage else {
+            return Err((mutation, ResidentEtsClearRejection::Invariant));
+        };
+        storage
+            .commit_retaining_version(mutation)
+            .map(|(outcome, retired)| (outcome, ResidentEtsClearRetirement::Ordered(retired)))
+            .map_err(|failure| {
+                let (mutation, reason) = failure.into_parts();
+                let rejection = match reason {
+                    crate::ResidentEtsOrderedRejection::StalePublication => {
+                        ResidentEtsClearRejection::StalePublication
+                    }
+                    crate::ResidentEtsOrderedRejection::SystemLimit => {
+                        ResidentEtsClearRejection::SystemLimit
+                    }
+                    crate::ResidentEtsOrderedRejection::Allocation
+                    | crate::ResidentEtsOrderedRejection::Invariant => {
+                        ResidentEtsClearRejection::Invariant
+                    }
+                };
+                (mutation, rejection)
+            })
+    }
+
     /// Prepare an empty replacement while retaining the exact live source.
     /// No object or directory publication changes during preparation.
     ///

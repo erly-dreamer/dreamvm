@@ -851,6 +851,30 @@ impl ResidentEtsHashTable {
         &self,
         mutation: ResidentEtsHashPreparedTableMutation,
     ) -> Result<ResidentEtsHashCommitOutcome, ResidentEtsHashCommitFailure> {
+        let (outcome, retired) = self.commit_retaining_version(mutation)?;
+        drop(retired);
+        Ok(outcome)
+    }
+
+    /// Publish an allocation-complete mutation and return its displaced version.
+    /// The caller must retire that version after releasing its resident lease.
+    ///
+    /// # Errors
+    /// Returns the intact mutation for a foreign table, stale generation, or
+    /// exhausted publication generation, without changing the table.
+    ///
+    /// # Panics
+    /// Panics if the publication lock is poisoned.
+    pub fn commit_retaining_version(
+        &self,
+        mutation: ResidentEtsHashPreparedTableMutation,
+    ) -> Result<
+        (
+            ResidentEtsHashCommitOutcome,
+            dreamvm_term::ResidentEtsHashStoreVersion,
+        ),
+        ResidentEtsHashCommitFailure,
+    > {
         let mut current = self
             .publication
             .write()
@@ -879,11 +903,13 @@ impl ResidentEtsHashTable {
         let retired = core::mem::replace(&mut current.version, replacement);
         current.generation = next_generation;
         drop(current);
-        drop(retired);
-        Ok(ResidentEtsHashCommitOutcome {
-            generation: next_generation,
-            kind,
-        })
+        Ok((
+            ResidentEtsHashCommitOutcome {
+                generation: next_generation,
+                kind,
+            },
+            retired,
+        ))
     }
 }
 
