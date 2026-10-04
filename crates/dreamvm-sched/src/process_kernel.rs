@@ -14563,10 +14563,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     SelectedTraceDestination::Process(pid) => (Some(pid.clone()), None),
                     SelectedTraceDestination::Port(port) => (None, Some(port.clone())),
                     SelectedTraceDestination::Module { state, .. } => {
-                        match state.trace_state_endpoint() {
-                            Ok(endpoint) => endpoint,
-                            Err(_) => (None, None),
-                        }
+                        state.trace_state_endpoint().unwrap_or_default()
                     }
                 };
                 let alive = if !current {
@@ -14603,19 +14600,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 // A probe recipe has no argument/source roles. The canonical
                 // route snapshot pins any tracer State through removal.
                 drop(recipe);
-                if current && !alive {
-                    if let Some((session, key, revision)) = pending.request.meta_removal()
-                        && let Some((generation, retired)) =
-                            dreamvm_bif_erlang::trace::remove_selected_meta_pattern_if_generation(
-                                vm, revision, session, key,
-                            )
-                    {
-                        task.interp.finish_selected_meta_trace_removal(
-                            &pending.request,
-                            generation,
-                            retired,
-                        );
-                    }
+                if current
+                    && !alive
+                    && let Some((session, key, revision)) = pending.request.meta_removal()
+                    && let Some((generation, retired)) =
+                        dreamvm_bif_erlang::trace::remove_selected_meta_pattern_if_generation(
+                            vm, revision, session, key,
+                        )
+                {
+                    task.interp.finish_selected_meta_trace_removal(
+                        &pending.request,
+                        generation,
+                        retired,
+                    );
                 }
                 let self_tracer = endpoint.0.as_ref().is_some_and(|pid| *pid == task.pid);
                 return if current && alive && !self_tracer {
