@@ -161,7 +161,12 @@ fn run_trace_fixture(
     function_name: &str,
 ) -> erly_etf::Term {
     let scheduler = &mut scheds[SCHED_0];
-    for name in ["otp/erlang", "otp/erts_internal"] {
+    for name in [
+        "otp/erlang",
+        "otp/erts_internal",
+        "otp/lists",
+        "otp/erl_tracer",
+    ] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("parse trace fixture");
         let module = dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())

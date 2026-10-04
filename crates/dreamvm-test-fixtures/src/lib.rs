@@ -2040,6 +2040,7 @@ static OTP_ERTS_INTERNAL_BEAM: &[u8] = include_bytes!("../fixtures/otp/erts_inte
 static OTP_ETS_BEAM: &[u8] = include_bytes!("../fixtures/otp/ets.beam");
 static OTP_LOGGER_BEAM: &[u8] = include_bytes!("../fixtures/otp/logger.beam");
 static OTP_LISTS_BEAM: &[u8] = include_bytes!("../fixtures/otp/lists.beam");
+static OTP_ERL_TRACER_BEAM: &[u8] = include_bytes!("../fixtures/otp/erl_tracer.beam");
 static OTP_MAPS_BEAM: &[u8] = include_bytes!("../fixtures/otp/maps.beam");
 // Ordered containers built on BEAM term order; the map term-ordering
 // differential drives them to prove one comparator backs them all.
@@ -2703,6 +2704,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "otp/ets" => OTP_ETS_BEAM,
         "otp/logger" => OTP_LOGGER_BEAM,
         "otp/lists" => OTP_LISTS_BEAM,
+        "otp/erl_tracer" => OTP_ERL_TRACER_BEAM,
         "otp/maps" => OTP_MAPS_BEAM,
         "otp/io" => OTP_IO_BEAM,
         "otp/io_lib" => OTP_IO_LIB_BEAM,
@@ -3079,6 +3081,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "otp/code",
         "otp/dict",
         "otp/erlang",
+        "otp/erl_tracer",
         "otp/erts_internal",
         "otp/error_logger",
         "otp/ets",
@@ -3278,6 +3281,7 @@ pub fn otp_fixture_bytes(name: &str) -> Option<&'static [u8]> {
         "ets" => Some(OTP_ETS_BEAM),
         "logger" => Some(OTP_LOGGER_BEAM),
         "lists" => Some(OTP_LISTS_BEAM),
+        "erl_tracer" => Some(OTP_ERL_TRACER_BEAM),
         "maps" => Some(OTP_MAPS_BEAM),
         "ordsets" => Some(OTP_ORDSETS_BEAM),
         "gb_trees" => Some(OTP_GB_TREES_BEAM),
@@ -3315,6 +3319,7 @@ pub fn list_otp_fixtures() -> &'static [&'static str] {
         "dict",
         "error_logger",
         "erlang",
+        "erl_tracer",
         "erts_internal",
         "ets",
         "gb_sets",
