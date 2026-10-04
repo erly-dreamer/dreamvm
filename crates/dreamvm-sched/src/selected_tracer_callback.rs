@@ -45,7 +45,7 @@ pub(crate) struct SelectedTracerAdmission {
     module: Atom,
     vm: VmIdentityDomain,
     code: Arc<Mutex<CodeServer>>,
-    permission: CodePermission,
+    permission: Arc<CodePermission>,
     callbacks: SelectedTracerCallbacks,
 }
 
@@ -94,9 +94,11 @@ pub(crate) fn admit_selected_tracer(
                 module: module.clone(),
                 vm: vm.clone(),
                 code: Arc::clone(code),
-                permission: permission
-                    .take()
-                    .expect("qualification owns code permission"),
+                permission: Arc::new(
+                    permission
+                        .take()
+                        .expect("qualification owns code permission"),
+                ),
                 callbacks,
             }))
         }
@@ -110,6 +112,34 @@ pub(crate) fn admit_selected_tracer(
 }
 
 impl SelectedTracerAdmission {
+    /// Replace a repeated module option within the same admitted transaction.
+    /// The existing exclusion remains owned while both callback cohorts retire
+    /// or transfer. This is parser-local ownership, not a module callback cache.
+    pub(crate) fn qualify_next_module(
+        &self,
+        bifs: &BifTable,
+        process_bifs: &ProcessBifTable,
+        module: &Atom,
+    ) -> Result<Arc<Self>, SelectedTracerQualificationFailure> {
+        let callbacks = {
+            let code = self
+                .code
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if code.is_closed() || !code.owns_code_permission(&self.permission) {
+                return Err(SelectedTracerQualificationFailure::Closed);
+            }
+            qualify_selected_tracer_callbacks(&code, bifs, process_bifs, module, &self.vm)?
+        };
+        Ok(Arc::new(Self {
+            module: module.clone(),
+            vm: self.vm.clone(),
+            code: Arc::clone(&self.code),
+            permission: Arc::clone(&self.permission),
+            callbacks,
+        }))
+    }
+
     fn qualify_current(&self, code: &CodeServer) -> Result<(), SelectedTraceAdmissionFailure> {
         if code.is_closed() {
             return Err(SelectedTraceAdmissionFailure::Closed);
@@ -150,7 +180,7 @@ impl SelectedTraceAdmissionCohort for SelectedTracerAdmission {
         for result in [
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(resources))),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(generation))),
-            permission.release(),
+            Arc::into_inner(permission).map_or(Ok(()), CodePermission::release),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(module))),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(vm))),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(code))),

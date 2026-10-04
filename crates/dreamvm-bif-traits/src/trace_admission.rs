@@ -60,6 +60,10 @@ pub trait SelectedTraceAdmissionCohort: Send + Sync {
     ///
     /// Shared references retain the same transaction. Final explicit retirement
     /// releases its permission and returns the first cleanup incident intact.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first owning-retirement or notification panic payload.
     fn retire(self: Arc<Self>) -> std::thread::Result<()>;
 
     /// Invoke the selected callback once, outside code, trace and resident guards.
@@ -67,6 +71,11 @@ pub trait SelectedTraceAdmissionCohort: Send + Sync {
     /// The supplied VM environment has no calling process. Refusal occurs before
     /// invocation; completed effects and outcomes must be retained across later
     /// retries, never replayed. Cleanup panic payloads remain owned by the caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns a VM, code, or arity refusal before invocation, or an owned
+    /// cleanup panic payload from the admitted callback boundary.
     fn invoke(
         &self,
         operation: SelectedTracerCallbackOperation,
@@ -81,6 +90,11 @@ pub trait SelectedTraceAdmissionCohort: Send + Sync {
     /// closure may publish its already prepared target transaction, but must not
     /// invoke user callbacks or suspend. On refusal it is not called. This method
     /// exposes neither a code owner nor a scalar approval reusable after return.
+    ///
+    /// # Errors
+    ///
+    /// Returns a VM or code refusal before publication, or a panic payload from
+    /// the scoped transaction. A transaction that publishes cannot be replayed.
     fn with_publication_permission(
         &self,
         vm: &VmIdentityDomain,
