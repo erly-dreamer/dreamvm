@@ -64,6 +64,9 @@ pub enum InitStartedCompletionError {
     /// The scheduler rejected the notification cohort before publication.
     #[error("interactive boot notification queue is closed")]
     QueueClosed,
+    /// A stale notification target panicked during guard-free retirement.
+    #[error("interactive boot notification target retirement failed")]
+    RetirementFailed,
 }
 
 /// Failure to publish OTP's dynamic-name key in this VM's persistent-term table.
@@ -2476,9 +2479,17 @@ impl Scheduler {
     /// Only the interactive CLI calls this, before shell processes can observe
     /// `init:notify_when_started/1`. Other runtime shapes leave the gate
     /// disarmed and retain the immediate `started` response.
+    ///
+    /// # Errors
+    ///
+    /// Returns `RetirementFailed` after all stale targets retire if any target
+    /// destructor panics. The incident is contained outside the gate mutex.
     #[doc(hidden)]
-    pub fn arm_interactive_init_started_gate(&self) {
-        self.env.init_started_gate.arm();
+    pub fn arm_interactive_init_started_gate(&self) -> Result<(), InitStartedCompletionError> {
+        self.env.init_started_gate.arm().map_err(|incident| {
+            crate::host_attachment::retire_panic_contained(incident);
+            InitStartedCompletionError::RetirementFailed
+        })
     }
 
     /// Complete interactive boot through the registered init relay.

@@ -13970,18 +13970,23 @@ impl InitStartedGate {
 
     /// Arm this VM's interactive boot gate and discard stale subscribers.
     ///
+    /// # Errors
+    ///
+    /// Returns the first target retirement panic after all stale targets have
+    /// retired. Later retirement incidents are contained.
+    ///
     /// # Panics
     ///
     /// Panics if the gate's mutex is poisoned, which only happens if a
     /// prior holder of that lock panicked while it was held.
-    pub fn arm(&self) {
+    pub fn arm(&self) -> std::thread::Result<()> {
         let retired = {
             let mut state = self.state.lock().expect("init-started gate poisoned");
             state.gating = true;
             state.started = false;
             std::mem::take(&mut state.subscribers)
         };
-        retire_init_notification_targets(retired);
+        retire_init_notification_targets(retired)
     }
 
     // Prepare the answer before publishing the exact detached target. Registry
@@ -14038,11 +14043,13 @@ impl Drop for InitStartedGate {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let targets = std::mem::take(&mut state.subscribers);
-        retire_init_notification_targets(targets);
+        if let Err(incident) = retire_init_notification_targets(targets) {
+            contain_inline_owned_drop(incident);
+        }
     }
 }
 
-fn retire_init_notification_targets(targets: Vec<OwnedTerm>) {
+fn retire_init_notification_targets(targets: Vec<OwnedTerm>) -> std::thread::Result<()> {
     let mut first = None;
     for target in targets {
         if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(target))) {
@@ -14050,7 +14057,7 @@ fn retire_init_notification_targets(targets: Vec<OwnedTerm>) {
             else { contain_inline_owned_drop(incident); }
         }
     }
-    contain_inline_owned_drop(first);
+    first.map_or(Ok(()), Err)
 }
 
 impl Default for InitStartedGate {

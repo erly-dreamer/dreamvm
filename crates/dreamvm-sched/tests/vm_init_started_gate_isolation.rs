@@ -133,7 +133,7 @@ fn independently_booting_vms_complete_only_their_exact_subscribers() {
             "matching visible pid fields must not confer authority in another VM"
         );
 
-        a.arm_interactive_init_started_gate();
+        a.arm_interactive_init_started_gate().expect("arm VM gate");
         run_until_waiting(&mut a, &pid_a);
         assert_eq!(run_to_atom(&mut b, &pid_b), "started");
         assert!(
@@ -153,7 +153,7 @@ fn siblings_share_the_transition_and_recreated_vms_start_disarmed() {
         let mut schedulers = SchedulerSet::build(new_scheduler(), 2).into_schedulers();
         let mut sibling = schedulers.pop().expect("sibling owner");
         let mut primary = schedulers.pop().expect("primary init owner");
-        primary.arm_interactive_init_started_gate();
+        primary.arm_interactive_init_started_gate().expect("arm VM gate");
 
         let sibling_pid = spawn_notifier(&mut sibling, "sibling", true);
         run_until_waiting(&mut sibling, &sibling_pid);
@@ -193,7 +193,7 @@ fn siblings_share_the_transition_and_recreated_vms_start_disarmed() {
 fn completion_ignores_a_subscriber_that_already_exited() {
     on_scheduler_stack(|| {
         let (mut scheduler, pid) = scheduler_with_notifier("dead", false);
-        scheduler.arm_interactive_init_started_gate();
+        scheduler.arm_interactive_init_started_gate().expect("arm VM gate");
         assert_eq!(run_to_atom(&mut scheduler, &pid), "ok");
 
         scheduler

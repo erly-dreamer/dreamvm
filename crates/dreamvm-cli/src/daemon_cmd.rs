@@ -4435,7 +4435,9 @@ async fn run_node(
     // every other path leaves `notify_when_started/1` at its historical
     // unconditional `started` answer.
     if args.shell && args.eval_erlangrc {
-        scheduler.arm_interactive_init_started_gate();
+        scheduler.arm_interactive_init_started_gate().map_err(|error| {
+            DaemonError::load(format!("init boot gate admission failed: {error}"))
+        })?;
     }
 
     // v0.8 (the reachability unblock): install the native child-spawn seam, which
