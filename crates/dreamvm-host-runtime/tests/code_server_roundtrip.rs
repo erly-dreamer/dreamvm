@@ -11,6 +11,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
@@ -278,15 +279,107 @@ fn gen_call_all_loaded_returns_live_modules_over_reply_gen_call() {
         matches!(tail.as_ref(), EtfTerm::Nil),
         "one current module -> a single-element proper list"
     );
+
+    // A filename can be an arbitrary proper list, including a native resource.
+    // Admit it in this VM, then require the live query to retain the same
+    // resource instance rather than export and rebuild the filename through ETF.
+    let drops = Arc::new(AtomicUsize::new(0));
+    let identity = Arc::new(());
+    let resource = dreamvm_resources::Resource::new_unregistered(FilenameResource {
+        identity: Arc::clone(&identity),
+        drops: Arc::clone(&drops),
+    });
+    let filename_source = dreamvm_node_substrate::SelectedHostSendSource::from_typed(vec![(
+        atom("filename_resource"),
+        resource.clone(),
+    )]);
+    assert!(
+        sched
+            .host_op_sender()
+            .send_selected_host_source(
+                server_pid.clone(),
+                dreamvm_node_substrate::SendDest::LocalPid(caller_pid.clone()),
+                filename_source,
+            )
+            .is_ok(),
+        "admit resource filename through the same VM"
+    );
+    let filename = poll_for_owned_reply(&mut sched, &caller_pid, 200);
+    sched
+        .arc_environment()
+        .code_server
+        .lock()
+        .expect("code registry")
+        .set_loaded_filename(
+            &atom("arith"),
+            dreamvm_code_server::LoadedFilename::Term(filename.clone()),
+        )
+        .expect("current filename metadata");
+    assert!(
+        send_message(
+            &mut sched,
+            &server_pid,
+            EtfTerm::Tuple(vec![
+                atom_term("$gen_call"),
+                EtfTerm::Tuple(vec![
+                    EtfTerm::Pid(caller_pid.to_erly()),
+                    EtfTerm::Reference(mref.clone())
+                ]),
+                atom_term("all_loaded"),
+            ])
+        ),
+        "query the live resource filename"
+    );
+    let reply = poll_for_owned_reply(&mut sched, &caller_pid, 200);
+    type FilenameRows = Vec<(
+        Atom,
+        Vec<(Atom, dreamvm_resources::Resource<FilenameResource>)>,
+    )>;
+    let (tag, rows): (dreamvm_term::OwnedTerm, FilenameRows) = decode_owned(reply);
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(tag).expect("reference tag"),
+        EtfTerm::Reference(mref)
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, atom("arith"));
+    assert_eq!(rows[0].1.len(), 1);
+    assert_eq!(rows[0].1[0].0, atom("filename_resource"));
+    assert!(
+        rows[0].1[0]
+            .1
+            .with_value(|probe| Arc::ptr_eq(&probe.identity, &identity))
+            .expect("resource remains open"),
+        "the reply preserves resource identity"
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    drop(rows);
+    drop(filename);
+    drop(resource);
+    drop(sched);
+    drop(rt);
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        1,
+        "all filename owners retire exactly once"
+    );
 }
 
 /// Poll `run_one` until the caller's mailbox holds a message, returning it.
 fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, tries: usize) -> EtfTerm {
+    dreamvm_etf::owned_to_etf(poll_for_owned_reply(sched, caller, tries))
+        .expect("project reply ETF")
+}
+
+fn poll_for_owned_reply(
+    sched: &mut Scheduler,
+    caller: &Pid,
+    tries: usize,
+) -> dreamvm_term::OwnedTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
         match sched.test_take_mailbox_message(caller) {
             Ok(Some(message)) => {
-                return dreamvm_etf::owned_to_etf(message).expect("project reply ETF");
+                return message;
             }
             Ok(None)
             | Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
@@ -331,4 +424,33 @@ fn send_message(sched: &mut Scheduler, server: &Pid, message: EtfTerm) -> bool {
             source,
         )
         .is_ok()
+}
+
+struct FilenameResource {
+    identity: Arc<()>,
+    drops: Arc<AtomicUsize>,
+}
+
+impl Drop for FilenameResource {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn decode_owned<T: dreamvm_nif::Decode>(source: dreamvm_term::OwnedTerm) -> T {
+    let mut session = dreamvm_nif::OwnedDecodeSession::<T>::new(source);
+    loop {
+        session = match session.resume(256) {
+            dreamvm_nif::OwnedDecodeProgress::Pending { session, .. } => session,
+            dreamvm_nif::OwnedDecodeProgress::NeedCapacity {
+                session,
+                request: dreamvm_nif::OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => session
+                .reserve_cursor_capacity(required)
+                .unwrap_or_else(|_| panic!("reserve filename decode cursor")),
+            dreamvm_nif::OwnedDecodeProgress::Ready { value, .. } => return value,
+            _ => panic!("decode exact owned filename reply"),
+        };
+    }
 }
