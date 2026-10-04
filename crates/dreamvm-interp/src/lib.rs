@@ -21655,7 +21655,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_ref()
             .ok_or(ResidentEtsFailure::StaleRequest)?
             .clone();
-        let payload = dreamvm_ets::SelectedEtsCompiledMatchSpec::new(
+        let payload = dreamvm_ets::SelectedEtsCompiledMatchSpec::prepare_payload(
             Arc::clone(&holder.registry),
             identity.clone(),
             program,

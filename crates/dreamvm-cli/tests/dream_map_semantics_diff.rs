@@ -435,8 +435,7 @@ fn dream_map_semantics_match_otp() {
     let dream = run(support::dream_bin(), true, &otp_root, &dir);
     let dream_verdicts = verdicts(&dream);
     assert_eq!(
-        dream_verdicts,
-        oracle_verdicts,
+        dream_verdicts, oracle_verdicts,
         "DREAM's map ordering, iteration consistency, and sharing fast paths \
          must answer exactly as OTP does\n=== DREAM ===\n{dream}\n=== ORACLE ===\n{oracle}"
     );

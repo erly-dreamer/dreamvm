@@ -367,7 +367,7 @@ impl SelectedEtsCompiledMatchSpec {
     ///
     /// # Errors
     /// Reports refused recovery-observer capacity before publication.
-    pub fn new(
+    pub fn prepare_payload(
         registry: Arc<crate::ResidentEtsRegistry>,
         identity: dreamvm_term::Ref,
         program: Arc<SelectedTraceMatchProgram>,

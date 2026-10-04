@@ -2782,6 +2782,20 @@ impl ResidentEtsRegistry {
     }
 }
 
+impl dreamvm_term::MagicReferenceRecovery for ResidentEtsRegistry {
+    fn recover_magic_reference(&self, identity: &Ref) -> Option<MagicPayload> {
+        identity.local_parts(&self.vm)?;
+        let owner = {
+            let entries = self
+                .compiled_specs
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            entries.get(identity)?.upgrade()
+        }?;
+        Some(crate::SelectedEtsCompiledMatchSpec::payload(owner))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3595,19 +3609,5 @@ mod tests {
             ResidentEtsBinaryInfoProgress::End,
             "a keyed cursor does not enter a second table key"
         );
-    }
-}
-
-impl dreamvm_term::MagicReferenceRecovery for ResidentEtsRegistry {
-    fn recover_magic_reference(&self, identity: &Ref) -> Option<MagicPayload> {
-        identity.local_parts(&self.vm)?;
-        let owner = {
-            let entries = self
-                .compiled_specs
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            entries.get(identity)?.upgrade()
-        }?;
-        Some(crate::SelectedEtsCompiledMatchSpec::payload(owner))
     }
 }
