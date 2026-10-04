@@ -1079,9 +1079,10 @@ mod tests {
         assert_eq!(wake.processes, vec![target.clone()]);
         assert!(wake.intent_owners.is_empty());
 
+        let query_environment = Arc::clone(&scheduler.env);
         let (kernel, mut slot) = scheduler.split_beam_slot_driver();
         let driven = kernel
-            .drive_next_beam(|scope| {
+            .drive_next_beam(&query_environment.dist_buf_busy_limit, |scope| {
                 let (task, _heap_scope, active) = scope.into_parts();
                 assert_eq!(active.process().pid, target);
                 slot.apply_autoload_completion(&active, task, &target);
