@@ -115,6 +115,26 @@ Test doubles are appropriate at a boundary that is not under test—for example,
 a controllable clock or an application-owned remote service—when they make a
 deterministic case possible. Prefer the real component whenever it is practical.
 
+## BEAM driver stack
+
+Tests that construct and drive a low-level `Scheduler` need the interpreter's
+recommended thread stack, `dreamvm_sched::BEAM_INTERP_STACK_SIZE` (16 MiB).
+Ordinary OTP boot and callback execution can exceed libtest's default stack.
+The workspace test commands in `just test`, `just check`, and preflight's
+nextest stage set `RUST_MIN_STACK=16777216` for that command only. Isolated
+native and SDK caller-boundary stages keep their ordinary caller stacks.
+
+Use the same setting for a direct workspace nextest invocation:
+
+```text
+RUST_MIN_STACK=16777216 cargo nextest run --workspace
+```
+
+Tests of a public API's small-caller-stack contract must choose that caller
+stack explicitly or run in the separate SDK consumer stage. The interpreter
+stack setting does not change deadlines, reduction budgets, or heap limits.
+An overflow on the recommended stack still requires its own diagnosis.
+
 ## Runtime and coverage
 
 Unexpectedly slow tests deserve investigation, but external processes,

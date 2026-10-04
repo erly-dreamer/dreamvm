@@ -1304,6 +1304,12 @@ fn run_preflight_stage(label: &str, args: &[&str], rustflags: Option<&str>) -> R
     eprintln!("preflight: {label} ...");
     let mut cmd = Command::new("cargo");
     cmd.args(args);
+    // Workspace BEAM fixtures drive Scheduler directly on libtest threads.
+    // Match BEAM_INTERP_STACK_SIZE without changing isolated native or SDK
+    // caller-boundary stages, or imposing a process-wide environment setting.
+    if args.starts_with(&["nextest", "run"]) && args.contains(&"--workspace") {
+        cmd.env("RUST_MIN_STACK", "16777216");
+    }
     if let Some(flags) = rustflags {
         cmd.env("RUSTFLAGS", flags);
     }

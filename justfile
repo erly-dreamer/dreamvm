@@ -228,7 +228,8 @@ check: _guard-cargo-target
     set -uo pipefail
     source scripts/sweep.sh
     sweep_step "gate" 'just gate'
-    sweep_step "tests (lib + integration)" 'cargo test --workspace --lib --tests --no-fail-fast --quiet'
+    # Direct BEAM drivers share the production interpreter thread stack.
+    sweep_step "tests (lib + integration)" 'RUST_MIN_STACK=16777216 cargo test --workspace --lib --tests --no-fail-fast --quiet'
     sweep_report "check"
 
 # Full local CI sweep. Missing lock-pinned Mix dependencies are prepared before
@@ -307,7 +308,8 @@ native-boundary-bench: _guard-cargo-target
 # it the first failing test binary cancels the several hundred behind it, and
 # what comes back is one failure rather than the state of the tree.
 test: _guard-cargo-target
-    cargo test --workspace --no-fail-fast
+    # Direct BEAM drivers share the production interpreter thread stack.
+    RUST_MIN_STACK=16777216 cargo test --workspace --no-fail-fast
 
 # DREAM-vs-C-BEAM wall-clock perf oracle (manual; NOT in preflight/CI).
 #

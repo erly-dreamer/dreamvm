@@ -471,6 +471,9 @@ baseline without measuring anything more.
   launcher differential, the stock BEAM Rustler oracle, the JIT `unsafe-jit`
   stages, and the full `just gate` integrity set. Canonical heap and root tests
   run in ordinary nextest; the temporary selector matrix is retired.
+  The workspace nextest command gives libtest threads the interpreter's
+  recommended 16 MiB stack through command-local `RUST_MIN_STACK`. Isolated
+  native, SDK, and doctest stages retain their existing caller-stack setup.
   Its "all required gates green" claim covers every gate `just gate`
   treats as mandatory; missing release prerequisites are errors, not skips.
 - `check-preflight-prerequisites`: run only the strict, read-only environment
