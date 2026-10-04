@@ -20,6 +20,8 @@ rustler::atoms! {
     custom_meta,
     /// OTP call event tag.
     call,
+    /// OTP exceptional terminal event tag.
+    exception_from,
     /// OTP tracer association status probe.
     trace_status,
     /// OTP verdict removing a tracer association.
@@ -44,7 +46,7 @@ fn enabled(tag: Atom, state: rustler::Term<'_>, _tracee: rustler::Term<'_>) -> A
         state.decode().ok();
     match marker.map(|(_, (mode, _, _))| mode) {
         Some(mode) if tag == trace_status() && mode == meta_remove() => remove(),
-        Some(mode) if tag == call() && mode == meta_emit() => trace(),
+        Some(mode) if (tag == call() || tag == exception_from()) && mode == meta_emit() => trace(),
         _ => discard(),
     }
 }

@@ -751,6 +751,8 @@ pub struct SelectedTraceCallPatternOptions {
     pub call_count: Option<SelectedCallCountOperation>,
     /// Operate on the independent call-time breakpoint class.
     pub call_time: Option<SelectedCallCountOperation>,
+    /// Operate on the independent call-memory breakpoint class.
+    pub call_memory: Option<SelectedCallCountOperation>,
 }
 
 /// A selected trace publication raced a newer registry generation.
@@ -957,10 +959,15 @@ pub fn publish_selected_on_load_pattern_if_generation(
     let breakpoint = options.local
         || options.meta
         || options.call_count.is_some()
-        || options.call_time.is_some();
+        || options.call_time.is_some()
+        || options.call_memory.is_some();
     let on = !matches!(publication, SelectedTracePatternPublication::Disable);
     let enable_count = matches!(options.call_count, Some(SelectedCallCountOperation::Enable));
     let enable_time = matches!(options.call_time, Some(SelectedCallCountOperation::Enable));
+    let enable_memory = matches!(
+        options.call_memory,
+        Some(SelectedCallCountOperation::Enable)
+    );
     let mut retired_match = None;
     let mut retired_meta = None;
     let mut retired_tracer = None;
@@ -988,12 +995,14 @@ pub fn publish_selected_on_load_pattern_if_generation(
             pattern.meta |= options.meta;
             pattern.call_count |= enable_count;
             pattern.call_time |= enable_time;
+            pattern.call_memory |= enable_memory;
         }
         (true, true) => {
             pattern.local &= !options.local;
             pattern.meta &= !options.meta;
             pattern.call_count &= options.call_count.is_none();
             pattern.call_time &= options.call_time.is_none();
+            pattern.call_memory &= options.call_memory.is_none();
             pattern.breakpoint = pattern.local
                 || pattern.meta
                 || pattern.call_count
@@ -1018,9 +1027,12 @@ pub fn publish_selected_on_load_pattern_if_generation(
             pattern.call_count = enable_count;
             pattern.meta = options.meta;
             pattern.call_time = enable_time;
-            pattern.call_memory = false;
-            pattern.breakpoint =
-                pattern.local || pattern.meta || pattern.call_count || pattern.call_time;
+            pattern.call_memory = enable_memory;
+            pattern.breakpoint = pattern.local
+                || pattern.meta
+                || pattern.call_count
+                || pattern.call_time
+                || pattern.call_memory;
             pattern.is_on = pattern.breakpoint;
         }
         _ => {}
@@ -1163,6 +1175,7 @@ struct SelectedModuleReplay {
     local: Vec<(MfaKey, MatchSpecValue)>,
     count: Vec<(MfaKey, ProfilePatternState)>,
     time: Vec<(MfaKey, ProfilePatternState)>,
+    memory: Vec<(MfaKey, ProfilePatternState)>,
 }
 
 /// Allocation-complete deferred replay for one successful code publication.
@@ -1197,6 +1210,7 @@ impl PreparedSelectedModuleTracePublication<'_> {
             let before = ordinary_patterns_active(registry);
             let count_before = profile_patterns_have_active(&registry.call_count_patterns);
             let time_before = profile_patterns_have_installed(&registry.call_time_patterns);
+            let memory_before = profile_patterns_have_active(&registry.call_memory_patterns);
             for replay in modules {
                 let name = replay.module.as_str();
                 let retired = &mut self.retired;
@@ -1240,6 +1254,14 @@ impl PreparedSelectedModuleTracePublication<'_> {
                 registry.local_patterns.extend(replay.local);
                 registry.call_count_patterns.extend(replay.count);
                 registry.call_time_patterns.extend(replay.time);
+                registry
+                    .call_memory_patterns
+                    .retain(|k, _| k.module != name);
+                registry.call_memories.retain(|k, _| k.module != name);
+                registry
+                    .call_memory_cursors
+                    .retain(|_, frame| frame.mfa.module != name);
+                registry.call_memory_patterns.extend(replay.memory);
             }
             for (before, after, gate) in [
                 (
@@ -1256,6 +1278,11 @@ impl PreparedSelectedModuleTracePublication<'_> {
                     time_before,
                     profile_patterns_have_installed(&registry.call_time_patterns),
                     &self.vm.sessions_with_call_time,
+                ),
+                (
+                    memory_before,
+                    profile_patterns_have_active(&registry.call_memory_patterns),
+                    &self.vm.sessions_with_call_memory,
                 ),
             ] {
                 match (before, after) {
@@ -1375,6 +1402,7 @@ pub fn prepare_selected_module_trace_publication<'a>(
         let mut local_capacity = 0usize;
         let mut count_capacity = 0usize;
         let mut time_capacity = 0usize;
+        let mut memory_capacity = 0usize;
         let mut meta_capacity = 0usize;
         for (module, functions, exports) in modules {
             let m = module.as_str();
@@ -1405,6 +1433,12 @@ pub fn prepare_selected_module_trace_publication<'a>(
             })?;
             let mut time = Vec::new();
             time.try_reserve_exact(if pattern.is_on && pattern.call_time {
+                functions.len()
+            } else {
+                0
+            })?;
+            let mut memory = Vec::new();
+            memory.try_reserve_exact(if pattern.is_on && pattern.call_memory {
                 functions.len()
             } else {
                 0
@@ -1471,6 +1505,9 @@ pub fn prepare_selected_module_trace_publication<'a>(
                     if pattern.call_time {
                         time.push((key(m, f.as_str(), *a)?, ProfilePatternState::Active));
                     }
+                    if pattern.call_memory {
+                        memory.push((key(m, f.as_str(), *a)?, ProfilePatternState::Active));
+                    }
                 }
             }
             meta_capacity = meta_capacity.saturating_add(meta.len());
@@ -1478,6 +1515,7 @@ pub fn prepare_selected_module_trace_publication<'a>(
             local_capacity = local_capacity.saturating_add(local.len());
             count_capacity = count_capacity.saturating_add(count.len());
             time_capacity = time_capacity.saturating_add(time.len());
+            memory_capacity = memory_capacity.saturating_add(memory.len());
             rows.push(SelectedModuleReplay {
                 module: module.clone(),
                 meta,
@@ -1485,6 +1523,7 @@ pub fn prepare_selected_module_trace_publication<'a>(
                 local,
                 count,
                 time,
+                memory,
             });
         }
         retired_capacity = retired_capacity
@@ -1496,6 +1535,7 @@ pub fn prepare_selected_module_trace_publication<'a>(
         registry.local_patterns.try_reserve(local_capacity)?;
         registry.call_count_patterns.try_reserve(count_capacity)?;
         registry.call_time_patterns.try_reserve(time_capacity)?;
+        registry.call_memory_patterns.try_reserve(memory_capacity)?;
         replays.push((*id, rows));
     }
     Ok(PreparedSelectedModuleTracePublication {
@@ -1590,6 +1630,7 @@ pub fn publish_selected_call_pattern_options_if_generation(
         .saturating_add(registry.meta_patterns.len())
         .saturating_add(registry.call_count_patterns.len())
         .saturating_add(registry.call_time_patterns.len())
+        .saturating_add(registry.call_memory_patterns.len())
         .saturating_mul(2);
     charge(registry_work.saturating_add(function_count.saturating_mul(16)));
     if registry.meta_patterns.try_reserve(function_count).is_err()
@@ -1608,6 +1649,11 @@ pub fn publish_selected_call_pattern_options_if_generation(
             .try_reserve(function_count)
             .is_err()
         || registry.call_times.try_reserve(function_count).is_err()
+        || registry
+            .call_memory_patterns
+            .try_reserve(function_count)
+            .is_err()
+        || registry.call_memories.try_reserve(function_count).is_err()
     {
         return Err(SelectedTracePatternPublicationConflict {
             publication,
@@ -1623,9 +1669,13 @@ pub fn publish_selected_call_pattern_options_if_generation(
         .any(|value| !matches!(value, MatchSpecValue::Disable));
     let was_count = profile_patterns_have_active(&registry.call_count_patterns);
     let was_time = profile_patterns_have_installed(&registry.call_time_patterns);
+    let was_memory = profile_patterns_have_active(&registry.call_memory_patterns);
     let enabling = !matches!(&publication, SelectedTracePatternPublication::Disable);
     let ordinary = options.local
-        || (!options.meta && options.call_count.is_none() && options.call_time.is_none());
+        || (!options.meta
+            && options.call_count.is_none()
+            && options.call_time.is_none()
+            && options.call_memory.is_none());
     let value = match &publication {
         SelectedTracePatternPublication::Enable => MatchSpecValue::Enable,
         SelectedTracePatternPublication::Disable => MatchSpecValue::Disable,
@@ -1648,6 +1698,7 @@ pub fn publish_selected_call_pattern_options_if_generation(
             && !options.meta
             && options.call_count.is_none()
             && options.call_time.is_none()
+            && options.call_memory.is_none()
             && enabling
         {
             retired_patterns.extend(
@@ -1666,6 +1717,13 @@ pub fn publish_selected_call_pattern_options_if_generation(
             registry.call_counts.remove(&count_key);
             registry
                 .call_count_patterns
+                .insert(count_key.clone(), ProfilePatternState::Disabled);
+            registry.call_memories.remove(&count_key);
+            registry
+                .call_memory_cursors
+                .retain(|_, frame| frame.mfa != count_key);
+            registry
+                .call_memory_patterns
                 .insert(count_key, ProfilePatternState::Disabled);
             continue;
         }
@@ -1759,7 +1817,47 @@ pub fn publish_selected_call_pattern_options_if_generation(
                     .call_time_cursors
                     .retain(|_, frame| frame.mfa != count_key);
             }
-            registry.call_time_patterns.insert(count_key, next);
+            registry.call_time_patterns.insert(count_key.clone(), next);
+            if next != ProfilePatternState::Disabled {
+                retired_patterns.extend(
+                    registry
+                        .patterns
+                        .insert(global_key.clone(), MatchSpecValue::Disable),
+                );
+            }
+        }
+        if let Some(operation) = options.call_memory {
+            let previous = state(&registry.call_memory_patterns, &covering).copied();
+            let installed = matches!(
+                previous,
+                Some(ProfilePatternState::Active | ProfilePatternState::Paused)
+            );
+            let shared_breakpoint = installed
+                || state(&registry.local_patterns, &covering)
+                    .is_some_and(|v| !matches!(v, MatchSpecValue::Disable))
+                || state(&registry.call_count_patterns, &covering)
+                    .is_some_and(|v| !matches!(v, ProfilePatternState::Disabled))
+                || state(&registry.meta_patterns, &covering)
+                    .is_some_and(|v| !matches!(v.match_spec, MatchSpecValue::Disable))
+                || state(&registry.call_time_patterns, &covering)
+                    .is_some_and(|v| !matches!(v, ProfilePatternState::Disabled));
+            let next = match operation {
+                SelectedCallCountOperation::Disable => ProfilePatternState::Disabled,
+                SelectedCallCountOperation::Pause if installed => ProfilePatternState::Paused,
+                SelectedCallCountOperation::Pause | SelectedCallCountOperation::Restart
+                    if !shared_breakpoint =>
+                {
+                    continue;
+                }
+                _ => ProfilePatternState::Active,
+            };
+            if !matches!(operation, SelectedCallCountOperation::Pause) || !installed {
+                registry.call_memories.remove(&count_key);
+                registry
+                    .call_memory_cursors
+                    .retain(|_, frame| frame.mfa != count_key);
+            }
+            registry.call_memory_patterns.insert(count_key, next);
             if next != ProfilePatternState::Disabled {
                 retired_patterns.extend(
                     registry
@@ -1782,6 +1880,11 @@ pub fn publish_selected_call_pattern_options_if_generation(
             was_time,
             profile_patterns_have_installed(&registry.call_time_patterns),
             &vm.sessions_with_call_time,
+        ),
+        (
+            was_memory,
+            profile_patterns_have_active(&registry.call_memory_patterns),
+            &vm.sessions_with_call_memory,
         ),
     ] {
         match (before, after) {
@@ -2122,6 +2225,7 @@ pub fn prepare_unconditional_selected_send_event_with_owned_target(
 pub struct SelectedExceptionFromTraceMark {
     expected_generation: u64,
     session_id: u64,
+    purpose: dreamvm_trace::registry::SelectedCallTraceRoutePurpose,
     flags: u32,
     destination: SelectedTraceDestination,
     module: Atom,
@@ -2145,6 +2249,12 @@ impl std::fmt::Debug for SelectedExceptionFromTraceMark {
 }
 
 impl SelectedExceptionFromTraceMark {
+    /// Distinguish an admitted meta tracer from ordinary process flag tracing.
+    #[doc(hidden)]
+    pub fn purpose(&self) -> dreamvm_trace::registry::SelectedCallTraceRoutePurpose {
+        self.purpose
+    }
+
     /// Read the exact provider generation retained by this frame.
     #[doc(hidden)]
     pub fn provider_generation(&self) -> u64 {
@@ -2219,6 +2329,7 @@ impl SelectedExceptionFromTraceMark {
     pub fn new(
         expected_generation: u64,
         session_id: u64,
+        purpose: dreamvm_trace::registry::SelectedCallTraceRoutePurpose,
         destination: SelectedTraceDestination,
         callee: (Atom, Atom, u32),
         flags: u32,
@@ -2227,6 +2338,7 @@ impl SelectedExceptionFromTraceMark {
         Self {
             expected_generation,
             session_id,
+            purpose,
             flags,
             destination,
             module: callee.0,
@@ -2241,19 +2353,19 @@ impl SelectedExceptionFromTraceMark {
 #[doc(hidden)]
 #[must_use = "an exception-from event must publish, retry, or retire"]
 pub struct SelectedExceptionFromEvent {
-    expected_generation: u64,
+    expected_generation: Option<u64>,
     flags: u32,
     destination: SelectedTraceDestination,
     recipe: ResidentExceptionFromTraceRecipe,
 }
 
 impl SelectedExceptionFromEvent {
-    /// Split the generation guard, tracer route, and destination recipe.
+    /// Split the ordinary generation guard, tracer route, and destination recipe.
     #[doc(hidden)]
     pub fn into_parts(
         self,
     ) -> (
-        u64,
+        Option<u64>,
         SelectedTraceDestination,
         ResidentExceptionFromTraceRecipe,
         u32,
@@ -2269,9 +2381,10 @@ impl SelectedExceptionFromEvent {
 
 /// Convert one armed call mark into an exception event against an explicit VM.
 ///
-/// A generation race returns the exact mark and immutable exception owner.
-/// The scheduler must compare the returned generation once more immediately
-/// before committing the prepared tracer publication.
+/// An ordinary generation race returns the exact mark and immutable exception
+/// owner. The scheduler compares its returned generation before publication.
+/// Meta frames retain the accepted explicit tracer and fixed flags independently
+/// of subsequent breakpoint publication, as in `erts_trace_exception`.
 #[doc(hidden)]
 #[allow(
     clippy::result_large_err,
@@ -2284,12 +2397,14 @@ pub fn prepare_selected_exception_from_event(
     value: dreamvm_term::OwnedTerm,
     mark: SelectedExceptionFromTraceMark,
 ) -> Result<SelectedExceptionFromEvent, (SelectedExceptionFromTraceMark, dreamvm_term::OwnedTerm)> {
-    if selected_trace_pattern_generation(vm) != mark.expected_generation {
+    let ordinary = mark.purpose == dreamvm_trace::registry::SelectedCallTraceRoutePurpose::Ordinary;
+    if ordinary && selected_trace_pattern_generation(vm) != mark.expected_generation {
         return Err((mark, value));
     }
     let SelectedExceptionFromTraceMark {
         expected_generation,
         session_id: _,
+        purpose: _,
         flags,
         destination,
         module,
@@ -2301,7 +2416,9 @@ pub fn prepare_selected_exception_from_event(
         tracee, module, function, arity, class, value, timestamp,
     );
     Ok(SelectedExceptionFromEvent {
-        expected_generation,
+        // OTP meta terminal frames retain their explicit tracer independently
+        // of later breakpoint publication (erl_trace.c::erts_trace_exception).
+        expected_generation: ordinary.then_some(expected_generation),
         flags,
         destination,
         recipe,

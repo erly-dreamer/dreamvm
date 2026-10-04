@@ -1362,13 +1362,13 @@ pub(crate) enum PendingResidentExceptionFromEvent {
         value: dreamvm_term::OwnedTerm,
     },
     Prepared {
-        expected_generation: u64,
+        expected_generation: Option<u64>,
         tracer: dreamvm_trace::registry::SelectedTraceDestination,
         recipe: dreamvm_process::ResidentExceptionFromTraceRecipe,
         flags: u32,
     },
     PortEncoding {
-        expected_generation: u64,
+        expected_generation: Option<u64>,
         event: PendingSelectedPortTrace,
     },
     CustomRecipe {

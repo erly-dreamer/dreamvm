@@ -1,5 +1,5 @@
 -module(selected_custom_tracer).
--export([run/0, meta_target/1]).
+-export([run/0, meta_target/1, meta_raise/1]).
 
 run() ->
     Parent = self(),
@@ -33,6 +33,7 @@ run() ->
     after 0 -> ok
     end,
     ok = meta_callbacks(),
+    ok = meta_exception_callback(),
     custom_tracer_ok.
 
 %% Generic callbacks are deliberate: no optional call callback ABI is assumed.
@@ -61,3 +62,41 @@ meta_callbacks() ->
     end.
 
 meta_target(Value) -> Value.
+
+%% Meta terminal frames ignore ordinary silent and retain their accepted tracer
+%% even when the body publishes an unrelated breakpoint (erl_trace.c).
+meta_exception_callback() ->
+    MFA = {?MODULE, meta_raise, 1},
+    State = {self(), {meta_emit, make_ref(), [7, 8]}},
+    Spec = [{'_', [], [{exception_trace}]}],
+    1 = erlang:trace(self(), true, [silent]),
+    {flags, [silent]} = erlang:trace_info(self(), flags),
+    1 = erlang:trace_pattern(MFA, Spec,
+                            [{meta, 'Elixir.PortedNif.Native', State}]),
+    Payload = {meta_exception, make_ref(), <<6, 7>>},
+    Payload = try meta_raise(Payload) of
+        _ -> error(meta_raise_returned)
+    catch error:Reason -> Reason
+    end,
+    receive
+        {custom_meta, call, State, Tracee, {?MODULE, meta_raise, [Payload]},
+         #{timestamp := timestamp} = CallOptions}
+          when Tracee =:= self(), map_size(CallOptions) =:= 1 -> ok
+    after 1000 -> error(meta_exception_call_timeout)
+    end,
+    receive
+        {custom_meta, exception_from, State, ExceptionTracee, MFA,
+         #{extra := {error, Payload}, timestamp := timestamp} = Options}
+          when ExceptionTracee =:= self(), map_size(Options) =:= 2 -> ok
+    after 1000 -> error(meta_exception_callback_timeout)
+    end,
+    1 = erlang:trace_pattern(MFA, false, [meta]),
+    1 = erlang:trace(self(), false, [silent]),
+    receive {custom_meta, _, _, _, _, _} -> error(duplicate_meta_terminal)
+    after 0 -> ok
+    end.
+
+meta_raise(Value) ->
+    %% Changing another breakpoint must not invalidate this armed terminal.
+    _ = erlang:trace_pattern({?MODULE, meta_target, 1}, false, [meta]),
+    erlang:error(Value).

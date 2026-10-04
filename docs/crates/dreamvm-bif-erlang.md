@@ -2187,8 +2187,10 @@ barrier so native code compiled before the mutation re-validates at its next
 guarded external call, mirroring OTP's scheduled breakpoint code barrier.
 Meta breakpoints execute independently of ordinary process call flags. Their
 status and call-enabled probes precede match evaluation; the accepted callback
-cohort remains pinned through match actions and final emission. Publication
-qualifies the retained code permission, and on-load replay carries the same
+cohort remains pinned through match actions and final emission. Armed meta
+return and exception frames retain their explicit tracer and fixed timestamp
+flags independently of ordinary silent flags and later breakpoint mutation.
+Publication qualifies the retained code permission, and on-load replay carries the same
 separate meta source and tracer. Callback removal clears tracer authority while
 preserving the breakpoint and match source: `trace_info(MFA, meta)` returns
 `{meta, []}` until an explicit pattern removal. Detached State, callback cohorts,

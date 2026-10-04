@@ -14237,8 +14237,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PendingResidentExceptionFromEvent::Unprepared { mark, value } => {
                 // Return trace frames retain their session. OTP samples silent
                 // when emitting the terminal event, independently of entry.
-                if dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm)
-                    == mark.provider_generation()
+                if mark.purpose()
+                    == dreamvm_trace::registry::SelectedCallTraceRoutePurpose::Ordinary
+                    && dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm)
+                        == mark.provider_generation()
                     && dreamvm_bif_erlang::trace::selected_session_process_flags(
                         vm,
                         mark.session_id(),
@@ -14361,7 +14363,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 );
             }
         };
-        if dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm) != expected_generation {
+        if expected_generation.is_some_and(|generation| {
+            dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm) != generation
+        }) {
             let retirement =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(delivery))).err();
             return RunningResidentExceptionFromSettlement::Settled(retirement);
@@ -14375,7 +14379,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     fn settle_running_exception_port_event(
         &mut self,
         port_table: &mut dreamvm_port::PortTable,
-        expected_generation: u64,
+        expected_generation: Option<u64>,
         mut event: crate::task::PendingSelectedPortTrace,
     ) -> RunningResidentExceptionFromSettlement {
         use crate::task::{PendingResidentExceptionFromEvent, SelectedPortTraceAdvance};
@@ -14383,7 +14387,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let vm = self
             .vm_registries
             .expect("one selected trace has VM authority");
-        if dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm) != expected_generation {
+        if expected_generation.is_some_and(|generation| {
+            dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm) != generation
+        }) {
             return RunningResidentExceptionFromSettlement::Settled(
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event))).err(),
             );
@@ -14425,7 +14431,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 );
             }
         };
-        if dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm) != expected_generation {
+        if expected_generation.is_some_and(|generation| {
+            dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm) != generation
+        }) {
             drop(prepared);
             return RunningResidentExceptionFromSettlement::Settled(
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event))).err(),

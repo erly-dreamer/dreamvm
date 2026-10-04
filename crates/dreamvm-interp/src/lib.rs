@@ -16734,11 +16734,15 @@ fn decode_selected_trace_pattern_flag(
                 Some(dreamvm_bif_erlang::trace::SelectedCallCountOperation::Enable);
         } else if value.atom_name_is("call_time").unwrap_or(false) && !options.global {
             options.call_time = Some(dreamvm_bif_erlang::trace::SelectedCallCountOperation::Enable);
+        } else if value.atom_name_is("call_memory").unwrap_or(false) && !options.global {
+            options.call_memory =
+                Some(dreamvm_bif_erlang::trace::SelectedCallCountOperation::Enable);
         } else if value.atom_name_is("global").unwrap_or(false)
             && !options.local
             && !options.meta
             && options.call_count.is_none()
             && options.call_time.is_none()
+            && options.call_memory.is_none()
         {
             options.global = true;
         } else {
@@ -53458,6 +53462,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         dreamvm_bif_erlang::trace::SelectedExceptionFromTraceMark::new(
                             holder.provider_generation,
                             route.session_id,
+                            route.purpose,
                             route.destination.clone(),
                             (holder.module.clone(), holder.function.clone(), holder.arity),
                             flags,
@@ -58558,7 +58563,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     || options.meta
                     || options.local
                     || options.call_count.is_some()
-                    || options.call_time.is_some())
+                    || options.call_time.is_some()
+                    || options.call_memory.is_some())
             {
                 return Err(self.selected_trace_pattern_badarg(module, arity));
             }
@@ -58574,6 +58580,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 SelectedTracePatternSourceKind::Pause | SelectedTracePatternSourceKind::Restart
             ) && options.call_count.is_none()
                 && options.call_time.is_none()
+                && options.call_memory.is_none()
             {
                 return Err(self.selected_trace_pattern_badarg(module, arity));
             }
@@ -58589,6 +58596,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if options.call_time.is_some() {
                 use dreamvm_bif_erlang::trace::SelectedCallCountOperation as Operation;
                 options.call_time = Some(match source {
+                    SelectedTracePatternSourceKind::Disable => Operation::Disable,
+                    SelectedTracePatternSourceKind::Pause => Operation::Pause,
+                    SelectedTracePatternSourceKind::Restart => Operation::Restart,
+                    _ => Operation::Enable,
+                });
+            }
+            if options.call_memory.is_some() {
+                use dreamvm_bif_erlang::trace::SelectedCallCountOperation as Operation;
+                options.call_memory = Some(match source {
                     SelectedTracePatternSourceKind::Disable => Operation::Disable,
                     SelectedTracePatternSourceKind::Pause => Operation::Pause,
                     SelectedTracePatternSourceKind::Restart => Operation::Restart,
@@ -58796,7 +58812,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .is_some_and(|holder| {
                 matches!(holder.state, SelectedTracePatternCompileState::Ready(_))
                     && (holder.plan.options.call_count.is_some()
-                        || holder.plan.options.call_time.is_some())
+                        || holder.plan.options.call_time.is_some()
+                        || holder.plan.options.call_memory.is_some())
                     && !holder.plan.options.local
                     && !holder.plan.options.meta
             })
@@ -58846,7 +58863,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             plan.options.local
                                 || plan.options.meta
                                 || plan.options.call_count.is_some()
-                                || plan.options.call_time.is_some(),
+                                || plan.options.call_time.is_some()
+                                || plan.options.call_memory.is_some(),
                             &mut |work| {
                                 *fcalls =
                                     fcalls.saturating_sub(i32::try_from(work).unwrap_or(i32::MAX))

@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +23,7 @@ rustler::atoms! {
     tracer_discard = "discard",
     tracer_trace_status = "trace_status",
     tracer_call = "call",
+    tracer_exception_from = "exception_from",
     tracer_remove = "remove",
     meta_emit,
     meta_remove,
@@ -665,7 +666,11 @@ fn checksum(binary: Binary<'_>) -> u64 {
 
 #[rustler::nif]
 fn status(which: i64) -> Atom {
-    if which == 0 { ready() } else { custom_status() }
+    if which == 0 {
+        ready()
+    } else {
+        custom_status()
+    }
 }
 
 #[rustler::nif]
@@ -1817,7 +1822,11 @@ fn enabled(tag: Atom, state: rustler::Term<'_>, _tracee: rustler::Term<'_>) -> A
         state.decode().ok();
     match marker.map(|(_, (mode, _, _))| mode) {
         Some(mode) if tag == tracer_trace_status() && mode == meta_remove() => tracer_remove(),
-        Some(mode) if tag == tracer_call() && mode == meta_emit() => tracer_trace(),
+        Some(mode)
+            if (tag == tracer_call() || tag == tracer_exception_from()) && mode == meta_emit() =>
+        {
+            tracer_trace()
+        }
         _ => tracer_discard(),
     }
 }
