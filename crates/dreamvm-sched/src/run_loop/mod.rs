@@ -9095,6 +9095,15 @@ impl Scheduler {
             .and_then(|prepared| self.finish_prepared_selected_process_immediately(prepared));
         let (mut slot_result, post_effect) = driven.value;
 
+        if let RunResult::Yielded(pid) = &slot_result
+            && let Some(Ok((work, incident))) = self.kernel.advance_pending_gc_start_trace(pid, &mut self.io.port_table)
+        {
+            self.env.vm_registries.runtime_metrics.add_reductions(work as u64);
+            if let Err(incident) = incident {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+
         if let Some(completion) = active_completion {
             debug_assert!(matches!(&post_effect, PostBeamSlotEffect::None));
             slot_result = self.settle_active_beam_completion(completion);

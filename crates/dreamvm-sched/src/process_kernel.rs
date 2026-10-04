@@ -2334,6 +2334,11 @@ impl PendingSelectedGcTrace {
 
     pub(crate) fn finish_collection(&mut self, info: dreamvm_process::inbox::ResidentGcTraceInfo) {
         assert!(self.start, "a collection changes its retained edge once");
+        // Postlease delivery has consumed every start route before collection.
+        // The end edge owns a fresh preparation from the same frozen routes.
+        if let Some(prepared) = self.prepared.take() {
+            assert_eq!(prepared.cursor, prepared.events.len(), "a collection waits for its start trace");
+        }
         self.start = false;
         self.info = info;
         for (timestamp, route) in self.timestamps.iter_mut().zip(&self.routes) {
@@ -10993,6 +10998,7 @@ impl PreparedResidentTerminal {
                     Some(
                         crate::task::PendingResidentMaterialization::CallTrace(_)
                             | crate::task::PendingResidentMaterialization::ExceptionFrom(_)
+                            | crate::task::PendingResidentMaterialization::Send(_)
                     )
                 ) {
                     assert!(self.trace_callback_retirement.is_none());
@@ -11268,6 +11274,11 @@ fn finish_prepared_resident_close(
             }
             crate::task::PendingResidentMaterialization::ExceptionFrom(pending) => {
                 retain_first_panic(pending.retire(), &mut first)
+            }
+            crate::task::PendingResidentMaterialization::Send(pending) => {
+                if let Some(incident) = pending.retire_with_incident() {
+                    retain_first_panic(Err(incident), &mut first);
+                }
             }
             _ => unreachable!("only trace callback holders enter terminal retirement"),
         }
@@ -12739,6 +12750,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         port_table: &mut dreamvm_port::PortTable,
         event: &PendingSelectedGcTrace,
     ) -> Result<(usize, std::thread::Result<()>), ()> {
+        if event.prepared.as_ref().is_some_and(|prepared| prepared.cursor == prepared.events.len()) {
+            return Ok((0, Ok(())));
+        }
         if event.routes.iter().any(|route| matches!(&route.destination,
             dreamvm_trace::registry::SelectedTraceDestination::Module { module, .. } if module.as_str() != "erl_tracer")) {
             return Err(());
@@ -19877,6 +19891,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &mut pending,
                     Failure::ProgramGeneration,
                 );
+                task.pending_resident_materialization = Some(
+                    crate::task::PendingResidentMaterialization::Send(pending));
                 return RunningResidentSendSettlement::Fatal(failure);
             }
         };
@@ -19922,12 +19938,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if let crate::task::PendingResidentSendCompletion::Beam(request) = &completion
             && let Err(failure) = task.interp.validate_selected_send(request)
         {
+            task.pending_resident_materialization = Some(
+                crate::task::PendingResidentMaterialization::Send(PendingResidentSend::Prepared {
+                    completion, ordinary, seq_trace, payload,
+                }));
             return RunningResidentSendSettlement::Fatal(failure);
         }
         if let crate::task::PendingResidentSendCompletion::RuntimeDebugger(request) = &completion
             && let Err(failure) = task.interp.runtime_debugger_send_target(request)
         {
             let failure = self.abort_selected_send_completion(task, &mut completion, failure);
+            task.pending_resident_materialization = Some(
+                crate::task::PendingResidentMaterialization::Send(PendingResidentSend::Prepared {
+                    completion, ordinary, seq_trace, payload,
+                }));
             return RunningResidentSendSettlement::Fatal(failure);
         }
         for index in 0..ordinary.len() {
@@ -19963,7 +19987,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         &mut completion,
                         Failure::Publication,
                     );
-                    return RunningResidentSendSettlement::Fatal(failure);
+                    task.pending_resident_materialization = Some(
+                crate::task::PendingResidentMaterialization::Send(PendingResidentSend::Prepared {
+                    completion, ordinary, seq_trace, payload,
+                }));
+            return RunningResidentSendSettlement::Fatal(failure);
                 }
             }
         }
@@ -20067,6 +20095,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             let failure =
                 self.abort_selected_send_completion(task, &mut completion, Failure::Publication);
+            task.pending_resident_materialization = Some(
+                crate::task::PendingResidentMaterialization::Send(PendingResidentSend::Prepared {
+                    completion, ordinary, seq_trace, payload,
+                }));
             return RunningResidentSendSettlement::Fatal(failure);
         }
 
@@ -20091,7 +20123,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             if arguments_ready {
                 if let Err(incident) = Self::commit_selected_send_prefix_before_callback(
                     &mut self.context,
-                    port_table,
+                    Some(port_table),
                     &mut ordinary,
                 ) {
                     task.interp.retain_resident_code_mutation_retirement(
@@ -20102,7 +20134,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         &mut completion,
                         Failure::Publication,
                     );
-                    return RunningResidentSendSettlement::Fatal(failure);
+                    task.pending_resident_materialization = Some(
+                crate::task::PendingResidentMaterialization::Send(PendingResidentSend::Prepared {
+                    completion, ordinary, seq_trace, payload,
+                }));
+            return RunningResidentSendSettlement::Fatal(failure);
                 }
             }
             return RunningResidentSendSettlement::Retry(PendingResidentSend::Prepared {
@@ -20603,6 +20639,31 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return fatal(Failure::Publication, incident.is_some(), incident);
             }
         }
+        if ordinary.iter().any(|entry| matches!(entry,
+            PendingResidentOrdinarySendTrace::CustomRecipe { .. }
+            | PendingResidentOrdinarySendTrace::ModuleEvent(_)
+            | PendingResidentOrdinarySendTrace::PreparedModuleEvent(_)
+            | PendingResidentOrdinarySendTrace::CallbackReady(_))) {
+            let arguments_ready = !ordinary.iter().any(|entry| matches!(entry,
+                PendingResidentOrdinarySendTrace::CustomRecipe { .. }
+                | PendingResidentOrdinarySendTrace::ModuleEvent(_)));
+            if arguments_ready {
+                if let Err(incident) = Self::commit_selected_send_prefix_before_callback(
+                    context, port_table.as_deref_mut(), &mut ordinary,
+                ) {
+                    let pending = PendingResidentSend::Prepared {
+                        completion, ordinary, seq_trace, payload,
+                    };
+                    if let Some(later) = pending.retire_with_incident() {
+                        crate::host_attachment::retire_panic_contained(later);
+                    }
+                    return fatal(Failure::Publication, true, Some(incident));
+                }
+            }
+            return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared {
+                completion, ordinary, seq_trace, payload,
+            });
+        }
         if let Err(incident) =
             Self::commit_prepared_selected_send_traces_in(context, port_table, ordinary, seq_trace)
         {
@@ -20689,7 +20750,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn commit_selected_send_prefix_before_callback(
         context: &mut ResidentCallbackContext<'_, '_>,
-        port_table: &mut dreamvm_port::PortTable,
+        port_table: Option<&mut dreamvm_port::PortTable>,
         ordinary: &mut [crate::task::PendingResidentOrdinarySendTrace],
     ) -> std::thread::Result<()> {
         use crate::task::PendingResidentOrdinarySendTrace as Trace;
@@ -20703,7 +20764,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             })
             .expect("one prepared custom route remains");
         let mut batch: Option<dreamvm_port::PreparedSelectedTracePortBatch> = None;
-        let mut authority = port_table.trace_commit_authority();
+        let mut authority = port_table.map(|table| table.trace_commit_authority());
         for entry in &mut ordinary[..stop] {
             match std::mem::replace(entry, Trace::Dropped) {
                 Trace::Ready(delivery) => {
@@ -20719,7 +20780,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     let delivered = batch
                         .as_mut()
                         .expect("port batch retained")
-                        .commit_next_in(&mut authority)
+                        .commit_next_in(authority.as_mut().expect("admitted port frames retain their table"))
                         .expect("one admitted port frame");
                     if delivered {
                         event.finish_after_port_commit()?;
@@ -20731,7 +20792,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     let delivered = batch
                         .as_mut()
                         .expect("earlier port route owns the batch")
-                        .commit_next_in(&mut authority)
+                        .commit_next_in(authority.as_mut().expect("admitted port frames retain their table"))
                         .expect("one admitted port frame");
                     if delivered {
                         event.finish_after_port_commit()?;
@@ -20753,7 +20814,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 *next = Trace::PortBatch { batch, event };
             } else {
                 assert!(
-                    batch.commit_next_in(&mut authority).is_none(),
+                    batch.commit_next_in(authority.as_mut().expect("admitted port frames retain their table")).is_none(),
                     "the completed port prefix consumes its exact admitted frames"
                 );
             }
@@ -50362,6 +50423,33 @@ impl ProcessKernel {
         )
     }
 
+    /// Advance the start edge retained by the exact precollection task purpose.
+    /// Only the trace field leaves the task, and it returns before another slot.
+    #[cfg(feature = "beam")]
+    pub(crate) fn advance_pending_gc_start_trace(
+        &mut self,
+        pid: &DreamPid,
+        port_table: &mut dreamvm_port::PortTable,
+    ) -> Option<Result<(usize, std::thread::Result<()>), ()>> {
+        let (generation, mut event) = self.with_beam_task_mut(pid, |task| {
+            let pending = task.pending_post_dispatch_gc.as_mut()?[0].as_mut()?;
+            let crate::run_loop::PendingPostDispatchGcState::BeforeCollection { trace, .. } = pending.state.as_mut()?;
+            Some((pending.generation, trace.take()?))
+        })??;
+        let outcome = self.publish_gc_trace(port_table, &mut event);
+        let restored = self.with_beam_task_mut(pid, |task| {
+            let pending = task.pending_post_dispatch_gc.as_mut().and_then(|seat| seat[0].as_mut())
+                .expect("postlease callbacks retain the precollection task purpose");
+            assert_eq!(pending.generation, generation, "the start edge returns to its exact generation");
+            let crate::run_loop::PendingPostDispatchGcState::BeforeCollection { trace, .. } = pending.state.as_mut()
+                .expect("the original collection has not run during its trace callback");
+            assert!(trace.is_none());
+            *trace = Some(event);
+        });
+        assert!(restored.is_some(), "a postlease start callback cannot withdraw its owning task");
+        Some(outcome)
+    }
+
     /// Advance the existing frozen profile cohort after source lease restoration.
     #[cfg(feature = "beam")]
     fn advance_rootless_trace_postlease(
@@ -50372,21 +50460,26 @@ impl ProcessKernel {
         use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
         // Every builtin route is already admitted. Prepare every module's
         // arguments before the first route, preserving the original route order.
+        let mut terminal_failure = None;
         for event in &mut prepared.events {
             if let PreparedSelectedRelationshipTraceEvent::Module(event) = event {
-                match event.prepare(64).map_err(|_| ())? {
-                    Progress::Pending { work } => {
+                match event.prepare(64) {
+                    Err(failure) => {
+                        terminal_failure = Some(failure);
+                        break;
+                    }
+                    Ok(Progress::Pending { work }) => {
                         prepared.work_charged = prepared.work_charged.saturating_add(work);
                         return Err(());
                     }
-                    Progress::Complete { work } => {
+                    Ok(Progress::Complete { work }) => {
                         prepared.work_charged = prepared.work_charged.saturating_add(work);
                     }
                 }
             }
         }
         let mut first = None;
-        while prepared.cursor < prepared.events.len() {
+        while terminal_failure.is_none() && prepared.cursor < prepared.events.len() {
             let index = prepared.cursor;
             if let PreparedSelectedRelationshipTraceEvent::Module(event) =
                 &mut prepared.events[index]
@@ -50405,10 +50498,8 @@ impl ProcessKernel {
                         prepared.work_charged = prepared.work_charged.saturating_add(work);
                     }
                     Ok(Err(failure)) => {
-                        // Closed and foreign-VM qualification are terminal for
-                        // this admitted route, not storage retries. Retire its
-                        // exact source below before advancing the FIFO cursor.
-                        tracing::error!(?failure, "selected profile tracer callback rejected");
+                        terminal_failure = Some(failure);
+                        break;
                     }
                     Err(incident) => retain_first_panic(Err(incident), &mut first),
                 }
@@ -50441,6 +50532,21 @@ impl ProcessKernel {
                 }
             };
             retain_first_panic(settled, &mut first);
+        }
+        if let Some(failure) = terminal_failure {
+            retain_first_panic(Err(Box::new(failure)), &mut first);
+            // A typed terminal rejection settles this cohort without publishing
+            // later routes. Sources and admitted seats retire outside guards.
+            for event in prepared.events.drain(..) {
+                let retired = match event {
+                    PreparedSelectedRelationshipTraceEvent::Module(event) => event.retire(),
+                    other => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(other))),
+                };
+                retain_first_panic(retired, &mut first);
+            }
+            prepared.cursor = 0;
+            let ports = prepared.ports.take();
+            retain_first_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(ports))), &mut first);
         }
         Ok((
             std::mem::take(&mut prepared.work_charged),
@@ -53820,6 +53926,8 @@ impl ProcessKernel {
             complete,
             work,
         } = disposition;
+        let metrics = self.vm_registries.as_ref()
+            .map(|vm| Arc::clone(&vm.runtime_metrics));
         self.residents
             .claim_current_thread()
             .expect("selected send remains on its owner thread");
@@ -53832,13 +53940,18 @@ impl ProcessKernel {
         };
         let mut event = Some(event);
         let _ = lease.with_active_beam(|scope| {
-            let (task, _heap, _roots, _resident) = scope.into_parts();
+            let (task, _heap, _roots, mut resident) = scope.into_parts();
             if let Some(crate::task::PendingResidentMaterialization::Send(pending)) =
                 task.pending_resident_materialization.as_mut()
             {
                 use crate::task::PendingResidentOrdinarySendTrace as Trace;
                 task.interp
                     .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX));
+                let spent = u64::try_from(work).unwrap_or(u64::MAX);
+                let process = resident.process_mut();
+                process.reductions = process.reductions.saturating_add(spent);
+                if let Some(metrics) = &metrics { metrics.add_reductions(spent); }
+
                 let state = if callback && complete {
                     Trace::Dropped
                 } else if callback {
@@ -53917,6 +54030,10 @@ impl ProcessKernel {
             Option<crate::selected_tracer_event::SelectedTracerEvent>,
         ),
     > {
+        let metrics = self
+            .vm_registries
+            .as_ref()
+            .map(|vm| Arc::clone(&vm.runtime_metrics));
         let mut event = Some(event);
         if let Err(error) = self.residents.claim_current_thread() {
             return Err((error, event));
@@ -53927,9 +54044,27 @@ impl ProcessKernel {
             Err(error) => return Err((error, event)),
         };
         let _ = lease.with_active_beam(|scope| {
-            let (task, _heap, _roots, _resident) = scope.into_parts();
+            let (task, _heap, _roots, mut resident) = scope.into_parts();
+            if !matches!(
+                task.pending_resident_materialization,
+                Some(
+                    crate::task::PendingResidentMaterialization::CallTrace(_)
+                        | crate::task::PendingResidentMaterialization::ExceptionFrom(_)
+                )
+            ) {
+                return;
+            }
+            // Slot accounting has already closed before this callback loan.
+            // Account physical callback work independently of the saturated
+            // slot counter, which the next slot resets.
             task.interp
                 .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX));
+            let spent = u64::try_from(work).unwrap_or(u64::MAX);
+            let process = resident.process_mut();
+            process.reductions = process.reductions.saturating_add(spent);
+            if let Some(metrics) = &metrics {
+                metrics.add_reductions(spent);
+            }
             match task.pending_resident_materialization.as_mut() {
                 Some(crate::task::PendingResidentMaterialization::CallTrace(pending)) => {
                     if complete {
@@ -61478,7 +61613,7 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn drive_rust_host_selected_send(
         &mut self,
-        port_table: Option<&mut dreamvm_port::PortTable>,
+        mut port_table: Option<&mut dreamvm_port::PortTable>,
         expected_pid: &DreamPid,
         expected_directory: dreamvm_process::DirectoryGeneration,
         expected_key: HostAttachmentKey,
@@ -61656,7 +61791,7 @@ impl ProcessKernel {
                     };
                     ActiveBeamKernelResidentScope::<'_>::settle_rust_host_selected_send_in(
                         &mut context,
-                        port_table,
+                        port_table.as_deref_mut(),
                         self.vm_registries.as_deref(),
                         &pid,
                         pending,
@@ -61666,7 +61801,14 @@ impl ProcessKernel {
                     RustHostResidentSendSettlement::Installed => {
                         return RustHostSelectedSendDrive::Installed;
                     }
-                    RustHostResidentSendSettlement::Retry(pending) => {
+                    RustHostResidentSendSettlement::Retry(mut pending) => {
+                        if let Err(incident) = self.advance_rust_host_send_trace_event(&mut pending) {
+                            return Self::fatal_rust_host_selected_send(
+                                PendingSelectedRustHostSend::from_state_for(purpose,
+                                    PendingSelectedRustHostSendState::Prepared(pending)),
+                                Failure::Publication, incident.is_some(), incident,
+                            );
+                        }
                         return self.restore_rust_host_selected_send(
                             pid,
                             directory,
@@ -61697,6 +61839,50 @@ impl ProcessKernel {
             key,
             PendingSelectedRustHostSend::from_state_for(purpose, next),
         )
+    }
+
+    /// The host FIFO holder is withdrawn here, with no resident or registry loan.
+    #[cfg(feature = "beam")]
+    fn advance_rust_host_send_trace_event(
+        &mut self,
+        pending: &mut crate::task::PendingResidentSend,
+    ) -> Result<(), Option<crate::host_attachment::HostPanic>> {
+        use crate::task::PendingResidentOrdinarySendTrace as Trace;
+        use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
+        let crate::task::PendingResidentSend::Prepared { ordinary, .. } = pending else {
+            return Ok(());
+        };
+        let Some(index) = ordinary.iter().position(|entry| matches!(entry,
+            Trace::CustomRecipe { .. } | Trace::ModuleEvent(_) | Trace::CallbackReady(_))) else {
+            return Ok(());
+        };
+        let callback = matches!(ordinary[index], Trace::CallbackReady(_));
+        let Some((context, scheduler_id)) = self.selected_tracer_runtime() else {
+            return Err(None);
+        };
+        let mut event = pending.take_custom_trace_event_at(index, scheduler_id)
+            .expect("the exact host custom route is qualified before extraction");
+        let outcome = if callback {
+            let mut environment = crate::SchedulerResourceCallbackEnv::new(self);
+            event.advance(&context, &mut environment, 256)
+        } else { Ok(event.prepare(256)) };
+        let complete = matches!(outcome, Ok(Ok(Progress::Complete { .. })));
+        let failed = !matches!(outcome, Ok(Ok(_)));
+        if failed || (callback && complete) {
+            pending.restore_custom_trace_event(index, Trace::Dropped);
+            let mut incident = match outcome { Err(incident) => Some(incident), _ => None };
+            if let Err(later) = event.retire() {
+                if incident.is_none() { incident = Some(later); }
+                else { crate::host_attachment::retire_panic_contained(later); }
+            }
+            if failed || incident.is_some() { Err(incident) } else { Ok(()) }
+        } else {
+            let event = if callback { Trace::CallbackReady(event) }
+                else if complete { Trace::PreparedModuleEvent(event) }
+                else { Trace::ModuleEvent(event) };
+            pending.restore_custom_trace_event(index, event);
+            Ok(())
+        }
     }
 
     #[cfg(feature = "beam")]

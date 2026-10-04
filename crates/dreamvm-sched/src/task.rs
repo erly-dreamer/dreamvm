@@ -1668,9 +1668,33 @@ impl PendingResidentSend {
         }
     }
 
-    /// Retire every retained source under one destructor-unwind boundary.
+    /// Retire custom callback cohorts explicitly after the owner lease ends.
     pub(crate) fn retire_with_incident(self) -> Option<crate::host_attachment::HostPanic> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self))).err()
+        let mut first = None;
+        let mut retain = |result: std::thread::Result<()>| {
+            if let Err(incident) = result {
+                if first.is_none() { first = Some(incident); }
+                else { crate::host_attachment::retire_panic_contained(incident); }
+            }
+        };
+        match self {
+            Self::Prepared { completion, ordinary, seq_trace, payload } => {
+                for event in ordinary {
+                    let result = match event {
+                        PendingResidentOrdinarySendTrace::ModuleEvent(event)
+                        | PendingResidentOrdinarySendTrace::PreparedModuleEvent(event)
+                        | PendingResidentOrdinarySendTrace::CallbackReady(event) => event.retire(),
+                        other => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(other))),
+                    };
+                    retain(result);
+                }
+                retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop((completion, seq_trace, payload));
+                })));
+            }
+            other => retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(other)))),
+        }
+        first
     }
 }
 
