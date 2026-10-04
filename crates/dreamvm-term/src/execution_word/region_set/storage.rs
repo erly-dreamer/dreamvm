@@ -36598,6 +36598,9 @@ impl RegionSetOwner {
         // Requalify both roots on the next invocation, including after movement.
         let mut canonical_roots = None;
         let mut open_source = None;
+        // Wire identity is one semantic snapshot beside this immutable reader.
+        // Neither snapshot is retained across a root-admission return or yield.
+        let mut wire_identity = None;
         loop {
             if let Some(role) = workspace.pending_resident_role {
                 match workspace.canonicalize_resident_role_with_open_source(
@@ -36912,6 +36915,7 @@ impl RegionSetOwner {
                         &workspace.hybrid_schedules,
                         &workspace.hybrid_schedule_indices,
                         open_source.as_ref(),
+                        &mut wire_identity,
                     )
                     .map_err(map_lexical_semantic_rejection)?;
                     self.map_update_semantic_operand_source(
@@ -36922,6 +36926,7 @@ impl RegionSetOwner {
                         &workspace.hybrid_schedules,
                         &workspace.hybrid_schedule_indices,
                         open_source.as_ref(),
+                        &mut wire_identity,
                     )
                     .map_err(map_lexical_semantic_rejection)?;
                     let observed = self
@@ -37159,6 +37164,7 @@ impl RegionSetOwner {
                         &workspace.hybrid_schedules,
                         &workspace.hybrid_schedule_indices,
                         open_source.as_ref(),
+                        &mut wire_identity,
                     )?,
                     self.map_update_semantic_operand_source(
                         roots,
@@ -37168,6 +37174,7 @@ impl RegionSetOwner {
                         &workspace.hybrid_schedules,
                         &workspace.hybrid_schedule_indices,
                         open_source.as_ref(),
+                        &mut wire_identity,
                     )?,
                 ))
             })();
@@ -37771,6 +37778,7 @@ impl RegionSetOwner {
                 &workspace.hybrid_schedules,
                 &workspace.hybrid_schedule_indices,
                 None,
+                &mut None,
             )
             .and_then(|source| {
                 source.prepare_get_map_elements_value_selection(
@@ -44480,6 +44488,7 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
     fn from_open_source(
         owner: &'source RegionSetOwner,
         source: &'source LiveB5Source<'source>,
+        wire_identity: &(erly_symbols::Atom, u32),
         roots: PreparedMapUpdateResidentRootSet<'source>,
         root_role: usize,
         identities: &'source HashMap<LiveSemanticObject, usize>,
@@ -44490,7 +44499,13 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
             .word(root_role)
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
         Ok(Self {
-            source: LiveRegionSemanticSource::from_open_source(owner, source, word)?,
+            source: LiveRegionSemanticSource {
+                owner,
+                source: LiveRegionSemanticStorage::Borrowed(source),
+                root: word,
+                local_node: wire_identity.0.clone(),
+                local_creation: wire_identity.1,
+            },
             roots,
             root_role,
             identities,
@@ -46348,21 +46363,33 @@ impl RegionSetOwner {
         hybrid_schedules: &'source [PreparedMapUpdateHybridSchedule],
         hybrid_schedule_indices: &'source HashMap<usize, usize>,
         open_source: Option<&'source LiveB5Source<'source>>,
+        wire_identity: &mut Option<(erly_symbols::Atom, u32)>,
     ) -> Result<PreparedLexicalSemanticSource<'source>, PersistentMapRejection> {
         match operand {
             PreparedLexicalSemanticOperandRef::Resident(_) => {
                 let role =
                     canonical_role.ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                 match open_source {
-                    Some(source) => RootedLiveRegionSemanticSource::from_open_source(
-                        self,
-                        source,
-                        roots,
-                        role,
-                        identities,
-                        hybrid_schedules,
-                        hybrid_schedule_indices,
-                    ),
+                    Some(source) => {
+                        if wire_identity.is_none() {
+                            *wire_identity =
+                                Some(source.marker().current_vm_wire_identity().map_err(|_| {
+                                    PersistentMapRejection::InvalidFragmentProjection
+                                })?);
+                        }
+                        RootedLiveRegionSemanticSource::from_open_source(
+                            self,
+                            source,
+                            wire_identity
+                                .as_ref()
+                                .expect("the lexical wire identity is initialized"),
+                            roots,
+                            role,
+                            identities,
+                            hybrid_schedules,
+                            hybrid_schedule_indices,
+                        )
+                    }
                     None => RootedLiveRegionSemanticSource::new(
                         self,
                         roots,

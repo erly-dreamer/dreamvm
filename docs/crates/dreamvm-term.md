@@ -583,8 +583,10 @@ live domain marker, direct coordinate and selected header. Unrelated callers
 use the same qualification core with a fresh local reader; no reader survives
 an admission, capacity refusal or yield.
 
-A rooted semantic pair invocation lazily borrows one opened reader across its
-bounded steps. Each step borrows the current role identities and schedules;
+A rooted semantic pair invocation lazily borrows one opened reader and one
+VM wire-identity snapshot across its bounded steps. The snapshot belongs only
+to that invocation and is re-read after any return. Each step borrows the
+current role identities and schedules;
 every return drops the reader before root admission or owner movement. The
 workspace retains rooted operation state and never retains a reader.
 
