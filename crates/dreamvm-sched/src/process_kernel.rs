@@ -14061,6 +14061,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        environment: &crate::Environment,
         request: dreamvm_interp::SelectedTracePatternSourceRequest,
     ) -> RunningResidentMaterialization<
         dreamvm_interp::SelectedTracePatternSourceRequest,
@@ -14072,6 +14073,68 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         use dreamvm_interp::SelectedTracePatternSourceFailure as Failure;
 
+        let module = match task.interp.selected_trace_pattern_pending_module(&request) {
+            Ok(module) => module,
+            Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+        };
+        if let Some(module) = module {
+            use crate::selected_tracer_callback::SelectedTracerAdmissionProgress as Progress;
+            let admission = task
+                .interp
+                .selected_trace_pattern_admission(&request)
+                .expect("module option retains exact parser");
+            if admission.is_none() {
+                let progress =
+                    match crate::selected_tracer_callback::admit_selected_trace_transaction(
+                        &environment.code_server,
+                        &environment.bifs.bif_table,
+                        &environment.bifs.process_bif_table,
+                        self.services.identity_domain(),
+                    ) {
+                        Ok(progress) => progress,
+                        Err(incident) => {
+                            task.interp.retain_resident_code_mutation_retirement(
+                                dreamvm_interp::ResidentCodeMutationRetirement::Incident(incident),
+                            );
+                            return RunningResidentMaterialization::Fatal(Failure::StaleRequest);
+                        }
+                    };
+                match progress {
+                    Progress::Busy(retry) => {
+                        task.interp
+                            .park_selected_trace_pattern_permission(&request, module, retry);
+                        // Same-IP redispatch enters the existing permission wait,
+                        // retaining all flags and State in the sole parser holder.
+                        return RunningResidentMaterialization::Installed;
+                    }
+                    Progress::Rejected => {
+                        return RunningResidentMaterialization::Fatal(Failure::StaleRequest);
+                    }
+                    Progress::Admitted(admission) => {
+                        task.interp
+                            .install_selected_trace_pattern_admission(&request, admission);
+                    }
+                }
+            }
+            let admission = task
+                .interp
+                .selected_trace_pattern_admission(&request)
+                .expect("qualified parser")
+                .expect("admitted code permission");
+            match admission.qualify_old_module(&module) {
+                Ok(Some(qualified)) => {
+                    task.interp
+                        .install_selected_trace_pattern_admission(&request, qualified);
+                    task.interp
+                        .finish_selected_trace_pattern_module(&request, true);
+                }
+                Ok(None) => task
+                    .interp
+                    .finish_selected_trace_pattern_module(&request, false),
+                Err(_) => return RunningResidentMaterialization::Fatal(Failure::StaleRequest),
+            }
+            return RunningResidentMaterialization::Installed;
+        }
         let Some(vm) = self.vm_registries else {
             return RunningResidentMaterialization::Fatal(Failure::StaleRequest);
         };
@@ -14481,7 +14544,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let alive = if !current {
                     false
                 } else if let (Some(pid), None) = &endpoint {
-                    if pid.local_parts(self.context.state.identity_domain()).is_none() {
+                    if pid
+                        .local_parts(self.context.state.identity_domain())
+                        .is_none()
+                    {
                         false
                     } else {
                         match self.context.state.prepare_resident_delivery_route(pid) {

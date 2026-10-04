@@ -1345,9 +1345,12 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::TracePatternSource(request) => {
-            match active_kernel
-                .install_running_selected_trace_pattern_source(task, heap_scope, request)
-            {
+            match active_kernel.install_running_selected_trace_pattern_source(
+                task,
+                heap_scope,
+                slot.env.as_ref(),
+                request,
+            ) {
                 RunningResidentMaterialization::Installed => {
                     PendingResidentMaterializationAttempt::Installed
                 }
@@ -6544,6 +6547,7 @@ impl Scheduler {
                         match active_kernel.install_running_selected_trace_pattern_source(
                             task,
                             &mut heap_scope,
+                            slot.env.as_ref(),
                             request,
                         ) {
                             RunningResidentMaterialization::Installed => continue,

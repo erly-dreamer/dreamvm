@@ -5510,6 +5510,9 @@ struct SelectedTracePatternPlan {
     source_index: usize,
     source_kind: SelectedTracePatternSourceKind,
     meta_state: Option<(Atom, ExecutionWord)>,
+    meta_admission: Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>,
+    meta_module_pending: Option<Atom>,
+    meta_rejected: bool,
     meta_tracer: Option<dreamvm_trace::registry::MetaTracer>,
     options: dreamvm_bif_erlang::trace::SelectedTraceCallPatternOptions,
     functions: Vec<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
@@ -12866,6 +12869,7 @@ enum ModuleActivationRetryOperation {
     },
     FailedOnLoadPurge,
     LoadNif,
+    TracePattern,
 }
 
 /// Exact code-mutation instruction retained while another module activation
@@ -16576,6 +16580,103 @@ fn decode_selected_trace_pattern_subject(
     })
 }
 
+fn decode_selected_trace_pattern_meta_flag(
+    context: &dreamvm_process::ProcessTermContext<'_>,
+    word: ExecutionWord,
+    options: &mut dreamvm_bif_erlang::trace::SelectedTraceCallPatternOptions,
+    plan: &mut SelectedTracePatternPlan,
+    caller: &Pid,
+    domain: &dreamvm_term::VmIdentityDomain,
+) -> Result<bool, ()> {
+    use dreamvm_trace::registry::{MetaTracer, SelectedSessionTracer};
+    let (is_meta, arity) = with_selected_resident_term(context, word, |value| {
+        Ok((
+            value.atom_name_is("meta").map_err(|_| ())?,
+            value.tuple_arity().map_err(|_| ())?,
+        ))
+    })?;
+    if !is_meta && arity.is_none() {
+        return Ok(false);
+    }
+    if options.global {
+        return Err(());
+    }
+    let session_tracer = plan.session_handle.as_ref().map(|handle| handle.tracer());
+    if is_meta {
+        if plan.meta_tracer.is_none() && plan.meta_state.is_none() {
+            plan.meta_tracer = Some(match session_tracer {
+                None | Some(SelectedSessionTracer::Undefined) => {
+                    MetaTracer::Process(caller.clone())
+                }
+                Some(SelectedSessionTracer::Pid(pid)) => MetaTracer::Process(pid.clone()),
+                Some(SelectedSessionTracer::Port(port)) => MetaTracer::Port(port.clone()),
+                Some(SelectedSessionTracer::Module { module, state }) => {
+                    plan.meta_module_pending =
+                        (module.as_str() != "erl_tracer").then(|| module.clone());
+                    MetaTracer::Module {
+                        module: module.clone(),
+                        state: state.clone(),
+                    }
+                }
+            });
+        }
+    } else {
+        if !matches!(
+            session_tracer,
+            None | Some(SelectedSessionTracer::Undefined)
+        ) {
+            return Err(());
+        }
+        let arity = arity.ok_or(())?;
+        if !matches!(arity, 2 | 3) {
+            return Err(());
+        }
+        let mut tag = word;
+        let mut target = word;
+        context
+            .project_tuple_element_into(word, 0, &mut tag)
+            .map_err(|_| ())?;
+        context
+            .project_tuple_element_into(word, 1, &mut target)
+            .map_err(|_| ())?;
+        if !with_selected_resident_term(context, tag, |tag| {
+            tag.atom_name_is("meta").map_err(|_| ())
+        })? {
+            return Err(());
+        }
+        if arity == 2 {
+            let tracer = with_selected_resident_term(context, target, |target| {
+                if let Some(pid) = target.with_pid(Clone::clone).map_err(|_| ())?
+                    && pid.local_parts(domain).is_some()
+                {
+                    return Ok(MetaTracer::Process(pid));
+                }
+                if let Some(port) = target.as_port().map_err(|_| ())?
+                    && port.local_parts(domain).is_some()
+                {
+                    return Ok(MetaTracer::Port(port));
+                }
+                Err(())
+            })?;
+            plan.meta_state = None;
+            plan.meta_tracer = Some(tracer);
+        } else {
+            let module = with_selected_resident_term(context, target, |target| {
+                target.as_atom().map_err(|_| ())?.ok_or(())
+            })?;
+            let mut state = word;
+            context
+                .project_tuple_element_into(word, 2, &mut state)
+                .map_err(|_| ())?;
+            plan.meta_module_pending = (module.as_str() != "erl_tracer").then(|| module.clone());
+            plan.meta_state = Some((module, state));
+            plan.meta_tracer = None;
+        }
+    }
+    options.meta = true;
+    Ok(true)
+}
+
 fn decode_selected_trace_pattern_flag(
     context: &dreamvm_process::ProcessTermContext<'_>,
     word: ExecutionWord,
@@ -16591,6 +16692,7 @@ fn decode_selected_trace_pattern_flag(
             options.call_time = Some(dreamvm_bif_erlang::trace::SelectedCallCountOperation::Enable);
         } else if value.atom_name_is("global").unwrap_or(false)
             && !options.local
+            && !options.meta
             && options.call_count.is_none()
             && options.call_time.is_none()
         {
@@ -34241,6 +34343,99 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         ))
     }
 
+    /// Observe the exact parser-local module awaiting canonical qualification.
+    #[doc(hidden)]
+    pub fn selected_trace_pattern_pending_module(
+        &self,
+        request: &SelectedTracePatternSourceRequest,
+    ) -> Result<Option<Atom>, SelectedTracePatternSourceFailure> {
+        self.validate_selected_trace_pattern_source_request(request)?;
+        Ok(self
+            .selected_trace_pattern_compile
+            .as_ref()
+            .expect("qualified trace plan")
+            .plan
+            .meta_module_pending
+            .clone())
+    }
+
+    /// Borrow the one code-permission cohort retained by this parser.
+    #[doc(hidden)]
+    pub fn selected_trace_pattern_admission(
+        &self,
+        request: &SelectedTracePatternSourceRequest,
+    ) -> Result<
+        Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>,
+        SelectedTracePatternSourceFailure,
+    > {
+        self.validate_selected_trace_pattern_source_request(request)?;
+        Ok(self
+            .selected_trace_pattern_compile
+            .as_ref()
+            .expect("qualified trace plan")
+            .plan
+            .meta_admission
+            .clone())
+    }
+
+    /// Install or replace one qualified cohort, retiring the previous pin postlease.
+    #[doc(hidden)]
+    pub fn install_selected_trace_pattern_admission(
+        &mut self,
+        request: &SelectedTracePatternSourceRequest,
+        admission: Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>,
+    ) {
+        self.validate_selected_trace_pattern_source_request(request)
+            .expect("admission retains its exact parser");
+        let old = self
+            .selected_trace_pattern_compile
+            .as_mut()
+            .expect("qualified trace plan")
+            .plan
+            .meta_admission
+            .replace(admission);
+        if let Some(old) = old {
+            self.retain_resident_code_mutation_retirement(
+                ResidentCodeMutationRetirement::TraceAdmission(old),
+            );
+        }
+    }
+
+    /// Settle option qualification before the parser advances to another flag.
+    #[doc(hidden)]
+    pub fn finish_selected_trace_pattern_module(
+        &mut self,
+        request: &SelectedTracePatternSourceRequest,
+        accepted: bool,
+    ) {
+        self.validate_selected_trace_pattern_source_request(request)
+            .expect("module qualification retains parser");
+        let plan = &mut self
+            .selected_trace_pattern_compile
+            .as_mut()
+            .expect("qualified trace plan")
+            .plan;
+        assert!(plan.meta_module_pending.take().is_some());
+        plan.meta_rejected = !accepted;
+    }
+
+    /// Park on the exact code gate without turning its wake into a BEAM answer.
+    #[doc(hidden)]
+    pub fn park_selected_trace_pattern_permission(
+        &mut self,
+        request: &SelectedTracePatternSourceRequest,
+        module: Atom,
+        retry: dreamvm_code_server::CodePermissionRetry,
+    ) {
+        self.validate_selected_trace_pattern_source_request(request)
+            .expect("permission wait retains parser");
+        self.park_code_permission_retry(
+            retry,
+            ModuleActivationRetryOperation::TracePattern,
+            module,
+        );
+    }
+
     /// Start one trace-pattern source detach under the exact process owner.
     #[doc(hidden)]
     pub fn start_selected_trace_pattern_detach(
@@ -34406,6 +34601,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     fn withdraw_selected_trace_pattern_meta(&mut self) {
+        if let Some(admission) = self
+            .selected_trace_pattern_compile
+            .as_mut()
+            .and_then(|holder| holder.plan.meta_admission.take())
+        {
+            self.retain_resident_code_mutation_retirement(
+                ResidentCodeMutationRetirement::TraceAdmission(admission),
+            );
+        }
         if let Some(tracer) = self
             .selected_trace_pattern_compile
             .as_mut()
@@ -58104,6 +58308,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             destination_arity,
         };
 
+        if let Some(pending) = self.process.pending_module_activation_retry.as_ref()
+            && pending.operation == ModuleActivationRetryOperation::TracePattern
+        {
+            if pending.retry.is_some() {
+                return Err(InterpError::ModuleActivationPending {
+                    resume_ip: self.process.ip,
+                });
+            }
+            let module = pending.module.clone();
+            self.process.consume_module_activation_replay(
+                ModuleActivationRetryOperation::TracePattern,
+                &module,
+            );
+        }
         let mut completed_flags = None;
         if self
             .process
@@ -58118,6 +58336,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .as_deref()
                 .and_then(|ctx| ctx.term_context)
                 .ok_or(SelectedTracePatternSourceFailure::StaleRequest)?;
+            let domain = self
+                .proc_ctx
+                .as_deref()
+                .expect("trace flag context")
+                .services
+                .identity_domain();
             let holder = self
                 .process
                 .selected_trace_pattern_compile
@@ -58125,6 +58349,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .expect("retained trace flags");
             if holder.resume_ip != self.process.ip || holder.plan.dispatch != dispatch {
                 return Err(SelectedTracePatternSourceFailure::StaleRequest.into());
+            }
+            if holder.plan.meta_rejected {
+                self.process.clear_selected_trace_pattern_compile();
+                return Err(self.selected_trace_pattern_badarg(module, arity));
+            }
+            if holder.plan.meta_module_pending.is_some() {
+                return Err(InterpError::SelectedTracePatternSourceRequested {
+                    request: SelectedTracePatternSourceRequest {
+                        generation: holder.generation,
+                        resume_ip: holder.resume_ip,
+                        _thread_bound: core::marker::PhantomData,
+                    },
+                });
             }
             let SelectedTracePatternCompileState::Flags {
                 cursor,
@@ -58160,9 +58397,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                     dreamvm_term::RegionSetResidentListCell::Cons => {}
                 }
-                if decode_selected_trace_pattern_flag(terms, head, options).is_err() {
-                    invalid = true;
-                    break;
+                match decode_selected_trace_pattern_meta_flag(
+                    terms,
+                    head,
+                    options,
+                    &mut holder.plan,
+                    &self.process.pid,
+                    domain,
+                ) {
+                    Ok(true) => {
+                        if holder.plan.meta_module_pending.is_some() {
+                            return Err(InterpError::SelectedTracePatternSourceRequested {
+                                request: SelectedTracePatternSourceRequest {
+                                    generation: holder.generation,
+                                    resume_ip: holder.resume_ip,
+                                    _thread_bound: core::marker::PhantomData,
+                                },
+                            });
+                        }
+                    }
+                    Ok(false)
+                        if decode_selected_trace_pattern_flag(terms, head, options).is_ok() => {}
+                    _ => {
+                        invalid = true;
+                        break;
+                    }
                 }
             }
             if invalid {
@@ -58177,10 +58436,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 });
             }
             completed_flags = Some(*options);
-            self.process.clear_selected_trace_pattern_compile();
         }
 
-        if self.process.selected_trace_pattern_compile.is_none() {
+        if self.process.selected_trace_pattern_compile.is_none() || completed_flags.is_some() {
             let Some(ctx) = self.proc_ctx.as_deref() else {
                 return Err(self.selected_trace_pattern_badarg(module, arity));
             };
@@ -58230,6 +58488,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             source_index: offset + 1,
                             source_kind: SelectedTracePatternSourceKind::Compile,
                             meta_state: None,
+                            meta_admission: None,
+                            meta_module_pending: None,
+                            meta_rejected: false,
                             meta_tracer: None,
                             options: Default::default(),
                             functions: Vec::new(),
@@ -58254,6 +58515,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
             if matches!(&subject, SelectedTracePatternSubject::Message(_))
                 && (options.global
+                    || options.meta
                     || options.local
                     || options.call_count.is_some()
                     || options.call_time.is_some())
@@ -58299,13 +58561,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // The source handoff refunds speculative instruction work.
             let functions = Vec::new();
             let match_count = 0;
+            let (meta_state, meta_tracer, meta_admission) = self
+                .process
+                .selected_trace_pattern_compile
+                .take()
+                .map_or((None, None, None), |mut holder| {
+                    (
+                        holder.plan.meta_state.take(),
+                        holder.plan.meta_tracer.take(),
+                        holder.plan.meta_admission.take(),
+                    )
+                });
             let plan = SelectedTracePatternPlan {
                 session_handle,
                 subject,
                 source_index: offset + 1,
                 source_kind: source,
-                meta_state: None,
-                meta_tracer: None,
+                meta_state,
+                meta_admission,
+                meta_module_pending: None,
+                meta_rejected: false,
+                meta_tracer,
                 options,
                 functions,
                 preparation: Default::default(),
@@ -58314,6 +58590,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 match_count,
                 dispatch,
             };
+            if plan.meta_state.is_some() {
+                let handoff = self.process.request_selected_trace_pattern_source(plan);
+                if flags_call_cost_paid {
+                    self.process
+                        .selected_trace_pattern_compile
+                        .as_mut()
+                        .expect("State source holder")
+                        .call_cost_paid = true;
+                }
+                return handoff.map(|()| DispatchStep::Continue);
+            }
             match source {
                 SelectedTracePatternSourceKind::Compile => {
                     let handoff = self.process.request_selected_trace_pattern_source(plan);
@@ -58471,6 +58758,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     && (holder.plan.options.call_count.is_some()
                         || holder.plan.options.call_time.is_some())
                     && !holder.plan.options.local
+                    && !holder.plan.options.meta
             })
         {
             self.process.clear_selected_trace_pattern_compile();
@@ -58516,6 +58804,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             call.function.as_ref(),
                             call.arity,
                             plan.options.local
+                                || plan.options.meta
                                 || plan.options.call_count.is_some()
                                 || plan.options.call_time.is_some(),
                             &mut |work| {
@@ -58599,6 +58888,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             SelectedTracePatternCompileState::Publication(publication) => publication,
             _ => {
+                if let Some(admission) = holder.plan.meta_admission.take() {
+                    self.process.retain_resident_code_mutation_retirement(
+                        ResidentCodeMutationRetirement::TraceAdmission(admission),
+                    );
+                }
                 if let Some(tracer) = holder.plan.meta_tracer.take() {
                     self.process.retain_resident_code_mutation_retirement(
                         ResidentCodeMutationRetirement::MetaTracer(tracer),
@@ -58612,6 +58906,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX))
         }) {
             Ok((_, retirement)) => {
+                if let Some(admission) = holder.plan.meta_admission.take() {
+                    self.process.retain_resident_code_mutation_retirement(
+                        ResidentCodeMutationRetirement::TraceAdmission(admission),
+                    );
+                }
                 assert!(
                     self.process.pending_on_load_trace_retirement.is_none(),
                     "slot retires the prior on-load source before another update"
@@ -58638,6 +58937,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             Err(conflict) => {
                 if conflict.missing_session {
+                    if let Some(admission) = holder.plan.meta_admission.take() {
+                        self.process.retain_resident_code_mutation_retirement(
+                            ResidentCodeMutationRetirement::TraceAdmission(admission),
+                        );
+                    }
                     if let Some(tracer) = holder.plan.meta_tracer.take() {
                         self.process.retain_resident_code_mutation_retirement(
                             ResidentCodeMutationRetirement::MetaTracer(tracer),
@@ -58651,6 +58955,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     ) => {
                         let Some(program) = program.downcast_arc::<SelectedTraceMatchProgram>()
                         else {
+                            if let Some(admission) = holder.plan.meta_admission.take() {
+                                self.process.retain_resident_code_mutation_retirement(
+                                    ResidentCodeMutationRetirement::TraceAdmission(admission),
+                                );
+                            }
                             if let Some(tracer) = holder.plan.meta_tracer.take() {
                                 self.process.retain_resident_code_mutation_retirement(
                                     ResidentCodeMutationRetirement::MetaTracer(tracer),
