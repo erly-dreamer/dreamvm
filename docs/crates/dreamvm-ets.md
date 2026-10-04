@@ -35,6 +35,15 @@ removes only the helper-owned synthetic table when OTP's logger starts.
 
 ## Selected operations
 
+`match_spec_compile/1` detaches its qualified source through the complete-root
+ETS transaction and uses the table-dialect compiler without resolving a table.
+The completed program is retained in the canonical magic-reference payload;
+result import builds the reference before the source holder retires.
+`is_compiled_ms/1` checks the local reference and concrete program payload in
+the original VM domain. Ordinary references and other magic payloads return
+`false`. The payload owns its immutable syntax source directly and publishes
+no directory entry or serialized recovery association.
+
 `select/2` shares the table match-specification compiler and bounded semantic
 evaluator with `internal_select_delete/2`. It uses the same frozen read-access
 cursor as object matching. Each successful clause retains its final body value,

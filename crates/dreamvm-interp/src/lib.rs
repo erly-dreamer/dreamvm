@@ -3746,6 +3746,8 @@ pub enum ResidentEtsOperation {
     Match,
     Select,
     SelectDelete,
+    CompileMatchSpec,
+    IsCompiledMatchSpec,
     RawFirst,
     RawLast,
     RawNext,
@@ -3873,11 +3875,12 @@ enum ResidentEtsStage {
         cursor: ResidentEtsFoldCursor,
     },
     MatchPatternDetach {
-        table: Arc<ResidentEtsTable>,
+        table: Option<Arc<ResidentEtsTable>>,
     },
     MatchPatternCompile {
-        table: Arc<ResidentEtsTable>,
+        table: Option<Arc<ResidentEtsTable>>,
     },
+    CompiledMatchSpecResult,
     SelectDeleteDrive,
     SelectDeleteCount,
 
@@ -4208,6 +4211,8 @@ pub enum ResidentEtsAction {
     DetachMatchPattern,
     /// Validate one bounded slice of the standalone ETS pattern.
     AdvanceMatchPatternCompile,
+    /// Prepare a completed table program as its canonical magic reference.
+    BuildCompiledMatchSpec,
     /// Advance exact matched-object survivor preparation and publication.
     AdvanceSelectDelete,
     /// Compare one bounded slice of a frozen object with the compiled pattern.
@@ -19152,17 +19157,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             registry,
             ets_super_user_target: None,
             lookup_element_index: None,
-            key_root: matches!(
-                operation,
-                ResidentEtsOperation::MatchObject
-                    | ResidentEtsOperation::Match
-                    | ResidentEtsOperation::Select
-                    | ResidentEtsOperation::SelectDelete
-                    | ResidentEtsOperation::RawNext
-                    | ResidentEtsOperation::RawPrevious
-                    | ResidentEtsOperation::LookupBinaryInfo
-            )
-            .then_some(self.x_regs[1]),
+            key_root: (operation == ResidentEtsOperation::CompileMatchSpec)
+                .then_some(self.x_regs[0])
+                .or_else(|| {
+                    matches!(
+                        operation,
+                        ResidentEtsOperation::MatchObject
+                            | ResidentEtsOperation::Match
+                            | ResidentEtsOperation::Select
+                            | ResidentEtsOperation::SelectDelete
+                            | ResidentEtsOperation::RawNext
+                            | ResidentEtsOperation::RawPrevious
+                            | ResidentEtsOperation::LookupBinaryInfo
+                    )
+                    .then_some(self.x_regs[1])
+                }),
             candidate_root: None,
             default_root: (operation == ResidentEtsOperation::LookupElementDefault)
                 .then_some(self.x_regs[3]),
@@ -19196,6 +19205,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             tail_call: false,
             stage: if operation == ResidentEtsOperation::All {
                 ResidentEtsStage::AllStart
+            } else if operation == ResidentEtsOperation::CompileMatchSpec {
+                ResidentEtsStage::MatchPatternDetach { table: None }
             } else {
                 ResidentEtsStage::ResolveTable
             },
@@ -19444,6 +19455,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsOperation::Info
                 | ResidentEtsOperation::Whereis
                 | ResidentEtsOperation::SuperUser
+                | ResidentEtsOperation::IsCompiledMatchSpec
         ) || !matches!(holder.stage, ResidentEtsStage::ResolveTable)
         {
             return Err(ResidentEtsFailure::StaleRequest);
@@ -20559,6 +20571,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsStage::MatchPatternCompile { .. } => {
                 Ok(ResidentEtsAction::AdvanceMatchPatternCompile)
             }
+            ResidentEtsStage::CompiledMatchSpecResult => {
+                Ok(ResidentEtsAction::BuildCompiledMatchSpec)
+            }
             ResidentEtsStage::ProjectInsertKey { .. } => Ok(ResidentEtsAction::ProjectInsertKey),
             ResidentEtsStage::HashCandidates {
                 route, candidate, ..
@@ -21391,10 +21406,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         holder.match_compile = Some(
             if matches!(
                 holder.operation,
-                ResidentEtsOperation::Select | ResidentEtsOperation::SelectDelete
+                ResidentEtsOperation::Select
+                    | ResidentEtsOperation::SelectDelete
+                    | ResidentEtsOperation::CompileMatchSpec
             ) {
                 if holder.operation == ResidentEtsOperation::SelectDelete {
-                    holder.select_delete_table = Some(Arc::clone(&table));
+                    holder.select_delete_table =
+                        Some(Arc::clone(table.as_ref().expect("table deletion source")));
                 }
                 SelectedTraceMatchCompileWorkspace::new_ets_match_spec(source)
             } else {
@@ -21402,6 +21420,46 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             },
         );
         holder.stage = ResidentEtsStage::MatchPatternCompile { table };
+        Ok(())
+    }
+
+    /// Prepare one completed table program for the existing complete-root
+    /// result import. The exact program and magic identity survive retries.
+    #[doc(hidden)]
+    pub fn prepare_ets_compiled_match_spec_result(
+        &mut self,
+        request: &ResidentEtsRequest,
+        vm: dreamvm_term::VmIdentityDomain,
+        identity: dreamvm_term::Ref,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        if holder.operation != ResidentEtsOperation::CompileMatchSpec
+            || !matches!(holder.stage, ResidentEtsStage::CompiledMatchSpecResult)
+            || identity.local_parts(&vm).is_none()
+        {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        let program = holder
+            .match_program
+            .as_ref()
+            .ok_or(ResidentEtsFailure::StaleRequest)?
+            .clone();
+        let payload = dreamvm_ets::SelectedEtsCompiledMatchSpec::new(vm, program)
+            .ok_or(ResidentEtsFailure::Projection)?
+            .into_payload();
+        let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+            if !roots.is_empty() {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let value = builder.magic_reference(identity, payload)?;
+            builder.select_result(value)
+        })
+        .map_err(|_| ResidentEtsFailure::Allocation)?;
+        holder.stage = ResidentEtsStage::ResultImport {
+            owned: Some(Vec::new()),
+            plan: Some(plan),
+        };
         Ok(())
     }
 
@@ -21458,7 +21516,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 };
                 holder.match_compile = None;
                 holder.match_program = Some(program);
-                holder.stage = ResidentEtsStage::FoldStart { table };
+                holder.stage = match table {
+                    Some(table) => ResidentEtsStage::FoldStart { table },
+                    None => ResidentEtsStage::CompiledMatchSpecResult,
+                };
                 Ok(())
             }
             Err(failure) => {
@@ -59205,6 +59266,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("match_object", 2) => (ResidentEtsOperation::MatchObject, "match_object"),
                 ("match", 2) => (ResidentEtsOperation::Match, "match"),
                 ("select", 2) => (ResidentEtsOperation::Select, "select"),
+                ("match_spec_compile", 1) => {
+                    (ResidentEtsOperation::CompileMatchSpec, "match_spec_compile")
+                }
+                ("is_compiled_ms", 1) => {
+                    (ResidentEtsOperation::IsCompiledMatchSpec, "is_compiled_ms")
+                }
                 ("internal_select_delete", 2) => {
                     (ResidentEtsOperation::SelectDelete, "internal_select_delete")
                 }
@@ -59287,6 +59354,39 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             ResidentEtsFailure::StaleRequest,
                         )));
                     };
+                    if operation == ResidentEtsOperation::IsCompiledMatchSpec {
+                        let vm = context.services.identity_domain();
+                        let compiled =
+                            with_selected_resident_term(terms, self.process.x_regs[0], |term| {
+                                term.with_magic_ref(|identity, payload| {
+                                    dreamvm_ets::SelectedEtsCompiledMatchSpec::from_reference(
+                                        vm,
+                                        identity,
+                                        Some(payload),
+                                    )
+                                    .is_some()
+                                })
+                                .map(|compiled| compiled.unwrap_or(false))
+                                .map_err(|_| ())
+                            });
+                        let compiled = match compiled {
+                            Ok(compiled) => compiled,
+                            Err(_) => {
+                                return Some(Err(InterpError::EtsSettlementFailed(
+                                    ResidentEtsFailure::Projection,
+                                )));
+                            }
+                        };
+                        let value = ResidentEtsInfoValue::Atom(Atom::known(if compiled {
+                            "true"
+                        } else {
+                            "false"
+                        }));
+                        if let Err(failure) = self.process.install_ets_info_value(value) {
+                            return Some(Err(InterpError::EtsSettlementFailed(failure)));
+                        }
+                        continue;
+                    }
                     if operation == ResidentEtsOperation::Whereis {
                         let name =
                             with_selected_resident_term(terms, self.process.x_regs[0], |value| {
@@ -59656,7 +59756,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .resident_ets
                             .as_mut()
                             .expect("an ETS holder was admitted")
-                            .stage = ResidentEtsStage::MatchPatternDetach { table };
+                            .stage = ResidentEtsStage::MatchPatternDetach { table: Some(table) };
                     } else if matches!(
                         operation,
                         ResidentEtsOperation::FoldLeft | ResidentEtsOperation::FoldRight
@@ -60272,6 +60372,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     | ResidentEtsStage::FoldCursor { .. }
                     | ResidentEtsStage::MatchPatternDetach { .. }
                     | ResidentEtsStage::MatchPatternCompile { .. }
+                    | ResidentEtsStage::CompiledMatchSpecResult
                     | ResidentEtsStage::SelectDeleteDrive
                     | ResidentEtsStage::SelectDeleteCount
                     | ResidentEtsStage::SelectedOrdered { .. }

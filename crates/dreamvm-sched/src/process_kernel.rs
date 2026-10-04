@@ -28460,6 +28460,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 Err(failure) => abort(task, request, failure),
             },
+            Action::BuildCompiledMatchSpec => {
+                let vm = self.context.state.identity_domain().clone();
+                let identity = self.context.state.mint_magic_ref();
+                match task
+                    .interp
+                    .prepare_ets_compiled_match_spec_result(&request, vm, identity)
+                {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err(Failure::Allocation | Failure::RootInventory) => {
+                        RunningResidentMaterialization::Retry(request)
+                    }
+                    Err(failure) => abort(task, request, failure),
+                }
+            }
             Action::AdvanceMatchPatternCompile => {
                 match task.interp.advance_ets_match_pattern_compile(&request) {
                     Ok(()) => RunningResidentMaterialization::Installed,
