@@ -3677,10 +3677,11 @@ mod tests {
 
     #[test]
     fn external_native_crates_use_the_facade_patch() {
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .canonicalize()
-            .expect("workspace root");
+        let scratch = cargo_test_tempdir().expect("native fixture scratch");
+        let workspace = scratch.path().canonicalize().expect("scratch root");
+        for directory in ["acceptance", "components/worker", "target/assembled"] {
+            std::fs::create_dir_all(workspace.join(directory)).expect("native fixture directory");
+        }
         let manifest = BuildManifest::parse(
             "[runtime]\nprofile = \"elixir\"\n[native]\ncrates = [{ name = \"sample-worker\", path = \"../components/worker\" }]\n",
         )
@@ -3708,10 +3709,11 @@ mod tests {
             "[runtime]\nprofile = \"elixir\"\n[native]\ncrates = [{ name = \"sample-worker\", path = \"../components/worker\", features = [\"fast-path\"] }]\n",
         )
         .expect("native feature manifest");
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .canonicalize()
-            .expect("workspace root");
+        let scratch = cargo_test_tempdir().expect("native fixture scratch");
+        let workspace = scratch.path().canonicalize().expect("scratch root");
+        for directory in ["acceptance", "components/worker", "target/assembled"] {
+            std::fs::create_dir_all(workspace.join(directory)).expect("native fixture directory");
+        }
         let toml = generate_cargo_toml(
             &manifest,
             &workspace.join("acceptance"),

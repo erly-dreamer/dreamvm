@@ -2944,6 +2944,11 @@ mod tests {
     /// loaded for cross-module dispatch.
     fn build_gen_server_vm() -> Vm {
         let mut vm = Vm::new();
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+            .expect("pinned OTP must be installed");
+        vm.configure_code_path(CodePath::from_dirs(
+            otp.ebin_dirs().expect("pinned OTP code path"),
+        ));
 
         // Callback module and driver.
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1b_driver"))
@@ -2966,8 +2971,8 @@ mod tests {
             .expect("otp/logger_config.beam must load");
         // The logger dispatch chain is logger.beam -> logger_backend.beam
         // -> logger_filters.beam (for filter funs). These are autoloaded from the
-        // code path in production; pre-load them here since the test VM has no code
-        // path configured. error_logger.beam provides the legacy SASL report path.
+        // code path in production; pre-load the committed fixtures here.
+        // error_logger.beam provides the legacy SASL report path.
         // `Vm::run_scheduled` calls `Scheduler::init_otp_logger_ets` to seed the
         // logger ETS table so `logger_config:get(Tid, primary)` succeeds even
         // without a live `logger_server` gen_server process.
@@ -2984,7 +2989,7 @@ mod tests {
         // native erts_internal:map_next/3 for maps or just the obvious
         // cons-cell recursion for lists), and Fun calls go via regular
         // CallFun (no apply_fun barrier). Preload both so callers don't
-        // trip autoload failures in this code-path-free test VM.
+        // exercise the committed behavior stack before its lazy dependencies.
         vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("maps").unwrap())
             .expect("otp/maps.beam must load");
         vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("lists").unwrap())
@@ -3248,7 +3253,20 @@ mod tests {
 
         let result = vm
             .run_scheduled("g3_code_change_test", "run", &[])
-            .expect("g3_code_change_test:run/0 must complete without error");
+            .unwrap_or_else(|error| {
+                if let VmError::CallError(inner) = &error
+                    && let dreamvm_interp::InterpError::OwnedUncaughtException(exception) =
+                        inner.as_ref()
+                {
+                    panic!(
+                        "g3_code_change_test:run/0 raised {:?}: {:?}, stack {:?}",
+                        exception.class(),
+                        dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                        dreamvm_etf::owned_to_etf(exception.stacktrace().clone()),
+                    );
+                }
+                panic!("g3_code_change_test:run/0 must complete without error: {error:?}");
+            });
 
         assert!(
             run_value_atom(&result).is_some(),
