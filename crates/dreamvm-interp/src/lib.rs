@@ -4222,7 +4222,7 @@ pub enum ResidentEtsAction {
     BuildCompiledMatchSpec,
     /// Project one inventoried input cell without advancing on refusal.
     AdvanceCompiledMatchSpecRun,
-    /// Detach the exact accumulator or current input head.
+    /// Detach the exact current input head.
     DetachCompiledMatchSpecSource,
     /// Cons an imported matched value onto the original resident accumulator.
     BuildCompiledMatchSpecCons,
@@ -21570,7 +21570,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retain a projected head and tail only after their exact owner loan
-    /// succeeds. Nil seals the existing reverse-result recipe.
+    /// succeeds. Nil advances the retained result stage.
     #[doc(hidden)]
     pub fn finish_ets_compiled_run_cell(
         &mut self,

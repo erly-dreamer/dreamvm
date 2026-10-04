@@ -159,8 +159,7 @@ Raw `Term`/`OffHeapTerm` registry, callback tables, match-spec compiler,
 owner-exit hook, snapshot-file writer, and their retired tests and benchmarks
 have been removed from this crate. Selected higher-level consumers must use
 resident operations; no legacy registry is a fallback. Existing real-BEAM ETS
-differentials remain the compatibility authority. Raw navigation and isolated
-logger seed are pending full selected consumer integration.
+differentials remain the compatibility authority.
 
 ## Dependencies and verification
 
