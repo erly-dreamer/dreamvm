@@ -24,6 +24,14 @@ request and resume IP. Later trace or module publication does not invalidate
 that send. Completion still validates register and continuation mutations
 before any event or payload becomes visible.
 
+Selected module NIF initialization acquires the canonical code mutation
+permission before beginning an attempt. A busy permission parks the exact
+instruction and its source through the existing mutation retry holder. Only a
+started attempt takes the permission. Nonstarted permission and finalized
+attempt cleanup remain in one source-free retirement receipt until the slot
+releases its code, heap and resident guards; another opcode cannot overwrite
+that receipt.
+
 ## Purpose
 
 `dreamvm-interp` executes lowered `DreamModule` instructions for one BEAM

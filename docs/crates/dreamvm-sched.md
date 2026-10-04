@@ -5,6 +5,10 @@ Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 Synchronous portable batch activation owns the code writer permission before
 staging any input. Busy admission returns the unchanged portable cohort with
 its exact wakeable retry; publication holds that permission through sealing.
+Asynchronous code operations and autoload flights retain their exact prepared
+inputs while mutation admission is busy. On-load execution releases permission;
+its terminal publication reacquires it without rerunning the hook. Purge and
+subsequent ensure continuations also reacquire before withdrawing their sources.
 
 Selected BEAM, native and Rust-host sends preserve their admitted ordinary
 trace destinations and flags through source preparation and publication
@@ -252,6 +256,14 @@ counting running roots. This applies only when the result has no source pins
 or imported literal roles. Capacity misses retain the exact prepared PID and
 publication receipt for the complete running-inventory fallback; other result
 shapes keep their existing build paths.
+
+Selected NIF initialization consumes the code-server finalization completion
+without dropping its attempt under the registry or running owner guards. The
+slot transfers its unique cleanup receipt before lease completion and retires
+it afterward. Selected owner teardown withdraws only the attempt and exact
+code-server owner, leaving the source and stage in the Task's complete root
+inventory until canonical teardown; guard-free retirement rolls back an
+unfinished load before releasing its mutation permission.
 
 ## Ownership boundaries
 

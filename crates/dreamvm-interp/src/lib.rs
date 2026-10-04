@@ -5782,6 +5782,53 @@ pub struct ResidentNifInitResultReceipt {
     owner: ExecutionModuleDispatchBorrow,
 }
 
+/// Unique source-free NIF cleanup transferred out of the running owner visit.
+#[doc(hidden)]
+#[must_use = "NIF retirement must settle outside code, heap and resident guards"]
+// Preserve the admitted owner without a new allocation during cleanup.
+#[allow(clippy::large_enum_variant)]
+pub enum ResidentNifInitRetirement {
+    Permission(dreamvm_code_server::CodePermission),
+    Attempt {
+        attempt: dreamvm_code_server::ModuleNifLoadAttempt,
+        rollback: Option<std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>>,
+    },
+}
+
+impl ResidentNifInitRetirement {
+    /// Release exclusion and retire callback owners after leaving all guards.
+    pub fn retire(self) -> std::thread::Result<()> {
+        match self {
+            Self::Permission(permission) => permission.release(),
+            Self::Attempt { attempt, rollback } => {
+                let attempt = if let Some(code) = rollback.as_ref() {
+                    let completion = {
+                        let mut code = code
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        code.finalize_module_nif_load(attempt, None)
+                    };
+                    let (_, attempt) = completion.into_parts();
+                    attempt
+                } else {
+                    attempt
+                };
+                let retired = attempt.retire();
+                let code_retired =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(rollback)));
+                match (retired, code_retired) {
+                    (Err(first), Err(later)) => {
+                        contain_inline_owned_drop(later);
+                        Err(first)
+                    }
+                    (Err(first), Ok(())) | (Ok(()), Err(first)) => Err(first),
+                    (Ok(()), Ok(())) => Ok(()),
+                }
+            }
+        }
+    }
+}
+
 /// Exact callback terminal consumed after every staged effect settles.
 #[doc(hidden)]
 #[must_use = "a resident NIF-init terminal must finalize its code-server attempt"]
@@ -5812,7 +5859,8 @@ struct ResidentNifInitHolder {
     tail: bool,
     owner: ExecutionModuleDispatchBorrow,
     source: ProcessWord,
-    attempt: dreamvm_code_server::ModuleNifLoadAttempt,
+    attempt: Option<dreamvm_code_server::ModuleNifLoadAttempt>,
+    code_server: std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
     callback: Option<dreamvm_code_server::nif_interception::SelectedModuleNifLoadCallback>,
     stage: Option<ResidentNifInitStage>,
 }
@@ -12769,8 +12817,13 @@ enum ModuleActivationRetryOperation {
 /// operation metadata stays process-owned until the same instruction replays.
 /// Direct calls keep X0 in the sidecar below. Dynamic apply restores its
 /// complete pre-splat register shape and replays from the ordinary X inventory.
+enum ModuleMutationRetryObservation {
+    Activation(dreamvm_code_server::ModuleActivationRetry),
+    Permission(dreamvm_code_server::CodePermissionRetry),
+}
+
 struct PendingModuleActivationRetry {
-    retry: Option<dreamvm_code_server::ModuleActivationRetry>,
+    retry: Option<ModuleMutationRetryObservation>,
     operation: ModuleActivationRetryOperation,
     module: Atom,
     instruction_ip: usize,
@@ -13235,6 +13288,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     next_map_update_generation: Option<core::num::NonZeroU64>,
 
     resident_nif_init: Option<ResidentNifInitHolder>,
+    resident_nif_init_retirement: Option<ResidentNifInitRetirement>,
 
     resident_rustler_call: Option<ResidentRustlerCallHolder>,
 
@@ -16891,8 +16945,23 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             "one process owns at most one module-activation retry"
         );
         self.pending_module_activation_retry = Some(PendingModuleActivationRetry {
-            retry: Some(retry),
+            retry: Some(ModuleMutationRetryObservation::Activation(retry)),
             operation,
+            module,
+            instruction_ip: self.ip,
+            original_x0: self.x_regs.first().cloned(),
+        });
+    }
+
+    fn park_nif_permission_retry(
+        &mut self,
+        retry: dreamvm_code_server::CodePermissionRetry,
+        module: Atom,
+    ) {
+        assert!(self.pending_module_activation_retry.is_none());
+        self.pending_module_activation_retry = Some(PendingModuleActivationRetry {
+            retry: Some(ModuleMutationRetryObservation::Permission(retry)),
+            operation: ModuleActivationRetryOperation::LoadNif,
             module,
             instruction_ip: self.ip,
             original_x0: self.x_regs.first().cloned(),
@@ -16909,7 +16978,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .take()?;
 
         Some(Box::pin(async move {
-            let _ = retry.wait().await;
+            match retry {
+                ModuleMutationRetryObservation::Activation(retry) => {
+                    let _ = retry.wait().await;
+                }
+                ModuleMutationRetryObservation::Permission(retry) => retry.wait().await,
+            }
             dreamvm_error::TrapCompletion::Resume(Box::new(ModuleActivationRetryWake))
         }))
     }
@@ -17317,6 +17391,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             next_map_update_generation: _next_map_update_generation,
 
             resident_nif_init: _resident_nif_init,
+            resident_nif_init_retirement: _resident_nif_init_retirement,
 
             resident_rustler_call: _resident_rustler_call,
 
@@ -17403,6 +17478,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
         let _: &Option<ProcessWord> = _pending_dynamic_apply_ready_result;
         let _: &Option<PendingModuleActivationRetry> = _pending_module_activation_retry;
+        let _: &Option<ResidentNifInitRetirement> = _resident_nif_init_retirement;
 
         let _: &Option<ResidentReceiveCandidateHolder> = _resident_receive_candidate;
 
@@ -17663,6 +17739,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             next_map_update_generation: Some(core::num::NonZeroU64::MIN),
 
             resident_nif_init: None,
+            resident_nif_init_retirement: None,
 
             resident_rustler_call: None,
 
@@ -23570,6 +23647,47 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
     }
 
+    /// Retain one finalized NIF cleanup owner until the slot releases its guards.
+    #[doc(hidden)]
+    pub fn retain_resident_nif_init_retirement(&mut self, retirement: ResidentNifInitRetirement) {
+        assert!(
+            self.resident_nif_init_retirement.is_none(),
+            "one slot owns one NIF retirement"
+        );
+        self.resident_nif_init_retirement = Some(retirement);
+    }
+
+    /// Transfer the unique root-free cleanup receipt before finishing the lease.
+    #[doc(hidden)]
+    pub fn take_resident_nif_init_retirement(&mut self) -> Option<ResidentNifInitRetirement> {
+        self.resident_nif_init_retirement.take()
+    }
+
+    /// Withdraw only source-free NIF authority for selected owner terminal cleanup.
+    /// The canonical holder keeps its source and stage until Task retirement.
+    #[doc(hidden)]
+    pub fn take_resident_nif_init_cancellation(&mut self) -> Option<ResidentNifInitRetirement> {
+        if let Some(retirement) = self.resident_nif_init_retirement.take() {
+            return Some(retirement);
+        }
+        let holder = self.resident_nif_init.as_mut()?;
+        let attempt = holder.attempt.take()?;
+        Some(ResidentNifInitRetirement::Attempt {
+            attempt,
+            rollback: Some(std::sync::Arc::clone(&holder.code_server)),
+        })
+    }
+
+    fn prevalidate_selected_nif_init(&self) -> Result<(), ResidentNifInitFailure> {
+        if self.resident_nif_init.is_some() || self.resident_nif_init_retirement.is_some() {
+            return Err(ResidentNifInitFailure::HolderOccupied);
+        }
+        self.next_resident_nif_init_generation
+            .ok_or(ResidentNifInitFailure::GenerationExhausted)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn prepare_selected_nif_init(
         &mut self,
         site: ResidentStatelessBifSite,
@@ -23578,13 +23696,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         source: ProcessWord,
         attempt: dreamvm_code_server::ModuleNifLoadAttempt,
         callback: Option<dreamvm_code_server::nif_interception::SelectedModuleNifLoadCallback>,
-    ) -> Result<(), InterpError> {
-        if self.resident_nif_init.is_some() {
-            return Err(ResidentNifInitFailure::HolderOccupied.into());
-        }
+        code_server: std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
+    ) -> InterpError {
+        // The caller checks these before beginning the code-server transaction.
+        debug_assert!(self.prevalidate_selected_nif_init().is_ok());
         let generation = self
             .next_resident_nif_init_generation
-            .ok_or(ResidentNifInitFailure::GenerationExhausted)?;
+            .expect("prevalidated NIF admission retains its generation");
         self.next_resident_nif_init_generation = generation
             .get()
             .checked_add(1)
@@ -23596,13 +23714,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             tail,
             owner,
             source,
-            attempt,
+            attempt: Some(attempt),
+            code_server,
             callback,
             stage: Some(ResidentNifInitStage::AwaitingDetach),
         });
-        Err(InterpError::ResidentNifInitSettlementRequested {
+        InterpError::ResidentNifInitSettlementRequested {
             request: Self::resident_nif_init_request(generation, self.ip),
-        })
+        }
     }
 
     /// Read the exact resident load-info root before detachment.
@@ -23808,8 +23927,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             callback: holder.callback,
             source,
             document,
-            module: holder.attempt.module(),
-            native_impl: holder.attempt.native_impl(),
+            module: holder
+                .attempt
+                .as_ref()
+                .expect("active NIF holder owns its attempt")
+                .module(),
+            native_impl: holder
+                .attempt
+                .as_ref()
+                .expect("active NIF holder owns its attempt")
+                .native_impl(),
         }))
     }
 
@@ -23888,7 +24015,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         debug_assert!(effects.is_empty());
         drop(source);
         Ok(Some(ResidentNifInitTerminal {
-            attempt: holder.attempt,
+            attempt: holder
+                .attempt
+                .expect("active NIF terminal owns its attempt"),
             transaction,
             receipt: ResidentNifInitResultReceipt {
                 site: holder.site,
@@ -23917,7 +24046,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .expect("a validated abort retains its NIF-init holder");
         drop(holder.stage);
         Ok((
-            holder.attempt,
+            holder.attempt.expect("active NIF abort owns its attempt"),
             ResidentNifInitResultReceipt {
                 site: holder.site,
                 tail: holder.tail,
@@ -45930,6 +46059,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// Dispatch one scheduler slot through the ordinary interpreter.
     fn run_slot(&mut self) -> Result<ProcessWord, InterpError> {
+        if self.process.resident_nif_init_retirement.is_some() {
+            return Err(InterpError::Yielded {
+                resume_ip: self.process.ip,
+            });
+        }
         let pending_purge_scan = self.has_pending_purge_scan();
 
         let drain_load_binary_hard_signals = self.process.has_retained_load_binary_signal_barrier();
@@ -46267,6 +46401,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // than reductions. See `SLOT_STEP_CAP`.
         let mut steps: u32 = 0;
         loop {
+            if self.process.resident_nif_init_retirement.is_some() {
+                self.process.ip = ip;
+                self.process.fcalls = fcalls;
+                self.save_dispatch_module();
+                return Err(InterpError::Yielded { resume_ip: ip });
+            }
             if self.selected_native_trace_completion_ready(ip) {
                 self.process.ip = ip;
                 self.process.fcalls = fcalls;
@@ -55886,12 +56026,59 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                     },
                     None => {
-                        let lifecycle = match self.proc_ctx.as_deref()?.code_server.as_ref() {
-                            Some(server) => server
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .begin_module_nif_load(self.cur_module.activated_module()),
-                            None => dreamvm_code_server::ModuleNifLoadResult::NotIntercepted,
+                        if let Err(failure) = self.process.prevalidate_selected_nif_init() {
+                            return Some(Err(failure.into()));
+                        }
+                        let mut permission = None;
+                        let code_server = self.proc_ctx.as_deref()?.code_server.clone();
+                        let lifecycle = match code_server.as_ref() {
+                            Some(server) => {
+                                let mut server = server
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                match server.try_code_permission(
+                                    dreamvm_code_server::CodePermissionPurpose::Mutation,
+                                ) {
+                                    dreamvm_code_server::CodePermissionAdmission::Closed => {
+                                        return Some(Err(
+                                            ResidentNifInitFailure::Finalization.into()
+                                        ));
+                                    }
+                                    dreamvm_code_server::CodePermissionAdmission::Busy(retry) => {
+                                        drop(server);
+                                        let module = self
+                                            .cur_module
+                                            .activated_module()
+                                            .module()
+                                            .module_name()
+                                            .clone();
+                                        self.process.park_nif_permission_retry(retry, module);
+                                        self.save_dispatch_module();
+                                        return Some(Err(InterpError::ModuleActivationPending {
+                                            resume_ip: self.process.ip,
+                                        }));
+                                    }
+                                    dreamvm_code_server::CodePermissionAdmission::Acquired(
+                                        acquired,
+                                    ) => permission = Some(acquired),
+                                }
+                                server.begin_module_nif_load(
+                                    &mut permission,
+                                    self.cur_module.activated_module(),
+                                )
+                            }
+                            None => Ok(dreamvm_code_server::ModuleNifLoadResult::NotIntercepted),
+                        };
+                        if let Some(permission) = permission {
+                            self.process.retain_resident_nif_init_retirement(
+                                ResidentNifInitRetirement::Permission(permission),
+                            );
+                        }
+                        let lifecycle = match lifecycle {
+                            Ok(lifecycle) => lifecycle,
+                            Err(_) => {
+                                return Some(Err(ResidentNifInitFailure::Finalization.into()));
+                            }
                         };
                         use dreamvm_code_server::ModuleNifLoadResult;
                         match lifecycle {
@@ -55903,18 +56090,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     func_name,
                                     dest_arity,
                                 );
-                                return Some(
-                                    self.process
-                                        .prepare_selected_nif_init(
-                                            resident_site,
-                                            is_tail,
-                                            owner,
-                                            self.process.x_regs[1],
-                                            attempt,
-                                            callback,
-                                        )
-                                        .map(|()| DispatchStep::Continue),
-                                );
+                                return Some(Err(self.process.prepare_selected_nif_init(
+                                    resident_site,
+                                    is_tail,
+                                    owner,
+                                    self.process.x_regs[1],
+                                    attempt,
+                                    callback,
+                                    std::sync::Arc::clone(
+                                        code_server
+                                            .as_ref()
+                                            .expect("a started NIF has its exact code server"),
+                                    ),
+                                )));
                             }
                             ModuleNifLoadResult::ActivationReserved(retry) => {
                                 let module = self
@@ -69756,8 +69944,13 @@ mod tests {
         ) -> Arc<ActivatedExecutionModule> {
             let name = info.name.clone();
             let mut server = self.server.lock().expect("test code server lock");
+            let dreamvm_code_server::CodePermissionAdmission::Acquired(permission) =
+                server.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
+            else {
+                panic!("test publication must acquire mutation permission");
+            };
             #[cfg(target_pointer_width = "64")]
-            {
+            let published = {
                 let mut claim = server
                     .reserve_module_activation(module, info, source)
                     .expect("test module activation reserves");
@@ -69767,28 +69960,37 @@ mod tests {
                 let prepared = claim
                     .into_prepared()
                     .expect("activated test module is allocation-complete");
-                let token = server
-                    .stage_activated(prepared)
-                    .expect("activated test module stages");
+                let mut token = Some(
+                    server
+                        .stage_activated(prepared)
+                        .expect("activated test module stages"),
+                );
                 server
-                    .commit_staged_module(token)
+                    .commit_staged_module(&permission, &mut token)
                     .expect("activated test module commits");
                 server
                     .acquire_current_for_dispatch(&name)
                     .expect("committed test module is current")
-            }
+            };
             #[cfg(not(target_pointer_width = "64"))]
-            {
-                let token = server
-                    .stage_module(module, info, source)
-                    .expect("test module stages");
+            let published = {
+                let mut token = Some(
+                    server
+                        .stage_module(module, info, source)
+                        .expect("test module stages"),
+                );
                 server
-                    .commit_staged_module(token)
+                    .commit_staged_module(&permission, &mut token)
                     .expect("test module commits");
                 server
                     .acquire_current_for_dispatch(&name)
                     .expect("committed test module is current")
-            }
+            };
+            drop(server);
+            permission
+                .release()
+                .expect("retire fixture permission outside the code guard");
+            published
         }
     }
 
@@ -69908,8 +70110,18 @@ mod tests {
             .prepare_activation(lease)
             .expect("same owner activation");
         let prepared = claim.into_prepared().expect("prepared fixture activation");
-        let token = server.stage_activated(prepared).expect("stage fixture");
-        server.commit_staged_module(token).expect("publish fixture");
+        let dreamvm_code_server::CodePermissionAdmission::Acquired(permission) =
+            server.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
+        else {
+            panic!("fixture publication must acquire mutation permission");
+        };
+        let mut token = Some(server.stage_activated(prepared).expect("stage fixture"));
+        server
+            .commit_staged_module(&permission, &mut token)
+            .expect("publish fixture");
+        permission
+            .release()
+            .expect("release standalone fixture permission");
         let module = server
             .acquire_current_for_dispatch(&name)
             .expect("current fixture");
@@ -70049,8 +70261,18 @@ mod tests {
             .prepare_activation(lease)
             .expect("same owner activation");
         let prepared = claim.into_prepared().expect("prepared fixture activation");
-        let token = server.stage_activated(prepared).expect("stage fixture");
-        server.commit_staged_module(token).expect("publish fixture");
+        let dreamvm_code_server::CodePermissionAdmission::Acquired(permission) =
+            server.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
+        else {
+            panic!("fixture publication must acquire mutation permission");
+        };
+        let mut token = Some(server.stage_activated(prepared).expect("stage fixture"));
+        server
+            .commit_staged_module(&permission, &mut token)
+            .expect("publish fixture");
+        permission
+            .release()
+            .expect("release standalone fixture permission");
         let module = server
             .acquire_current_for_dispatch(&name)
             .expect("current fixture");

@@ -6556,6 +6556,8 @@ pub(crate) struct PreparedResidentTerminal {
     host_exit_policy: crate::host_attachment::HostTerminalExitPolicy,
 
     holder_drop_panic: Option<crate::host_attachment::HostPanic>,
+    #[cfg(feature = "beam")]
+    nif_init_retirement: Option<dreamvm_interp::ResidentNifInitRetirement>,
 
     absorb_holder_drop_panic: bool,
     #[cfg(feature = "beam")]
@@ -10750,6 +10752,8 @@ fn prepare_resident_terminal(
         host_exit_policy: crate::host_attachment::HostTerminalExitPolicy::Orderly,
 
         holder_drop_panic: None,
+        #[cfg(feature = "beam")]
+        nif_init_retirement: None,
 
         absorb_holder_drop_panic: false,
         #[cfg(feature = "beam")]
@@ -10826,6 +10830,8 @@ fn prepare_active_resident_terminal(
         host_exit_policy: crate::host_attachment::HostTerminalExitPolicy::Orderly,
 
         holder_drop_panic: None,
+        #[cfg(feature = "beam")]
+        nif_init_retirement: None,
 
         absorb_holder_drop_panic: false,
         #[cfg(feature = "beam")]
@@ -10848,6 +10854,23 @@ fn prepare_active_resident_terminal(
 }
 
 impl PreparedResidentTerminal {
+    #[cfg(feature = "beam")]
+    fn withdraw_nif_init_retirement(&mut self, lease: &mut RunLease<'_>) {
+        if lease.execution_kind() != ResidentExecutionKind::Beam {
+            return;
+        }
+        let retirement = lease
+            .with_active_beam(|scope| {
+                let (task, _heap, _store_roots, _resident) = scope.into_parts();
+                task.interp.take_resident_nif_init_cancellation()
+            })
+            .expect("a BEAM terminal retains its exact Task");
+        if let Some(retirement) = retirement {
+            assert!(self.nif_init_retirement.is_none());
+            self.nif_init_retirement = Some(retirement);
+        }
+    }
+
     /// Classify one selected watcher outcome without claiming resident state.
     ///
     /// In particular, a deferred terminal-producer panic remains an owned
@@ -10935,6 +10958,8 @@ impl PreparedResidentTerminal {
             PreparedTerminalAttachment::RustHost(host) => Some(hosts.take_prepared_terminal(host)),
             PreparedTerminalAttachment::None | PreparedTerminalAttachment::Fiber(_) => None,
         };
+        #[cfg(feature = "beam")]
+        self.withdraw_nif_init_retirement(lease);
         let prior = lease.commit_selected_terminal_holder_reprojection(expected);
         let attachment_drop = match (host, attachment_drop) {
             (Some(host), None) => host.drop_contained(),
@@ -11031,6 +11056,10 @@ fn finish_prepared_resident_terminal_with_claim(
     fibers: &mut NativeFiberRegistry,
     claim: ResidentCloseClaim,
 ) -> std::thread::Result<()> {
+    #[cfg(feature = "beam")]
+    let (mut lease, mut prepared) = (lease, prepared);
+    #[cfg(feature = "beam")]
+    prepared.withdraw_nif_init_retirement(&mut lease);
     let close = lease.begin_close_with_claim(claim);
     finish_prepared_resident_close(close, prepared, hosts, fibers)
 }
@@ -11048,6 +11077,10 @@ fn finish_prepared_closing_resident_terminal(
         pid, prepared.pid,
         "the selected owner walk retired the prepared closing resident"
     );
+    #[cfg(feature = "beam")]
+    let (mut lease, mut prepared) = (lease, prepared);
+    #[cfg(feature = "beam")]
+    prepared.withdraw_nif_init_retirement(&mut lease);
     let close = lease.begin_close_with_selected_claim(closing, claim);
     finish_prepared_resident_close(close, prepared, hosts, fibers)
 }
@@ -11090,6 +11123,10 @@ fn finish_prepared_resident_close(
         retain_first_panic(cleanup.drop_runtime_contained(), &mut first);
     }
     retain_first_panic(close.finish_contained(), &mut first);
+    #[cfg(feature = "beam")]
+    if let Some(retirement) = prepared.nif_init_retirement.take() {
+        retain_first_panic(retirement.retire(), &mut first);
+    }
     if let Some(cleanup) = startup_cleanup {
         cleanup.complete();
     }
@@ -16990,6 +17027,28 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         self.process_mut().status = ProcessStatus::TrapWaiting;
     }
 
+    fn finalize_running_resident_nif_init(
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        code_server: &std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
+        attempt: dreamvm_code_server::ModuleNifLoadAttempt,
+        resources: Option<dreamvm_resources::NativeResourceSet>,
+    ) -> bool {
+        let completion = {
+            let mut server = code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            server.finalize_module_nif_load(attempt, resources)
+        };
+        let (result, attempt) = completion.into_parts();
+        task.interp.retain_resident_nif_init_retirement(
+            dreamvm_interp::ResidentNifInitRetirement::Attempt {
+                attempt,
+                rollback: None,
+            },
+        );
+        result.is_ok()
+    }
+
     fn rollback_running_resident_nif_init(
         task: &mut crate::Task<crate::LatencyPolicy>,
         code_server: &std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
@@ -16997,11 +17056,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         failure: dreamvm_interp::ResidentNifInitFailure,
     ) -> RunningResidentNifInitSettlement {
         if let Ok((attempt, _receipt)) = task.interp.abort_resident_nif_init(request) {
-            let mut server = match code_server.lock() {
-                Ok(server) => server,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            let _ = server.finalize_module_nif_load(attempt, None);
+            Self::finalize_running_resident_nif_init(task, code_server, attempt, None);
         }
         RunningResidentNifInitSettlement::Fatal(failure)
     }
@@ -17327,9 +17382,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Ok(aborted) => aborted,
                     Err(failure) => return RunningResidentNifInitSettlement::Fatal(failure),
                 };
-                let finalized = code_server.lock().ok().is_some_and(|mut server| {
-                    server.finalize_module_nif_load(attempt, None).is_ok()
-                });
+                let finalized =
+                    Self::finalize_running_resident_nif_init(task, code_server, attempt, None);
                 match task
                     .interp
                     .install_resident_nif_init_result(receipt, false, finalized)
@@ -17388,11 +17442,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 };
                 let (attempt, transaction, receipt) = terminal.into_parts();
-                let finalized = code_server.lock().ok().is_some_and(|mut server| {
-                    server
-                        .finalize_module_nif_load(attempt, Some(transaction.finish()))
-                        .is_ok()
-                });
+                let finalized = Self::finalize_running_resident_nif_init(
+                    task,
+                    code_server,
+                    attempt,
+                    Some(transaction.finish()),
+                );
                 match task
                     .interp
                     .install_resident_nif_init_result(receipt, true, finalized)
@@ -21868,11 +21923,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let Ok((attempt, _receipt)) = task.interp.abort_resident_nif_init(&request) else {
             return;
         };
-        let mut server = match code_server.lock() {
-            Ok(server) => server,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let _ = server.finalize_module_nif_load(attempt, None);
+        Self::finalize_running_resident_nif_init(task, &code_server, attempt, None);
     }
 
     fn abort_pending_nif_init_send(

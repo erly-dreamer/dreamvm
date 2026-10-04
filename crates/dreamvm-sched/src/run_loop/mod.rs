@@ -4027,6 +4027,7 @@ impl Scheduler {
 
             let selected_system_task_retry = std::cell::RefCell::new(None);
             let selected_nif_init_retry = std::cell::RefCell::new(None);
+            let selected_nif_init_retirement = std::cell::RefCell::new(None);
 
             let selected_lexical_semantic_retry = std::cell::RefCell::new(None);
 
@@ -4076,6 +4077,10 @@ impl Scheduler {
                 macro_rules! finish_slot {
                     ($result:expr) => {{
                         let result = $result;
+                        if let Some(retirement) = task.interp.take_resident_nif_init_retirement() {
+                            assert!(selected_nif_init_retirement.borrow().is_none());
+                            selected_nif_init_retirement.replace(Some((erl_pid.clone(), retirement)));
+                        }
                         if schedule_trace_armed {
                             selected_schedule_out_retained.set(slot.retain_schedule_out(&active_kernel, task));
                         }
@@ -8341,6 +8346,10 @@ impl Scheduler {
 
             }
 
+            if let Some(retirement) = task.interp.take_resident_nif_init_retirement() {
+                assert!(selected_nif_init_retirement.borrow().is_none());
+                selected_nif_init_retirement.replace(Some((erl_pid.clone(), retirement)));
+            }
             let slot_result = match result {
                 Ok(_return_value) => {
                     on_load_returned = true;
@@ -8813,6 +8822,16 @@ impl Scheduler {
                 }
                 Err(error) => panic!("resident Store dequeue failed: {error:?}"),
             };
+
+            if let Some((pid, retirement)) = selected_nif_init_retirement.borrow_mut().take()
+                && let Err(incident) = retirement.retire()
+            {
+                self.terminate_process_immediately_with_incident(
+                    &pid,
+                    ExitReason::SystemLimit,
+                    incident,
+                );
+            }
 
             if let Some(delay) = driven.owner_exit_retry_delay_ms {
                 self.schedule_timer_wake(delay);
