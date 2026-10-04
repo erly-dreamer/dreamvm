@@ -1685,6 +1685,11 @@ static LIST_TO_TUPLE_SELECTED_BEAM: &[u8] =
 static SELECTED_CUSTOM_TRACER_BEAM: &[u8] =
     include_bytes!("../fixtures/selected_custom_tracer.beam");
 
+// Real Rustler initialization target for the custom tracer oracle.
+// Source: sources/Elixir.PortedNif.Native.erl. OTP 29.0.5.
+static SELECTED_CUSTOM_TRACER_NATIVE_BEAM: &[u8] =
+    include_bytes!("../fixtures/Elixir.PortedNif.Native.beam");
+
 // Selected persistent-term bounded Hybrid detach and table round-trip oracle.
 // Source: sources/selected_persistent_term_hybrid_detach.erl. OTP 29.0.5.
 static SELECTED_PERSISTENT_TERM_HYBRID_DETACH_BEAM: &[u8] =
@@ -2681,6 +2686,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "list_to_tuple_selected" => LIST_TO_TUPLE_SELECTED_BEAM,
         "selected_name_export_observation" => SELECTED_NAME_EXPORT_OBSERVATION_BEAM,
         "selected_custom_tracer" => SELECTED_CUSTOM_TRACER_BEAM,
+        "Elixir.PortedNif.Native" => SELECTED_CUSTOM_TRACER_NATIVE_BEAM,
         "selected_persistent_term_hybrid_detach" => SELECTED_PERSISTENT_TERM_HYBRID_DETACH_BEAM,
         "selected_self_gc_settlement" => SELECTED_SELF_GC_SETTLEMENT_BEAM,
         "selected_ceil_oracle" => SELECTED_CEIL_ORACLE_BEAM,
@@ -3177,6 +3183,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "selected_exception_trace",
         "selected_name_export_observation",
         "selected_custom_tracer",
+        "Elixir.PortedNif.Native",
         "selected_persistent_term_hybrid_detach",
         "selected_port_build_retirement",
         "dream_socket_sockaddr_ctype_probe",

@@ -1,0 +1,161 @@
+//! Real Rustler initialization and process-free custom tracer delivery.
+//!
+//! The committed fixture also runs against stock BEAM in the Rustler oracle.
+//! Generic callbacks discard; successful delivery therefore proves optional
+//! send callback precedence, retained State, and actual Env.send effects.
+
+use std::sync::Arc;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
+use erly_etf::Term;
+use rustler::{Atom, LocalPid};
+
+rustler::atoms! {
+    custom_trace,
+    send,
+    trace,
+    discard,
+    ok,
+}
+
+#[rustler::nif]
+fn enabled(_tag: Atom, _state: rustler::Term<'_>, _tracee: rustler::Term<'_>) -> Atom {
+    discard()
+}
+
+#[rustler::nif]
+fn enabled_send(tag: Atom, _state: rustler::Term<'_>, _tracee: rustler::Term<'_>) -> Atom {
+    if tag == send() { trace() } else { discard() }
+}
+
+#[rustler::nif(name = "trace")]
+fn generic_trace<'a>(
+    env: rustler::Env<'a>,
+    _tag: Atom,
+    _state: rustler::Term<'a>,
+    _tracee: rustler::Term<'a>,
+    _message: rustler::Term<'a>,
+    _options: rustler::Term<'a>,
+) -> Atom {
+    let _ = env;
+    ok()
+}
+
+#[rustler::nif]
+fn trace_send<'a>(
+    env: rustler::Env<'a>,
+    tag: Atom,
+    state: rustler::Term<'a>,
+    tracee: rustler::Term<'a>,
+    message: rustler::Term<'a>,
+    options: rustler::Term<'a>,
+) -> rustler::NifResult<Atom> {
+    let (observer, _marker): (LocalPid, rustler::Term<'a>) = state.decode()?;
+    env.send(
+        &observer,
+        (custom_trace(), tag, state, tracee, message, options),
+    )
+    .map_err(|_| rustler::Error::BadArg)?;
+    Ok(ok())
+}
+
+rustler::init!("Elixir.PortedNif.Native");
+
+fn activate(
+    scheduler: &mut Scheduler,
+    name: &str,
+) -> Arc<dreamvm_code_server::ActivatedExecutionModule> {
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+        .expect("parse committed custom tracer dependency");
+    let module = dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower committed custom tracer dependency");
+    scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("activate exact custom tracer module owner")
+}
+
+fn run(
+    scheduler: &mut Scheduler,
+    module: Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    function: &str,
+) -> Term {
+    let function = scheduler
+        .atom_table()
+        .intern(function)
+        .expect("intern real entry");
+    let entry = scheduler.spawn_activated_module(
+        module,
+        EntryPoint {
+            function,
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    );
+    for _ in 0..1_000_000 {
+        match scheduler.run_one() {
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).expect("project real tracer result");
+            }
+            RunResult::Exception(
+                pid,
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+            ) => {
+                let (class, flags, reason, stack) = exception.into_parts();
+                panic!(
+                    "custom tracer process {pid:?} raised {class:?} {flags:?}: {:?}, stack {:?}",
+                    dreamvm_etf::owned_to_etf(reason),
+                    dreamvm_etf::owned_to_etf(stack)
+                );
+            }
+            RunResult::Exception(pid, error) => {
+                panic!("custom tracer process {pid:?} failed: {error:?}")
+            }
+            RunResult::Exited(pid, reason, _) if pid == entry => {
+                panic!("custom tracer entry exited: {reason:?}")
+            }
+            RunResult::NodeTerminated(reason) => panic!(
+                "custom tracer node terminated: {:?}",
+                dreamvm_etf::owned_to_etf(reason)
+            ),
+            RunResult::HaltRequested(status) => panic!("custom tracer requested halt {status}"),
+            RunResult::Drained => std::thread::yield_now(),
+            _ => {}
+        }
+    }
+    panic!("real custom tracer entry did not finish within its slot budget");
+}
+
+#[test]
+fn selected_custom_tracer_retains_state_and_uses_optional_send_callback() {
+    // Execute the real public trace wrapper on the interpreter stack budget.
+    std::thread::Builder::new()
+        .name("selected-custom-tracer".into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(run_custom_tracer)
+        .expect("spawn interpreter test thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+fn run_custom_tracer() {
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+    for name in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
+        activate(&mut scheduler, name);
+    }
+    let native = activate(&mut scheduler, "Elixir.PortedNif.Native");
+    assert!(
+        matches!(run(&mut scheduler, native, "load"), Term::Atom(ref atom) if atom.as_str() == "ok")
+    );
+    let driver = activate(&mut scheduler, "selected_custom_tracer");
+    assert!(
+        matches!(run(&mut scheduler, driver, "run"), Term::Atom(ref atom) if atom.as_str() == "custom_tracer_ok")
+    );
+}
