@@ -2038,6 +2038,7 @@ dependencies = [
  "erly-symbols",
  "num-bigint",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

@@ -1591,7 +1591,7 @@ mod tests {
         let CallError::Decode(error) = error else {
             panic!("conversion failure must retain its typed source");
         };
-        assert!(error.to_string().contains("integer"));
+        assert_eq!(error, ConvError::wrong_type("u64", "binary"));
         let result =
             crate::round_trip(&service, Envelope { value: 42_i64 }).expect("generic owned field");
         assert_eq!(result.value, 42);
