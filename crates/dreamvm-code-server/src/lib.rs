@@ -157,5 +157,5 @@ pub use runtime_bundle::{
 
 #[doc(hidden)]
 pub use code_permission::{
-    CodePermission, CodePermissionAdmission, CodePermissionPurpose, CodePermissionRetry,
+    CodePermission, CodePermissionAdmission, CodePermissionPurpose, CodePermissionRejection, CodePermissionRetry,
 };

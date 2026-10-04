@@ -1144,6 +1144,7 @@ struct PreparedStagedCommit {
 #[must_use = "dropping a prepared generation publication aborts its staged cohort"]
 pub struct PreparedGenerationPublication<'a> {
     server: &'a mut CodeServer,
+    _permission: &'a crate::CodePermission,
     tokens: Option<Vec<StagedModuleToken>>,
     prepared_commits: Option<Vec<PreparedStagedCommit>>,
     generation_records: Option<Vec<ReservedGenerationRecord>>,
@@ -1839,6 +1840,9 @@ pub enum GenerationSealError {
 #[doc(hidden)]
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum GenerationCommitError {
+    /// Permission refusal leaves the caller's staged tokens untouched.
+    #[error(transparent)]
+    Permission(#[from] crate::CodePermissionRejection),
     /// Ordinary staged-candidate validation or NIF publication failed.
     #[error(transparent)]
     Pending(#[from] PendingModuleError),
@@ -3349,10 +3353,14 @@ impl CodeServer {
     #[doc(hidden)]
     pub fn commit_pending_on_load_for_publication(
         &mut self,
+        permission: &crate::CodePermission,
         name: &Atom,
     ) -> Result<(LoadResult, GenerationCommitReceipt), GenerationCommitError> {
+        self.require_mutation_permission(permission)?;
         let token = self.pending_on_load_token(name)?;
-        let (mut results, receipt) = self.commit_staged_modules_for_publication(vec![token])?;
+        let mut tokens = vec![token];
+        let (mut results, receipt) =
+            self.commit_staged_modules_for_publication(permission, &mut tokens)?;
         let result = results
             .pop()
             .expect("one pending on-load token produces one load result");
@@ -3644,12 +3652,18 @@ impl CodeServer {
     /// commit it and later consume the receipt through
     /// [`Self::finish_generation_publication`]. A joined scheduler publication
     /// instead seals through its infallible commit before exposing dispatch.
-    /// Dropping the prepared owner aborts the still-pending cohort.
+    /// Dropping the prepared owner aborts the still-pending cohort. The exact
+    /// mutation permission remains borrowed through preparation and commit.
+    /// Permission refusal preserves the caller's token vector unchanged;
+    /// admitted preparation withdraws it before ordinary validation.
     #[doc(hidden)]
-    pub fn prepare_staged_modules_for_publication(
-        &mut self,
-        tokens: Vec<StagedModuleToken>,
-    ) -> Result<PreparedGenerationPublication<'_>, GenerationCommitError> {
+    pub fn prepare_staged_modules_for_publication<'a>(
+        &'a mut self,
+        permission: &'a crate::CodePermission,
+        tokens: &mut Vec<StagedModuleToken>,
+    ) -> Result<PreparedGenerationPublication<'a>, GenerationCommitError> {
+        self.require_mutation_permission(permission)?;
+        let tokens = std::mem::take(tokens);
         let mut names = HashSet::with_capacity(tokens.len());
         let mut modules = Vec::with_capacity(tokens.len());
         for token in &tokens {
@@ -3691,6 +3705,7 @@ impl CodeServer {
         }
         Ok(PreparedGenerationPublication {
             server: self,
+            _permission: permission,
             tokens: Some(tokens),
             prepared_commits: Some(prepared_commits),
             generation_records: Some(generation_records),
@@ -3708,10 +3723,11 @@ impl CodeServer {
     #[doc(hidden)]
     pub fn commit_staged_modules_for_publication(
         &mut self,
-        tokens: Vec<StagedModuleToken>,
+        permission: &crate::CodePermission,
+        tokens: &mut Vec<StagedModuleToken>,
     ) -> Result<(Vec<LoadResult>, GenerationCommitReceipt), GenerationCommitError> {
         Ok(self
-            .prepare_staged_modules_for_publication(tokens)?
+            .prepare_staged_modules_for_publication(permission, tokens)?
             .commit())
     }
 
@@ -3983,6 +3999,22 @@ impl CodeServer {
     #[must_use]
     pub fn owns_code_permission(&self, permission: &crate::CodePermission) -> bool {
         !self.closed && permission.belongs_to(&self.code_permission)
+    }
+
+    fn require_mutation_permission(
+        &self,
+        permission: &crate::CodePermission,
+    ) -> Result<(), crate::CodePermissionRejection> {
+        if self.closed {
+            return Err(crate::CodePermissionRejection::Closed);
+        }
+        if !permission.belongs_to(&self.code_permission) {
+            return Err(crate::CodePermissionRejection::ForeignPermission);
+        }
+        if permission.purpose() != crate::CodePermissionPurpose::Mutation {
+            return Err(crate::CodePermissionRejection::WrongPurpose);
+        }
+        Ok(())
     }
 
     /// Admit a call that resolves by MFA into the exact current generation.

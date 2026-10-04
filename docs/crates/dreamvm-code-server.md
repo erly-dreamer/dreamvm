@@ -832,3 +832,10 @@ Closed code servers reject new permission admission without taking source
 state, and retained permissions no longer qualify publication after closure.
 The remaining writer and tracer consumer joins must preserve that same closed
 state before activating this exclusion protocol.
+
+Publication-aware staged preparation borrows the exact mutation permission
+through its prepared commit owner. Closed, foreign and wrong-purpose refusal
+occurs before token withdrawal, preserving the caller's staged vector for its
+existing retry or retirement protocol. Once admitted, ordinary validation and
+abort behavior remain unchanged. Other canonical writer joins and the tracer
+consumer remain required before the exclusion gate is active.

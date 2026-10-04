@@ -24,6 +24,21 @@ pub enum CodePermissionPurpose {
     Mutation,
 }
 
+/// A retained permission cannot authorize this code mutation.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum CodePermissionRejection {
+    /// The code server has closed.
+    #[error("code server is closed")]
+    Closed,
+    /// The permission belongs to another code server or has been released.
+    #[error("code permission belongs to another authority")]
+    ForeignPermission,
+    /// The permission admits callback observation rather than code mutation.
+    #[error("code permission does not admit mutation")]
+    WrongPurpose,
+}
+
 /// Move-only exclusion token owned outside the code-server registry lock.
 ///
 /// The token alone does not qualify a module or admit a callback. Drop releases
