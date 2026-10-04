@@ -72,7 +72,8 @@ fn dream_bin() -> PathBuf {
 /// settings tuple so the comparison is on the OPTION LIST -- the part that is
 /// canonicalised and the part tools pattern-match.
 const PROBE_BODY: &str = r#"
-    Pr = fun(K, V) -> io:format("~s=~p~n", [K, V]) end,
+    %% Keep complete terms on one line for the key=value verdict filter.
+    Pr = fun(K, V) -> io:format("~s=~0p~n", [K, V]) end,
     Clean = fun({_Pid, Opts}) -> {pid, Opts}; (X) -> X end,
 
     %% ===== system_monitor: canonical order + clamps + removal + badarg =====
