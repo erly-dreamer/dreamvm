@@ -1301,6 +1301,50 @@ pub(crate) enum PendingResidentSend {
 }
 
 impl PendingResidentSend {
+    /// Move one ordered custom event out while its original send remains parked.
+    pub(crate) fn take_custom_trace_event(
+        &mut self,
+    ) -> Option<(usize, PendingResidentOrdinarySendTrace)> {
+        let Self::Prepared { ordinary, .. } = self else {
+            return None;
+        };
+        let index = ordinary.iter().position(|entry| {
+            matches!(
+                entry,
+                PendingResidentOrdinarySendTrace::CustomRecipe { .. }
+                    | PendingResidentOrdinarySendTrace::ModuleEvent(_)
+            )
+        })?;
+        Some((
+            index,
+            std::mem::replace(
+                &mut ordinary[index],
+                PendingResidentOrdinarySendTrace::CallbackInFlight,
+            ),
+        ))
+    }
+
+    /// Restore that exact event before any original payload continuation runs.
+    pub(crate) fn restore_custom_trace_event(
+        &mut self,
+        index: usize,
+        event: PendingResidentOrdinarySendTrace,
+    ) {
+        let Self::Prepared { ordinary, .. } = self else {
+            panic!("custom callback retains its prepared send");
+        };
+        assert!(
+            matches!(
+                ordinary.get(index),
+                Some(PendingResidentOrdinarySendTrace::CallbackInFlight)
+            ),
+            "the exact ordered trace slot owns one callback loan"
+        );
+        ordinary[index] = event;
+    }
+}
+
+impl PendingResidentSend {
     /// Retain one source-free Rustler NIF message and its synchronous result
     /// until the caller-owner send terminal commits or rejects it.
     pub(crate) fn rustler_nif(
@@ -1976,7 +2020,16 @@ pub(crate) enum PendingResidentOrdinarySendTrace {
     Recipe {
         tracer: dreamvm_trace::registry::SelectedTraceDestination,
         recipe: dreamvm_process::ResidentSendTraceRecipe,
+        flags: u32,
     },
+    CustomRecipe {
+        module: erly_symbols::Atom,
+        state: dreamvm_term::OwnedTerm,
+        parts: dreamvm_process::inbox::ResidentTracePortParts,
+        flags: u32,
+    },
+    ModuleEvent(crate::selected_tracer_event::SelectedTracerEvent),
+    CallbackInFlight,
     Ready(dreamvm_process::PreparedResidentSignalDelivery),
     Port(PendingSelectedPortTrace),
     PortBatch {

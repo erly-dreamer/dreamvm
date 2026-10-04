@@ -18748,6 +18748,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let ordinary_message = ordinary_messages
                             .next()
                             .expect("one port trace source exists for every frozen route");
+                        let flags = route.flags;
                         let prepared =
                             dreamvm_bif_erlang::trace::prepare_unconditional_selected_send_event(
                                 route,
@@ -18775,7 +18776,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 return Err(RunningResidentSendSettlement::Fatal(failure));
                             }
                         };
-                        ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe });
+                        ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe, flags });
                     }
                 }
                 debug_assert!(ordinary_messages.next().is_none());
@@ -18858,6 +18859,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         return Err(RunningResidentSendSettlement::Fatal(Failure::Detach));
                     }
                     for (route, ordinary_message) in routes.into_iter().zip(ordinary_messages) {
+                        let flags = route.flags;
                         let prepared =
                             dreamvm_bif_erlang::trace::prepare_unconditional_selected_send_event(
                                 route,
@@ -18883,7 +18885,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 return Err(RunningResidentSendSettlement::Fatal(failure));
                             }
                         };
-                        ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe });
+                        ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe, flags });
                     }
                 }
                 None => {
@@ -18901,6 +18903,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .zip(ordinary_messages)
                         .zip(authored_trace_targets)
                     {
+                        let flags = route.flags;
                         let prepared = dreamvm_bif_erlang::trace::
                                 prepare_unconditional_selected_send_event_with_owned_target(
                                     route,
@@ -18927,7 +18930,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 return Err(RunningResidentSendSettlement::Fatal(failure));
                             }
                         };
-                        ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe });
+                        ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe, flags });
                     }
                 }
             }
@@ -19246,7 +19249,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             let sender = self.process().pid.clone();
             for (route, ordinary_message) in routes.into_iter().zip(ordinary_messages) {
-                let (tracer, recipe) =
+                let flags = route.flags;
+                        let (tracer, recipe) =
                     match dreamvm_bif_erlang::trace::prepare_unconditional_selected_send_event(
                         route,
                         ordinary_message,
@@ -19265,7 +19269,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return Err(RunningResidentSendSettlement::Fatal(failure));
                         }
                     };
-                ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe });
+                ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe, flags });
             }
             let seq_trace = match (seq_trace_event, seq_trace_receiver) {
                 (None, _) => None,
@@ -19403,7 +19407,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             let sender = self.process().pid.clone();
             for (route, ordinary_message) in routes.into_iter().zip(ordinary_messages) {
-                let (tracer, recipe) =
+                let flags = route.flags;
+                        let (tracer, recipe) =
                     match dreamvm_bif_erlang::trace::prepare_unconditional_selected_send_event(
                         route,
                         ordinary_message,
@@ -19422,7 +19427,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return Err(RunningResidentSendSettlement::Fatal(failure));
                         }
                     };
-                ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe });
+                ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe, flags });
             }
             PendingResidentSend::Prepared {
                 completion: crate::task::PendingResidentSendCompletion::RuntimeDebugger(request),
@@ -19585,7 +19590,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             let sender = self.process().pid.clone();
             for (route, ordinary_message) in routes.into_iter().zip(ordinary_messages) {
-                let (tracer, recipe) =
+                let flags = route.flags;
+                        let (tracer, recipe) =
                     match dreamvm_bif_erlang::trace::prepare_unconditional_selected_send_event(
                         route,
                         ordinary_message,
@@ -19604,7 +19610,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return Err(RunningResidentSendSettlement::Fatal(failure));
                         }
                     };
-                ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe });
+                ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe, flags });
             }
             let seq_trace = match (seq_trace_event, seq_trace_receiver) {
                 (None, _) => None,
@@ -19875,8 +19881,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         match state {
             Trace::Recipe {
+                tracer: SelectedTraceDestination::Module { module, state },
+                recipe, flags,
+            } if module.as_str() != "erl_tracer" => RunningOrdinarySendTraceAdvance::Ready(
+                Trace::CustomRecipe { module, state, parts: recipe.into_selected_port_parts(), flags }, 0),
+            Trace::Recipe {
                 tracer: tracer @ SelectedTraceDestination::Module { .. },
                 recipe,
+                flags,
             } => match selected_builtin_tracer_destination(&tracer, recipe.tracee(), port_table) {
                 Ok(Some(destination)) => Self::advance_selected_ordinary_send_trace(
                     context,
@@ -19884,6 +19896,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Trace::Recipe {
                         tracer: destination,
                         recipe,
+                flags,
                     },
                 ),
                 Ok(None) => RunningOrdinarySendTraceAdvance::Ready(Trace::Dropped, 0),
@@ -19892,6 +19905,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Trace::Recipe {
                 tracer: SelectedTraceDestination::Process(tracer),
                 recipe,
+                flags,
             } => {
                 let route = match context.state.prepare_resident_delivery_route(&tracer) {
                     Ok(Some(route)) => route,
@@ -19901,6 +19915,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             Trace::Recipe {
                                 tracer: SelectedTraceDestination::Process(tracer),
                                 recipe,
+                flags,
                             },
                             0,
                             crate::task::SelectedPortTracePending::ResourceRefusal,
@@ -19915,6 +19930,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         Trace::Recipe {
                             tracer: SelectedTraceDestination::Process(tracer),
                             recipe: failure.into_recipe(),
+                            flags,
                         },
                         0,
                         crate::task::SelectedPortTracePending::ResourceRefusal,
@@ -19924,6 +19940,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Trace::Recipe {
                 tracer: SelectedTraceDestination::Port(port),
                 recipe,
+                flags,
             } => Self::advance_selected_ordinary_port_trace(
                 crate::task::PendingSelectedPortTrace::new(port, recipe.into_selected_port_parts()),
             ),
@@ -20090,7 +20107,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return fatal(Failure::Detach, incident.is_some(), incident);
                 }
                 for (route, message) in routes.into_iter().zip(ordinary_sources) {
-                    let (tracer, recipe) =
+                    let flags = route.flags;
+                        let (tracer, recipe) =
                         match dreamvm_bif_erlang::trace::prepare_unconditional_selected_send_event(
                             route,
                             message,
@@ -20113,7 +20131,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 );
                             }
                         };
-                    ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe });
+                    ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe, flags });
                 }
                 let seq_trace = match (seq_source, seq_trace_receiver) {
                     (None, _) => None,
@@ -20473,6 +20491,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
                 PendingResidentOrdinarySendTrace::Recipe { .. }
+                | PendingResidentOrdinarySendTrace::CustomRecipe { .. }
+                | PendingResidentOrdinarySendTrace::ModuleEvent(_)
+                | PendingResidentOrdinarySendTrace::CallbackInFlight
                 | PendingResidentOrdinarySendTrace::Port(_) => {
                     unreachable!("all selected send traces prepare before publication")
                 }

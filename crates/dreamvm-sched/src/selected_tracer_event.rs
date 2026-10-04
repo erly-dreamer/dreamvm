@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
 use dreamvm_bif_traits::{NifCallOutcome, NifResourceCallbackEnv, SelectedTracerCallbackOperation};
 use dreamvm_code_server::CodeServer;
-use dreamvm_process::ResidentTracePortParts;
+use dreamvm_process::inbox::ResidentTracePortParts;
 use dreamvm_term::{OwnedTerm, VmIdentityDomain};
 use erly_symbols::Atom;
 
