@@ -349,6 +349,47 @@ pub struct SelectedTraceMatchProgram {
     ets_node_owners: Vec<Option<OwnedTermNodeSource>>,
 }
 
+/// VM-qualified opaque owner of an ETS table-dialect compiled program.
+///
+/// The reference payload owns the syntax source directly. It has no directory
+/// entry or serialized recovery association and contains no process word.
+#[doc(hidden)]
+pub struct SelectedEtsCompiledMatchSpec {
+    vm: dreamvm_term::VmIdentityDomain,
+    program: Arc<SelectedTraceMatchProgram>,
+}
+
+impl SelectedEtsCompiledMatchSpec {
+    /// Retain a completed table-dialect program in its creating VM.
+    /// Trace-dialect and standalone object patterns are not compiled specs.
+    #[must_use]
+    pub fn new(
+        vm: dreamvm_term::VmIdentityDomain,
+        program: Arc<SelectedTraceMatchProgram>,
+    ) -> Option<Self> {
+        program.is_ets_match_spec().then_some(Self { vm, program })
+    }
+
+    /// Recover the exact program only from a local reference and matching
+    /// concrete payload in the original VM domain.
+    #[must_use]
+    pub fn from_reference(
+        vm: &dreamvm_term::VmIdentityDomain,
+        identity: &dreamvm_term::Ref,
+        payload: Option<&dreamvm_term::MagicPayload>,
+    ) -> Option<Arc<SelectedTraceMatchProgram>> {
+        identity.local_parts(vm)?;
+        let compiled = payload?.downcast_ref::<Self>()?;
+        compiled.vm.same_vm(vm).then(|| Arc::clone(&compiled.program))
+    }
+
+    /// Wrap this owner in the canonical in-term magic payload.
+    #[must_use]
+    pub fn into_payload(self) -> dreamvm_term::MagicPayload {
+        dreamvm_term::MagicPayload::new(Arc::new(self))
+    }
+}
+
 impl dreamvm_trace::registry::SelectedTraceMatchProgram for SelectedTraceMatchProgram {
     fn source_for_trace_info(&self) -> OwnedTerm {
         SelectedTraceMatchProgram::source_for_trace_info(self)

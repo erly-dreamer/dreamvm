@@ -70,7 +70,7 @@ pub use selected_store::{
 };
 
 pub use selected_trace_match::{
-    MAX_SELECTED_TRACE_PATTERN_NODES, SelectedEtsPatternMatchCapacity,
+    MAX_SELECTED_TRACE_PATTERN_NODES, SelectedEtsCompiledMatchSpec, SelectedEtsPatternMatchCapacity,
     SelectedEtsPatternMatchProgress, SelectedEtsPatternMatchRejection,
     SelectedEtsPatternMatchWorkspace, SelectedTraceBodyOutcome, SelectedTraceCallOpcode,
     SelectedTraceInputPathId, SelectedTraceInputPathStep, SelectedTraceInputRole,
