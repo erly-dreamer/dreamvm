@@ -14,6 +14,13 @@ into the BIF crate for the types and constants.
 Keeping these primitives together lets the BIF surface, interpreter, and
 scheduler share the trace model without depending upward on a VM-aware crate.
 
+Selected tracee rows retain stable registration order and a non-repeating
+publication revision in the same canonical row. A guard-free association probe
+pins its exact session and prior row metadata; publication revalidates that
+receipt before consuming a retained callback result. Replacement keeps route
+ordering unchanged, while replacement, removal/reinsertion, and one-shot flag
+clearing invalidate prior snapshots. Revision space is admitted before effects.
+
 ## What it owns
 
 Three modules, all pure (no per-VM container, no I/O):

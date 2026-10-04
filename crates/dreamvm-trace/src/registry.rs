@@ -97,6 +97,15 @@ pub enum SelectedTraceDestination {
     Module { module: Atom, state: OwnedTerm },
 }
 
+/// Canonical ordering and mutation identity of one selected tracee row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct SelectedTraceeRegistration {
+    /// Stable linked-list order; replacement does not move the tracee.
+    pub registration_order: u64,
+    publication_revision: u64,
+}
+
 /// One tracee's selected tracer association.
 ///
 /// A session association stays weak so registry membership cannot keep a
@@ -692,7 +701,8 @@ pub struct TraceRegistry {
     /// Sole per-session tracee membership, effective flags, and exact tracer association.
     /// The last tuple field records when this tracee joined the session;
     /// updates retain that registration order.
-    pub selected_tracees: HashMap<ErlPid, (u32, SelectedTraceeAssociation, u64)>,
+    pub selected_tracees:
+        HashMap<ErlPid, (u32, SelectedTraceeAssociation, SelectedTraceeRegistration)>,
     /// Future process membership for this session. A new process imports this
     /// exact association at spawn; keeping it separate from the inverse
     /// `new_process_flags` pair preserves custom session and port/module
@@ -945,8 +955,9 @@ impl ErasedResource for TraceSessionHandle {
 /// OTP analog: the `erts_trace_session_list` linked list rooted at
 /// `erts_trace_session_0`.
 /// The second field is the next selected per-tracee registration ordinal.
+/// The third supplies non-repeating publication revisions for canonical rows.
 #[derive(Debug, Default)]
-pub struct SessionMap(pub HashMap<u64, TraceRegistry>, u64);
+pub struct SessionMap(pub HashMap<u64, TraceRegistry>, u64, u64);
 
 /// Selected tracee admission rejected before any trace flag publication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1010,6 +1021,23 @@ pub struct SelectedTraceePublicationFailure {
 pub struct SelectedTraceeReservation {
     session_id: u64,
     session_handle: Option<Arc<SelectedTraceSessionHandle>>,
+}
+
+/// Exact target row retained through a guard-free association probe.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct SelectedTraceeSnapshot {
+    reservation: SelectedTraceeReservation,
+    previous: Option<(u32, SelectedTraceeAssociation, SelectedTraceeRegistration)>,
+}
+
+impl SelectedTraceeSnapshot {
+    /// Borrow the frozen effective flags and association.
+    pub fn previous(&self) -> Option<(u32, &SelectedTraceeAssociation)> {
+        self.previous
+            .as_ref()
+            .map(|(flags, association, _)| (*flags, association))
+    }
 }
 
 /// Session state prepended to one ordered link signal by its sender.
@@ -1133,13 +1161,24 @@ impl SessionMap {
                     0
                 },
                 association: association.clone(),
-                registration_order: *registration_order,
+                registration_order: registration_order.registration_order,
                 session_handle,
             });
         }
         // OTP prepends each trace-change signal while visiting source newest
         // first. The target therefore applies oldest first and prepends newer
         // memberships ahead of it.
+        self.2
+            .checked_add(
+                u64::try_from(
+                    changes
+                        .iter()
+                        .filter(|change| change.flags_off != 0)
+                        .count(),
+                )
+                .map_err(|_| SelectedTraceePublicationRejection::Allocation)?,
+            )
+            .ok_or(SelectedTraceePublicationRejection::Allocation)?;
         changes.sort_unstable_by_key(|change| change.registration_order);
         Ok(SelectedLinkTraceInheritance { changes })
     }
@@ -1183,7 +1222,7 @@ impl SessionMap {
                         *flags & TRACEE_FLAGS,
                         clear_spawn | clear_link,
                         association,
-                        *order,
+                        order.registration_order,
                     )
                 } else if let Some((flags, association)) = row.selected_new_process_trace.as_ref() {
                     (*flags & TRACEE_FLAGS, 0, association, session_id)
@@ -1208,6 +1247,17 @@ impl SessionMap {
                 session_handle,
             });
         }
+        self.2
+            .checked_add(
+                u64::try_from(
+                    changes
+                        .iter()
+                        .filter(|change| change.flags_off != 0)
+                        .count(),
+                )
+                .map_err(|_| SelectedTraceePublicationRejection::Allocation)?,
+            )
+            .ok_or(SelectedTraceePublicationRejection::Allocation)?;
         changes.sort_unstable_by_key(|change| change.registration_order);
         Ok(SelectedLinkTraceInheritance { changes })
     }
@@ -1230,11 +1280,16 @@ impl SessionMap {
                     .0
                     .get_mut(&change.session_id)
                     .expect("the source trace guard retains its exact session");
-                let (flags, _, _) = row
+                let (flags, _, registration) = row
                     .selected_tracees
                     .get_mut(source)
                     .expect("the source trace guard retains its exact membership");
                 *flags &= !change.flags_off;
+                registration.publication_revision = self.2;
+                self.2 = self
+                    .2
+                    .checked_add(1)
+                    .expect("source revisions were admitted");
             }
         }
         self.0.values().fold(0, |flags, row| {
@@ -1295,6 +1350,21 @@ impl SessionMap {
         routes
             .try_reserve_exact(self.0.len())
             .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
+        let revisions = inheritance
+            .changes
+            .len()
+            .checked_add(
+                inheritance
+                    .changes
+                    .iter()
+                    .filter(|change| change.flags_off != 0)
+                    .count(),
+            )
+            .and_then(|count| u64::try_from(count).ok())
+            .ok_or(SelectedTraceePublicationRejection::Allocation)?;
+        self.2
+            .checked_add(revisions)
+            .ok_or(SelectedTraceePublicationRejection::Allocation)?;
         let mut next_order = self.1;
         for change in &inheritance.changes {
             let Some(row) = self.0.get(&change.session_id) else {
@@ -1343,7 +1413,7 @@ impl SessionMap {
             let (flags, association, order) = match update {
                 Some((_, SelectedTraceePublication::Set { flags, association })) => {
                     let order = match row.selected_tracees.get(target) {
-                        Some((_, _, order)) => *order,
+                        Some((_, _, order)) => order.registration_order,
                         None => {
                             // Publication follows source linked-list order.
                             let offset = changes
@@ -1359,7 +1429,9 @@ impl SessionMap {
                     (*flags, association, order)
                 }
                 _ => match row.selected_tracees.get(target) {
-                    Some((flags, association, order)) => (*flags, association, *order),
+                    Some((flags, association, order)) => {
+                        (*flags, association, order.registration_order)
+                    }
                     None => continue,
                 },
             };
@@ -1605,6 +1677,9 @@ impl SessionMap {
         session_id: u64,
         additional: usize,
     ) -> Result<SelectedTraceeReservation, SelectedTraceePublicationRejection> {
+        self.2
+            .checked_add(1)
+            .ok_or(SelectedTraceePublicationRejection::Allocation)?;
         let additional = u64::try_from(additional)
             .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
         self.1
@@ -1639,6 +1714,43 @@ impl SessionMap {
         })
     }
 
+    /// Pin the exact admitted session and current target row before leaving its guard.
+    pub fn snapshot_selected_tracee(
+        &self,
+        reservation: SelectedTraceeReservation,
+        tracee: &ErlPid,
+    ) -> SelectedTraceeSnapshot {
+        let previous = self
+            .0
+            .get(&reservation.session_id)
+            .and_then(|row| row.selected_tracees.get(tracee))
+            .cloned();
+        SelectedTraceeSnapshot {
+            reservation,
+            previous,
+        }
+    }
+
+    /// Revalidate the exact session and row without reading detached State.
+    pub fn selected_tracee_snapshot_matches(
+        &self,
+        snapshot: &SelectedTraceeSnapshot,
+        tracee: &ErlPid,
+    ) -> bool {
+        let Some(row) = self.0.get(&snapshot.reservation.session_id) else {
+            return false;
+        };
+        selected_tracee_reservation_matches(row, &snapshot.reservation)
+            && row
+                .selected_tracees
+                .get(tracee)
+                .map(|(_, _, registration)| *registration)
+                == snapshot
+                    .previous
+                    .as_ref()
+                    .map(|(_, _, registration)| *registration)
+    }
+
     /// Publish one selected tracee after its count terminal and process flags
     /// are accepted. `reserve_selected_tracee` must have admitted capacity
     /// under the same write guard before this call. The displaced association
@@ -1671,6 +1783,11 @@ impl SessionMap {
                 publication,
             });
         }
+        let publication_revision = self.2;
+        self.2 = self
+            .2
+            .checked_add(1)
+            .expect("publication revision was admitted");
         Ok(match publication {
             SelectedTraceePublication::Set { flags, association } => {
                 assert_ne!(flags, 0, "a zero-flag tracee is removed, not installed");
@@ -1680,7 +1797,7 @@ impl SessionMap {
                     "selected tracee publication requires reserved capacity"
                 );
                 let registration_order = match row.selected_tracees.get(&tracee) {
-                    Some((_, _, order)) => *order,
+                    Some((_, _, order)) => order.registration_order,
                     None => {
                         let order = self.1;
                         self.1 = self
@@ -1691,7 +1808,17 @@ impl SessionMap {
                     }
                 };
                 row.selected_tracees
-                    .insert(tracee, (flags, association, registration_order))
+                    .insert(
+                        tracee,
+                        (
+                            flags,
+                            association,
+                            SelectedTraceeRegistration {
+                                registration_order,
+                                publication_revision,
+                            },
+                        ),
+                    )
                     .map(|(flags, association, _)| (flags, association))
             }
             SelectedTraceePublication::Remove => row
@@ -1762,7 +1889,7 @@ impl SessionMap {
                 session_id,
                 destination,
                 flags: *flags,
-                registration_order: *registration_order,
+                registration_order: registration_order.registration_order,
             });
         }
         routes.sort_unstable_by_key(|route| std::cmp::Reverse(route.registration_order));

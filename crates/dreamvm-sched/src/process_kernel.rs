@@ -71538,18 +71538,22 @@ mod tests {
         let vm = Arc::new(dreamvm_bif_erlang::VmRegistries::new());
         {
             let mut sessions = vm.trace.write().expect("test trace registry");
-            let default = sessions.get_or_default_mut(SESSION_DEFAULT);
-            for (order, target) in [(1, &taskless), (2, &host)] {
-                default.selected_tracees.insert(
-                    target.clone(),
-                    (
-                        TRACE_RECEIVE,
-                        SelectedTraceeAssociation::Direct(SelectedTraceDestination::Process(
-                            tracer.clone(),
-                        )),
-                        order,
-                    ),
-                );
+            for target in [&taskless, &host] {
+                let reservation = sessions
+                    .reserve_selected_tracee(SESSION_DEFAULT, 1)
+                    .expect("test membership reserves");
+                sessions
+                    .publish_selected_tracee(
+                        &reservation,
+                        target.clone(),
+                        dreamvm_trace::registry::SelectedTraceePublication::Set {
+                            flags: TRACE_RECEIVE,
+                            association: SelectedTraceeAssociation::Direct(
+                                SelectedTraceDestination::Process(tracer.clone()),
+                            ),
+                        },
+                    )
+                    .expect("test membership publishes");
             }
         }
         kernel.set_vm_registries(vm);
