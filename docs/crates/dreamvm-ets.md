@@ -42,7 +42,10 @@ result import builds the reference before the source holder retires.
 `is_compiled_ms/1` checks the local reference and concrete program payload in
 the original VM domain. Ordinary references and other magic payloads return
 `false`. The payload owns its immutable syntax source directly and publishes
-no directory entry or serialized recovery association.
+no strong directory owner. The existing VM-qualified ETS registry retains a
+weak recovery observer, so serialized references recover the live payload only
+in the original VM. Payload retirement removes that observer outside program
+retirement; serialized bytes do not extend program lifetime.
 `match_spec_run_r/3` retains the exact compiled program, input cursor, and
 arbitrary accumulator through the same ETS holder. Each projected head is
 detached through the complete-root source transaction and evaluated with the

@@ -352,26 +352,42 @@ pub struct SelectedTraceMatchProgram {
 /// VM-qualified opaque owner of an ETS table-dialect compiled program.
 ///
 /// The reference payload owns the syntax source directly. It has no directory
-/// entry or serialized recovery association and contains no process word.
+/// strong entry and contains no process word. The existing ETS registry retains
+/// only a weak same-VM recovery observer.
 #[doc(hidden)]
 pub struct SelectedEtsCompiledMatchSpec {
     vm: dreamvm_term::VmIdentityDomain,
+    registry: std::sync::Weak<crate::ResidentEtsRegistry>,
+    identity: dreamvm_term::Ref,
     program: Arc<SelectedTraceMatchProgram>,
 }
 
 impl SelectedEtsCompiledMatchSpec {
-    /// Retain a completed table-dialect program in its creating VM.
-    /// Trace-dialect and standalone object patterns are not compiled specs.
-    #[must_use]
+    /// Prepare a weakly recoverable table program in its creating VM.
+    ///
+    /// # Errors
+    /// Reports refused recovery-observer capacity before publication.
     pub fn new(
-        vm: dreamvm_term::VmIdentityDomain,
+        registry: Arc<crate::ResidentEtsRegistry>,
+        identity: dreamvm_term::Ref,
         program: Arc<SelectedTraceMatchProgram>,
-    ) -> Option<Self> {
-        program.is_ets_match_spec().then_some(Self { vm, program })
+    ) -> Result<Option<dreamvm_term::MagicPayload>, std::collections::TryReserveError> {
+        if !program.is_ets_match_spec()
+            || identity.local_parts(registry.identity_domain()).is_none()
+        {
+            return Ok(None);
+        }
+        let owner = Arc::new(Self {
+            vm: registry.identity_domain().clone(),
+            registry: Arc::downgrade(&registry),
+            identity,
+            program,
+        });
+        registry.publish_compiled_match_spec(&owner)?;
+        Ok(Some(Self::payload(owner)))
     }
 
-    /// Recover the exact program only from a local reference and matching
-    /// concrete payload in the original VM domain.
+    /// Recover only the exact local payload in its original VM domain.
     #[must_use]
     pub fn from_reference(
         vm: &dreamvm_term::VmIdentityDomain,
@@ -380,13 +396,42 @@ impl SelectedEtsCompiledMatchSpec {
     ) -> Option<Arc<SelectedTraceMatchProgram>> {
         identity.local_parts(vm)?;
         let compiled = payload?.downcast_ref::<Self>()?;
-        compiled.vm.same_vm(vm).then(|| Arc::clone(&compiled.program))
+        (compiled.vm.same_vm(vm) && compiled.identity == *identity)
+            .then(|| Arc::clone(&compiled.program))
     }
 
-    /// Wrap this owner in the canonical in-term magic payload.
-    #[must_use]
-    pub fn into_payload(self) -> dreamvm_term::MagicPayload {
-        dreamvm_term::MagicPayload::new(Arc::new(self))
+    pub(crate) fn identity(&self) -> &dreamvm_term::Ref {
+        &self.identity
+    }
+
+    pub(crate) fn payload(owner: Arc<Self>) -> dreamvm_term::MagicPayload {
+        dreamvm_term::MagicPayload::with_save_hook(owner, save_compiled_match_spec)
+    }
+}
+
+fn save_compiled_match_spec(
+    opaque: &Arc<dyn std::any::Any + Send + Sync>,
+    identity: &dreamvm_term::Ref,
+) -> Result<(), dreamvm_term::MagicReferenceSaveError> {
+    let owner = Arc::clone(opaque)
+        .downcast::<SelectedEtsCompiledMatchSpec>()
+        .expect("compiled match-spec payload type is fixed");
+    if owner.identity != *identity || identity.local_parts(&owner.vm).is_none() {
+        return Err(dreamvm_term::MagicReferenceSaveError::IdentityMismatch);
+    }
+    owner
+        .registry
+        .upgrade()
+        .ok_or(dreamvm_term::MagicReferenceSaveError::IdentityMismatch)?
+        .validate_compiled_match_spec(&owner)
+}
+
+impl Drop for SelectedEtsCompiledMatchSpec {
+    fn drop(&mut self) {
+        if let Some(registry) = self.registry.upgrade() {
+            registry.remove_compiled_match_spec(&self.identity);
+        }
+        // Program fields retire after the observer lock has been released.
     }
 }
 

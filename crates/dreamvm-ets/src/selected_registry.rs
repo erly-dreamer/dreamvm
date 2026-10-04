@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::Instant;
 
 use dreamvm_term::{
@@ -1644,6 +1644,7 @@ pub struct ResidentEtsRegistry {
     tables: RwLock<HashMap<TableId, Arc<ResidentEtsTable>>>,
     names: RwLock<HashMap<Atom, TableId>>,
     references: RwLock<HashMap<Ref, TableId>>,
+    compiled_specs: RwLock<HashMap<Ref, Weak<crate::SelectedEtsCompiledMatchSpec>>>,
     next_id: RwLock<u64>,
     max_tables: RwLock<u32>,
     directory_generation: RwLock<u64>,
@@ -1661,10 +1662,56 @@ impl ResidentEtsRegistry {
             tables: RwLock::new(HashMap::new()),
             names: RwLock::new(HashMap::new()),
             references: RwLock::new(HashMap::new()),
+            compiled_specs: RwLock::new(HashMap::new()),
             next_id: RwLock::new(1),
             max_tables: RwLock::new(Self::DEFAULT_MAX_TABLES),
             directory_generation: RwLock::new(0),
         }
+    }
+
+    pub(crate) fn publish_compiled_match_spec(
+        self: &Arc<Self>,
+        owner: &Arc<crate::SelectedEtsCompiledMatchSpec>,
+    ) -> Result<(), std::collections::TryReserveError> {
+        let recovery: Arc<dyn dreamvm_term::MagicReferenceRecovery> = self.clone();
+        self.vm
+            .bind_magic_reference_recovery(Arc::downgrade(&recovery));
+        let mut entries = self
+            .compiled_specs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.try_reserve(1)?;
+        assert!(
+            !entries.contains_key(owner.identity()),
+            "minted compiled identity is unique"
+        );
+        entries.insert(owner.identity().clone(), Arc::downgrade(owner));
+        Ok(())
+    }
+
+    pub(crate) fn validate_compiled_match_spec(
+        &self,
+        owner: &Arc<crate::SelectedEtsCompiledMatchSpec>,
+    ) -> Result<(), dreamvm_term::MagicReferenceSaveError> {
+        let entries = self
+            .compiled_specs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entries
+            .get(owner.identity())
+            .is_some_and(|entry| Weak::ptr_eq(entry, &Arc::downgrade(owner)))
+        {
+            Ok(())
+        } else {
+            Err(dreamvm_term::MagicReferenceSaveError::IdentityMismatch)
+        }
+    }
+
+    pub(crate) fn remove_compiled_match_spec(&self, identity: &Ref) {
+        self.compiled_specs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(identity);
     }
 
     fn tables(&self) -> RwLockReadGuard<'_, HashMap<TableId, Arc<ResidentEtsTable>>> {
@@ -3548,5 +3595,19 @@ mod tests {
             ResidentEtsBinaryInfoProgress::End,
             "a keyed cursor does not enter a second table key"
         );
+    }
+}
+
+impl dreamvm_term::MagicReferenceRecovery for ResidentEtsRegistry {
+    fn recover_magic_reference(&self, identity: &Ref) -> Option<MagicPayload> {
+        identity.local_parts(&self.vm)?;
+        let owner = {
+            let entries = self
+                .compiled_specs
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            entries.get(identity)?.upgrade()
+        }?;
+        Some(crate::SelectedEtsCompiledMatchSpec::payload(owner))
     }
 }

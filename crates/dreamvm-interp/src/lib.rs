@@ -20251,6 +20251,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: ResidentEtsRequest,
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(&request)?;
+        #[cfg(feature = "test-observability")]
+        if std::env::var_os("DREAM_ETS_RUN_DIAGNOSTIC").is_some() {
+            let stage = match &self.resident_ets.as_ref().expect("validated holder").stage {
+                ResidentEtsStage::RunNext => "run-next",
+                ResidentEtsStage::RunCandidateDetach => "run-candidate-detach",
+                ResidentEtsStage::RunCallback => "run-callback",
+                ResidentEtsStage::MatchResultPlan { .. } => "run-result-plan",
+                ResidentEtsStage::ResultImport { .. } => "run-result-import",
+                ResidentEtsStage::RunAttachNext => "run-attach-next",
+                ResidentEtsStage::RunAttachBuild => "run-attach-build",
+                _ => "other",
+            };
+            eprintln!("C1_ETS_RUN_ABORT stage={stage}");
+        }
+
         if let Some(holder) = self.selected_call_trace.as_ref()
             && matches!(&holder.purpose, SelectedCallTracePurpose::EtsPredicate { ets_generation, owner }
                 if *ets_generation == request.generation && owner.same_dispatch_owner(&request.owner))
@@ -21517,9 +21532,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             session.apply_bounded(dreamvm_term::SelectedTermBuildStep::Cons, 1)?;
             session.finish()
         })();
-        result.map_err(|failure| match failure {
-            RegionSetTermBuildRejection::Allocation => ResidentEtsFailure::Allocation,
-            _ => ResidentEtsFailure::Projection,
+        result.map_err(|failure| {
+            #[cfg(feature = "test-observability")]
+            if std::env::var_os("DREAM_ETS_RUN_DIAGNOSTIC").is_some() {
+                eprintln!("C1_ETS_RUN_CONS_PLAN failure={failure:?}");
+            }
+            match failure {
+                RegionSetTermBuildRejection::Allocation => ResidentEtsFailure::Allocation,
+                _ => ResidentEtsFailure::Projection,
+            }
         })
     }
 
@@ -21655,9 +21676,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_ref()
             .ok_or(ResidentEtsFailure::StaleRequest)?
             .clone();
-        let payload = dreamvm_ets::SelectedEtsCompiledMatchSpec::new(vm, program)
-            .ok_or(ResidentEtsFailure::Projection)?
-            .into_payload();
+        let payload = dreamvm_ets::SelectedEtsCompiledMatchSpec::new(
+            Arc::clone(&holder.registry),
+            identity.clone(),
+            program,
+        )
+        .map_err(|_| ResidentEtsFailure::Allocation)?
+        .ok_or(ResidentEtsFailure::Projection)?;
         let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
             if !roots.is_empty() {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -59625,6 +59650,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         let valid_list = match list {
                             Ok(valid) => valid,
                             Err(_) => {
+                                #[cfg(feature = "test-observability")]
+                                if std::env::var_os("DREAM_ETS_RUN_DIAGNOSTIC").is_some() {
+                                    eprintln!("C1_ETS_RUN_PROJECTION stage=input-shape");
+                                }
                                 return Some(Err(InterpError::EtsSettlementFailed(
                                     ResidentEtsFailure::Projection,
                                 )));
@@ -59656,6 +59685,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 continue;
                             }
                             Err(_) => {
+                                #[cfg(feature = "test-observability")]
+                                if std::env::var_os("DREAM_ETS_RUN_DIAGNOSTIC").is_some() {
+                                    eprintln!("C1_ETS_RUN_PROJECTION stage=compiled-payload");
+                                }
                                 return Some(Err(InterpError::EtsSettlementFailed(
                                     ResidentEtsFailure::Projection,
                                 )));
@@ -59668,6 +59701,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         ) {
                             Ok(empty) => empty,
                             Err(_) => {
+                                #[cfg(feature = "test-observability")]
+                                if std::env::var_os("DREAM_ETS_RUN_DIAGNOSTIC").is_some() {
+                                    eprintln!("C1_ETS_RUN_PROJECTION stage=input-empty");
+                                }
                                 return Some(Err(InterpError::EtsSettlementFailed(
                                     ResidentEtsFailure::Projection,
                                 )));
