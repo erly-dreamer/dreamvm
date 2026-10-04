@@ -217,6 +217,14 @@ fn alarm_handler_set_clear_get_match_c_beam_on_beam_stack() {
              {S0, S1, S2, S3, S4}.\n";
     compile(&erlc, &dir, "alarm_handler_probe", driver_src);
 
+    // Real kernel/logger I/O polls selected traps that use Tokio's blocking
+    // worker and reactor. Keep that context alive throughout scheduler teardown.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("alarm-handler I/O runtime");
+    let _runtime_guard = runtime.handle().enter();
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
