@@ -124,6 +124,8 @@ fn n_scheds(n: usize) -> (Vec<Scheduler>, Placement) {
     let placement: Placement = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
 
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
     let primary = Scheduler::new(AtomTable::default(), bifs);
@@ -148,6 +150,16 @@ fn enable_receive_trace(
     target: &DreamPid,
     tracer: &DreamPid,
 ) -> erly_etf::Term {
+    run_trace_fixture(scheds, placement, target, tracer, "enable_receive_trace")
+}
+
+fn run_trace_fixture(
+    scheds: &mut [Scheduler],
+    placement: &Placement,
+    target: &DreamPid,
+    tracer: &DreamPid,
+    function_name: &str,
+) -> erly_etf::Term {
     let scheduler = &mut scheds[SCHED_0];
     for name in ["otp/erlang", "otp/erts_internal"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
@@ -167,7 +179,7 @@ fn enable_receive_trace(
         .expect("activate trace caller");
     let function = scheduler
         .atom_table()
-        .intern("enable_receive_trace")
+        .intern(function_name)
         .expect("entry atom");
     let entry = scheduler
         .prepare_selected_direct_entry(
@@ -272,4 +284,23 @@ fn tracing_a_self_owned_process_still_reports_one_match() {
         flags, 0,
         "the completed trace call must set the target's PCB trace flags"
     );
+}
+
+#[test]
+fn builtin_module_tracer_preserves_public_wrapper_and_readback() {
+    let (mut scheds, placement) = n_scheds(2);
+    let target = spawn_parked_receiver(&mut scheds[SCHED_1], "builtin_target");
+    placement.lock().unwrap().insert(
+        local_pid_key(&target, scheds[SCHED_1].vm_identity_domain()),
+        SCHED_1,
+    );
+    let tracer = spawn_parked_receiver(&mut scheds[SCHED_0], "builtin_tracer");
+    let result = run_trace_fixture(
+        &mut scheds,
+        &placement,
+        &target,
+        &tracer,
+        "builtin_module_trace",
+    );
+    assert_eq!(result, erly_etf::Term::Atom("builtin_module_ok".into()));
 }

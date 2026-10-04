@@ -10,7 +10,7 @@
 -export([add/2, call_add/2, traced_call_add/2, profiled_call_add/2,
          deopt_call_add/2, send_msg/2, recv_one/0, spawn_child/0,
          do_gc/0, do_nothing_exit/0]).
--export([enable_receive_trace/2, enable_send_trace/2]).
+-export([enable_receive_trace/2, enable_send_trace/2, builtin_module_trace/2]).
 -export([open_ip_tracer/1, ip_tracer_owner/0, send_via_ip_tracer/3]).
 -export([run_chain/1, chain_f/1, chain_g/1, chain_h/1]).
 
@@ -116,3 +116,21 @@ send_via_ip_tracer(To, Msg, Port) ->
     1 = erlang:trace(self(), true, [send, call, {tracer, Port}]),
     1 = erlang:trace(self(), false, [call]),
     send_msg(To, Msg).
+
+%% Exercise the public wrapper before the shared selected legacy producer.
+builtin_module_trace(Target, Tracer) ->
+    1 = erlang:trace(Target, true, ['receive', {tracer, erl_tracer, Tracer}]),
+    {tracer, Tracer} = erlang:trace_info(Target, tracer),
+    1 = erlang:trace(Target, false, ['receive']),
+    Missing = try erlang:trace(Target, nope,
+                              [{tracer, nonexistent_trace_module, Tracer}]) of
+                  Value -> {unexpected, Value}
+              catch error:Reason -> Reason
+              end,
+    undef = Missing,
+    Unregistered = try erlang:trace(Target, nope, [{tracer, lists, Tracer}]) of
+                       Value2 -> {unexpected, Value2}
+                   catch error:Reason2 -> Reason2
+                   end,
+    badarg = Unregistered,
+    builtin_module_ok.
