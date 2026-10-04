@@ -23,6 +23,7 @@ pub(crate) struct SelectedTracerEventContext {
     bifs: Arc<BifTable>,
     process_bifs: Arc<ProcessBifTable>,
     vm: VmIdentityDomain,
+    registries: Arc<dreamvm_bif_erlang::VmRegistries>,
 }
 
 impl SelectedTracerEventContext {
@@ -38,6 +39,7 @@ impl SelectedTracerEventContext {
             bifs: Arc::clone(&environment.bifs.bif_table),
             process_bifs: Arc::clone(&environment.bifs.process_bif_table),
             vm,
+            registries: Arc::clone(&environment.vm_registries),
         }
     }
 }
@@ -80,6 +82,7 @@ pub(crate) struct SelectedTracerEvent {
     callbacks: Option<SelectedTracerCallbacks>,
     status_result: Option<NifCallOutcome>,
     meta_probe: bool,
+    meta_row: Option<(u64, Arc<dreamvm_trace::registry::MfaKey>, u64)>,
     meta_decision: Option<SelectedMetaTraceProbeDecision>,
     enabled_result: Option<NifCallOutcome>,
     trace_result: Option<NifCallOutcome>,
@@ -100,6 +103,7 @@ impl SelectedTracerEvent {
             callbacks: None,
             status_result: None,
             meta_probe: false,
+            meta_row: None,
             meta_decision: None,
             enabled_result: None,
             trace_result: None,
@@ -107,8 +111,12 @@ impl SelectedTracerEvent {
         }
     }
 
-    pub(crate) fn into_meta_probe(mut self) -> Self {
+    pub(crate) fn into_meta_probe(
+        mut self,
+        row: (u64, Arc<dreamvm_trace::registry::MfaKey>, u64),
+    ) -> Self {
         self.meta_probe = true;
+        self.meta_row = Some(row);
         self
     }
 
@@ -157,6 +165,24 @@ impl SelectedTracerEvent {
             Err(failure) => return Ok(Err(failure)),
         };
         if matches!(self.phase, Phase::Complete | Phase::MetaProbeAccepted) {
+            return Ok(Ok(Progress::Complete { work }));
+        }
+        if self.meta_probe
+            && matches!(self.phase, Phase::Prepared)
+            && self
+                .meta_row
+                .as_ref()
+                .is_some_and(|(session, key, revision)| {
+                    !dreamvm_bif_erlang::trace::selected_meta_pattern_is_current(
+                        &context.registries,
+                        *session,
+                        key,
+                        *revision,
+                    )
+                })
+        {
+            self.phase = Phase::Complete;
+            self.meta_decision = Some(SelectedMetaTraceProbeDecision::Discard);
             return Ok(Ok(Progress::Complete { work }));
         }
         if self.callbacks.is_none() {
@@ -216,19 +242,11 @@ impl SelectedTracerEvent {
             ];
             self.phase = Phase::Complete;
             let outcome = invoke_selected_tracer_status(callbacks, environment, &status)?;
-            let decision = match &outcome {
-                NifCallOutcome::Return(value)
-                    if value.atom().is_some_and(|atom| atom.as_str() == "trace") =>
-                {
-                    None
-                }
-                NifCallOutcome::Return(value)
-                    if value.atom().is_some_and(|atom| atom.as_str() == "discard") =>
-                {
-                    Some(SelectedMetaTraceProbeDecision::Discard)
-                }
-                _ => Some(SelectedMetaTraceProbeDecision::Remove),
-            };
+            // erl_trace.c call_enabled_tracer normalizes status to trace
+            // unless the callback returns the exact remove atom.
+            let decision = matches!(&outcome, NifCallOutcome::Return(value)
+                if value.atom().is_some_and(|atom| atom.as_str() == "remove"))
+            .then_some(SelectedMetaTraceProbeDecision::Remove);
             self.status_result = Some(outcome);
             if let Some(decision) = decision {
                 self.meta_decision = Some(decision);
@@ -293,6 +311,7 @@ impl SelectedTracerEvent {
             callbacks,
             status_result,
             meta_probe: _,
+            meta_row: _,
             meta_decision: _,
             enabled_result,
             trace_result,

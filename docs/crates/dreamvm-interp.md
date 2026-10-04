@@ -24,6 +24,13 @@ destination before lending register inputs as local pins. The same request
 and allocation-free destination credit settle both fitting append and moving
 fallback; no literal intermediate becomes an execution root.
 
+Call routes retain their admitted immutable programs through scheduler retry;
+a later provider publication cannot replay a preceding event. Not-yet-probed
+meta routes qualify their exact canonical session and row revision before the
+first callback. Status removal clears only that tracer, preserving the
+installed breakpoint and match source. Ordinary post-match process flags and
+session membership remain live observations.
+
 Selected meta call continuations retain the accepted callback cohort through
 match evaluation, then move that same owner to final event emission. Detached
 route snapshots and callback owners use the existing post-lease retirement

@@ -14445,20 +14445,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return RunningResidentMaterialization::Fatal(Failure::ProgramGeneration);
             }
         };
-        if let Some(expected) = pending.provider_generation
-            && expected != current_provider_generation
-        {
-            let failure = task
-                .interp
-                .abort_selected_call_trace_emission(&pending.request)
-                .err()
-                .unwrap_or(Failure::ProgramGeneration);
-            assert!(task.pending_resident_materialization.is_none());
-            task.pending_resident_materialization = Some(
-                crate::task::PendingResidentMaterialization::CallTrace(pending),
-            );
-            return RunningResidentMaterialization::Fatal(failure);
-        }
         if let Some(custom) = &pending.custom {
             if matches!(
                 custom,
@@ -55766,6 +55752,7 @@ impl ProcessKernel {
         complete: bool,
         work: usize,
     ) -> SelectedCallTraceCallbackLoan {
+        let vm = self.vm_registries.as_ref().map(Arc::clone);
         let metrics = self
             .vm_registries
             .as_ref()
@@ -55820,6 +55807,16 @@ impl ProcessKernel {
                                 }
                             }
                         } else {
+                            if event.as_ref().is_some_and(|event| matches!(event.meta_probe_decision(),
+                                Some(crate::selected_tracer_event::SelectedMetaTraceProbeDecision::Remove)))
+                                && task.interp.selected_meta_trace_removal_is_current(&pending.request)
+                                && let Some((session_id, key, revision)) = pending.request.meta_removal()
+                                && let Some(vm) = vm.as_ref()
+                                && let Some((generation, retired)) = dreamvm_bif_erlang::trace::remove_selected_meta_pattern_if_generation(vm, revision, session_id, key)
+                            {
+                                task.interp.finish_selected_meta_trace_removal(&pending.request, generation, retired);
+                                pending.provider_generation = Some(generation);
+                            }
                             pending.complete_custom_trace_event();
                         }
                     } else {

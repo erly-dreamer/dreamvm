@@ -2638,8 +2638,8 @@ impl PendingResidentCallTrace {
                     flags,
                     scheduler_id,
                 );
-                if self.request.is_meta_probe() {
-                    event.into_meta_probe()
+                if let Some(row) = self.request.meta_probe_row() {
+                    event.into_meta_probe(row)
                 } else {
                     event
                 }

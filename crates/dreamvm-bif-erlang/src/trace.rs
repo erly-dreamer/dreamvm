@@ -1714,6 +1714,57 @@ pub fn publish_selected_message_pattern_if_generation(
     Ok(next_generation)
 }
 
+/// Clear only the exact meta tracer whose status probe observed this row.
+/// Its breakpoint and match source remain installed. The displaced tracer
+/// remains owned until post-lease retirement.
+#[doc(hidden)]
+pub fn remove_selected_meta_pattern_if_generation(
+    vm: &crate::vm_registries::VmRegistries,
+    expected_revision: u64,
+    session_id: u64,
+    key: &MfaKey,
+) -> Option<(u64, MetaTracer)> {
+    let mut sessions = vm
+        .trace
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let current = vm.selected_trace_pattern_generation.load(Ordering::Relaxed);
+    let registry = sessions.0.get_mut(&session_id)?;
+    if registry.meta_patterns.get(key)?.revision != expected_revision {
+        return None;
+    }
+    let next = current
+        .checked_add(1)
+        .expect("selected trace-pattern generation exhausted");
+    let pattern = registry
+        .meta_patterns
+        .get_mut(key)
+        .expect("qualified meta row remains locked");
+    let retired = std::mem::replace(&mut pattern.tracer, MetaTracer::Removed);
+    pattern.revision = next;
+    vm.selected_trace_pattern_generation
+        .store(next, Ordering::Release);
+    drop(sessions);
+    Some((next, retired))
+}
+
+/// Qualify the current canonical meta row before its first status callback.
+#[doc(hidden)]
+#[must_use]
+pub fn selected_meta_pattern_is_current(
+    vm: &crate::vm_registries::VmRegistries,
+    session_id: u64,
+    key: &MfaKey,
+    revision: u64,
+) -> bool {
+    vm.trace
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(session_id)
+        .and_then(|registry| registry.meta_patterns.get(key))
+        .is_some_and(|pattern| pattern.revision == revision)
+}
+
 /// Snapshot selected call routes without retaining the VM registry lock.
 #[doc(hidden)]
 pub fn snapshot_selected_call_routes(

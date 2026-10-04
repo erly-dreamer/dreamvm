@@ -160,6 +160,8 @@ pub enum SelectedCallTraceRoutePurpose {
 #[doc(hidden)]
 pub struct SelectedCallTraceRoute {
     pub purpose: SelectedCallTraceRoutePurpose,
+    /// Exact meta row identity, absent for ordinary process association routes.
+    pub meta_revision: Option<u64>,
     /// Session whose tracee membership and pattern selected this event.
     pub session_id: u64,
     /// Exact provider generation observed with this route.
@@ -298,6 +300,8 @@ pub enum ProfilePatternState {
 /// Meta-event execution and `trace_info` read-back are not implemented yet.
 #[derive(Debug, Clone)]
 pub enum MetaTracer {
+    /// Installed meta breakpoint whose status callback cleared its tracer.
+    Removed,
     /// Resolve to the calling process at the internal test seam. Public BIF
     /// entry points replace this with [`Self::Process`] before publication.
     Default,
@@ -322,6 +326,8 @@ pub enum MetaTracer {
 /// ordinary call surface while meta execution remains unfinished.
 #[derive(Debug, Clone)]
 pub struct MetaPattern {
+    /// Non-repeating publication generation of this exact canonical row.
+    pub revision: u64,
     /// Validated meta match source, or an unconditional enable.
     pub match_spec: MatchSpecValue,
     /// Tracer selected for meta events.
@@ -2200,6 +2206,7 @@ impl SessionMap {
                 };
                 Some(SelectedCallTraceRoute {
                     purpose: SelectedCallTraceRoutePurpose::Ordinary,
+                    meta_revision: None,
                     session_id: *session_id,
                     generation: 0,
                     destination,
@@ -2213,7 +2220,7 @@ impl SessionMap {
             }
             if let Some(meta) = registry.meta_patterns.get(&key) {
                 let destination = match &meta.tracer {
-                    MetaTracer::Default => None,
+                    MetaTracer::Default | MetaTracer::Removed => None,
                     MetaTracer::Process(pid) => {
                         Some(SelectedTraceDestination::Process(pid.clone()))
                     }
@@ -2235,6 +2242,7 @@ impl SessionMap {
                 if let (Some(destination), Some(pattern)) = (destination, pattern) {
                     routes.push(SelectedCallTraceRoute {
                         purpose: SelectedCallTraceRoutePurpose::Meta,
+                        meta_revision: Some(meta.revision),
                         session_id: *session_id,
                         generation: 0,
                         destination,
