@@ -133,6 +133,72 @@ fn activate_portable_and_commit(
 }
 
 #[test]
+fn publication_permission_refusal_preserves_the_exact_staged_candidate() {
+    let mut harness = ActivationHarness::new();
+    let (module, info) = portable_module("permission_publication", "run");
+    let name = info.name.clone();
+    let mut claim = harness
+        .server
+        .reserve_module_activation(module, info, None)
+        .expect("reserve the actual candidate");
+    claim
+        .prepare_activation(&harness.lease)
+        .expect("activate the candidate in its VM");
+    let token = harness
+        .server
+        .stage_activated(claim.into_prepared().expect("candidate is prepared"))
+        .expect("stage the exact owner");
+    let generation = token.generation;
+    let candidate = harness
+        .server
+        .acquire_pending_for_on_load(&token)
+        .expect("the staged token names the exact candidate");
+    let mut tokens = vec![token];
+    let crate::CodePermissionAdmission::Acquired(tracer_permission) = harness
+        .server
+        .try_code_permission(crate::CodePermissionPurpose::TracerAdmission)
+    else {
+        panic!("the isolated candidate has no concurrent code transaction");
+    };
+    assert!(matches!(
+        harness
+            .server
+            .prepare_staged_modules_for_publication(&tracer_permission, &mut tokens),
+        Err(GenerationCommitError::Permission(
+            crate::CodePermissionRejection::WrongPurpose
+        ))
+    ));
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(tokens[0].generation, generation);
+    assert!(std::ptr::eq(
+        candidate.as_ref(),
+        harness.server.pending_module(&name).unwrap().module()
+    ));
+    assert!(harness.server.current_module(&name).is_none());
+    tracer_permission
+        .release()
+        .expect("release rejected admission");
+
+    let crate::CodePermissionAdmission::Acquired(mutation) = harness
+        .server
+        .try_code_permission(crate::CodePermissionPurpose::Mutation)
+    else {
+        panic!("the rejected admission releases exclusion");
+    };
+    harness
+        .server
+        .prepare_staged_modules_for_publication(&mutation, &mut tokens)
+        .expect("the same token is admitted for mutation")
+        .commit_and_seal();
+    assert!(tokens.is_empty());
+    assert!(Arc::ptr_eq(
+        &candidate,
+        &harness.server.acquire_current_for_dispatch(&name).unwrap()
+    ));
+    mutation.release().expect("release committed publication");
+}
+
+#[test]
 fn activated_nif_snapshot_is_ordered_empty_and_generation_bound() {
     static NIF_FIXTURE: &[u8] =
         include_bytes!("../../dreamvm-interp/tests/fixtures/dreamvm_rustler_timeslice_test.beam");
