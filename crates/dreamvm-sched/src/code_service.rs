@@ -2464,6 +2464,7 @@ impl Scheduler {
     /// boundary.
     fn commit_code_service_candidates(
         &self,
+        permission: &dreamvm_code_server::CodePermission,
         candidates: Vec<StagedCodeCandidate>,
     ) -> Result<(), String> {
         let mut diagnostics = Vec::with_capacity(candidates.len());
@@ -2533,7 +2534,7 @@ impl Scheduler {
             None
         };
         let (_, generation_receipt) = server
-            .commit_staged_modules_for_publication(tokens)
+            .commit_staged_modules_for_publication(permission, &mut tokens)
             .map_err(|error| error.to_string())?;
         if let Some(module) = activated.iter().find(|module| {
             matches!(
@@ -2574,9 +2575,10 @@ impl Scheduler {
 
     pub(super) fn commit_autoload_staged_candidate(
         &self,
+        permission: &dreamvm_code_server::CodePermission,
         candidate: AutoloadStagedCandidate,
     ) -> Result<(), String> {
-        self.commit_code_service_candidates(vec![StagedCodeCandidate {
+        self.commit_code_service_candidates(permission, vec![StagedCodeCandidate {
             module: candidate.module,
             token: candidate.token,
             activated: candidate.activated,

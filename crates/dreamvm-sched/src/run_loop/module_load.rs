@@ -537,6 +537,24 @@ impl Scheduler {
             self.finish_autoload_flight(&module, flight, AutoloadCompletion::Loaded);
             return;
         }
+        let admission = self.env.code_server.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation);
+        let permission = match admission {
+            dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
+            dreamvm_code_server::CodePermissionAdmission::Busy(retry) => {
+                let installed = self.env.autoload.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .install_activation_retry(&module, flight, Box::pin(retry.wait()), prepared);
+                assert!(installed, "code permission retry retains its exact autoload source");
+                return;
+            }
+            dreamvm_code_server::CodePermissionAdmission::Closed => {
+                self.finish_autoload_flight(&module, flight,
+                    AutoloadCompletion::Failed("code server closed".to_owned()));
+                return;
+            }
+        };
         let PreparedModule {
             candidate,
             info,
@@ -576,7 +594,7 @@ impl Scheduler {
             }
         };
         if !staged.has_on_load {
-            let completion = match self.commit_autoload_staged_candidate(staged) {
+            let completion = match self.commit_autoload_staged_candidate(&permission, staged) {
                 Ok(()) => AutoloadCompletion::Loaded,
                 Err(error) => AutoloadCompletion::Failed(error),
             };
@@ -584,6 +602,7 @@ impl Scheduler {
             return;
         }
         drop(staged);
+        drop(permission);
         let installed = self
             .env
             .autoload
