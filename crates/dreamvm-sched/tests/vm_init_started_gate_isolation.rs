@@ -2,7 +2,7 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_process::{ProcessStatus, SpawnOpts};
+use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::Pid;
 use erly_etf::Term;
@@ -90,12 +90,14 @@ fn run_to_atom(scheduler: &mut Scheduler, expected_pid: &Pid) -> String {
 
 fn run_until_waiting(scheduler: &mut Scheduler, pid: &Pid) {
     for _ in 0..16 {
-        let _ = scheduler.run_one();
-        if scheduler
-            .test_with_resident(pid, |process| process.status == ProcessStatus::Waiting)
-            .unwrap_or(false)
-        {
-            return;
+        // A selected service can report a temporary Waiting status before
+        // notify returns. This fixture's Waiting result is its actual receive.
+        match scheduler.run_one() {
+            RunResult::Waiting(waiting) if &waiting == pid => return,
+            RunResult::Exception(raised, error) if &raised == pid => {
+                panic!("notifier raised before receiving: {error:?}");
+            }
+            _ => {}
         }
     }
     panic!("notifier did not park waiting for init completion");
@@ -153,7 +155,9 @@ fn siblings_share_the_transition_and_recreated_vms_start_disarmed() {
         let mut schedulers = SchedulerSet::build(new_scheduler(), 2).into_schedulers();
         let mut sibling = schedulers.pop().expect("sibling owner");
         let mut primary = schedulers.pop().expect("primary init owner");
-        primary.arm_interactive_init_started_gate().expect("arm VM gate");
+        primary
+            .arm_interactive_init_started_gate()
+            .expect("arm VM gate");
 
         let sibling_pid = spawn_notifier(&mut sibling, "sibling", true);
         run_until_waiting(&mut sibling, &sibling_pid);
@@ -165,10 +169,15 @@ fn siblings_share_the_transition_and_recreated_vms_start_disarmed() {
         // an init process on the subscribing scheduler.
         let mut result = None;
         for slot in 0..16 {
-            let outcome = if slot % 2 == 0 { primary.run_one() } else { sibling.run_one() };
+            let outcome = if slot % 2 == 0 {
+                primary.run_one()
+            } else {
+                sibling.run_one()
+            };
             match outcome {
                 RunResult::Exited(pid, _, value) if pid == sibling_pid => {
-                    result = Some(dreamvm_etf::owned_to_etf(value).expect("project sibling result"));
+                    result =
+                        Some(dreamvm_etf::owned_to_etf(value).expect("project sibling result"));
                     break;
                 }
                 RunResult::Exception(pid, error) if pid == sibling_pid => {
@@ -193,7 +202,9 @@ fn siblings_share_the_transition_and_recreated_vms_start_disarmed() {
 fn completion_ignores_a_subscriber_that_already_exited() {
     on_scheduler_stack(|| {
         let (mut scheduler, pid) = scheduler_with_notifier("dead", false);
-        scheduler.arm_interactive_init_started_gate().expect("arm VM gate");
+        scheduler
+            .arm_interactive_init_started_gate()
+            .expect("arm VM gate");
         assert_eq!(run_to_atom(&mut scheduler, &pid), "ok");
 
         scheduler
