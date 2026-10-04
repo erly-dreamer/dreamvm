@@ -4,32 +4,36 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, lower};
+use dreamvm_ir::lower;
 use dreamvm_process::{
     ProcessExecutionRootKind, ProcessStatus, ResolvedPidRouteState, SpawnIntent, SpawnOpts,
 };
 use dreamvm_sched::{CrossSchedSignal, RunResult, Scheduler};
-use dreamvm_term::{OwnedTerm, Pid as DreamPid};
+use dreamvm_term::{AtomIndex, OwnedTerm, Pid as DreamPid};
 
 const DRIVE_BUDGET: usize = 5_000;
 
-fn load_fixture(scheduler: &mut Scheduler) -> DreamModule {
+fn load_fixture(scheduler: &mut Scheduler) -> AtomIndex {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("purge_live_frame"))
         .expect("parse purge_live_frame.beam");
     let module = lower(&repr, &BifTable::new()).expect("lower purge live-frame fixture");
+    let name = scheduler
+        .atom_table()
+        .intern(module.name.as_str())
+        .expect("qualify fixture module in this VM");
     scheduler
-        .activate_portable_module(Arc::new(module.clone()))
+        .activate_portable_module(Arc::new(module))
         .expect("publish the fixture through joined activation");
-    module
+    name
 }
 
-fn pending_park(scheduler: &mut Scheduler, module: &DreamModule) -> DreamPid {
+fn pending_park(scheduler: &mut Scheduler, module: &AtomIndex) -> DreamPid {
     let function = scheduler.atom_table().intern("park").expect("intern park");
     scheduler
         .test_admit_pending_beam(
             SpawnOpts::default(),
             SpawnIntent::Mfa {
-                module: module.name.clone(),
+                module: module.clone(),
                 function,
                 args: Vec::new(),
             },
@@ -72,7 +76,7 @@ fn internal_cpc_remains_unresolved_until_pending_spawn_activates_once() {
 
     let wait = scheduler
         .test_with_resident_ops(|residents| {
-            residents.request_internal_system_code_check(&requester, &target, module.name.clone())
+            residents.request_internal_system_code_check(&requester, &target, module.clone())
         })
         .expect("the two stable routes preflight internal CPC");
     assert!(!wait.is_ready());
@@ -161,7 +165,7 @@ fn exit_before_activation_settles_internal_cpc_false_and_cleans_all_holders() {
         });
     let wait = scheduler
         .test_with_resident_ops(|residents| {
-            residents.request_internal_system_code_check(&requester, &target, module.name.clone())
+            residents.request_internal_system_code_check(&requester, &target, module.clone())
         })
         .expect("the PendingSpawn route accepts a later internal CPC");
     assert!(!wait.is_ready());
@@ -202,7 +206,10 @@ fn exit_before_activation_settles_internal_cpc_false_and_cleans_all_holders() {
         resident_count_with_target - 1
     );
     assert!(scheduler.test_resolve_resident_route(&target).is_err());
-    assert!(scheduler.test_pending_wakeup_nominations().is_empty());
+    assert!(
+        matches!(scheduler.run_one(), RunResult::Drained),
+        "closing the pending child leaves no runnable or service work"
+    );
 
     let requester_state = scheduler
         .test_with_resident(&requester, |process| {

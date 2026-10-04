@@ -166,9 +166,9 @@ mod process_limit;
 mod process_services;
 mod resident_ops;
 mod resident_owner;
+mod selected_trace_change;
 pub mod signal_queue;
 mod signals;
-mod selected_trace_change;
 #[doc(hidden)]
 pub use selected_trace_change::{
     SelectedTraceAssociationProbe, SelectedTraceChangeAck, SelectedTraceChangeContinuation,

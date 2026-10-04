@@ -5538,7 +5538,7 @@ impl<'store> RunLease<'store> {
 
             heap,
             #[cfg(feature = "beam")]
-            pending_relationship_trace: _,
+                pending_relationship_trace: _,
         } = self
             .body
             .as_deref_mut()
@@ -5944,7 +5944,7 @@ impl<'store> RunLease<'store> {
             process,
             heap,
             #[cfg(feature = "beam")]
-            pending_relationship_trace: _,
+                pending_relationship_trace: _,
         } = self
             .body
             .as_deref_mut()

@@ -5963,7 +5963,10 @@ impl ProcessBifTable {
     /// match its registration owner to an exact committed NIF module generation
     /// and retain that generation's resource capability before invoking the body.
     #[doc(hidden)]
-    pub fn rustler_call(&self, idx: usize) -> Option<dreamvm_process::process_bif::SelectedRustlerCall> {
+    pub fn rustler_call(
+        &self,
+        idx: usize,
+    ) -> Option<dreamvm_process::process_bif::SelectedRustlerCall> {
         self.slots.get(idx)?.rustler_call
     }
 

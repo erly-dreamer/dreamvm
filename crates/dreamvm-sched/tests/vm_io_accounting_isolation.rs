@@ -63,9 +63,10 @@ fn alternating_vm_port_io_and_recreation_are_isolated() {
                     .expect("exact VM A port identity")
                     .expect("VM A port remains open")
                     .drain_messages();
-                if messages.iter().any(
-                    |message| matches!(message, PortMessage::Data(bytes) if bytes == b"alpha"),
-                ) {
+                if messages
+                    .iter()
+                    .any(|message| matches!(message, PortMessage::Data(bytes) if bytes == b"alpha"))
+                {
                     break;
                 }
             }
@@ -84,7 +85,8 @@ fn alternating_vm_port_io_and_recreation_are_isolated() {
         ..Default::default()
     };
     let b_owner = owner(&b, 2);
-    let b_port = b.port_table_mut()
+    let b_port = b
+        .port_table_mut()
         .open_port(&output_only, b_owner, &handle)
         .expect("open output port for VM B");
     runtime.block_on(async {
@@ -97,9 +99,10 @@ fn alternating_vm_port_io_and_recreation_are_isolated() {
                     .expect("exact VM B port identity")
                     .expect("VM B port remains open")
                     .drain_messages();
-                if messages.iter().any(
-                    |message| matches!(message, PortMessage::Data(bytes) if bytes == b"beta"),
-                ) {
+                if messages
+                    .iter()
+                    .any(|message| matches!(message, PortMessage::Data(bytes) if bytes == b"beta"))
+                {
                     break;
                 }
             }

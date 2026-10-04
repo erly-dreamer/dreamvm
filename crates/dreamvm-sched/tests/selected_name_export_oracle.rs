@@ -426,8 +426,8 @@ fn selected_whereis_and_function_exported_match_current_otp_authority() {
     let target = Atom::known("export_table_gate");
     let permission = {
         let mut code = scenario.scheduler.code_server();
-        let dreamvm_code_server::CodePermissionAdmission::Acquired(permission) = code
-            .try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
+        let dreamvm_code_server::CodePermissionAdmission::Acquired(permission) =
+            code.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
         else {
             panic!("fixture deletion must acquire mutation permission");
         };

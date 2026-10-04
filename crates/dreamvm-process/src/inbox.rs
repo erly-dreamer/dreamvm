@@ -8336,7 +8336,9 @@ impl StagedSignal {
                 StagedSignalKind::SetGroupLeader { new_leader }
             }
             Signal::ResetSeqTrace { reply } => StagedSignalKind::ResetSeqTrace { reply },
-            Signal::SelectedTraceChange { request } => StagedSignalKind::SelectedTraceChange { request },
+            Signal::SelectedTraceChange { request } => {
+                StagedSignalKind::SelectedTraceChange { request }
+            }
             Signal::GroupLeaderRequest { new_leader, reply } => {
                 StagedSignalKind::GroupLeaderRequest { new_leader, reply }
             }

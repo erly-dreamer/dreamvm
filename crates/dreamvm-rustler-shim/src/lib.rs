@@ -2115,6 +2115,11 @@ pub mod __private {
     pub mod process {
         pub use dreamvm_process::__dreamvm_selected_process_bif;
         pub use dreamvm_process::process_bif::SelectedRustlerCall;
+
+        #[doc(hidden)]
+        pub mod process_bif {
+            pub use dreamvm_process::process_bif::SelectedRustlerCall;
+        }
         pub use dreamvm_process::{ProcessBifContext, SelectedProcessBifRegistration};
     }
 

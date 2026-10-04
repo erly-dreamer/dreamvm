@@ -2171,8 +2171,8 @@ fn purged_local_tail_fun_uses_lambda_undef_frame_after_waiting() {
     let source = erly_symbols::Atom::from_utf8(b"d1b_tail_local_source").unwrap();
     let permission = {
         let mut code_server = sched.code_server();
-        let dreamvm_code_server::CodePermissionAdmission::Acquired(permission) = code_server
-            .try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
+        let dreamvm_code_server::CodePermissionAdmission::Acquired(permission) =
+            code_server.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
         else {
             panic!("fixture deletion must acquire mutation permission");
         };
@@ -2309,8 +2309,8 @@ fn apply_local_fun_ignores_configured_external_handler() {
     let source = erly_symbols::Atom::from_utf8(b"d1b_apply_local_source").unwrap();
     let permission = {
         let mut code_server = sched.code_server();
-        let dreamvm_code_server::CodePermissionAdmission::Acquired(permission) = code_server
-            .try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
+        let dreamvm_code_server::CodePermissionAdmission::Acquired(permission) =
+            code_server.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
         else {
             panic!("fixture deletion must acquire mutation permission");
         };
