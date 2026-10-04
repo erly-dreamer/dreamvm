@@ -4443,7 +4443,7 @@ impl Scheduler {
             runner: Some(_),
             module,
             continuation: _,
-            reductions,
+            reductions: _,
             ..
         } = &active.phase
         else {
