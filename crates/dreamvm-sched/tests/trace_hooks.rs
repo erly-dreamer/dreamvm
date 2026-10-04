@@ -41,6 +41,18 @@ use erly_etf::Term;
 // Helpers
 // ---------------------------------------------------------------------------
 
+// Bytecode targets and the real waiting tracer use the production interpreter
+// stack. Pure native receive cases keep their ordinary test-thread execution.
+fn on_beam_stack(name: &'static str, run: fn()) {
+    std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(run)
+        .expect("spawn production-sized BEAM driver")
+        .join()
+        .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+}
+
 /// Build a scheduler with the `trace_events` fixture loaded.
 ///
 /// Returns `(sched, trace_events_module)`.
@@ -182,6 +194,13 @@ fn drive_until_target_exit_messages(
 /// consumed). The parked tracer retains the trace tuple first for owner-mediated extraction.
 #[test]
 fn send_trace_event_emitted() {
+    on_beam_stack(
+        "send_trace_event_emitted",
+        send_trace_event_emitted_on_beam_stack,
+    );
+}
+
+fn send_trace_event_emitted_on_beam_stack() {
     let (mut sched, module) = build_sched_with_trace_events();
 
     let tracer_pid = spawn_tracer_process(&mut sched);
@@ -255,6 +274,13 @@ fn send_trace_event_emitted() {
 /// native pid.
 #[test]
 fn send_trace_fires_when_the_target_is_a_native_process() {
+    on_beam_stack(
+        "send_trace_fires_when_the_target_is_a_native_process",
+        send_trace_fires_when_the_target_is_a_native_process_on_beam_stack,
+    );
+}
+
+fn send_trace_fires_when_the_target_is_a_native_process_on_beam_stack() {
     use dreamvm_rust_process::RustProcess;
 
     /// A trivial native process; it only needs to exist as a send target.
@@ -367,6 +393,13 @@ fn send_trace_fires_when_the_target_is_a_native_process() {
 /// mailbox, then drive `recv_one/0`, and check the tracer got the event.
 #[test]
 fn recv_trace_event_emitted() {
+    on_beam_stack(
+        "recv_trace_event_emitted",
+        recv_trace_event_emitted_on_beam_stack,
+    );
+}
+
+fn recv_trace_event_emitted_on_beam_stack() {
     let (mut sched, module) = build_sched_with_trace_events();
 
     // Spawn the tracer and the receiver.
@@ -607,6 +640,13 @@ fn native_receive_installs_and_resets_seq_trace_token() {
 /// check the tracer receives the spawn event.
 #[test]
 fn spawn_trace_event_emitted() {
+    on_beam_stack(
+        "spawn_trace_event_emitted",
+        spawn_trace_event_emitted_on_beam_stack,
+    );
+}
+
+fn spawn_trace_event_emitted_on_beam_stack() {
     let (mut sched, module) = build_sched_with_trace_events();
 
     let tracer_pid = spawn_tracer_process(&mut sched);
@@ -685,6 +725,13 @@ fn spawn_trace_event_emitted() {
 /// set TRACE_PROCS, and check the tracer receives `{trace, Pid, exit, normal}`.
 #[test]
 fn exit_trace_event_emitted() {
+    on_beam_stack(
+        "exit_trace_event_emitted",
+        exit_trace_event_emitted_on_beam_stack,
+    );
+}
+
+fn exit_trace_event_emitted_on_beam_stack() {
     let (mut sched, module) = build_sched_with_trace_events();
 
     let tracer_pid = spawn_tracer_process(&mut sched);
@@ -754,6 +801,13 @@ fn exit_trace_event_emitted() {
 /// tracer takes the first one (gc_major_start).
 #[test]
 fn gc_trace_event_emitted() {
+    on_beam_stack(
+        "gc_trace_event_emitted",
+        gc_trace_event_emitted_on_beam_stack,
+    );
+}
+
+fn gc_trace_event_emitted_on_beam_stack() {
     let (mut sched, module) = build_sched_with_trace_events();
 
     let tracer_pid = spawn_tracer_process(&mut sched);
@@ -812,6 +866,13 @@ fn gc_trace_event_emitted() {
 /// request collection (OTP erl_gc.h:132 and erl_gc.c:800).
 #[test]
 fn fullsweep_after_zero_does_not_request_gc_without_pressure() {
+    on_beam_stack(
+        "fullsweep_after_zero_does_not_request_gc_without_pressure",
+        fullsweep_after_zero_does_not_request_gc_without_pressure_on_beam_stack,
+    );
+}
+
+fn fullsweep_after_zero_does_not_request_gc_without_pressure_on_beam_stack() {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP is required for the GC-desire differential");
     let fixture = dreamvm_test_fixtures::fixture_path("trace_events");
@@ -894,6 +955,13 @@ fn fullsweep_after_zero_does_not_request_gc_without_pressure() {
 /// `gc_major_start` and the second `gc_major_end`.
 #[test]
 fn gc_trace_start_emitted_before_end() {
+    on_beam_stack(
+        "gc_trace_start_emitted_before_end",
+        gc_trace_start_emitted_before_end_on_beam_stack,
+    );
+}
+
+fn gc_trace_start_emitted_before_end_on_beam_stack() {
     let (mut sched, module) = build_sched_with_trace_events();
 
     // Raw process: never scheduled, accumulates messages in its mailbox.
@@ -987,6 +1055,13 @@ fn gc_trace_start_emitted_before_end() {
 /// breakpoint, so its own return to the spawn entry must NOT fire `return_to`.
 #[test]
 fn return_to_trace_event_emitted() {
+    on_beam_stack(
+        "return_to_trace_event_emitted",
+        return_to_trace_event_emitted_on_beam_stack,
+    );
+}
+
+fn return_to_trace_event_emitted_on_beam_stack() {
     use dreamvm_trace::registry::{MatchSpecValue, MfaKey};
 
     let (mut sched, module) = build_sched_with_trace_events();
@@ -1153,6 +1228,13 @@ fn return_to_trace_event_emitted() {
 /// `tail_chain_has_return_to` collapse gate in `dreamvm-interp`.
 #[test]
 fn stacked_tail_return_to_collapses_to_one() {
+    on_beam_stack(
+        "stacked_tail_return_to_collapses_to_one",
+        stacked_tail_return_to_collapses_to_one_on_beam_stack,
+    );
+}
+
+fn stacked_tail_return_to_collapses_to_one_on_beam_stack() {
     use dreamvm_trace::registry::{MatchSpecValue, MfaKey};
 
     let (mut sched, module) = build_sched_with_trace_events();

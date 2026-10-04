@@ -23445,6 +23445,22 @@ impl RegionSetOwner {
             .ok_or(B5ProjectionRejection::AllocationExtentMismatch)
     }
 
+    /// Return both occupied direct-word extents from one checked physical header.
+    ///
+    /// This immutable projection retains no descriptor or lifecycle authority.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the owner is closed or its published header is malformed.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn generation_word_lens(&self) -> (usize, usize) {
+        let descriptor = self
+            .current_descriptor()
+            .expect("a published RegionSet retains a valid canonical descriptor");
+        (descriptor.young_len, descriptor.old_len)
+    }
+
     /// Return the exact occupied young direct-word extent.
     ///
     /// # Panics

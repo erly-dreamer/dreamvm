@@ -9250,11 +9250,12 @@ impl ProcessHeap {
     }
 
     fn observe_fields(&self) -> ProcessHeapObservation {
+        let (young_len, old_len) = self.region_set.generation_word_lens();
         ProcessHeapObservation {
             young_limit: self.young_limit(),
             old_limit: self.old_limit(),
-            young_len: self.young_len(),
-            old_len: self.old_len(),
+            young_len,
+            old_len,
             bin_vheap: self.bin_vheap(),
             bin_vheap_size: self.bin_vheap_size(),
             bin_old_vheap: self.bin_old_vheap(),
