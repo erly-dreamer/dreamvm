@@ -15881,6 +15881,8 @@ struct SelectedTracePatternCallSubject {
 }
 
 enum SelectedTracePatternSubject {
+    // The original subject remains in X until source validation completes.
+    UnvalidatedCall,
     OnLoad,
     Call(SelectedTracePatternCallSubject),
     Message(dreamvm_trace::registry::SelectedMessageTraceClass),
@@ -15889,7 +15891,9 @@ enum SelectedTracePatternSubject {
 impl SelectedTracePatternSubject {
     fn target(&self) -> dreamvm_bif_traits::TraceMatchSpecTarget {
         match self {
-            Self::Call(_) | Self::OnLoad => dreamvm_bif_traits::TraceMatchSpecTarget::Call,
+            Self::UnvalidatedCall | Self::Call(_) | Self::OnLoad => {
+                dreamvm_bif_traits::TraceMatchSpecTarget::Call
+            }
             Self::Message(dreamvm_trace::registry::SelectedMessageTraceClass::Send) => {
                 dreamvm_bif_traits::TraceMatchSpecTarget::Send
             }
@@ -58275,6 +58279,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 handle.identity().id()
             });
         match &plan.subject {
+            SelectedTracePatternSubject::UnvalidatedCall => {
+                unreachable!("source and subject validate before publication")
+            }
             SelectedTracePatternSubject::Call(call) => {
                 charge(
                     call.key
@@ -58483,11 +58490,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             } else {
                 None
             };
+            // OTP validates flags and the match source before the callable
+            // subject. Only event atoms select a different compiler dialect.
             let subject =
-                match decode_selected_trace_pattern_subject(terms, self.process.x_regs[offset]) {
-                    Ok(subject) => subject,
-                    Err(()) => return Err(self.selected_trace_pattern_badarg(module, arity)),
-                };
+                with_selected_resident_term(terms, self.process.x_regs[offset], |value| {
+                    if value.atom_name_is("on_load").map_err(|_| ())? {
+                        Ok(SelectedTracePatternSubject::OnLoad)
+                    } else if value.atom_name_is("send").map_err(|_| ())? {
+                        Ok(SelectedTracePatternSubject::Message(
+                            dreamvm_trace::registry::SelectedMessageTraceClass::Send,
+                        ))
+                    } else if value.atom_name_is("receive").map_err(|_| ())? {
+                        Ok(SelectedTracePatternSubject::Message(
+                            dreamvm_trace::registry::SelectedMessageTraceClass::Receive,
+                        ))
+                    } else {
+                        Ok(SelectedTracePatternSubject::UnvalidatedCall)
+                    }
+                })
+                .map_err(|_| SelectedTracePatternSourceFailure::StaleRequest)?;
             let flags_call_cost_paid = completed_flags.is_some();
             let mut options = if let Some(options) = completed_flags {
                 options
@@ -58770,6 +58791,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Err(failure) => {
                     self.process
                         .charge_reductions(u32::try_from(failure.work_charged).unwrap_or(u32::MAX));
+                    let system_limit = matches!(
+                        failure.rejection,
+                        dreamvm_ets::SelectedTraceMatchCompileRejection::SystemLimit
+                    );
                     self.process.withdraw_selected_trace_pattern_meta();
                     let holder = self
                         .process
@@ -58778,6 +58803,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .expect("failed selected trace compiler remains installed");
                     if let SelectedTracePatternCompileState::Compiling(workspace) = holder.state {
                         drop(workspace.recover_failed_source());
+                    }
+                    if system_limit {
+                        return Err(self
+                            .process
+                            .request_system_limit_materialization()
+                            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
                     }
                     return Err(self.selected_trace_pattern_badarg(module, arity));
                 }
@@ -58809,6 +58840,47 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
         }
 
+        if self
+            .process
+            .selected_trace_pattern_compile
+            .as_ref()
+            .is_some_and(|holder| {
+                matches!(
+                    holder.plan.subject,
+                    SelectedTracePatternSubject::UnvalidatedCall
+                )
+            })
+        {
+            let terms = self
+                .proc_ctx
+                .as_deref()
+                .and_then(|ctx| ctx.term_context)
+                .ok_or(SelectedTracePatternSourceFailure::StaleRequest)?;
+            let source_index = self
+                .process
+                .selected_trace_pattern_compile
+                .as_ref()
+                .expect("validated source retains its plan")
+                .plan
+                .source_index;
+            let subject = match decode_selected_trace_pattern_subject(
+                terms,
+                self.process.x_regs[source_index - 1],
+            ) {
+                Ok(subject) => subject,
+                Err(()) => {
+                    self.process.clear_selected_trace_pattern_compile();
+                    return Err(self.selected_trace_pattern_badarg(module, arity));
+                }
+            };
+            self.process
+                .selected_trace_pattern_compile
+                .as_mut()
+                .expect("validated subject retains its plan")
+                .plan
+                .subject = subject;
+        }
+
         let Some(ctx) = self.proc_ctx.as_deref_mut() else {
             self.process.clear_selected_trace_pattern_compile();
             return Err(self.selected_trace_pattern_badarg(module, arity));
@@ -58833,6 +58905,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if !plan.snapshot_ready || plan.expected_vm_generation != current_generation {
             let fcalls = &mut self.process.fcalls;
             let functions = match &plan.subject {
+                SelectedTracePatternSubject::UnvalidatedCall => {
+                    unreachable!("subject validates before snapshot")
+                }
                 SelectedTracePatternSubject::Call(call) => match ctx.resident_ops.export_lookup() {
                     Some(exports) => exports
                         .matching_trace_functions(
@@ -58874,6 +58949,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .expect("retained trace plan")
                 .plan;
             plan.match_count = match &plan.subject {
+                SelectedTracePatternSubject::UnvalidatedCall => {
+                    unreachable!("subject validates before count")
+                }
                 SelectedTracePatternSubject::Call(_) => functions.len(),
                 SelectedTracePatternSubject::Message(_) => 1,
                 SelectedTracePatternSubject::OnLoad => 0,
