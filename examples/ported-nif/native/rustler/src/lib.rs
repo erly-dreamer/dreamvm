@@ -1808,9 +1808,15 @@ fn tag(label: String, number: i64) -> (String, i64) {
 // authored state and event terms in this callback's environment.
 #[nif]
 fn enabled(tag: Atom, _state: rustler::Term<'_>, _tracee: rustler::Term<'_>) -> Atom {
-    if tag == tracer_trace_status() {
-        tracer_discard()
-    } else if tag == tracer_send() {
+    let _ = tag;
+    tracer_discard()
+}
+
+// The send fixture requires these optional callbacks: a generic fallback
+// discards the event, so successful delivery proves OTP's family precedence.
+#[nif]
+fn enabled_send(tag: Atom, _state: rustler::Term<'_>, _tracee: rustler::Term<'_>) -> Atom {
+    if tag == tracer_send() {
         tracer_trace()
     } else {
         tracer_discard()
@@ -1819,6 +1825,19 @@ fn enabled(tag: Atom, _state: rustler::Term<'_>, _tracee: rustler::Term<'_>) -> 
 
 #[nif]
 fn trace<'a>(
+    env: rustler::Env<'a>,
+    _tag: Atom,
+    _state: rustler::Term<'a>,
+    _tracee: rustler::Term<'a>,
+    _message: rustler::Term<'a>,
+    _options: rustler::Term<'a>,
+) -> rustler::NifResult<Atom> {
+    let _ = env;
+    Ok(tracer_ok())
+}
+
+#[nif]
+fn trace_send<'a>(
     env: rustler::Env<'a>,
     tag: Atom,
     state: rustler::Term<'a>,
