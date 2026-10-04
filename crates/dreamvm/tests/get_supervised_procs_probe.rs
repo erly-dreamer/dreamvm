@@ -62,9 +62,6 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::ExitReason;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_sched::SchedulerExitReason;
 use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
@@ -143,13 +140,8 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Etf
     let mut consecutive_drains = 0;
     for _ in 0..500_000 {
         match sched.run_one() {
-            #[cfg(feature = "term-heap-kernel-migration")]
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
                 return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return dreamvm_etf::dream_to_etf(&value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("entry exited abnormally: {reason:?}"));

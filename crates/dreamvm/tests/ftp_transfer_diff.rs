@@ -358,10 +358,7 @@ fn ftp_passive_transfer_over_gen_tcp_byte_identical_to_otp() {
     );
 
     let result = drive_to_exit_timed(&mut sched, &entry).expect("ftp transfer probe must complete");
-    #[cfg(feature = "term-heap-kernel-migration")]
     let result = dreamvm_etf::owned_to_etf(result).expect("FTP result projects to ETF");
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let result = dreamvm_etf::dream_to_etf(&result).expect("FTP result projects to ETF");
     let rendered = match &result {
         EtfTerm::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
         other => panic!("ftp_xfer_probe:run/0 must return a binary; got {other:?}"),
