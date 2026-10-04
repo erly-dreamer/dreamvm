@@ -1543,6 +1543,10 @@ mod tests {
             -module(native_sdk_lexical_probe).
             -export([run/0]).
             run() ->
+                try probe() catch Class:Reason:Stack ->
+                    {lexical_probe_failure, Class, Reason, Stack}
+                end.
+            probe() ->
                 3 = 'Elixir.NativeSdkConsumer.Nif':list_size([1,2,3]),
                 true = try 'Elixir.NativeSdkConsumer.Nif':list_size([1,nope]) of
                     _ -> false catch error:badarg -> true end,
@@ -1562,7 +1566,12 @@ mod tests {
         let result = vm
             .call("native_sdk_lexical_probe", "run", &[])
             .expect("real BEAM calls lexical providers");
-        assert_eq!(result.as_portable_atom().map(Atom::as_str), Some("true"));
+        let observed: EtfTerm = vm.decode(&result).expect("decode exact probe result");
+        assert_eq!(
+            result.as_portable_atom().map(Atom::as_str),
+            Some("true"),
+            "exact BEAM lexical probe result: {observed:?}"
+        );
     }
 
     #[test]
