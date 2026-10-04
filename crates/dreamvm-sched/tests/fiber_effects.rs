@@ -226,6 +226,38 @@ fn take_call_server_message(messages: &CallServerMessages) -> Option<dreamvm_ter
     }
 }
 
+fn install_send_trace(sched: &mut Scheduler, tracee: &DreamPid, tracer: &DreamPid) {
+    let flags = dreamvm_trace::flags::TRACE_SEND;
+    let vm = sched.vm_registries();
+    let mut sessions = vm
+        .trace
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let reservation = sessions
+        .reserve_selected_tracee(0, 1)
+        .expect("reserve send tracee");
+    sched
+        .test_with_resident_mut_preserving_membership(tracee, |process| {
+            process.flags.trace_flags |= flags;
+            process.flags.tracer = Some(tracer.clone());
+        })
+        .expect("send tracee exists");
+    let displaced = sessions
+        .publish_selected_tracee(
+            &reservation,
+            tracee.clone(),
+            dreamvm_trace::registry::SelectedTraceePublication::Set {
+                flags,
+                association: dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
+                    dreamvm_trace::registry::SelectedTraceDestination::Process(tracer.clone()),
+                ),
+            },
+        )
+        .expect("publish exact send trace session");
+    drop(sessions);
+    drop(displaced);
+}
+
 fn take_message(sched: &mut Scheduler, pid: &DreamPid) -> Option<dreamvm_term::OwnedTerm> {
     match sched.test_take_mailbox_message(pid) {
         Ok(message) => message,
@@ -852,12 +884,7 @@ fn fiber_send_and_self_pid_effect_verbs() {
         &mut sched,
         FiberFuture::from_body(build("effects"), body).expect("stack alloc"),
     );
-    sched
-        .test_with_resident_mut_preserving_membership(&fiber_pid, |process| {
-            process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SEND;
-            process.flags.tracer = Some(tracer_pid);
-        })
-        .expect("fiber process exists");
+    install_send_trace(&mut sched, &fiber_pid, &tracer_pid);
 
     let (reason, _val) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the fiber must complete after its effects");
@@ -912,12 +939,7 @@ fn fiber_registered_send_routes_to_the_observed_pid_and_traces_the_name() {
         })
         .expect("stack alloc"),
     );
-    sched
-        .test_with_resident_mut_preserving_membership(&fiber_pid, |process| {
-            process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SEND;
-            process.flags.tracer = Some(tracer_pid);
-        })
-        .expect("fiber process exists");
+    install_send_trace(&mut sched, &fiber_pid, &tracer_pid);
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the registered send resumes its fiber");
@@ -932,7 +954,7 @@ fn fiber_registered_send_routes_to_the_observed_pid_and_traces_the_name() {
         dreamvm_etf::owned_to_etf(message).unwrap(),
         erly_etf::Term::SmallInteger(43)
     );
-    let mut trace_events = take_events(&mut sched, &tracer);
+    let trace_events = take_events(&mut sched, &tracer);
     let expected = erly_etf::Term::Tuple(vec![
         erly_etf::Term::Atom(erly_symbols::Atom::known("trace")),
         erly_etf::Term::Pid(fiber_pid.to_erly()),
@@ -940,13 +962,6 @@ fn fiber_registered_send_routes_to_the_observed_pid_and_traces_the_name() {
         erly_etf::Term::SmallInteger(43),
         erly_etf::Term::Atom(name),
     ]);
-    for _ in 0..200_000 {
-        if trace_events.contains(&expected) {
-            break;
-        }
-        let _ = sched.run_one();
-        trace_events.extend(take_events(&mut sched, &tracer));
-    }
     assert!(
         trace_events.contains(&expected),
         "the registered destination stays in the trace: {trace_events:?}"
