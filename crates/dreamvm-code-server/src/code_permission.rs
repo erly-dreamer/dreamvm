@@ -180,7 +180,7 @@ impl Drop for CodePermission {
     }
 }
 
-fn retire_incident_contained(mut incident: Box<dyn std::any::Any + Send>) {
+pub(crate) fn retire_incident_contained(mut incident: Box<dyn std::any::Any + Send>) {
     loop {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident))) {
             Ok(()) => break,

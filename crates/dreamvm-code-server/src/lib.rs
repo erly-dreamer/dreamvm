@@ -149,7 +149,7 @@ pub use registry::{
 /// DREAM-native extensions should use basename-keyed NIF interception and the
 /// ordinary runtime assembly path.
 #[doc(hidden)]
-pub use registry::{ModuleNifFinalizeError, ModuleNifLoadAttempt, ModuleNifLoadResult};
+pub use registry::{ModuleNifFinalizeError, ModuleNifLoadAttempt, ModuleNifLoadCompletion, ModuleNifLoadResult};
 pub use runtime_bundle::{
     RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeBundleProvenance,
     RuntimeProfile, RuntimeProfileParseError,

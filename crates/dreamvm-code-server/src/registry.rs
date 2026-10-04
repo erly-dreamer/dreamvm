@@ -2135,11 +2135,53 @@ pub struct ModuleNifLoadAttempt {
     module: Atom,
     code_server_id: u64,
     attempt_id: u64,
-    target: ModuleNifLoadTarget,
+    target: Option<ModuleNifLoadTarget>,
+    permission: Option<crate::CodePermission>,
+    cleanup_resources: Option<dreamvm_resources::NativeResourceSet>,
+    cleanup_bound_resources: Option<Arc<dreamvm_resources::NativeResourceSet>>,
     interception: &'static crate::nif_interception::ModuleNifInterception,
 }
 
 impl ModuleNifLoadAttempt {
+    /// Retire permission and retained callback owners outside registry guards.
+    /// The first cleanup panic is returned; subsequent incidents are contained.
+    pub fn retire(mut self) -> std::thread::Result<()> {
+        self.retire_inner()
+    }
+
+    fn retire_inner(&mut self) -> std::thread::Result<()> {
+        let mut first = None;
+        let permission = self.permission.take();
+        for incident in [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.target.take()))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(self.cleanup_resources.take())
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(self.cleanup_bound_resources.take())
+            })),
+        ]
+        .into_iter()
+        .filter_map(Result::err)
+        {
+            if first.is_none() {
+                first = Some(incident);
+            } else {
+                crate::code_permission::retire_incident_contained(incident);
+            }
+        }
+        if let Some(permission) = permission
+            && let Err(incident) = permission.release()
+        {
+            if first.is_none() {
+                first = Some(incident);
+            } else {
+                crate::code_permission::retire_incident_contained(incident);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
     /// BEAM module whose exact generation this attempt targets.
     pub fn module(&self) -> &'static str {
         self.interception.module
@@ -2155,6 +2197,29 @@ impl ModuleNifLoadAttempt {
         &self,
     ) -> Option<crate::nif_interception::SelectedModuleNifLoadCallback> {
         crate::nif_interception::selected_module_load_callback(self.interception)
+    }
+}
+
+impl Drop for ModuleNifLoadAttempt {
+    fn drop(&mut self) {
+        if let Err(incident) = self.retire_inner() {
+            crate::code_permission::retire_incident_contained(incident);
+        }
+    }
+}
+
+/// NIF finalization result with its out-of-lock cleanup owner.
+#[doc(hidden)]
+#[must_use = "finalization owners must retire outside registry guards"]
+pub struct ModuleNifLoadCompletion {
+    result: Result<(), ModuleNifFinalizeError>,
+    attempt: ModuleNifLoadAttempt,
+}
+
+impl ModuleNifLoadCompletion {
+    /// Separate publication outcome from the retained permission and resources.
+    pub fn into_parts(self) -> (Result<(), ModuleNifFinalizeError>, ModuleNifLoadAttempt) {
+        (self.result, self.attempt)
     }
 }
 
@@ -2597,6 +2662,9 @@ impl Eq for ModuleNifLoadResult {}
 #[doc(hidden)]
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum ModuleNifFinalizeError {
+    /// The retained mutation permission no longer admits publication.
+    #[error(transparent)]
+    Permission(#[from] crate::CodePermissionRejection),
     /// The attempt no longer owns the generation slot it began against.
     #[error("module NIF load attempt for {module} is stale")]
     Stale {
@@ -4930,23 +4998,31 @@ impl CodeServer {
     ///
     /// Rustler compatibility seam. DREAM-native extensions should use the
     /// basename-keyed interception and ordinary code-loading path.
+    /// Only a started attempt takes the exact mutation permission. Refusal and
+    /// nonstarted outcomes retain the caller's permission unchanged.
     #[doc(hidden)]
     pub fn begin_module_nif_load(
         &mut self,
+        permission: &mut Option<crate::CodePermission>,
         caller: &ActivatedExecutionModule,
-    ) -> ModuleNifLoadResult {
+    ) -> Result<ModuleNifLoadResult, crate::CodePermissionRejection> {
+        self.require_mutation_permission(
+            permission
+                .as_ref()
+                .ok_or(crate::CodePermissionRejection::ForeignPermission)?,
+        )?;
         use crate::nif_interception::{module_has_owned_native_surface, module_interception};
 
         let caller_module = caller.module().module_name();
         if let Some(retry) = self.probe_module_activation_retry(caller_module) {
-            return ModuleNifLoadResult::ActivationReserved(retry);
+            return Ok(ModuleNifLoadResult::ActivationReserved(retry));
         }
         let module = caller_module.as_str();
         let Some(interception) = module_interception(module) else {
-            return ModuleNifLoadResult::NotIntercepted;
+            return Ok(ModuleNifLoadResult::NotIntercepted);
         };
         if !module_has_owned_native_surface(interception) {
-            return ModuleNifLoadResult::UnsupportedEmptyRegistration;
+            return Ok(ModuleNifLoadResult::UnsupportedEmptyRegistration);
         }
 
         let attempt_id = self.next_module_nif_attempt;
@@ -4956,7 +5032,7 @@ impl CodeServer {
             .expect("one code server cannot begin u64::MAX module NIF loads");
 
         let Some(entry) = self.modules.get_mut(caller.module().module_name()) else {
-            return ModuleNifLoadResult::UnknownGeneration;
+            return Ok(ModuleNifLoadResult::UnknownGeneration);
         };
 
         if entry
@@ -4964,7 +5040,7 @@ impl CodeServer {
             .as_deref()
             .is_some_and(|old| std::ptr::eq(old, caller))
         {
-            return ModuleNifLoadResult::OldCode;
+            return Ok(ModuleNifLoadResult::OldCode);
         }
 
         let caller_is_pending = entry
@@ -4976,7 +5052,7 @@ impl CodeServer {
             .as_deref()
             .is_some_and(|current| std::ptr::eq(current, caller));
         if !caller_is_pending && !caller_is_current {
-            return ModuleNifLoadResult::UnknownGeneration;
+            return Ok(ModuleNifLoadResult::UnknownGeneration);
         }
 
         // While an on_load candidate exists, OTP targets that candidate even
@@ -4990,52 +5066,62 @@ impl CodeServer {
                 entry.nif_old.is_some()
             };
             if pending.nif.is_some() {
-                return ModuleNifLoadResult::Reload;
+                return Ok(ModuleNifLoadResult::Reload);
             }
             if predecessor_has_nif {
-                return ModuleNifLoadResult::Upgrade;
+                return Ok(ModuleNifLoadResult::Upgrade);
             }
             let generation = pending.generation;
             pending.nif = Some(ModuleNifBinding::Loading { attempt_id });
-            return ModuleNifLoadResult::Started(ModuleNifLoadAttempt {
+            return Ok(ModuleNifLoadResult::Started(ModuleNifLoadAttempt {
                 module: caller.module().module_name().clone(),
                 code_server_id: self.code_server_id,
                 attempt_id,
-                target: ModuleNifLoadTarget::Pending { generation },
+                target: Some(ModuleNifLoadTarget::Pending { generation }),
+                permission: permission.take(),
+                cleanup_resources: None,
+                cleanup_bound_resources: None,
                 interception,
-            });
+            }));
         }
 
         if caller_is_current {
             if entry.nif.is_some() {
-                return ModuleNifLoadResult::Reload;
+                return Ok(ModuleNifLoadResult::Reload);
             }
             if entry.nif_old.is_some() {
-                return ModuleNifLoadResult::Upgrade;
+                return Ok(ModuleNifLoadResult::Upgrade);
             }
             entry.nif = Some(ModuleNifBinding::Loading { attempt_id });
-            return ModuleNifLoadResult::Started(ModuleNifLoadAttempt {
+            return Ok(ModuleNifLoadResult::Started(ModuleNifLoadAttempt {
                 module: caller.module().module_name().clone(),
                 code_server_id: self.code_server_id,
                 attempt_id,
-                target: ModuleNifLoadTarget::Current {
+                target: Some(ModuleNifLoadTarget::Current {
                     module: entry
                         .curr
                         .as_ref()
                         .expect("caller was identified as current")
                         .clone(),
-                },
+                }),
+                permission: permission.take(),
+                cleanup_resources: None,
+                cleanup_bound_resources: None,
                 interception,
-            });
+            }));
         }
 
         // A pending caller cannot reach this branch because its slot was
         // observed above; keep the fallback loud if a transition invariant is
         // ever broken.
-        ModuleNifLoadResult::UnknownGeneration
+        Ok(ModuleNifLoadResult::UnknownGeneration)
     }
 
     /// Commit or roll back a callback result against its exact load attempt.
+    ///
+    /// The returned completion retains the attempt, permission and cleanup
+    /// resources. Extract and retire its owner after releasing the registry guard.
+    /// Closed or invalid permission refuses publication without consuming resources.
     ///
     /// `resources = None` is a veto (automatic registration failure, callback
     /// `false`, or panic) and clears only this attempt's staging marker. A
@@ -5056,15 +5142,28 @@ impl CodeServer {
         &mut self,
         attempt: ModuleNifLoadAttempt,
         resources: Option<dreamvm_resources::NativeResourceSet>,
+    ) -> ModuleNifLoadCompletion {
+        let mut attempt = attempt;
+        attempt.cleanup_resources = resources;
+        let result = self.finalize_module_nif_load_inner(&mut attempt);
+        ModuleNifLoadCompletion { result, attempt }
+    }
+
+    fn finalize_module_nif_load_inner(
+        &mut self,
+        attempt: &mut ModuleNifLoadAttempt,
     ) -> Result<(), ModuleNifFinalizeError> {
+        self.require_mutation_permission(
+            attempt
+                .permission
+                .as_ref()
+                .ok_or(crate::CodePermissionRejection::ForeignPermission)?,
+        )?;
         let resource_domain = Arc::clone(&self.native_resource_domain);
-        let ModuleNifLoadAttempt {
-            module,
-            code_server_id,
-            attempt_id,
-            target,
-            interception,
-        } = attempt;
+        let module = attempt.module.clone();
+        let code_server_id = attempt.code_server_id;
+        let attempt_id = attempt.attempt_id;
+        let interception = attempt.interception;
         if code_server_id != self.code_server_id {
             return Err(ModuleNifFinalizeError::Stale { module });
         }
@@ -5072,12 +5171,16 @@ impl CodeServer {
             return Err(ModuleNifFinalizeError::Stale { module });
         };
 
-        let (binding, publish_now) = match target {
+        let (binding, publish_now) = match attempt
+            .target
+            .as_ref()
+            .expect("load attempt retains its target")
+        {
             ModuleNifLoadTarget::Pending { generation } => {
                 let Some(pending) = entry.pending.as_mut() else {
                     return Err(ModuleNifFinalizeError::Stale { module });
                 };
-                if pending.generation != generation {
+                if pending.generation != *generation {
                     return Err(ModuleNifFinalizeError::Stale { module });
                 }
                 (&mut pending.nif, false)
@@ -5086,7 +5189,7 @@ impl CodeServer {
                 if !entry
                     .curr
                     .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &target))
+                    .is_some_and(|current| Arc::ptr_eq(current, target))
                 {
                     return Err(ModuleNifFinalizeError::Stale { module });
                 }
@@ -5102,10 +5205,11 @@ impl CodeServer {
             return Err(ModuleNifFinalizeError::Stale { module });
         }
 
-        let finalized_binding = match resources {
+        let finalized_binding = match attempt.cleanup_resources.take() {
             Some(resources) => {
                 let resources =
                     Arc::new(resources.bind_to_domain(resource_domain, interception.module));
+                attempt.cleanup_bound_resources = Some(Arc::clone(&resources));
                 let opened = if publish_now {
                     resources.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
                 } else {

@@ -844,3 +844,11 @@ Current-generation deletion also requires the same exact mutation permission.
 Its permission check precedes activation reconciliation or generation movement,
 so rejection preserves the complete current, old and pending state. Caller
 admission remains nonblocking and separate from authored deletion outcomes.
+
+Module NIF loading transfers a caller-owned mutation permission only into a
+started exact-generation attempt. Finalization returns its outcome together
+with that attempt's cleanup owner, retaining unconsumed resources and temporary
+resource registrations on failure. Explicit retirement runs after the registry
+guard is released and preserves the first cleanup incident; abandoned owners
+use contained retirement. Caller Busy admission and callback execution remain
+separate, and callbacks are not replayed by permission retries.
