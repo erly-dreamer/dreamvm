@@ -6834,6 +6834,7 @@ enum PreparedResidentTerminalCleanupOwner {
 }
 
 struct PreparedResidentTerminalCleanup {
+    live_panic_retirement: Option<LivePanicOwnerExitPayload>,
     #[cfg(feature = "beam")]
     nif_init_retirement: Option<dreamvm_interp::ResidentCodeMutationRetirement>,
     #[cfg(feature = "beam")]
@@ -6908,6 +6909,7 @@ impl std::ops::DerefMut for PreparedResidentTerminalCleanupOwner {
 impl PreparedResidentTerminalCleanup {
     fn empty() -> Self {
         Self {
+            live_panic_retirement: None,
             #[cfg(feature = "beam")]
             nif_init_retirement: None,
             #[cfg(feature = "beam")]
@@ -11321,8 +11323,15 @@ fn take_reprojected_pending_terminal_for_halt(
             (prepared, retire_selected_send_values(reason))
         }
         PendingSelectedResidentTerminal::LivePanic {
-            prepared, payload, ..
-        } => (prepared, retire_selected_send_values((reason, payload))),
+            mut prepared,
+            payload,
+            ..
+        } => {
+            assert!(prepared.cleanup.live_panic_retirement.is_none());
+            // Keep the final owned reason until physical close releases the lease.
+            prepared.cleanup.live_panic_retirement = Some(payload);
+            (prepared, retire_selected_send_values(reason))
+        }
         _ => unreachable!("halt consumes only the validated unprepared purpose"),
     };
     lease.clear_taken_owner_exit_pending();
@@ -11870,6 +11879,13 @@ fn finish_prepared_resident_close(
                 &mut first,
             );
         }
+    }
+    if let Some(payload) = cleanup.live_panic_retirement.take() {
+        let incident = match payload {
+            LivePanicOwnerExitPayload::Rootless(message) => retire_selected_send_values(message),
+            LivePanicOwnerExitPayload::Owned { reason } => retire_selected_send_values(reason),
+        };
+        retain_first_panic(incident.map_or(Ok(()), Err), &mut first);
     }
     if let Some(cleanup) = startup_cleanup {
         cleanup.complete();
