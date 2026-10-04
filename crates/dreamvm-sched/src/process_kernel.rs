@@ -7205,6 +7205,22 @@ fn prepare_selected_receive_trace_routes(
     Ok(routes)
 }
 
+/// Exiting signal folds discard new message trace edges, as OTP's
+/// erts_proc_sig_handle_exit does. Already visible bookmarks settle first
+/// through service_selected_receive_trace with the canonical runtime handles.
+#[cfg(feature = "beam")]
+fn prepare_selected_receive_trace_routes_for_drain(
+    intent: ResidentStagedDrainIntent,
+    vm: Option<&dreamvm_bif_erlang::VmRegistries>,
+    process: &mut dreamvm_process::Process,
+) -> Result<Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>, ()> {
+    if matches!(intent, ResidentStagedDrainIntent::OwnerExit) {
+        Ok(Vec::new())
+    } else {
+        prepare_selected_receive_trace_routes(vm, process)
+    }
+}
+
 /// Pair the immutable route snapshot with the exact postcommit inbox entry.
 #[cfg(feature = "beam")]
 fn selected_receive_trace_after_install(
@@ -44866,6 +44882,10 @@ pub struct ProcessKernel {
     /// Exact VM trace registries used by selected terminal route snapshots.
     #[cfg(feature = "beam")]
     vm_registries: Option<Arc<dreamvm_bif_erlang::VmRegistries>>,
+    /// Existing callback services and actual scheduler identity for post-lease
+    /// event delivery, including owner-exit retries without an outer slot.
+    #[cfg(feature = "beam")]
+    selected_tracer_runtime: Option<(Arc<crate::selected_tracer_event::SelectedTracerEventContext>, u32)>,
     /// VM-wide selected persistent-term owner used by stopped settlements.
     #[cfg(feature = "beam")]
     persistent_term_table: Option<Arc<dreamvm_persistent_term::PersistentTermTable>>,
@@ -46825,6 +46845,9 @@ impl ProcessKernel {
         context: Option<&crate::selected_tracer_event::SelectedTracerEventContext>,
         scheduler_id: Option<u32>,
     ) -> SelectedReceiveTraceService {
+        let runtime = self.selected_tracer_runtime();
+        let context = context.or_else(|| runtime.as_ref().map(|(context, _)| context.as_ref()));
+        let scheduler_id = scheduler_id.or_else(|| runtime.as_ref().map(|(_, id)| *id));
         if !self.pending_selected_receive_traces.contains_key(target) {
             if !self
                 .with_resident(
@@ -47381,7 +47404,8 @@ impl ProcessKernel {
                                         retirement_incident,
                                     };
                                 };
-                                let routes = match prepare_selected_receive_trace_routes(
+                                let routes = match prepare_selected_receive_trace_routes_for_drain(
+                                    intent,
                                     receive_vm.as_deref(),
                                     resident.process_mut(),
                                 ) {
@@ -47568,7 +47592,8 @@ impl ProcessKernel {
                                             },
                                         );
                                     };
-                                    let routes = match prepare_selected_receive_trace_routes(
+                                    let routes = match prepare_selected_receive_trace_routes_for_drain(
+                                    intent,
                                         receive_vm.as_deref(),
                                         process,
                                     ) {
@@ -47833,7 +47858,8 @@ impl ProcessKernel {
                                         }
                                         Err(front) => front,
                                     };
-                                    let routes = match prepare_selected_receive_trace_routes(
+                                    let routes = match prepare_selected_receive_trace_routes_for_drain(
+                                    intent,
                                         receive_vm.as_deref(),
                                         process,
                                     ) {
@@ -53236,6 +53262,8 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
             vm_registries: None,
             #[cfg(feature = "beam")]
+            selected_tracer_runtime: None,
+            #[cfg(feature = "beam")]
             persistent_term_table: None,
         }
     }
@@ -53272,6 +53300,22 @@ impl ProcessKernel {
     }
 
     /// Install the VM registries used by selected exit-trace classification.
+    #[cfg(feature = "beam")]
+    pub(crate) fn set_selected_tracer_runtime(
+        &mut self,
+        context: crate::selected_tracer_event::SelectedTracerEventContext,
+        scheduler_id: u32,
+    ) {
+        self.selected_tracer_runtime = Some((Arc::new(context), scheduler_id));
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn selected_tracer_runtime(&self)
+        -> Option<(Arc<crate::selected_tracer_event::SelectedTracerEventContext>, u32)>
+    {
+        self.selected_tracer_runtime.as_ref().map(|(context, id)| (Arc::clone(context), *id))
+    }
+
     #[cfg(feature = "beam")]
     pub(crate) fn set_vm_registries(&mut self, registries: Arc<dreamvm_bif_erlang::VmRegistries>) {
         self.vm_registries = Some(registries);

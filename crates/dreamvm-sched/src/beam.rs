@@ -2060,6 +2060,10 @@ impl Scheduler {
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
 
         kernel.set_vm_registries(Arc::clone(&env.vm_registries));
+        kernel.set_selected_tracer_runtime(
+            crate::selected_tracer_event::SelectedTracerEventContext::new(&env),
+            SchedulerId::FIRST.0,
+        );
 
         kernel.set_persistent_term_table(Arc::clone(&env.persistent_term_table));
         kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
@@ -2234,6 +2238,10 @@ impl Scheduler {
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
 
         kernel.set_vm_registries(Arc::clone(&env.vm_registries));
+        kernel.set_selected_tracer_runtime(
+            crate::selected_tracer_event::SelectedTracerEventContext::new(&env),
+            id.0,
+        );
 
         kernel.set_persistent_term_table(Arc::clone(&env.persistent_term_table));
         kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
