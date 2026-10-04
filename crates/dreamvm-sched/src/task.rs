@@ -1112,6 +1112,7 @@ pub(crate) enum PendingResidentExceptionFromEvent {
         expected_generation: u64,
         tracer: dreamvm_trace::registry::SelectedTraceDestination,
         recipe: dreamvm_process::ResidentExceptionFromTraceRecipe,
+        flags: u32,
     },
     PortEncoding {
         expected_generation: u64,
@@ -2063,6 +2064,7 @@ pub(crate) struct PendingResidentCallTrace {
     pub(crate) request: SelectedCallTraceEmissionRequest,
     pub(crate) port: Option<PendingSelectedPortTrace>,
     pub(crate) provider_generation: Option<u64>,
+    pub(crate) custom: Option<PendingResidentCustomCallTrace>,
 }
 
 impl PendingResidentCallTrace {
@@ -2071,8 +2073,68 @@ impl PendingResidentCallTrace {
             request,
             port: None,
             provider_generation: None,
+            custom: None,
         }
     }
+
+    pub(crate) fn take_custom_trace_event(
+        &mut self,
+        scheduler_id: u32,
+    ) -> Option<crate::selected_tracer_event::SelectedTracerEvent> {
+        let event = match self.custom.take()? {
+            PendingResidentCustomCallTrace::Recipe {
+                module,
+                state,
+                parts,
+                flags,
+            } => crate::selected_tracer_event::SelectedTracerEvent::new(
+                module,
+                state,
+                parts,
+                flags,
+                scheduler_id,
+            ),
+            PendingResidentCustomCallTrace::Event(event) => event,
+            state => {
+                self.custom = Some(state);
+                return None;
+            }
+        };
+        self.custom = Some(PendingResidentCustomCallTrace::CallbackInFlight);
+        Some(event)
+    }
+
+    pub(crate) fn restore_custom_trace_event(
+        &mut self,
+        event: crate::selected_tracer_event::SelectedTracerEvent,
+    ) {
+        assert!(matches!(
+            self.custom,
+            Some(PendingResidentCustomCallTrace::CallbackInFlight)
+        ));
+        self.custom = Some(PendingResidentCustomCallTrace::Event(event));
+    }
+
+    pub(crate) fn complete_custom_trace_event(&mut self) {
+        assert!(matches!(
+            self.custom,
+            Some(PendingResidentCustomCallTrace::CallbackInFlight)
+        ));
+        self.custom = Some(PendingResidentCustomCallTrace::Completed);
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum PendingResidentCustomCallTrace {
+    Recipe {
+        module: erly_symbols::Atom,
+        state: dreamvm_term::OwnedTerm,
+        parts: dreamvm_process::inbox::ResidentTracePortParts,
+        flags: u32,
+    },
+    Event(crate::selected_tracer_event::SelectedTracerEvent),
+    CallbackInFlight,
+    Completed,
 }
 
 /// One source-free IP port event retained while its detached roles encode and

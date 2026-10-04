@@ -145,9 +145,19 @@ const NATIVE_RESOURCE_FINALIZER_BATCH: usize = 64;
 /// Finalizers run at a scheduler boundary without a calling resident. The
 /// process kernel lends identity, atom, liveness, and selected delivery
 /// capabilities through this callback-scoped environment.
-struct SchedulerResourceCallbackEnv<'a, 'scope> {
+pub(crate) struct SchedulerResourceCallbackEnv<'a, 'scope> {
     kernel: &'a mut ProcessKernel,
     _scope: std::marker::PhantomData<&'scope mut ()>,
+}
+
+impl<'a, 'scope> SchedulerResourceCallbackEnv<'a, 'scope> {
+    /// Lend the canonical kernel owner only for this callback invocation.
+    pub(crate) fn new(kernel: &'a mut ProcessKernel) -> Self {
+        Self {
+            kernel,
+            _scope: std::marker::PhantomData,
+        }
+    }
 }
 
 impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv<'_, '_> {
