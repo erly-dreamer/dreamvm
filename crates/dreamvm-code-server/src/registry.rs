@@ -2683,6 +2683,7 @@ static NEXT_CODE_SERVER_ID: AtomicU64 = AtomicU64::new(1);
 /// transitions use the same registry mutex, so no scan can race a new old-fun
 /// activation through the pending window.
 pub struct CodeServer {
+    code_permission: Arc<crate::code_permission::CodePermissionGate>,
     /// Map from module name atom to entry (current + old + pending).
     modules: HashMap<Atom, ModuleEntry>,
 
@@ -3165,6 +3166,7 @@ impl CodeServer {
                 atoms,
             },
             closed: false,
+            code_permission: Arc::default(),
             native_resource_domain: Arc::new(dreamvm_resources::NativeResourceDomain::new()),
             code_server_id: NEXT_CODE_SERVER_ID
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
@@ -3959,6 +3961,25 @@ impl CodeServer {
         } else {
             CallableGenerationAdmission::NoModule
         }
+    }
+
+    /// Try to own this code server's exclusive out-of-lock permission.
+    ///
+    /// Busy admission consumes no source state. This inactive precursor is not
+    /// enforced by canonical mutators until their complete permission join.
+    #[doc(hidden)]
+    pub fn try_code_permission(
+        &self,
+        purpose: crate::CodePermissionPurpose,
+    ) -> crate::CodePermissionAdmission {
+        self.code_permission.try_acquire(purpose)
+    }
+
+    /// Check that a retained permission belongs to this exact code server.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn owns_code_permission(&self, permission: &crate::CodePermission) -> bool {
+        permission.belongs_to(&self.code_permission)
     }
 
     /// Admit a call that resolves by MFA into the exact current generation.

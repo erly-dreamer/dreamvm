@@ -89,6 +89,7 @@ pub mod ez_archive;
 pub mod nif_interception;
 #[doc(hidden)]
 pub use inventory;
+mod code_permission;
 pub mod registry;
 pub mod runtime_bundle;
 
@@ -152,4 +153,9 @@ pub use registry::{ModuleNifFinalizeError, ModuleNifLoadAttempt, ModuleNifLoadRe
 pub use runtime_bundle::{
     RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeBundleProvenance,
     RuntimeProfile, RuntimeProfileParseError,
+};
+
+#[doc(hidden)]
+pub use code_permission::{
+    CodePermission, CodePermissionAdmission, CodePermissionPurpose, CodePermissionRetry,
 };

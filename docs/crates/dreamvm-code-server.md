@@ -816,3 +816,14 @@ cargo nextest run -p dreamvm-sched -E 'test(code_loading_pipeline) | test(boot_e
 
 Follow the [working loop](../process/loop.md) for checkpoint and integration
 validation.
+
+### Out-of-lock code permission precursor
+
+The inactive code-owned permission gate returns a move-only exclusive token
+or a wakeable observation of its exact current holder. Busy admission transfers
+no staged token or callback source. Explicit token release withdraws exclusion
+before notification and owning retirement, returning cleanup panic ownership
+for the caller's contained protocol. Abandoned tokens release and retire wake
+incidents without a second unwind. The gate has no module cache or callback
+registry. Canonical publication, deletion, purge and NIF-load writers still
+need to join it before tracer callbacks can use it as replacement exclusion.
