@@ -59,6 +59,7 @@ pub(crate) enum PendingResidentMaterialization {
     TracePatternSource(SelectedTracePatternSourceRequest),
     CallTrace(PendingResidentCallTrace),
     NameRegistry(PendingResidentNameRegistry),
+    RootlessTrace(crate::process_kernel::PendingSelectedRootlessTrace),
     FiberEval(PendingResidentFiberEval),
     FiberResolver(PendingResidentFiberResolver),
     FiberExit(PendingResidentFiberExit),
@@ -2307,8 +2308,6 @@ impl PendingResidentNameRegistry {
         *slot = Some(PendingResidentNameRegistryTrace::CallbackInFlight);
         Some(event)
     }
-
-
 }
 
 // Keep the move-only transaction inline: advancing a prepared effect or

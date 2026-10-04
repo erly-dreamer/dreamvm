@@ -1363,6 +1363,23 @@ fn settle_running_non_send_materialization<'scope>(
                 }
             }
         }
+        PendingResidentMaterialization::RootlessTrace(pending) => {
+            match active_kernel.settle_running_selected_rootless_trace(pending) {
+                RunningResidentMaterialization::Installed => {
+                    PendingResidentMaterializationAttempt::Installed
+                }
+                RunningResidentMaterialization::Retry(pending) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::RootlessTrace(pending),
+                    )
+                }
+                RunningResidentMaterialization::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(
+                        InterpError::StatelessBifDispatchFailed(failure),
+                    )
+                }
+            }
+        }
         PendingResidentMaterialization::NameRegistry(pending) => {
             match active_kernel.publish_running_selected_name_registry(
                 task,
@@ -4305,6 +4322,7 @@ impl Scheduler {
             let selected_send_trace_callback = std::cell::RefCell::new(None);
             let selected_call_trace_callback = std::cell::RefCell::new(None);
             let selected_name_trace_callback = std::cell::RefCell::new(None);
+            let selected_rootless_trace_callback = std::cell::RefCell::new(None);
 
             let selected_system_task_containment = std::cell::RefCell::new(None);
 
@@ -4357,6 +4375,10 @@ impl Scheduler {
                             Some(crate::task::PendingResidentMaterialization::CallTrace(_)
                                 | crate::task::PendingResidentMaterialization::ExceptionFrom(_))) {
                             selected_call_trace_callback.replace(Some(active_kernel.process().pid.clone()));
+                        }
+
+                        if matches!(task.pending_resident_materialization, Some(crate::task::PendingResidentMaterialization::RootlessTrace(_))) {
+                            selected_rootless_trace_callback.replace(Some(active_kernel.process().pid.clone()));
                         }
 
                         if matches!(task.pending_resident_materialization, Some(crate::task::PendingResidentMaterialization::NameRegistry(_))) {
@@ -8649,6 +8671,9 @@ impl Scheduler {
                 Some(crate::task::PendingResidentMaterialization::Send(_))) {
                 selected_send_trace_callback.replace(Some(erl_pid.clone()));
             }
+            if matches!(task.pending_resident_materialization, Some(crate::task::PendingResidentMaterialization::RootlessTrace(_))) {
+                selected_rootless_trace_callback.replace(Some(erl_pid.clone()));
+            }
             if matches!(task.pending_resident_materialization, Some(crate::task::PendingResidentMaterialization::NameRegistry(_))) {
                 selected_name_trace_callback.replace(Some(erl_pid.clone()));
             }
@@ -9141,6 +9166,21 @@ impl Scheduler {
 
             if let Some(pid) = selected_send_trace_callback.borrow_mut().take() {
                 self.drive_selected_send_trace_callback(&pid);
+            }
+
+            if let Some(pid) = selected_rootless_trace_callback.borrow_mut().take() {
+                match self
+                    .kernel
+                    .advance_selected_rootless_trace(&pid, &mut self.io.port_table)
+                {
+                    Some(Ok(true)) => self.nominate_selected_resident_service(&pid, 0),
+                    Some(Err(incident)) => self.terminate_process_immediately_with_incident(
+                        &pid,
+                        ExitReason::SystemLimit,
+                        incident,
+                    ),
+                    Some(Ok(false)) | None => {}
+                }
             }
 
             if let Some(pid) = selected_name_trace_callback.borrow_mut().take() {

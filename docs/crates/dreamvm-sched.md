@@ -3607,6 +3607,13 @@ completed routes retire outside guards before the cursor advances. Callback
 incidents remain in the terminal containment channel while later admitted
 exit routes settle. Cancelled frozen schedule and GC FIFO edges explicitly
 retire their callback owners before releasing original route sources.
+Local spawn and caller link/unlink tracing retain their source-free ordered
+cohorts in the task's existing materialization purpose. Spawn retains its
+already-published child without replay; caller relationship tracing holds the
+admitted action until callbacks complete. The original sequence request,
+ordinary events and sequence reply retain their order. Callback advancement
+runs after the lease is restored, and terminal cleanup withdraws these holders
+for retirement after close.
 Due owner-exit slices gate `in_exiting` against the exact pending terminal
 generation, including a closing owner. The same terminal retains the admitted
 entry across publication refusal. A slice that parks before cleanup completes
@@ -4059,6 +4066,12 @@ resident close, preserving the first cleanup incident.
 The inactive custom tracer qualifier selects mandatory `enabled/3` and
 `trace/5` declarations from one current callable-generation lease, exact
 activated NIF descriptors, and the same canonical Rustler registration rows.
+Each event family independently selects its optional enabled and trace NIFs
+when declared, with mandatory callbacks as the fallback for absent optional
+declarations. A declared optional callback must qualify in the same generation;
+it cannot silently fall back after qualification fails. The stock Rustler
+send fixture discards generic events and delivers through the optional send
+callbacks, proving the precedence against pinned OTP.
 Its cohort retains that generation's resource capability without storing a
 module-keyed callback cache. Current-code revalidation is valid only while the
 code-server lock is held. The target-association consumer serializes that proof

@@ -863,6 +863,7 @@ pub(crate) enum RustHostResidentSendSettlement {
     Installed,
     Retry(crate::task::PendingResidentSend),
     FatalRetiring {
+        retirement_incident: bool,
         pending: crate::task::PendingResidentSend,
         failure: dreamvm_interp::SelectedSendFailure,
         incident: Option<crate::host_attachment::HostPanic>,
@@ -2149,6 +2150,12 @@ struct PreparedSelectedRelationshipTrace {
 
 #[cfg(feature = "beam")]
 impl PreparedSelectedRelationshipTrace {
+    fn has_module(&self) -> bool {
+        self.events
+            .iter()
+            .any(|event| matches!(event, PreparedSelectedRelationshipTraceEvent::Module(_)))
+    }
+
     fn retire(mut self) -> std::thread::Result<()> {
         let mut first = None;
         for event in self.events.drain(..) {
@@ -2205,6 +2212,44 @@ enum PreparedSelectedCallerLinkRoute {
     },
     Remote(dreamvm_process::PreparedSelectedDistLinkAdmission),
     Immediate(dreamvm_process::PreparedResidentSignalDelivery),
+}
+
+/// Ordered trace sources retained by one committed spawn or prepared relationship.
+/// No resident word or callback survives outside its existing task purpose.
+#[cfg(feature = "beam")]
+pub(crate) struct PendingSelectedRootlessTrace {
+    cohorts: [Option<PreparedSelectedRelationshipTrace>; 3],
+    next: usize,
+    complete: bool,
+    relationship: Option<PreparedSelectedCallerRelationship>,
+    route_sources: Vec<dreamvm_trace::registry::SelectedProcTraceRoute>,
+    retired: bool,
+    terminal_incident: Option<crate::host_attachment::HostPanic>,
+}
+
+#[cfg(feature = "beam")]
+impl PendingSelectedRootlessTrace {
+    pub(crate) fn retire(mut self) -> std::thread::Result<()> {
+        let mut first = self.terminal_incident.take();
+        for cohort in &mut self.cohorts {
+            if let Some(cohort) = cohort.take() {
+                retain_first_panic(cohort.retire(), &mut first);
+            }
+        }
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(self.relationship.take())
+            })),
+            &mut first,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(std::mem::take(&mut self.route_sources))
+            })),
+            &mut first,
+        );
+        first.map_or(Ok(()), Err)
+    }
 }
 
 /// A schedule edge whose route snapshot has not yet been admitted.
@@ -2428,6 +2473,10 @@ impl PendingSelectedGcTrace {
 }
 
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the exact event joins target, authored role and actual scheduler identity"
+)]
 fn prepare_selected_relationship_trace(
     state: &mut ProcessState,
     port_table: Option<&mut dreamvm_port::PortTable>,
@@ -2436,19 +2485,29 @@ fn prepare_selected_relationship_trace(
     operation: dreamvm_process::inbox::ResidentRelationshipTraceOperation,
     target: &DreamPid,
     authored: Option<&OwnedTerm>,
+    scheduler_id: Option<u32>,
 ) -> Result<PreparedSelectedRelationshipTrace, ()> {
     use dreamvm_process::inbox::ResidentRelationshipTraceTarget as Target;
-    prepare_selected_rootless_trace(state, port_table, tracee, routes, |_, route| {
-        dreamvm_process::ResidentCallTraceRecipe::relationship_event(
-            tracee.clone(),
-            operation,
-            authored.map_or_else(
-                || Target::Pid(target.clone()),
-                |source| Target::Owned(source.clone()),
-            ),
-            dreamvm_trace::message::snapshot_timestamp(dreamvm_trace::flags::ts_type(route.flags)),
-        )
-    })
+    prepare_selected_rootless_trace_with_modules(
+        state,
+        port_table,
+        tracee,
+        routes,
+        |_, route| {
+            dreamvm_process::ResidentCallTraceRecipe::relationship_event(
+                tracee.clone(),
+                operation,
+                authored.map_or_else(
+                    || Target::Pid(target.clone()),
+                    |source| Target::Owned(source.clone()),
+                ),
+                dreamvm_trace::message::snapshot_timestamp(dreamvm_trace::flags::ts_type(
+                    route.flags,
+                )),
+            )
+        },
+        scheduler_id,
+    )
 }
 
 #[cfg(feature = "beam")]
@@ -11098,6 +11157,7 @@ impl PreparedResidentTerminal {
                             | crate::task::PendingResidentMaterialization::ExceptionFrom(_)
                             | crate::task::PendingResidentMaterialization::Send(_)
                             | crate::task::PendingResidentMaterialization::NameRegistry(_)
+                            | crate::task::PendingResidentMaterialization::RootlessTrace(_)
                     )
                 ) {
                     assert!(self.trace_callback_retirement.is_none());
@@ -11388,6 +11448,9 @@ fn finish_prepared_resident_close(
                 }
             }
             crate::task::PendingResidentMaterialization::NameRegistry(pending) => {
+                retain_first_panic(pending.retire(), &mut first)
+            }
+            crate::task::PendingResidentMaterialization::RootlessTrace(pending) => {
                 retain_first_panic(pending.retire(), &mut first)
             }
             _ => unreachable!("only trace callback holders enter terminal retirement"),
@@ -12810,6 +12873,7 @@ impl<'scope> ActiveBeamKernelScope<'scope> {
 /// Callback-backed resident half of one exact BEAM production lease.
 #[cfg(feature = "beam")]
 pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
+    tracer_scheduler_id: Option<u32>,
     query_router: Option<&'scope SubstrateQueryRouter>,
 
     query_sender: &'scope std::sync::mpsc::Sender<SubstrateQuery>,
@@ -13512,6 +13576,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             query_router: _,
             query_sender: _,
             query_wake: _,
+            tracer_scheduler_id: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM root inventory owns its current resident")
@@ -13694,6 +13759,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             query_router: _,
             query_sender: _,
             query_wake: _,
+            tracer_scheduler_id: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM prefix fold owns its current resident")
@@ -20508,7 +20574,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// preflight and owned send roles, then preserves OTP's ordinary trace,
     /// sequential SEND, and payload publication order.
     /// Normalize only owned host sources before any resident owner loan.
-    #[allow(clippy::result_large_err, reason = "refusal returns the original move-only send owner without fallible allocation")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original move-only send owner without fallible allocation"
+    )]
     fn prepare_rust_host_send_trace_sources(
         sender: &DreamPid,
         vm_registries: Option<&dreamvm_bif_erlang::VmRegistries>,
@@ -20527,6 +20596,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
         let Some(vm) = vm_registries else {
             return Err(RustHostResidentSendSettlement::FatalRetiring {
+                retirement_incident: false,
                 pending,
                 failure: Failure::ProgramGeneration,
                 incident: None,
@@ -20538,6 +20608,28 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 sources,
                 retirement_incident,
             } => {
+                if retirement_incident
+                    || !matches!(
+                        preflight.completion,
+                        PendingResidentSendCompletion::RustHost
+                    )
+                {
+                    let failure = if retirement_incident {
+                        Failure::Publication
+                    } else {
+                        Failure::StaleRequest
+                    };
+                    return Err(RustHostResidentSendSettlement::FatalRetiring {
+                        retirement_incident,
+                        pending: PendingResidentSend::SourcesPrepared {
+                            preflight,
+                            sources,
+                            retirement_incident,
+                        },
+                        failure,
+                        incident: None,
+                    });
+                }
                 let crate::task::PendingResidentSendPreflight {
                     completion,
                     destination,
@@ -20547,19 +20639,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     routes,
                     mut ordinary,
                 } = preflight;
-                if !matches!(completion, PendingResidentSendCompletion::RustHost) {
-                    let incident = retire_selected_send_values(sources);
-                    return Err(fatal(
-                        Failure::StaleRequest,
-                        retirement_incident || incident.is_some(),
-                        incident,
-                    ));
-                }
-                if retirement_incident {
-                    let incident = retire_selected_send_values(sources);
-                    return Err(fatal(Failure::Publication, true, incident));
-                }
-
                 let (payload_source, ordinary_sources, seq_source, authored_trace_target) =
                     sources.into_parts();
                 assert!(
@@ -20567,11 +20646,30 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     "a Rust-host send has no authored invalid-target source"
                 );
                 if ordinary_sources.len() != routes.len() {
-                    let incident =
+                    let mut incident =
                         retire_selected_send_values((payload_source, ordinary_sources, seq_source));
+                    retain_first_panic(
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            drop((routes, ordinary))
+                        })),
+                        &mut incident,
+                    );
+                    retain_first_panic(
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            drop((
+                                completion,
+                                destination,
+                                trace_target,
+                                seq_trace_receiver,
+                                authored_trace_target,
+                            ))
+                        })),
+                        &mut incident,
+                    );
                     return Err(fatal(Failure::Detach, incident.is_some(), incident));
                 }
-                for (route, message) in routes.into_iter().zip(ordinary_sources) {
+                let mut remaining = routes.into_iter().zip(ordinary_sources);
+                while let Some((route, message)) = remaining.next() {
                     let flags = route.flags;
                     let (tracer, recipe) =
                         match dreamvm_bif_erlang::trace::prepare_unconditional_selected_send_event(
@@ -20582,13 +20680,37 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             operation,
                         ) {
                             Ok(prepared) => prepared,
-                            Err((_route, message)) => {
-                                let incident = retire_selected_send_values((
+                            Err((route, message)) => {
+                                let mut incident = retire_selected_send_values((
                                     message,
                                     payload_source,
                                     seq_source,
                                     ordinary,
                                 ));
+                                retain_first_panic(
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        drop(route)
+                                    })),
+                                    &mut incident,
+                                );
+                                retain_first_panic(
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        drop(remaining)
+                                    })),
+                                    &mut incident,
+                                );
+                                retain_first_panic(
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        drop((
+                                            completion,
+                                            destination,
+                                            trace_target,
+                                            seq_trace_receiver,
+                                            authored_trace_target,
+                                        ))
+                                    })),
+                                    &mut incident,
+                                );
                                 return Err(fatal(
                                     Failure::UnsupportedPattern,
                                     incident.is_some(),
@@ -20602,6 +20724,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         flags,
                     });
                 }
+                drop(remaining);
                 let seq_trace = match (seq_source, seq_trace_receiver) {
                     (None, _) => None,
                     (Some((message, token)), Some(seq_trace_receiver)) => {
@@ -20616,19 +20739,36 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             }
                             Ok(None) => None,
                             Err((message, token)) => {
-                                let incident = retire_selected_send_values((
+                                let mut incident = retire_selected_send_values((
                                     message,
                                     token,
                                     payload_source,
                                     ordinary,
                                 ));
+                                retain_first_panic(
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        drop((
+                                            completion,
+                                            destination,
+                                            trace_target,
+                                            authored_trace_target,
+                                        ))
+                                    })),
+                                    &mut incident,
+                                );
                                 return Err(fatal(Failure::Detach, incident.is_some(), incident));
                             }
                         }
                     }
                     (Some((message, token)), None) => {
-                        let incident =
+                        let mut incident =
                             retire_selected_send_values((message, token, payload_source, ordinary));
+                        retain_first_panic(
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                drop((completion, destination, trace_target, authored_trace_target))
+                            })),
+                            &mut incident,
+                        );
                         return Err(fatal(Failure::Detach, incident.is_some(), incident));
                     }
                 };
@@ -20643,6 +20783,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             prepared @ PendingResidentSend::Prepared { .. } => prepared,
             other => {
                 return Err(RustHostResidentSendSettlement::FatalRetiring {
+                    retirement_incident: false,
                     pending: other,
                     failure: Failure::StaleRequest,
                     incident: None,
@@ -20672,6 +20813,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
         let Some(_vm) = vm_registries else {
             return RustHostResidentSendSettlement::FatalRetiring {
+                retirement_incident: false,
                 pending,
                 failure: Failure::ProgramGeneration,
                 incident: None,
@@ -20690,6 +20832,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         if !matches!(completion, PendingResidentSendCompletion::RustHost) {
             return RustHostResidentSendSettlement::FatalRetiring {
+                retirement_incident: false,
                 pending: PendingResidentSend::Prepared {
                     admission,
                     completion,
@@ -20722,6 +20865,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 RunningOrdinarySendTraceAdvance::Unsupported => {
                     return RustHostResidentSendSettlement::FatalRetiring {
+                        retirement_incident: false,
                         pending: PendingResidentSend::Prepared {
                             admission,
                             completion,
@@ -20829,6 +20973,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let Some(_vm) = vm_registries else {
             return RustHostResidentSendSettlement::FatalRetiring {
+                retirement_incident: false,
                 pending: PendingResidentSend::Prepared {
                     admission,
                     completion,
@@ -20851,6 +20996,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }) {
             let Some(table) = port_table.as_deref_mut() else {
                 return RustHostResidentSendSettlement::FatalRetiring {
+                    retirement_incident: false,
                     pending: PendingResidentSend::Prepared {
                         admission,
                         completion,
@@ -20873,6 +21019,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     });
                 }
                 return RustHostResidentSendSettlement::FatalRetiring {
+                    retirement_incident: false,
                     pending: PendingResidentSend::Prepared {
                         admission,
                         completion,
@@ -20915,6 +21062,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         payload,
                     };
                     return RustHostResidentSendSettlement::FatalRetiring {
+                        retirement_incident: false,
                         pending,
                         failure: Failure::Publication,
                         incident: Some(incident),
@@ -22093,7 +22241,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         use crate::task::PendingResidentOrdinarySendTrace as Trace;
         let needs_callback_loan = ordinary.iter().any(|entry| {
-            matches!(entry, Trace::PreparedModuleEvent(_) | Trace::CallbackReady(_))
+            matches!(
+                entry,
+                Trace::PreparedModuleEvent(_) | Trace::CallbackReady(_)
+            )
         });
         let mut local_containment = None;
         if admission.is_none() {
@@ -22102,7 +22253,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Err(_) => {
                     return RunningResidentSendSettlement::Retry(
                         crate::task::PendingResidentSend::Prepared {
-                            admission, completion, ordinary, seq_trace, payload,
+                            admission,
+                            completion,
+                            ordinary,
+                            seq_trace,
+                            payload,
                         },
                     );
                 }
@@ -22114,7 +22269,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         drop(containment);
                         return RunningResidentSendSettlement::Retry(
                             crate::task::PendingResidentSend::Prepared {
-                                admission, completion, ordinary, seq_trace, payload,
+                                admission,
+                                completion,
+                                ordinary,
+                                seq_trace,
+                                payload,
                             },
                         );
                     }
@@ -22123,7 +22282,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 local_containment = Some(containment);
             }
         }
-        if !admission.as_ref().is_some_and(|prepared| prepared.native_prepublication_complete)
+        if !admission
+            .as_ref()
+            .is_some_and(|prepared| prepared.native_prepublication_complete)
         {
             match self.commit_selected_native_fiber_send_prepublication(task, &mut completion) {
                 SelectedNativeFiberPrepublication::Continue => {
@@ -22212,7 +22373,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             );
         }
 
-        let postpublication_containment = admission.take()
+        let postpublication_containment = admission
+            .take()
             .map(PreparedSelectedSendAdmission::into_containment)
             .or(local_containment)
             .expect("the exact local or retained containment precedes publication");
@@ -32464,7 +32626,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             None
         };
         let mut containment = self.prepare_running_process_bif_postpublication_containment()?;
-        let trace = prepare_selected_rootless_trace(
+        let mut trace = prepare_selected_rootless_trace_with_modules(
             self.context.state,
             Some(port_table),
             &observer,
@@ -32515,10 +32677,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     )
                 }
             },
+            self.tracer_scheduler_id,
         )
         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
         task.interp
             .charge_reductions(u32::try_from(trace.work_charged).unwrap_or(u32::MAX));
+        trace.work_charged = 0;
         let ResidentAccess::Current(parent) = &mut self.context.residents else {
             return Err(ResidentStatelessBifFailure::Dispatch);
         };
@@ -32565,24 +32729,49 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task.interp
             .finish_direct_process_bif_return_build(call, built)
             .expect("a leased local-spawn call retains its prepared return destination");
-        let publication = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Some(events) = seq_trace {
-                publish_selected_relationship_trace(
-                    &mut self.context,
-                    Some(port_table),
-                    events.request,
-                )?;
-                publish_selected_relationship_trace(&mut self.context, Some(port_table), trace)?;
-                publish_selected_relationship_trace(
-                    &mut self.context,
-                    Some(port_table),
-                    events.reply,
-                )
-            } else {
-                publish_selected_relationship_trace(&mut self.context, Some(port_table), trace)
-            }
-        }))
-        .and_then(|publication| publication);
+        let publication = if trace.has_module() {
+            assert!(task.pending_resident_materialization.is_none());
+            let (request, reply) = match seq_trace {
+                Some(events) => (Some(events.request), Some(events.reply)),
+                None => (None, None),
+            };
+            task.pending_resident_materialization =
+                Some(crate::task::PendingResidentMaterialization::RootlessTrace(
+                    PendingSelectedRootlessTrace {
+                        cohorts: [request, Some(trace), reply],
+                        next: 0,
+                        complete: false,
+                        relationship: None,
+                        route_sources: Vec::new(),
+                        retired: false,
+                        terminal_incident: None,
+                    },
+                ));
+            Ok(())
+        } else {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(events) = seq_trace {
+                    publish_selected_relationship_trace(
+                        &mut self.context,
+                        Some(port_table),
+                        events.request,
+                    )?;
+                    publish_selected_relationship_trace(
+                        &mut self.context,
+                        Some(port_table),
+                        trace,
+                    )?;
+                    publish_selected_relationship_trace(
+                        &mut self.context,
+                        Some(port_table),
+                        events.reply,
+                    )
+                } else {
+                    publish_selected_relationship_trace(&mut self.context, Some(port_table), trace)
+                }
+            }))
+            .and_then(|publication| publication)
+        };
         retain_first_panic(publication, &mut containment.terminal.holder_drop_panic);
         retain_first_panic(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -32899,7 +33088,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
-        let routes = match sessions.as_ref() {
+        let mut routes = match sessions.as_ref() {
             Some(sessions) => sessions
                 .selected_proc_routes(&observer)
                 .map_err(|_| Failure::TerminalInstall)?,
@@ -32931,7 +33120,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             unlink,
             sessions.as_deref(),
         )?;
-        let trace = prepare_selected_relationship_trace(
+        let mut trace = prepare_selected_relationship_trace(
             self.context.state,
             Some(port_table),
             &observer,
@@ -32943,11 +33132,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             },
             &event_target,
             authored.as_ref(),
+            self.tracer_scheduler_id,
         )
         .map_err(|_| Failure::TerminalInstall)?;
         let mut containment = self.prepare_running_process_bif_postpublication_containment()?;
         task.interp
             .charge_reductions(u32::try_from(trace.work_charged).unwrap_or(u32::MAX));
+        trace.work_charged = 0;
         let prepared = match prepared {
             Prepared::Exception(spec) => {
                 let settlement = self.settle_running_direct_process_bif(
@@ -32984,28 +33175,44 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 prepared
             }
         };
-        let publication = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            publish_selected_relationship_trace(&mut self.context, Some(port_table), trace)
-        }))
-        .and_then(|publication| publication);
-        if let Err(incident) = publication {
-            retain_first_panic(Err(incident), &mut containment.terminal.holder_drop_panic);
-            retain_first_panic(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    drop(prepared);
-                })),
-                &mut containment.terminal.holder_drop_panic,
-            );
+        if trace.has_module() {
+            assert!(task.pending_resident_materialization.is_none());
+            task.pending_resident_materialization =
+                Some(crate::task::PendingResidentMaterialization::RootlessTrace(
+                    PendingSelectedRootlessTrace {
+                        cohorts: [Some(trace), None, None],
+                        next: 0,
+                        complete: false,
+                        relationship: Some(prepared),
+                        route_sources: std::mem::take(&mut routes),
+                        retired: false,
+                        terminal_incident: None,
+                    },
+                ));
         } else {
             let publication = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.commit_running_selected_relationship(
-                    prepared,
-                    &observer,
-                    sessions.as_deref_mut(),
-                )
+                publish_selected_relationship_trace(&mut self.context, Some(port_table), trace)
             }))
             .and_then(|publication| publication);
-            retain_first_panic(publication, &mut containment.terminal.holder_drop_panic);
+            if let Err(incident) = publication {
+                retain_first_panic(Err(incident), &mut containment.terminal.holder_drop_panic);
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drop(prepared);
+                    })),
+                    &mut containment.terminal.holder_drop_panic,
+                );
+            } else {
+                let publication = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.commit_running_selected_relationship(
+                        prepared,
+                        &observer,
+                        sessions.as_deref_mut(),
+                    )
+                }))
+                .and_then(|publication| publication);
+                retain_first_panic(publication, &mut containment.terminal.holder_drop_panic);
+            }
         }
         drop(sessions);
         retain_first_panic(
@@ -33019,6 +33226,46 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             Ok(RunningSelectedProcessBifSettlement::Continue)
         }
+    }
+
+    pub(crate) fn settle_running_selected_rootless_trace(
+        &mut self,
+        mut pending: PendingSelectedRootlessTrace,
+    ) -> RunningResidentMaterialization<
+        PendingSelectedRootlessTrace,
+        dreamvm_interp::ResidentStatelessBifFailure,
+    > {
+        if !pending.complete {
+            return RunningResidentMaterialization::Retry(pending);
+        }
+        if let Some(relationship) = pending.relationship.take() {
+            let observer = self.process().pid.clone();
+            let vm = self.vm_registries;
+            let mut sessions = vm.map(|vm| {
+                vm.trace
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            });
+            let committed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.commit_running_selected_relationship(
+                    relationship,
+                    &observer,
+                    sessions.as_deref_mut(),
+                )
+            }))
+            .and_then(|result| result);
+            drop(sessions);
+            if let Err(incident) = committed {
+                pending.terminal_incident = Some(incident);
+            }
+            return RunningResidentMaterialization::Retry(pending);
+        }
+        if !pending.retired {
+            return RunningResidentMaterialization::Retry(pending);
+        }
+        // Postlease advancement has already retired every callback/source cohort.
+        debug_assert!(pending.cohorts.iter().all(Option::is_none));
+        RunningResidentMaterialization::Installed
     }
 
     fn commit_running_selected_relationship(
@@ -42498,6 +42745,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             query_router: _,
             query_sender: _,
             query_wake: _,
+            tracer_scheduler_id: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM hibernate inventory owns its current resident")
@@ -46525,7 +46773,7 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
             persistent_term_table,
 
-            selected_tracer_runtime: _,
+            selected_tracer_runtime,
             selected_ingress_gate: _,
         } = self;
         residents.claim_current_thread()?;
@@ -46547,6 +46795,7 @@ impl ProcessKernel {
 
                     heap_scope,
                     resident: ActiveBeamKernelResidentScope {
+                        tracer_scheduler_id: selected_tracer_runtime.as_ref().map(|(_, id)| *id),
                         query_router: query_router.as_ref(),
 
                         query_sender: query_tx,
@@ -51012,6 +51261,79 @@ impl ProcessKernel {
                 .as_mut()
                 .expect("a frozen edge retains its prepared cohort"),
         )
+    }
+
+    /// Advance only the exact task's retained source-free trace cohort.
+    pub(crate) fn advance_selected_rootless_trace(
+        &mut self,
+        pid: &DreamPid,
+        port_table: &mut dreamvm_port::PortTable,
+    ) -> Option<std::thread::Result<bool>> {
+        use crate::task::PendingResidentMaterialization as Materialization;
+        let mut pending = self.with_beam_task_mut(pid, |task| {
+            if !matches!(
+                task.pending_resident_materialization,
+                Some(Materialization::RootlessTrace(_))
+            ) {
+                return None;
+            }
+            match task.pending_resident_materialization.take() {
+                Some(Materialization::RootlessTrace(pending)) => Some(pending),
+                _ => unreachable!("one task retains its exact rootless purpose"),
+            }
+        })??;
+        let mut first = pending.terminal_incident.take();
+        let mut total_work = 0usize;
+        while pending.next < pending.cohorts.len() {
+            let Some(cohort) = pending.cohorts[pending.next].as_mut() else {
+                pending.next += 1;
+                continue;
+            };
+            match self.advance_rootless_trace_postlease(port_table, cohort) {
+                Err(()) => {
+                    total_work =
+                        total_work.saturating_add(std::mem::take(&mut cohort.work_charged));
+                    break;
+                }
+                Ok((work, incident)) => {
+                    total_work = total_work.saturating_add(work);
+                    retain_first_panic(incident, &mut first);
+                    let cohort = pending.cohorts[pending.next]
+                        .take()
+                        .expect("the completed cohort remains owned");
+                    retain_first_panic(cohort.retire(), &mut first);
+                    pending.next += 1;
+                }
+            }
+        }
+        pending.complete = pending.next == pending.cohorts.len();
+        if pending.complete && pending.relationship.is_none() && !pending.retired {
+            let sources = std::mem::take(&mut pending.route_sources);
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(sources))),
+                &mut first,
+            );
+            pending.retired = true;
+        }
+        let complete = pending.complete;
+        let restored = self.with_beam_task_mut(pid, |task| {
+            assert!(task.pending_resident_materialization.is_none());
+            task.interp
+                .charge_reductions(u32::try_from(total_work).unwrap_or(u32::MAX));
+            task.pending_resident_materialization = Some(Materialization::RootlessTrace(pending));
+        });
+        assert!(
+            restored.is_some(),
+            "callbacks cannot withdraw their owning task"
+        );
+        let spent = u64::try_from(total_work).unwrap_or(u64::MAX);
+        let _ = self.with_resident_mut(pid, |process| {
+            process.reductions = process.reductions.saturating_add(spent);
+        });
+        if let Some(vm) = &self.vm_registries {
+            vm.runtime_metrics.add_reductions(spent);
+        }
+        Some(first.map_or(Ok(complete), Err))
     }
 
     /// Advance the start edge retained by the exact precollection task purpose.
@@ -62850,6 +63172,7 @@ impl ProcessKernel {
                         );
                     }
                     RustHostResidentSendSettlement::FatalRetiring {
+                        retirement_incident,
                         pending,
                         failure,
                         incident,
@@ -62860,7 +63183,7 @@ impl ProcessKernel {
                                 PendingSelectedRustHostSendState::Prepared(pending),
                             ),
                             failure,
-                            incident.is_some(),
+                            retirement_incident || incident.is_some(),
                             incident,
                         );
                     }
@@ -66723,6 +67046,7 @@ impl ProcessKernel {
                             operation,
                             from,
                             None,
+                            None,
                         ) {
                             Ok(prepared) => Some(prepared),
                             Err(()) => break,
@@ -70373,6 +70697,7 @@ impl ProcessKernel {
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
             };
             let mut resident = ActiveBeamKernelResidentScope {
+                tracer_scheduler_id: None,
                 query_router,
                 query_sender,
                 query_wake,
@@ -70432,6 +70757,7 @@ impl ProcessKernel {
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
             };
             let mut resident = ActiveBeamKernelResidentScope {
+                tracer_scheduler_id: None,
                 query_router,
                 query_sender,
                 query_wake,
