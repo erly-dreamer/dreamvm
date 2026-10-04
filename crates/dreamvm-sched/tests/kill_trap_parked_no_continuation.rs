@@ -1,225 +1,134 @@
-//! BEAM-COMPAT: `exit(Pid, kill)` on a TRAP-PARKED process must kill it where
-//! it stands -- its continuation must NOT run.
-//!
-//! OTP's `kill` is unconditional and untrappable: the target dies and no
-//! further user code executes in it. DREAM's exit-interrupt path
-//! (`interrupt_trap_with_exit_signal`) polls the trap once and, when it cannot
-//! resolve, ABANDONS it with `{error, closed}` as the BIF's *return value* and
-//! resumes the process -- so the code AFTER the trapping call ran before the
-//! process finally died at its next receive. Both call sites gated on
-//! `has_pending_observable_exit()`, which folds `trap_exit` into observability
-//! but never distinguished `ExitReason::Kill` from a trappable exit.
-//!
-//! The abandon-and-resume behaviour is CORRECT for a trappable exit (the
-//! documented promptness deviation, substrate 1.5 / ADR 0030: a supervisor's
-//! `exit(Pid, shutdown)` must reach a process blocked in `gen_tcp:accept
-//! infinity`). It is WRONG for a fatal signal, where OTP runs nothing at all.
-//!
-//! Found by the v0.8 E5 acceptance demo: a `kill` mid-dirty-BIF resumed the
-//! victim, which then `send`-ed to a LiveView from beyond the grave.
-//!
-//! The instrument here is a WATCHER's mailbox: the victim's continuation is a
-//! `send` to it. A fatal kill => the watcher receives nothing. A trappable
-//! exit to a trapping process => the process survives and the send DOES land
-//! (the second test pins that the fix did not over-reach).
+//! Fatal exits stop a selected trap before its continuation sends to a watcher.
+//! A trappable exit still abandons the trap and resumes that continuation.
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_erlang::{BifFn, BifTable};
-use dreamvm_error::NativeOutcome;
-use dreamvm_ir::{
-    DreamModule, ExtFunc, FunctionIr, Instruction, Label, ModuleValue, Operand,
-    PortableModuleAtomImage, Register,
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_bif_traits::{
+    BifArgs, BifCostMetadata, BifCostModel, BifRegistration, BifVisibility, NativeCall,
+    NativeOutcome,
 };
-use dreamvm_process::{ExitReason, ProcessStatus, Signal, SpawnOpts};
+use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, Term};
+use dreamvm_term::{AtomIndex, Pid};
 use erly_symbols::Atom;
 
-/// A BIF that parks forever: it returns a `Trap` future that never resolves.
-/// The purest stand-in for "blocked in a dirty NIF / socket read".
-fn never_resolving_bif(_args: &[Term]) -> NativeOutcome {
-    NativeOutcome::Trap(Box::pin(std::future::pending()))
+fn never_resolving_bif<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::TrapFuture(Box::pin(std::future::pending()))
 }
 
 fn bif_table_with_park() -> BifTable {
-    let mut t = BifTable::new();
-    let f: BifFn = never_resolving_bif;
-    t.extend_entries(std::iter::once(dreamvm_error::BifRegistration::manual(
-        "test_park",
-        "park",
-        0u32,
-        0u32,
-        f,
-        dreamvm_error::BifCostMetadata::legacy(),
-        env!("CARGO_PKG_NAME"),
-        module_path!(),
-    )));
-    t
+    let mut table = BifTable::new();
+    table.extend_process_bif_resolver();
+    table.extend_entries([BifRegistration {
+        module: "test_park",
+        function: "park",
+        arity: 0,
+        func: never_resolving_bif,
+        cost_model: BifCostModel::Constant(0),
+        cost_metadata: BifCostMetadata::legacy(),
+        capability: None,
+        visibility: BifVisibility::Public,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: module_path!(),
+    }]);
+    table
 }
 
-/// `victim:run/1` -- park in the trapping BIF, then SEND `done` to the watcher
-/// pid passed in X[0]. The send is the CONTINUATION: under an unconditional
-/// kill it must never execute.
+fn named_fixture_entry(
+    scheduler: &mut Scheduler,
+    fixture: &str,
+    function: &str,
+) -> (
+    std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    AtomIndex,
+) {
+    let name = scheduler
+        .atom_table()
+        .intern(fixture)
+        .expect("fixture atom");
+    if let Some(owner) = scheduler.acquire_current_dispatch_module(&name) {
+        return (
+            owner,
+            scheduler.atom_table().intern(function).expect("entry atom"),
+        );
+    }
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
+        .expect("parse signal fixture");
+    let module = dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower signal fixture");
+    let owner = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate signal fixture");
+    let function = scheduler.atom_table().intern(function).expect("entry atom");
+    (owner, function)
+}
+fn fixture_entry(
+    scheduler: &mut Scheduler,
+    function: &str,
+) -> (
+    std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    AtomIndex,
+) {
+    named_fixture_entry(scheduler, "signal_drain_sites", function)
+}
+
 fn victim_module(
     scheduler: &mut Scheduler,
 ) -> (
     std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule>,
     AtomIndex,
 ) {
-    let canonical = ["victim", "run", "test_park", "park", "done"]
-        .map(|name| name.parse::<Atom>().expect("canonical atom"));
-    let atom_image = PortableModuleAtomImage::new(canonical.to_vec()).expect("portable atom image");
-    let [
-        module_atom,
-        function_atom,
-        park_module_atom,
-        park_function_atom,
-        done_atom,
-    ] = &canonical;
-    let mod_idx = atom_image.locus_of(module_atom).expect("module locus");
-    let function_locus = atom_image.locus_of(function_atom).expect("function locus");
-    let park_mod = atom_image
-        .locus_of(park_module_atom)
-        .expect("park module locus");
-    let park_fun = atom_image
-        .locus_of(park_function_atom)
-        .expect("park function locus");
-    let done_idx = atom_image.locus_of(done_atom).expect("done locus");
-    let fun_idx = scheduler.atom_table().intern("run").expect("intern");
-
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        // A Y-frame to survive the call (BEAM's own shape for a live value
-        // across a call_ext).
-        Instruction::Allocate {
-            stack_need: 1,
-            live: 1,
-        },
-        // Stash the watcher pid (X[0]) into Y[0]: the call clobbers X.
-        Instruction::Move {
-            src: Operand::Register(Register::X(0)),
-            dst: Register::Y(0),
-        },
-        // Park. On a kill, execution must END here.
-        Instruction::CallExt {
-            arity: 0,
-            dest: ExtFunc {
-                module: park_mod,
-                function: park_fun,
-                arity: 0,
-                bif_slot: None,
-            },
-        },
-        // ---- THE CONTINUATION (must not run under a kill) ----
-        Instruction::Move {
-            src: Operand::Register(Register::Y(0)),
-            dst: Register::X(0),
-        },
-        Instruction::Move {
-            src: Operand::Literal(Box::new(ModuleValue::Atom(done_idx))),
-            dst: Register::X(1),
-        },
-        Instruction::Send,
-        Instruction::Deallocate { n: 1 },
-        Instruction::Return,
-    ];
-    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
-    label_offsets.insert(Label(1), 0);
-    let module = DreamModule::with_defaults(
-        atom_image,
-        mod_idx,
-        vec![FunctionIr {
-            name: function_locus,
-            arity: 1,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-    let module = scheduler
-        .activate_portable_module(std::sync::Arc::new(module))
-        .expect("activate exact victim owner");
-    (module, fun_idx)
+    fixture_entry(scheduler, "trap_victim")
 }
-
-/// `watcher:run/0` -- park on an empty `receive`. Its mailbox is the
-/// instrument: anything the victim's continuation sends lands here.
 fn watcher_module(
     scheduler: &mut Scheduler,
 ) -> (
     std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule>,
     AtomIndex,
 ) {
-    let canonical =
-        ["watcher", "run", "ok"].map(|name| name.parse::<Atom>().expect("canonical atom"));
-    let atom_image = PortableModuleAtomImage::new(canonical.to_vec()).expect("portable atom image");
-    let [module_atom, function_atom, ok_atom] = &canonical;
-    let mod_idx = atom_image.locus_of(module_atom).expect("module locus");
-    let function_locus = atom_image.locus_of(function_atom).expect("function locus");
-    let ok_idx = atom_image.locus_of(ok_atom).expect("ok locus");
-    let fun_idx = scheduler.atom_table().intern("run").expect("intern");
-
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::LoopRec {
-            fail: Label(2),
-            dst: Register::X(0),
-        },
-        Instruction::RemoveMessage,
-        Instruction::Move {
-            src: Operand::Literal(Box::new(ModuleValue::Atom(ok_idx))),
-            dst: Register::X(0),
-        },
-        Instruction::Return,
-        Instruction::Label { n: 2 },
-        Instruction::Wait { start: Label(1) },
-    ];
-    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
-    label_offsets.insert(Label(1), 0);
-    label_offsets.insert(Label(2), 5);
-    let module = DreamModule::with_defaults(
-        atom_image,
-        mod_idx,
-        vec![FunctionIr {
-            name: function_locus,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-    let module = scheduler
-        .activate_portable_module(std::sync::Arc::new(module))
-        .expect("activate exact watcher owner");
-    (module, fun_idx)
+    named_fixture_entry(scheduler, "waiting_suspend", "watched")
 }
-
-fn sender_pid(n: u32) -> dreamvm_term::Pid {
-    let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
-    dreamvm_term::Pid::external(erly_symbols::Pid::new(node, n, 0, 0))
-}
-
-/// Spawn watcher + victim, drive until the victim is trap-parked, and return
-/// `(scheduler, victim, watcher)`.
-fn park_a_victim(trap_exit: bool) -> (Scheduler, dreamvm_term::Pid, dreamvm_term::Pid) {
+fn park_a_victim(trap_exit: bool) -> (Scheduler, Pid, Pid) {
     let mut sched = Scheduler::new(AtomTable::default(), bif_table_with_park());
 
-    let (w_mod, w_fun) = watcher_module(&mut sched);
-    let watcher = sched.spawn_activated_module(
-        w_mod,
-        EntryPoint {
-            function: w_fun,
-            args: vec![],
-        },
-        SpawnOpts::default(),
-    );
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    for fixture in ["otp/erlang", "otp/erts_internal"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
+            .expect("parse pinned signal wrapper");
+        let module = dreamvm_ir::lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower pinned signal wrapper");
+        sched
+            .activate_portable_module(std::sync::Arc::new(module))
+            .expect("activate pinned signal wrapper");
+    }
+
+    let watcher = quiet_peer(&mut sched);
 
     let (v_mod, v_fun) = victim_module(&mut sched);
+    let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+        let value = builder.pid(watcher.clone())?;
+        builder.select_result(value)
+    })
+    .expect("prepare watcher identity");
+    let atoms = sched.arc_atom_table();
+    let (argument, incident) = sched
+        .test_with_resident_ops(|ops| {
+            ops.with_term_domain_lease(|lease| {
+                dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(lease, plan, |atom: Atom| {
+                    atoms.intern(atom.as_str())
+                })
+            })
+        })
+        .expect("build watcher argument in caller VM");
+    assert!(!incident);
     let victim = sched.spawn_activated_module(
         v_mod,
         EntryPoint {
             function: v_fun,
-            args: vec![Term::pid(watcher.clone())],
+            args: vec![argument],
         },
         SpawnOpts::default(),
     );
@@ -233,7 +142,9 @@ fn park_a_victim(trap_exit: bool) -> (Scheduler, dreamvm_term::Pid, dreamvm_term
     for _ in 0..200 {
         let _ = sched.run_one();
         if sched
-            .test_with_resident(&victim, |p| p.status == ProcessStatus::TrapWaiting)
+            .test_with_resident(&victim, |process| {
+                process.status == ProcessStatus::TrapWaiting
+            })
             .unwrap_or(false)
         {
             parked = true;
@@ -241,22 +152,53 @@ fn park_a_victim(trap_exit: bool) -> (Scheduler, dreamvm_term::Pid, dreamvm_term
         }
     }
     assert!(parked, "the victim must park on the trapping BIF");
-    let w = sched.test_with_resident(&watcher, |p| p.status.clone());
-    assert!(
-        matches!(w, Some(ProcessStatus::Waiting)),
-        "the watcher must be parked on its receive before the signal; got {w:?}"
-    );
     (sched, victim, watcher)
 }
 
-/// Drive the scheduler, watching the WATCHER at every slot, and report whether
-/// it ever received the victim's continuation message.
-///
-/// Observing during the drive (not after) is deliberate: once the victim dies
-/// and nothing is runnable, the scheduler goes idle and a forever-parked
-/// watcher is reaped -- so a post-hoc "is the watcher still there" probe is
-/// ambiguous. Delivery is observed at the moment it happens: a queued message,
-/// or a watcher that woke out of its `receive` (it consumes and returns).
+/// A real parked selective receiver leaves DOWN and EXIT messages observable.
+fn quiet_peer(sched: &mut Scheduler) -> Pid {
+    let (module, function) = watcher_module(sched);
+    let peer = sched.spawn_activated_module(
+        module,
+        EntryPoint {
+            function,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    for _ in 0..200 {
+        if sched
+            .test_with_resident(&peer, |process| process.status == ProcessStatus::Waiting)
+            .unwrap_or(false)
+        {
+            return peer;
+        }
+        match sched.run_one() {
+            RunResult::Exception(pid, error) if pid == peer => panic!("watcher raised: {error:?}"),
+            RunResult::Exited(pid, reason, _) if pid == peer => {
+                panic!("watcher exited before observation: {reason:?}")
+            }
+            RunResult::Drained => sched.park_for_io_public(1),
+            _ => {}
+        }
+    }
+    panic!("real watcher did not reach its selective receive within the drive bound");
+}
+
+fn queue_fatal_exit(sched: &Scheduler, from: &Pid, target: &Pid, reason: &str) {
+    sched
+        .host_op_sender()
+        .send_selected_exit_source(
+            from.clone(),
+            target.clone(),
+            dreamvm_node_substrate::SelectedHostSendSource::from_typed(
+                Atom::from_utf8(reason.as_bytes()).expect("exit atom"),
+            ),
+            None,
+        )
+        .unwrap_or_else(|_| panic!("the live caller admits its selected exit source"));
+}
+
 fn drive_and_watch(sched: &mut Scheduler, watcher: &dreamvm_term::Pid) -> bool {
     for _ in 0..400 {
         if sched
@@ -267,8 +209,22 @@ fn drive_and_watch(sched: &mut Scheduler, watcher: &dreamvm_term::Pid) -> bool {
         {
             return true;
         }
-        if let RunResult::Drained = sched.run_one() {
-            break;
+        match sched.run_one() {
+            // Selected source preparation and owner service may temporarily
+            // leave no runnable bytecode before their accepted wake arrives.
+            RunResult::Drained => sched.park_for_io_public(1),
+            RunResult::Exception(pid, error) => {
+                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &error {
+                    panic!(
+                        "process {pid:?} raised {:?}, reason {:?}, stack {:?}",
+                        exception.class(),
+                        dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                        dreamvm_etf::owned_to_etf(exception.stacktrace().clone())
+                    );
+                }
+                panic!("process {pid:?} raised {error:?}");
+            }
+            _ => {}
         }
     }
     // One last look after the loop.
@@ -279,28 +235,28 @@ fn drive_and_watch(sched: &mut Scheduler, watcher: &dreamvm_term::Pid) -> bool {
         .unwrap_or(false)
 }
 
+fn on_beam_stack(run: fn()) {
+    std::thread::Builder::new()
+        .name("kill-trap-parked".into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(run)
+        .expect("spawn real BEAM driver")
+        .join()
+        .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+}
+
 /// THE CONTRACT: an unconditional `kill` to a trap-parked process terminates it
 /// with NO user code run -- the continuation after the trapping call must not
 /// execute, so the watcher's mailbox stays EMPTY.
 #[test]
 fn a_kill_signal_to_a_trap_parked_process_runs_no_continuation() {
+    on_beam_stack(a_kill_signal_to_a_trap_parked_process_runs_no_continuation_on_beam_stack);
+}
+
+fn a_kill_signal_to_a_trap_parked_process_runs_no_continuation_on_beam_stack() {
     let (mut sched, victim, watcher) = park_a_victim(false);
 
-    sched
-        .test_with_resident_mut_preserving_membership(&victim, |process| {
-            process.push_signal(Signal::Exit {
-                from: sender_pid(999),
-                reason: ExitReason::Kill,
-                link_exit: false,
-                normal_kills: false,
-                trace_token: None,
-                priority: false,
-            });
-        })
-        .expect("victim alive");
-    // Drive the wakeup exactly as the production signal path does (this is the
-    // `Scheduler::wake_for_signal` route into `interrupt_trap_with_exit_signal`).
-    sched.wake_for_signal(victim.clone());
+    queue_fatal_exit(&sched, &watcher, &victim, "kill");
 
     let received = drive_and_watch(&mut sched, &watcher);
 
@@ -328,27 +284,14 @@ fn a_kill_signal_to_a_trap_parked_process_runs_no_continuation() {
 /// pre-fix code did not honour.)
 #[test]
 fn an_abnormal_exit_to_a_non_trapping_parked_process_runs_no_continuation() {
-    let (mut sched, victim, watcher) = park_a_victim(false);
-    let die = {
-        let idx = sched.atom_table().intern("die").expect("intern");
-        ExitReason::Abnormal(Term::atom_indexed(idx))
-    };
+    on_beam_stack(
+        an_abnormal_exit_to_a_non_trapping_parked_process_runs_no_continuation_on_beam_stack,
+    );
+}
 
-    sched
-        .test_with_resident_mut_preserving_membership(&victim, |process| {
-            process.push_signal(Signal::Exit {
-                from: sender_pid(998),
-                reason: die,
-                link_exit: false,
-                normal_kills: false,
-                trace_token: None,
-                priority: false,
-            });
-        })
-        .expect("victim alive");
-    // Drive the wakeup exactly as the production signal path does (this is the
-    // `Scheduler::wake_for_signal` route into `interrupt_trap_with_exit_signal`).
-    sched.wake_for_signal(victim.clone());
+fn an_abnormal_exit_to_a_non_trapping_parked_process_runs_no_continuation_on_beam_stack() {
+    let (mut sched, victim, watcher) = park_a_victim(false);
+    queue_fatal_exit(&sched, &watcher, &victim, "die");
 
     assert!(
         !drive_and_watch(&mut sched, &watcher),
@@ -363,27 +306,12 @@ fn an_abnormal_exit_to_a_non_trapping_parked_process_runs_no_continuation() {
 /// boundary between the two behaviours.
 #[test]
 fn a_trappable_exit_still_abandons_the_trap_and_resumes() {
-    let (mut sched, victim, watcher) = park_a_victim(true);
-    let shutdown = {
-        let idx = sched.atom_table().intern("shutdown").expect("intern");
-        ExitReason::Abnormal(Term::atom_indexed(idx))
-    };
+    on_beam_stack(a_trappable_exit_still_abandons_the_trap_and_resumes_on_beam_stack);
+}
 
-    sched
-        .test_with_resident_mut_preserving_membership(&victim, |process| {
-            process.push_signal(Signal::Exit {
-                from: sender_pid(997),
-                reason: shutdown,
-                link_exit: false,
-                normal_kills: false,
-                trace_token: None,
-                priority: false,
-            });
-        })
-        .expect("victim alive");
-    // Drive the wakeup exactly as the production signal path does (this is the
-    // `Scheduler::wake_for_signal` route into `interrupt_trap_with_exit_signal`).
-    sched.wake_for_signal(victim.clone());
+fn a_trappable_exit_still_abandons_the_trap_and_resumes_on_beam_stack() {
+    let (mut sched, victim, watcher) = park_a_victim(true);
+    queue_fatal_exit(&sched, &watcher, &victim, "shutdown");
 
     assert!(
         drive_and_watch(&mut sched, &watcher),

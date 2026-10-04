@@ -686,6 +686,10 @@ fn assert_apply3_entry_route(
 /// a non-tail call (a return frame is pushed). 21 -> 43.
 #[test]
 fn call_ext_resolves_unloaded_callee() {
+    on_beam_stack(call_ext_resolves_unloaded_callee_on_beam_stack);
+}
+
+fn call_ext_resolves_unloaded_callee_on_beam_stack() {
     assert!(
         tokio::runtime::Handle::try_current().is_err(),
         "the selected autoload and normal-exit path is exercised without Tokio"
@@ -722,6 +726,10 @@ fn call_ext_resolves_unloaded_callee() {
 /// no return frame. 21 -> 42.
 #[test]
 fn call_ext_only_tail_resolves_unloaded_callee() {
+    on_beam_stack(call_ext_only_tail_resolves_unloaded_callee_on_beam_stack);
+}
+
+fn call_ext_only_tail_resolves_unloaded_callee_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -745,6 +753,10 @@ fn call_ext_only_tail_resolves_unloaded_callee() {
 /// through the `apply` opcode rather than `CallExt`. 21 -> 43.
 #[test]
 fn apply_3_resolves_unloaded_callee() {
+    on_beam_stack(apply_3_resolves_unloaded_callee_on_beam_stack);
+}
+
+fn apply_3_resolves_unloaded_callee_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -769,6 +781,10 @@ fn apply_3_resolves_unloaded_callee() {
 /// Y-slot deallocate (else the re-run double-pops). 21 -> 42.
 #[test]
 fn apply_last_resolves_unloaded_callee() {
+    on_beam_stack(apply_last_resolves_unloaded_callee_on_beam_stack);
+}
+
+fn apply_last_resolves_unloaded_callee_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -794,6 +810,10 @@ fn apply_last_resolves_unloaded_callee() {
 /// CodeServer's newly current owner rather than loop or consult the snapshot.
 #[test]
 fn stock_error_handler_retry_applies_the_newly_current_target() {
+    on_beam_stack(stock_error_handler_retry_applies_the_newly_current_target_on_beam_stack);
+}
+
+fn stock_error_handler_retry_applies_the_newly_current_target_on_beam_stack() {
     let otp = match dreamvm_test_toolchain::OtpInstallation::discover() {
         Ok(otp) => otp,
         Err(error) if error.is_absent() => {
@@ -898,6 +918,10 @@ fn stock_error_handler_retry_applies_the_newly_current_target() {
 /// independently from the default term path.
 #[test]
 fn apply_3_loaded_missing_export_uses_current_target_handler() {
+    on_beam_stack(apply_3_loaded_missing_export_uses_current_target_handler_on_beam_stack);
+}
+
+fn apply_3_loaded_missing_export_uses_current_target_handler_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -946,6 +970,12 @@ fn apply_3_loaded_missing_export_uses_current_target_handler() {
 /// the exact current target generation.
 #[test]
 fn apply_2_loaded_missing_export_uses_current_target_handler_in_both_positions() {
+    on_beam_stack(
+        apply_2_loaded_missing_export_uses_current_target_handler_in_both_positions_on_beam_stack,
+    );
+}
+
+fn apply_2_loaded_missing_export_uses_current_target_handler_in_both_positions_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -1035,6 +1065,10 @@ fn apply_2_loaded_missing_export_uses_current_target_handler_in_both_positions()
 /// resident terminal advances the continuation.
 #[test]
 fn apply_2_external_stateless_bif_resumes_its_continuation() {
+    on_beam_stack(apply_2_external_stateless_bif_resumes_its_continuation_on_beam_stack);
+}
+
+fn apply_2_external_stateless_bif_resumes_its_continuation_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -1141,6 +1175,10 @@ fn run_apply3_stateless_case(tail: bool) {
 
 #[test]
 fn apply_3_external_stateless_bif_resumes_its_non_tail_continuation() {
+    on_beam_stack(apply_3_external_stateless_bif_resumes_its_non_tail_continuation_on_beam_stack);
+}
+
+fn apply_3_external_stateless_bif_resumes_its_non_tail_continuation_on_beam_stack() {
     run_apply3_stateless_case(false);
 }
 
@@ -1149,6 +1187,10 @@ fn apply_3_external_stateless_bif_resumes_its_non_tail_continuation() {
 
 #[test]
 fn apply_3_external_stateless_bif_resumes_its_tail_continuation() {
+    on_beam_stack(apply_3_external_stateless_bif_resumes_its_tail_continuation_on_beam_stack);
+}
+
+fn apply_3_external_stateless_bif_resumes_its_tail_continuation_on_beam_stack() {
     run_apply3_stateless_case(true);
 }
 
@@ -1163,6 +1205,10 @@ fn apply_3_external_stateless_bif_resumes_its_tail_continuation() {
 
 #[test]
 fn nested_apply_3_callable_purge_restores_all_outer_inputs() {
+    on_beam_stack(nested_apply_3_callable_purge_restores_all_outer_inputs_on_beam_stack);
+}
+
+fn nested_apply_3_callable_purge_restores_all_outer_inputs_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -1215,9 +1261,25 @@ fn nested_apply_3_callable_purge_restores_all_outer_inputs() {
     );
     let _current = activate_disk_module(&mut sched, &dir, "d1b_apply3_purge_source");
     let source = erly_symbols::Atom::from_utf8(b"d1b_apply3_purge_source").unwrap();
-    let token = match sched.code_server().prepare_old_callable_purge(&source) {
-        dreamvm_code_server::PrepareCallablePurge::Prepared(token) => token,
-        other => panic!("prepare exact nested-apply callable purge: {other:?}"),
+    let mut token = {
+        let mut code_server = sched.code_server();
+        let dreamvm_code_server::CodePermissionAdmission::Acquired(permission) =
+            code_server.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
+        else {
+            panic!("fixture purge must acquire mutation permission");
+        };
+        let token = match code_server
+            .prepare_old_callable_purge(&permission, &source)
+            .expect("admit exact nested-apply callable purge")
+        {
+            dreamvm_code_server::PrepareCallablePurge::Prepared(token) => Some(token),
+            other => panic!("prepare exact nested-apply callable purge: {other:?}"),
+        };
+        drop(code_server);
+        permission
+            .release()
+            .expect("release prepared purge permission outside the code guard");
+        token
     };
 
     let caller = activate_disk_module(&mut sched, &dir, "d1b_apply3_purge_caller");
@@ -1304,10 +1366,22 @@ fn nested_apply_3_callable_purge_restores_all_outer_inputs() {
         "the outer Apply3 inputs and callable wait remain parked after collection",
     );
 
+    let permission = {
+        let code_server = sched.code_server();
+        let dreamvm_code_server::CodePermissionAdmission::Acquired(permission) =
+            code_server.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
+        else {
+            panic!("fixture purge abort must acquire mutation permission");
+        };
+        permission
+    };
     sched
         .code_server()
-        .abort_old_callable_purge(token)
+        .abort_old_callable_purge(&permission, &mut token)
         .expect("abort the exact nested-apply callable purge");
+    permission
+        .release()
+        .expect("release fixture mutation permission outside the code guard");
     expect_int(
         drive(&mut sched, &entry),
         42,
@@ -1322,6 +1396,10 @@ fn nested_apply_3_callable_purge_restores_all_outer_inputs() {
 /// autoload retry or target-hook fallback.
 #[test]
 fn apply_2_loaded_missing_export_prefers_the_custom_process_handler() {
+    on_beam_stack(apply_2_loaded_missing_export_prefers_the_custom_process_handler_on_beam_stack);
+}
+
+fn apply_2_loaded_missing_export_prefers_the_custom_process_handler_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -1399,6 +1477,10 @@ fn apply_2_loaded_missing_export_prefers_the_custom_process_handler() {
 /// and the outer catcher remains.
 #[test]
 fn apply_2_tail_custom_missing_is_exact_undef_without_helper_frame() {
+    on_beam_stack(apply_2_tail_custom_missing_is_exact_undef_without_helper_frame_on_beam_stack);
+}
+
+fn apply_2_tail_custom_missing_is_exact_undef_without_helper_frame_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -1489,6 +1571,10 @@ fn apply_2_tail_custom_missing_is_exact_undef_without_helper_frame() {
 /// then resume the same callback. 21 -> 42.
 #[test]
 fn apply_fun_closure_body_resolves_unloaded_callee() {
+    on_beam_stack(apply_fun_closure_body_resolves_unloaded_callee_on_beam_stack);
+}
+
+fn apply_fun_closure_body_resolves_unloaded_callee_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -1528,6 +1614,10 @@ fn apply_fun_closure_body_resolves_unloaded_callee() {
 /// the call is the durable no-autoload oracle.
 #[test]
 fn custom_error_handler_wins_before_target_autoload() {
+    on_beam_stack(custom_error_handler_wins_before_target_autoload_on_beam_stack);
+}
+
+fn custom_error_handler_wins_before_target_autoload_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -1595,6 +1685,12 @@ fn custom_error_handler_wins_before_target_autoload() {
 /// stock-handler-only `'$handle_undefined_function'/2` export.
 #[test]
 fn missing_custom_error_handler_export_is_exact_undef_without_autoload() {
+    on_beam_stack(
+        missing_custom_error_handler_export_is_exact_undef_without_autoload_on_beam_stack,
+    );
+}
+
+fn missing_custom_error_handler_export_is_exact_undef_without_autoload_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -1686,6 +1782,10 @@ fn missing_custom_error_handler_export_is_exact_undef_without_autoload() {
 /// state.
 #[test]
 fn external_fun_comparator_autoload_parks_then_resumes_once() {
+    on_beam_stack(external_fun_comparator_autoload_parks_then_resumes_once_on_beam_stack);
+}
+
+fn external_fun_comparator_autoload_parks_then_resumes_once_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -1744,6 +1844,10 @@ fn external_fun_comparator_autoload_parks_then_resumes_once() {
 /// arguments. The failed load must visibly park instead of spinning inline.
 #[test]
 fn absent_external_comparator_raises_exact_mfa_undef_after_waiting() {
+    on_beam_stack(absent_external_comparator_raises_exact_mfa_undef_after_waiting_on_beam_stack);
+}
+
+fn absent_external_comparator_raises_exact_mfa_undef_after_waiting_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -1786,6 +1890,12 @@ fn absent_external_comparator_raises_exact_mfa_undef_after_waiting() {
 /// `undef` without replacing the already-current executable generation.
 #[test]
 fn loaded_external_comparator_missing_export_raises_undef_without_reloading() {
+    on_beam_stack(
+        loaded_external_comparator_missing_export_raises_undef_without_reloading_on_beam_stack,
+    );
+}
+
+fn loaded_external_comparator_missing_export_raises_undef_without_reloading_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -1892,6 +2002,12 @@ fn loaded_external_comparator_missing_export_raises_undef_without_reloading() {
 /// catcher remains.
 #[test]
 fn external_fun_tail_miss_preserves_custom_error_handler_tail_position() {
+    on_beam_stack(
+        external_fun_tail_miss_preserves_custom_error_handler_tail_position_on_beam_stack,
+    );
+}
+
+fn external_fun_tail_miss_preserves_custom_error_handler_tail_position_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -1954,6 +2070,10 @@ fn external_fun_tail_miss_preserves_custom_error_handler_tail_position() {
 /// neither stock autoload nor the loaded target's fallback hook may run.
 #[test]
 fn external_fun_tail_custom_missing_is_exact_undef_without_raise_site() {
+    on_beam_stack(external_fun_tail_custom_missing_is_exact_undef_without_raise_site_on_beam_stack);
+}
+
+fn external_fun_tail_custom_missing_is_exact_undef_without_raise_site_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -2029,6 +2149,10 @@ fn external_fun_tail_custom_missing_is_exact_undef_without_raise_site() {
 /// continuation contract as a custom process error handler.
 #[test]
 fn external_fun_tail_miss_preserves_module_handler_tail_position() {
+    on_beam_stack(external_fun_tail_miss_preserves_module_handler_tail_position_on_beam_stack);
+}
+
+fn external_fun_tail_miss_preserves_module_handler_tail_position_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -2099,6 +2223,10 @@ fn external_fun_tail_miss_preserves_module_handler_tail_position() {
 /// the outer catcher remains in the stacktrace.
 #[test]
 fn purged_local_tail_fun_uses_lambda_undef_frame_after_waiting() {
+    on_beam_stack(purged_local_tail_fun_uses_lambda_undef_frame_after_waiting_on_beam_stack);
+}
+
+fn purged_local_tail_fun_uses_lambda_undef_frame_after_waiting_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -2180,12 +2308,15 @@ fn purged_local_tail_fun_uses_lambda_undef_frame_after_waiting() {
             code_server.delete_current(&permission, &source),
             Ok(dreamvm_code_server::DeleteResult::Deleted)
         ));
-        let token = match code_server.prepare_old_callable_purge(&source) {
-            dreamvm_code_server::PrepareCallablePurge::Prepared(token) => token,
+        let mut token = match code_server
+            .prepare_old_callable_purge(&permission, &source)
+            .expect("admit exact local-fun purge")
+        {
+            dreamvm_code_server::PrepareCallablePurge::Prepared(token) => Some(token),
             other => panic!("prepare exact local-fun purge: {other:?}"),
         };
         code_server
-            .complete_old_callable_purge(token)
+            .complete_old_callable_purge(&permission, &mut token)
             .expect("complete exact local-fun purge");
         permission
     };
@@ -2251,6 +2382,10 @@ fn purged_local_tail_fun_uses_lambda_undef_frame_after_waiting() {
 /// autoload and then retains OTP's exact `{Fun, Args, []}` lambda terminal.
 #[test]
 fn apply_local_fun_ignores_configured_external_handler() {
+    on_beam_stack(apply_local_fun_ignores_configured_external_handler_on_beam_stack);
+}
+
+fn apply_local_fun_ignores_configured_external_handler_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -2318,12 +2453,15 @@ fn apply_local_fun_ignores_configured_external_handler() {
             code_server.delete_current(&permission, &source),
             Ok(dreamvm_code_server::DeleteResult::Deleted)
         ));
-        let token = match code_server.prepare_old_callable_purge(&source) {
-            dreamvm_code_server::PrepareCallablePurge::Prepared(token) => token,
+        let mut token = match code_server
+            .prepare_old_callable_purge(&permission, &source)
+            .expect("admit exact local-fun purge")
+        {
+            dreamvm_code_server::PrepareCallablePurge::Prepared(token) => Some(token),
             other => panic!("prepare exact local-fun purge: {other:?}"),
         };
         code_server
-            .complete_old_callable_purge(token)
+            .complete_old_callable_purge(&permission, &mut token)
             .expect("complete exact local-fun purge");
         permission
     };
@@ -2368,6 +2506,10 @@ fn apply_local_fun_ignores_configured_external_handler() {
 /// caller catches it and returns the atom `caught`.
 #[test]
 fn present_module_missing_export_raises_catchable_undef() {
+    on_beam_stack(present_module_missing_export_raises_catchable_undef_on_beam_stack);
+}
+
+fn present_module_missing_export_raises_catchable_undef_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -2399,6 +2541,10 @@ fn present_module_missing_export_raises_catchable_undef() {
 /// catches it and returns `caught`.
 #[test]
 fn unresolvable_callee_raises_catchable_undef() {
+    on_beam_stack(unresolvable_callee_raises_catchable_undef_on_beam_stack);
+}
+
+fn unresolvable_callee_raises_catchable_undef_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -2446,6 +2592,10 @@ fn unresolvable_callee_raises_catchable_undef() {
 /// body's tail BIF used to crash; now it returns and the foreach completes.
 #[test]
 fn closure_tail_process_bif_does_not_load_sentinel_as_ip() {
+    on_beam_stack(closure_tail_process_bif_does_not_load_sentinel_as_ip_on_beam_stack);
+}
+
+fn closure_tail_process_bif_does_not_load_sentinel_as_ip_on_beam_stack() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -2471,4 +2621,14 @@ fn closure_tail_process_bif_does_not_load_sentinel_as_ip() {
         "closure-tail process-BIF must not load APPLY_FUN_RETURN_SENTINEL as IP",
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn on_beam_stack(run: fn()) {
+    std::thread::Builder::new()
+        .name("autoload-code-path".into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(run)
+        .expect("spawn autoload driver")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
