@@ -14,17 +14,20 @@ main(_) ->
     Worker = spawn(fun() -> receive go -> ok end end),
     trace:process(Session, Worker, true, ['receive']),
     Worker ! hold,
-    flush(Worker),
-    io:format("before=~p~n", [drain([])]),
+    Hold = receive_trace(Worker, hold),
+    io:format("before|~p~n", [[Hold | drain([])]]),
     Worker ! go,
-    flush(Worker),
-    io:format("after=~p~n", [drain([])]),
+    Go = receive_trace(Worker, go),
+    io:format("after|~p~n", [[Go | drain([])]]),
     trace:session_destroy(Session),
     halt(0).
 
-flush(Worker) ->
-    Ref = erlang:trace_delivered(Worker),
-    receive {trace_delivered, Worker, Ref} -> ok after 5000 -> halt(2) end.
+%% trace_delivered flushes emitted events; it does not make Worker fetch
+%% incoming signals. Observe the event itself before sending the matching go.
+receive_trace(Worker, Expected) ->
+    receive {trace, Worker, 'receive', Expected} -> Expected
+    after 5000 -> halt(2)
+    end.
 
 drain(Acc) ->
     receive
@@ -43,7 +46,7 @@ fn receive_trace_precedes_selective_receive_removal() {
     let expected = result_lines(&otp);
     assert_eq!(
         expected,
-        ["before=[hold]", "after=[go]"],
+        ["before|[hold]", "after|[go]"],
         "OTP receive oracle changed: {otp}"
     );
     let dream = run_dream_escript(&otp_root, &script, &[]);
@@ -69,7 +72,7 @@ main(_) ->
     Worker ! go,
     flush(Worker),
     Second = {read_process(Worker), read_port(Socket, Worker)},
-    io:format("first=~p second=~p~n", [First, Second]),
+    io:format("first|~p~nsecond|~p~n", [First, Second]),
     trace:session_destroy(PortSession),
     trace:session_destroy(ProcessSession),
     gen_tcp:close(Socket),
@@ -108,7 +111,7 @@ fn receive_trace_reaches_process_and_ip_port_sessions_in_arrival_order() {
     let expected = result_lines(&otp);
     assert_eq!(
         expected,
-        ["first={hold,hold} second={go,go}"],
+        ["first|{hold,hold}", "second|{go,go}"],
         "OTP mixed receive oracle changed: {otp}"
     );
     let dream = run_dream_escript(&otp_root, &script, &[]);
