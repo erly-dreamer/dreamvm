@@ -13,7 +13,7 @@
 %%
 %% Returns `pass` on success; crashes with a badmatch otherwise.
 %%
-%% Differential oracle: OTP 29.0.1 (mise-pinned).
+%% Differential oracle: OTP 29.0.5 (mise-pinned).
 -module(ets_magic_ref_test).
 -export([run/0]).
 
@@ -28,6 +28,8 @@ run() ->
     [{key, value}] = ets:lookup(Tid, key),
     true = ets:member(Tid, key),
     false = ets:member(Tid, nosuchkey),
+    false = ets:is_compiled_ms(Tid),
+    false = ets:is_compiled_ms(make_ref()),
     ets:insert(Tid, {key2, 42}),
     2 = ets:info(Tid, size),
     ets:delete_object(Tid, {key, value}),
@@ -44,5 +46,18 @@ run() ->
     %% --- compiled match-spec round-trip via match_spec_run/2 ---
     List = [1, 2, 3],
     [true, true, true] = ets:match_spec_run(List, MS),
+
+    %% The internal runner preserves an arbitrary accumulator as the tail.
+    tail_atom = ets:match_spec_run_r([], MS, tail_atom),
+    FalseMS = ets:match_spec_compile([{'_', [], [false]}]),
+    NilMS = ets:match_spec_compile([{'_', [], [[]]}]),
+    [false|tail_atom] = ets:match_spec_run_r([one], FalseMS, tail_atom),
+    [[]|tail_atom] = ets:match_spec_run_r([one], NilMS, tail_atom),
+    Acc = {tail, [1,2]},
+    R = ets:match_spec_run_r([one], FalseMS, Acc),
+    true = erts_debug:same(Acc, tl(R)),
+    true = try ets:match_spec_run_r([one|bad_tail], MS, tail_atom) of
+        _ -> false
+    catch error:badarg -> true end,
 
     pass.
