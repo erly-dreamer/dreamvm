@@ -123,6 +123,10 @@ mod resident_store;
 mod selected_timer_arm;
 #[cfg(feature = "beam")]
 mod selected_tracer_callback;
+#[cfg(feature = "beam")]
+mod selected_tracer_event;
+#[cfg(feature = "beam")]
+mod selected_tracer_event_document;
 mod spawn_child;
 
 #[cfg(feature = "beam")]

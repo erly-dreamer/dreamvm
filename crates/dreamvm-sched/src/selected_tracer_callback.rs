@@ -259,6 +259,27 @@ impl SelectedTraceAdmissionCohort for SelectedTracerAdmission {
 }
 
 impl SelectedTracerCallbacks {
+    /// Release the event's loaded resource and generation owners outside guards.
+    pub(crate) fn retire(self) -> std::thread::Result<()> {
+        let Self {
+            generation,
+            resources,
+            enabled: _,
+            trace: _,
+        } = self;
+        let resources = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(resources)));
+        let generation =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(generation)));
+        match (resources, generation) {
+            (Err(first), Err(later)) => {
+                crate::host_attachment::retire_panic_contained(later);
+                Err(first)
+            }
+            (Err(first), Ok(())) | (Ok(()), Err(first)) => Err(first),
+            (Ok(()), Ok(())) => Ok(()),
+        }
+    }
+
     /// Check current code while the caller still holds the code-server lock.
     /// A successful check grants no guarantee after that lock is released.
     pub(crate) fn is_current(&self, code: &CodeServer, module: &Atom) -> bool {
