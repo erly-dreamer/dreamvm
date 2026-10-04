@@ -10714,6 +10714,53 @@ impl Scheduler {
     /// (`Pending`) or resolve the completed body through the shared trap tail
     /// (`Ready`), exactly as an I/O trap would.
     fn poll_fiber_trap(&mut self, pid: &DreamPid) {
+        let effect_ready = self
+            .kernel
+            .with_resident(pid, |process| {
+                matches!(process.fiber_park(), Some(FiberPark::Deliver(FiberDeliver::EffectDone)))
+            })
+            .unwrap_or(false);
+        if effect_ready {
+            // An accepted exit effect may have staged a fatal self signal.
+            // Install its ordered prefix before resuming the issuing body.
+            if self.kernel.resident_has_staged_ingress(pid) {
+                match self.kernel.drain_selected_resident_staging(
+                    pid,
+                    Some(&mut self.io.port_table),
+                ) {
+                    crate::process_kernel::ResidentStagedDrainOutcome::Missing => return,
+                    crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
+                    | crate::process_kernel::ResidentStagedDrainOutcome::Parked
+                    | crate::process_kernel::ResidentStagedDrainOutcome::IntrospectBoundary { .. } => {
+                        self.nominate_selected_resident_service(pid, 0);
+                        return;
+                    }
+                    crate::process_kernel::ResidentStagedDrainOutcome::Fatal(fatal) => {
+                        self.kernel.finish_resident_staged_fatal(pid, fatal);
+                        return;
+                    }
+                    crate::process_kernel::ResidentStagedDrainOutcome::Drained {
+                        retirement_incident,
+                    } => {
+                        if retirement_incident {
+                            tracing::error!(target: "dreamvm_sched::staged_delivery",
+                                "fiber effect prefix committed after contained owner retirement panic");
+                        }
+                    }
+                }
+            }
+            if self.kernel.resident_has_pending_owner_exit(pid) {
+                return;
+            }
+            if self
+                .kernel
+                .with_resident(pid, dreamvm_process::Process::has_pending_fatal_exit)
+                .unwrap_or(false)
+            {
+                self.interrupt_trap_with_exit_signal(pid);
+                return;
+            }
+        }
         if self
             .kernel
             .with_resident(pid, |process| {

@@ -67974,7 +67974,7 @@ impl ProcessKernel {
     }
 
     /// Whether one selected arrival entry awaits this resident.
-    #[cfg(test)]
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn resident_has_staged_ingress(&self, pid: &DreamPid) -> bool {
         self.with_resident(pid, dreamvm_process::Process::has_staged_arrival)
             .unwrap_or(false)

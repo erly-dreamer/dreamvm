@@ -18,6 +18,9 @@ holder inventories the request and every slot until the ordinary receive
 or terminal cleanup consumes them.
 A committed one-shot DOWN retires its monitor origin before fiber delivery;
 subsequent call cleanup retires the reserved demonitor without republishing it.
+A ready fiber effect installs its accepted signal prefix before polling the
+body again. A fatal self exit follows the ordinary trap interruption and
+owner signal fold; a retained arrival service keeps the body parked.
 
 `dreamvm-sched` is the runtime composition point between DREAM's
 process model and its optional BEAM engine. It owns runnable work, drives
