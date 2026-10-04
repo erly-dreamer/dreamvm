@@ -46158,76 +46158,93 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
 
-        let target = self
-            .task
-            .interp
-            .prepare_resident_yielding_build_target(dreamvm_error::YieldingBuildTarget::Return)?;
-        let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
-        let root_plan = RootCountPlan::running(
-            self.resident.process(),
-            &self.task.interp,
-            x_extent,
-            y_extent,
-        );
-        let atom_table = self.resident.context.state.arc_atom_table();
-        let built = self
-            .resident
-            .with_running_root_inventory(
-                self.task,
+        let mut owned = Some(owned);
+        let mut plan = Some(plan);
+        let result = (|| {
+            let target = self.task.interp.prepare_resident_yielding_build_target(
+                dreamvm_error::YieldingBuildTarget::Return,
+            )?;
+            let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
+            let root_plan = RootCountPlan::running(
+                self.resident.process(),
+                &self.task.interp,
                 x_extent,
                 y_extent,
-                root_plan,
-                |term_lease, inventory| {
-                    let mut retained_zero_roots = None;
-                    let prepared = self.heap_scope.prepare_same_vm_owned_term_term_build(
-                        term_lease,
-                        owned,
-                        plan,
-                        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-                        |admission| {
-                            let inventory = inventory.admit(admission).map_err(|_| ())?;
-                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                            retained_zero_roots = Some(zero_roots);
-                            Ok::<_, ()>(roots)
-                        },
-                    );
-                    let prepared = match prepared {
-                        Ok(prepared) => prepared,
-                        Err(PreparationFailure::Inventory(_)) => {
-                            return Err(dreamvm_error::YieldingResumeFailure::RootInventory);
-                        }
-                        Err(PreparationFailure::Build(_)) => {
-                            return Err(dreamvm_error::YieldingResumeFailure::Build);
-                        }
-                        Err(PreparationFailure::TermDomain(_)) => {
-                            return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
-                        }
-                        Err(PreparationFailure::RootScratchAllocationFailure) => {
-                            return Err(dreamvm_error::YieldingResumeFailure::Allocation);
-                        }
-                    };
-                    let retained_zero_roots = retained_zero_roots
-                        .ok_or(dreamvm_error::YieldingResumeFailure::RootInventory)?;
-                    let commit = prepared
-                        .install()
-                        .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
-                    let (built, _objects, _words, retirement_incident) = commit.into_parts();
-                    drop(retained_zero_roots);
-                    if retirement_incident {
-                        tracing::error!(
-                            target: "dreamvm_sched::yielding_bif",
-                            "owned yielding return committed after contained owner retirement panic"
+            );
+            let atom_table = self.resident.context.state.arc_atom_table();
+            let built = self
+                .resident
+                .with_running_root_inventory(
+                    self.task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        let mut retained_zero_roots = None;
+                        let prepared = self.heap_scope.prepare_guarded_owned_term_term_build(
+                            term_lease,
+                            &mut owned,
+                            &mut plan,
+                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                            |admission| {
+                                let inventory = inventory.admit(admission).map_err(|_| ())?;
+                                let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok::<_, ()>(roots)
+                            },
                         );
-                    }
-                    Ok(built)
-                },
-            )
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)??;
-        self.task
-            .interp
-            .resident_yielding_build_result_partition(target)
-            .publish(built);
-        Ok(())
+                        let prepared = match prepared {
+                            Ok(prepared) => prepared,
+                            Err(PreparationFailure::Inventory(_)) => {
+                                return Err(dreamvm_error::YieldingResumeFailure::RootInventory);
+                            }
+                            Err(PreparationFailure::Build(_)) => {
+                                return Err(dreamvm_error::YieldingResumeFailure::Build);
+                            }
+                            Err(PreparationFailure::TermDomain(_)) => {
+                                return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+                            }
+                            Err(PreparationFailure::RootScratchAllocationFailure) => {
+                                return Err(dreamvm_error::YieldingResumeFailure::Allocation);
+                            }
+                        };
+                        let retained_zero_roots = retained_zero_roots
+                            .ok_or(dreamvm_error::YieldingResumeFailure::RootInventory)?;
+                        let (commit, originals, recipe) = match prepared.install_retaining_recipe() {
+                            Ok(result) => result,
+                            Err(failure) => {
+                                owned = Some(failure.owned);
+                                plan = Some(failure.plan);
+                                return Err(dreamvm_error::YieldingResumeFailure::Allocation);
+                            }
+                        };
+                        owned = Some(originals);
+                        plan = Some(recipe);
+                        let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                        drop(retained_zero_roots);
+                        if retirement_incident {
+                            tracing::error!(
+                                target: "dreamvm_sched::yielding_bif",
+                                "owned yielding return committed after contained owner retirement panic"
+                            );
+                        }
+                        Ok(built)
+                    },
+                )
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)??;
+            self.task
+                .interp
+                .resident_yielding_build_result_partition(target)
+                .publish(built);
+            Ok(())
+        })();
+        self.task.interp.retain_resident_code_mutation_retirement(
+            dreamvm_interp::ResidentCodeMutationRetirement::OwnedBuildRecipe(
+                owned.expect("yielding return retains original roles on every result"),
+                plan.expect("yielding return retains its original recipe on every result"),
+            ),
+        );
+        result
     }
 
     fn install_return_root(

@@ -8201,6 +8201,37 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
     pub fn install_recoverable(
         self,
     ) -> Result<ProcessRegionTermBuildCommit, ProcessRecoverableOwnedTermInstallFailure> {
+        let (mut commit, owned, plan) = self.install_retaining_recipe()?;
+        let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop((owned, plan));
+        }))
+        .err();
+        if let Some(incident) = incident {
+            core::mem::forget(incident);
+            commit.retirement_incident = true;
+        }
+        Ok(commit)
+    }
+
+    /// Commit while returning the unchanged original recipe for caller cleanup.
+    /// The caller must retire these source owners after its lease ends.
+    ///
+    /// # Errors
+    /// Returns the unchanged recipe with the destination-install rejection.
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the exact move-only recipe"
+    )]
+    pub fn install_retaining_recipe(
+        self,
+    ) -> Result<
+        (
+            ProcessRegionTermBuildCommit,
+            Vec<OwnedTerm>,
+            PreparedTermBuildPlan,
+        ),
+        ProcessRecoverableOwnedTermInstallFailure,
+    > {
         let Self {
             heap,
             lease,
@@ -8234,25 +8265,19 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
         };
         roots.publish_rewritten(&heap.region_set, lease, &rewritten_existing_roots);
         heap.settle_region_set_install_report(&report);
-        let retry_retirement_incident =
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop((retry_owned, retry_plan))
-            })) {
-                Ok(()) => false,
-                Err(payload) => {
-                    core::mem::forget(payload);
-                    true
-                }
-            };
-        Ok(ProcessRegionTermBuildCommit {
-            built_result: ProcessBuiltTerm {
-                word: exported_root,
-                _thread_bound: core::marker::PhantomData,
+        Ok((
+            ProcessRegionTermBuildCommit {
+                built_result: ProcessBuiltTerm {
+                    word: exported_root,
+                    _thread_bound: core::marker::PhantomData,
+                },
+                constructed_objects,
+                constructed_words,
+                retirement_incident,
             },
-            constructed_objects,
-            constructed_words,
-            retirement_incident: retirement_incident || retry_retirement_incident,
-        })
+            retry_owned,
+            retry_plan,
+        ))
     }
 
     /// Commit one cloned destination preparation, detach its enclosing result,

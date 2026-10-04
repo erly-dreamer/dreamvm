@@ -5901,6 +5901,7 @@ pub enum ResidentCodeMutationRetirement {
     CallTraceRoutes(Vec<dreamvm_trace::registry::SelectedCallTraceRoute>),
     MetaPattern(dreamvm_trace::registry::MetaPattern),
     MetaTracer(dreamvm_trace::registry::MetaTracer),
+    OwnedBuildRecipe(Vec<OwnedTerm>, PreparedTermBuildPlan),
     InitNotification(ResidentInitNotificationRetirement),
     Incident(Box<dyn std::any::Any + Send>),
     Permission(dreamvm_code_server::CodePermission),
@@ -5921,6 +5922,7 @@ pub struct ResidentTraceRetirement {
     call_routes: Option<Vec<dreamvm_trace::registry::SelectedCallTraceRoute>>,
     meta_pattern: Option<dreamvm_trace::registry::MetaPattern>,
     meta_tracer: Option<dreamvm_trace::registry::MetaTracer>,
+    owned_build_recipe: Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)>,
     permission: Option<dreamvm_code_server::CodePermission>,
     attempt: Option<(
         dreamvm_code_server::ModuleNifLoadAttempt,
@@ -5939,6 +5941,7 @@ impl ResidentTraceRetirement {
             call_routes: None,
             meta_pattern: None,
             meta_tracer: None,
+            owned_build_recipe: None,
             permission: None,
             attempt: None,
         }
@@ -5974,6 +5977,13 @@ impl ResidentTraceRetirement {
                     "one status probe removes one meta row"
                 );
                 self.meta_pattern = Some(pattern);
+            }
+            ResidentCodeMutationRetirement::OwnedBuildRecipe(owned, plan) => {
+                assert!(
+                    self.owned_build_recipe.is_none(),
+                    "one yielding return builds one recipe before its cleanup barrier"
+                );
+                self.owned_build_recipe = Some((owned, plan));
             }
             ResidentCodeMutationRetirement::MetaTracer(tracer) => {
                 assert!(
@@ -6021,6 +6031,11 @@ impl ResidentTraceRetirement {
                 if let Some(incident) = other.incident {
                     self.absorb(ResidentCodeMutationRetirement::Incident(incident));
                 }
+                if let Some((owned, plan)) = other.owned_build_recipe {
+                    self.absorb(ResidentCodeMutationRetirement::OwnedBuildRecipe(
+                        owned, plan,
+                    ));
+                }
                 if let Some(tracer) = other.meta_tracer {
                     self.absorb(ResidentCodeMutationRetirement::MetaTracer(tracer));
                 }
@@ -6058,6 +6073,11 @@ impl ResidentTraceRetirement {
             .map(|admission| admission.map_or(Ok(()), |admission| admission.retire()))
             .chain(std::iter::once_with(|| {
                 self.source.map_or(Ok(()), |source| source.retire())
+            }))
+            .chain(std::iter::once_with(|| {
+                self.owned_build_recipe.map_or(Ok(()), |(owned, plan)| {
+                    ResidentCodeMutationRetirement::OwnedBuildRecipe(owned, plan).retire()
+                })
             }))
             .chain(std::iter::once_with(|| {
                 self.meta_tracer.map_or(Ok(()), |tracer| {
@@ -6116,6 +6136,30 @@ impl ResidentCodeMutationRetirement {
             Self::TraceAdmission(admission) => admission.retire(),
             Self::TraceCleanup(retirement) => retirement.retire(),
             Self::MetaCallback(owner) => owner.retire(),
+            Self::OwnedBuildRecipe(owned, plan) => {
+                let mut first = None;
+                for source in owned {
+                    if let Err(incident) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)))
+                    {
+                        if first.is_none() {
+                            first = Some(incident);
+                        } else {
+                            contain_inline_owned_drop(incident);
+                        }
+                    }
+                }
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(plan)))
+                {
+                    if first.is_none() {
+                        first = Some(incident);
+                    } else {
+                        contain_inline_owned_drop(incident);
+                    }
+                }
+                first.map_or(Ok(()), Err)
+            }
             Self::MetaTracer(tracer) => {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(tracer)))
             }
