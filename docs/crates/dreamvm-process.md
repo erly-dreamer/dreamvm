@@ -47,7 +47,10 @@ The transferred request can retain an exact custom-tracer admission cohort.
 Queued target death and successful service explicitly retire that cohort after
 its source and session owners, before acknowledgement and outside guards.
 Built-in requests carry no cohort; custom callback producers remain inactive
-until target probes and event delivery use the same admitted ownership.
+until event delivery and option parsing use the same admitted ownership.
+The word-free probe retains the exact row snapshot, bounded State comparison
+and document continuation, and completed callback output. These owners stay
+with the request through storage refusal and retire before its acknowledgement.
 
 ## Purpose
 

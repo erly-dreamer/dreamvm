@@ -2769,6 +2769,20 @@ the same request once and await that acknowledgement. The yielding holder
 retains its preadmitted scalar return alternatives in its ordinary root slab,
 so completion publishes without fallible post-effect preparation. Public
 trace/3 replay also retains and checks its exact activated dispatch owner.
+An admitted custom association keeps one boxed probe in that same request.
+It freezes the exact session and canonical row revision, compares unrestricted
+old and proposed State with the existing bounded owned comparator, and prepares
+State through the existing bounded NIF document session. The ordinary rule
+probes the old tracer only when enabled flags and a different association require
+it; match actions validate their proposed tracer separately. Callback invocation
+uses the process-free environment after all code, trace and resident guards end.
+Its output remains owned across publication refusal, so a retry never invokes
+that callback again. Publication rechecks the current row and exact code cohort
+under code exclusion, then commits the existing registry and resident operation.
+Probe, output, source and cohort retirement precede acknowledgement outside all
+guards. A snapshot validates the current row, not an absent row's mutation history.
+Finite identity exhaustion selects a terminal refusal rather than storage retry.
+Custom producer activation still waits for the corresponding event consumers.
 Before resuming a retained yielding continuation, a nonempty qualified signal
 prefix returns to the existing caller-owner Service. This folds ordered reply
 fences, including trace-info snapshots, before the waiter polls again. The
@@ -4013,10 +4027,11 @@ The inactive custom tracer qualifier selects mandatory `enabled/3` and
 activated NIF descriptors, and the same canonical Rustler registration rows.
 Its cohort retains that generation's resource capability without storing a
 module-keyed callback cache. Current-code revalidation is valid only while the
-code-server lock is held; a later target-effect join must serialize that proof
-with publication. This precursor neither invokes callbacks nor admits custom
-tracer associations. Each later cohort must resolve current code again, matching
-OTP's tracer lookup invalidation on code publication and NIF unload.
+code-server lock is held. The target-association consumer serializes that proof
+with publication and retains callback completion through storage refusal.
+Custom producer activation remains inactive until event delivery shares this
+ownership. Each later cohort resolves current code again, matching OTP's tracer
+lookup invalidation on code publication and NIF unload.
 
 The inactive tracer invocation helper borrows the existing resource callback
 environment through the process-independent NIF adapter and invokes only the

@@ -6228,18 +6228,21 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
             request,
             session,
             admission,
+            probe,
             ack,
         } = retired;
         let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drop((request, session));
         }));
+        let probe_retired = probe.map_or(Ok(()), |probe| probe.retire());
         let admission_retired = admission.map_or(Ok(()), |admission| admission.retire());
-        let outcome = if retired.is_ok() && admission_retired.is_ok() {
+        let outcome = if retired.is_ok() && probe_retired.is_ok() && admission_retired.is_ok() {
             dreamvm_error::SelectedTraceChangeOutcome::TargetGone
         } else {
             dreamvm_error::SelectedTraceChangeOutcome::Retired
         };
         retain_first_selected_incident(retired, &mut first);
+        retain_first_selected_incident(probe_retired, &mut first);
         retain_first_selected_incident(admission_retired, &mut first);
         retain_first_selected_incident(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ack.complete(outcome))),
@@ -6262,7 +6265,7 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
 /// then retires process-owned relationship halves, stages every destination
 /// recipe through its exact arrival route, and consumes the close authority.
 #[doc(hidden)]
-fn retire_caught_incident_contained(payload: Box<dyn std::any::Any + Send>) {
+pub(super) fn retire_caught_incident_contained(payload: Box<dyn std::any::Any + Send>) {
     if let Err(replacement) =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
     {

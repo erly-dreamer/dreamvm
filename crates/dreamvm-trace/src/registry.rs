@@ -965,8 +965,10 @@ pub struct SessionMap(pub HashMap<u64, TraceRegistry>, u64, u64);
 pub enum SelectedTraceePublicationRejection {
     /// A custom session was destroyed or its last strong handle retired.
     MissingSession,
-    /// Registry capacity or registration-order space could not be reserved.
+    /// Registry storage could not be reserved.
     Allocation,
+    /// Registration or publication identity space cannot advance without wrap.
+    IdentityExhausted,
 }
 
 /// One already admitted selected tracee mutation.
@@ -1178,7 +1180,7 @@ impl SessionMap {
                 )
                 .map_err(|_| SelectedTraceePublicationRejection::Allocation)?,
             )
-            .ok_or(SelectedTraceePublicationRejection::Allocation)?;
+            .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
         changes.sort_unstable_by_key(|change| change.registration_order);
         Ok(SelectedLinkTraceInheritance { changes })
     }
@@ -1257,7 +1259,7 @@ impl SessionMap {
                 )
                 .map_err(|_| SelectedTraceePublicationRejection::Allocation)?,
             )
-            .ok_or(SelectedTraceePublicationRejection::Allocation)?;
+            .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
         changes.sort_unstable_by_key(|change| change.registration_order);
         Ok(SelectedLinkTraceInheritance { changes })
     }
@@ -1361,10 +1363,10 @@ impl SessionMap {
                     .count(),
             )
             .and_then(|count| u64::try_from(count).ok())
-            .ok_or(SelectedTraceePublicationRejection::Allocation)?;
+            .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
         self.2
             .checked_add(revisions)
-            .ok_or(SelectedTraceePublicationRejection::Allocation)?;
+            .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
         let mut next_order = self.1;
         for change in &inheritance.changes {
             let Some(row) = self.0.get(&change.session_id) else {
@@ -1395,7 +1397,7 @@ impl SessionMap {
             if previous.is_none() {
                 next_order = next_order
                     .checked_add(1)
-                    .ok_or(SelectedTraceePublicationRejection::Allocation)?;
+                    .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
             }
             let reservation =
                 self.reserve_selected_tracee(change.session_id, usize::from(previous.is_none()))?;
@@ -1679,12 +1681,12 @@ impl SessionMap {
     ) -> Result<SelectedTraceeReservation, SelectedTraceePublicationRejection> {
         self.2
             .checked_add(1)
-            .ok_or(SelectedTraceePublicationRejection::Allocation)?;
+            .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
         let additional = u64::try_from(additional)
             .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
         self.1
             .checked_add(additional)
-            .ok_or(SelectedTraceePublicationRejection::Allocation)?;
+            .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
         if session_id == SESSION_DEFAULT && !self.0.contains_key(&session_id) {
             self.0
                 .try_reserve(1)

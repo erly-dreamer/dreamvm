@@ -28,6 +28,8 @@ pub struct SelectedTraceChangeRequest {
     pub session: Option<Arc<SelectedTraceSessionHandle>>,
     /// Exact code exclusion retained through target work and caller cancellation.
     pub admission: Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>,
+    /// Guard-free target probe retained across bounded source and storage retries.
+    pub probe: Option<Box<SelectedTraceChangeProbe>>,
     /// Unique reply producer completed after target-owner restoration.
     pub ack: SelectedTraceChangeAck,
 }
@@ -39,8 +41,108 @@ impl std::fmt::Debug for SelectedTraceChangeRequest {
             .field("request", &self.request)
             .field("session", &self.session)
             .field("admitted", &self.admission.is_some())
+            .field("probing", &self.probe.is_some())
             .field("ack", &self.ack)
             .finish()
+    }
+}
+
+/// One exact target snapshot and bounded association-probe continuation.
+///
+/// Completed callback output stays owned until publication or terminal refusal.
+/// The original request independently retains State and its resource edges.
+#[doc(hidden)]
+pub struct SelectedTraceChangeProbe {
+    /// Exact session and canonical prior row identity.
+    pub snapshot: dreamvm_trace::registry::SelectedTraceeSnapshot,
+    /// Proposed association from the same retained request.
+    pub proposed: Option<dreamvm_trace::registry::SelectedTraceeAssociation>,
+    /// Unrestricted exact State comparison before selecting an old callback.
+    pub comparison: Option<Box<dreamvm_term::OwnedTermExactCompareWorkspace>>,
+    /// Completed exact association comparison.
+    pub associations_match: Option<bool>,
+    /// Only the callback selected by the ordinary or match-action rule.
+    pub callback: Option<SelectedTraceAssociationProbe>,
+}
+
+/// Argument preparation and once-only enabled/3 completion for one association.
+#[doc(hidden)]
+pub struct SelectedTraceAssociationProbe {
+    /// Exact loaded callback qualified under the transaction's shared permission.
+    pub admission: Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>,
+    /// Bounded immutable State projection, retained through storage refusal.
+    pub state: Option<dreamvm_bif_traits::NifLoadTermDocumentSession>,
+    /// Complete [trace_status, State, Tracee] arguments admitted before invocation.
+    pub arguments: Option<[Arc<dreamvm_bif_traits::NifCallTermDocument>; 3]>,
+    /// Callback output remains owned until post-guard retirement.
+    pub result: Option<dreamvm_bif_traits::NifCallOutcome>,
+    /// A completed callback never returns to invocation on publication retry.
+    pub enabled: Option<bool>,
+}
+
+impl SelectedTraceAssociationProbe {
+    /// Retire output, argument sources, and finally code exclusion outside guards.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first cleanup incident after attempting every owning retirement.
+    pub fn retire(self) -> std::thread::Result<()> {
+        let Self {
+            admission,
+            state,
+            arguments,
+            result,
+            enabled: _,
+        } = self;
+        let mut first = None;
+        for result in [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(result))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(arguments))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(state))),
+            admission.map_or(Ok(()), |admission| admission.retire()),
+        ] {
+            if let Err(incident) = result {
+                if first.is_none() {
+                    first = Some(incident);
+                } else {
+                    crate::table::retire_caught_incident_contained(incident);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+}
+
+impl SelectedTraceChangeProbe {
+    /// Retire one retained probe after releasing registry and resident guards.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first cleanup incident after attempting every owning retirement.
+    pub fn retire(self) -> std::thread::Result<()> {
+        let Self {
+            snapshot,
+            proposed,
+            comparison,
+            associations_match: _,
+            callback,
+        } = self;
+        let mut first = None;
+        for result in [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(comparison))),
+            callback.map_or(Ok(()), SelectedTraceAssociationProbe::retire),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(proposed))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(snapshot))),
+        ] {
+            if let Err(incident) = result {
+                if first.is_none() {
+                    first = Some(incident);
+                } else {
+                    crate::table::retire_caught_incident_contained(incident);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
     }
 }
 
@@ -169,13 +271,25 @@ impl SelectedTraceChangeContinuation {
         request: YieldingTrace4Request,
         session: Option<Arc<SelectedTraceSessionHandle>>,
     ) -> Self {
+        Self::new_with_admission(target, request, session, None)
+    }
+
+    /// Retain the same request and its exact code transaction through target work.
+    #[must_use]
+    pub fn new_with_admission(
+        target: dreamvm_term::Pid,
+        request: YieldingTrace4Request,
+        session: Option<Arc<SelectedTraceSessionHandle>>,
+        admission: Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>,
+    ) -> Self {
         let (ack, wait) = SelectedTraceChangeAck::channel();
         Self {
             target,
             source: Some(SelectedTraceChangeRequest {
                 request,
                 session,
-                admission: None,
+                admission,
+                probe: None,
                 ack,
             }),
             wait,

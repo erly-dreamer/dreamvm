@@ -14054,6 +14054,63 @@ impl Inbox {
             .unwrap_or(false)
     }
 
+    fn next_selected_trace_change_mut(&mut self) -> Option<&mut crate::SelectedTraceChangeRequest> {
+        if !self.high_prio.is_empty() || self.signal_count == 0 {
+            return None;
+        }
+        match self
+            .entries
+            .iter_mut()
+            .skip(self.signal_floor)
+            .find_map(|entry| match entry {
+                InboxEntry::Signal(signal) => Some(signal.as_mut()),
+                InboxEntry::Message { .. } => None,
+            })? {
+            Signal::SelectedTraceChange { request } => Some(request),
+            _ => None,
+        }
+    }
+
+    /// Withdraw only the front request's word-free probe for guard-free service.
+    /// Its request, completion producer and arrival coordinate remain in place.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the exact transfer keeps request, code cohort and probe ownership separate"
+    )]
+    pub fn take_next_selected_trace_change_probe(
+        &mut self,
+    ) -> Option<(
+        dreamvm_error::YieldingTrace4Request,
+        Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>,
+        Option<Box<crate::SelectedTraceChangeProbe>>,
+    )> {
+        let request = self.next_selected_trace_change_mut()?;
+        Some((
+            request.request.clone(),
+            request.admission.clone(),
+            request.probe.take(),
+        ))
+    }
+
+    /// Restore one probe to the same arrival-positioned request after service.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the owner replaces its front request or already owns a probe
+    /// during a synchronous guard-free service invocation.
+    #[doc(hidden)]
+    pub fn restore_next_selected_trace_change_probe(
+        &mut self,
+        probe: Option<Box<crate::SelectedTraceChangeProbe>>,
+    ) {
+        let request = self
+            .next_selected_trace_change_mut()
+            .expect("the target service retains its exact trace-change front");
+        assert!(request.probe.is_none(), "one request owns one probe");
+        request.probe = probe;
+    }
+
     /// Consume the preclassified request after every pending holder reserves.
     ///
     /// No allocation or user destructor occurs between removal and return.

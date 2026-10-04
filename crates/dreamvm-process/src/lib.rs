@@ -171,8 +171,8 @@ mod signals;
 mod selected_trace_change;
 #[doc(hidden)]
 pub use selected_trace_change::{
-    SelectedTraceChangeAck, SelectedTraceChangeContinuation, SelectedTraceChangeRequest,
-    SelectedTraceChangeWait,
+    SelectedTraceAssociationProbe, SelectedTraceChangeAck, SelectedTraceChangeContinuation,
+    SelectedTraceChangeProbe, SelectedTraceChangeRequest, SelectedTraceChangeWait,
 };
 mod table;
 

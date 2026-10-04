@@ -19,7 +19,8 @@ publication revision in the same canonical row. A guard-free association probe
 pins its exact session and prior row metadata; publication revalidates that
 receipt before consuming a retained callback result. Replacement keeps route
 ordering unchanged, while replacement, removal/reinsertion, and one-shot flag
-clearing invalidate prior snapshots. Revision space is admitted before effects.
+clearing invalidate prior snapshots. Revision space is admitted before effects. Exhaustion is a distinct terminal
+rejection; it cannot be retried as allocation refusal.
 
 ## What it owns
 
