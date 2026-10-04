@@ -3300,6 +3300,8 @@ pub struct ReturnTraceMark {
     /// Provider generation, destination, MFA and timestamp remain frozen until
     /// the existing publication continuation consumes each terminal action.
     routes: Vec<SelectedReturnTraceRoute>,
+    // Scalar previous-instrumented-function traps, sharing this exact frame.
+    profile_returns: Vec<dreamvm_bif_erlang::trace::SelectedCallTimeReturnMark>,
 
     native_origin: Option<SelectedNativeTraceOrigin>,
     /// `true` when a `{return_trace}` / `{exception_trace}` match-spec action
@@ -40665,6 +40667,24 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // here onward the request and exception holders are consumed once,
         // and caught registers or the uncaught owner are published without a
         // typed failure edge that could strand already committed state.
+        if self.call_stack[crossed_depth..].iter().any(|frame| {
+            frame
+                .return_trace
+                .as_ref()
+                .is_some_and(|mark| !mark.profile_returns.is_empty())
+        }) {
+            let vm = dreamvm_bif_erlang::vm_registries::current_vm()
+                .expect("profiled exception commit retains its exact running VM");
+            for frame in self.call_stack[crossed_depth..].iter_mut().rev() {
+                if let Some(mark) = frame.return_trace.as_mut() {
+                    dreamvm_bif_erlang::trace::restore_selected_call_time(
+                        &vm,
+                        &self.pid,
+                        &mut mark.profile_returns,
+                    );
+                }
+            }
+        }
         self.pending_resident_exception_unwind
             .take()
             .expect("a validated unwind request retains its private holder");
@@ -51764,6 +51784,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 {
                     self.process.selected_completed_call_trace_entry = None;
                 }
+                let vm = self
+                    .proc_ctx
+                    .as_deref()
+                    .and_then(|ctx| ctx.vm_registries)
+                    .ok_or(SelectedCallTraceEmissionFailure::ProgramGeneration)?;
+                let profiles = &mut self
+                    .process
+                    .selected_call_trace
+                    .as_mut()
+                    .expect("completed return retains its holder")
+                    .armed_return_trace
+                    .as_mut()
+                    .expect("completed return retains its mark")
+                    .profile_returns;
+                dreamvm_bif_erlang::trace::restore_selected_call_time(
+                    vm,
+                    &self.process.pid,
+                    profiles,
+                );
                 self.process.selected_call_trace = None;
                 return Ok(());
             }
@@ -51838,7 +51877,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn op_return(&mut self) -> Result<DispatchStep, InterpError> {
         self.selected_return_trace_preflight()?;
         match self.process.call_stack.pop() {
-            Some(frame) => {
+            Some(mut frame) => {
+                if let Some(mark) = frame.return_trace.as_mut() {
+                    if !mark.profile_returns.is_empty() {
+                        let vm = self
+                            .proc_ctx
+                            .as_deref()
+                            .and_then(|ctx| ctx.vm_registries)
+                            .expect("profiled return retains its exact running VM");
+                        dreamvm_bif_erlang::trace::restore_selected_call_time(
+                            vm,
+                            &self.process.pid,
+                            &mut mark.profile_returns,
+                        );
+                    }
+                    if let Some(origin) = mark.native_origin.as_ref()
+                        && self
+                            .process
+                            .selected_completed_call_trace_entry
+                            .as_ref()
+                            .is_some_and(|entry| entry.generation == origin.generation)
+                    {
+                        self.process.selected_completed_call_trace_entry = None;
+                    }
+                }
                 if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
                     if let Some(sentinel) = frame.resident_ets_fold {
                         if sentinel.call_depth != self.process.call_stack.len() {
@@ -51907,16 +51969,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.y_top = frame.caller_y_top;
                 self.process.restore_stack_words(frame.caller_stack_words);
                 self.process.scrub_unrestorable_y_tail();
-
-                // call_time: flush the per-pid timing cursor on return so the
-                // currently-open instrumented interval is bounded. Gated on the
-                // VM-level call_time counter (one relaxed atomic load) so a
-                // non-profiled return pays nothing. Counts are NOT affected by
-                // this (they accrue at call-enter); this only closes the time
-                // interval. OTP: `erts_call_trace_return` (`beam_bp.c`).
-                if dreamvm_bif_erlang::trace::any_call_time_active() {
-                    dreamvm_bif_erlang::trace::call_time_return(&self.process.pid);
-                }
 
                 // O1: emit `return_from` when this frame was armed by a
                 // `{return_trace}` / `{exception_trace}` match-spec action on
@@ -52770,7 +52822,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .filter(|route| include_global || route.local)
             .collect();
             if routes.is_empty() {
-                return Ok(None);
+                if !dreamvm_bif_erlang::trace::any_call_profile_active() {
+                    return Ok(None);
+                }
+                self.process.call_stack.try_reserve(1).map_err(|_| {
+                    InterpError::SelectedTraceSemanticService {
+                        resume_ip: self.process.ip,
+                        allocation_retry: true,
+                    }
+                })?;
+                let mut mark = Box::new(ReturnTraceMark {
+                    routes: Vec::new(),
+                    profile_returns: Vec::new(),
+                    native_origin: None,
+                    return_from: false,
+                    return_to: false,
+                });
+                mark.profile_returns = dreamvm_bif_erlang::trace::admit_selected_call_profiles(
+                    vm,
+                    &self.process.pid,
+                    self.process.trace_flags,
+                    module.as_str(),
+                    name.as_str(),
+                    arity,
+                )
+                .map_err(|_| InterpError::SelectedTraceSemanticService {
+                    resume_ip: self.process.ip,
+                    allocation_retry: true,
+                })?;
+                return Ok((!mark.profile_returns.is_empty()).then_some(mark));
             }
             // Every admission retains original Args once. A body or another
             // process can clear arity-only before an eventual event emits.
@@ -52781,6 +52861,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             {
                 return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
             }
+            self.process.call_stack.try_reserve(1).map_err(|_| {
+                InterpError::SelectedTraceSemanticService {
+                    resume_ip: self.process.ip,
+                    allocation_retry: true,
+                }
+            })?;
             let mut terminal_routes = Vec::new();
             terminal_routes
                 .try_reserve_exact(routes.len())
@@ -52833,6 +52919,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 pending_emission: None,
                 armed_return_trace: Some(Box::new(ReturnTraceMark {
                     routes: terminal_routes,
+                    profile_returns: Vec::new(),
                     native_origin: None,
                     return_from: false,
                     return_to: false,
@@ -52872,14 +52959,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 });
             }
             if holder.next_route == holder.routes.len() {
-                let holder = self
+                let vm = self
+                    .proc_ctx
+                    .as_deref()
+                    .and_then(|ctx| ctx.vm_registries)
+                    .ok_or(SelectedCallTraceEmissionFailure::ProgramGeneration)?;
+                let profiles = dreamvm_bif_erlang::trace::admit_selected_call_profiles(
+                    vm,
+                    &self.process.pid,
+                    self.process.trace_flags,
+                    module.as_str(),
+                    name.as_str(),
+                    arity,
+                )
+                .map_err(|_| InterpError::SelectedTraceSemanticService {
+                    resume_ip: self.process.ip,
+                    allocation_retry: true,
+                })?;
+                let mut holder = self
                     .process
                     .selected_call_trace
                     .take()
                     .expect("a completed selected call preflight retains its holder");
+                if let Some(mark) = holder.armed_return_trace.as_mut() {
+                    mark.profile_returns = profiles;
+                }
                 return Ok(holder
                     .armed_return_trace
-                    .filter(|mark| !mark.routes.is_empty()));
+                    .filter(|mark| !mark.routes.is_empty() || !mark.profile_returns.is_empty()));
             }
             let Some(vm) = self.proc_ctx.as_deref().and_then(|ctx| ctx.vm_registries) else {
                 self.process.selected_call_trace = None;
@@ -53060,6 +53167,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         if self.process.selected_call_trace.is_none()
             && self.process.trace_flags & dreamvm_trace::flags::TRACE_CALLS == 0
+            && !dreamvm_bif_erlang::trace::any_call_profile_active()
         {
             return Ok(());
         }
@@ -67445,7 +67553,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             mark.return_to = mark.routes.iter().any(|route| route.return_to);
         }
 
-        if !(mark.return_from || mark.return_to || keeps_exception_from) {
+        if !(mark.return_from
+            || mark.return_to
+            || keeps_exception_from
+            || !mark.profile_returns.is_empty())
+        {
             return;
         }
         self.process.call_stack.push(ReturnFrame {

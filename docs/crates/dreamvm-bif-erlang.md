@@ -1752,9 +1752,13 @@ publication resets covered accumulators for enable, restart, and clear, while
 pause retains readable counts. Successful module publication replaces the old
 generation's time rows and cursors before installing deferred active rows.
 Slot entry resets open cursor timestamps and slot exit charges elapsed execution,
-so time spent parked or running another process is excluded. The existing
-return hook clears its open cursor rather than restoring a caller frame; this
-cut does not establish complete nested-return timing parity. Meta option
+so time spent parked or running another process is excluded. Successful common call admission advances count independently of process
+call tracing and time only for the session's actual call association. The
+existing return mark carries the previous instrumented MFA per session;
+normal and tail returns restore it without adding another call count. A
+committed exception unwind consumes discarded marks in reverse before
+truncating the actual frames. Profile scratch refusal leaves the completed
+event preflight retained, so neither events nor profile entry replay. Meta option
 admission and independent event execution remain unfinished.
 
 That prune retracts a pattern, so it must run exactly once per generation that

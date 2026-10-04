@@ -5589,6 +5589,192 @@ pub fn any_call_profile_active() -> bool {
     call_profile_activity().any()
 }
 
+/// Previous instrumented function for one exact session's return trap.
+/// This contains only scalar code names, never resident words or tracer state.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct SelectedCallTimeReturnMark {
+    session_id: u64,
+    entered: MfaKey,
+    previous: Option<MfaKey>,
+}
+
+/// Admit all counter storage before advancing one successful call's profiles.
+/// Count is independent of process tracing; time requires this session's call
+/// association. Returned marks belong to the existing call/return frame.
+#[doc(hidden)]
+pub fn admit_selected_call_profiles(
+    vm: &crate::vm_registries::VmRegistries,
+    pid: &DreamPid,
+    process_flags: u32,
+    module: &str,
+    function: &str,
+    arity: u32,
+) -> Result<Vec<SelectedCallTimeReturnMark>, std::collections::TryReserveError> {
+    fn key(
+        module: &str,
+        function: &str,
+        arity: u32,
+    ) -> Result<MfaKey, std::collections::TryReserveError> {
+        let mut m = String::new();
+        m.try_reserve_exact(module.len())?;
+        m.push_str(module);
+        let mut f = String::new();
+        f.try_reserve_exact(function.len())?;
+        f.push_str(function);
+        Ok(MfaKey {
+            module: m,
+            function: f,
+            arity,
+        })
+    }
+    struct Row {
+        session: u64,
+        count: Option<MfaKey>,
+        time: Option<(
+            MfaKey,
+            MfaKey,
+            std::collections::HashMap<DreamPid, dreamvm_trace::registry::CallTimeAcc>,
+        )>,
+    }
+    let mut marks = Vec::new();
+    if vm.sessions_with_call_count.load(Ordering::Relaxed) == 0
+        && vm.sessions_with_call_time.load(Ordering::Relaxed) == 0
+    {
+        return Ok(marks);
+    }
+    let concrete = key(module, function, arity)?;
+    let mut sessions = vm
+        .trace
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(sessions.0.len())?;
+    marks.try_reserve_exact(sessions.0.len())?;
+    for (session, registry) in &mut sessions.0 {
+        let count = if profile_pattern_is_active(&registry.call_count_patterns, &concrete) {
+            registry.call_counts.try_reserve(1)?;
+            Some(key(module, function, arity)?)
+        } else {
+            None
+        };
+        let time = if process_flags & trace_flags::TRACE_CALLS != 0
+            && registry
+                .selected_tracees
+                .get(pid)
+                .is_some_and(|(flags, _, _)| flags & trace_flags::TRACE_CALLS != 0)
+            && profile_pattern_is_active(&registry.call_time_patterns, &concrete)
+        {
+            registry.call_times.try_reserve(1)?;
+            registry.call_time_cursors.try_reserve(1)?;
+            let mut fresh = std::collections::HashMap::new();
+            if let Some(values) = registry.call_times.get_mut(&concrete) {
+                values.try_reserve(1)?;
+            } else {
+                fresh.try_reserve(1)?;
+            }
+            let previous = registry
+                .call_time_cursors
+                .get(pid)
+                .map(|frame| key(&frame.mfa.module, &frame.mfa.function, frame.mfa.arity))
+                .transpose()?;
+            marks.push(SelectedCallTimeReturnMark {
+                session_id: *session,
+                entered: key(module, function, arity)?,
+                previous,
+            });
+            Some((
+                key(module, function, arity)?,
+                key(module, function, arity)?,
+                fresh,
+            ))
+        } else {
+            None
+        };
+        rows.push(Row {
+            session: *session,
+            count,
+            time,
+        });
+    }
+    let now = monotonic_micros();
+    for row in rows {
+        let registry = sessions
+            .0
+            .get_mut(&row.session)
+            .expect("admitted session remains locked");
+        if let Some(count) = row.count {
+            let value = registry.call_counts.entry(count).or_default();
+            *value = value.saturating_add(1);
+        }
+        if let Some((acc_key, cursor_key, fresh)) = row.time {
+            call_time_flush_cursor(registry, pid, now);
+            let value = registry
+                .call_times
+                .entry(acc_key)
+                .or_insert(fresh)
+                .entry(pid.clone())
+                .or_default();
+            value.count = value.count.saturating_add(1);
+            registry.call_time_cursors.insert(
+                pid.clone(),
+                CallTimeFrame {
+                    mfa: cursor_key,
+                    entered_us: now,
+                },
+            );
+        }
+    }
+    Ok(marks)
+}
+
+/// Consume the existing return trap without incrementing its caller's count.
+/// Removed sessions, reset cursors and disabled previous functions are not
+/// revived by an older frame. Names are moved into an existing cursor seat.
+#[doc(hidden)]
+pub fn restore_selected_call_time(
+    vm: &crate::vm_registries::VmRegistries,
+    pid: &DreamPid,
+    marks: &mut Vec<SelectedCallTimeReturnMark>,
+) {
+    if marks.is_empty() {
+        return;
+    }
+    let now = monotonic_micros();
+    let mut sessions = vm
+        .trace
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for mark in marks.drain(..).rev() {
+        let Some(registry) = sessions.0.get_mut(&mark.session_id) else {
+            continue;
+        };
+        if !registry
+            .call_time_cursors
+            .get(pid)
+            .is_some_and(|frame| frame.mfa == mark.entered)
+        {
+            continue;
+        }
+        call_time_flush_cursor(registry, pid, now);
+        match mark.previous {
+            Some(previous)
+                if profile_pattern_is_installed(&registry.call_time_patterns, &previous) =>
+            {
+                let frame = registry
+                    .call_time_cursors
+                    .get_mut(pid)
+                    .expect("checked cursor remains locked");
+                frame.mfa = previous;
+                frame.entered_us = now;
+            }
+            _ => {
+                registry.call_time_cursors.remove(pid);
+            }
+        }
+    }
+}
+
 /// Fire call-profile enter hooks for a dispatched call.
 ///
 /// `call_count` is process-independent and must fire even when the caller does
@@ -6012,7 +6198,7 @@ pub fn any_call_time_active() -> bool {
 /// `call_time_enter` (flush previous before advancing) and `call_time_return`
 /// (flush then clear). Returns nothing; leaves the cursor in place.
 fn call_time_flush_cursor(reg: &mut TraceRegistry, pid: &DreamPid, now: u64) {
-    if let Some(frame) = reg.call_time_cursors.get(pid).cloned() {
+    if let Some(frame) = reg.call_time_cursors.get(pid) {
         let elapsed = now.saturating_sub(frame.entered_us);
         if let Some(acc) = reg
             .call_times
@@ -6037,9 +6223,9 @@ fn call_time_flush_cursor(reg: &mut TraceRegistry, pid: &DreamPid, now: u64) {
 /// plus its entry timestamp; on each call-enter the previously-active MFA's
 /// elapsed time is flushed and the cursor advances. DREAM mirrors that enter-
 /// side flush with a single per-pid slot. [`SelectedCallTimeSlot`] excludes
-/// scheduled-out intervals. The return hook currently clears rather than
-/// restores the caller cursor, so nested-return attribution remains a separate
-/// parity obligation; publication and slot accounting do not establish it.
+/// scheduled-out intervals. The selected return trap
+/// restores the previous instrumented function through the selected frame
+/// marks, including an unprofiled intermediate caller.
 ///
 /// **`process_trace_flags` gate:** OTP only fires the call_time breakpoint when
 /// the calling process has `F_TRACE_CALLS` set (`beam_bp.c::do_session_breakpoint`:
