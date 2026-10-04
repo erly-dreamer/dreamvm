@@ -58,6 +58,7 @@ pub(crate) enum PendingResidentMaterialization {
     DistSpawn(PendingResidentDistSpawn),
     TracePatternSource(SelectedTracePatternSourceRequest),
     CallTrace(PendingResidentCallTrace),
+    NameRegistry(PendingResidentNameRegistry),
     FiberEval(PendingResidentFiberEval),
     FiberResolver(PendingResidentFiberResolver),
     FiberExit(PendingResidentFiberExit),
@@ -2044,6 +2045,10 @@ pub(crate) enum PendingResidentOrdinarySendTrace {
 /// The canonical name mutation has committed. Its exact trace sequence must
 /// settle before the retained caller return advances the BEAM continuation.
 pub(crate) struct PendingResidentNameRegistry {
+    /// An uncommitted operation waits for complete custom argument admission.
+    pub(crate) operation: Option<dreamvm_process::name_registry::SelectedNameRegistryOperation>,
+    pub(crate) expected_target: Option<dreamvm_process::RegName>,
+    pub(crate) documents_ready: bool,
     pub(crate) call: dreamvm_interp::ResidentProcessBifCall,
     pub(crate) result: dreamvm_term::AtomIndex,
     pub(crate) events: Vec<Option<PendingResidentNameRegistryTrace>>,
@@ -2051,10 +2056,50 @@ pub(crate) struct PendingResidentNameRegistry {
     pub(crate) port_batch: Option<dreamvm_port::PreparedSelectedTracePortBatch>,
 }
 
+impl PendingResidentNameRegistry {
+    pub(crate) fn take_custom_trace_event_at(
+        &mut self,
+        index: usize,
+        scheduler_id: u32,
+    ) -> Option<crate::selected_tracer_event::SelectedTracerEvent> {
+        let slot = self.events.get_mut(index)?;
+        if !matches!(slot, Some(PendingResidentNameRegistryTrace::CustomRecipe { .. }
+            | PendingResidentNameRegistryTrace::ModuleEvent(_))) {
+            return None;
+        }
+        let event = match slot.take().expect("one frozen name event") {
+            PendingResidentNameRegistryTrace::CustomRecipe { module, state, parts, flags } =>
+                crate::selected_tracer_event::SelectedTracerEvent::new(module, state, parts, flags, scheduler_id),
+            PendingResidentNameRegistryTrace::ModuleEvent(event) => event,
+            _ => unreachable!("custom name event is qualified before extraction"),
+        };
+        *slot = Some(PendingResidentNameRegistryTrace::CallbackInFlight);
+        Some(event)
+    }
+
+    pub(crate) fn restore_custom_trace_event_at(
+        &mut self,
+        index: usize,
+        event: crate::selected_tracer_event::SelectedTracerEvent,
+    ) {
+        let slot = self.events.get_mut(index).expect("the original name event slot remains owned");
+        assert!(matches!(slot, Some(PendingResidentNameRegistryTrace::CallbackInFlight)));
+        *slot = Some(PendingResidentNameRegistryTrace::ModuleEvent(event));
+    }
+}
+
 // Keep the move-only transaction inline: advancing a prepared effect or
 // retaining its refusal must not add a new allocation.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingResidentNameRegistryTrace {
+    CustomRecipe {
+        module: erly_symbols::Atom,
+        state: dreamvm_term::OwnedTerm,
+        parts: dreamvm_process::inbox::ResidentTracePortParts,
+        flags: u32,
+    },
+    ModuleEvent(crate::selected_tracer_event::SelectedTracerEvent),
+    CallbackInFlight,
     Process(dreamvm_process::PreparedResidentSignalDelivery),
     Port(PendingSelectedPortTrace),
 }

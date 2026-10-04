@@ -1363,6 +1363,17 @@ fn settle_running_non_send_materialization<'scope>(
                 }
             }
         }
+        PendingResidentMaterialization::NameRegistry(pending) => {
+            match active_kernel.publish_running_selected_name_registry(
+                task, heap_scope, &mut slot.io.port_table, pending,
+            ) {
+                RunningResidentMaterialization::Installed => PendingResidentMaterializationAttempt::Installed,
+                RunningResidentMaterialization::Retry(pending) => PendingResidentMaterializationAttempt::Retry(
+                    PendingResidentMaterialization::NameRegistry(pending)),
+                RunningResidentMaterialization::Fatal(failure) => PendingResidentMaterializationAttempt::Fatal(
+                    InterpError::StatelessBifDispatchFailed(failure)),
+            }
+        }
         PendingResidentMaterialization::CallTrace(request) => {
             match active_kernel.publish_running_selected_call_trace(
                 task,
@@ -6546,6 +6557,10 @@ impl Scheduler {
                             Arc::clone(slot.code_service),
                         ) {
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Continue) => continue,
+                            Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::NameRegistry(pending)) => {
+                                task.pending_resident_materialization = Some(PendingResidentMaterialization::NameRegistry(pending));
+                                break RunResult::Yielded(erl_pid);
+                            }
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::TraceDelivered(start)) => {
                                 slot.io.commit_trace_delivered_start(start);
                                 continue;

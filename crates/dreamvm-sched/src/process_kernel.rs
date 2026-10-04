@@ -2830,6 +2830,7 @@ enum SelectedSeqTraceDestination<'trace> {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningSelectedProcessBifSettlement {
     Continue,
+    NameRegistry(crate::task::PendingResidentNameRegistry),
     TraceDelivered(crate::io::SelectedTraceDeliveredStartBatch),
     PostpublicationIncident(PreparedRunningProcessBifContainment),
     Trap {
@@ -32740,6 +32741,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task.interp
             .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
         let pending = crate::task::PendingResidentNameRegistry {
+            operation: None,
+            expected_target: None,
+            documents_ready: true,
             call,
             result,
             events,
@@ -32870,11 +32874,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     > {
         use crate::task::PendingResidentNameRegistryTrace as Event;
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        if pending.operation.is_some() {
+            // The original operation remains unpublished until all callback
+            // arguments and destinations are admitted outside the name lock.
+            return RunningResidentMaterialization::Retry(pending);
+        }
         while pending.next < pending.events.len() {
             let event = pending.events[pending.next]
                 .take()
                 .expect("one registration event remains frozen");
             match event {
+                event @ (Event::CustomRecipe { .. } | Event::ModuleEvent(_) | Event::CallbackInFlight) => {
+                    pending.events[pending.next] = Some(event);
+                    return RunningResidentMaterialization::Retry(pending);
+                }
                 Event::Process(delivery) => {
                     pending.next += 1;
                     if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
