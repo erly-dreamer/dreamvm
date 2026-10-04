@@ -5508,6 +5508,9 @@ struct SelectedTracePatternPlan {
     session_handle: Option<Arc<dreamvm_trace::registry::SelectedTraceSessionHandle>>,
     subject: SelectedTracePatternSubject,
     source_index: usize,
+    source_kind: SelectedTracePatternSourceKind,
+    meta_state: Option<(Atom, ExecutionWord)>,
+    meta_tracer: Option<dreamvm_trace::registry::MetaTracer>,
     options: dreamvm_bif_erlang::trace::SelectedTraceCallPatternOptions,
     functions: Vec<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
     preparation: dreamvm_bif_erlang::trace::SelectedTraceCallPatternPreparation,
@@ -23964,6 +23967,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.withdraw_resident_init_notification();
         self.withdraw_selected_meta_callback();
         self.withdraw_selected_meta_routes();
+        self.withdraw_selected_trace_pattern_meta();
         let source = self
             .yielding_bif
             .as_mut()
@@ -34269,7 +34273,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .get(source_index)
             .copied()
             .ok_or(SelectedTracePatternSourceFailure::SourceUnavailable)?;
-        let detach = match heap_scope.start_owned_term_cohort_detach(lease, &[source]) {
+        let state = self
+            .selected_trace_pattern_compile
+            .as_ref()
+            .expect("validated selected trace-pattern holder")
+            .plan
+            .meta_state
+            .as_ref()
+            .map(|(_, word)| *word);
+        let sources = [source, state.unwrap_or(self.nil_word)];
+        let detach = match heap_scope
+            .start_owned_term_cohort_detach(lease, &sources[..if state.is_some() { 2 } else { 1 }])
+        {
             Ok(detach) => detach,
             Err(failure) => return Ok(Err(failure)),
         };
@@ -34348,7 +34363,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if !matches!(
             holder.state,
             SelectedTracePatternCompileState::AwaitingDetach
-        ) || cohort.len() != 1
+        ) || cohort.len()
+            != if holder.plan.meta_state.is_some() {
+                2
+            } else {
+                1
+            }
         {
             return Err((SelectedTracePatternSourceFailure::StaleRequest, cohort));
         }
@@ -34356,16 +34376,50 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let source = sources
             .next()
             .expect("a one-source trace-pattern cohort retains its source");
+        if let Some((module, _)) = holder.plan.meta_state.take() {
+            let state = sources.next().expect("the same detach retains meta State");
+            holder.plan.meta_tracer =
+                Some(dreamvm_trace::registry::MetaTracer::Module { module, state });
+        }
         assert!(sources.next().is_none());
-        let target = holder.plan.subject.target();
-        holder.state = SelectedTracePatternCompileState::Compiling(
-            SelectedTraceMatchCompileWorkspace::with_backtrace_depth(
-                source,
-                target,
-                backtrace_depth,
-            ),
-        );
+        holder.state = if holder.plan.source_kind == SelectedTracePatternSourceKind::Compile {
+            let target = holder.plan.subject.target();
+            SelectedTracePatternCompileState::Compiling(
+                SelectedTraceMatchCompileWorkspace::with_backtrace_depth(
+                    source,
+                    target,
+                    backtrace_depth,
+                ),
+            )
+        } else {
+            // Simple sources are portable atoms or nil, so their detached role
+            // has no opaque resource to retire under this owner visit.
+            drop(source);
+            SelectedTracePatternCompileState::Publication(match holder.plan.source_kind {
+                SelectedTracePatternSourceKind::Disable => {
+                    dreamvm_bif_erlang::trace::SelectedTracePatternPublication::Disable
+                }
+                _ => dreamvm_bif_erlang::trace::SelectedTracePatternPublication::Enable,
+            })
+        };
         Ok(())
+    }
+
+    fn withdraw_selected_trace_pattern_meta(&mut self) {
+        if let Some(tracer) = self
+            .selected_trace_pattern_compile
+            .as_mut()
+            .and_then(|holder| holder.plan.meta_tracer.take())
+        {
+            self.retain_resident_code_mutation_retirement(
+                ResidentCodeMutationRetirement::MetaTracer(tracer),
+            );
+        }
+    }
+
+    fn clear_selected_trace_pattern_compile(&mut self) {
+        self.withdraw_selected_trace_pattern_meta();
+        self.selected_trace_pattern_compile = None;
     }
 
     /// Abort an uninstalled selected trace source request.
@@ -34381,7 +34435,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if holder.generation != request.generation || holder.resume_ip != request.resume_ip {
             return Err(SelectedTracePatternSourceFailure::StaleRequest);
         }
-        self.selected_trace_pattern_compile = None;
+        self.clear_selected_trace_pattern_compile();
         Ok(())
     }
 
@@ -45041,6 +45095,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
 
                 if let Some(holder) = self.selected_trace_pattern_compile.as_mut() {
+                    if let Some((_, state)) = &mut holder.plan.meta_state {
+                        visit(
+                            InterpreterExecutionRootRole::ResidentTracePatternDetach,
+                            state,
+                        );
+                    }
                     match &mut holder.state {
                         SelectedTracePatternCompileState::Flags { cursor, .. } => visit(
                             InterpreterExecutionRootRole::ResidentTracePatternDetach,
@@ -45476,12 +45536,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     counts[InterpreterExecutionRootRole::ResidentTracePatternDetach as usize] =
                         self.selected_trace_pattern_compile
                             .as_ref()
-                            .map_or(0, |holder| match &holder.state {
-                                SelectedTracePatternCompileState::Detaching(detach) => {
-                                    detach.root_count()
-                                }
-                                SelectedTracePatternCompileState::Flags { .. } => 1,
-                                _ => 0,
+                            .map_or(0, |holder| {
+                                usize::from(holder.plan.meta_state.is_some())
+                                    + match &holder.state {
+                                        SelectedTracePatternCompileState::Detaching(detach) => {
+                                            detach.root_count()
+                                        }
+                                        SelectedTracePatternCompileState::Flags { .. } => 1,
+                                        _ => 0,
+                                    }
                             });
                     counts[InterpreterExecutionRootRole::ResidentCallTraceSource as usize] = self
                         .selected_call_trace
@@ -45813,7 +45876,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         contain_inline_owned_drop(self.resident_port_source.take());
         contain_inline_owned_drop(self.parked_port_request.take());
         self.parked_resident_ets_folds.clear();
-        self.selected_trace_pattern_compile = None;
+        self.clear_selected_trace_pattern_compile();
         self.exception = Some(exception);
     }
 
@@ -57960,7 +58023,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     vm,
                     plan.expected_vm_generation,
                     session_id,
-                    (call.key.clone(), plan.options, None),
+                    (call.key.clone(), plan.options, plan.meta_tracer.as_ref()),
                     &mut plan.preparation,
                     publication,
                     charge,
@@ -57974,7 +58037,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     vm,
                     plan.expected_vm_generation,
                     session_id,
-                    (plan.options, None),
+                    (plan.options, plan.meta_tracer.as_ref()),
                     publication,
                 )
                 .map(|(generation, retirement)| {
@@ -58068,7 +58131,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             }
             if invalid {
-                self.process.selected_trace_pattern_compile = None;
+                self.process.clear_selected_trace_pattern_compile();
                 return Err(self.selected_trace_pattern_badarg(module, arity));
             }
             if !complete || !*ready {
@@ -58079,7 +58142,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 });
             }
             completed_flags = Some(*options);
-            self.process.selected_trace_pattern_compile = None;
+            self.process.clear_selected_trace_pattern_compile();
         }
 
         if self.process.selected_trace_pattern_compile.is_none() {
@@ -58130,6 +58193,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             session_handle,
                             subject,
                             source_index: offset + 1,
+                            source_kind: SelectedTracePatternSourceKind::Compile,
+                            meta_state: None,
+                            meta_tracer: None,
                             options: Default::default(),
                             functions: Vec::new(),
                             preparation: Default::default(),
@@ -58202,6 +58268,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 session_handle,
                 subject,
                 source_index: offset + 1,
+                source_kind: source,
+                meta_state: None,
+                meta_tracer: None,
                 options,
                 functions,
                 preparation: Default::default(),
@@ -58368,7 +58437,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     && !holder.plan.options.local
             })
         {
-            self.process.selected_trace_pattern_compile = None;
+            self.process.clear_selected_trace_pattern_compile();
             return Err(self
                 .process
                 .request_bif_badarg_cause_materialization(
@@ -58381,11 +58450,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         let Some(ctx) = self.proc_ctx.as_deref_mut() else {
-            self.process.selected_trace_pattern_compile = None;
+            self.process.clear_selected_trace_pattern_compile();
             return Err(self.selected_trace_pattern_badarg(module, arity));
         };
         let Some(vm) = ctx.vm_registries else {
-            self.process.selected_trace_pattern_compile = None;
+            self.process.clear_selected_trace_pattern_compile();
             return Err(self.selected_trace_pattern_badarg(module, arity));
         };
         if self.process.fcalls <= 0 {

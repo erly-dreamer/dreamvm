@@ -3306,6 +3306,7 @@ struct SelectedFunctionTraceInfo {
     traced: &'static str,
     source: Option<Option<dreamvm_term::OwnedTerm>>,
     meta: Option<dreamvm_resources::ResidentTraceInfoTracer>,
+    meta_removed: bool,
     meta_source: Option<Option<dreamvm_term::OwnedTerm>>,
     count: Option<u64>,
     times: Option<Vec<(DreamPid, u64, u64)>>,
@@ -3490,6 +3491,11 @@ fn selected_function_trace_info(
     key: &MfaKey,
 ) -> Result<SelectedFunctionTraceInfo, ExceptionSpec> {
     let pattern = selected_trace_info_pattern(registry, key);
+    let meta_pattern = registry
+        .meta_patterns
+        .get(key)
+        .filter(|pattern| !matches!(pattern.match_spec, MatchSpecValue::Disable));
+    let meta = meta_pattern.and_then(|pattern| selected_meta_trace_info_tracer(&pattern.tracer));
     let count = profile_pattern_is_installed(&registry.call_count_patterns, key)
         .then(|| registry.call_counts.get(key).copied().unwrap_or(0));
     let times = if profile_pattern_is_installed(&registry.call_time_patterns, key) {
@@ -3529,36 +3535,45 @@ fn selected_function_trace_info(
             None => "false",
         },
         source: pattern.and_then(|(value, _)| selected_trace_info_source(value)),
-        // Per-function meta execution and read-back retain the recorded product limit.
-        meta: None,
-        meta_source: None,
+        meta,
+        meta_removed: meta_pattern
+            .is_some_and(|pattern| matches!(pattern.tracer, MetaTracer::Removed)),
+        meta_source: meta_pattern
+            .and_then(|pattern| selected_trace_info_source(&pattern.match_spec)),
         count,
         times,
         memories,
         on_load: false,
         on_load_flags: [false; 3],
         off: pattern.is_none()
+            && meta_pattern.is_none()
             && count.is_none()
             && !profile_pattern_is_installed(&registry.call_time_patterns, key)
             && !profile_pattern_is_installed(&registry.call_memory_patterns, key),
     })
 }
 
-fn selected_on_load_trace_info(on_load: &OnLoadPattern) -> SelectedFunctionTraceInfo {
+fn selected_meta_trace_info_tracer(
+    tracer: &MetaTracer,
+) -> Option<dreamvm_resources::ResidentTraceInfoTracer> {
     use dreamvm_resources::ResidentTraceInfoTracer;
-    let meta = match (on_load.meta, on_load.meta_tracer.as_ref()) {
-        (true, Some(MetaTracer::Process(pid))) => {
-            Some(ResidentTraceInfoTracer::Process(pid.clone()))
-        }
-        (true, Some(MetaTracer::Port(port))) => Some(ResidentTraceInfoTracer::Port(port.clone())),
-        (true, Some(MetaTracer::Module { module, state })) => {
-            Some(ResidentTraceInfoTracer::Module {
-                module: module.clone(),
-                state: state.clone(),
-            })
-        }
-        _ => None,
-    };
+    match tracer {
+        MetaTracer::Process(pid) => Some(ResidentTraceInfoTracer::Process(pid.clone())),
+        MetaTracer::Port(port) => Some(ResidentTraceInfoTracer::Port(port.clone())),
+        MetaTracer::Module { module, state } => Some(ResidentTraceInfoTracer::Module {
+            module: module.clone(),
+            state: state.clone(),
+        }),
+        MetaTracer::Removed | MetaTracer::Default => None,
+    }
+}
+
+fn selected_on_load_trace_info(on_load: &OnLoadPattern) -> SelectedFunctionTraceInfo {
+    let meta = on_load
+        .meta
+        .then_some(on_load.meta_tracer.as_ref())
+        .flatten()
+        .and_then(selected_meta_trace_info_tracer);
     SelectedFunctionTraceInfo {
         traced: if !on_load.breakpoint {
             "global"
@@ -3574,6 +3589,7 @@ fn selected_on_load_trace_info(on_load: &OnLoadPattern) -> SelectedFunctionTrace
                 .map(|program| program.source_for_trace_info())
         }),
         meta,
+        meta_removed: on_load.meta && matches!(on_load.meta_tracer, Some(MetaTracer::Removed)),
         meta_source: on_load.meta.then(|| {
             on_load
                 .meta_match_spec
@@ -3712,7 +3728,11 @@ fn selected_trace_info_function_value<'build>(
             roots,
             &snapshot.meta,
             ordinary_sources + meta_sources,
-            "false",
+            if snapshot.meta_removed {
+                "nil"
+            } else {
+                "false"
+            },
         ),
         "call_count" if snapshot.on_load => {
             builder.atom(Atom::known(if snapshot.on_load_flags[0] {
