@@ -14643,10 +14643,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             if let SelectedTraceDestination::Module { module, state } = &destination
                 && module.as_str() != "erl_tracer"
             {
-                let owner = task
-                    .interp
-                    .take_selected_meta_trace_callback(&pending.request)
-                    .expect("withdrawn call recipe retains the exact callback handoff");
+                let owner = if pending.request.is_meta_probe() {
+                    None
+                } else {
+                    task.interp
+                        .take_selected_meta_trace_callback(&pending.request)
+                        .expect("withdrawn call recipe retains the exact callback handoff")
+                };
                 pending.custom = Some(if let Some(owner) = owner {
                     let scheduler_id = self
                         .tracer_scheduler_id

@@ -1072,6 +1072,21 @@ pub struct SelectedOnLoadTraceRetirement {
 }
 
 impl SelectedOnLoadTraceRetirement {
+    /// Withdraw an unpublished program to the existing guard-free cleanup phase.
+    pub fn unpublished(publication: SelectedTracePatternPublication) -> Option<Self> {
+        let SelectedTracePatternPublication::Program(program) = publication else {
+            return None;
+        };
+        Some(Self {
+            retired_match: None,
+            retired_meta: None,
+            retired_tracer: None,
+            accepted_program: Some(program),
+            accepted_tracer: None,
+            retired_patterns: Vec::new(),
+            retired_meta_patterns: Vec::new(),
+        })
+    }
     /// Whether the publication displaced any source owner.
     #[must_use]
     pub fn is_empty(&self) -> bool {

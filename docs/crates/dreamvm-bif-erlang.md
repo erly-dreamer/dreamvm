@@ -2185,8 +2185,17 @@ function installs the local pattern and then an active counter. Wildcard
 A successful `trace_pattern` publication also runs the runtime-installed code
 barrier so native code compiled before the mutation re-validates at its next
 guarded external call, mirroring OTP's scheduled breakpoint code barrier.
-Meta-breakpoint execution and read-back remain a separate limitation; this
-contract does not claim that the stored meta source is executed yet.
+Meta breakpoints execute independently of ordinary process call flags. Their
+status and call-enabled probes precede match evaluation; the accepted callback
+cohort remains pinned through match actions and final emission. Publication
+qualifies the retained code permission, and on-load replay carries the same
+separate meta source and tracer. Callback removal clears tracer authority while
+preserving the breakpoint and match source: `trace_info(MFA, meta)` returns
+`{meta, []}` until an explicit pattern removal. Detached State, callback cohorts,
+and displaced programs retire through the existing postlease cleanup owner.
+Custom meta callbacks use the mandatory `enabled/3` and `trace/5` surface. This
+contract does not claim the optional meta callback ABI exercised differently by
+OTP's call probe.
 
 The selected call-trace surface uses explicit `VmRegistries` rather than the
 ambient compatibility registry. Its current `erlang:trace/3` contract accepts
@@ -2243,10 +2252,6 @@ claim those responses. Table fixation still needs a selected leaf.
   returned by `trace_info`, but event emission currently consults only the
   slot's on/off state. Applying the retained match spec to each message remains
   an execution gap.
-- Meta options validate and retain their match source and tracer in a distinct
-  meta record, so they cannot emit through or report as an ordinary call
-  pattern. DREAM does not yet execute that meta record or return its tracer and
-  match source through `trace_info`.
 - The default regex backend cannot execute the PCRE2-only constructs named
   above; builds that need those constructs enable `c-pcre2`.
 

@@ -53519,12 +53519,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return Ok(());
         }
-        if self.process.selected_call_trace.is_none()
-            && self.process.trace_flags & dreamvm_trace::flags::TRACE_CALLS == 0
-            && !dreamvm_bif_erlang::trace::any_call_profile_active()
-        {
-            return Ok(());
-        }
+        // Meta breakpoints are independent of this process's ordinary call flags.
+        // The canonical preflight selects ordinary, meta and profile work.
         // Reserve the actual continuation frame before expression effects.
         self.process.call_stack.try_reserve(1).map_err(|_| {
             InterpError::SelectedTraceSemanticService {
@@ -58901,10 +58897,62 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(SelectedTracePatternSourceFailure::StaleRequest.into());
             }
         };
-        match Self::publish_selected_trace_pattern(vm, &mut holder.plan, publication, |work| {
-            self.process
-                .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX))
-        }) {
+        let admission = holder.plan.meta_admission.clone();
+        let mut publication = Some(publication);
+        let mut publication_result = None;
+        let mut publish = || {
+            publication_result = Some(Self::publish_selected_trace_pattern(
+                vm,
+                &mut holder.plan,
+                publication
+                    .take()
+                    .expect("trace-pattern publication is consumed once"),
+                |work| {
+                    self.process
+                        .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX))
+                },
+            ));
+        };
+        let permission = if let Some(admission) = &admission {
+            admission.with_publication_permission(ctx.services.identity_domain(), &mut publish)
+        } else {
+            publish();
+            Ok(Ok(()))
+        };
+        if !matches!(permission, Ok(Ok(()))) {
+            let retirement = if let Some(publication) = publication.take() {
+                dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement::unpublished(publication)
+            } else {
+                match publication_result.take() {
+                    Some(Ok((_, retirement))) => retirement,
+                    Some(Err(conflict)) => {
+                        dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement::unpublished(
+                            conflict.publication,
+                        )
+                    }
+                    None => None,
+                }
+            };
+            assert!(self.process.pending_on_load_trace_retirement.is_none());
+            self.process.pending_on_load_trace_retirement = retirement;
+            if let Err(incident) = permission {
+                self.process.retain_resident_code_mutation_retirement(
+                    ResidentCodeMutationRetirement::Incident(incident),
+                );
+            }
+            if let Some(admission) = holder.plan.meta_admission.take() {
+                self.process.retain_resident_code_mutation_retirement(
+                    ResidentCodeMutationRetirement::TraceAdmission(admission),
+                );
+            }
+            if let Some(tracer) = holder.plan.meta_tracer.take() {
+                self.process.retain_resident_code_mutation_retirement(
+                    ResidentCodeMutationRetirement::MetaTracer(tracer),
+                );
+            }
+            return Err(SelectedTracePatternSourceFailure::StaleRequest.into());
+        }
+        match publication_result.expect("qualified trace-pattern publication runs once") {
             Ok((_, retirement)) => {
                 if let Some(admission) = holder.plan.meta_admission.take() {
                     self.process.retain_resident_code_mutation_retirement(
