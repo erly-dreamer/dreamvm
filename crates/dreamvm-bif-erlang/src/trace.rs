@@ -47,7 +47,7 @@ use dreamvm_trace::flags as trace_flags;
 use dreamvm_trace::message::SystemMonitorSnapshot;
 
 use dreamvm_trace::registry::{
-    CallMemoryFrame, CallTimeFrame, MatchSpecValue, MetaTracer, MfaKey, OnLoadPattern,
+    CallMemoryFrame, CallTimeFrame, MatchSpecValue, MetaPattern, MetaTracer, MfaKey, OnLoadPattern,
     ProfilePatternState, SESSION_DEFAULT, SessionMap, TraceRegistry, monotonic_micros,
 };
 
@@ -1091,6 +1091,7 @@ impl SelectedOnLoadTraceRetirement {
 
 struct SelectedModuleReplay {
     module: Atom,
+    meta: Vec<(MfaKey, MetaPattern)>,
     global: Vec<(MfaKey, MatchSpecValue)>,
     local: Vec<(MfaKey, MatchSpecValue)>,
     count: Vec<(MfaKey, ProfilePatternState)>,
@@ -1104,6 +1105,7 @@ pub struct PreparedSelectedModuleTracePublication<'a> {
     next_generation: u64,
     replays: Vec<(u64, Vec<SelectedModuleReplay>)>,
     retired: Vec<MatchSpecValue>,
+    retired_meta: Vec<MetaPattern>,
     // Field order keeps the canonical deferred source locked while aborted
     // replay clones drop. No clone can become its program's final owner.
     sessions: std::sync::RwLockWriteGuard<'a, SessionMap>,
@@ -1111,7 +1113,10 @@ pub struct PreparedSelectedModuleTracePublication<'a> {
 
 /// Displaced source owners, retired after code and trace publication guards.
 #[doc(hidden)]
-pub struct SelectedModuleTraceRetirement(Vec<MatchSpecValue>);
+pub struct SelectedModuleTraceRetirement {
+    programs: Vec<MatchSpecValue>,
+    meta: Vec<MetaPattern>,
+}
 
 impl PreparedSelectedModuleTracePublication<'_> {
     /// Commit admitted rows without allocation, then release the trace guard.
@@ -1142,6 +1147,21 @@ impl PreparedSelectedModuleTracePublication<'_> {
                     retired.push(std::mem::replace(value, MatchSpecValue::Disable));
                     false
                 });
+                registry.meta_patterns.retain(|key, value| {
+                    if key.module != name {
+                        return true;
+                    }
+                    self.retired_meta.push(std::mem::replace(
+                        value,
+                        MetaPattern {
+                            revision: self.next_generation,
+                            match_spec: MatchSpecValue::Disable,
+                            tracer: MetaTracer::Removed,
+                        },
+                    ));
+                    false
+                });
+                registry.meta_patterns.extend(replay.meta);
                 registry.call_count_patterns.retain(|k, _| k.module != name);
                 registry.call_counts.retain(|k, _| k.module != name);
                 registry.call_time_patterns.retain(|k, _| k.module != name);
@@ -1186,9 +1206,10 @@ impl PreparedSelectedModuleTracePublication<'_> {
         // Keep readers excluded until the already-prepared dispatch snapshot
         // is visible, including readers that first observe a new fast gate.
         publish_dispatch();
-        let retired = std::mem::take(&mut self.retired);
+        let programs = std::mem::take(&mut self.retired);
+        let meta = std::mem::take(&mut self.retired_meta);
         drop(self);
-        SelectedModuleTraceRetirement(retired)
+        SelectedModuleTraceRetirement { programs, meta }
     }
 }
 
@@ -1196,7 +1217,7 @@ impl SelectedModuleTraceRetirement {
     /// Retire each displaced program independently, retaining the first panic.
     pub fn retire(self) -> std::thread::Result<()> {
         let mut first = None;
-        for value in self.0 {
+        for value in self.programs {
             if let Err(incident) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value)))
             {
@@ -1206,6 +1227,24 @@ impl SelectedModuleTraceRetirement {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
                 {
                     std::mem::forget(replacement);
+                }
+            }
+        }
+        for pattern in self.meta {
+            // The source and tracer may each be their final resource owner.
+            // Retire them independently after both publication guards leave.
+            for result in [
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pattern.match_spec))),
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pattern.tracer))),
+            ] {
+                if let Err(incident) = result {
+                    if first.is_none() {
+                        first = Some(incident);
+                    } else if let Err(replacement) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                    {
+                        std::mem::forget(replacement);
+                    }
                 }
             }
         }
@@ -1255,6 +1294,10 @@ pub fn prepare_selected_module_trace_publication<'a>(
             .saturating_add(registry.patterns.len())
             .saturating_add(registry.local_patterns.len())
     });
+    let mut retired_meta = Vec::new();
+    retired_meta.try_reserve_exact(sessions.0.values().fold(0usize, |total, registry| {
+        total.saturating_add(registry.meta_patterns.len())
+    }))?;
     let mut retired = Vec::new();
     let mut retired_capacity = retired_capacity;
     retired.try_reserve_exact(retired_capacity)?;
@@ -1265,9 +1308,16 @@ pub fn prepare_selected_module_trace_publication<'a>(
         let mut local_capacity = 0usize;
         let mut count_capacity = 0usize;
         let mut time_capacity = 0usize;
+        let mut meta_capacity = 0usize;
         for (module, functions, exports) in modules {
             let m = module.as_str();
             let pattern = &registry.on_load;
+            let mut meta = Vec::new();
+            meta.try_reserve_exact(if pattern.is_on && pattern.meta {
+                functions.len()
+            } else {
+                0
+            })?;
             let mut global = Vec::new();
             global.try_reserve_exact(if pattern.is_on {
                 functions.len().saturating_add(1)
@@ -1330,6 +1380,24 @@ pub fn prepare_selected_module_trace_publication<'a>(
                     if pattern.breakpoint {
                         global.push((key(m, f.as_str(), *a)?, MatchSpecValue::Disable));
                     }
+                    if pattern.meta
+                        && let Some(tracer) = &pattern.meta_tracer
+                    {
+                        let key = key(m, f.as_str(), *a)?;
+                        meta.push((
+                            key,
+                            MetaPattern {
+                                revision: next_generation,
+                                match_spec: pattern
+                                    .meta_match_spec
+                                    .as_ref()
+                                    .map_or(MatchSpecValue::Enable, |program| {
+                                        MatchSpecValue::MatchSpec(program.clone())
+                                    }),
+                                tracer: tracer.clone(),
+                            },
+                        ));
+                    }
                     if pattern.call_count {
                         count.push((key(m, f.as_str(), *a)?, ProfilePatternState::Active));
                     }
@@ -1338,12 +1406,14 @@ pub fn prepare_selected_module_trace_publication<'a>(
                     }
                 }
             }
+            meta_capacity = meta_capacity.saturating_add(meta.len());
             global_capacity = global_capacity.saturating_add(global.len());
             local_capacity = local_capacity.saturating_add(local.len());
             count_capacity = count_capacity.saturating_add(count.len());
             time_capacity = time_capacity.saturating_add(time.len());
             rows.push(SelectedModuleReplay {
                 module: module.clone(),
+                meta,
                 global,
                 local,
                 count,
@@ -1354,6 +1424,7 @@ pub fn prepare_selected_module_trace_publication<'a>(
             .saturating_add(global_capacity)
             .saturating_add(local_capacity);
         retired.try_reserve_exact(retired_capacity)?;
+        registry.meta_patterns.try_reserve(meta_capacity)?;
         registry.patterns.try_reserve(global_capacity)?;
         registry.local_patterns.try_reserve(local_capacity)?;
         registry.call_count_patterns.try_reserve(count_capacity)?;
@@ -1365,6 +1436,7 @@ pub fn prepare_selected_module_trace_publication<'a>(
         next_generation,
         replays,
         retired,
+        retired_meta,
         sessions,
     })
 }
