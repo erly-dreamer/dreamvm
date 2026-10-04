@@ -132,6 +132,30 @@ pub(crate) enum PendingNativeBuildPurpose {
 }
 
 impl PendingNativeBuildRetirement {
+    fn retire_source(
+        source: PendingNativeResidentSendSource,
+        retain: &mut impl FnMut(std::thread::Result<()>),
+    ) {
+        let (owned, plan) = match source {
+            PendingNativeResidentSendSource::Encode(recipe) => recipe.into_parts(),
+            PendingNativeResidentSendSource::Build { owned, plan } => (owned, plan),
+            PendingNativeResidentSendSource::Owned(owner) => {
+                retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || drop(owner),
+                )));
+                return;
+            }
+        };
+        for owner in owned {
+            retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(owner),
+            )));
+        }
+        retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(plan),
+        )));
+    }
+
     pub(crate) fn retire(self) -> std::thread::Result<()> {
         let mut first = None;
         let mut retain = |result: std::thread::Result<()>| {
@@ -143,9 +167,9 @@ impl PendingNativeBuildRetirement {
                 }
             }
         };
-        retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-            || drop(self.source),
-        )));
+        if let Some(source) = self.source {
+            Self::retire_source(source, &mut retain);
+        }
         match self.purpose {
             PendingNativeBuildPurpose::Send {
                 destination,
@@ -186,16 +210,48 @@ impl PendingNativeBuildRetirement {
                 deadline_ms,
                 remaining,
                 arguments,
-            } => retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || drop((module, function, deadline_ms, remaining, arguments)),
-            ))),
+            } => {
+                for recipe in remaining {
+                    Self::retire_source(
+                        PendingNativeResidentSendSource::Encode(recipe),
+                        &mut retain,
+                    );
+                }
+                for owner in arguments {
+                    retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        || drop(owner),
+                    )));
+                }
+                retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || drop((module, function, deadline_ms)),
+                )));
+            }
             PendingNativeBuildPurpose::ResolverName {
                 module,
                 built_name,
                 operation,
-            } => retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || drop((module, built_name, operation)),
-            ))),
+            } => {
+                if let Some(owner) = built_name {
+                    retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        || drop(owner),
+                    )));
+                }
+                match operation {
+                    PendingResidentFiberResolverOperation::Send { message } => {
+                        Self::retire_source(message, &mut retain)
+                    }
+                    PendingResidentFiberResolverOperation::Call {
+                        request,
+                        deadline_ms,
+                    } => {
+                        Self::retire_source(request, &mut retain);
+                        let _ = deadline_ms;
+                    }
+                }
+                retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || drop(module),
+                )));
+            }
             PendingNativeBuildPurpose::ResolverPayload {
                 module,
                 name,
