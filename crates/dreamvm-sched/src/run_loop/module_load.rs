@@ -537,21 +537,33 @@ impl Scheduler {
             self.finish_autoload_flight(&module, flight, AutoloadCompletion::Loaded);
             return;
         }
-        let admission = self.env.code_server.lock()
+        let admission = self
+            .env
+            .code_server
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation);
         let permission = match admission {
             dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
             dreamvm_code_server::CodePermissionAdmission::Busy(retry) => {
-                let installed = self.env.autoload.lock()
+                let installed = self
+                    .env
+                    .autoload
+                    .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .install_activation_retry(&module, flight, Box::pin(retry.wait()), prepared);
-                assert!(installed, "code permission retry retains its exact autoload source");
+                assert!(
+                    installed,
+                    "code permission retry retains its exact autoload source"
+                );
                 return;
             }
             dreamvm_code_server::CodePermissionAdmission::Closed => {
-                self.finish_autoload_flight(&module, flight,
-                    AutoloadCompletion::Failed("code server closed".to_owned()));
+                self.finish_autoload_flight(
+                    &module,
+                    flight,
+                    AutoloadCompletion::Failed("code server closed".to_owned()),
+                );
                 return;
             }
         };
@@ -1303,18 +1315,29 @@ mod tests {
         else {
             panic!("the exact wrapper activation must stage");
         };
-        let current_token = staged.token;
+        let mut current_token = Some(staged.token);
+        let permission = match scheduler
+            .env
+            .code_server
+            .lock()
+            .unwrap()
+            .try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
+        {
+            dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
+            _ => panic!("fixture mutation permission is available"),
+        };
         assert_eq!(
             scheduler
                 .env
                 .code_server
                 .lock()
                 .unwrap()
-                .commit_staged_module(current_token)
+                .commit_staged_module(&permission, &mut current_token)
                 .expect("wrapper generation publishes"),
             dreamvm_code_server::LoadResult::Loaded
         );
 
+        drop(permission);
         let waiter = caller(&scheduler, 4);
         let flight = match scheduler
             .env

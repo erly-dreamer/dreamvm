@@ -581,6 +581,13 @@ enum ActivePhase {
 }
 
 enum PendingActivation {
+    OnLoadTerminal {
+        runner: Option<DreamPid>,
+        module: Atom,
+        continuation: OnLoadContinuation,
+        reductions: u32,
+        phase: dreamvm_interp::OnLoadCoordinatorPhase,
+    },
     Prepared {
         operation: PreparedCodeOperation,
     },
@@ -2811,6 +2818,31 @@ impl Scheduler {
             return;
         };
         match pending {
+            PendingActivation::OnLoadTerminal {
+                runner,
+                module,
+                continuation,
+                reductions,
+                phase,
+            } => {
+                let active = self
+                    .code_operations
+                    .active
+                    .as_mut()
+                    .expect("retained on-load operation");
+                let operation = active.id;
+                active.phase = ActivePhase::AwaitingOnLoadCoordinator {
+                    runner,
+                    module: module.clone(),
+                    continuation,
+                    reductions,
+                };
+                self.finish_on_load_coordinator(
+                    crate::task::OnLoadCoordinatorDestination::CodeService { operation },
+                    module,
+                    phase,
+                );
+            }
             PendingActivation::Prepared { operation } => {
                 self.apply_prepared_code_operation(operation)
             }
@@ -3253,13 +3285,17 @@ impl Scheduler {
     /// serialized CodeServer and composite scheduler-registry transaction as
     /// every other explicit code operation.
     fn finish_pending_on_load(&mut self, module: Atom) {
-        let outcome = self.publish_pending_on_load(module);
+        let outcome = self.publish_pending_on_load(self.active_code_permission(), module);
         self.finish_code_operation(code_reply(outcome, 0));
     }
 
     /// Shared receipt-backed publication core used by the public
     /// `finish_after_on_load/2` operation and the hidden coordinator terminal.
-    pub(super) fn publish_pending_on_load(&mut self, module: Atom) -> CodeServiceOutcome {
+    pub(super) fn publish_pending_on_load(
+        &self,
+        permission: &dreamvm_code_server::CodePermission,
+        module: Atom,
+    ) -> CodeServiceOutcome {
         let missing = {
             let server = code_server_lock!(
                 self.env.code_server,
@@ -3285,12 +3321,13 @@ impl Scheduler {
             self.env.code_service_observation,
             self.active_code_service_observation_kind()
         );
-        let (_, generation_receipt) = match server.commit_pending_on_load_for_publication(&module) {
-            Ok(committed) => committed,
-            Err(_) => {
-                return Err(badarg_code_service_failure());
-            }
-        };
+        let (_, generation_receipt) =
+            match server.commit_pending_on_load_for_publication(permission, &module) {
+                Ok(committed) => committed,
+                Err(_) => {
+                    return Err(badarg_code_service_failure());
+                }
+            };
         let activated = server
             .acquire_current_for_dispatch(&module)
             .expect("the exact pending on-load commit installs current dispatch authority");
@@ -3635,6 +3672,8 @@ impl Scheduler {
             self.finish_code_operation(code_reply(Ok(code_error("not_purged")), reductions));
             return;
         }
+        // Purge and its continuations acquire their own mutation admission.
+        drop(active.permission.take());
         active.phase = ActivePhase::AwaitingLoadBinaryPurge {
             candidate,
             reductions,
@@ -3680,12 +3719,21 @@ impl Scheduler {
         };
         self.code_operations.active = Some(active);
         match decision {
-            dreamvm_interp::LoadBinaryPurgeDecision::Continue => self
-                .install_single_code_operation(
-                    SingleLoadKind::LoadBinaryAutoPurge,
+            dreamvm_interp::LoadBinaryPurgeDecision::Continue => {
+                let Some(PendingActivation::Single {
+                    kind,
                     candidate,
                     reductions,
-                ),
+                }) = self.admit_code_publication(PendingActivation::Single {
+                    kind: SingleLoadKind::LoadBinaryAutoPurge,
+                    candidate,
+                    reductions,
+                })
+                else {
+                    return;
+                };
+                self.install_single_code_operation(kind, candidate, reductions);
+            }
             dreamvm_interp::LoadBinaryPurgeDecision::Abort => {
                 self.finish_code_operation(code_reply(Ok(code_error("not_purged")), reductions))
             }
@@ -3836,10 +3884,22 @@ impl Scheduler {
 
     fn continue_ensure_hooks(
         &mut self,
-        mut remaining: VecDeque<PreparedCandidate>,
-        mut errors: Vec<(Atom, &'static str)>,
+        remaining: VecDeque<PreparedCandidate>,
+        errors: Vec<(Atom, &'static str)>,
         reductions: u32,
     ) {
+        let Some(PendingActivation::EnsureHooks {
+            mut remaining,
+            mut errors,
+            reductions,
+        }) = self.admit_code_publication(PendingActivation::EnsureHooks {
+            remaining,
+            errors,
+            reductions,
+        })
+        else {
+            return;
+        };
         while let Some(candidate) = remaining.pop_front() {
             let module = candidate.module.clone();
             if code_server_lock!(
@@ -4302,14 +4362,9 @@ impl Scheduler {
                 unreachable!("autoload coordinator terminal has its own typed destination")
             }
         };
-        let publication = match phase {
-            dreamvm_interp::OnLoadCoordinatorPhase::PublishReady => {
-                Some(self.publish_pending_on_load(terminal_module.clone()))
-            }
-            dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed
-            | dreamvm_interp::OnLoadCoordinatorPhase::FailedTerminal => None,
-            dreamvm_interp::OnLoadCoordinatorPhase::CallingHook => return,
-        };
+        if phase == dreamvm_interp::OnLoadCoordinatorPhase::CallingHook {
+            return;
+        }
         let Some(active) = self.code_operations.active.as_ref() else {
             return;
         };
@@ -4328,6 +4383,77 @@ impl Scheduler {
         if *module != terminal_module {
             return;
         }
+        if phase == dreamvm_interp::OnLoadCoordinatorPhase::PublishReady
+            && active.permission.is_none()
+        {
+            let active = self
+                .code_operations
+                .active
+                .as_mut()
+                .expect("validated operation");
+            let retained = std::mem::replace(&mut active.phase, ActivePhase::Preparing);
+            let ActivePhase::AwaitingOnLoadCoordinator {
+                runner,
+                module,
+                continuation,
+                reductions,
+            } = retained
+            else {
+                unreachable!("validated on-load coordinator")
+            };
+            let Some(PendingActivation::OnLoadTerminal {
+                runner,
+                module,
+                continuation,
+                reductions,
+                phase,
+            }) = self.admit_code_publication(PendingActivation::OnLoadTerminal {
+                runner,
+                module,
+                continuation,
+                reductions,
+                phase,
+            })
+            else {
+                return;
+            };
+            self.code_operations
+                .active
+                .as_mut()
+                .expect("admitted operation")
+                .phase = ActivePhase::AwaitingOnLoadCoordinator {
+                runner,
+                module: module.clone(),
+                continuation,
+                reductions,
+            };
+            self.finish_on_load_coordinator(
+                crate::task::OnLoadCoordinatorDestination::CodeService { operation },
+                module,
+                phase,
+            );
+            return;
+        }
+        let publication = match phase {
+            dreamvm_interp::OnLoadCoordinatorPhase::PublishReady => {
+                Some(self.publish_pending_on_load(
+                    self.active_code_permission(),
+                    terminal_module.clone(),
+                ))
+            }
+            _ => None,
+        };
+        let active = self
+            .code_operations
+            .active
+            .as_ref()
+            .expect("validated coordinator");
+        let ActivePhase::AwaitingOnLoadCoordinator {
+            module, reductions, ..
+        } = &active.phase
+        else {
+            unreachable!("validated coordinator phase")
+        };
         let (module, reductions) = (module.clone(), *reductions);
         debug_assert_eq!(module, terminal_module);
         let mut active = self
