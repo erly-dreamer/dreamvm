@@ -275,13 +275,16 @@ fn begin_shutdown_drain_exits_well_behaved_master_on_beam_stack() {
     // Trigger teardown: enqueues exit(Master, shutdown) and wakes the master.
     sched.begin_shutdown_drain();
 
-    // The master should now be Runnable (woken by the shutdown drain).
+    // Enqueue admits the exact owner Action. The selected owner materializes
+    // the EXIT and publishes its wake on the next driver turn; publication
+    // itself does not mutate the parked process into Runnable.
     assert_eq!(
-        sched
-            .test_with_resident(&master_pid, |process| process.status.clone())
-            .unwrap(),
-        ProcessStatus::Runnable,
-        "master must be Runnable after begin_shutdown_drain woke it"
+        sched.test_with_resident(&master_pid, |process| (
+            process.status.clone(),
+            process.pending_signal_len()
+        )),
+        Some((ProcessStatus::Waiting, 1)),
+        "shutdown is accepted exactly once before its owner folds the signal"
     );
 
     // Drive the drain loop until the master exits or a safety limit fires.
