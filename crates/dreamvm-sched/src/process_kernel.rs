@@ -47148,7 +47148,7 @@ impl ProcessKernel {
                         dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
                     })
                 }
-                PendingSelectedReceiveTraceRoute::Custom(event) => event.retire(),
+                PendingSelectedReceiveTraceRoute::Custom(event) => event.retire().map(|()| true),
                 PendingSelectedReceiveTraceRoute::Port(event) => {
                     let delivered = batch
                         .port_batch
@@ -47161,9 +47161,9 @@ impl ProcessKernel {
                         )
                         .expect("one admitted frame per port route");
                     if delivered {
-                        event.finish_after_port_commit()
+                        event.finish_after_port_commit().map(|()| true)
                     } else {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event)))
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event))).map(|()| true)
                     }
                 }
             };
@@ -54431,6 +54431,8 @@ impl ProcessKernel {
                 &pid,
                 None,
                 ResidentStagedDrainIntent::OwnerExit,
+                None,
+                None,
             );
             match (execution_kind, outcome) {
                 (
@@ -55406,6 +55408,8 @@ impl ProcessKernel {
                 &due_pid,
                 None,
                 ResidentStagedDrainIntent::OwnerExit,
+                None,
+                None,
             ) {
                 ResidentStagedDrainOutcome::Drained { .. } => None,
                 ResidentStagedDrainOutcome::IntrospectBoundary { .. } => {
