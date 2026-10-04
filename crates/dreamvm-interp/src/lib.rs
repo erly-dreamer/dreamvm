@@ -4262,6 +4262,8 @@ pub enum ResidentEtsDetachSource {
 /// source is visited by the same complete inventory as the point-call roots.
 struct ResidentEtsCounter {
     operations_root: ProcessWord,
+    operations_cursor: Option<ProcessWord>,
+    pending_operation: Option<ProcessWord>,
     fields: Vec<ProcessWord>,
     replacement_root: Option<ProcessWord>,
     input: Option<selected_ets_counter::CounterInput>,
@@ -4284,6 +4286,12 @@ impl ResidentEtsCounter {
 
     fn visit_roots_mut<'roots>(&'roots mut self, mut visit: impl FnMut(&'roots mut ProcessWord)) {
         visit(&mut self.operations_root);
+        if let Some(cursor) = self.operations_cursor.as_mut() {
+            visit(cursor);
+        }
+        if let Some(operation) = self.pending_operation.as_mut() {
+            visit(operation);
+        }
         for field in &mut self.fields {
             visit(field);
         }
@@ -19375,6 +19383,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             )
             .then(|| ResidentEtsCounter {
                 operations_root: self.x_regs[2],
+                operations_cursor: None,
+                pending_operation: None,
                 fields: Vec::new(),
                 replacement_root: None,
                 input: None,
@@ -22808,6 +22818,134 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             counter.next_field += 1;
         }
         Ok((counter.next_field == arity, counter.next_field - start))
+    }
+
+    /// Decode one authored counter operation per turn after selecting the
+    /// original row. A projected list head stays rooted on storage refusal.
+    #[doc(hidden)]
+    pub fn decode_ets_counter_operation(
+        &mut self,
+        request: &ResidentEtsRequest,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    ) -> Result<bool, ResidentEtsFailure> {
+        fn integer(
+            scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+            word: ProcessWord,
+        ) -> Result<num_bigint::BigInt, ResidentEtsFailure> {
+            match scope
+                .with_term_ref(word, |term| term.as_number())
+                .map_err(|_| ResidentEtsFailure::Projection)?
+                .map_err(|_| ResidentEtsFailure::Projection)?
+            {
+                Some(dreamvm_term::RegionSetNumber::Small(value)) => Ok(value.into()),
+                Some(dreamvm_term::RegionSetNumber::BigInt(value)) => Ok(value),
+                _ => Err(ResidentEtsFailure::Badarg),
+            }
+        }
+        fn operation(
+            scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+            word: ProcessWord,
+        ) -> Result<selected_ets_counter::CounterUpdate, ResidentEtsFailure> {
+            let arity = scope
+                .with_term_ref(word, |term| term.tuple_arity())
+                .map_err(|_| ResidentEtsFailure::Projection)?
+                .map_err(|_| ResidentEtsFailure::Projection)?;
+            let Some(arity @ (2 | 4)) = arity else {
+                return Err(ResidentEtsFailure::Badarg);
+            };
+            let mut fields = [word; 4];
+            for (index, field) in fields.iter_mut().take(arity).enumerate() {
+                scope
+                    .project_tuple_element_into(word, index, field)
+                    .map_err(|_| ResidentEtsFailure::Projection)?;
+            }
+            let position = scope
+                .with_term_ref(fields[0], |term| term.as_small())
+                .map_err(|_| ResidentEtsFailure::Projection)?
+                .ok_or(ResidentEtsFailure::Badarg)?;
+            Ok(selected_ets_counter::CounterUpdate {
+                position,
+                increment: integer(scope, fields[1])?,
+                threshold: if arity == 4 {
+                    Some((integer(scope, fields[2])?, integer(scope, fields[3])?))
+                } else {
+                    None
+                },
+            })
+        }
+        self.validate_ets_request(request)?;
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        let counter = holder
+            .counter
+            .as_mut()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        if holder.candidate_root.is_none() || !counter.default_checked {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        if counter.input.is_none() {
+            let word = counter.operations_root;
+            let shape = scope
+                .with_term_ref(word, |term| {
+                    Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>((
+                        term.integer_sign_magnitude()?,
+                        term.tuple_arity()?,
+                    ))
+                })
+                .map_err(|_| ResidentEtsFailure::Projection)?
+                .map_err(|_| ResidentEtsFailure::Projection)?;
+            if !matches!(
+                shape.0,
+                dreamvm_term::RegionSetIntegerSignMagnitude::NotInteger
+                    | dreamvm_term::RegionSetIntegerSignMagnitude::Float
+            ) {
+                counter.input = Some(selected_ets_counter::CounterInput::Increment(integer(
+                    scope, word,
+                )?));
+                return Ok(true);
+            }
+            if shape.1.is_some() {
+                counter.input = Some(selected_ets_counter::CounterInput::Single(operation(
+                    scope, word,
+                )?));
+                return Ok(true);
+            }
+            counter.input = Some(selected_ets_counter::CounterInput::Many(Vec::new()));
+            counter.operations_cursor = Some(word);
+        }
+        let Some(cursor) = counter.operations_cursor.as_mut() else {
+            return Ok(true);
+        };
+        let Some(selected_ets_counter::CounterInput::Many(updates)) = counter.input.as_mut() else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        updates
+            .try_reserve(1)
+            .map_err(|_| ResidentEtsFailure::Allocation)?;
+        if counter.pending_operation.is_none() {
+            let mut head = *cursor;
+            match scope
+                .project_list_cell_into(cursor, &mut head)
+                .map_err(|_| ResidentEtsFailure::Projection)?
+            {
+                dreamvm_term::RegionSetResidentListCell::Nil => {
+                    counter.operations_cursor = None;
+                    return Ok(true);
+                }
+                dreamvm_term::RegionSetResidentListCell::Improper => {
+                    return Err(ResidentEtsFailure::Badarg);
+                }
+                dreamvm_term::RegionSetResidentListCell::Cons => {
+                    counter.pending_operation = Some(head)
+                }
+            }
+        }
+        let update = operation(
+            scope,
+            counter.pending_operation.expect("retained operation"),
+        )?;
+        updates.push(update);
+        counter.pending_operation = None;
+        Ok(false)
     }
 
     /// Publish one allocation-complete set or ordered-set insert.
