@@ -857,3 +857,11 @@ Single staged commit follows the same source-preserving mutation admission:
 permission refusal leaves the optional token intact, while admitted validation
 consumes and terminalizes it under the existing commit contract. Cluster
 rollback checks the same permission before reconciliation or generation swaps.
+
+Purge preparation, failed-on-load preparation, hard-kill claim and terminal
+abort or completion each require exact mutation permission before changing
+callable availability. The permission is acquired for each registry transition,
+not retained across the process-code scan. Abort and completion preserve the
+optional exact purge token on permission refusal; admitted validation retains
+the original consuming terminal protocol. Busy callers retain scan and token
+state in their existing continuation until permission admission succeeds.

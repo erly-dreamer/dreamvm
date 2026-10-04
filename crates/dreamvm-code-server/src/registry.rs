@@ -1476,6 +1476,12 @@ pub enum PrepareCallablePurge {
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum CallablePurgeTokenError {
+    /// Mutation permission refused before the caller's token was withdrawn.
+    #[error(transparent)]
+    Permission(#[from] crate::CodePermissionRejection),
+    /// The caller's token owner is empty.
+    #[error("callable purge token is absent")]
+    MissingToken,
     /// The token was issued by another CodeServer.
     #[error("the callable purge token belongs to another code server")]
     ForeignCodeServer,
@@ -1494,6 +1500,9 @@ pub enum CallablePurgeTokenError {
 #[doc(hidden)]
 #[derive(Debug, Clone, Error)]
 pub enum PrepareFailedOnLoadPurgeError {
+    /// Mutation permission refused before any candidate or old-lane changes.
+    #[error(transparent)]
+    Permission(#[from] crate::CodePermissionRejection),
     /// VM shutdown closed the code server to new operations.
     #[error("code server is closed")]
     CodeServerClosed,
@@ -5822,34 +5831,43 @@ impl CodeServer {
     /// while this state is pending receives a wakeable retry instead of a
     /// lease, matching OTP's pending-purger suspension protocol.
     #[doc(hidden)]
-    pub fn prepare_old_callable_purge(&mut self, name: &Atom) -> PrepareCallablePurge {
+    pub fn prepare_old_callable_purge(
+        &mut self,
+        permission: &crate::CodePermission,
+        name: &Atom,
+    ) -> Result<PrepareCallablePurge, crate::CodePermissionRejection> {
+        self.require_mutation_permission(permission)?;
         if let Some(retry) = self.probe_module_activation_retry(name) {
-            return PrepareCallablePurge::ActivationReserved(retry);
+            return Ok(PrepareCallablePurge::ActivationReserved(retry));
         }
         self.reconcile_abandoned_hard_purge(name);
         let Some(entry) = self.modules.get(name) else {
-            return PrepareCallablePurge::NoOldGeneration;
+            return Ok(PrepareCallablePurge::NoOldGeneration);
         };
         let Some(old) = entry.callable_old.as_ref() else {
-            return PrepareCallablePurge::NoOldGeneration;
+            return Ok(PrepareCallablePurge::NoOldGeneration);
         };
         match old {
             CallableOldGeneration::PurgeKilling { control, .. } => {
-                return PrepareCallablePurge::AlreadyKilling(CallableGenerationRetry {
-                    resolution: control.resolution.subscribe(),
-                    control: Arc::clone(control),
-                });
+                return Ok(PrepareCallablePurge::AlreadyKilling(
+                    CallableGenerationRetry {
+                        resolution: control.resolution.subscribe(),
+                        control: Arc::clone(control),
+                    },
+                ));
             }
             CallableOldGeneration::PurgePending { control, .. } if control.current().is_none() => {
-                return PrepareCallablePurge::AlreadyPending(CallableGenerationRetry {
-                    resolution: control.resolution.subscribe(),
-                    control: Arc::clone(control),
-                });
+                return Ok(PrepareCallablePurge::AlreadyPending(
+                    CallableGenerationRetry {
+                        resolution: control.resolution.subscribe(),
+                        control: Arc::clone(control),
+                    },
+                ));
             }
             _ => {}
         }
         let Some(attempt) = self.callable_purge_attempt.issue() else {
-            return PrepareCallablePurge::AttemptIdentityExhausted;
+            return Ok(PrepareCallablePurge::AttemptIdentityExhausted);
         };
         let code_server = self.code_server_identity();
         let entry = self
@@ -5894,13 +5912,13 @@ impl CodeServer {
             attempt,
             control: Arc::clone(&control),
         });
-        PrepareCallablePurge::Prepared(CallablePurgeToken {
+        Ok(PrepareCallablePurge::Prepared(CallablePurgeToken {
             module: name.clone(),
             code_server,
             generation,
             attempt,
             control,
-        })
+        }))
     }
 
     /// Move one rejected on-load candidate into the hard-purge old lane.
@@ -5913,8 +5931,10 @@ impl CodeServer {
     #[doc(hidden)]
     pub fn prepare_failed_on_load_purge(
         &mut self,
+        permission: &crate::CodePermission,
         name: &Atom,
     ) -> Result<CallablePurgeToken, PrepareFailedOnLoadPurgeError> {
+        self.require_mutation_permission(permission)?;
         if self.closed {
             return Err(PrepareFailedOnLoadPurgeError::CodeServerClosed);
         }
@@ -6024,11 +6044,15 @@ impl CodeServer {
     }
 
     /// Reopen an exact pending old generation after a false process-code scan.
+    /// Permission refusal preserves the token; admitted validation consumes it.
     #[doc(hidden)]
     pub fn abort_old_callable_purge(
         &mut self,
-        token: CallablePurgeToken,
+        permission: &crate::CodePermission,
+        token: &mut Option<CallablePurgeToken>,
     ) -> Result<(), CallablePurgeTokenError> {
+        self.require_mutation_permission(permission)?;
+        let token = token.take().ok_or(CallablePurgeTokenError::MissingToken)?;
         self.validate_callable_purge_server(&token)?;
         let entry = self
             .modules
@@ -6068,11 +6092,15 @@ impl CodeServer {
     }
 
     /// Retire an exact pending old generation after process-code scan.
+    /// Permission refusal preserves the token; admitted validation consumes it.
     #[doc(hidden)]
     pub fn complete_old_callable_purge(
         &mut self,
-        token: CallablePurgeToken,
+        permission: &crate::CodePermission,
+        token: &mut Option<CallablePurgeToken>,
     ) -> Result<(), CallablePurgeTokenError> {
+        self.require_mutation_permission(permission)?;
+        let token = token.take().ok_or(CallablePurgeTokenError::MissingToken)?;
         self.validate_callable_purge_server(&token)?;
         let matches = self
             .modules
@@ -6105,13 +6133,25 @@ impl CodeServer {
 
     #[cfg(test)]
     pub(crate) fn complete_old_callable_purge_for_test(&mut self, name: &Atom) {
-        match self.prepare_old_callable_purge(name) {
-            PrepareCallablePurge::Prepared(token) => self
-                .complete_old_callable_purge(token)
-                .expect("a test purge completes its exact prepared attempt"),
-            PrepareCallablePurge::NoOldGeneration => {}
+        let permission = match self.try_code_permission(crate::CodePermissionPurpose::Mutation) {
+            crate::CodePermissionAdmission::Acquired(permission) => permission,
+            crate::CodePermissionAdmission::Busy(_) => panic!("isolated test purge is uncontended"),
+            crate::CodePermissionAdmission::Closed => panic!("test purge code server remains open"),
+        };
+        let result = match self
+            .prepare_old_callable_purge(&permission, name)
+            .expect("exact test mutation permission admits purge preparation")
+        {
+            PrepareCallablePurge::Prepared(token) => {
+                self.complete_old_callable_purge(&permission, &mut Some(token))
+            }
+            PrepareCallablePurge::NoOldGeneration => Ok(()),
             other => panic!("a test purge must prepare or find no old slot: {other:?}"),
-        }
+        };
+        permission
+            .release()
+            .unwrap_or_else(|_| panic!("test purge permission cleanup must not panic"));
+        result.expect("a test purge completes its exact prepared attempt");
     }
 
     /// Claim an exact pending attempt before the first hard-purge kill.
@@ -6121,8 +6161,10 @@ impl CodeServer {
     #[doc(hidden)]
     pub fn claim_hard_callable_purge(
         &mut self,
+        permission: &crate::CodePermission,
         token: &CallablePurgeToken,
     ) -> Result<(), CallablePurgeTokenError> {
+        self.require_mutation_permission(permission)?;
         self.validate_callable_purge_server(token)?;
         let entry = self
             .modules
