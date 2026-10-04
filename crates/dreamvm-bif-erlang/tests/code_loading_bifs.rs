@@ -83,6 +83,10 @@ fn persistent_call(
     scheduler.run_entry(&pid).expect("selected call completes")
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "the real VM error is returned intact for exception assertions"
+)]
 fn persistent_owned_unary(
     scheduler: &mut dreamvm_sched::Scheduler,
     function: &str,

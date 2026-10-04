@@ -2613,9 +2613,8 @@ fn dropping_flushed_remote_multi_call_queues_every_demonitor() {
         if !sched.test_contains_resident(&client) {
             break;
         }
-        match sched.run_one() {
-            RunResult::Drained => sched.park_for_io_public(1),
-            _ => {}
+        if let RunResult::Drained = sched.run_one() {
+            sched.park_for_io_public(1);
         }
     }
     assert!(
