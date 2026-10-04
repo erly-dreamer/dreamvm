@@ -705,9 +705,9 @@ impl FragmentCopyPlan {
         .ok_or(FragmentHeapCopyRejection::InvalidReference)
     }
 
-    /// Charge the sealed backing before tuple/cons, frozen Flat-map, and
-    /// external-fun discovery. Unsupported families retain the caller's
-    /// original source for complete installation.
+    /// Charge qualified tuple/cons reuse by its root and metadata work; all
+    /// discovery attempts retain the sealed-backing debit. Unsupported families
+    /// retain the caller's original source for complete installation.
     #[allow(
         clippy::too_many_arguments,
         reason = "the direct attempt keeps the existing qualified copy inputs and borrowed charge"
@@ -727,13 +727,76 @@ impl FragmentCopyPlan {
                 FragmentHeapCopyAdmissionRejection::SourceVmMismatch,
             ));
         }
-        let bytes =
-            usize::try_from(source.registered_backing_requested_bytes()).unwrap_or(usize::MAX);
-        charge(
-            bytes
-                .saturating_add(source.root_count().saturating_mul(128))
-                .saturating_mul(128),
-        );
+        let mut all_reused = source.module_literal_source_origin().is_some();
+        for index in 0..source.root_count() {
+            if !all_reused {
+                break;
+            }
+            let root = source
+                .resolve_root(index)
+                .map_err(|_| FragmentHeapCopyRejection::InvalidRoot)?;
+            if !matches!(
+                root.shape(),
+                FragmentObjectShape::Tuple | FragmentObjectShape::Cons
+            ) {
+                all_reused = false;
+                break;
+            }
+            let coordinate = match resident.lookup_literal_origin(vm, source, root)? {
+                Some(coordinate) => Some(coordinate),
+                None => match previous {
+                    Some(previous) => {
+                        LiveB5Source::lookup_planned_literal_origin(vm, source, root, previous)?
+                    }
+                    None => None,
+                },
+            };
+            all_reused = coordinate.is_some();
+        }
+        if all_reused {
+            // Prequalification and the two ordinary planning lookups may each
+            // scan the complete origin metadata. Account for that extent, not
+            // the immutable backing graph whose objects are never visited.
+            let previous_extent = previous.map_or(0, |(sources, plans)| {
+                sources
+                    .iter()
+                    .zip(plans)
+                    .fold(0_usize, |work, (source, plan)| {
+                        work.saturating_add(1).saturating_add(
+                            plan.objects().len().saturating_mul(
+                                source
+                                    .detached_module_literal_origins()
+                                    .len()
+                                    .saturating_add(1),
+                            ),
+                        )
+                    })
+            });
+            let lookup_extent = resident
+                .literal_origins
+                .len()
+                .saturating_add(previous_extent);
+            let lineage_bytes = source.module_literal_map_lineage().map_or(0, |lineage| {
+                usize::try_from(lineage.retained_requested_bytes()).unwrap_or(usize::MAX)
+            });
+            charge(
+                source.root_count().saturating_mul(
+                    lookup_extent
+                        .saturating_mul(3)
+                        .saturating_add(1)
+                        .saturating_mul(128)
+                        .saturating_add(lineage_bytes),
+                ),
+            );
+        } else {
+            let bytes =
+                usize::try_from(source.registered_backing_requested_bytes()).unwrap_or(usize::MAX);
+            charge(
+                bytes
+                    .saturating_add(source.root_count().saturating_mul(128))
+                    .saturating_mul(128),
+            );
+        }
         Self::prepare_with_map_mode(
             source,
             first_direct_index,
