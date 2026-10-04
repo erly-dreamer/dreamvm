@@ -67,11 +67,23 @@ fn drive_until(
 
 #[test]
 fn internal_cpc_remains_unresolved_until_pending_spawn_activates_once() {
+    std::thread::Builder::new()
+        .name("pending-spawn-internal-cpc".into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(internal_cpc_remains_unresolved_until_pending_spawn_activates_once_on_beam_stack)
+        .expect("spawn production-sized BEAM driver")
+        .join()
+        .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+}
+
+fn internal_cpc_remains_unresolved_until_pending_spawn_activates_once_on_beam_stack() {
     let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
     let module = load_fixture(&mut scheduler);
-    // The canonical scheduler set installs the stable routing directory even
-    // for the single-home case; pending children keep home zero throughout.
-    let mut schedulers = SchedulerSet::build(scheduler, 1).into_schedulers();
+    // Sibling wiring installs the stable routing directory. The deterministic
+    // resolver keeps this oracle's requester and pending child on home zero;
+    // the retained sibling owns no process or signal in these local cases.
+    let mut schedulers =
+        SchedulerSet::build_with_home_of(scheduler, 2, Arc::new(|_| 0)).into_schedulers();
     let mut scheduler = schedulers.remove(0);
     let requester = scheduler.test_admit_resident(SpawnOpts::default());
     let target = pending_park(&mut scheduler, &module);
@@ -83,6 +95,11 @@ fn internal_cpc_remains_unresolved_until_pending_spawn_activates_once() {
         ResolvedPidRouteState::PendingSpawn { home: 0 }
     ));
 
+    assert_eq!(
+        scheduler.test_with_resident(&target, |process| process.pending_signal_len()),
+        Some(0),
+        "pending child admission itself publishes no signal"
+    );
     let wait = scheduler
         .test_with_resident_ops(|residents| {
             residents.request_internal_system_code_check(&requester, &target, module.clone())
@@ -103,7 +120,9 @@ fn internal_cpc_remains_unresolved_until_pending_spawn_activates_once() {
             )
         })
         .expect("the PendingSpawn target remains seated");
-    assert_eq!(pending, (ProcessStatus::Created, 0, false, false, 0, 0));
+    assert_eq!(pending, (ProcessStatus::Created, 1, false, false, 0, 0));
+    // The accepted rootless InternalSystemTask is counted by pending_signal_len
+    // before the owner folds it into the selected code-check task queue.
 
     drive_until(
         &mut scheduler,
@@ -159,9 +178,11 @@ fn internal_cpc_remains_unresolved_until_pending_spawn_activates_once() {
 fn exit_before_activation_settles_internal_cpc_false_and_cleans_all_holders() {
     let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
     let module = load_fixture(&mut scheduler);
-    // The canonical scheduler set installs the stable routing directory even
-    // for the single-home case; pending children keep home zero throughout.
-    let mut schedulers = SchedulerSet::build(scheduler, 1).into_schedulers();
+    // Sibling wiring installs the stable routing directory. The deterministic
+    // resolver keeps this oracle's requester and pending child on home zero;
+    // the retained sibling owns no process or signal in these local cases.
+    let mut schedulers =
+        SchedulerSet::build_with_home_of(scheduler, 2, Arc::new(|_| 0)).into_schedulers();
     let mut scheduler = schedulers.remove(0);
     let requester = scheduler.test_admit_resident(SpawnOpts::default());
     let target = pending_park(&mut scheduler, &module);
@@ -176,6 +197,11 @@ fn exit_before_activation_settles_internal_cpc_false_and_cleans_all_holders() {
             link_exit: false,
             priority: false,
         });
+    assert_eq!(
+        scheduler.test_with_resident(&target, |process| process.pending_signal_len()),
+        Some(0),
+        "pending child admission itself publishes no signal"
+    );
     let wait = scheduler
         .test_with_resident_ops(|residents| {
             residents.request_internal_system_code_check(&requester, &target, module.clone())
@@ -201,7 +227,8 @@ fn exit_before_activation_settles_internal_cpc_false_and_cleans_all_holders() {
                 )
             })
             .expect("the owner has not consumed either ingress source"),
-        (0, false, 0)
+        (1, false, 0),
+        "only CPC has reached accepted arrival; the queued exit has not been drained"
     );
 
     drive_until(
