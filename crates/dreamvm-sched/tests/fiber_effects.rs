@@ -922,13 +922,17 @@ fn fiber_registered_send_routes_to_the_observed_pid_and_traces_the_name() {
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the registered send resumes its fiber");
     assert!(matches!(reason, SchedulerExitReason::Normal));
-    let message =
-        take_message(&mut sched, &collector).expect("the registered collector receives the send");
+    let message = (0..200_000)
+        .find_map(|_| {
+            let _ = sched.run_one();
+            take_message(&mut sched, &collector)
+        })
+        .expect("the registered collector receives the send");
     assert_eq!(
         dreamvm_etf::owned_to_etf(message).unwrap(),
         erly_etf::Term::SmallInteger(43)
     );
-    let trace_events = take_events(&mut sched, &tracer);
+    let mut trace_events = take_events(&mut sched, &tracer);
     let expected = erly_etf::Term::Tuple(vec![
         erly_etf::Term::Atom(erly_symbols::Atom::known("trace")),
         erly_etf::Term::Pid(fiber_pid.to_erly()),
@@ -936,6 +940,13 @@ fn fiber_registered_send_routes_to_the_observed_pid_and_traces_the_name() {
         erly_etf::Term::SmallInteger(43),
         erly_etf::Term::Atom(name),
     ]);
+    for _ in 0..200_000 {
+        if trace_events.contains(&expected) {
+            break;
+        }
+        let _ = sched.run_one();
+        trace_events.extend(take_events(&mut sched, &tracer));
+    }
     assert!(
         trace_events.contains(&expected),
         "the registered destination stays in the trace: {trace_events:?}"
@@ -1785,7 +1796,8 @@ fn fiber_remote_send_uses_the_distribution_queue() {
 
 #[test]
 fn fiber_remote_registered_send_uses_the_distribution_queue() {
-    let (mut sched, sibling_mod) = build_fiber_sched();
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("remote-registered-send@host"));
+    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let service = erly_symbols::Atom::known("worker");
     let remote_node = erly_symbols::NodeName::parse("peer@host").unwrap();
@@ -1801,13 +1813,32 @@ fn fiber_remote_registered_send_uses_the_distribution_queue() {
         .expect("stack alloc"),
     );
 
-    let pending = loop {
-        let _ = sched.run_one();
-        let pending = sched.dist_outbox().take_sends();
-        if !pending.is_empty() {
-            break pending;
-        }
-    };
+    let pending = (0..20_000)
+        .find_map(|_| {
+            match sched.run_one() {
+                RunResult::Exited(pid, reason, value) if pid == fiber_pid => panic!(
+                    "registered sender exits before queue publication: reason={reason:?}, value={:?}",
+                    dreamvm_etf::owned_to_etf(value)
+                ),
+                RunResult::Exception(pid, dreamvm_interp::InterpError::OwnedUncaughtException(error))
+                    if pid == fiber_pid =>
+                {
+                    let (class, flags, reason, stacktrace) = error.into_parts();
+                    panic!(
+                        "registered sender raises before queue publication: class={class:?}, flags={flags:?}, reason={:?}, stacktrace={:?}",
+                        dreamvm_etf::owned_to_etf(reason),
+                        dreamvm_etf::owned_to_etf(stacktrace)
+                    );
+                }
+                RunResult::Exception(pid, error) if pid == fiber_pid => {
+                    panic!("registered sender fails before queue publication: {error:?}");
+                }
+                _ => {}
+            }
+            let pending = sched.dist_outbox().take_sends();
+            (!pending.is_empty()).then_some(pending)
+        })
+        .expect("the registered send publishes within the existing queue drive bound");
     assert_eq!(
         pending.len(),
         1,
