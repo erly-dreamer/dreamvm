@@ -6552,8 +6552,8 @@ fn cleanup_prepared_selected_owner_exit_metadata(
         let server = match target {
             OutgoingMonitorTarget::Pid(target) => FiberCallTarget::Pid(target.clone()),
             OutgoingMonitorTarget::Name { name, node, .. } => FiberCallTarget::RemoteName {
-                name: *name,
-                node: *node,
+                name: name.clone(),
+                node: node.clone(),
             },
         };
         if let Some(send) = owner
