@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 pub(crate) struct SelectedTracerCallbacks {
     generation: CallableGenerationLease,
     pub(crate) resources: LoadedResourceCallCapability,
+    pub(crate) status: SelectedRustlerCall,
     pub(crate) enabled: SelectedRustlerCall,
     pub(crate) trace: SelectedRustlerCall,
 }
@@ -264,6 +265,7 @@ impl SelectedTracerCallbacks {
         let Self {
             generation,
             resources,
+            status: _,
             enabled: _,
             trace: _,
         } = self;
@@ -356,7 +358,8 @@ pub(crate) fn qualify_selected_tracer_callback_family(
         }
         Ok(callback)
     };
-    let mut enabled = select("enabled", 3)?;
+    let status = select("enabled", 3)?;
+    let mut enabled = status;
     let mut trace = select("trace", 5)?;
     if let Some((enabled_name, trace_name)) = family {
         // A missing optional declaration falls back independently. A declared
@@ -383,6 +386,7 @@ pub(crate) fn qualify_selected_tracer_callback_family(
     Ok(SelectedTracerCallbacks {
         generation,
         resources: LoadedResourceCallCapability::new(interception.module, resources, vm.clone()),
+        status,
         enabled,
         trace,
     })
@@ -401,6 +405,23 @@ pub(crate) fn invoke_selected_tracer_callback(
         SelectedTracerCallbackOperation::Enabled => callbacks.enabled,
         SelectedTracerCallbackOperation::Trace => callbacks.trace,
     };
+    invoke_selected_tracer_call(callbacks, callback, environment, arguments)
+}
+
+pub(crate) fn invoke_selected_tracer_status(
+    callbacks: &SelectedTracerCallbacks,
+    environment: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
+    arguments: &[std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>; 3],
+) -> std::thread::Result<dreamvm_bif_traits::NifCallOutcome> {
+    invoke_selected_tracer_call(callbacks, callbacks.status, environment, arguments)
+}
+
+fn invoke_selected_tracer_call(
+    callbacks: &SelectedTracerCallbacks,
+    callback: SelectedRustlerCall,
+    environment: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
+    arguments: &[std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>],
+) -> std::thread::Result<dreamvm_bif_traits::NifCallOutcome> {
     let mut environment = dreamvm_bif_traits::ProcessIndependentNifEnv::new(environment);
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         dreamvm_resources::with_loaded_resource_call(Some(callbacks.resources.clone()), || {

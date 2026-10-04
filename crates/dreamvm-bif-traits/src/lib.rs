@@ -291,6 +291,6 @@ pub trait SchedulingPolicy: Send + Sync + 'static {
 mod trace_admission;
 #[doc(hidden)]
 pub use trace_admission::{
-    SelectedTraceAdmissionCohort, SelectedTraceAdmissionFailure, SelectedTracePublicationResult,
-    SelectedTracerCallbackOperation, SelectedTracerCallbackResult,
+    SelectedMetaTraceCallbackOwner, SelectedTraceAdmissionCohort, SelectedTraceAdmissionFailure,
+    SelectedTracePublicationResult, SelectedTracerCallbackOperation, SelectedTracerCallbackResult,
 };

@@ -11,7 +11,7 @@ use erly_symbols::Atom;
 
 use crate::selected_tracer_callback::{
     SelectedTracerCallbacks, SelectedTracerQualificationFailure, invoke_selected_tracer_callback,
-    qualify_selected_tracer_callback_family,
+    invoke_selected_tracer_status, qualify_selected_tracer_callback_family,
 };
 use crate::selected_tracer_event_document::{
     SelectedTracerEventDocumentProgress, SelectedTracerEventDocumentSession,
@@ -60,7 +60,16 @@ enum Phase {
     Preparing,
     Prepared,
     Enabled,
+    MetaStatusObserved,
+    MetaProbeAccepted,
     Complete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectedMetaTraceProbeDecision {
+    Accepted,
+    Discard,
+    Remove,
 }
 
 /// One event owns its sources and one freshly selected callback generation.
@@ -69,6 +78,9 @@ pub(crate) struct SelectedTracerEvent {
     module: Atom,
     documents: SelectedTracerEventDocumentSession,
     callbacks: Option<SelectedTracerCallbacks>,
+    status_result: Option<NifCallOutcome>,
+    meta_probe: bool,
+    meta_decision: Option<SelectedMetaTraceProbeDecision>,
     enabled_result: Option<NifCallOutcome>,
     trace_result: Option<NifCallOutcome>,
     phase: Phase,
@@ -86,10 +98,22 @@ impl SelectedTracerEvent {
             module,
             documents: SelectedTracerEventDocumentSession::new(state, parts, flags, scheduler_id),
             callbacks: None,
+            status_result: None,
+            meta_probe: false,
+            meta_decision: None,
             enabled_result: None,
             trace_result: None,
             phase: Phase::Preparing,
         }
+    }
+
+    pub(crate) fn into_meta_probe(mut self) -> Self {
+        self.meta_probe = true;
+        self
+    }
+
+    pub(crate) fn meta_probe_decision(&self) -> Option<SelectedMetaTraceProbeDecision> {
+        self.meta_decision
     }
 
     /// Admit argument documents without invoking callbacks or publishing effects.
@@ -132,7 +156,7 @@ impl SelectedTracerEvent {
             Ok(Progress::Complete { work }) => work,
             Err(failure) => return Ok(Err(failure)),
         };
-        if matches!(self.phase, Phase::Complete) {
+        if matches!(self.phase, Phase::Complete | Phase::MetaProbeAccepted) {
             return Ok(Ok(Progress::Complete { work }));
         }
         if self.callbacks.is_none() {
@@ -167,6 +191,9 @@ impl SelectedTracerEvent {
                 ) => {
                     // OTP discards an ordinary event when lookup finds no tracer NIF.
                     self.phase = Phase::Complete;
+                    if self.meta_probe {
+                        self.meta_decision = Some(SelectedMetaTraceProbeDecision::Remove);
+                    }
                     return Ok(Ok(Progress::Complete { work }));
                 }
             };
@@ -179,7 +206,42 @@ impl SelectedTracerEvent {
             .documents
             .arguments()
             .expect("prepared events retain every callback argument");
-        if matches!(self.phase, Phase::Prepared) {
+        if self.meta_probe && matches!(self.phase, Phase::Prepared) {
+            let status = [
+                Arc::new(dreamvm_bif_traits::NifCallTermDocument::Atom(Atom::known(
+                    "trace_status",
+                ))),
+                Arc::clone(&enabled[1]),
+                Arc::clone(&enabled[2]),
+            ];
+            self.phase = Phase::Complete;
+            let outcome = invoke_selected_tracer_status(callbacks, environment, &status)?;
+            let decision = match &outcome {
+                NifCallOutcome::Return(value)
+                    if value.atom().is_some_and(|atom| atom.as_str() == "trace") =>
+                {
+                    None
+                }
+                NifCallOutcome::Return(value)
+                    if value.atom().is_some_and(|atom| atom.as_str() == "discard") =>
+                {
+                    Some(SelectedMetaTraceProbeDecision::Discard)
+                }
+                _ => Some(SelectedMetaTraceProbeDecision::Remove),
+            };
+            self.status_result = Some(outcome);
+            if let Some(decision) = decision {
+                self.meta_decision = Some(decision);
+                return Ok(Ok(Progress::Complete {
+                    work: work.saturating_add(1),
+                }));
+            }
+            self.phase = Phase::MetaStatusObserved;
+            return Ok(Ok(Progress::Pending {
+                work: work.saturating_add(1),
+            }));
+        }
+        if matches!(self.phase, Phase::Prepared | Phase::MetaStatusObserved) {
             // An owned invocation incident is terminal, so it cannot replay.
             self.phase = Phase::Complete;
             let outcome = invoke_selected_tracer_callback(
@@ -192,6 +254,16 @@ impl SelectedTracerEvent {
                 if value.atom().is_some_and(|atom| atom.as_str() == "trace"));
             self.enabled_result = Some(outcome);
             if !deliver {
+                if self.meta_probe {
+                    self.meta_decision = Some(SelectedMetaTraceProbeDecision::Discard);
+                }
+                return Ok(Ok(Progress::Complete {
+                    work: work.saturating_add(1),
+                }));
+            }
+            if self.meta_probe {
+                self.meta_decision = Some(SelectedMetaTraceProbeDecision::Accepted);
+                self.phase = Phase::MetaProbeAccepted;
                 return Ok(Ok(Progress::Complete {
                     work: work.saturating_add(1),
                 }));
@@ -219,6 +291,9 @@ impl SelectedTracerEvent {
             module,
             documents,
             callbacks,
+            status_result,
+            meta_probe: _,
+            meta_decision: _,
             enabled_result,
             trace_result,
             phase: _,
@@ -227,6 +302,7 @@ impl SelectedTracerEvent {
         for result in [
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(trace_result))),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(enabled_result))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(status_result))),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(documents))),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(module))),
             callbacks.map_or(Ok(()), SelectedTracerCallbacks::retire),
@@ -240,5 +316,35 @@ impl SelectedTracerEvent {
             }
         }
         first.map_or(Ok(()), Err)
+    }
+}
+
+impl dreamvm_bif_traits::SelectedMetaTraceCallbackOwner for SelectedTracerEvent {
+    fn emit_trace(
+        &mut self,
+        environment: &mut dyn NifResourceCallbackEnv,
+        arguments: &[Arc<dreamvm_bif_traits::NifCallTermDocument>; 5],
+    ) -> dreamvm_bif_traits::SelectedTracerCallbackResult {
+        if !matches!(self.phase, Phase::MetaProbeAccepted) {
+            return Ok(Err(
+                dreamvm_bif_traits::SelectedTraceAdmissionFailure::InvalidArguments,
+            ));
+        }
+        // The accepted probes retain this one exact callback/resource cohort.
+        // Mark the effect terminal before entering foreign code.
+        self.phase = Phase::Complete;
+        invoke_selected_tracer_callback(
+            self.callbacks
+                .as_ref()
+                .expect("accepted meta probe pins its cohort"),
+            SelectedTracerCallbackOperation::Trace,
+            environment,
+            arguments,
+        )
+        .map(Ok)
+    }
+
+    fn retire(self: Box<Self>) -> std::thread::Result<()> {
+        SelectedTracerEvent::retire(*self)
     }
 }

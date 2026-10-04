@@ -114,3 +114,28 @@ pub trait SelectedTraceAdmissionCohort: Send + Sync {
         publication: &mut dyn FnMut(),
     ) -> SelectedTracePublicationResult;
 }
+
+/// Move-only callback ownership between a meta call's probes and match program.
+///
+/// The concrete owner is the existing event, including its exact loaded
+/// generation, resource capability, State and completed probe outcomes. It owns
+/// no resident words. Moving it through the interpreter does not requalify or
+/// clone a callback cohort. It must retire outside code and resident guards.
+#[doc(hidden)]
+pub trait SelectedMetaTraceCallbackOwner: Send {
+    /// Emit once after the accepted probes and match evaluation.
+    ///
+    /// # Errors
+    /// Returns a typed refusal before invocation or an owned callback incident.
+    fn emit_trace(
+        &mut self,
+        environment: &mut dyn NifResourceCallbackEnv,
+        arguments: &[Arc<NifCallTermDocument>; 5],
+    ) -> SelectedTracerCallbackResult;
+
+    /// Retire the sole event owner after every runtime guard has ended.
+    ///
+    /// # Errors
+    /// Returns the first cleanup incident after attempting all owned cleanup.
+    fn retire(self: Box<Self>) -> std::thread::Result<()>;
+}

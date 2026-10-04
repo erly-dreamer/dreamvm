@@ -172,3 +172,11 @@ publication capability invokes one prepared transaction after exact VM and
 code qualification. Neither an extracted code owner nor reusable scalar
 approval crosses this boundary. Cleanup incidents retain their owned payload
 for contained caller retirement.
+
+Meta-call callback transport moves the existing event owner through a typed
+`SelectedMetaTraceCallbackOwner` interface between pre-match probes and trace
+emission. Its implementation retains one loaded generation and resource
+capability, completed probe outcomes and detached State. It carries no resident
+words and does not acquire a tracer transaction permission. The interpreter
+may retain this move-only owner through semantic retries; final retirement
+belongs to the scheduler's postlease cleanup boundary.
