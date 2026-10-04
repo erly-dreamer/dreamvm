@@ -626,14 +626,14 @@ impl Scheduler {
             self.finish_autoload_flight(&module, flight, completion);
             return;
         }
-        drop(staged);
+        let token = staged.token;
         drop(permission);
         let installed = self
             .env
             .autoload
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .install_coordinator(&module, flight);
+            .install_coordinator(&module, flight, token);
         assert!(
             installed,
             "autoload on-load staging retains its exact flight"

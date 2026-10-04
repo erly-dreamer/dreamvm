@@ -83,6 +83,7 @@ struct Flight {
     waiters: HashMap<LocalPidKey, DreamPid>,
     intent_waiters: HashMap<ModuleLoadIntentId, DreamPid>,
     phase: FlightPhase,
+    candidate: Option<Arc<dreamvm_code_server::StagedModuleToken>>,
 }
 
 pub(crate) struct AutoloadWakeBatch {
@@ -158,6 +159,7 @@ impl AutoloadCoordinator {
                 waiters: HashMap::from([(caller_key, caller.clone())]),
                 intent_waiters: HashMap::new(),
                 phase: FlightPhase::Loading,
+                candidate: None,
             },
         );
         self.waiter_flights.insert(caller_key, module.clone());
@@ -200,6 +202,7 @@ impl AutoloadCoordinator {
                 waiters: HashMap::new(),
                 intent_waiters: HashMap::from([(intent, owner_wake.clone())]),
                 phase: FlightPhase::Loading,
+                candidate: None,
             },
         );
         self.intent_flights.insert(intent, module.clone());
@@ -207,13 +210,19 @@ impl AutoloadCoordinator {
     }
 
     /// Mark an exact flight as owned by its typed ordinary-process coordinator.
-    pub(crate) fn install_coordinator(&mut self, module: &AtomIndex, flight_id: FlightId) -> bool {
+    pub(crate) fn install_coordinator(
+        &mut self,
+        module: &AtomIndex,
+        flight_id: FlightId,
+        token: dreamvm_code_server::StagedModuleToken,
+    ) -> bool {
         let Some(flight) = self.flights.get_mut(module) else {
             return false;
         };
         if flight.id != flight_id || !matches!(flight.phase, FlightPhase::Loading) {
             return false;
         }
+        flight.candidate = Some(Arc::new(token));
         flight.phase = FlightPhase::CoordinatorAdmission;
         true
     }
@@ -293,6 +302,17 @@ impl AutoloadCoordinator {
             prepared.push((module, flight.id, candidate));
         }
         prepared
+    }
+
+    pub(crate) fn coordinator_candidate(
+        &self,
+        module: &AtomIndex,
+        flight_id: FlightId,
+    ) -> Option<Arc<dreamvm_code_server::StagedModuleToken>> {
+        let flight = self.flights.get(module)?;
+        (flight.id == flight_id)
+            .then(|| flight.candidate.clone())
+            .flatten()
     }
 
     /// Qualify the exact completed hook before any code publication side effect.
