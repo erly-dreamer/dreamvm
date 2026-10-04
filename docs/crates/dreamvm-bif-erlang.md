@@ -2744,7 +2744,9 @@ module loading and normalizes inherited error information. The internal
 producer shares the session trace parser and rooted continuation, using the
 permanent default session and the original flag-list argument. Explicit
 `erl_tracer` state is detached as its exact immutable owned graph before the
-target-owner request is submitted. Unregistered module options select the
+target-owner request is submitted. Trace-info projects that builtin State
+through its retained root directly, matching OTP's builtin tracer readback;
+custom module readback keeps its tuple form. Unregistered module options select the
 ordinary option error before How and target validation. Custom tracer NIF
 registration and callbacks still require their own selected capability join;
 this builtin admission does not establish that authority.

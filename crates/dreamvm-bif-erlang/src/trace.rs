@@ -2775,6 +2775,15 @@ fn selected_trace_info_tracer<'build>(
         Some(ResidentTraceInfoTracer::Process(pid)) => builder.pid(pid.clone()),
         Some(ResidentTraceInfoTracer::Port(port)) => builder.port(port.clone()),
         Some(ResidentTraceInfoTracer::Module { module, .. }) => {
+            // OTP's erts_tracer_to_term exposes builtin State directly while
+            // custom tracer modules retain the {Module, State} public form.
+            if module.as_str() == "erl_tracer" {
+                return builder.existing(
+                    roots
+                        .get(source_index)
+                        .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                );
+            }
             let module = builder.atom(module.clone())?;
             let state = builder.existing(
                 roots
