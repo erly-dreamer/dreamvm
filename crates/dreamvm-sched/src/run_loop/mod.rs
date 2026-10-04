@@ -4513,6 +4513,13 @@ impl Scheduler {
             let mut signal_queue_len = 0usize;
             let mut sigq_over_cap = false;
             let mut running_slot = RunningSlotContext::default();
+            // A stale ordinary nomination cannot consume a canonical hold or
+            // enter the retained task. Service still owns queued controls.
+            if active_kernel.process().has_suspend_hold() {
+                active_kernel.process_mut().status = ProcessStatus::Suspended;
+                selected_signal_service.replace(Some(erl_pid.clone()));
+                finish_slot!(RunResult::Waiting(erl_pid));
+            }
             {
                 let proc = active_kernel.process_mut();
                 proc.status = ProcessStatus::Running;
