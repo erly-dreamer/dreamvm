@@ -46944,11 +46944,9 @@ impl ProcessKernel {
             if let Some(batch) = self.pending_selected_receive_traces.remove(target)
                 && let Err(incident) = batch.retire()
             {
-                crate::host_attachment::retire_panic_contained(incident);
-                return SelectedReceiveTraceService::Fatal(contain_failed_resident_staged_front(
-                    Vec::new(),
-                    None,
-                ));
+                let mut fatal = contain_failed_resident_staged_front(Vec::new(), None);
+                fatal.preclose_panic = Some(incident);
+                return SelectedReceiveTraceService::Fatal(fatal);
             }
             return SelectedReceiveTraceService::Completed;
         }
@@ -46979,15 +46977,13 @@ impl ProcessKernel {
             }
             if let Some(error) = encode_failure {
                 tracing::error!(?error, "selected receive IP trace encoding rejected");
-                if let Some(batch) = self.pending_selected_receive_traces.remove(target)
-                    && let Err(incident) = batch.retire()
-                {
-                    crate::host_attachment::retire_panic_contained(incident);
-                }
-                return SelectedReceiveTraceService::Fatal(contain_failed_resident_staged_front(
-                    Vec::new(),
-                    None,
-                ));
+                let first = self
+                    .pending_selected_receive_traces
+                    .remove(target)
+                    .and_then(|batch| batch.retire().err());
+                let mut fatal = contain_failed_resident_staged_front(Vec::new(), None);
+                fatal.preclose_panic = first;
+                return SelectedReceiveTraceService::Fatal(fatal);
             }
         }
 
@@ -47029,15 +47025,13 @@ impl ProcessKernel {
                         SelectedReceiveTraceService::Pending
                     } else {
                         tracing::error!(?error, "selected receive IP trace admission rejected");
-                        if let Some(batch) = self.pending_selected_receive_traces.remove(target)
-                            && let Err(incident) = batch.retire()
-                        {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
-                        SelectedReceiveTraceService::Fatal(contain_failed_resident_staged_front(
-                            Vec::new(),
-                            None,
-                        ))
+                        let first = self
+                            .pending_selected_receive_traces
+                            .remove(target)
+                            .and_then(|batch| batch.retire().err());
+                        let mut fatal = contain_failed_resident_staged_front(Vec::new(), None);
+                        fatal.preclose_panic = first;
+                        SelectedReceiveTraceService::Fatal(fatal)
                     };
                 }
             }
@@ -47066,15 +47060,13 @@ impl ProcessKernel {
         }
         if let Some(failure) = custom_failure {
             tracing::error!(?failure, "selected receive callback arguments rejected");
-            if let Some(batch) = self.pending_selected_receive_traces.remove(target)
-                && let Err(incident) = batch.retire()
-            {
-                crate::host_attachment::retire_panic_contained(incident);
-            }
-            return SelectedReceiveTraceService::Fatal(contain_failed_resident_staged_front(
-                Vec::new(),
-                None,
-            ));
+            let first = self
+                .pending_selected_receive_traces
+                .remove(target)
+                .and_then(|batch| batch.retire().err());
+            let mut fatal = contain_failed_resident_staged_front(Vec::new(), None);
+            fatal.preclose_panic = first;
+            return SelectedReceiveTraceService::Fatal(fatal);
         }
         let mut batch = self
             .pending_selected_receive_traces
@@ -47115,15 +47107,11 @@ impl ProcessKernel {
                         return SelectedReceiveTraceService::Pending;
                     }
                     outcome => {
-                        if let Err(incident) = outcome {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
-                        if let Err(incident) = batch.retire() {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
-                        return SelectedReceiveTraceService::Fatal(
-                            contain_failed_resident_staged_front(Vec::new(), None),
-                        );
+                        let mut first = outcome.err();
+                        retain_first_panic(batch.retire(), &mut first);
+                        let mut fatal = contain_failed_resident_staged_front(Vec::new(), None);
+                        fatal.preclose_panic = first;
+                        return SelectedReceiveTraceService::Fatal(fatal);
                     }
                 }
             }
@@ -47157,32 +47145,35 @@ impl ProcessKernel {
                 }
             };
             if let Err(incident) = result {
-                crate::host_attachment::retire_panic_contained(incident);
-                if let Err(incident) = batch.retire() {
-                    crate::host_attachment::retire_panic_contained(incident);
-                }
-                return SelectedReceiveTraceService::Fatal(contain_failed_resident_staged_front(
-                    Vec::new(),
-                    None,
-                ));
+                let mut first = Some(incident);
+                retain_first_panic(batch.retire(), &mut first);
+                let mut fatal = contain_failed_resident_staged_front(Vec::new(), None);
+                fatal.preclose_panic = first;
+                return SelectedReceiveTraceService::Fatal(fatal);
             }
         }
         let cleared = self.residents.with_resident_mut(target, |process| {
             process.take_selected_receive_trace_holder()
         });
         match cleared {
-            Ok(Some(Some(holder))) if holder.bookmark == batch.bookmark => drop(holder),
+            Ok(Some(Some(holder))) if holder.bookmark == batch.bookmark => {
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(holder)))
+                {
+                    let mut first = Some(incident);
+                    retain_first_panic(batch.retire(), &mut first);
+                    let mut fatal = contain_failed_resident_staged_front(Vec::new(), None);
+                    fatal.preclose_panic = first;
+                    return SelectedReceiveTraceService::Fatal(fatal);
+                }
+            }
             Ok(Some(Some(holder))) => {
                 self.with_resident_mut(target, |process| {
                     process.restore_selected_receive_trace_holder(holder)
                 });
-                if let Err(incident) = batch.retire() {
-                    crate::host_attachment::retire_panic_contained(incident);
-                }
-                return SelectedReceiveTraceService::Fatal(contain_failed_resident_staged_front(
-                    Vec::new(),
-                    None,
-                ));
+                let mut fatal = contain_failed_resident_staged_front(Vec::new(), None);
+                fatal.preclose_panic = batch.retire().err();
+                return SelectedReceiveTraceService::Fatal(fatal);
             }
             Ok(Some(None)) | Ok(None) => {
                 if let Err(incident) = batch.retire() {
@@ -47203,11 +47194,9 @@ impl ProcessKernel {
             }
         }
         if let Err(incident) = batch.retire() {
-            crate::host_attachment::retire_panic_contained(incident);
-            return SelectedReceiveTraceService::Fatal(contain_failed_resident_staged_front(
-                Vec::new(),
-                None,
-            ));
+            let mut fatal = contain_failed_resident_staged_front(Vec::new(), None);
+            fatal.preclose_panic = Some(incident);
+            return SelectedReceiveTraceService::Fatal(fatal);
         }
         SelectedReceiveTraceService::Completed
     }
