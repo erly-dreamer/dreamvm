@@ -61107,7 +61107,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         let starts_clear = with_selected_resident_term(terms, second, |value| {
                             Ok(value
                                 .as_atom()
-                                .is_ok_and(|atom| atom.as_str() == "undefined"))
+                                .map_err(|_| ())?
+                                .is_some_and(|atom| atom.as_str() == "undefined"))
                         });
                         match starts_clear {
                             Ok(false) => {
