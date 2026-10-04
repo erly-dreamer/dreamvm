@@ -715,6 +715,9 @@ fn run_crash_scenario(
                     break;
                 }
                 dreamvm_sched::RunResult::Drained => {
+                    if sched.park_for_pending_trap(1) {
+                        continue;
+                    }
                     settled = Some(false);
                     break;
                 }
