@@ -188,3 +188,92 @@ pub fn rollback_fixture_module(
         .unwrap_or_else(|_| panic!("fixture rollback permission cleanup must not panic"));
     result.expect("exact mutation permission admits rollback")
 }
+
+pub fn prepare_fixture_purge(
+    server: &mut dreamvm_code_server::CodeServer,
+    name: &Atom,
+) -> dreamvm_code_server::PrepareCallablePurge {
+    let permission =
+        match server.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation) {
+            dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
+            dreamvm_code_server::CodePermissionAdmission::Busy(_) => {
+                panic!("isolated fixture purge is uncontended")
+            }
+            dreamvm_code_server::CodePermissionAdmission::Closed => {
+                panic!("fixture code server remains open")
+            }
+        };
+    let result = server
+        .prepare_old_callable_purge(&permission, name)
+        .expect("exact fixture permission admits purge preparation");
+    permission
+        .release()
+        .unwrap_or_else(|_| panic!("fixture purge permission cleanup must not panic"));
+    result
+}
+
+pub fn prepare_fixture_failed_purge(
+    server: &mut dreamvm_code_server::CodeServer,
+    name: &Atom,
+) -> Result<
+    dreamvm_code_server::CallablePurgeToken,
+    dreamvm_code_server::PrepareFailedOnLoadPurgeError,
+> {
+    let permission =
+        match server.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation) {
+            dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
+            dreamvm_code_server::CodePermissionAdmission::Busy(_) => {
+                panic!("isolated fixture purge is uncontended")
+            }
+            dreamvm_code_server::CodePermissionAdmission::Closed => {
+                panic!("fixture code server remains open")
+            }
+        };
+    let result = server.prepare_failed_on_load_purge(&permission, name);
+    permission
+        .release()
+        .unwrap_or_else(|_| panic!("fixture purge permission cleanup must not panic"));
+    result
+}
+
+pub fn abort_fixture_purge(
+    server: &mut dreamvm_code_server::CodeServer,
+    token: dreamvm_code_server::CallablePurgeToken,
+) -> Result<(), dreamvm_code_server::CallablePurgeTokenError> {
+    let permission =
+        match server.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation) {
+            dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
+            dreamvm_code_server::CodePermissionAdmission::Busy(_) => {
+                panic!("isolated fixture purge is uncontended")
+            }
+            dreamvm_code_server::CodePermissionAdmission::Closed => {
+                panic!("fixture code server remains open")
+            }
+        };
+    let result = server.abort_old_callable_purge(&permission, &mut Some(token));
+    permission
+        .release()
+        .unwrap_or_else(|_| panic!("fixture purge permission cleanup must not panic"));
+    result
+}
+
+pub fn complete_fixture_purge(
+    server: &mut dreamvm_code_server::CodeServer,
+    token: dreamvm_code_server::CallablePurgeToken,
+) -> Result<(), dreamvm_code_server::CallablePurgeTokenError> {
+    let permission =
+        match server.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation) {
+            dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
+            dreamvm_code_server::CodePermissionAdmission::Busy(_) => {
+                panic!("isolated fixture purge is uncontended")
+            }
+            dreamvm_code_server::CodePermissionAdmission::Closed => {
+                panic!("fixture code server remains open")
+            }
+        };
+    let result = server.complete_old_callable_purge(&permission, &mut Some(token));
+    permission
+        .release()
+        .unwrap_or_else(|_| panic!("fixture purge permission cleanup must not panic"));
+    result
+}

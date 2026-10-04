@@ -40,12 +40,11 @@ use erly_symbols::Atom;
 mod support;
 
 fn complete_old(server: &mut CodeServer, module: &Atom) {
-    let PrepareCallablePurge::Prepared(token) = server.prepare_old_callable_purge(module) else {
+    let PrepareCallablePurge::Prepared(token) = support::prepare_fixture_purge(server, module)
+    else {
         panic!("the test module must have one old generation to purge");
     };
-    server
-        .complete_old_callable_purge(token)
-        .expect("the exact prepared purge completes");
+    support::complete_fixture_purge(server, token).expect("the exact prepared purge completes");
 }
 
 /// Parse + lower a committed real-`.beam` fixture into an executable and its
@@ -128,7 +127,7 @@ fn purge_module_complete_on_clean_module_reports_no_old_generation() {
     support::publish_module(&mut cs, dm1, repr1);
 
     assert!(matches!(
-        cs.prepare_old_callable_purge(&module),
+        support::prepare_fixture_purge(&mut cs, &module),
         PrepareCallablePurge::NoOldGeneration,
     ));
     assert!(cs.is_loaded(&module), "the current generation survives");
@@ -153,11 +152,11 @@ fn purge_module_abort_leaves_old_generation_in_place() {
         "upgrade created an old generation"
     );
 
-    let PrepareCallablePurge::Prepared(token) = cs.prepare_old_callable_purge(&module) else {
+    let PrepareCallablePurge::Prepared(token) = support::prepare_fixture_purge(&mut cs, &module)
+    else {
         panic!("the old generation must enter the prepared state");
     };
-    cs.abort_old_callable_purge(token)
-        .expect("the exact prepared purge aborts");
+    support::abort_fixture_purge(&mut cs, token).expect("the exact prepared purge aborts");
 
     assert!(
         cs.has_old_code(&module),
@@ -173,7 +172,7 @@ fn prepare_on_load_distinguishes_absent_from_registered_without_candidate() {
 
     assert!(
         matches!(
-            server.prepare_failed_on_load_purge(&absent_name),
+            support::prepare_fixture_failed_purge(&mut server, &absent_name),
             Err(PrepareFailedOnLoadPurgeError::NoModule { module })
                 if module == absent_name
         ),
@@ -184,7 +183,7 @@ fn prepare_on_load_distinguishes_absent_from_registered_without_candidate() {
     let name = current_info.name.clone();
     support::publish_module(&mut server, current, current_info);
     assert!(matches!(
-        server.prepare_failed_on_load_purge(&name),
+        support::prepare_fixture_failed_purge(&mut server, &name),
         Err(PrepareFailedOnLoadPurgeError::NoCandidate { module })
             if module == name
     ));
@@ -210,7 +209,7 @@ fn prepare_on_load_distinguishes_absent_from_registered_without_candidate() {
     );
     assert!(server.has_old_code(&name));
     assert!(matches!(
-        server.prepare_failed_on_load_purge(&name),
+        support::prepare_fixture_failed_purge(&mut server, &name),
         Err(PrepareFailedOnLoadPurgeError::NoCandidate { module })
             if module == name
     ));
@@ -218,7 +217,7 @@ fn prepare_on_load_distinguishes_absent_from_registered_without_candidate() {
     assert!(!server.is_registered(&name));
     assert!(
         matches!(
-            server.prepare_failed_on_load_purge(&name),
+            support::prepare_fixture_failed_purge(&mut server, &name),
             Err(PrepareFailedOnLoadPurgeError::NoModule { module })
                 if module == name
         ),
@@ -230,8 +229,56 @@ fn prepare_on_load_distinguishes_absent_from_registered_without_candidate() {
         .register_preloaded(preloaded_name.clone())
         .expect("the test name becomes a preloaded registration");
     assert!(matches!(
-        server.prepare_failed_on_load_purge(&preloaded_name),
+        support::prepare_fixture_failed_purge(&mut server, &preloaded_name),
         Err(PrepareFailedOnLoadPurgeError::NoCandidate { module })
             if module == preloaded_name
     ));
+}
+
+#[test]
+fn refused_completion_preserves_the_exact_purge_token() {
+    let bifs = BifTable::new();
+    let mut server = support::code_server();
+    let (first, first_info) = load_factorial(&bifs);
+    let name = first_info.name.clone();
+    support::publish_module(&mut server, first, first_info);
+    let (second, second_info) = load_factorial(&bifs);
+    support::publish_module(&mut server, second, second_info);
+    let PrepareCallablePurge::Prepared(token) = support::prepare_fixture_purge(&mut server, &name)
+    else {
+        panic!("the real old generation prepares for purge");
+    };
+    let mut token = Some(token);
+    let permission = match server
+        .try_code_permission(dreamvm_code_server::CodePermissionPurpose::TracerAdmission)
+    {
+        dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
+        _ => panic!("the isolated tracer permission is available"),
+    };
+    assert_eq!(
+        server.complete_old_callable_purge(&permission, &mut token),
+        Err(dreamvm_code_server::CallablePurgeTokenError::Permission(
+            dreamvm_code_server::CodePermissionRejection::WrongPurpose,
+        )),
+    );
+    assert!(token.is_some());
+    server
+        .validate_pending_callable_purge(token.as_ref().unwrap())
+        .unwrap();
+    assert!(server.has_old_code(&name));
+    permission
+        .release()
+        .unwrap_or_else(|_| panic!("tracer permission cleanup must not panic"));
+    let permission =
+        match server.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation) {
+            dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
+            _ => panic!("the isolated mutation permission is available"),
+        };
+    let result = server.complete_old_callable_purge(&permission, &mut token);
+    permission
+        .release()
+        .unwrap_or_else(|_| panic!("mutation permission cleanup must not panic"));
+    result.unwrap();
+    assert!(token.is_none());
+    assert!(!server.has_old_code(&name));
 }

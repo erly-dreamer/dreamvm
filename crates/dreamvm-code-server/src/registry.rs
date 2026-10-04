@@ -5902,7 +5902,7 @@ impl CodeServer {
                     }
                 };
                 entry.callable_old = Some(other);
-                return pending;
+                return Ok(pending);
             }
         };
         let generation = record.identity.generation;

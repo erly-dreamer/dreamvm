@@ -927,13 +927,13 @@ fn abandoned_pending_purge_normalizes_before_the_next_attempt() {
         LoadResult::Upgraded,
     );
     let name = atom(module);
-    let abandoned = match harness.server.prepare_old_callable_purge(&name) {
+    let abandoned = match prepare_fixture_purge(&mut harness.server, &name) {
         PrepareCallablePurge::Prepared(token) => token,
         other => panic!("old generation must enter pending purge: {other:?}"),
     };
     drop(abandoned);
 
-    let retry = match harness.server.prepare_old_callable_purge(&name) {
+    let retry = match prepare_fixture_purge(&mut harness.server, &name) {
         PrepareCallablePurge::Prepared(token) => token,
         other => panic!("abandoned pending purge must normalize to Old: {other:?}"),
     };
@@ -967,7 +967,7 @@ async fn mutation_rejections_carry_the_exact_reservation_observation() {
         .server
         .reserve_module_activation(ordinary_module, ordinary_info, None)
         .expect("ordinary purge test reserves its module");
-    let ordinary_retry = match harness.server.prepare_old_callable_purge(&ordinary_name) {
+    let ordinary_retry = match prepare_fixture_purge(&mut harness.server, &ordinary_name) {
         PrepareCallablePurge::ActivationReserved(retry) => retry,
         other => panic!("ordinary purge must return its reservation retry: {other:?}"),
     };
@@ -984,7 +984,7 @@ async fn mutation_rejections_carry_the_exact_reservation_observation() {
         .server
         .reserve_module_activation(failed_module, failed_info, None)
         .expect("failed-on-load purge test reserves its module");
-    let failed_retry = match harness.server.prepare_failed_on_load_purge(&failed_name) {
+    let failed_retry = match prepare_fixture_failed_purge(&mut harness.server, &failed_name) {
         Err(PrepareFailedOnLoadPurgeError::ActivationReserved { module, retry }) => {
             assert_eq!(module, failed_name);
             retry
@@ -1054,7 +1054,7 @@ async fn resolution_between_classification_and_carriage_wakes_every_mutation_ret
         .reserve_module_activation(ordinary_module, ordinary_info, None)
         .expect("ordinary purge probe reserves its module");
     resolve_module_activation_during_retry_probe(ModuleActivationResolution::Aborted);
-    let ordinary_retry = match harness.server.prepare_old_callable_purge(&ordinary_name) {
+    let ordinary_retry = match prepare_fixture_purge(&mut harness.server, &ordinary_name) {
         PrepareCallablePurge::ActivationReserved(retry) => retry,
         other => panic!("ordinary purge probe must carry its classified retry: {other:?}"),
     };
@@ -1075,7 +1075,7 @@ async fn resolution_between_classification_and_carriage_wakes_every_mutation_ret
         .reserve_module_activation(failed_module, failed_info, None)
         .expect("failed-on-load probe reserves its module");
     resolve_module_activation_during_retry_probe(ModuleActivationResolution::Aborted);
-    let failed_retry = match harness.server.prepare_failed_on_load_purge(&failed_name) {
+    let failed_retry = match prepare_fixture_failed_purge(&mut harness.server, &failed_name) {
         Err(PrepareFailedOnLoadPurgeError::ActivationReserved { module, retry }) => {
             assert_eq!(module, failed_name);
             retry
@@ -1256,4 +1256,38 @@ fn commit_fixture_module(
         Err(crate::GenerationCommitError::Pending(error)) => Err(error),
         Err(error) => panic!("exact fixture publication permission failed: {error}"),
     }
+}
+
+fn prepare_fixture_purge(
+    server: &mut crate::CodeServer,
+    name: &Atom,
+) -> crate::PrepareCallablePurge {
+    let permission = match server.try_code_permission(crate::CodePermissionPurpose::Mutation) {
+        crate::CodePermissionAdmission::Acquired(permission) => permission,
+        crate::CodePermissionAdmission::Busy(_) => panic!("isolated fixture purge is uncontended"),
+        crate::CodePermissionAdmission::Closed => panic!("fixture code server remains open"),
+    };
+    let result = server
+        .prepare_old_callable_purge(&permission, name)
+        .expect("exact fixture permission admits purge preparation");
+    permission
+        .release()
+        .unwrap_or_else(|_| panic!("fixture purge permission cleanup must not panic"));
+    result
+}
+
+fn prepare_fixture_failed_purge(
+    server: &mut crate::CodeServer,
+    name: &Atom,
+) -> Result<crate::CallablePurgeToken, crate::PrepareFailedOnLoadPurgeError> {
+    let permission = match server.try_code_permission(crate::CodePermissionPurpose::Mutation) {
+        crate::CodePermissionAdmission::Acquired(permission) => permission,
+        crate::CodePermissionAdmission::Busy(_) => panic!("isolated fixture purge is uncontended"),
+        crate::CodePermissionAdmission::Closed => panic!("fixture code server remains open"),
+    };
+    let result = server.prepare_failed_on_load_purge(&permission, name);
+    permission
+        .release()
+        .unwrap_or_else(|_| panic!("fixture purge permission cleanup must not panic"));
+    result
 }

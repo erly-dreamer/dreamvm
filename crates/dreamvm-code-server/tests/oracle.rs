@@ -38,9 +38,8 @@ use erly_symbols::Atom;
 mod support;
 
 fn complete_old(server: &mut CodeServer, module: &Atom) {
-    match server.prepare_old_callable_purge(module) {
-        PrepareCallablePurge::Prepared(token) => server
-            .complete_old_callable_purge(token)
+    match support::prepare_fixture_purge(server, module) {
+        PrepareCallablePurge::Prepared(token) => support::complete_fixture_purge(server, token)
             .expect("the exact prepared purge completes"),
         PrepareCallablePurge::NoOldGeneration => {}
         other => panic!("the oracle purge cannot start: {other:?}"),

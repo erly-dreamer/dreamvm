@@ -29,12 +29,11 @@ const RESOURCE_ONLY_MODULE: &str = "Elixir.DreamvmNifLifecycle.ResourceOnly";
 const CALLBACK_ONLY_MODULE: &str = "Elixir.DreamvmNifLifecycle.CallbackOnly";
 
 fn complete_old(server: &mut CodeServer, module: &Atom) {
-    let PrepareCallablePurge::Prepared(token) = server.prepare_old_callable_purge(module) else {
+    let PrepareCallablePurge::Prepared(token) = support::prepare_fixture_purge(server, module)
+    else {
         panic!("the test module must have one old generation to purge");
     };
-    server
-        .complete_old_callable_purge(token)
-        .expect("the exact prepared purge completes");
+    support::complete_fixture_purge(server, token).expect("the exact prepared purge completes");
 }
 
 struct RegisteredOnly;
