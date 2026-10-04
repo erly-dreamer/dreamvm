@@ -264,7 +264,14 @@ impl MonitorNode {
     fn owner_slots(&mut self) {
         for _ in 0..64 {
             match self.scheduler.run_one() {
-                dreamvm_sched::RunResult::Drained => self.scheduler.park_for_io_public(1),
+                dreamvm_sched::RunResult::Drained
+                | dreamvm_sched::RunResult::ResidentActionWait(_)
+                | dreamvm_sched::RunResult::ProfileDeliveryWait => {
+                    self.scheduler.park_for_io_public(1);
+                }
+                dreamvm_sched::RunResult::ProcessCapacityWait(wait) => {
+                    self.scheduler.park_for_process_capacity(wait);
+                }
                 dreamvm_sched::RunResult::Exception(pid, error) => {
                     panic!("monitor owner {pid:?} faulted: {error:?}");
                 }
