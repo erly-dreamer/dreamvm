@@ -1,9 +1,8 @@
 //! Current-generation qualification for selected custom tracer callbacks.
 //!
-//! This precursor does not invoke callbacks or publish trace associations.
-//! A retained cohort pins its admitted code and resources, but does not prevent
-//! replacement. Effect admission must separately serialize current-code
-//! revalidation with its target transaction.
+//! The inactive admission cohort retains one code permission and its callback
+//! generation across caller and target ownership. Canonical writers and the
+//! complete trace consumer must join before this becomes runtime authority.
 
 #![allow(
     dead_code,
@@ -11,11 +10,19 @@
 )]
 
 use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
-use dreamvm_code_server::{CallableGenerationLease, CodeServer};
+use dreamvm_bif_traits::{
+    SelectedTraceAdmissionCohort, SelectedTraceAdmissionFailure, SelectedTracePublicationResult,
+    SelectedTracerCallbackOperation, SelectedTracerCallbackResult,
+};
+use dreamvm_code_server::{
+    CallableGenerationLease, CodePermission, CodePermissionAdmission, CodePermissionPurpose,
+    CodePermissionRetry, CodeServer,
+};
 use dreamvm_process::process_bif::SelectedRustlerCall;
 use dreamvm_resources::LoadedResourceCallCapability;
 use dreamvm_term::VmIdentityDomain;
 use erly_symbols::Atom;
+use std::sync::{Arc, Mutex};
 
 /// One callback cohort, never a persistent module-keyed cache.
 pub(crate) struct SelectedTracerCallbacks {
@@ -27,9 +34,186 @@ pub(crate) struct SelectedTracerCallbacks {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SelectedTracerQualificationFailure {
+    Closed,
     Unregistered,
     Unloaded,
     ForeignVm,
+}
+
+/// One source-free transaction, shared only across its caller and target work.
+pub(crate) struct SelectedTracerAdmission {
+    module: Atom,
+    vm: VmIdentityDomain,
+    code: Arc<Mutex<CodeServer>>,
+    permission: CodePermission,
+    callbacks: SelectedTracerCallbacks,
+}
+
+pub(crate) enum SelectedTracerAdmissionProgress {
+    Busy(CodePermissionRetry),
+    Rejected(SelectedTracerQualificationFailure),
+    Admitted(Arc<SelectedTracerAdmission>),
+}
+
+/// Acquire exclusion before selecting current code, with refusal cleanup outside
+/// the registry guard. The caller retains all parser and State sources on Busy.
+pub(crate) fn admit_selected_tracer(
+    code: &Arc<Mutex<CodeServer>>,
+    bifs: &BifTable,
+    process_bifs: &ProcessBifTable,
+    module: &Atom,
+    vm: &VmIdentityDomain,
+) -> std::thread::Result<SelectedTracerAdmissionProgress> {
+    enum Selection {
+        Busy(CodePermissionRetry),
+        Rejected(SelectedTracerQualificationFailure),
+        Qualified(SelectedTracerCallbacks),
+    }
+    let mut permission = None;
+    let selected = {
+        let registry = code
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match registry.try_code_permission(CodePermissionPurpose::TracerAdmission) {
+            CodePermissionAdmission::Closed => {
+                Selection::Rejected(SelectedTracerQualificationFailure::Closed)
+            }
+            CodePermissionAdmission::Busy(retry) => Selection::Busy(retry),
+            CodePermissionAdmission::Acquired(admitted) => {
+                permission = Some(admitted);
+                match qualify_selected_tracer_callbacks(&registry, bifs, process_bifs, module, vm) {
+                    Ok(callbacks) => Selection::Qualified(callbacks),
+                    Err(reason) => Selection::Rejected(reason),
+                }
+            }
+        }
+    };
+    let progress = match selected {
+        Selection::Qualified(callbacks) => {
+            SelectedTracerAdmissionProgress::Admitted(Arc::new(SelectedTracerAdmission {
+                module: module.clone(),
+                vm: vm.clone(),
+                code: Arc::clone(code),
+                permission: permission
+                    .take()
+                    .expect("qualification owns code permission"),
+                callbacks,
+            }))
+        }
+        Selection::Busy(retry) => SelectedTracerAdmissionProgress::Busy(retry),
+        Selection::Rejected(reason) => SelectedTracerAdmissionProgress::Rejected(reason),
+    };
+    if let Some(permission) = permission {
+        permission.release()?;
+    }
+    Ok(progress)
+}
+
+impl SelectedTracerAdmission {
+    fn qualify_current(&self, code: &CodeServer) -> Result<(), SelectedTraceAdmissionFailure> {
+        if code.is_closed() {
+            return Err(SelectedTraceAdmissionFailure::Closed);
+        }
+        if !code.owns_code_permission(&self.permission)
+            || self.permission.purpose() != CodePermissionPurpose::TracerAdmission
+            || !self.callbacks.is_current(code, &self.module)
+        {
+            return Err(SelectedTraceAdmissionFailure::StaleGeneration);
+        }
+        Ok(())
+    }
+}
+
+impl SelectedTraceAdmissionCohort for SelectedTracerAdmission {
+    fn module(&self) -> &Atom {
+        &self.module
+    }
+
+    fn retire(self: Arc<Self>) -> std::thread::Result<()> {
+        let Some(admission) = Arc::into_inner(self) else {
+            return Ok(());
+        };
+        let Self {
+            module,
+            vm,
+            code,
+            permission,
+            callbacks,
+        } = admission;
+        let SelectedTracerCallbacks {
+            generation,
+            resources,
+            enabled: _,
+            trace: _,
+        } = callbacks;
+        let mut first = None;
+        for result in [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(resources))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(generation))),
+            permission.release(),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(module))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(vm))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(code))),
+        ] {
+            if let Err(incident) = result {
+                if first.is_none() {
+                    first = Some(incident);
+                } else {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    fn invoke(
+        &self,
+        operation: SelectedTracerCallbackOperation,
+        environment: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
+        arguments: &[Arc<dreamvm_bif_traits::NifCallTermDocument>],
+    ) -> SelectedTracerCallbackResult {
+        if !self.vm.same_vm(&environment.resource_identity_domain()) {
+            return Ok(Err(SelectedTraceAdmissionFailure::ForeignVm));
+        }
+        let arity = match operation {
+            SelectedTracerCallbackOperation::Enabled => self.callbacks.enabled.arity,
+            SelectedTracerCallbackOperation::Trace => self.callbacks.trace.arity,
+        };
+        if usize::try_from(arity).ok() != Some(arguments.len()) {
+            return Ok(Err(SelectedTraceAdmissionFailure::InvalidArguments));
+        }
+        {
+            let code = self
+                .code
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(reason) = self.qualify_current(&code) {
+                return Ok(Err(reason));
+            }
+        }
+        // The owned permission spans this out-of-lock call. Canonical writers
+        // must honor it before producer activation; a lease alone is insufficient.
+        invoke_selected_tracer_callback(&self.callbacks, operation, environment, arguments).map(Ok)
+    }
+
+    fn with_publication_permission(
+        &self,
+        vm: &VmIdentityDomain,
+        publication: &mut dyn FnMut(),
+    ) -> SelectedTracePublicationResult {
+        if !self.vm.same_vm(vm) {
+            return Ok(Err(SelectedTraceAdmissionFailure::ForeignVm));
+        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let code = self
+                .code
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.qualify_current(&code)?;
+            publication();
+            Ok(())
+        }))
+    }
 }
 
 impl SelectedTracerCallbacks {
@@ -105,11 +289,6 @@ pub(crate) fn qualify_selected_tracer_callbacks(
         enabled,
         trace,
     })
-}
-
-pub(crate) enum SelectedTracerCallbackOperation {
-    Enabled,
-    Trace,
 }
 
 /// Invoke one qualified callback outside code, trace, and resident guards.

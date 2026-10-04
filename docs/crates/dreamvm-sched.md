@@ -4006,3 +4006,13 @@ cleanup panic ownership returns to its caller for contained retirement. No
 caller reductions are available in this environment. Association admission,
 generation serialization and event publication remain separate unfinished
 consumers, so this helper does not activate custom tracing.
+
+The inactive admission cohort owns one code permission and the qualified
+callbacks. Caller and target references share that transaction's lifetime,
+so caller cancellation cannot release exclusion during accepted target work.
+Invocation verifies the callback environment's VM, arity and current code,
+then releases the registry guard before calling Rustler. Scoped publication
+holds current-code qualification through one prepared transaction. Explicit
+final retirement releases each owner outside guards and returns the first
+cleanup incident. Canonical writers and the complete trace consumer must join
+before producer acceptance changes.

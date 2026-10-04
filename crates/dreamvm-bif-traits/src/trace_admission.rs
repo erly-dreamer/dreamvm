@@ -56,6 +56,12 @@ pub trait SelectedTraceAdmissionCohort: Send + Sync {
     /// Borrow the exact module identity qualified by this cohort.
     fn module(&self) -> &Atom;
 
+    /// Retire an owning reference outside guards and before its acknowledgement.
+    ///
+    /// Shared references retain the same transaction. Final explicit retirement
+    /// releases its permission and returns the first cleanup incident intact.
+    fn retire(self: Arc<Self>) -> std::thread::Result<()>;
+
     /// Invoke the selected callback once, outside code, trace and resident guards.
     ///
     /// The supplied VM environment has no calling process. Refusal occurs before
