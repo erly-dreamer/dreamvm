@@ -4077,7 +4077,7 @@ impl Scheduler {
                 macro_rules! finish_slot {
                     ($result:expr) => {{
                         let result = $result;
-                        if let Some(retirement) = task.interp.take_resident_nif_init_retirement() {
+                        if let Some(retirement) = task.interp.take_resident_code_mutation_retirement() {
                             assert!(selected_nif_init_retirement.borrow().is_none());
                             selected_nif_init_retirement.replace(Some((erl_pid.clone(), retirement)));
                         }
@@ -8346,7 +8346,7 @@ impl Scheduler {
 
             }
 
-            if let Some(retirement) = task.interp.take_resident_nif_init_retirement() {
+            if let Some(retirement) = task.interp.take_resident_code_mutation_retirement() {
                 assert!(selected_nif_init_retirement.borrow().is_none());
                 selected_nif_init_retirement.replace(Some((erl_pid.clone(), retirement)));
             }

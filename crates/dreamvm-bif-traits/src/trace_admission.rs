@@ -56,6 +56,19 @@ pub trait SelectedTraceAdmissionCohort: Send + Sync {
     /// Borrow the exact module identity qualified by this cohort.
     fn module(&self) -> &Atom;
 
+    /// Qualify an old tracer module under this transaction's existing permission.
+    ///
+    /// `None` means no loaded callback can validate the old association, which
+    /// OTP treats as removed. This never acquires a second code permission.
+    ///
+    /// # Errors
+    ///
+    /// Returns a closed-code or VM refusal without invoking a callback.
+    fn qualify_old_module(
+        &self,
+        module: &Atom,
+    ) -> Result<Option<Arc<dyn SelectedTraceAdmissionCohort>>, SelectedTraceAdmissionFailure>;
+
     /// Retire an owning reference outside guards and before its acknowledgement.
     ///
     /// Shared references retain the same transaction. Final explicit retirement

@@ -6557,7 +6557,7 @@ pub(crate) struct PreparedResidentTerminal {
 
     holder_drop_panic: Option<crate::host_attachment::HostPanic>,
     #[cfg(feature = "beam")]
-    nif_init_retirement: Option<dreamvm_interp::ResidentNifInitRetirement>,
+    nif_init_retirement: Option<dreamvm_interp::ResidentCodeMutationRetirement>,
 
     absorb_holder_drop_panic: bool,
     #[cfg(feature = "beam")]
@@ -17040,8 +17040,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             server.finalize_module_nif_load(attempt, resources)
         };
         let (result, attempt) = completion.into_parts();
-        task.interp.retain_resident_nif_init_retirement(
-            dreamvm_interp::ResidentNifInitRetirement::Attempt {
+        task.interp.retain_resident_code_mutation_retirement(
+            dreamvm_interp::ResidentCodeMutationRetirement::Attempt {
                 attempt,
                 rollback: None,
             },
@@ -63798,6 +63798,7 @@ impl ProcessKernel {
                 let dreamvm_process::SelectedTraceChangeRequest {
                     request,
                     session,
+                    admission,
                     ack,
                 } = transfer;
                 retain_first_panic(
@@ -63812,6 +63813,9 @@ impl ProcessKernel {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(snapshot))),
                     &mut first,
                 );
+                if let Some(admission) = admission {
+                    retain_first_panic(admission.retire(), &mut first);
+                }
                 let outcome = if first.is_some() {
                     dreamvm_error::SelectedTraceChangeOutcome::Retired
                 } else {

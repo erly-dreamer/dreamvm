@@ -43,6 +43,11 @@ Queued target death withdraws the exact trace-change requests into preallocated
 retirement storage during the resident visit. After that visit ends, contained
 source and session retirement precedes the `TargetGone` acknowledgement. A
 hostile retirement reports `Retired` and retains the first cleanup incident.
+The transferred request can retain an exact custom-tracer admission cohort.
+Queued target death and successful service explicitly retire that cohort after
+its source and session owners, before acknowledgement and outside guards.
+Built-in requests carry no cohort; custom callback producers remain inactive
+until target probes and event delivery use the same admitted ownership.
 
 ## Purpose
 

@@ -21,14 +21,27 @@ struct CompletionState {
 /// heap. The service must release the registry guard before retiring this
 /// holder or completing its acknowledgement.
 #[doc(hidden)]
-#[derive(Debug)]
 pub struct SelectedTraceChangeRequest {
     /// Parsed operation and retained immutable module-tracer state.
     pub request: YieldingTrace4Request,
     /// `None` denotes the permanent default session used by public trace/3.
     pub session: Option<Arc<SelectedTraceSessionHandle>>,
+    /// Exact code exclusion retained through target work and caller cancellation.
+    pub admission: Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>,
     /// Unique reply producer completed after target-owner restoration.
     pub ack: SelectedTraceChangeAck,
+}
+
+impl std::fmt::Debug for SelectedTraceChangeRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SelectedTraceChangeRequest")
+            .field("request", &self.request)
+            .field("session", &self.session)
+            .field("admitted", &self.admission.is_some())
+            .field("ack", &self.ack)
+            .finish()
+    }
 }
 
 /// Unique target-side producer for a selected trace-change answer.
@@ -162,6 +175,7 @@ impl SelectedTraceChangeContinuation {
             source: Some(SelectedTraceChangeRequest {
                 request,
                 session,
+                admission: None,
                 ack,
             }),
             wait,

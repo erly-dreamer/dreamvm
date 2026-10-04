@@ -47,6 +47,8 @@ pub(crate) struct SelectedTracerAdmission {
     code: Arc<Mutex<CodeServer>>,
     permission: Arc<CodePermission>,
     callbacks: SelectedTracerCallbacks,
+    bifs: Arc<BifTable>,
+    process_bifs: Arc<ProcessBifTable>,
 }
 
 pub(crate) enum SelectedTracerAdmissionProgress {
@@ -59,8 +61,8 @@ pub(crate) enum SelectedTracerAdmissionProgress {
 /// the registry guard. The caller retains all parser and State sources on Busy.
 pub(crate) fn admit_selected_tracer(
     code: &Arc<Mutex<CodeServer>>,
-    bifs: &BifTable,
-    process_bifs: &ProcessBifTable,
+    bifs: &Arc<BifTable>,
+    process_bifs: &Arc<ProcessBifTable>,
     module: &Atom,
     vm: &VmIdentityDomain,
 ) -> std::thread::Result<SelectedTracerAdmissionProgress> {
@@ -100,6 +102,8 @@ pub(crate) fn admit_selected_tracer(
                         .expect("qualification owns code permission"),
                 ),
                 callbacks,
+                bifs: Arc::clone(bifs),
+                process_bifs: Arc::clone(process_bifs),
             }))
         }
         Selection::Busy(retry) => SelectedTracerAdmissionProgress::Busy(retry),
@@ -137,6 +141,8 @@ impl SelectedTracerAdmission {
             code: Arc::clone(&self.code),
             permission: Arc::clone(&self.permission),
             callbacks,
+            bifs: Arc::clone(&self.bifs),
+            process_bifs: Arc::clone(&self.process_bifs),
         }))
     }
 
@@ -159,6 +165,25 @@ impl SelectedTraceAdmissionCohort for SelectedTracerAdmission {
         &self.module
     }
 
+    fn qualify_old_module(
+        &self,
+        module: &Atom,
+    ) -> Result<Option<Arc<dyn SelectedTraceAdmissionCohort>>, SelectedTraceAdmissionFailure> {
+        match self.qualify_next_module(&self.bifs, &self.process_bifs, module) {
+            Ok(admission) => Ok(Some(admission)),
+            Err(
+                SelectedTracerQualificationFailure::Unregistered
+                | SelectedTracerQualificationFailure::Unloaded,
+            ) => Ok(None),
+            Err(SelectedTracerQualificationFailure::Closed) => {
+                Err(SelectedTraceAdmissionFailure::Closed)
+            }
+            Err(SelectedTracerQualificationFailure::ForeignVm) => {
+                Err(SelectedTraceAdmissionFailure::ForeignVm)
+            }
+        }
+    }
+
     fn retire(self: Arc<Self>) -> std::thread::Result<()> {
         let Some(admission) = Arc::into_inner(self) else {
             return Ok(());
@@ -169,6 +194,8 @@ impl SelectedTraceAdmissionCohort for SelectedTracerAdmission {
             code,
             permission,
             callbacks,
+            bifs,
+            process_bifs,
         } = admission;
         let SelectedTracerCallbacks {
             generation,
@@ -184,6 +211,8 @@ impl SelectedTraceAdmissionCohort for SelectedTracerAdmission {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(module))),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(vm))),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(code))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(bifs))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(process_bifs))),
         ] {
             if let Err(incident) = result {
                 if first.is_none() {

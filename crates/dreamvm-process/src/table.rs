@@ -6227,17 +6227,20 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
         let crate::SelectedTraceChangeRequest {
             request,
             session,
+            admission,
             ack,
         } = retired;
         let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drop((request, session));
         }));
-        let outcome = if retired.is_ok() {
+        let admission_retired = admission.map_or(Ok(()), |admission| admission.retire());
+        let outcome = if retired.is_ok() && admission_retired.is_ok() {
             dreamvm_error::SelectedTraceChangeOutcome::TargetGone
         } else {
             dreamvm_error::SelectedTraceChangeOutcome::Retired
         };
         retain_first_selected_incident(retired, &mut first);
+        retain_first_selected_incident(admission_retired, &mut first);
         retain_first_selected_incident(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ack.complete(outcome))),
             &mut first,

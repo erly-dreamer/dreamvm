@@ -5782,12 +5782,12 @@ pub struct ResidentNifInitResultReceipt {
     owner: ExecutionModuleDispatchBorrow,
 }
 
-/// Unique source-free NIF cleanup transferred out of the running owner visit.
+/// Unique source-free code mutation cleanup transferred out of the running visit.
 #[doc(hidden)]
-#[must_use = "NIF retirement must settle outside code, heap and resident guards"]
+#[must_use = "code retirement must settle outside code, heap and resident guards"]
 // Preserve the admitted owner without a new allocation during cleanup.
 #[allow(clippy::large_enum_variant)]
-pub enum ResidentNifInitRetirement {
+pub enum ResidentCodeMutationRetirement {
     Permission(dreamvm_code_server::CodePermission),
     Attempt {
         attempt: dreamvm_code_server::ModuleNifLoadAttempt,
@@ -5795,7 +5795,7 @@ pub enum ResidentNifInitRetirement {
     },
 }
 
-impl ResidentNifInitRetirement {
+impl ResidentCodeMutationRetirement {
     /// Release exclusion and retire callback owners after leaving all guards.
     pub fn retire(self) -> std::thread::Result<()> {
         match self {
@@ -12889,6 +12889,7 @@ enum PurgeStart {
     Busy,
     FailedTerminal,
     ActivationReserved(dreamvm_code_server::ModuleActivationRetry),
+    PermissionBusy(dreamvm_code_server::CodePermissionRetry),
     ExistingPurge(dreamvm_code_server::CallableGenerationRetry),
     Trapped(dreamvm_process::TrapFuture),
 }
@@ -13288,7 +13289,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     next_map_update_generation: Option<core::num::NonZeroU64>,
 
     resident_nif_init: Option<ResidentNifInitHolder>,
-    resident_nif_init_retirement: Option<ResidentNifInitRetirement>,
+    resident_code_mutation_retirement: Option<ResidentCodeMutationRetirement>,
 
     resident_rustler_call: Option<ResidentRustlerCallHolder>,
 
@@ -16953,15 +16954,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         });
     }
 
-    fn park_nif_permission_retry(
+    fn park_code_permission_retry(
         &mut self,
         retry: dreamvm_code_server::CodePermissionRetry,
+        operation: ModuleActivationRetryOperation,
         module: Atom,
     ) {
         assert!(self.pending_module_activation_retry.is_none());
         self.pending_module_activation_retry = Some(PendingModuleActivationRetry {
             retry: Some(ModuleMutationRetryObservation::Permission(retry)),
-            operation: ModuleActivationRetryOperation::LoadNif,
+            operation,
             module,
             instruction_ip: self.ip,
             original_x0: self.x_regs.first().cloned(),
@@ -17391,7 +17393,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             next_map_update_generation: _next_map_update_generation,
 
             resident_nif_init: _resident_nif_init,
-            resident_nif_init_retirement: _resident_nif_init_retirement,
+            resident_code_mutation_retirement: _resident_code_mutation_retirement,
 
             resident_rustler_call: _resident_rustler_call,
 
@@ -17478,7 +17480,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
         let _: &Option<ProcessWord> = _pending_dynamic_apply_ready_result;
         let _: &Option<PendingModuleActivationRetry> = _pending_module_activation_retry;
-        let _: &Option<ResidentNifInitRetirement> = _resident_nif_init_retirement;
+        let _: &Option<ResidentCodeMutationRetirement> = _resident_code_mutation_retirement;
 
         let _: &Option<ResidentReceiveCandidateHolder> = _resident_receive_candidate;
 
@@ -17739,7 +17741,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             next_map_update_generation: Some(core::num::NonZeroU64::MIN),
 
             resident_nif_init: None,
-            resident_nif_init_retirement: None,
+            resident_code_mutation_retirement: None,
 
             resident_rustler_call: None,
 
@@ -23647,39 +23649,46 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
     }
 
-    /// Retain one finalized NIF cleanup owner until the slot releases its guards.
+    /// Retain one code mutation cleanup owner until the slot releases its guards.
     #[doc(hidden)]
-    pub fn retain_resident_nif_init_retirement(&mut self, retirement: ResidentNifInitRetirement) {
+    pub fn retain_resident_code_mutation_retirement(
+        &mut self,
+        retirement: ResidentCodeMutationRetirement,
+    ) {
         assert!(
-            self.resident_nif_init_retirement.is_none(),
-            "one slot owns one NIF retirement"
+            self.resident_code_mutation_retirement.is_none(),
+            "one slot owns one code mutation retirement"
         );
-        self.resident_nif_init_retirement = Some(retirement);
+        self.resident_code_mutation_retirement = Some(retirement);
     }
 
     /// Transfer the unique root-free cleanup receipt before finishing the lease.
     #[doc(hidden)]
-    pub fn take_resident_nif_init_retirement(&mut self) -> Option<ResidentNifInitRetirement> {
-        self.resident_nif_init_retirement.take()
+    pub fn take_resident_code_mutation_retirement(
+        &mut self,
+    ) -> Option<ResidentCodeMutationRetirement> {
+        self.resident_code_mutation_retirement.take()
     }
 
     /// Withdraw only source-free NIF authority for selected owner terminal cleanup.
     /// The canonical holder keeps its source and stage until Task retirement.
     #[doc(hidden)]
-    pub fn take_resident_nif_init_cancellation(&mut self) -> Option<ResidentNifInitRetirement> {
-        if let Some(retirement) = self.resident_nif_init_retirement.take() {
+    pub fn take_resident_nif_init_cancellation(
+        &mut self,
+    ) -> Option<ResidentCodeMutationRetirement> {
+        if let Some(retirement) = self.resident_code_mutation_retirement.take() {
             return Some(retirement);
         }
         let holder = self.resident_nif_init.as_mut()?;
         let attempt = holder.attempt.take()?;
-        Some(ResidentNifInitRetirement::Attempt {
+        Some(ResidentCodeMutationRetirement::Attempt {
             attempt,
             rollback: Some(std::sync::Arc::clone(&holder.code_server)),
         })
     }
 
     fn prevalidate_selected_nif_init(&self) -> Result<(), ResidentNifInitFailure> {
-        if self.resident_nif_init.is_some() || self.resident_nif_init_retirement.is_some() {
+        if self.resident_nif_init.is_some() || self.resident_code_mutation_retirement.is_some() {
             return Err(ResidentNifInitFailure::HolderOccupied);
         }
         self.next_resident_nif_init_generation
@@ -46059,7 +46068,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// Dispatch one scheduler slot through the ordinary interpreter.
     fn run_slot(&mut self) -> Result<ProcessWord, InterpError> {
-        if self.process.resident_nif_init_retirement.is_some() {
+        if self.process.resident_code_mutation_retirement.is_some() {
             return Err(InterpError::Yielded {
                 resume_ip: self.process.ip,
             });
@@ -46401,7 +46410,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // than reductions. See `SLOT_STEP_CAP`.
         let mut steps: u32 = 0;
         loop {
-            if self.process.resident_nif_init_retirement.is_some() {
+            if self.process.resident_code_mutation_retirement.is_some() {
                 self.process.ip = ip;
                 self.process.fcalls = fcalls;
                 self.save_dispatch_module();
@@ -53722,6 +53731,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     resume_ip: self.process.ip,
                 }))
             }
+            PurgeStart::PermissionBusy(retry) => {
+                self.process
+                    .park_code_permission_retry(retry, operation, module_name);
+                self.save_dispatch_module();
+                Some(Err(InterpError::ModuleActivationPending {
+                    resume_ip: self.process.ip,
+                }))
+            }
             PurgeStart::ExistingPurge(_) => Some(
                 self.finish_purge_answer(PurgeAnswer::from_shape(return_shape, true, false), site),
             ),
@@ -53766,10 +53783,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         let prepared = {
             let mut guard = server_arc.lock().expect("code server lock poisoned");
+            let permission = match guard
+                .try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
+            {
+                dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
+                dreamvm_code_server::CodePermissionAdmission::Busy(retry) => {
+                    return Some(PurgeStart::PermissionBusy(retry));
+                }
+                dreamvm_code_server::CodePermissionAdmission::Closed => {
+                    return Some(PurgeStart::FailedTerminal);
+                }
+            };
+            self.process.retain_resident_code_mutation_retirement(
+                ResidentCodeMutationRetirement::Permission(permission),
+            );
+            let Some(ResidentCodeMutationRetirement::Permission(permission)) =
+                self.process.resident_code_mutation_retirement.as_ref()
+            else {
+                unreachable!("purge preparation owns its mutation permission")
+            };
             match preparation {
-                PurgePreparation::OldGeneration => guard.prepare_old_callable_purge(&module_name),
+                PurgePreparation::OldGeneration => {
+                    match guard.prepare_old_callable_purge(permission, &module_name) {
+                        Ok(prepared) => prepared,
+                        Err(_) => return Some(PurgeStart::FailedTerminal),
+                    }
+                }
                 PurgePreparation::FailedOnLoad => {
-                    return match guard.prepare_failed_on_load_purge(&module_name) {
+                    return match guard.prepare_failed_on_load_purge(permission, &module_name) {
                         Ok(token) => {
                             drop(guard);
                             self.install_callable_purge_scan(
@@ -53780,7 +53821,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             )
                         }
                         Err(
-                            dreamvm_code_server::PrepareFailedOnLoadPurgeError::CodeServerClosed
+                            dreamvm_code_server::PrepareFailedOnLoadPurgeError::Permission(_)
+                            | dreamvm_code_server::PrepareFailedOnLoadPurgeError::CodeServerClosed
                             | dreamvm_code_server::PrepareFailedOnLoadPurgeError::NoModule {
                                 ..
                             }
@@ -53923,6 +53965,38 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// advance the IP or dispatch the BIF body again.
     fn apply_purge_scan_verdict(&mut self) -> Result<PurgeAnswer, dreamvm_process::TrapFuture> {
         let self_erl = self.process.pid.clone();
+        let server_arc = self
+            .proc_ctx
+            .as_deref()
+            .and_then(|ctx| ctx.code_server.clone());
+        if let Some(server) = server_arc.as_ref() {
+            let admission = server
+                .lock()
+                .expect("code server lock poisoned")
+                .try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation);
+            match admission {
+                dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => {
+                    self.process.retain_resident_code_mutation_retirement(
+                        ResidentCodeMutationRetirement::Permission(permission),
+                    );
+                }
+                dreamvm_code_server::CodePermissionAdmission::Busy(retry) => {
+                    // The exact scan and its completed verdicts stay resident.
+                    return Err(Self::purge_permission_retry_future(retry));
+                }
+                dreamvm_code_server::CodePermissionAdmission::Closed => {
+                    self.process.callable_purge_token.take();
+                    if let Some(scan) = self
+                        .proc_ctx
+                        .as_deref_mut()
+                        .and_then(|ctx| ctx.resident_ops.take_pending_purge_scan(&self_erl))
+                    {
+                        return self.failed_purge_scan_result(&scan);
+                    }
+                    return Ok(PurgeAnswer::Boolean(false));
+                }
+            }
+        }
 
         // Take the parked scan state off this process.
         let mut scan = match self
@@ -53939,10 +54013,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         };
         // Resolve the old-instance Arc once for the self scan.
-        let server_arc = self
-            .proc_ctx
-            .as_deref()
-            .and_then(|ctx| ctx.code_server.clone());
         // The module name comes from the PARKED scan, NOT `x_regs[0]`: on trap
         // resume `x_regs[0]` holds the trap future's placeholder result (`ok`),
         // not the original `soft_purge(Mod)` argument. `scan.module` was captured
@@ -54052,30 +54122,42 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         server: Option<&Arc<Mutex<dreamvm_code_server::CodeServer>>>,
     ) {
-        let Some(token) = self.process.callable_purge_token.take() else {
+        if self.process.callable_purge_token.is_none() {
             return;
-        };
+        }
         let Some(server) = server else {
-            drop(token);
+            self.process.callable_purge_token.take();
             return;
         };
         let mut guard = server.lock().expect("code server lock poisoned");
-        let _ = guard.abort_old_callable_purge(token);
+        let Some(ResidentCodeMutationRetirement::Permission(permission)) =
+            self.process.resident_code_mutation_retirement.as_ref()
+        else {
+            unreachable!("purge settlement owns its mutation permission")
+        };
+        let _ = guard.abort_old_callable_purge(permission, &mut self.process.callable_purge_token);
     }
 
     fn complete_callable_purge_token(
         &mut self,
         server: Option<&Arc<Mutex<dreamvm_code_server::CodeServer>>>,
     ) -> bool {
-        let Some(token) = self.process.callable_purge_token.take() else {
+        if self.process.callable_purge_token.is_none() {
             return false;
-        };
+        }
         let Some(server) = server else {
-            drop(token);
+            self.process.callable_purge_token.take();
             return false;
         };
         let mut guard = server.lock().expect("code server lock poisoned");
-        guard.complete_old_callable_purge(token).is_ok()
+        let Some(ResidentCodeMutationRetirement::Permission(permission)) =
+            self.process.resident_code_mutation_retirement.as_ref()
+        else {
+            unreachable!("purge settlement owns its mutation permission")
+        };
+        guard
+            .complete_old_callable_purge(permission, &mut self.process.callable_purge_token)
+            .is_ok()
     }
 
     fn callable_purge_scan_is_current(
@@ -54111,7 +54193,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return false;
         };
         let mut guard = server.lock().expect("code server lock poisoned");
-        guard.claim_hard_callable_purge(token).is_ok()
+        let Some(ResidentCodeMutationRetirement::Permission(permission)) =
+            self.process.resident_code_mutation_retirement.as_ref()
+        else {
+            unreachable!("purge settlement owns its mutation permission")
+        };
+        guard.claim_hard_callable_purge(permission, token).is_ok()
+    }
+
+    fn purge_permission_retry_future(
+        retry: dreamvm_code_server::CodePermissionRetry,
+    ) -> dreamvm_process::TrapFuture {
+        Box::pin(async move {
+            retry.wait().await;
+            dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(|builder| {
+                let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                builder.select_result(ok)
+            }))
+        })
     }
 
     fn callable_purge_killing_is_current(
@@ -54377,6 +54476,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         Some(future)
                     }
                     Some(PurgeStart::Trapped(future)) => Some(future),
+                    Some(PurgeStart::PermissionBusy(retry)) => {
+                        Some(Self::purge_permission_retry_future(retry))
+                    }
                     Some(
                         PurgeStart::Busy
                         | PurgeStart::FailedTerminal
@@ -56052,7 +56154,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                             .module()
                                             .module_name()
                                             .clone();
-                                        self.process.park_nif_permission_retry(retry, module);
+                                        self.process.park_code_permission_retry(
+                                            retry,
+                                            ModuleActivationRetryOperation::LoadNif,
+                                            module,
+                                        );
                                         self.save_dispatch_module();
                                         return Some(Err(InterpError::ModuleActivationPending {
                                             resume_ip: self.process.ip,
@@ -56070,8 +56176,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             None => Ok(dreamvm_code_server::ModuleNifLoadResult::NotIntercepted),
                         };
                         if let Some(permission) = permission {
-                            self.process.retain_resident_nif_init_retirement(
-                                ResidentNifInitRetirement::Permission(permission),
+                            self.process.retain_resident_code_mutation_retirement(
+                                ResidentCodeMutationRetirement::Permission(permission),
                             );
                         }
                         let lifecycle = match lifecycle {
@@ -56532,6 +56638,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                     Some(PurgeStart::ActivationReserved(retry)) => {
                         self.process.park_module_activation_retry(
+                            retry,
+                            ModuleActivationRetryOperation::FailedOnLoadPurge,
+                            module,
+                        );
+                        self.save_dispatch_module();
+                        Err(InterpError::ModuleActivationPending {
+                            resume_ip: self.process.ip,
+                        })
+                    }
+                    Some(PurgeStart::PermissionBusy(retry)) => {
+                        self.process.park_code_permission_retry(
                             retry,
                             ModuleActivationRetryOperation::FailedOnLoadPurge,
                             module,
@@ -69430,10 +69547,26 @@ mod tests {
             1
         ));
 
-        assert!(runtime_bif_may_intercept("erts_internal", "trace_pattern", 3));
-        assert!(runtime_bif_may_intercept("erts_internal", "trace_pattern", 4));
-        assert!(!runtime_bif_may_intercept("erts_internal", "trace_pattern", 2));
-        assert!(!runtime_bif_may_intercept("erts_internal", "trace_pattern", 5));
+        assert!(runtime_bif_may_intercept(
+            "erts_internal",
+            "trace_pattern",
+            3
+        ));
+        assert!(runtime_bif_may_intercept(
+            "erts_internal",
+            "trace_pattern",
+            4
+        ));
+        assert!(!runtime_bif_may_intercept(
+            "erts_internal",
+            "trace_pattern",
+            2
+        ));
+        assert!(!runtime_bif_may_intercept(
+            "erts_internal",
+            "trace_pattern",
+            5
+        ));
 
         assert!(!runtime_bif_may_intercept("erlang", "self", 0));
         assert!(!runtime_bif_may_intercept("erlang", "monitor", 2));
