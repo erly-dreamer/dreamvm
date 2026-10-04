@@ -330,6 +330,16 @@ impl dreamvm_bif_traits::SelectedMetaTraceCallbackOwner for SelectedTracerEvent 
                 dreamvm_bif_traits::SelectedTraceAdmissionFailure::InvalidArguments,
             ));
         }
+        if !self
+            .callbacks
+            .as_ref()
+            .expect("accepted meta probe pins its cohort")
+            .belongs_to_vm(&environment.resource_identity_domain())
+        {
+            return Ok(Err(
+                dreamvm_bif_traits::SelectedTraceAdmissionFailure::ForeignVm,
+            ));
+        }
         // The accepted probes retain this one exact callback/resource cohort.
         // Mark the effect terminal before entering foreign code.
         self.phase = Phase::Complete;

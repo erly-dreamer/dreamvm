@@ -5831,6 +5831,7 @@ pub enum ResidentCodeMutationRetirement {
     TraceAdmission(Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>),
     TraceCleanup(ResidentTraceRetirement),
     MetaCallback(Box<dyn dreamvm_bif_traits::SelectedMetaTraceCallbackOwner>),
+    CallTraceRoutes(Vec<dreamvm_trace::registry::SelectedCallTraceRoute>),
     InitNotification(ResidentInitNotificationRetirement),
     Incident(Box<dyn std::any::Any + Send>),
     Permission(dreamvm_code_server::CodePermission),
@@ -5848,6 +5849,7 @@ pub struct ResidentTraceRetirement {
     incident: Option<Box<dyn std::any::Any + Send>>,
     notification: Option<ResidentInitNotificationRetirement>,
     meta_callback: Option<Box<dyn dreamvm_bif_traits::SelectedMetaTraceCallbackOwner>>,
+    call_routes: Option<Vec<dreamvm_trace::registry::SelectedCallTraceRoute>>,
     permission: Option<dreamvm_code_server::CodePermission>,
     attempt: Option<(
         dreamvm_code_server::ModuleNifLoadAttempt,
@@ -5863,6 +5865,7 @@ impl ResidentTraceRetirement {
             incident: None,
             notification: None,
             meta_callback: None,
+            call_routes: None,
             permission: None,
             attempt: None,
         }
@@ -5884,6 +5887,13 @@ impl ResidentTraceRetirement {
                     "one call route retains one meta callback owner"
                 );
                 self.meta_callback = Some(owner);
+            }
+            ResidentCodeMutationRetirement::CallTraceRoutes(routes) => {
+                assert!(
+                    self.call_routes.is_none(),
+                    "one call boundary retires its route snapshot"
+                );
+                self.call_routes = Some(routes);
             }
             ResidentCodeMutationRetirement::Incident(incident) => {
                 assert!(
@@ -5924,6 +5934,9 @@ impl ResidentTraceRetirement {
                 if let Some(incident) = other.incident {
                     self.absorb(ResidentCodeMutationRetirement::Incident(incident));
                 }
+                if let Some(routes) = other.call_routes {
+                    self.absorb(ResidentCodeMutationRetirement::CallTraceRoutes(routes));
+                }
                 if let Some(owner) = other.meta_callback {
                     self.absorb(ResidentCodeMutationRetirement::MetaCallback(owner));
                 }
@@ -5952,6 +5965,11 @@ impl ResidentTraceRetirement {
             .map(|admission| admission.map_or(Ok(()), |admission| admission.retire()))
             .chain(std::iter::once_with(|| {
                 self.source.map_or(Ok(()), |source| source.retire())
+            }))
+            .chain(std::iter::once_with(|| {
+                self.call_routes.map_or(Ok(()), |routes| {
+                    ResidentCodeMutationRetirement::CallTraceRoutes(routes).retire()
+                })
             }))
             .chain(std::iter::once_with(|| {
                 self.meta_callback.map_or(Ok(()), |owner| owner.retire())
@@ -5995,6 +6013,21 @@ impl ResidentCodeMutationRetirement {
             Self::TraceAdmission(admission) => admission.retire(),
             Self::TraceCleanup(retirement) => retirement.retire(),
             Self::MetaCallback(owner) => owner.retire(),
+            Self::CallTraceRoutes(routes) => {
+                let mut first = None;
+                for route in routes {
+                    if let Err(incident) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(route)))
+                    {
+                        if first.is_none() {
+                            first = Some(incident);
+                        } else {
+                            contain_inline_owned_drop(incident);
+                        }
+                    }
+                }
+                first.map_or(Ok(()), Err)
+            }
             Self::InitNotification(retirement) => retirement.retire(),
             Self::Incident(incident) => Err(incident),
             Self::Permission(permission) => permission.release(),
@@ -24107,8 +24140,29 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
     }
 
+    fn withdraw_selected_meta_routes(&mut self) {
+        let routes = self.selected_call_trace.as_mut().and_then(|holder| {
+            holder
+                .routes
+                .iter()
+                .any(|route| {
+                    route.purpose == dreamvm_trace::registry::SelectedCallTraceRoutePurpose::Meta
+                })
+                .then(|| std::mem::take(&mut holder.routes))
+        });
+        if let Some(routes) = routes {
+            // A callback may have removed the registry's last source owner.
+            // Retain this snapshot until program constants and State can retire
+            // after the canonical lease and its semantic workspace are closed.
+            self.retain_resident_code_mutation_retirement(
+                ResidentCodeMutationRetirement::CallTraceRoutes(routes),
+            );
+        }
+    }
+
     fn clear_selected_call_trace(&mut self) {
         self.withdraw_selected_meta_callback();
+        self.withdraw_selected_meta_routes();
         self.selected_call_trace = None;
     }
 
@@ -24128,6 +24182,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Option<ResidentCodeMutationRetirement> {
         self.withdraw_resident_init_notification();
         self.withdraw_selected_meta_callback();
+        self.withdraw_selected_meta_routes();
         let source = self
             .yielding_bif
             .as_mut()
@@ -35666,6 +35721,33 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 && holder.meta_probe_accepted
                 && holder.meta_callback.is_some()
         })
+    }
+
+    /// Move the accepted callback cohort back to the final event holder.
+    ///
+    /// # Errors
+    /// Returns a stale-request refusal without withdrawing the owner.
+    #[doc(hidden)]
+    pub fn take_selected_meta_trace_callback(
+        &mut self,
+        request: &SelectedCallTraceEmissionRequest,
+    ) -> Result<
+        Option<Box<dyn dreamvm_bif_traits::SelectedMetaTraceCallbackOwner>>,
+        SelectedCallTraceEmissionFailure,
+    > {
+        let holder = self
+            .selected_call_trace
+            .as_mut()
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        if request.meta_probe
+            || holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || holder.resume_ip != self.ip
+            || holder.pending_emission.is_some()
+        {
+            return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+        }
+        Ok(holder.meta_callback.take())
     }
 
     /// Restore an unpublished recipe before yielding the exact call boundary.
@@ -53108,6 +53190,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .selected_call_trace
                     .take()
                     .expect("a completed selected call preflight retains its holder");
+                if holder.routes.iter().any(|route| {
+                    route.purpose == dreamvm_trace::registry::SelectedCallTraceRoutePurpose::Meta
+                }) {
+                    self.process.retain_resident_code_mutation_retirement(
+                        ResidentCodeMutationRetirement::CallTraceRoutes(std::mem::take(
+                            &mut holder.routes,
+                        )),
+                    );
+                }
                 if let Some(owner) = holder.meta_callback.take() {
                     self.process.retain_resident_code_mutation_retirement(
                         ResidentCodeMutationRetirement::MetaCallback(owner),

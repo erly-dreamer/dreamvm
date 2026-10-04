@@ -2601,6 +2601,7 @@ impl PendingResidentCallTrace {
         let mut first =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match self.custom.take() {
                 Some(PendingResidentCustomCallTrace::Event(event)) => event.retire(),
+                Some(PendingResidentCustomCallTrace::MetaEmission(emission)) => emission.retire(),
                 other => {
                     drop(other);
                     Ok(())
@@ -2622,7 +2623,7 @@ impl PendingResidentCallTrace {
     pub(crate) fn take_custom_trace_event(
         &mut self,
         scheduler_id: u32,
-    ) -> Option<crate::selected_tracer_event::SelectedTracerEvent> {
+    ) -> Option<SelectedCallTraceCallback> {
         let event = match self.custom.take()? {
             PendingResidentCustomCallTrace::Recipe {
                 module,
@@ -2644,24 +2645,32 @@ impl PendingResidentCallTrace {
                 }
             }
             PendingResidentCustomCallTrace::Event(event) => event,
+            PendingResidentCustomCallTrace::MetaEmission(emission) => {
+                self.custom = Some(PendingResidentCustomCallTrace::CallbackInFlight);
+                return Some(SelectedCallTraceCallback::MetaEmission(emission));
+            }
             state => {
                 self.custom = Some(state);
                 return None;
             }
         };
         self.custom = Some(PendingResidentCustomCallTrace::CallbackInFlight);
-        Some(event)
+        Some(SelectedCallTraceCallback::Event(Box::new(event)))
     }
 
-    pub(crate) fn restore_custom_trace_event(
-        &mut self,
-        event: crate::selected_tracer_event::SelectedTracerEvent,
-    ) {
+    pub(crate) fn restore_custom_trace_event(&mut self, event: SelectedCallTraceCallback) {
         assert!(matches!(
             self.custom,
             Some(PendingResidentCustomCallTrace::CallbackInFlight)
         ));
-        self.custom = Some(PendingResidentCustomCallTrace::Event(event));
+        self.custom = Some(match event {
+            SelectedCallTraceCallback::Event(event) => {
+                PendingResidentCustomCallTrace::Event(*event)
+            }
+            SelectedCallTraceCallback::MetaEmission(emission) => {
+                PendingResidentCustomCallTrace::MetaEmission(emission)
+            }
+        });
     }
 
     pub(crate) fn complete_custom_trace_event(&mut self) {
@@ -2682,8 +2691,155 @@ pub(crate) enum PendingResidentCustomCallTrace {
         flags: u32,
     },
     Event(crate::selected_tracer_event::SelectedTracerEvent),
+    MetaEmission(PendingResidentMetaCallEmission),
     CallbackInFlight,
     Completed,
+}
+
+/// The existing call callback loan, including its accepted meta cohort.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum SelectedCallTraceCallback {
+    Event(Box<crate::selected_tracer_event::SelectedTracerEvent>),
+    MetaEmission(PendingResidentMetaCallEmission),
+}
+
+impl SelectedCallTraceCallback {
+    pub(crate) fn advance(
+        &mut self,
+        context: &crate::selected_tracer_event::SelectedTracerEventContext,
+        environment: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
+        budget: usize,
+    ) -> std::thread::Result<
+        Result<
+            crate::selected_tracer_event::SelectedTracerEventProgress,
+            crate::selected_tracer_event::SelectedTracerEventFailure,
+        >,
+    > {
+        match self {
+            Self::Event(event) => event.advance(context, environment, budget),
+            Self::MetaEmission(emission) => emission.advance(environment, budget),
+        }
+    }
+
+    pub(crate) fn meta_probe_decision(
+        &self,
+    ) -> Option<crate::selected_tracer_event::SelectedMetaTraceProbeDecision> {
+        match self {
+            Self::Event(event) => event.meta_probe_decision(),
+            Self::MetaEmission(_) => None,
+        }
+    }
+
+    pub(crate) fn into_meta_owner(
+        self,
+    ) -> Box<dyn dreamvm_bif_traits::SelectedMetaTraceCallbackOwner> {
+        match self {
+            Self::Event(event) => event,
+            Self::MetaEmission(_) => {
+                unreachable!("only an accepted probe transfers its callback owner")
+            }
+        }
+    }
+
+    pub(crate) fn retire(self) -> std::thread::Result<()> {
+        match self {
+            Self::Event(event) => event.retire(),
+            Self::MetaEmission(emission) => emission.retire(),
+        }
+    }
+}
+
+/// Final arguments prepared after PAM for the one previously accepted cohort.
+pub(crate) struct PendingResidentMetaCallEmission {
+    owner: Box<dyn dreamvm_bif_traits::SelectedMetaTraceCallbackOwner>,
+    documents: crate::selected_tracer_event_document::SelectedTracerEventDocumentSession,
+    completed: bool,
+    result: Option<dreamvm_bif_traits::NifCallOutcome>,
+}
+
+impl PendingResidentMetaCallEmission {
+    pub(crate) fn new(
+        owner: Box<dyn dreamvm_bif_traits::SelectedMetaTraceCallbackOwner>,
+        state: dreamvm_term::OwnedTerm,
+        parts: dreamvm_process::inbox::ResidentTracePortParts,
+        flags: u32,
+        scheduler_id: u32,
+    ) -> Self {
+        Self {
+            owner,
+            documents:
+                crate::selected_tracer_event_document::SelectedTracerEventDocumentSession::new(
+                    state,
+                    parts,
+                    flags,
+                    scheduler_id,
+                ),
+            completed: false,
+            result: None,
+        }
+    }
+
+    fn advance(
+        &mut self,
+        environment: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
+        budget: usize,
+    ) -> std::thread::Result<
+        Result<
+            crate::selected_tracer_event::SelectedTracerEventProgress,
+            crate::selected_tracer_event::SelectedTracerEventFailure,
+        >,
+    > {
+        use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
+        if self.completed {
+            return Ok(Ok(Progress::Complete { work: 0 }));
+        }
+        let work = match self.documents.resume(budget.max(1)) {
+            Ok(crate::selected_tracer_event_document::SelectedTracerEventDocumentProgress::Pending { work }) => return Ok(Ok(Progress::Pending { work })),
+            Ok(crate::selected_tracer_event_document::SelectedTracerEventDocumentProgress::Ready { work }) => work,
+            Err(_) => return Ok(Err(crate::selected_tracer_event::SelectedTracerEventFailure::Document)),
+        };
+        let (_, arguments) = self
+            .documents
+            .arguments()
+            .expect("complete meta emission documents");
+        // Publication retry never re-enters a callback whose effect has begun.
+        self.completed = true;
+        match self.owner.emit_trace(environment, arguments)? {
+            Ok(result) => self.result = Some(result),
+            Err(_) => {
+                return Ok(Err(
+                    crate::selected_tracer_event::SelectedTracerEventFailure::Document,
+                ));
+            }
+        }
+        Ok(Ok(Progress::Complete {
+            work: work.saturating_add(1),
+        }))
+    }
+
+    fn retire(self) -> std::thread::Result<()> {
+        let Self {
+            owner,
+            documents,
+            completed: _,
+            result,
+        } = self;
+        let mut first = None;
+        for outcome in [
+            owner.retire(),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(documents))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(result))),
+        ] {
+            if let Err(incident) = outcome {
+                if first.is_none() {
+                    first = Some(incident);
+                } else {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
 }
 
 /// One source-free IP port event retained while its detached roles encode and

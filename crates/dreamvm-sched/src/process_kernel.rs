@@ -2948,6 +2948,14 @@ type SelectedTraceEventLoan = Result<
     SelectedTraceEventLoanRejection,
 >;
 #[cfg(feature = "beam")]
+type SelectedCallTraceCallbackLoan = Result<
+    Option<crate::task::SelectedCallTraceCallback>,
+    (
+        ResidentSeatError,
+        Option<crate::task::SelectedCallTraceCallback>,
+    ),
+>;
+#[cfg(feature = "beam")]
 type IndexedSelectedTraceEventLoan = Result<
     Option<(
         usize,
@@ -14485,11 +14493,30 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             if let SelectedTraceDestination::Module { module, state } = &destination
                 && module.as_str() != "erl_tracer"
             {
-                pending.custom = Some(crate::task::PendingResidentCustomCallTrace::Recipe {
-                    module: module.clone(),
-                    state: state.clone(),
-                    parts: recipe.into_selected_port_parts(),
-                    flags,
+                let owner = task
+                    .interp
+                    .take_selected_meta_trace_callback(&pending.request)
+                    .expect("withdrawn call recipe retains the exact callback handoff");
+                pending.custom = Some(if let Some(owner) = owner {
+                    let scheduler_id = self
+                        .tracer_scheduler_id
+                        .expect("selected custom call retains its runtime context");
+                    crate::task::PendingResidentCustomCallTrace::MetaEmission(
+                        crate::task::PendingResidentMetaCallEmission::new(
+                            owner,
+                            state.clone(),
+                            recipe.into_selected_port_parts(),
+                            flags,
+                            scheduler_id,
+                        ),
+                    )
+                } else {
+                    crate::task::PendingResidentCustomCallTrace::Recipe {
+                        module: module.clone(),
+                        state: state.clone(),
+                        parts: recipe.into_selected_port_parts(),
+                        flags,
+                    }
                 });
                 pending.provider_generation = Some(current_provider_generation);
                 return RunningResidentMaterialization::Retry(pending);
@@ -55666,7 +55693,7 @@ impl ProcessKernel {
         &mut self,
         pid: &DreamPid,
         scheduler_id: u32,
-    ) -> SelectedTraceEventLoan {
+    ) -> SelectedCallTraceCallbackLoan {
         self.residents
             .claim_current_thread()
             .map_err(|error| (error, None))?;
@@ -55685,7 +55712,9 @@ impl ProcessKernel {
                         pending.take_custom_trace_event(scheduler_id)
                     }
                     Some(crate::task::PendingResidentMaterialization::ExceptionFrom(pending)) => {
-                        pending.take_custom_trace_event(scheduler_id)
+                        pending.take_custom_trace_event(scheduler_id).map(|event| {
+                            crate::task::SelectedCallTraceCallback::Event(Box::new(event))
+                        })
                     }
                     _ => None,
                 }
@@ -55707,22 +55736,22 @@ impl ProcessKernel {
     pub(crate) fn restore_selected_call_trace_event(
         &mut self,
         pid: &DreamPid,
-        event: Box<crate::selected_tracer_event::SelectedTracerEvent>,
+        event: crate::task::SelectedCallTraceCallback,
         complete: bool,
         work: usize,
-    ) -> SelectedTraceEventLoan {
+    ) -> SelectedCallTraceCallbackLoan {
         let metrics = self
             .vm_registries
             .as_ref()
             .map(|vm| Arc::clone(&vm.runtime_metrics));
         let mut event = Some(event);
         if let Err(error) = self.residents.claim_current_thread() {
-            return Err((error, event.map(|event| *event)));
+            return Err((error, event));
         }
         let mut lease = match self.residents.lease_pid(pid) {
             Ok(Some(lease)) => lease,
-            Ok(None) => return Ok(event.map(|event| *event)),
-            Err(error) => return Err((error, event.map(|event| *event))),
+            Ok(None) => return Ok(event),
+            Err(error) => return Err((error, event)),
         };
         let _ = lease.with_active_beam(|scope| {
             let (task, _heap, _roots, mut resident) = scope.into_parts();
@@ -55753,7 +55782,7 @@ impl ProcessKernel {
                             event.meta_probe_decision(),
                             Some(crate::selected_tracer_event::SelectedMetaTraceProbeDecision::Accepted)
                         )) {
-                            let owner = event.take().expect("accepted probe retains its callback owner");
+                            let owner = event.take().expect("accepted probe retains its callback owner").into_meta_owner();
                             match task.interp.accept_selected_meta_trace_probe(&pending.request, owner) {
                                 Ok(()) => pending.complete_custom_trace_event(),
                                 Err(owner) => {
@@ -55768,7 +55797,7 @@ impl ProcessKernel {
                             pending.complete_custom_trace_event();
                         }
                     } else {
-                        pending.restore_custom_trace_event(*event.take().expect("one callback event"));
+                        pending.restore_custom_trace_event(event.take().expect("one callback event"));
                     }
                 }
                 Some(crate::task::PendingResidentMaterialization::ExceptionFrom(pending)) => {
@@ -55776,15 +55805,18 @@ impl ProcessKernel {
                         pending.complete_custom_trace_event();
                     } else {
                         pending
-                            .restore_custom_trace_event(*event.take().expect("one callback event"));
+                            .restore_custom_trace_event(match event.take().expect("one callback event") {
+                                crate::task::SelectedCallTraceCallback::Event(event) => *event,
+                                crate::task::SelectedCallTraceCallback::MetaEmission(_) => unreachable!("exception emission retains an ordinary callback"),
+                            });
                     }
                 }
                 _ => {}
             }
         });
         match lease.restore_origin() {
-            Ok(()) => Ok(event.map(|event| *event)),
-            Err(error) => Err((error, event.map(|event| *event))),
+            Ok(()) => Ok(event),
+            Err(error) => Err((error, event)),
         }
     }
 

@@ -260,6 +260,11 @@ impl SelectedTraceAdmissionCohort for SelectedTracerAdmission {
 }
 
 impl SelectedTracerCallbacks {
+    /// Qualify the pinned cohort without selecting a newer callback generation.
+    pub(crate) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
+        self.generation.module().belongs_to_vm(vm)
+    }
+
     /// Release the event's loaded resource and generation owners outside guards.
     pub(crate) fn retire(self) -> std::thread::Result<()> {
         let Self {

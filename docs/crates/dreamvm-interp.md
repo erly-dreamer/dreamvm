@@ -24,6 +24,13 @@ destination before lending register inputs as local pins. The same request
 and allocation-free destination credit settle both fitting append and moving
 fallback; no literal intermediate becomes an execution root.
 
+Selected meta call continuations retain the accepted callback cohort through
+match evaluation, then move that same owner to final event emission. Detached
+route snapshots and callback owners use the existing post-lease retirement
+receipt on cancellation, suppression and terminal completion. The transport
+contains no execution words; argument sources retain their ordinary complete
+root inventory.
+
 Selected sends retain one admitted trace-route snapshot with the exact
 request and resume IP. Later trace or module publication does not invalidate
 that send. Completion still validates register and continuation mutations
