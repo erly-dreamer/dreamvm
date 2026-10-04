@@ -62,10 +62,10 @@
 //!
 //! # Runtime stance and limitations
 //!
-//! [`Vm::call`] and [`Vm::run_scheduled`] execute synchronously on the calling
-//! thread. The VM enters a current-thread Tokio runtime so trapped I/O and
-//! blocking BIFs can find an ambient handle, but this crate starts no
-//! background scheduler threads. It does not start a distributed node,
+//! [`Vm::call`] and [`Vm::run_scheduled`] wait synchronously for a scoped BEAM
+//! execution thread. That thread enters the VM's current-thread Tokio runtime
+//! so trapped I/O and blocking BIFs can find an ambient handle. The thread is
+//! joined before the call returns; this crate starts no persistent scheduler. It does not start a distributed node,
 //! supervise processes, or provide graceful shutdown; those belong to
 //! `dreamvm-native` and `dreamvm-host-runtime`.
 //!
@@ -227,8 +227,9 @@ pub enum VmError {
         arity: u32,
     },
 
-    /// Entry preparation or scheduler-level error (for example, selected
-    /// argument projection failed or the pool drained before entry returned).
+    /// Execution-thread admission, entry preparation or scheduler-level error
+    /// (for example, selected argument projection failed or the pool drained
+    /// before entry returned).
     #[error("scheduler error: {0}")]
     SchedulerError(String),
 
@@ -244,6 +245,82 @@ pub enum VmError {
     /// Exact direct-process admission rejected the validated entry.
     #[error("direct scheduler admission error: {0}")]
     DirectSpawn(#[from] dreamvm_sched::DirectSpawnError),
+}
+
+// Only detached terminal values cross the scoped execution-thread boundary.
+// Interpreter control requests remain on their owning worker.
+enum EntryThreadError {
+    Load(dreamvm_loader::LoaderError),
+    Ir(dreamvm_ir::IrError),
+    Exception(dreamvm_interp::OwnedUncaughtException),
+    UnknownModule(String),
+    UnknownFunction {
+        module: String,
+        function: String,
+        arity: u32,
+    },
+    Scheduler(String),
+    Atom(dreamvm_atom_table::AtomTableError),
+    Activation(dreamvm_sched::PortableModuleBatchActivationError),
+    Spawn(dreamvm_sched::DirectSpawnError),
+}
+
+impl EntryThreadError {
+    fn from_worker(error: VmError) -> Self {
+        match error {
+            VmError::LoadError(error) => Self::Load(error),
+            VmError::IrError(error) => Self::Ir(error),
+            VmError::CallError(error) => match *error {
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                    Self::Exception(exception)
+                }
+                control => {
+                    let message = control.to_string();
+                    // No heap or resident loan remains at this boundary.
+                    drop(control);
+                    Self::Scheduler(message)
+                }
+            },
+            VmError::UnknownModule(module) => Self::UnknownModule(module),
+            VmError::UnknownFunction {
+                module,
+                function,
+                arity,
+            } => Self::UnknownFunction {
+                module,
+                function,
+                arity,
+            },
+            VmError::SchedulerError(error) => Self::Scheduler(error),
+            VmError::AtomTableError(error) => Self::Atom(error),
+            VmError::ModuleActivation(error) => Self::Activation(error),
+            VmError::DirectSpawn(error) => Self::Spawn(error),
+        }
+    }
+
+    fn into_caller(self) -> VmError {
+        match self {
+            Self::Load(error) => VmError::LoadError(error),
+            Self::Ir(error) => VmError::IrError(error),
+            Self::Exception(exception) => VmError::CallError(Box::new(
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+            )),
+            Self::UnknownModule(module) => VmError::UnknownModule(module),
+            Self::UnknownFunction {
+                module,
+                function,
+                arity,
+            } => VmError::UnknownFunction {
+                module,
+                function,
+                arity,
+            },
+            Self::Scheduler(error) => VmError::SchedulerError(error),
+            Self::Atom(error) => VmError::AtomTableError(error),
+            Self::Activation(error) => VmError::ModuleActivation(error),
+            Self::Spawn(error) => VmError::DirectSpawn(error),
+        }
+    }
 }
 
 impl From<dreamvm_interp::InterpError> for VmError {
@@ -529,7 +606,7 @@ pub struct Vm {
     /// Current-thread Tokio runtime kept alive for the VM's lifetime.
     ///
     /// The execution methods enter this runtime so trapped I/O and blocking
-    /// work can find an ambient handle. They still run on the caller's thread,
+    /// work can find an ambient handle on the scoped BEAM execution thread,
     /// outside a Tokio worker task.
     runtime: tokio::runtime::Runtime,
 }
@@ -692,8 +769,8 @@ impl Vm {
 
     /// Call an exported function by module, function, and argument list.
     ///
-    /// The function runs synchronously through a private scheduler on the
-    /// calling thread. The scheduler activates the facade's complete portable
+    /// The caller waits synchronously for a private scheduler on a scoped
+    /// BEAM execution thread. The scheduler activates the facade's complete portable
     /// module cohort in one registry transaction before admitting the entry.
     ///
     /// # Errors
@@ -712,12 +789,6 @@ impl Vm {
         function: &str,
         args: &[OwnedTerm],
     ) -> Result<VmRunValue, VmError> {
-        // Enter the VM runtime handle so async socket BIFs can resolve
-        // `Handle::current()` and `block_on`. The interpreter runs on this
-        // (non-worker) thread, so `block_on` is valid here. The guard is held
-        // for the duration of the call.
-        let _guard = self.runtime.handle().enter();
-
         self.execute_owned_entry(module, function, args)
     }
 
@@ -747,12 +818,6 @@ impl Vm {
         function: &str,
         args: &[OwnedTerm],
     ) -> Result<VmRunValue, VmError> {
-        // Enter the VM runtime handle so async socket BIFs invoked by
-        // scheduled processes can resolve `Handle::current()` and `block_on`.
-        // The scheduler drives processes synchronously on this (non-worker)
-        // thread, so `block_on` is valid. The guard is held for the run.
-        let _guard = self.runtime.handle().enter();
-
         self.execute_owned_entry(module, function, args)
     }
 
@@ -794,7 +859,6 @@ impl Vm {
         function: &str,
         args: &[EtfTerm],
     ) -> Result<OwnedTerm, VmError> {
-        let _guard = self.runtime.handle().enter();
         self.execute_entry_with(module, function, args.len(), |scheduler, function| {
             scheduler
                 .prepare_selected_direct_entry(function, args)
@@ -816,7 +880,37 @@ impl Vm {
         prepare: impl FnOnce(
             &dreamvm_sched::Scheduler,
             AtomIndex,
-        ) -> Result<dreamvm_sched::EntryPoint, VmError>,
+        ) -> Result<dreamvm_sched::EntryPoint, VmError>
+        + Send,
+    ) -> Result<VmRunValue, VmError> {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("dreamvm-entry".to_owned())
+                .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+                .spawn_scoped(scope, move || {
+                    let _runtime = self.runtime.handle().enter();
+                    self.execute_entry_on_beam_thread(module, function, argument_count, prepare)
+                        .map_err(EntryThreadError::from_worker)
+                })
+                .map_err(|error| {
+                    VmError::SchedulerError(format!("start BEAM execution thread: {error}"))
+                })?
+                .join()
+                .unwrap_or_else(|incident| std::panic::resume_unwind(incident))
+                .map_err(EntryThreadError::into_caller)
+        })
+    }
+
+    fn execute_entry_on_beam_thread(
+        &self,
+        module: &str,
+        function: &str,
+        argument_count: usize,
+        prepare: impl FnOnce(
+            &dreamvm_sched::Scheduler,
+            AtomIndex,
+        ) -> Result<dreamvm_sched::EntryPoint, VmError>
+        + Send,
     ) -> Result<VmRunValue, VmError> {
         let module_idx = self.seed.atom_table.intern(module)?;
         let portable = self

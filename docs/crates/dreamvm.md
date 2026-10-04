@@ -172,9 +172,13 @@ ordinary errors, not panics.
 
 ## Runtime boundary
 
-`Vm::call` and `Vm::run_scheduled` execute synchronously on the calling thread.
-`Vm` enters its current-thread Tokio runtime so leaf async operations can find
-an ambient runtime handle. Attributed blocking BIFs use that runtime's blocking
+`Vm::call`, `Vm::run_scheduled`, and `Vm::run_scheduled_etf` wait synchronously
+for one scoped execution thread with the canonical BEAM interpreter stack.
+That thread builds and drives the sole private scheduler, enters the VM's
+existing current-thread Tokio runtime, and is joined before returning the
+owned result. Thread admission failure is a `SchedulerError`; a panic resumes
+on the caller after joining. Leaf async operations retain the same ambient
+runtime handle. Attributed blocking BIFs use that runtime's blocking
 pool and resume as scheduler traps; they do not occupy the calling scheduler
 thread. This facade is not the application embedding lifecycle and does not
 start a distributed node.
