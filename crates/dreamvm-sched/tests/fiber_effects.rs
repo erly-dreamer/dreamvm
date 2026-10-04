@@ -893,7 +893,12 @@ fn fiber_send_and_self_pid_effect_verbs() {
         "self_pid + send both succeeded"
     );
 
-    let got = take_message(&mut sched, &collector).expect("the collector receives the send");
+    let got = (0..200_000)
+        .find_map(|_| {
+            let _ = sched.run_one();
+            take_message(&mut sched, &collector)
+        })
+        .expect("the collector receives the send");
     assert_eq!(
         dreamvm_etf::owned_to_etf(got).unwrap(),
         erly_etf::Term::SmallInteger(42)
