@@ -2723,6 +2723,11 @@ pub struct SelectedProcessBifRegistration {
     pub cost_model: dreamvm_bif_traits::BifCostModel,
     /// Cold authoring metadata for cost audit and calibration tooling.
     pub cost_metadata: dreamvm_bif_traits::BifCostMetadata,
+    /// Source-free Rustler body declared by this same registration, if any.
+    ///
+    /// This metadata grants no loaded-module authority. A consumer must also
+    /// qualify the exact VM and committed NIF module generation before invocation.
+    pub rustler_call: Option<SelectedRustlerCall>,
     /// The lexical process-aware body.
     pub func: SelectedProcessBifFn,
     /// Rust declaration origin used by duplicate and overlay diagnostics.

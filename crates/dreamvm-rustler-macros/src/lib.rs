@@ -481,7 +481,8 @@ fn lower_selected_semantic_call(
                 })
         }
         #(#attrs)*
-        #[::rustler::__private::bif(#bif_options, arity = #arity, wants_process = true)]
+        #[::rustler::__private::bif(#bif_options, arity = #arity, wants_process = true,
+            __dreamvm_rustler_callback = #callback)]
         #visibility fn #name<'call>(
             _caller: &::rustler::__private::term::Pid,
             call: &mut ::rustler::__private::bif_traits::NativeCall<'call>,

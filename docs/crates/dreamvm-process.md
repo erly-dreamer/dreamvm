@@ -2214,3 +2214,8 @@ its guarded owner drain first. This process service removes no unrelated
 signals or high-priority exits, preserves receive cursor and signal-floor
 accounting, and returns the exact settled count. Final load settlement still
 owes fatal signal processing before any user instruction resumes.
+
+Canonical process-BIF registrations may carry source-free Rustler callback
+metadata alongside their lexical body. The metadata does not certify a loaded
+module: invocation must retain the exact VM-qualified committed NIF generation
+and its resource capability.

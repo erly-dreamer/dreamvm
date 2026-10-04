@@ -2750,3 +2750,8 @@ custom module readback keeps its tuple form. Unregistered module options select 
 ordinary option error before How and target validation. Custom tracer NIF
 registration and callbacks still require their own selected capability join;
 this builtin admission does not establish that authority.
+
+The canonical ProcessBifTable retains optional source-free Rustler callback
+metadata from each declaration and exposes it by the same slot index. This
+inactive accessor does not perform module lookup, activate a NIF, or grant
+tracer callback authority.

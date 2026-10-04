@@ -130,3 +130,9 @@ scheduler fixture consumers cover native worker outcomes, resources, and
 cancellation. External SDK and assembled extension consumers prove facade
 rewriting and real BEAM entry. Follow the working loop for the integrated gate
 and final preflight.
+
+The generated Rustler process registration carries its source-free callback,
+schedule, and arity in the same canonical declaration as the lexical shim.
+The internal callback option requires Rustler authoring provenance and a
+process-aware declaration; it creates no additional registry or invocation
+authority.

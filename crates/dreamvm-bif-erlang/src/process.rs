@@ -5811,6 +5811,7 @@ pub fn selected_process_bif_link_anchor() -> usize {
 /// `dreamvm-process` so sibling BIF crates need no dependency on this crate.
 #[derive(Clone, Copy)]
 struct ProcessBifSlot {
+    rustler_call: Option<dreamvm_process::process_bif::SelectedRustlerCall>,
     cost_model: SelectedBifCostModel,
     body: ProcessBifBody,
 }
@@ -5941,6 +5942,7 @@ impl ProcessBifTable {
                 origin: reg.origin,
             });
             table.slots.push(ProcessBifSlot {
+                rustler_call: reg.rustler_call,
                 cost_model: resolved.model,
                 body: ProcessBifBody::Selected(reg.func),
             });
@@ -5953,6 +5955,16 @@ impl ProcessBifTable {
     /// This is a cold-path view parallel to the compact dispatch slots.
     pub fn entry_view(&self, idx: usize) -> Option<ProcessBifEntryView> {
         self.inspection.get(idx).copied()
+    }
+
+    /// Borrow the source-free Rustler callback metadata for one canonical slot.
+    ///
+    /// This is declaration metadata, not invocation authority. The caller must
+    /// match its registration owner to an exact committed NIF module generation
+    /// and retain that generation's resource capability before invoking the body.
+    #[doc(hidden)]
+    pub fn rustler_call(&self, idx: usize) -> Option<dreamvm_process::process_bif::SelectedRustlerCall> {
+        self.slots.get(idx)?.rustler_call
     }
 
     /// Which borrow the body at `idx` needs. Read at the interpreter's dispatch

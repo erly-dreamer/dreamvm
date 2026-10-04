@@ -448,6 +448,7 @@ struct BifArgs {
     /// sandwiching the normal Erlang-arity arguments. The generated process
     /// registry shim passes both through to the inner function.
     wants_process: bool,
+    rustler_callback: Option<syn::Path>,
     /// When `true`, the user function's first parameter is
     /// `env: &mut dyn dreamvm_bif_traits::EnvOps`. The remaining `arity`
     /// parameters are the Erlang-level arguments. The body reaches messaging,
@@ -562,6 +563,7 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
     let mut declared_cost: Option<String> = None;
     let mut authoring_surface = AuthoringSurface::DreamBif;
     let mut wants_process: bool = false;
+    let mut rustler_callback: Option<syn::Path> = None;
     let mut wants_env: bool = false;
     let mut schedule: Schedule = Schedule::Normal;
     let mut charge_owner: Option<ChargeOwner> = None;
@@ -570,6 +572,13 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
 
     for meta in &metas {
         match meta {
+            Meta::NameValue(MetaNameValue {
+                path,
+                value: Expr::Path(callback),
+                ..
+            }) if path.is_ident("__dreamvm_rustler_callback") => {
+                rustler_callback = Some(callback.path.clone());
+            }
             Meta::NameValue(MetaNameValue {
                 path,
                 value: Expr::Lit(ExprLit { lit, .. }),
@@ -812,6 +821,15 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
     // An absent `cost` defaults to the macro's fallback constant. `cost_explicit`
     // records which case applied so `expand_bif` can stamp the registration's
     // `DeclaredBifCostProvenance`.
+    if rustler_callback.is_some()
+        && (!wants_process || !matches!(authoring_surface, AuthoringSurface::Rustler))
+    {
+        return Err(syn::Error::new(
+            Span::call_site(),
+            "__dreamvm_rustler_callback requires generated process-aware Rustler authoring",
+        ));
+    }
+
     let cost_explicit = cost.is_some();
     let cost = cost.unwrap_or(CostExpr::Literal(DEFAULT_BIF_COST));
 
@@ -825,6 +843,7 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
         declared_cost,
         authoring_surface,
         wants_process,
+        rustler_callback,
         wants_env,
         schedule,
         charge_owner: charge_owner.unwrap_or(ChargeOwner::Descriptor),
@@ -986,6 +1005,16 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         Schedule::DirtyCpu => quote! { ::dreamvm_bif_traits::BifSchedule::DirtyCpu },
         Schedule::DirtyIo => quote! { ::dreamvm_bif_traits::BifSchedule::DirtyIo },
     };
+    let rustler_call_token = match &args.rustler_callback {
+        Some(callback) => quote! {
+            Some(::dreamvm_process::process_bif::SelectedRustlerCall {
+                callback: #callback,
+                schedule: #schedule_token,
+                arity: #arity_val,
+            })
+        },
+        None => quote! { None },
+    };
     let authoring_surface_token = match args.authoring_surface {
         AuthoringSurface::DreamBif => {
             quote! { ::dreamvm_bif_traits::NativeAuthoringSurface::DreamBif }
@@ -1040,6 +1069,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
                         cost_model: #selected_cost_model_token,
                         cost_metadata: #cost_metadata_token,
                         func: #shim_name,
+                        rustler_call: #rustler_call_token,
                         origin: ::core::module_path!(),
                         native_impl: ::core::env!("CARGO_PKG_NAME"),
                     }
