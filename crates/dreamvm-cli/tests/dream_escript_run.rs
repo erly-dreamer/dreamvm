@@ -154,7 +154,7 @@ fn create_escript(otp_root: &Path, beam: &Path, out: &Path, create_opts: &str) {
 }
 
 /// (a) A plain source escript (`main/1` in shebang Erlang source). This hits the
-/// runtime-interpret path (`escript:interpret/4` via `erl_eval`).
+/// default source-compilation path (`compile:forms` followed by module loading).
 #[test]
 fn dream_escript_runs_source_script_like_otp() {
     let Some(otp_root) = mise_otp_root() else {

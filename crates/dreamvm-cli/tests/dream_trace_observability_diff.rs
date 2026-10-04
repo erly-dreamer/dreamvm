@@ -518,9 +518,14 @@ const PROBE_BODY: &str = r#"
 "#;
 
 /// Write the probe escript and `chmod +x` it.
+///
+/// Interpret this large battery to isolate observability contracts from the
+/// compiler optimizer workload. `dream_escript_run` and the compiled halt
+/// probes exercise source compilation separately. Both engines run this exact
+/// authored mode through their ordinary escript launcher.
 fn write_probe_escript() -> TempFile {
     let src = format!(
-        "#!/usr/bin/env escript\n%%! -noshell\nmain(_) ->{}\n",
+        "#!/usr/bin/env escript\n%%! -noshell\n-mode(interpret).\nmain(_) ->{}\n",
         PROBE_BODY
     );
     executable_tempfile("trace-obs", ".escript", src)
