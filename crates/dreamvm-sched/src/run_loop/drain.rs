@@ -4090,11 +4090,8 @@ impl Scheduler {
 
             HostOp::CommitMonitor { from, target, ref_ } => {
                 if self.host_monitor_older_prefix_pending(&target) {
-                    self.kernel.retain_pending_host_monitor(HostOp::CommitMonitor {
-                        from,
-                        target,
-                        ref_,
-                    });
+                    self.kernel
+                        .retain_pending_host_monitor(HostOp::CommitMonitor { from, target, ref_ });
                     return;
                 }
                 self.apply_host_monitor(from, target, ref_, None)
@@ -6913,12 +6910,11 @@ impl Scheduler {
                 .unwrap_or(false)
                 || self.kernel.resident_has_pending_service(to);
             if older_prefix_pending && self.kernel.resident_is_alive(to) {
-                let _ = self.kernel.nominate_pending_resident_service(
-                    to,
-                    0,
-                    dreamvm_timer::now_ms(),
-                );
-                self.kernel.retain_pending_host_link(from.clone(), to.clone());
+                let _ =
+                    self.kernel
+                        .nominate_pending_resident_service(to, 0, dreamvm_timer::now_ms());
+                self.kernel
+                    .retain_pending_host_link(from.clone(), to.clone());
                 return;
             }
         }
@@ -10717,21 +10713,26 @@ impl Scheduler {
         let effect_ready = self
             .kernel
             .with_resident(pid, |process| {
-                matches!(process.fiber_park(), Some(FiberPark::Deliver(FiberDeliver::EffectDone)))
+                matches!(
+                    process.fiber_park(),
+                    Some(FiberPark::Deliver(FiberDeliver::EffectDone))
+                )
             })
             .unwrap_or(false);
         if effect_ready {
             // An accepted exit effect may have staged a fatal self signal.
             // Install its ordered prefix before resuming the issuing body.
             if self.kernel.resident_has_staged_ingress(pid) {
-                match self.kernel.drain_selected_resident_staging(
-                    pid,
-                    Some(&mut self.io.port_table),
-                ) {
+                match self
+                    .kernel
+                    .drain_selected_resident_staging(pid, Some(&mut self.io.port_table))
+                {
                     crate::process_kernel::ResidentStagedDrainOutcome::Missing => return,
                     crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
                     | crate::process_kernel::ResidentStagedDrainOutcome::Parked
-                    | crate::process_kernel::ResidentStagedDrainOutcome::IntrospectBoundary { .. } => {
+                    | crate::process_kernel::ResidentStagedDrainOutcome::IntrospectBoundary {
+                        ..
+                    } => {
                         self.nominate_selected_resident_service(pid, 0);
                         return;
                     }
@@ -12481,7 +12482,9 @@ mod selected_apply_route_fail_close_tests {
                 &target,
                 dreamvm_resources::http_delivery::HttpParsed::Error(vec![b'x'; 300]),
                 dreamvm_term::ResourceRef::from_erased(
-                    Arc::new(HttpSocketResource(std::sync::atomic::AtomicBool::new(false))),
+                    Arc::new(HttpSocketResource(std::sync::atomic::AtomicBool::new(
+                        false
+                    ))),
                     "http_link_fifo_probe",
                 ),
                 dreamvm_resources::socket_delivery::SocketKind::Tcp,
