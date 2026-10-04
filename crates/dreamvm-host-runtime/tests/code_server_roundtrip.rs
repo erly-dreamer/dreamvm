@@ -86,6 +86,7 @@ fn code_call_get_object_code_serves_runnable_beam_bytes() {
             query_tx: None,
         },
         vec![entry],
+        Arc::clone(&sched.arc_environment().code_server),
         rt.handle(),
     );
 
@@ -180,11 +181,11 @@ fn code_call_get_object_code_serves_runnable_beam_bytes() {
     );
 }
 
-/// The `'$gen_call'` `all_loaded` leg: drives the `reply_gen_call` ->
-/// `HostOp::Reply` path the gen_server protocol uses, returning the snapshot as
+/// The `'$gen_call'` `all_loaded` leg retains the exact inbound reply tag
+/// through the selected send authority, returning the live registry as
 /// `[{Module, Filename}]`.
 #[test]
-fn gen_call_all_loaded_returns_snapshot_over_reply_gen_call() {
+fn gen_call_all_loaded_returns_live_modules_over_reply_gen_call() {
     let rt = runtime();
     let mut sched =
         common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(GEN_CALL_NODE));
@@ -197,6 +198,13 @@ fn gen_call_all_loaded_returns_snapshot_over_reply_gen_call() {
         )
         .expect("test process capacity");
 
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("arith"))
+        .expect("parse all-loaded module");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower all-loaded module");
+    sched
+        .activate_portable_module(Arc::new(module))
+        .expect("publish all-loaded current module");
+
     SupervisedCodeHost::start(
         supervisor_pid.clone(),
         inbound,
@@ -207,7 +215,8 @@ fn gen_call_all_loaded_returns_snapshot_over_reply_gen_call() {
             // The read-only host does not need an authoritative scheduler query.
             query_tx: None,
         },
-        vec![arith_entry()],
+        Vec::new(),
+        Arc::clone(&sched.arc_environment().code_server),
         rt.handle(),
     );
     let _ = sched.run_one();
@@ -255,19 +264,19 @@ fn gen_call_all_loaded_returns_snapshot_over_reply_gen_call() {
     let EtfTerm::List { elements, tail } = &pair[1] else {
         panic!("all_loaded reply must be a list, got {:?}", pair[1]);
     };
-    assert_eq!(elements.len(), 1, "one snapshot module");
+    assert_eq!(elements.len(), 1, "one current module");
     let EtfTerm::Tuple(entry) = &elements[0] else {
         panic!("list element must be a {{Module, Filename}} tuple");
     };
     assert_eq!(entry.len(), 2, "{{Module, Filename}} arity");
     assert!(
         matches!(&entry[0], EtfTerm::Atom(a) if a.as_str() == "arith"),
-        "all_loaded must list the snapshot module, got {:?}",
+        "all_loaded must list the current module, got {:?}",
         entry[0]
     );
     assert!(
         matches!(tail.as_ref(), EtfTerm::Nil),
-        "one snapshot module -> a single-element proper list"
+        "one current module -> a single-element proper list"
     );
 }
 

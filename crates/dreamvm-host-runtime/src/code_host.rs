@@ -3,8 +3,9 @@
 //! [`SupervisedCodeHost`] forwards scheduler-owned mailbox messages to a Tokio
 //! drive task backed by [`erly_code_host_core::CodeHost`]. The host answers
 //! `get_object_code` and `all_loaded` through both gen-server calls and OTP's
-//! internal `{code_call, Caller, Request}` protocol. Its data is a snapshot of
-//! DREAM's authoritative code server, so these operations are in-memory reads.
+//! internal `{code_call, Caller, Request}` protocol. Object bytes use a snapshot
+//! of DREAM's authoritative code server. Loaded-module queries
+//! borrow its live registry and retain exact filename graphs in selected replies.
 //!
 //! # Loading stays scheduler-owned
 //!
@@ -19,7 +20,12 @@
 //! task. Replies return through the normal host-operation lane and wake the
 //! original caller.
 
-use std::sync::Arc;
+use dreamvm_code_server::{CodeServer, LoadedFilename};
+use dreamvm_nif::{Encode, SelectedEncodeContext};
+use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection};
+use erly_etf::Term;
+use erly_node_substrate::NodeSubstrate;
+use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 
@@ -96,9 +102,10 @@ impl SupervisedCodeHost {
     /// The drive task builds its `DreamSubstrateTx` from `wiring` and uses the
     /// same host-operation sender for name registration. `modules` is the
     /// read-only snapshot table the host answers
-    /// `get_object_code` / `all_loaded` from (projected out of DREAM's
-    /// authoritative `CodeServer` by the caller; empty is valid). `runtime` is
-    /// the tokio handle the drive task is spawned onto.
+    /// `get_object_code` from (projected out of DREAM's
+    /// authoritative `CodeServer` by the caller; empty is valid). `code_server`
+    /// is the canonical live loading registry used for all-loaded replies.
+    /// `runtime` is the tokio handle the drive task is spawned onto.
     ///
     /// # Panics
     ///
@@ -111,13 +118,14 @@ impl SupervisedCodeHost {
         inbound: CodeHostInbound,
         wiring: SubstrateWiring,
         modules: Vec<ModuleEntry>,
+        code_server: Arc<Mutex<CodeServer>>,
         runtime: &Handle,
     ) {
         let SubstrateWiring {
             host_op_tx,
             pid_gen,
             atom_table,
-            // The code query host answers from its supplied snapshot.
+            // Object-code queries use the snapshot; all-loaded uses the live registry.
             query_tx: _,
         } = wiring;
 
@@ -143,7 +151,13 @@ impl SupervisedCodeHost {
             "code_server",
             exit_route,
             drive(
-                inbound.rx, host_op_tx, pid_gen, atom_table, drive_pid, modules,
+                inbound.rx,
+                host_op_tx,
+                pid_gen,
+                atom_table,
+                drive_pid,
+                modules,
+                code_server,
             ),
         );
     }
@@ -180,7 +194,8 @@ impl dreamvm_rust_process::RustProcess for SupervisedCodeHost {
 /// `get_object_code` returning `error` for those.
 ///
 /// The snapshot is frozen at install time: modules loaded after this call are
-/// not visible to the host. The BIF-side `CodeServer` remains the
+/// not visible to object-code requests. All-loaded requests use the live
+/// registry. The BIF-side `CodeServer` remains the
 /// authoritative front door for dynamic loading; this host is the
 /// gen_server *query* facade for `get_object_code` / `all_loaded`.
 ///
@@ -236,10 +251,11 @@ pub fn install_code_host(
                 host_op_tx: sched.host_op_sender(),
                 pid_gen: sched.arc_pid_gen(),
                 atom_table: sched.arc_atom_table(),
-                // The code query host answers from its supplied snapshot.
+                // Object-code queries use the snapshot; all-loaded uses the live registry.
                 query_tx: None,
             },
             modules,
+            Arc::clone(&sched.arc_environment().code_server),
             runtime,
         );
     });
@@ -262,6 +278,7 @@ async fn drive(
     atom_table: Arc<AtomTable>,
     supervisor_pid: DreamPid,
     modules: Vec<ModuleEntry>,
+    code_server: Arc<Mutex<CodeServer>>,
 ) {
     let mut tx = DreamSubstrateTx::with_resident_bootstrap_pid(
         host_op_tx,
@@ -287,7 +304,7 @@ async fn drive(
         // not convert is dropped (the host's gen_server default clause: an
         // undecodable info message gets no reply).
 
-        let Ok(etf_term) = owned_to_etf(dream_term) else {
+        let Ok(etf_term) = owned_to_etf(dream_term.clone()) else {
             continue;
         };
 
@@ -299,6 +316,43 @@ async fn drive(
             None => SubstrateEvent::Message(etf_term),
         };
 
+        let source = match &event {
+            SubstrateEvent::GenCall { envelope } if matches!(&envelope.request, Term::Atom(atom) if atom.as_str() == "all_loaded") => {
+                Some(tx.reply_gen_call_source_typed(
+                    envelope,
+                    LiveLoadedReply {
+                        request: dream_term,
+                        modules: live_all_loaded(&code_server),
+                    },
+                ))
+            }
+            SubstrateEvent::Message(Term::Tuple(fields))
+                if fields.len() == 3
+                    && matches!(&fields[0], Term::Atom(atom) if atom.as_str() == "code_call")
+                    && matches!(&fields[2], Term::Atom(atom) if atom.as_str() == "all_loaded") =>
+            {
+                if let Term::Pid(caller) = &fields[1] {
+                    Some(tx.send_typed_pid(
+                        caller.clone(),
+                        (Atom::known("code_server"), live_all_loaded(&code_server)),
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(result) = source {
+            if let Err(source) = result {
+                if let Some(incident) = source.retire_with_incident() {
+                    let _ =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)));
+                }
+                return;
+            }
+            continue;
+        }
+
         // Dispatch against the snapshot table and reply via the substrate.
         // handle_event encodes the OTP wire reply and calls tx.reply_gen_call ->
         // HostOp::Reply (gen_call) or tx.send -> HostOp::Send (code_call), which
@@ -307,4 +361,119 @@ async fn drive(
         // and end the loop, so we simply continue.
         let _ = host.handle_event(&mut tx, event);
     }
+}
+
+// Retain the exact inbound graph until selected preparation has admitted
+// the reply tag and all filename roles. Allocation refusal retries this same
+// DTO through the existing selected encode holder.
+struct LiveLoadedReply {
+    request: dreamvm_term::OwnedTerm,
+    modules: LiveLoadedModules,
+}
+
+impl Encode for LiveLoadedReply {
+    fn selected_owned_role_count(&self) -> usize {
+        self.modules.selected_owned_role_count().saturating_add(1)
+    }
+
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let path = dreamvm_term::OwnedTermRolePath::root()
+            .tuple_field(1)
+            .and_then(|path| path.tuple_field(1))
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        let selected = self
+            .request
+            .clone()
+            .select_same_backing_roles(vec![path].into_boxed_slice())
+            .map_err(|failure| match failure.rejection {
+                dreamvm_term::OwnedTermRoleSelectionRejection::Storage => {
+                    RegionSetTermBuildRejection::Allocation
+                }
+                _ => RegionSetTermBuildRejection::InvalidBuiltTerm,
+            })?;
+        let tag = context.owned_role(
+            selected
+                .into_roles()
+                .pop()
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+        )?;
+        let modules = self.modules.encode_selected(context)?;
+        context.tuple(&[tag, modules])
+    }
+}
+
+struct LiveLoadedModules(Vec<(Atom, LoadedFilename)>);
+
+impl Encode for LiveLoadedModules {
+    fn selected_owned_role_count(&self) -> usize {
+        self.0
+            .iter()
+            .filter(|(_, name)| matches!(name, LoadedFilename::Term(_)))
+            .count()
+    }
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        // Stage in role order, then assemble the list in reverse without
+        // reordering the source cohort's arbitrary owned filenames.
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(self.0.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        for (module, filename) in &self.0 {
+            let module = context.atom(module.clone())?;
+            let filename = match filename {
+                LoadedFilename::Path(path) => {
+                    let text = path.to_string_lossy();
+                    let mut tail = context.nil()?;
+                    for character in text.chars().rev() {
+                        let head = u32::from(character).encode_selected(context)?;
+                        tail = context.cons(head, tail)?;
+                    }
+                    tail
+                }
+                LoadedFilename::IntegerList(items) => items.encode_selected(context)?,
+                LoadedFilename::Atom(name) => context.atom(
+                    Atom::from_utf8(name.as_bytes())
+                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?,
+                LoadedFilename::Term(owner) => context.owned_role(owner.clone())?,
+            };
+            rows.push(context.tuple(&[module, filename])?);
+        }
+        let mut tail = context.nil()?;
+        for row in rows.into_iter().rev() {
+            tail = context.cons(row, tail)?;
+        }
+        Ok(tail)
+    }
+}
+
+fn live_all_loaded(code_server: &Mutex<CodeServer>) -> LiveLoadedModules {
+    let server = code_server
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut records = server
+        .iter()
+        .filter(|(_, entry)| entry.current_module().is_some())
+        .map(|(module, entry)| {
+            (
+                module.clone(),
+                entry
+                    .source_path
+                    .clone()
+                    .unwrap_or_else(|| LoadedFilename::Atom("preloaded".to_owned())),
+            )
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    for module in server.preloaded_names() {
+        records
+            .entry(module.clone())
+            .or_insert_with(|| LoadedFilename::Atom("preloaded".to_owned()));
+    }
+    drop(server);
+    LiveLoadedModules(records.into_iter().collect())
 }

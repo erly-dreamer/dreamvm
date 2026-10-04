@@ -907,7 +907,7 @@ The `beam` feature adds adapters for runtime-owned OTP services:
 | Adapter | Responsibility |
 | --- | --- |
 | `install_file_server_2` | File server and per-open file device processes |
-| `install_code_host` | Snapshot queries for loaded object code |
+| `install_code_host` | Snapshot object-code queries and live canonical loaded-module queries |
 | `install_io_host` | Group-leader I/O protocol device |
 | `install_global_host` | Local global-name registration and lookup |
 | `install_net_kernel_host` | Node state, connect requests, tick synchronization, and node event forwarding |

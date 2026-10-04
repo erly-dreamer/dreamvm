@@ -102,6 +102,12 @@ transition rejects rebinding while an old incarnation remains active, and only
 the complete distribution-stop owner may return it to the non-distributed
 snapshot.
 
+The typed PID send and gen-call source helpers enqueue through the same
+selected host-send lane. They retain the caller-owned reply DTO until selected
+preparation admits its exact graph roles; they do not construct ETF copies or
+introduce another delivery authority. The code query host uses these helpers
+for live loaded-module filenames and the original inbound reply tag.
+
 The `HostOp` surface covers:
 
 - local, registered-name, alias, remote-pid, and remote-name sends;

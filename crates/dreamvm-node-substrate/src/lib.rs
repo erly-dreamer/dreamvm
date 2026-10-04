@@ -834,6 +834,55 @@ impl DreamSubstrateTx {
             })
     }
 
+    /// Queue a typed value through the existing selected host-send authority.
+    ///
+    /// # Errors
+    /// Returns the exact unconsumed source if the sender lane is closed.
+    #[doc(hidden)]
+    pub fn send_typed_pid<T: dreamvm_messaging::runtime::Encode + Send + 'static>(
+        &mut self,
+        target: erly_symbols::Pid,
+        message: T,
+    ) -> Result<(), SelectedHostSendSource> {
+        let dest = if self.is_local_pid(&target) {
+            SendDest::LocalPid(self.import_source_erased_pid(target))
+        } else {
+            SendDest::RemotePid(DreamPid::external(target))
+        };
+        let source = SelectedHostSendSource::from_typed(message);
+        self.tx.send_host_source(self.send_from(), dest, source)
+    }
+
+    /// Reply with the original owned tag and unrestricted typed value.
+    ///
+    /// # Errors
+    /// Returns the exact source if the sender lane is closed.
+    #[doc(hidden)]
+    pub fn reply_gen_call_source_typed<T: dreamvm_messaging::runtime::Encode + Send + 'static>(
+        &mut self,
+        envelope: &GenCallEnvelope,
+        reply: T,
+    ) -> Result<(), SelectedHostSendSource> {
+        let dest = match &envelope.tag {
+            GenCallTag::Alias { alias_ref, .. } => {
+                let alias_ref = self.import_source_erased_ref(alias_ref.clone());
+                if alias_ref.local_parts(&self.identity_domain).is_some() {
+                    SendDest::LocalAliasRef { alias_ref }
+                } else {
+                    SendDest::AliasRef { alias_ref }
+                }
+            }
+            GenCallTag::Mref(_) if self.is_local_pid(&envelope.from_pid) => {
+                SendDest::LocalPid(self.import_source_erased_pid(envelope.from_pid.clone()))
+            }
+            GenCallTag::Mref(_) => {
+                SendDest::RemotePid(DreamPid::external(envelope.from_pid.clone()))
+            }
+        };
+        let source = SelectedHostSendSource::from_typed(reply);
+        self.tx.send_host_source(self.send_from(), dest, source)
+    }
+
     /// Seal and enqueue one selected resident reply without constructing a
     /// DREAM term off-slot.
     #[doc(hidden)]
