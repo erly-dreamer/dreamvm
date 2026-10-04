@@ -2093,3 +2093,8 @@ trace keeps its preadmitted return alternatives in the existing root slab and
 retains only their qualified IDs with the request. A pending target completion
 is nonterminal and cannot resubmit an accepted effect. Exception retirement
 releases these caller holders through the existing contained cleanup path.
+
+Trace parsers retain their source-free admission cohort in the same yielding
+wrapper as argument roots. A busy code permission parks that wrapper without
+replacing its continuation. Owner-bound wake recipes resume the same parser;
+terminal and cancellation cleanup transfer the cohort to post-lease retirement.

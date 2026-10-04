@@ -12635,6 +12635,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 task.interp.charge_resident_yielding_reductions(reductions);
                 task.interp
                     .restore_resident_yielding_continuation(continuation)?;
+                if let Some(retry) = task.interp.take_resident_yielding_trace_admission_retry() {
+                    task.interp.park_resident_trace_admission()?;
+                    let future: dreamvm_error::TrapFuture = Box::pin(async move {
+                        retry.wait().await;
+                        dreamvm_error::TrapCompletion::Resume(Box::new(TraceAdmissionReadyRecipe))
+                    });
+                    let pid = self.process().pid.clone();
+                    if !ResidentOwner::install_pending_trap(&mut self.context, &pid, future) {
+                        return Err(dreamvm_error::YieldingResumeFailure::RootInventory);
+                    }
+                    return Ok(RunningYieldingSlice::TrapInstalled);
+                }
                 Ok(RunningYieldingSlice::Yielded)
             }
             (
@@ -41784,6 +41796,18 @@ impl dreamvm_error::MailboxResumeDestination for RunningMailboxResumeDestination
 }
 
 #[cfg(feature = "beam")]
+struct TraceAdmissionReadyRecipe;
+#[cfg(feature = "beam")]
+impl dreamvm_error::ResumeRecipe for TraceAdmissionReadyRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        context.resume_trace_admission()
+    }
+}
+
+#[cfg(feature = "beam")]
 struct RunningYieldingResumeDestination<'resume, 'scope> {
     resident: &'resume mut ActiveBeamKernelResidentScope<'scope>,
     task: &'resume mut crate::Task<crate::LatencyPolicy>,
@@ -42590,8 +42614,11 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             &self.environment.bifs.bif_table,
             &self.environment.bifs.process_bif_table,
             self.resident.services.identity_domain(),
-        ).map_err(|incident| {
-            crate::host_attachment::retire_panic_contained(incident);
+        )
+        .map_err(|incident| {
+            self.task.interp.retain_resident_code_mutation_retirement(
+                dreamvm_interp::ResidentCodeMutationRetirement::Incident(incident),
+            );
             Failure::BackendInvariant
         })?;
         match progress {
@@ -52652,6 +52679,35 @@ impl ProcessKernel {
         result.map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn install_parked_trace_admission_ready(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Result<(), dreamvm_error::ResumeFailure> {
+        use dreamvm_error::{ResumeFailure, ResumeFailureKind};
+        let mut lease = self
+            .residents
+            .lease_pid(pid)
+            .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?
+            .ok_or_else(|| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?;
+        let result = lease.with_active_beam(|scope| {
+            let (task, _, _, resident) = scope.into_parts();
+            if resident.process().status != ProcessStatus::TrapWaiting
+                || resident.process().pending_trap.is_some()
+                || task.interp.has_resident_exception()
+            {
+                return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
+            }
+            task.interp
+                .restore_parked_trace_admission()
+                .map_err(|_| ResumeFailure::new(ResumeFailureKind::Install, false))
+        });
+        lease
+            .restore_origin()
+            .expect("trace admission restores its exact parked owner");
+        result.map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?
+    }
+
     /// Restore a completed regex builder under the exact parked resident lease.
     #[cfg(feature = "beam")]
     pub(crate) fn install_parked_regex_continuation(
@@ -52732,7 +52788,8 @@ impl ProcessKernel {
                         || if direct_process_bif {
                             !task.interp.finish_parked_rustler_call_resume()
                         } else {
-                            !task.interp.finish_parked_regex_resume()
+                            !task.interp.finish_parked_trace_admission()
+                                && !task.interp.finish_parked_regex_resume()
                         }
                     {
                         return false;

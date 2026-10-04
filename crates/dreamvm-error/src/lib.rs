@@ -1005,6 +1005,11 @@ pub trait ResumeDestination {
         Err(ResumeFailure::new(ResumeFailureKind::Install, false))
     }
 
+    /// Restore the exact yielding wrapper after its trace permission wait.
+    fn install_trace_admission_ready(&mut self) -> Result<(), ResumeFailure> {
+        Err(ResumeFailure::new(ResumeFailureKind::Install, false))
+    }
+
     /// Restore a completed regex worker's bounded result builder into its
     /// existing parked yielding holder without publishing a return value.
     fn install_regex_continuation(
@@ -1077,6 +1082,17 @@ impl<'resume> ResumeContext<'resume> {
         Ok(ResumeDisposition {
             kind: ResumeDispositionKind::Continued,
         })
+    }
+
+    /// Resume a retained trace parser after its exact permission becomes available.
+    ///
+    /// # Errors
+    /// Rejects a missing or incompatible parked wrapper.
+    pub fn resume_trace_admission(&mut self) -> Result<ResumeDisposition, ResumeFailure> {
+        self.begin_attempt()?;
+        self.destination.install_trace_admission_ready()?;
+        self.terminal = ResumeContextTerminal::Continued;
+        Ok(ResumeDisposition { kind: ResumeDispositionKind::Continued })
     }
 
     /// Restore one completed regex result builder without repeating engine work.

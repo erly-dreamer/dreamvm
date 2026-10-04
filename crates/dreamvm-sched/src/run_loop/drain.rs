@@ -570,6 +570,10 @@ impl ResumeDestination for ParkedTrapResumeDestination<'_> {
             .install_parked_rustler_call_completion(self.pid, request)
     }
 
+    fn install_trace_admission_ready(&mut self) -> Result<(), dreamvm_error::ResumeFailure> {
+        self.kernel.install_parked_trace_admission_ready(self.pid)
+    }
+
     fn install_regex_continuation(
         &mut self,
         continuation: Box<dyn dreamvm_error::YieldingBifContinuation + Send>,

@@ -5788,6 +5788,8 @@ pub struct ResidentNifInitResultReceipt {
 // Preserve the admitted owner without a new allocation during cleanup.
 #[allow(clippy::large_enum_variant)]
 pub enum ResidentCodeMutationRetirement {
+    TraceAdmission(Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>),
+    Incident(Box<dyn std::any::Any + Send>),
     Permission(dreamvm_code_server::CodePermission),
     Attempt {
         attempt: dreamvm_code_server::ModuleNifLoadAttempt,
@@ -5799,6 +5801,8 @@ impl ResidentCodeMutationRetirement {
     /// Release exclusion and retire callback owners after leaving all guards.
     pub fn retire(self) -> std::thread::Result<()> {
         match self {
+            Self::TraceAdmission(admission) => admission.retire(),
+            Self::Incident(incident) => Err(incident),
             Self::Permission(permission) => permission.release(),
             Self::Attempt { attempt, rollback } => {
                 let attempt = if let Some(code) = rollback.as_ref() {
@@ -12515,6 +12519,8 @@ enum ResidentYieldingParkedPurpose {
     },
     RegexWaiting,
     RegexReady,
+    TraceAdmissionWaiting,
+    TraceAdmissionReady,
 }
 
 struct ResidentYieldingTraceChange {
@@ -23700,6 +23706,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Option<ResidentCodeMutationRetirement> {
         if let Some(retirement) = self.resident_code_mutation_retirement.take() {
             return Some(retirement);
+        }
+        if let Some(admission) = self.yielding_bif.as_mut()
+            .and_then(|wrapper| wrapper.trace_admission.take()) {
+            return Some(ResidentCodeMutationRetirement::TraceAdmission(admission));
         }
         let holder = self.resident_nif_init.as_mut()?;
         let attempt = holder.attempt.take()?;
@@ -41288,10 +41298,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// exception has published.
     #[doc(hidden)]
     pub fn finish_resident_yielding_bif(&mut self) {
-        let wrapper = self
+        let mut wrapper = self
             .yielding_bif
             .take()
             .expect("a yielding terminal retires one resident wrapper");
+        if let Some(admission) = wrapper.trace_admission.take() {
+            self.retain_resident_code_mutation_retirement(
+                ResidentCodeMutationRetirement::TraceAdmission(admission));
+        }
         assert!(
             wrapper.continuation.is_none(),
             "a yielding terminal cannot retire an unconsumed continuation"
@@ -42093,6 +42107,43 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[must_use]
     pub fn resident_yielding_trap_is_unguarded(&self) -> bool {
         self.yielding_bif.is_some() && self.yielding_bif_fail == Label::NO_FAIL
+    }
+
+    /// Park the same trace parser and roots while its permission is busy.
+    #[doc(hidden)]
+    pub fn park_resident_trace_admission(&mut self) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::YieldingResumeFailure as Failure;
+        if !self.resident_yielding_trap_is_unguarded() { return Err(Failure::InvalidRoot); }
+        let wrapper = self.yielding_bif.as_mut().ok_or(Failure::InvalidRoot)?;
+        if wrapper.continuation.is_none() || wrapper.parked_purpose.is_some() {
+            return Err(Failure::InvalidRoot);
+        }
+        wrapper.parked_purpose = Some(ResidentYieldingParkedPurpose::TraceAdmissionWaiting);
+        Ok(())
+    }
+
+    /// Restore only the exact parked trace admission purpose.
+    #[doc(hidden)]
+    pub fn restore_parked_trace_admission(&mut self) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::YieldingResumeFailure as Failure;
+        let wrapper = self.yielding_bif.as_mut().ok_or(Failure::InvalidRoot)?;
+        if wrapper.continuation.is_none() || !matches!(wrapper.parked_purpose,
+            Some(ResidentYieldingParkedPurpose::TraceAdmissionWaiting)) {
+            return Err(Failure::InvalidRoot);
+        }
+        wrapper.parked_purpose = Some(ResidentYieldingParkedPurpose::TraceAdmissionReady);
+        Ok(())
+    }
+
+    /// Complete the owner-bound wake without replacing the parser or roots.
+    #[doc(hidden)]
+    pub fn finish_parked_trace_admission(&mut self) -> bool {
+        let Some(wrapper) = self.yielding_bif.as_mut() else { return false; };
+        if !matches!(wrapper.parked_purpose, Some(ResidentYieldingParkedPurpose::TraceAdmissionReady)) {
+            return false;
+        }
+        wrapper.parked_purpose = None;
+        true
     }
 
     /// Park a regex worker without detaching the existing argument/root holder.
