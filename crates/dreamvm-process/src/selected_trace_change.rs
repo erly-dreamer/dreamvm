@@ -34,6 +34,43 @@ pub struct SelectedTraceChangeRequest {
     pub ack: SelectedTraceChangeAck,
 }
 
+impl SelectedTraceChangeRequest {
+    /// Retire an unsubmitted source after leaving all code and resident guards.
+    /// The acknowledgement settles only after every owning cleanup is attempted.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first cleanup incident after retiring all retained sources.
+    pub fn retire(self) -> std::thread::Result<()> {
+        let Self {
+            request,
+            session,
+            admission,
+            probe,
+            ack,
+        } = self;
+        let mut first = None;
+        for result in [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(request))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(session))),
+            probe.map_or(Ok(()), |probe| probe.retire()),
+            admission.map_or(Ok(()), |admission| admission.retire()),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ack.complete(SelectedTraceChangeOutcome::Retired);
+            })),
+        ] {
+            if let Err(incident) = result {
+                if first.is_none() {
+                    first = Some(incident);
+                } else {
+                    crate::table::retire_caught_incident_contained(incident);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+}
+
 impl std::fmt::Debug for SelectedTraceChangeRequest {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -295,6 +332,14 @@ impl SelectedTraceChangeContinuation {
             wait,
             refused: None,
         }
+    }
+
+    /// Withdraw only a source that has not transferred to the target owner.
+    ///
+    /// The caller must retire it outside all guards. Accepted publication leaves
+    /// no source here, so caller cancellation cannot release target exclusion.
+    pub fn take_unsubmitted_source(&mut self) -> Option<SelectedTraceChangeRequest> {
+        self.source.take()
     }
 
     /// Advance admission or observe its already accepted target completion.

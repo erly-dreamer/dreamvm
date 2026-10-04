@@ -63744,10 +63744,11 @@ impl ProcessKernel {
                     NifCallOutcome::Return(value) => {
                         value.atom().is_none_or(|atom| atom.as_str() != "remove")
                     }
-                    NifCallOutcome::Raise(_) => {
-                        callback.result = Some(outcome);
-                        return Ok(Err(Outcome::Retired));
-                    }
+                    // OTP converts a callback exception to THE_NON_VALUE;
+                    // trace_status treats every non-remove result as enabled.
+                    NifCallOutcome::Raise(_)
+                    | NifCallOutcome::BadArg
+                    | NifCallOutcome::Panicked => true,
                 });
                 callback.result = Some(outcome);
                 Ok(Ok(true))
@@ -64425,6 +64426,14 @@ impl ProcessKernel {
                 };
                 match sessions.prepare_selected_link_trace_target(&resident_pid, inheritance) {
                     Ok(prepared) => Some(prepared),
+                    Err(dreamvm_trace::registry::SelectedTraceePublicationRejection::IdentityExhausted) => {
+                        // A finite identity namespace cannot recover by retrying
+                        // this same front. Release the registry before terminal work.
+                        drop(trace_sessions);
+                        self.exit_process(&resident_pid, ExitReason::SystemLimit);
+                        progressed = true;
+                        break;
+                    }
                     Err(_) => break,
                 }
             } else {
