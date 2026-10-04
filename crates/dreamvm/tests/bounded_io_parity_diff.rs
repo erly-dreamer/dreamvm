@@ -65,6 +65,12 @@ fn bounded_io_and_system_edges_match_pinned_otp() {
     }
 
     let mut vm = Vm::new();
+    // The fixture calls genuine OTP wrappers through the ordinary code path.
+    let otp =
+        dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP must be installed");
+    vm.configure_code_path(dreamvm_code_server::CodePath::from_dirs(
+        otp.ebin_dirs().expect("pinned OTP code path"),
+    ));
     vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("bounded_io_parity"))
         .expect("bounded_io_parity.beam must load");
     let actual = vm

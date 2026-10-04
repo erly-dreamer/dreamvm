@@ -6,6 +6,12 @@ mod selected_value;
 
 fn load_and_warm() -> Vm {
     let mut vm = Vm::new();
+    // The fixture calls genuine OTP wrappers through the ordinary code path.
+    let otp =
+        dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP must be installed");
+    vm.configure_code_path(dreamvm_code_server::CodePath::from_dirs(
+        otp.ebin_dirs().expect("pinned OTP code path"),
+    ));
     vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
         "jit_recursion_callout_leaf",
     ))
