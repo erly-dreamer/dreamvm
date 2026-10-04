@@ -60,6 +60,7 @@ pub(crate) enum PendingResidentMaterialization {
     CallTrace(PendingResidentCallTrace),
     NameRegistry(PendingResidentNameRegistry),
     RootlessTrace(crate::process_kernel::PendingSelectedRootlessTrace),
+    FailedNativeBuild(PendingNativeBuildRetirement),
     FiberEval(PendingResidentFiberEval),
     FiberResolver(PendingResidentFiberResolver),
     FiberExit(PendingResidentFiberExit),
@@ -71,6 +72,165 @@ pub(crate) enum PendingResidentMaterialization {
     InetControl(PendingResidentInetControl),
     ReceiveRemoval(PendingResidentReceiveRemoval),
     ExceptionFrom(PendingResidentExceptionFromSequence),
+}
+
+/// Cleanup-only phase of the original native build transaction.
+/// All sources are canonical owned roles or destination-neutral recipes;
+/// no resident execution word is retained here. Retrying exception preparation
+/// must select the terminal again without advancing the failed producer.
+#[allow(clippy::large_enum_variant)]
+pub(crate) struct PendingNativeBuildRetirement {
+    pub(crate) source: Option<PendingNativeResidentSendSource>,
+    pub(crate) purpose: PendingNativeBuildPurpose,
+}
+
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum PendingNativeBuildPurpose {
+    Eval {
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        deadline_ms: u64,
+        remaining: Vec<dreamvm_nif::SelectedEncodeRecipe>,
+        arguments: Vec<dreamvm_term::OwnedTerm>,
+    },
+    ResolverName {
+        module: erly_symbols::Atom,
+        built_name: Option<dreamvm_term::OwnedTerm>,
+        operation: PendingResidentFiberResolverOperation,
+    },
+    ResolverPayload {
+        module: erly_symbols::Atom,
+        name: dreamvm_term::OwnedTerm,
+        call_deadline: Option<Option<u64>>,
+    },
+    Exit {
+        destination: PendingResidentFiberExitDestination,
+        trace_target: dreamvm_process::ResidentSendTraceTarget,
+    },
+    Timer {
+        destination: dreamvm_timer::SelectedTimerDestination,
+        deadline: u64,
+        timer_ref: dreamvm_term::Ref,
+        kind: dreamvm_timer::DeliveryKind,
+        final_payload: bool,
+    },
+    GenCall {
+        target: PendingResidentFiberGenCallTarget,
+        reply_ref: dreamvm_term::Ref,
+        deadline_abs: Option<u64>,
+    },
+    MultiCall(PendingResidentFiberMultiCallScatter),
+    Send {
+        destination: PendingResidentSendDestination,
+        trace_target: dreamvm_process::ResidentSendTraceTarget,
+        seq_trace_receiver: Option<dreamvm_process::ResidentSeqTraceSendReceiver>,
+        operation: dreamvm_process::ResidentSendTraceOperation,
+        routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
+        ordinary: Vec<PendingResidentOrdinarySendTrace>,
+        completion: PendingResidentSendCompletion,
+    },
+}
+
+impl PendingNativeBuildRetirement {
+    pub(crate) fn retire(self) -> std::thread::Result<()> {
+        let mut first = None;
+        let mut retain = |result: std::thread::Result<()>| {
+            if let Err(incident) = result {
+                if first.is_none() {
+                    first = Some(incident);
+                } else {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
+        };
+        retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(self.source),
+        )));
+        match self.purpose {
+            PendingNativeBuildPurpose::Send {
+                destination,
+                trace_target,
+                seq_trace_receiver,
+                operation,
+                routes,
+                ordinary,
+                completion,
+            } => {
+                for event in ordinary {
+                    let result = match event {
+                        PendingResidentOrdinarySendTrace::ModuleEvent(event)
+                        | PendingResidentOrdinarySendTrace::PreparedModuleEvent(event)
+                        | PendingResidentOrdinarySendTrace::CallbackReady(event) => event.retire(),
+                        other => {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(other)))
+                        }
+                    };
+                    retain(result);
+                }
+                retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || {
+                        drop((
+                            destination,
+                            trace_target,
+                            seq_trace_receiver,
+                            operation,
+                            routes,
+                            completion,
+                        ))
+                    },
+                )));
+            }
+            PendingNativeBuildPurpose::Eval {
+                module,
+                function,
+                deadline_ms,
+                remaining,
+                arguments,
+            } => retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop((module, function, deadline_ms, remaining, arguments)),
+            ))),
+            PendingNativeBuildPurpose::ResolverName {
+                module,
+                built_name,
+                operation,
+            } => retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop((module, built_name, operation)),
+            ))),
+            PendingNativeBuildPurpose::ResolverPayload {
+                module,
+                name,
+                call_deadline,
+            } => retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop((module, name, call_deadline)),
+            ))),
+            PendingNativeBuildPurpose::Exit {
+                destination,
+                trace_target,
+            } => retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop((destination, trace_target)),
+            ))),
+            PendingNativeBuildPurpose::Timer {
+                destination,
+                deadline,
+                timer_ref,
+                kind,
+                final_payload,
+            } => retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop((destination, deadline, timer_ref, kind, final_payload)),
+            ))),
+            PendingNativeBuildPurpose::GenCall {
+                target,
+                reply_ref,
+                deadline_abs,
+            } => retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop((target, reply_ref, deadline_abs)),
+            ))),
+            PendingNativeBuildPurpose::MultiCall(scatter) => retain(std::panic::catch_unwind(
+                std::panic::AssertUnwindSafe(|| drop(scatter)),
+            )),
+        }
+        first.map_or(Ok(()), Err)
+    }
 }
 
 /// One scalar selected BEAM-fiber process relationship operation.

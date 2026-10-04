@@ -1010,7 +1010,7 @@ enum RunningNativeEncodeBuild {
         retirement_incident: bool,
     },
     Retry(crate::selected_timer_arm::PendingNativeResidentSendSource),
-    Fatal,
+    Fatal(Option<crate::selected_timer_arm::PendingNativeResidentSendSource>),
 }
 
 /// One bounded selected fiber Eval argument-build pass.
@@ -1305,20 +1305,35 @@ fn finish_selected_native_fiber_no_process(
     }
 }
 
-#[cfg(feature = "beam")]
 impl RunningNativeEncodeBuild {
+    fn fatal(
+        owned: &mut Option<Vec<OwnedTerm>>,
+        plan: &mut Option<dreamvm_term::PreparedTermBuildPlan>,
+    ) -> Self {
+        let source = match (owned.take(), plan.take()) {
+            (Some(owned), Some(plan)) => Some(
+                crate::selected_timer_arm::PendingNativeResidentSendSource::Build { owned, plan },
+            ),
+            (None, None) => None,
+            _ => unreachable!("a native build retains or consumes both recipe components"),
+        };
+        Self::Fatal(source)
+    }
+
     fn retry(
         owned: &mut Option<Vec<dreamvm_term::OwnedTerm>>,
         plan: &mut Option<dreamvm_term::PreparedTermBuildPlan>,
     ) -> Self {
-        Self::Retry(crate::task::PendingNativeResidentSendSource::Build {
-            owned: owned
-                .take()
-                .expect("a prepublication native build retains its owned roles"),
-            plan: plan
-                .take()
-                .expect("a prepublication native build retains its semantic plan"),
-        })
+        Self::Retry(
+            crate::selected_timer_arm::PendingNativeResidentSendSource::Build {
+                owned: owned
+                    .take()
+                    .expect("a prepublication native build retains its owned roles"),
+                plan: plan
+                    .take()
+                    .expect("a prepublication native build retains its semantic plan"),
+            },
+        )
     }
 }
 
@@ -11171,6 +11186,7 @@ impl PreparedResidentTerminal {
                             | crate::task::PendingResidentMaterialization::Send(_)
                             | crate::task::PendingResidentMaterialization::NameRegistry(_)
                             | crate::task::PendingResidentMaterialization::RootlessTrace(_)
+                            | crate::task::PendingResidentMaterialization::FailedNativeBuild(_)
                     )
                 ) {
                     assert!(self.trace_callback_retirement.is_none());
@@ -11455,6 +11471,9 @@ fn finish_prepared_resident_close(
     #[cfg(feature = "beam")]
     if let Some(retirement) = prepared.trace_callback_retirement.take() {
         match retirement {
+            crate::task::PendingResidentMaterialization::FailedNativeBuild(pending) => {
+                retain_first_panic(pending.retire(), &mut first)
+            }
             crate::task::PendingResidentMaterialization::CallTrace(pending) => {
                 retain_first_panic(pending.retire(), &mut first)
             }
@@ -14634,6 +14653,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    fn retain_failed_native_build(
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        source: Option<crate::task::PendingNativeResidentSendSource>,
+        purpose: crate::task::PendingNativeBuildPurpose,
+    ) {
+        assert!(task.pending_resident_materialization.is_none());
+        task.pending_resident_materialization = Some(
+            crate::task::PendingResidentMaterialization::FailedNativeBuild(
+                crate::task::PendingNativeBuildRetirement { source, purpose },
+            ),
+        );
+    }
+
     /// Build one destination-neutral native encoding under the sender owner.
     fn build_running_native_send_source(
         &mut self,
@@ -14689,12 +14721,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let installer = match installer {
                     Ok(installer) => installer,
                     Err(
-                        PreparationFailure::Inventory(_)
+                        PreparationFailure::Inventory(
+                            crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                        )
                         | PreparationFailure::RootScratchAllocationFailure,
                     ) => return RunningNativeEncodeBuild::retry(&mut owned, &mut plan),
-                    Err(PreparationFailure::TermDomain(_) | PreparationFailure::Build(_)) => {
-                        return RunningNativeEncodeBuild::Fatal;
-                    }
+                    Err(_) => return RunningNativeEncodeBuild::fatal(&mut owned, &mut plan),
                 };
                 let retained_zero_roots = retained_zero_roots
                     .expect("a prepared native encoding admitted every running root");
@@ -14708,15 +14740,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Err(ProcessRecoverableOwnedTermBuildFailure::Install {
                         owned,
                         plan,
-                        failure: _,
-                    }) => RunningNativeEncodeBuild::Retry(PendingNativeResidentSendSource::Build {
-                        owned,
-                        plan,
-                    }),
+                        failure,
+                    }) => {
+                        let source = PendingNativeResidentSendSource::Build { owned, plan };
+                        if failure.rejection
+                            == dreamvm_term::RegionSetFragmentInstallRejection::AllocationFailure
+                            && !failure.retirement_incident
+                        {
+                            RunningNativeEncodeBuild::Retry(source)
+                        } else {
+                            RunningNativeEncodeBuild::Fatal(Some(source))
+                        }
+                    }
                     Err(
                         ProcessRecoverableOwnedTermBuildFailure::Detach { .. }
                         | ProcessRecoverableOwnedTermBuildFailure::Publication { .. },
-                    ) => RunningNativeEncodeBuild::Fatal,
+                    ) => RunningNativeEncodeBuild::Fatal(None),
                 };
                 drop(retained_zero_roots);
                 result
@@ -14724,7 +14763,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         );
         match attempt {
             Ok(attempt) => attempt,
-            Err(_) => RunningNativeEncodeBuild::retry(&mut owned, &mut plan),
+            Err(_) => RunningNativeEncodeBuild::fatal(&mut owned, &mut plan),
         }
     }
 
@@ -14785,10 +14824,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 source,
                 retirement_incident: true,
             } => {
-                if let Some(incident) = retire_selected_send_values((remaining, source, arguments))
-                {
-                    crate::host_attachment::retire_panic_contained(incident);
-                }
+                Self::retain_failed_native_build(
+                    task,
+                    Some(PendingNativeResidentSendSource::Owned(source)),
+                    crate::task::PendingNativeBuildPurpose::Eval {
+                        module,
+                        function,
+                        deadline_ms,
+                        remaining,
+                        arguments,
+                    },
+                );
                 RunningResidentFiberEvalSettlement::Fatal
             }
             RunningNativeEncodeBuild::Retry(current) => {
@@ -14801,10 +14847,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     arguments,
                 ))
             }
-            RunningNativeEncodeBuild::Fatal => {
-                if let Some(incident) = retire_selected_send_values((remaining, arguments)) {
-                    crate::host_attachment::retire_panic_contained(incident);
-                }
+            RunningNativeEncodeBuild::Fatal(source) => {
+                Self::retain_failed_native_build(
+                    task,
+                    source,
+                    crate::task::PendingNativeBuildPurpose::Eval {
+                        module,
+                        function,
+                        deadline_ms,
+                        remaining,
+                        arguments,
+                    },
+                );
                 RunningResidentFiberEvalSettlement::Fatal
             }
         }
@@ -14839,9 +14893,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     source,
                     retirement_incident: true,
                 } => {
-                    if let Some(incident) = retire_selected_send_values((source, operation)) {
-                        crate::host_attachment::retire_panic_contained(incident);
-                    }
+                    Self::retain_failed_native_build(
+                        task,
+                        Some(crate::task::PendingNativeResidentSendSource::Owned(source)),
+                        crate::task::PendingNativeBuildPurpose::ResolverName {
+                            module,
+                            built_name,
+                            operation,
+                        },
+                    );
                     RunningResidentFiberResolverSettlement::Fatal
                 }
                 RunningNativeEncodeBuild::Retry(name_source) => {
@@ -14854,10 +14914,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         ),
                     )
                 }
-                RunningNativeEncodeBuild::Fatal => {
-                    drop(PendingResidentFiberResolver::from_parts(
-                        module, None, built_name, operation,
-                    ));
+                RunningNativeEncodeBuild::Fatal(source) => {
+                    Self::retain_failed_native_build(
+                        task,
+                        source,
+                        crate::task::PendingNativeBuildPurpose::ResolverName {
+                            module,
+                            built_name,
+                            operation,
+                        },
+                    );
                     RunningResidentFiberResolverSettlement::Fatal
                 }
             };
@@ -14883,9 +14949,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         source,
                         retirement_incident: true,
                     } => {
-                        if let Some(incident) = retire_selected_send_values((name, source)) {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
+                        Self::retain_failed_native_build(
+                            task,
+                            Some(crate::task::PendingNativeResidentSendSource::Owned(source)),
+                            crate::task::PendingNativeBuildPurpose::ResolverPayload {
+                                module,
+                                name,
+                                call_deadline: None,
+                            },
+                        );
                         RunningResidentFiberResolverSettlement::Fatal
                     }
                     RunningNativeEncodeBuild::Retry(message) => {
@@ -14898,10 +14970,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             ),
                         )
                     }
-                    RunningNativeEncodeBuild::Fatal => {
-                        if let Some(incident) = retire_selected_send_values(name) {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
+                    RunningNativeEncodeBuild::Fatal(source) => {
+                        Self::retain_failed_native_build(
+                            task,
+                            source,
+                            crate::task::PendingNativeBuildPurpose::ResolverPayload {
+                                module,
+                                name,
+                                call_deadline: None,
+                            },
+                        );
                         RunningResidentFiberResolverSettlement::Fatal
                     }
                 }
@@ -14925,9 +15003,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     source,
                     retirement_incident: true,
                 } => {
-                    if let Some(incident) = retire_selected_send_values((name, source)) {
-                        crate::host_attachment::retire_panic_contained(incident);
-                    }
+                    Self::retain_failed_native_build(
+                        task,
+                        Some(crate::task::PendingNativeResidentSendSource::Owned(source)),
+                        crate::task::PendingNativeBuildPurpose::ResolverPayload {
+                            module,
+                            name,
+                            call_deadline: Some(deadline_ms),
+                        },
+                    );
                     RunningResidentFiberResolverSettlement::Fatal
                 }
                 RunningNativeEncodeBuild::Retry(request) => {
@@ -14943,10 +15027,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         ),
                     )
                 }
-                RunningNativeEncodeBuild::Fatal => {
-                    if let Some(incident) = retire_selected_send_values(name) {
-                        crate::host_attachment::retire_panic_contained(incident);
-                    }
+                RunningNativeEncodeBuild::Fatal(source) => {
+                    Self::retain_failed_native_build(
+                        task,
+                        source,
+                        crate::task::PendingNativeBuildPurpose::ResolverPayload {
+                            module,
+                            name,
+                            call_deadline: Some(deadline_ms),
+                        },
+                    );
                     RunningResidentFiberResolverSettlement::Fatal
                 }
             },
@@ -15791,9 +15881,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         source,
                         retirement_incident: true,
                     } => {
-                        if let Some(incident) = retire_selected_send_values((destination, source)) {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
+                        Self::retain_failed_native_build(
+                            task,
+                            Some(crate::task::PendingNativeResidentSendSource::Owned(source)),
+                            crate::task::PendingNativeBuildPurpose::Exit {
+                                destination,
+                                trace_target,
+                            },
+                        );
                         return RunningResidentFiberExitSettlement::Fatal;
                     }
                     RunningNativeEncodeBuild::Retry(source) => {
@@ -15808,10 +15903,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             PendingResidentFiberExit::Unprepared { target, source },
                         );
                     }
-                    RunningNativeEncodeBuild::Fatal => {
-                        if let Some(incident) = retire_selected_send_values(destination) {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
+                    RunningNativeEncodeBuild::Fatal(source) => {
+                        Self::retain_failed_native_build(
+                            task,
+                            source,
+                            crate::task::PendingNativeBuildPurpose::Exit {
+                                destination,
+                                trace_target,
+                            },
+                        );
                         return RunningResidentFiberExitSettlement::Fatal;
                     }
                 };
@@ -16167,7 +16267,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 source,
                 retirement_incident: true,
             } => {
-                retire_contained(source);
+                Self::retain_failed_native_build(
+                    task,
+                    Some(crate::task::PendingNativeResidentSendSource::Owned(source)),
+                    crate::task::PendingNativeBuildPurpose::Timer {
+                        destination,
+                        deadline,
+                        timer_ref,
+                        kind,
+                        final_payload,
+                    },
+                );
                 return RunningResidentFiberTimerSettlement::Fatal;
             }
             RunningNativeEncodeBuild::Retry(source) => {
@@ -16190,7 +16300,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     ),
                 );
             }
-            RunningNativeEncodeBuild::Fatal => {
+            RunningNativeEncodeBuild::Fatal(source) => {
+                Self::retain_failed_native_build(
+                    task,
+                    source,
+                    crate::task::PendingNativeBuildPurpose::Timer {
+                        destination,
+                        deadline,
+                        timer_ref,
+                        kind,
+                        final_payload,
+                    },
+                );
                 return RunningResidentFiberTimerSettlement::Fatal;
             }
         };
@@ -16284,9 +16405,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         source,
                         retirement_incident: true,
                     } => {
-                        if let Some(incident) = retire_selected_send_values(source) {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
+                        Self::retain_failed_native_build(
+                            task,
+                            Some(crate::task::PendingNativeResidentSendSource::Owned(source)),
+                            crate::task::PendingNativeBuildPurpose::GenCall {
+                                target,
+                                reply_ref,
+                                deadline_abs,
+                            },
+                        );
                         return RunningResidentFiberGenCallSettlement::Fatal;
                     }
                     RunningNativeEncodeBuild::Retry(source) => {
@@ -16299,7 +16426,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             ),
                         );
                     }
-                    RunningNativeEncodeBuild::Fatal => {
+                    RunningNativeEncodeBuild::Fatal(source) => {
+                        Self::retain_failed_native_build(
+                            task,
+                            source,
+                            crate::task::PendingNativeBuildPurpose::GenCall {
+                                target,
+                                reply_ref,
+                                deadline_abs,
+                            },
+                        );
                         return RunningResidentFiberGenCallSettlement::Fatal;
                     }
                 }
@@ -17062,9 +17198,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 source,
                 retirement_incident: true,
             } => {
-                if let Some(incident) = retire_selected_send_values(source) {
-                    crate::host_attachment::retire_panic_contained(incident);
-                }
+                Self::retain_failed_native_build(
+                    task,
+                    Some(crate::task::PendingNativeResidentSendSource::Owned(source)),
+                    crate::task::PendingNativeBuildPurpose::MultiCall(scatter),
+                );
                 return RunningResidentFiberMultiCallSettlement::Fatal;
             }
             RunningNativeEncodeBuild::Retry(request) => {
@@ -17073,7 +17211,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     PendingResidentFiberMultiCall::Scatter(scatter),
                 );
             }
-            RunningNativeEncodeBuild::Fatal => {
+            RunningNativeEncodeBuild::Fatal(source) => {
+                Self::retain_failed_native_build(
+                    task,
+                    source,
+                    crate::task::PendingNativeBuildPurpose::MultiCall(scatter),
+                );
                 return RunningResidentFiberMultiCallSettlement::Fatal;
             }
         };
@@ -19922,11 +20065,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     source,
                     retirement_incident: true,
                 } => {
-                    drop(source);
                     let failure = self.abort_selected_send_completion(
                         task,
                         &mut completion,
                         Failure::Publication,
+                    );
+                    Self::retain_failed_native_build(
+                        task,
+                        Some(crate::task::PendingNativeResidentSendSource::Owned(source)),
+                        crate::task::PendingNativeBuildPurpose::Send {
+                            destination,
+                            trace_target,
+                            seq_trace_receiver,
+                            operation,
+                            routes,
+                            ordinary,
+                            completion,
+                        },
                     );
                     return Err(RunningResidentSendSettlement::Fatal(failure));
                 }
@@ -19944,9 +20099,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         },
                     ));
                 }
-                RunningNativeEncodeBuild::Fatal => {
+                RunningNativeEncodeBuild::Fatal(source) => {
                     let failure =
                         self.abort_selected_send_completion(task, &mut completion, Failure::Detach);
+                    Self::retain_failed_native_build(
+                        task,
+                        source,
+                        crate::task::PendingNativeBuildPurpose::Send {
+                            destination,
+                            trace_target,
+                            seq_trace_receiver,
+                            operation,
+                            routes,
+                            ordinary,
+                            completion,
+                        },
+                    );
                     return Err(RunningResidentSendSettlement::Fatal(failure));
                 }
             };
@@ -73793,14 +73961,14 @@ impl ProcessKernel {
             if let Some(incident) = retire_selected_send_values((owned.take(), plan.take())) {
                 crate::host_attachment::retire_panic_contained(incident);
             }
-            return RunningNativeEncodeBuild::Fatal;
+            return RunningNativeEncodeBuild::Fatal(None);
         };
         if lease.execution_kind() != ResidentExecutionKind::Fiber {
             let _ = lease.restore_origin();
             if let Some(incident) = retire_selected_send_values((owned.take(), plan.take())) {
                 crate::host_attachment::retire_panic_contained(incident);
             }
-            return RunningNativeEncodeBuild::Fatal;
+            return RunningNativeEncodeBuild::Fatal(None);
         }
         let holder = native_selected_holder_root_authority(
             ResidentExecutionKind::Fiber,
@@ -73828,15 +73996,17 @@ impl ProcessKernel {
                             store_roots,
                             holder,
                             admission,
-                        ).map_err(|_| ())?;
+                        )?;
                         retained_zero_roots = Some(zero);
-                        Ok::<_, ()>(roots)
+                        Ok::<_, NativeSelectedRootAdmissionFailure>(roots)
                     },
                 );
                 let installer = match installer {
                     Ok(installer) => installer,
                     Err(
-                        PreparationFailure::Inventory(_)
+                        PreparationFailure::Inventory(
+                            NativeSelectedRootAdmissionFailure::Allocation,
+                        )
                         | PreparationFailure::RootScratchAllocationFailure,
                     ) => {
                         return RunningNativeEncodeBuild::Retry(
@@ -73846,9 +74016,7 @@ impl ProcessKernel {
                             },
                         );
                     }
-                    Err(PreparationFailure::TermDomain(_) | PreparationFailure::Build(_)) => {
-                        return RunningNativeEncodeBuild::Fatal;
-                    }
+                    Err(_) => return RunningNativeEncodeBuild::fatal(&mut owned, &mut plan),
                 };
                 let zero = retained_zero_roots
                     .expect("a native timer build admits the complete resident inventory");
@@ -73860,15 +74028,24 @@ impl ProcessKernel {
                         }
                     }
                     Err(ProcessRecoverableOwnedTermBuildFailure::Install {
-                        owned, plan, ..
-                    }) => RunningNativeEncodeBuild::Retry(PendingNativeResidentSendSource::Build {
                         owned,
                         plan,
-                    }),
+                        failure,
+                    }) => {
+                        let source = PendingNativeResidentSendSource::Build { owned, plan };
+                        if failure.rejection
+                            == dreamvm_term::RegionSetFragmentInstallRejection::AllocationFailure
+                            && !failure.retirement_incident
+                        {
+                            RunningNativeEncodeBuild::Retry(source)
+                        } else {
+                            RunningNativeEncodeBuild::Fatal(Some(source))
+                        }
+                    }
                     Err(
                         ProcessRecoverableOwnedTermBuildFailure::Detach { .. }
                         | ProcessRecoverableOwnedTermBuildFailure::Publication { .. },
-                    ) => RunningNativeEncodeBuild::Fatal,
+                    ) => RunningNativeEncodeBuild::Fatal(None),
                 };
                 // End the inventory loan before restoring the exact resident lease.
                 #[allow(clippy::drop_non_drop)]
@@ -73878,18 +74055,21 @@ impl ProcessKernel {
         );
         lease.finish_parked();
         match built {
-            Ok(result) => {
-                if matches!(&result, RunningNativeEncodeBuild::Fatal)
-                    && let Some(incident) = retire_selected_send_values((owned.take(), plan.take()))
+            Ok(RunningNativeEncodeBuild::Fatal(source)) => {
+                if let Some(incident) =
+                    retire_selected_send_values((source, owned.take(), plan.take()))
                 {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
-                result
+                RunningNativeEncodeBuild::Fatal(None)
             }
-            Err(_) => RunningNativeEncodeBuild::Retry(PendingNativeResidentSendSource::Build {
-                owned: owned.take().expect("a refused scope retains its roles"),
-                plan: plan.take().expect("a refused scope retains its plan"),
-            }),
+            Ok(result) => result,
+            Err(_) => {
+                if let Some(incident) = retire_selected_send_values((owned.take(), plan.take())) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                RunningNativeEncodeBuild::Fatal(None)
+            }
         }
     }
 
@@ -74019,7 +74199,11 @@ impl ProcessKernel {
                 );
                 return None;
             }
-            RunningNativeEncodeBuild::Fatal => {
+            RunningNativeEncodeBuild::Fatal(source) => {
+                if let Some(incident) = retire_selected_send_values(source) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+
                 self.terminate_process(pid, ExitReason::SystemLimit);
                 return None;
             }

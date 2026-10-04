@@ -1671,6 +1671,17 @@ the resident delivery before publication; allocation refusal keeps that same
 value and fiber continuation for a later pass. A channel alias consumes its
 one-shot completion route. The fiber resumes only after the selected delivery
 settles, and a source retirement or publication failure selects its owner exit.
+Native encode installation retries only allocation refusal without a
+retirement incident. A rejected identity, source, root inventory, or checked
+representation bound cannot recover by replaying the same recipe. In a BEAM
+fiber, that rejection transitions the sole pending materialization into a
+cleanup-only phase retaining the complete purpose and owned sources. It
+selects the same `system_limit` owner terminal as native-only encoding
+containment. This is a native admission failure, not an OTP error assigned to
+an otherwise valid BEAM value. Terminal preparation never advances the failed
+producer again, and canonical teardown retires its sources after the resident
+and heap loans end. Native-only encoding releases its lease before retiring
+the rejected recipe.
 Self-directed direct exits retain a source-free wait until the selected signal
 fold has either closed the owner or converted a trapped exit to a message; the
 fiber cannot run user code after publishing a fatal self-exit.

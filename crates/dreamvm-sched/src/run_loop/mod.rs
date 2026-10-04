@@ -1424,6 +1424,13 @@ fn settle_running_non_send_materialization<'scope>(
                 }
             }
         }
+        PendingResidentMaterialization::FailedNativeBuild(pending) => {
+            task.pending_resident_materialization =
+                Some(PendingResidentMaterialization::FailedNativeBuild(pending));
+            PendingResidentMaterializationAttempt::Fatal(InterpError::SelectedSendFailed(
+                dreamvm_interp::SelectedSendFailure::Detach,
+            ))
+        }
         PendingResidentMaterialization::FiberEval(pending) => {
             match active_kernel.prepare_running_selected_fiber_eval(task, heap_scope, pending) {
                 crate::process_kernel::RunningResidentFiberEvalSettlement::Ready(request) => {
@@ -5302,6 +5309,27 @@ impl Scheduler {
                             );
                         }
                         PendingResidentMaterializationAttempt::Fatal(error) => {
+                            if matches!(task.pending_resident_materialization,
+                                Some(PendingResidentMaterialization::FailedNativeBuild(_))) {
+                                // The failed recipe is cleanup-only. Select the
+                                // same native system-limit terminal without
+                                // replaying it or retiring sources under this lease.
+                                let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("system_limit"));
+                                let completion = PendingActiveBeamCompletion::uncaught(
+                                    erl_pid.clone(),
+                                    dreamvm_interp::OwnedUncaughtException::new(
+                                        dreamvm_error::Class::Exit,
+                                        dreamvm_error::ExceptionFlags::signal_exit(),
+                                        reason.clone(),
+                                        OwnedTerm::portable_nil(),
+                                    ),
+                                    PostBeamSlotEffect::None,
+                                );
+                                active_kernel.exit(task, &mut heap_scope,
+                                    crate::process_kernel::ActiveSelectedExitReason::from_owned(reason),
+                                    completion).expect("a failed native build retains its exact terminal owner");
+                                finish_slot!(RunResult::Waiting(erl_pid));
+                            }
                             break (
                                 Err(error),
                                 slot.take_default_message_wakes(),
