@@ -531,6 +531,33 @@ pub enum SchedulerModuleRegistrationError {
     StrictImport(#[from] dreamvm_nif::imports::StrictImportViolation),
 }
 
+/// Unchanged portable inputs waiting for the code writer permission.
+#[doc(hidden)]
+pub struct PortableModuleBatchPermissionRetry {
+    modules: Vec<Arc<DreamModule>>,
+    retry: dreamvm_code_server::CodePermissionRetry,
+}
+
+impl std::fmt::Debug for PortableModuleBatchPermissionRetry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PortableModuleBatchPermissionRetry")
+            .finish_non_exhaustive()
+    }
+}
+
+impl PortableModuleBatchPermissionRetry {
+    /// Recover unchanged inputs and the exact permission-release observation.
+    pub fn into_parts(
+        self,
+    ) -> (
+        Vec<Arc<DreamModule>>,
+        dreamvm_code_server::CodePermissionRetry,
+    ) {
+        (self.modules, self.retry)
+    }
+}
+
 /// Failure to bind and publish one portable module batch for direct execution.
 ///
 /// Portable [`DreamModule`] owners are preactivation input only. Success
@@ -539,6 +566,15 @@ pub enum SchedulerModuleRegistrationError {
 #[doc(hidden)]
 #[derive(Debug, thiserror::Error)]
 pub enum PortableModuleBatchActivationError {
+    /// Another code transaction owns the writer; no portable input was staged.
+    #[error("portable module activation awaits code permission")]
+    PermissionBusy {
+        /// Unchanged source cohort and exact wakeable retry.
+        retry: PortableModuleBatchPermissionRetry,
+    },
+    /// The code server closed before portable inputs could be staged.
+    #[error("portable module activation code server is closed")]
+    CodeClosed,
     /// Host storage for the exact activated-owner cohort could not be retained.
     #[error("portable module activation cohort storage allocation failed")]
     Storage,
@@ -3279,11 +3315,29 @@ impl Scheduler {
             return Ok(self.acquire_current_dispatch_snapshot());
         }
 
+        let permission = {
+            let server = self
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match server.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation) {
+                dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
+                dreamvm_code_server::CodePermissionAdmission::Busy(retry) => {
+                    return Err(PortableModuleBatchActivationError::PermissionBusy {
+                        retry: PortableModuleBatchPermissionRetry { modules, retry },
+                    });
+                }
+                dreamvm_code_server::CodePermissionAdmission::Closed => {
+                    return Err(PortableModuleBatchActivationError::CodeClosed);
+                }
+            }
+        };
         let mut pending = Vec::new();
         pending
             .try_reserve_exact(modules.len())
             .map_err(|_| PortableModuleBatchActivationError::Storage)?;
-        let tokens = self.stage_portable_module_batch(modules)?;
+        let mut tokens = self.stage_portable_module_batch(modules)?;
         let mut server = self
             .env
             .code_server
@@ -3313,7 +3367,7 @@ impl Scheduler {
         }
 
         let prepared_callable = server
-            .prepare_staged_modules_for_publication(tokens)
+            .prepare_staged_modules_for_publication(&permission, &mut tokens)
             .map_err(|source| PortableModuleBatchActivationError::CallablePublication { source })?;
         let prepared_registration =
             match self.env.modules.prepare_registration_batch(&pending, true) {
@@ -5908,7 +5962,10 @@ impl Scheduler {
     /// or an unrelated key collides with its fixed lexical hash.
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]
-    pub fn test_seed_application_master(&mut self, master: dreamvm_term::Pid) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+    pub fn test_seed_application_master(
+        &mut self,
+        master: dreamvm_term::Pid,
+    ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
         use dreamvm_gc::Rootset;
         use dreamvm_term::{PreparedTermBuildPlan, TermBuildRootMap};
         self.init_otp_ac_tab_ets();

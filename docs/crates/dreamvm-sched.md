@@ -2,6 +2,10 @@
 
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
+Synchronous portable batch activation owns the code writer permission before
+staging any input. Busy admission returns the unchanged portable cohort with
+its exact wakeable retry; publication holds that permission through sealing.
+
 Selected BEAM, native and Rust-host sends preserve their admitted ordinary
 trace destinations and flags through source preparation and publication
 retry. A later provider publication cannot abort or replay a partly
