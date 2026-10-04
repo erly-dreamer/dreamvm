@@ -3611,7 +3611,10 @@ Local spawn and caller link/unlink tracing retain their source-free ordered
 cohorts in the task's existing materialization purpose. Spawn retains its
 already-published child without replay; caller relationship tracing holds the
 admitted action until callbacks complete. The original sequence request,
-ordinary events and sequence reply retain their order. Callback advancement
+ordinary events and sequence reply retain their order. Every custom argument
+document in that fixed cohort set is prepared before sequence output or any
+callback publication; preparation refusal retains the same source. A terminal
+callback incident stops later callbacks and retires remaining admitted routes. Callback advancement
 runs after the lease is restored, and terminal cleanup withdraws these holders
 for retirement after close.
 Due owner-exit slices gate `in_exiting` against the exact pending terminal

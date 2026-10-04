@@ -2725,20 +2725,6 @@ fn prepare_selected_spawn_seq_trace(
 }
 
 #[cfg(feature = "beam")]
-fn prepare_selected_rootless_trace(
-    state: &mut ProcessState,
-    port_table: Option<&mut dreamvm_port::PortTable>,
-    _tracee: &DreamPid,
-    routes: &[dreamvm_trace::registry::SelectedProcTraceRoute],
-    recipe: impl FnMut(
-        usize,
-        &dreamvm_trace::registry::SelectedProcTraceRoute,
-    ) -> dreamvm_process::ResidentCallTraceRecipe,
-) -> Result<PreparedSelectedRelationshipTrace, ()> {
-    prepare_selected_rootless_trace_with_modules(state, port_table, _tracee, routes, recipe, None)
-}
-
-#[cfg(feature = "beam")]
 fn prepare_selected_rootless_trace_with_modules(
     state: &mut ProcessState,
     mut port_table: Option<&mut dreamvm_port::PortTable>,
@@ -51284,7 +51270,35 @@ impl ProcessKernel {
         })??;
         let mut first = pending.terminal_incident.take();
         let mut total_work = 0usize;
-        while pending.next < pending.cohorts.len() {
+        use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
+        let mut arguments_ready = first.is_none();
+        // Sequence output must not precede admission of a later module event.
+        // Keep one preparation budget across the fixed ordered cohort set.
+        'prepare: for cohort in pending.cohorts.iter_mut().flatten() {
+            for event in &mut cohort.events {
+                let PreparedSelectedRelationshipTraceEvent::Module(event) = event else {
+                    continue;
+                };
+                if total_work >= 64 {
+                    arguments_ready = false;
+                    break 'prepare;
+                }
+                match event.prepare(64 - total_work) {
+                    Ok(Progress::Pending { work }) => {
+                        total_work = total_work.saturating_add(work);
+                        arguments_ready = false;
+                        break 'prepare;
+                    }
+                    Ok(Progress::Complete { work }) => total_work = total_work.saturating_add(work),
+                    Err(failure) => {
+                        retain_first_panic(Err(Box::new(failure)), &mut first);
+                        arguments_ready = false;
+                        break 'prepare;
+                    }
+                }
+            }
+        }
+        while arguments_ready && first.is_none() && pending.next < pending.cohorts.len() {
             let Some(cohort) = pending.cohorts[pending.next].as_mut() else {
                 pending.next += 1;
                 continue;
@@ -51405,12 +51419,19 @@ impl ProcessKernel {
             }
         }
         let mut first = None;
-        while terminal_failure.is_none() && prepared.cursor < prepared.events.len() {
+        while terminal_failure.is_none()
+            && first.is_none()
+            && prepared.cursor < prepared.events.len()
+        {
             let index = prepared.cursor;
             if let PreparedSelectedRelationshipTraceEvent::Module(event) =
                 &mut prepared.events[index]
             {
-                let (context, _) = self.selected_tracer_runtime().ok_or(())?;
+                let Some((context, _)) = self.selected_tracer_runtime() else {
+                    terminal_failure =
+                        Some(crate::selected_tracer_event::SelectedTracerEventFailure::Closed);
+                    break;
+                };
                 let advanced = {
                     let mut environment = crate::SchedulerResourceCallbackEnv::new(self);
                     event.advance(&context, &mut environment, 64)
@@ -51461,6 +51482,8 @@ impl ProcessKernel {
         }
         if let Some(failure) = terminal_failure {
             retain_first_panic(Err(Box::new(failure)), &mut first);
+        }
+        if first.is_some() {
             // A typed terminal rejection settles this cohort without publishing
             // later routes. Sources and admitted seats retire outside guards.
             for event in prepared.events.drain(..) {
