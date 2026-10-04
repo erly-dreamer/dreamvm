@@ -12972,10 +12972,11 @@ pub enum OnLoadCoordinatorPhase {
 }
 
 /// Root-free interpreter side of the scheduler's typed coordinator task.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct OnLoadCoordinatorState {
     module: Atom,
     phase: OnLoadCoordinatorPhase,
+    candidate: Option<Arc<dreamvm_code_server::StagedModuleToken>>,
 }
 
 impl OnLoadCoordinatorState {
@@ -17243,7 +17244,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ///
     /// Scheduler admission calls this before the task becomes visible.
     #[doc(hidden)]
-    pub fn install_on_load_coordinator(&mut self, module: Atom) {
+    pub fn install_on_load_coordinator(&mut self, module: Atom, candidate: Arc<dreamvm_code_server::StagedModuleToken>) {
         assert!(
             self.on_load_coordinator.is_none(),
             "an ordinary process coordinates at most one on-load attempt"
@@ -17251,6 +17252,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.on_load_coordinator = Some(OnLoadCoordinatorState {
             module,
             phase: OnLoadCoordinatorPhase::CallingHook,
+            candidate: Some(candidate),
         });
     }
 
@@ -17268,6 +17270,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.on_load_coordinator = Some(OnLoadCoordinatorState {
             module,
             phase: OnLoadCoordinatorPhase::PurgingFailed,
+            candidate: None,
         });
     }
 
@@ -17277,6 +17280,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.on_load_coordinator.as_ref()
     }
 
+    /// Release an exceptional coordinator's source-free candidate loan.
+    #[doc(hidden)]
+    pub fn release_on_load_candidate_loan(&mut self) {
+        if let Some(state) = self.on_load_coordinator.as_mut() {
+            state.candidate.take();
+        }
+    }
+
     fn classify_on_load_result(&mut self, module: &Atom, keep: bool) -> bool {
         let Some(state) = self.on_load_coordinator.as_mut() else {
             return false;
@@ -17284,6 +17295,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if state.module != *module || state.phase != OnLoadCoordinatorPhase::CallingHook {
             return false;
         }
+        // Hook execution has committed its result; release the token loan
+        // before the scheduler consumes the original publication token.
+        state.candidate.take();
         state.phase = if keep {
             OnLoadCoordinatorPhase::PublishReady
         } else {
@@ -56691,11 +56705,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .as_ref()
                 .and_then(|ctx| ctx.code_server.as_deref())
                 .and_then(|server| {
-                    server
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .acquire_pending_on_load(&module)
-                        .ok()
+                    let server = server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match self.process.on_load_coordinator.as_ref() {
+                        Some(state) if state.module == module => state.candidate.as_ref()
+                            .and_then(|token| server.acquire_pending_on_load_for_token(token).ok()),
+                        Some(_) => None,
+                        None => server.acquire_pending_on_load(&module).ok(),
+                    }
                 });
             let Some(lease) = lease else {
                 return Some(Err(self
@@ -69375,13 +69391,22 @@ mod tests {
         server: &mut dreamvm_code_server::CodeServer,
         name: &erly_symbols::Atom,
     ) {
-        match server.prepare_old_callable_purge(name) {
+        let permission = match server.try_code_permission(
+            dreamvm_code_server::CodePermissionPurpose::Mutation,
+        ) {
+            dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
+            _ => panic!("the isolated fixture admits its mutation"),
+        };
+        let result = match server.prepare_old_callable_purge(&permission, name)
+            .expect("the exact permission admits preparation")
+        {
             dreamvm_code_server::PrepareCallablePurge::Prepared(token) => server
-                .complete_old_callable_purge(token)
-                .expect("the focused test completes its exact purge attempt"),
-            dreamvm_code_server::PrepareCallablePurge::NoOldGeneration => {}
+                .complete_old_callable_purge(&permission, &mut Some(token)),
+            dreamvm_code_server::PrepareCallablePurge::NoOldGeneration => Ok(()),
             other => panic!("the focused test must prepare or find no old code: {other:?}"),
-        }
+        };
+        permission.release().expect("retire fixture permission");
+        result.expect("the focused test completes its exact purge attempt");
     }
 
     #[cfg(target_pointer_width = "64")]
