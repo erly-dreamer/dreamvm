@@ -119,60 +119,70 @@ fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
 /// group leader was never changed.
 #[test]
 fn group_leader_2_reaches_sibling_scheduler_target() {
-    let (mut scheds, p, q) = two_scheds_with_pinned_pair();
+    std::thread::Builder::new()
+        .name("sibling-group-leader".into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let (mut scheds, p, q) = two_scheds_with_pinned_pair();
 
-    let module = activate_fixture(&mut scheds[SCHED_P], "fun_call_test");
-    let function = scheds[SCHED_P]
-        .atom_table()
-        .intern("apply_local")
-        .expect("apply wrapper");
-    let entry = scheds[SCHED_P]
-        .prepare_selected_direct_entry(
-            function,
-            &[
-                erly_etf::Term::Export(erly_etf::Export {
-                    module: erly_symbols::Atom::known("erlang"),
-                    function: erly_symbols::Atom::known("group_leader"),
-                    arity: 2,
-                }),
-                erly_etf::Term::List {
-                    elements: vec![
-                        erly_etf::Term::Pid(p.to_erly()),
-                        erly_etf::Term::Pid(q.to_erly()),
+            let module = activate_fixture(&mut scheds[SCHED_P], "fun_call_test");
+            let function = scheds[SCHED_P]
+                .atom_table()
+                .intern("apply_local")
+                .expect("apply wrapper");
+            let entry = scheds[SCHED_P]
+                .prepare_selected_direct_entry(
+                    function,
+                    &[
+                        erly_etf::Term::Export(erly_etf::Export {
+                            module: erly_symbols::Atom::known("erlang"),
+                            function: erly_symbols::Atom::known("group_leader"),
+                            arity: 2,
+                        }),
+                        erly_etf::Term::List {
+                            elements: vec![
+                                erly_etf::Term::Pid(p.to_erly()),
+                                erly_etf::Term::Pid(q.to_erly()),
+                            ],
+                            tail: Box::new(erly_etf::Term::Nil),
+                        },
                     ],
-                    tail: Box::new(erly_etf::Term::Nil),
-                },
-            ],
-        )
-        .expect("qualify actual group leader arguments");
-    let caller = scheds[SCHED_P].spawn_activated_module(module, entry, SpawnOpts::default());
-    let mut result = None;
-    for _ in 0..8 {
-        for sched in &mut scheds {
-            match sched.run_one() {
-                RunResult::Exited(pid, _, value) if pid == caller => {
-                    result = Some(dreamvm_etf::owned_to_etf(value).expect("group leader result"))
+                )
+                .expect("qualify actual group leader arguments");
+            let caller =
+                scheds[SCHED_P].spawn_activated_module(module, entry, SpawnOpts::default());
+            let mut result = None;
+            for _ in 0..8 {
+                for sched in &mut scheds {
+                    match sched.run_one() {
+                        RunResult::Exited(pid, _, value) if pid == caller => {
+                            result =
+                                Some(dreamvm_etf::owned_to_etf(value).expect("group leader result"))
+                        }
+                        RunResult::Exception(pid, error) if pid == caller => {
+                            panic!("group_leader caller raised {error:?}")
+                        }
+                        _ => {}
+                    }
                 }
-                RunResult::Exception(pid, error) if pid == caller => {
-                    panic!("group_leader caller raised {error:?}")
-                }
-                _ => {}
             }
-        }
-    }
-    assert_eq!(
-        result,
-        Some(erly_etf::Term::Atom(erly_symbols::Atom::known("true")))
-    );
-
-    scheds[SCHED_Q]
-        .test_with_resident(&q, |q_proc| {
             assert_eq!(
-                q_proc.group_leader.as_ref(),
-                Some(&p),
-                "group_leader/2 from a sibling scheduler must set Q's group leader; \
-                 the cross-scheduler routing dropped it"
+                result,
+                Some(erly_etf::Term::Atom(erly_symbols::Atom::known("true")))
             );
+
+            scheds[SCHED_Q]
+                .test_with_resident(&q, |q_proc| {
+                    assert_eq!(
+                        q_proc.group_leader.as_ref(),
+                        Some(&p),
+                        "group_leader/2 from a sibling scheduler must set Q's group leader; \
+                 the cross-scheduler routing dropped it"
+                    );
+                })
+                .expect("Q still alive on its scheduler");
         })
-        .expect("Q still alive on its scheduler");
+        .expect("start production-stack group leader fixture")
+        .join()
+        .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
 }

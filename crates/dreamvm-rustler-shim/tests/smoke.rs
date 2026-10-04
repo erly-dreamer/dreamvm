@@ -749,593 +749,671 @@ async fn initialized() -> (
     (scheduler, owner)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dirty_semantic_codec_arena_rehydrates_borrowed_and_term_values_off_slot() {
-    let _serial = PROOF_LOCK.lock().await;
-    CALLBACKS.store(0, std::sync::atomic::Ordering::SeqCst);
-    let (mut scheduler, owner) = initialized().await;
-    let pid = spawn(&mut scheduler, &owner, "runtime_outcomes");
-    assert_eq!(
-        run(&mut scheduler, &pid).await,
-        vec![Token::Atom("ok".into())]
-    );
-    assert_eq!(
-        CALLBACKS.load(std::sync::atomic::Ordering::SeqCst),
-        10,
-        "each callback body runs once despite staged preparation"
-    );
-    let pid = spawn(&mut scheduler, &owner, "runtime_sends");
-    assert_eq!(
-        run(&mut scheduler, &pid).await,
-        vec![Token::Atom("ok".into())]
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn selected_rustler_wire_hash_and_subbinary_match_live_beam_contracts() {
-    let _serial = PROOF_LOCK.lock().await;
-    let (mut scheduler, owner) = initialized().await;
-    CALLBACKS.store(0, std::sync::atomic::Ordering::SeqCst);
-    let pid = spawn(&mut scheduler, &owner, "runtime_codec");
-    assert_eq!(
-        run(&mut scheduler, &pid).await,
-        vec![Token::Atom("ok".into())]
-    );
-    assert_eq!(
-        CALLBACKS.load(std::sync::atomic::Ordering::SeqCst),
-        40,
-        "each normal and dirty callback runs once across codec preparation"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admitted_dirty_resources_preserve_codecs_identity_and_final_drop() {
-    let _serial = PROOF_LOCK.lock().await;
-    DIRTY_RESOURCE_IDENTITY_DROPS.store(0, std::sync::atomic::Ordering::SeqCst);
-    let (mut scheduler, owner) = initialized().await;
-    let pid = spawn(&mut scheduler, &owner, "runtime_resource");
-    assert_eq!(
-        run(&mut scheduler, &pid).await,
-        vec![
-            Token::Tuple(4),
-            Token::Small(41),
-            Token::Small(41),
-            Token::Atom("true".into()),
-            Token::Small(128),
-            Token::End
-        ]
-    );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while DIRTY_RESOURCE_IDENTITY_DROPS.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-        let _ = scheduler.run_one();
-        assert!(
-            std::time::Instant::now() < deadline,
-            "last native resource owner did not retire"
-        );
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(
-        DIRTY_RESOURCE_IDENTITY_DROPS.load(std::sync::atomic::Ordering::SeqCst),
-        1
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admitted_dirty_send_routes_by_caller_home_and_delivers_to_sibling() {
-    let _serial = PROOF_LOCK.lock().await;
-    reset_body();
-    let _release = ReleaseBody;
-    let (primary, owner) = initialized().await;
-    let mut schedulers = dreamvm_sched::SchedulerSet::build(primary, 2).into_schedulers();
-    // The primary keeps its already claimed thread. The sibling has not run
-    // yet, so its dedicated thread claims that home's existing resident owner.
-    let mut sibling = schedulers.pop().expect("the set has its sibling home");
-    let mut primary = schedulers.pop().expect("the set has its primary home");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let sibling_stop = std::sync::Arc::clone(&stop);
-    let (events, observed) = std::sync::mpsc::channel::<Result<Vec<Token>, String>>();
-    let (receiver_ready, receiver_pid) = std::sync::mpsc::sync_channel(1);
-    let sibling_owner = owner.clone();
-    let driver = std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("create sibling scheduler runtime");
-        runtime.block_on(async move {
-            let receiver = spawn(&mut sibling, &sibling_owner, "runtime_cross_home_receiver");
-            receiver_ready
-                .send(receiver)
-                .expect("primary awaits the actual sibling receiver");
-            while !sibling_stop.load(std::sync::atomic::Ordering::Acquire) {
-                let result = sibling.run_one();
-                match result {
-                    dreamvm_sched::RunResult::Exited(
-                        _,
-                        dreamvm_sched::SchedulerExitReason::Normal,
-                        value,
-                    ) => {
-                        let _ = events.send(Ok(tokens(value)));
-                    }
-                    dreamvm_sched::RunResult::Exited(_, reason, _) => {
-                        let _ = events
-                            .send(Err(format!("sibling fixture exits abnormally: {reason:?}")));
-                        return;
-                    }
-                    dreamvm_sched::RunResult::Exception(_, error) => {
-                        let _ = events.send(Err(exception_observation(error)));
-                        return;
-                    }
-                    _ => {}
-                }
-                if std::time::Instant::now() >= deadline {
-                    let _ =
-                        events.send(Err("sibling scheduler exceeded its proof deadline".into()));
-                    return;
-                }
-                tokio::task::yield_now().await;
-            }
-        });
-    });
-    struct StopSibling {
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        driver: Option<std::thread::JoinHandle<()>>,
-    }
-    impl Drop for StopSibling {
-        fn drop(&mut self) {
-            self.stop.store(true, std::sync::atomic::Ordering::Release);
-            DIRTY_RESOURCE_BODY_RELEASE.store(true, std::sync::atomic::Ordering::Release);
-            if let Some(driver) = self.driver.take() {
-                driver
-                    .join()
-                    .expect("sibling scheduler driver must not panic");
-            }
-        }
-    }
-    let _sibling = StopSibling {
-        stop,
-        driver: Some(driver),
-    };
-    let receiver = receiver_pid
-        .recv_timeout(std::time::Duration::from_secs(2))
-        .expect("sibling admits its receiver before caller entry");
-    let function = primary
-        .atom_table()
-        .intern("runtime_cross_home")
-        .expect("admit fixture function");
-    let entry = primary
-        .prepare_selected_direct_entry(function, &[erly_etf::Term::Pid(receiver.to_erly())])
-        .expect("retain exact same-VM sibling PID through canonical entry import");
-    let caller =
-        primary.spawn_activated_module(owner, entry, dreamvm_process::SpawnOpts::default());
-    let mut sibling_received = false;
-    loop {
-        for event in observed.try_iter() {
-            assert_eq!(
-                event.unwrap_or_else(|error| panic!("sibling native fixture: {error}")),
-                vec![Token::Atom("ok".into())]
-            );
-            assert!(!DIRTY_RESOURCE_BODY_FINISHED.load(std::sync::atomic::Ordering::Acquire));
-            sibling_received = true;
-            DIRTY_RESOURCE_BODY_RELEASE.store(true, std::sync::atomic::Ordering::Release);
-        }
-        let result = primary.run_one();
-        match result {
-            dreamvm_sched::RunResult::Exited(
-                pid,
-                dreamvm_sched::SchedulerExitReason::Normal,
-                value,
-            ) if pid == caller => {
-                assert!(
-                    sibling_received,
-                    "send must publish before dirty callback returns"
-                );
-                assert_eq!(
-                    tokens(value),
-                    vec![
-                        Token::Tuple(4),
-                        Token::Atom("true".into()),
-                        Token::Atom("true".into()),
-                        Token::Atom("true".into()),
-                        Token::Atom("true".into()),
-                        Token::End
-                    ]
-                );
-                return;
-            }
-            dreamvm_sched::RunResult::Exited(_, reason, _) => {
-                panic!("cross-home caller exits abnormally: {reason:?}")
-            }
-            dreamvm_sched::RunResult::Exception(_, error) => panic!(
-                "cross-home native fixture raised: {}",
-                exception_observation(error)
-            ),
-            _ => {}
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "cross-home native send did not complete"
-        );
-        tokio::task::yield_now().await;
-    }
+// Real BEAM wrapper drivers use the scheduler runtime's canonical stack.
+fn on_scheduler_stack(body: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .name("rustler-smoke-scheduler".into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(body)
+        .expect("start production-stack fixture")
+        .join()
+        .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
 }
 
 #[test]
-fn dropped_dirty_resource_completion_does_not_cancel_or_drop_early() {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(2)
-        .enable_all()
-        .build()
-        .expect("create the bounded dirty-entry proof runtime");
-    runtime.block_on(async {
-        async fn set_online(
-            scheduler: &mut dreamvm_sched::Scheduler,
-            owner: &std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule>,
-            count: u8,
-            deadline: std::time::Instant,
-        ) -> Vec<Token> {
-            let function = scheduler
-                .atom_table()
-                .intern("runtime_set_dirty_online")
-                .unwrap();
-            let entry = scheduler
-                .prepare_selected_direct_entry(function, &[erly_etf::Term::SmallInteger(count)])
-                .unwrap();
-            let caller = scheduler.spawn_activated_module(
-                owner.clone(),
-                entry,
-                dreamvm_process::SpawnOpts::default(),
+fn dirty_semantic_codec_arena_rehydrates_borrowed_and_term_values_off_slot() {
+    on_scheduler_stack(|| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+            .enable_all()
+            .build()
+            .expect("create smoke runtime");
+        runtime.block_on(async {
+            let _serial = PROOF_LOCK.lock().await;
+            CALLBACKS.store(0, std::sync::atomic::Ordering::SeqCst);
+            let (mut scheduler, owner) = initialized().await;
+            let pid = spawn(&mut scheduler, &owner, "runtime_outcomes");
+            assert_eq!(
+                run(&mut scheduler, &pid).await,
+                vec![Token::Atom("ok".into())]
             );
+            assert_eq!(
+                CALLBACKS.load(std::sync::atomic::Ordering::SeqCst),
+                10,
+                "each callback body runs once despite staged preparation"
+            );
+            let pid = spawn(&mut scheduler, &owner, "runtime_sends");
+            assert_eq!(
+                run(&mut scheduler, &pid).await,
+                vec![Token::Atom("ok".into())]
+            );
+        });
+    });
+}
+
+#[test]
+fn selected_rustler_wire_hash_and_subbinary_match_live_beam_contracts() {
+    on_scheduler_stack(|| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+            .enable_all()
+            .build()
+            .expect("create smoke runtime");
+        runtime.block_on(async {
+            let _serial = PROOF_LOCK.lock().await;
+            let (mut scheduler, owner) = initialized().await;
+            CALLBACKS.store(0, std::sync::atomic::Ordering::SeqCst);
+            let pid = spawn(&mut scheduler, &owner, "runtime_codec");
+            assert_eq!(
+                run(&mut scheduler, &pid).await,
+                vec![Token::Atom("ok".into())]
+            );
+            assert_eq!(
+                CALLBACKS.load(std::sync::atomic::Ordering::SeqCst),
+                40,
+                "each normal and dirty callback runs once across codec preparation"
+            );
+        });
+    });
+}
+
+#[test]
+fn admitted_dirty_resources_preserve_codecs_identity_and_final_drop() {
+    on_scheduler_stack(|| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+            .enable_all()
+            .build()
+            .expect("create smoke runtime");
+        runtime.block_on(async {
+            let _serial = PROOF_LOCK.lock().await;
+            DIRTY_RESOURCE_IDENTITY_DROPS.store(0, std::sync::atomic::Ordering::SeqCst);
+            let (mut scheduler, owner) = initialized().await;
+            let pid = spawn(&mut scheduler, &owner, "runtime_resource");
+            assert_eq!(
+                run(&mut scheduler, &pid).await,
+                vec![
+                    Token::Tuple(4),
+                    Token::Small(41),
+                    Token::Small(41),
+                    Token::Atom("true".into()),
+                    Token::Small(128),
+                    Token::End
+                ]
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while DIRTY_RESOURCE_IDENTITY_DROPS.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                let _ = scheduler.run_one();
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "last native resource owner did not retire"
+                );
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                DIRTY_RESOURCE_IDENTITY_DROPS.load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
+        });
+    });
+}
+
+#[test]
+fn admitted_dirty_send_routes_by_caller_home_and_delivers_to_sibling() {
+    on_scheduler_stack(|| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+            .enable_all()
+            .build()
+            .expect("create smoke runtime");
+        runtime.block_on(async {
+            let _serial = PROOF_LOCK.lock().await;
+            reset_body();
+            let _release = ReleaseBody;
+            let (primary, owner) = initialized().await;
+            let mut schedulers = dreamvm_sched::SchedulerSet::build(primary, 2).into_schedulers();
+            // The primary keeps its already claimed thread. The sibling has not run
+            // yet, so its dedicated thread claims that home's existing resident owner.
+            let mut sibling = schedulers.pop().expect("the set has its sibling home");
+            let mut primary = schedulers.pop().expect("the set has its primary home");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let sibling_stop = std::sync::Arc::clone(&stop);
+            let (events, observed) = std::sync::mpsc::channel::<Result<Vec<Token>, String>>();
+            let (receiver_ready, receiver_pid) = std::sync::mpsc::sync_channel(1);
+            let sibling_owner = owner.clone();
+            let driver = std::thread::Builder::new()
+                .name("rustler-smoke-sibling".into())
+                .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("create sibling scheduler runtime");
+                    runtime.block_on(async move {
+                        let receiver =
+                            spawn(&mut sibling, &sibling_owner, "runtime_cross_home_receiver");
+                        receiver_ready
+                            .send(receiver)
+                            .expect("primary awaits the actual sibling receiver");
+                        while !sibling_stop.load(std::sync::atomic::Ordering::Acquire) {
+                            let result = sibling.run_one();
+                            match result {
+                                dreamvm_sched::RunResult::Exited(
+                                    _,
+                                    dreamvm_sched::SchedulerExitReason::Normal,
+                                    value,
+                                ) => {
+                                    let _ = events.send(Ok(tokens(value)));
+                                }
+                                dreamvm_sched::RunResult::Exited(_, reason, _) => {
+                                    let _ = events.send(Err(format!(
+                                        "sibling fixture exits abnormally: {reason:?}"
+                                    )));
+                                    return;
+                                }
+                                dreamvm_sched::RunResult::Exception(_, error) => {
+                                    let _ = events.send(Err(exception_observation(error)));
+                                    return;
+                                }
+                                _ => {}
+                            }
+                            if std::time::Instant::now() >= deadline {
+                                let _ = events.send(Err(
+                                    "sibling scheduler exceeded its proof deadline".into(),
+                                ));
+                                return;
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    });
+                })
+                .expect("start production-stack sibling");
+            struct StopSibling {
+                stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+                driver: Option<std::thread::JoinHandle<()>>,
+            }
+            impl Drop for StopSibling {
+                fn drop(&mut self) {
+                    self.stop.store(true, std::sync::atomic::Ordering::Release);
+                    DIRTY_RESOURCE_BODY_RELEASE.store(true, std::sync::atomic::Ordering::Release);
+                    if let Some(driver) = self.driver.take() {
+                        driver
+                            .join()
+                            .expect("sibling scheduler driver must not panic");
+                    }
+                }
+            }
+            let _sibling = StopSibling {
+                stop,
+                driver: Some(driver),
+            };
+            let receiver = receiver_pid
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("sibling admits its receiver before caller entry");
+            let function = primary
+                .atom_table()
+                .intern("runtime_cross_home")
+                .expect("admit fixture function");
+            let entry = primary
+                .prepare_selected_direct_entry(function, &[erly_etf::Term::Pid(receiver.to_erly())])
+                .expect("retain exact same-VM sibling PID through canonical entry import");
+            let caller =
+                primary.spawn_activated_module(owner, entry, dreamvm_process::SpawnOpts::default());
+            let mut sibling_received = false;
             loop {
-                match scheduler.run_one() {
+                for event in observed.try_iter() {
+                    assert_eq!(
+                        event.unwrap_or_else(|error| panic!("sibling native fixture: {error}")),
+                        vec![Token::Atom("ok".into())]
+                    );
+                    assert!(
+                        !DIRTY_RESOURCE_BODY_FINISHED.load(std::sync::atomic::Ordering::Acquire)
+                    );
+                    sibling_received = true;
+                    DIRTY_RESOURCE_BODY_RELEASE.store(true, std::sync::atomic::Ordering::Release);
+                }
+                let result = primary.run_one();
+                match result {
                     dreamvm_sched::RunResult::Exited(
-                        done,
+                        pid,
                         dreamvm_sched::SchedulerExitReason::Normal,
                         value,
-                    ) if done == caller => return tokens(value),
-                    dreamvm_sched::RunResult::Exited(done, reason, _) if done == caller => {
-                        panic!("real online setter exits abnormally: {reason:?}")
+                    ) if pid == caller => {
+                        assert!(
+                            sibling_received,
+                            "send must publish before dirty callback returns"
+                        );
+                        assert_eq!(
+                            tokens(value),
+                            vec![
+                                Token::Tuple(4),
+                                Token::Atom("true".into()),
+                                Token::Atom("true".into()),
+                                Token::Atom("true".into()),
+                                Token::Atom("true".into()),
+                                Token::End
+                            ]
+                        );
+                        return;
                     }
-                    dreamvm_sched::RunResult::Exception(done, error) if done == caller => panic!(
-                        "real online setter raised: {}",
+                    dreamvm_sched::RunResult::Exited(_, reason, _) => {
+                        panic!("cross-home caller exits abnormally: {reason:?}")
+                    }
+                    dreamvm_sched::RunResult::Exception(_, error) => panic!(
+                        "cross-home native fixture raised: {}",
                         exception_observation(error)
                     ),
                     _ => {}
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "online setter exceeded the existing proof deadline"
+                    "cross-home native send did not complete"
                 );
                 tokio::task::yield_now().await;
             }
-        }
-        let _serial = PROOF_LOCK.lock().await;
-        reset_body();
-        let _release = ReleaseBody;
-        DIRTY_RESOURCE_COMPLETION_DROPS.store(0, std::sync::atomic::Ordering::SeqCst);
-        let (scheduler, owner) = initialized().await;
-        let mut homes = dreamvm_sched::SchedulerSet::build(scheduler, 2).into_schedulers();
-        let mut scheduler = homes.remove(0);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        assert_eq!(
-            set_online(&mut scheduler, &owner, 1, deadline).await,
-            vec![Token::Small(2)]
-        );
-        let caller = spawn(&mut scheduler, &owner, "runtime_cancel");
-        while !DIRTY_RESOURCE_BODY_STARTED.load(std::sync::atomic::Ordering::Acquire) {
-            match scheduler.run_one() {
-                dreamvm_sched::RunResult::Exception(done, error) if done == caller => {
-                    panic!(
-                        "dirty cancellation fixture raised before body start: {}",
-                        exception_observation(error)
-                    );
-                }
-                dreamvm_sched::RunResult::Exited(done, reason, _) if done == caller => {
-                    panic!("dirty cancellation fixture exited before body start: {reason:?}");
-                }
-                _ => {}
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "dirty body did not start"
-            );
-            tokio::task::yield_now().await;
-        }
-        // This real caller reaches the same dirty entry while the existing held
-        // callback occupies the only CPU seat. Its body must await seat release.
-        let metrics =
-            std::sync::Arc::clone(&scheduler.arc_environment().vm_registries.runtime_metrics);
-        let callbacks_before_waiter = CALLBACKS.load(std::sync::atomic::Ordering::SeqCst);
-        let waiter = spawn(&mut scheduler, &owner, "runtime_admission");
-        while metrics.dirty_work_snapshot()[0].queued == 0 {
-            match scheduler.run_one() {
-                dreamvm_sched::RunResult::Exception(done, error) if done == waiter => {
-                    panic!("seat waiter raised: {}", exception_observation(error))
-                }
-                dreamvm_sched::RunResult::Exited(done, reason, _) if done == waiter => {
-                    panic!("seat waiter exited before release: {reason:?}")
-                }
-                _ => {}
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "dirty caller did not reach its seat wait"
-            );
-            tokio::task::yield_now().await;
-        }
-        // Let the admitted trap poll its asynchronous seat notification.
-        tokio::task::yield_now().await;
-        let counts = metrics.dirty_work_snapshot()[0];
-        assert_eq!((counts.queued, counts.executing), (1, 1));
-        assert_eq!(
-            CALLBACKS.load(std::sync::atomic::Ordering::SeqCst),
-            callbacks_before_waiter,
-            "a queued logical-seat waiter cannot enter its native body"
-        );
-        let mut waiter_result = None;
-        scheduler.terminate_process(&caller, dreamvm_process::ExitReason::Normal);
-        assert_eq!(
-            DIRTY_RESOURCE_COMPLETION_DROPS.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "running callback retains its resource after caller cancellation"
-        );
-        DIRTY_RESOURCE_BODY_RELEASE.store(true, std::sync::atomic::Ordering::Release);
-        while !DIRTY_RESOURCE_BODY_FINISHED.load(std::sync::atomic::Ordering::Acquire)
-            || DIRTY_RESOURCE_COMPLETION_DROPS.load(std::sync::atomic::Ordering::SeqCst) == 0
-            || waiter_result.is_none()
-        {
-            match scheduler.run_one() {
-                dreamvm_sched::RunResult::Exited(
-                    done,
-                    dreamvm_sched::SchedulerExitReason::Normal,
-                    value,
-                ) if done == waiter => {
-                    assert!(waiter_result.is_none(), "the waiter returns once");
-                    waiter_result = Some(tokens(value));
-                }
-                dreamvm_sched::RunResult::Exited(done, reason, _) if done == waiter => {
-                    panic!("released seat waiter exits abnormally: {reason:?}")
-                }
-                dreamvm_sched::RunResult::Exception(done, error) if done == waiter => panic!(
-                    "released seat waiter raised: {}",
-                    exception_observation(error)
-                ),
-                _ => {}
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "cancelled dirty callback did not retire its last owner"
-            );
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            DIRTY_RESOURCE_COMPLETION_DROPS.load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
-        assert_eq!(
-            waiter_result.unwrap(),
-            vec![
-                Token::Tuple(2),
-                Token::Atom("ok".into()),
-                Token::Tuple(3),
-                Token::Atom("kept".into()),
-                Token::Cons,
-                Token::Small(1),
-                Token::Cons,
-                Token::Small(2),
-                Token::Nil,
-                Token::End,
-                Token::End,
-                Token::Small(41),
-                Token::End,
-                Token::End,
-            ]
-        );
-        assert_eq!(
-            CALLBACKS.load(std::sync::atomic::Ordering::SeqCst),
-            callbacks_before_waiter + 1,
-            "asynchronous seat reacquisition invokes the original body once"
-        );
-        let counts = metrics.dirty_work_snapshot()[0];
-        assert_eq!((counts.queued, counts.executing), (0, 0));
-        // One real held callback and this source-free backend barrier occupy both
-        // workers. A second real invocation can reserve a seat, but not enter yet.
-        assert_eq!(
-            set_online(&mut scheduler, &owner, 2, deadline).await,
-            vec![Token::Small(1)]
-        );
-        reset_body();
-        let barrier_started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let barrier_release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        struct ReleaseBackend(std::sync::Arc<std::sync::atomic::AtomicBool>);
-        impl Drop for ReleaseBackend {
-            fn drop(&mut self) {
-                self.0.store(true, std::sync::atomic::Ordering::Release);
-            }
-        }
-        let _release_backend = ReleaseBackend(std::sync::Arc::clone(&barrier_release));
-        let worker_started = std::sync::Arc::clone(&barrier_started);
-        let worker_release = std::sync::Arc::clone(&barrier_release);
-        let barrier = tokio::task::spawn_blocking(move || {
-            worker_started.store(true, std::sync::atomic::Ordering::Release);
-            while !worker_release.load(std::sync::atomic::Ordering::Acquire) {
-                std::thread::yield_now();
-            }
         });
-        while !barrier_started.load(std::sync::atomic::Ordering::Acquire) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "backend barrier did not enter"
-            );
-            tokio::task::yield_now().await;
-        }
-        let held = spawn(&mut scheduler, &owner, "runtime_cancel");
-        while !DIRTY_RESOURCE_BODY_STARTED.load(std::sync::atomic::Ordering::Acquire) {
-            match scheduler.run_one() {
-                dreamvm_sched::RunResult::Exited(done, reason, _) if done == held => {
-                    panic!("held entry exits before callback: {reason:?}")
-                }
-                dreamvm_sched::RunResult::Exception(done, error) if done == held => {
-                    panic!("held entry raised: {}", exception_observation(error))
-                }
-                _ => {}
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "held callback did not occupy seat zero"
-            );
-            tokio::task::yield_now().await;
-        }
-        let before_deferred = CALLBACKS.load(std::sync::atomic::Ordering::SeqCst);
-        let counts = metrics.dirty_work_snapshot()[0];
-        assert_eq!((counts.queued, counts.executing), (0, 1));
-        // Seat zero is running and seat one is free and online, so this
-        // caller acquires its logical seat synchronously before worker park.
-        let deferred = spawn(&mut scheduler, &owner, "runtime_admission");
-        let mut parked_backend = false;
-        while !parked_backend {
-            match scheduler.run_one() {
-                dreamvm_sched::RunResult::Waiting(done) if done == deferred => {
-                    parked_backend = true
-                }
-                dreamvm_sched::RunResult::Exited(done, reason, _) if done == deferred => {
-                    panic!("queued worker exits before backend entry: {reason:?}")
-                }
-                dreamvm_sched::RunResult::Exception(done, error) if done == deferred => {
-                    panic!("queued worker raised: {}", exception_observation(error))
-                }
-                _ => {}
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "worker submission did not park"
-            );
-            tokio::task::yield_now().await;
-        }
-        let counts = metrics.dirty_work_snapshot()[0];
-        assert_eq!((counts.queued, counts.executing), (1, 1));
-        assert_eq!(
-            CALLBACKS.load(std::sync::atomic::Ordering::SeqCst),
-            before_deferred
-        );
-        assert_eq!(
-            set_online(&mut scheduler, &owner, 1, deadline).await,
-            vec![Token::Small(2)]
-        );
-        barrier_release.store(true, std::sync::atomic::Ordering::Release);
-        tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), barrier)
-            .await
-            .expect("backend barrier exceeded the proof deadline")
-            .expect("backend barrier returned normally");
-        let mut parked_again = false;
-        while !parked_again {
-            match scheduler.run_one() {
-                dreamvm_sched::RunResult::Waiting(done) if done == deferred => parked_again = true,
-                dreamvm_sched::RunResult::Exited(done, reason, _) if done == deferred => {
-                    panic!("offline entry exits before reacquisition: {reason:?}")
-                }
-                dreamvm_sched::RunResult::Exception(done, error) if done == deferred => {
-                    panic!("offline entry raised: {}", exception_observation(error))
-                }
-                _ => {}
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "offline worker did not return its deferred receipt"
-            );
-            tokio::task::yield_now().await;
-        }
-        // The fixture has no other asynchronous operation. Its second Waiting
-        // disposition is the restored deferred worker parking on seat zero.
-        assert_eq!(
-            CALLBACKS.load(std::sync::atomic::Ordering::SeqCst),
-            before_deferred,
-            "offline worker entry does not invoke or replay the callback"
-        );
-        let counts = metrics.dirty_work_snapshot()[0];
-        assert_eq!((counts.queued, counts.executing), (1, 1));
-        scheduler.terminate_process(&held, dreamvm_process::ExitReason::Normal);
-        DIRTY_RESOURCE_BODY_RELEASE.store(true, std::sync::atomic::Ordering::Release);
-        let resumed = tokio::time::timeout_at(
-            tokio::time::Instant::from_std(deadline),
-            run(&mut scheduler, &deferred),
-        )
-        .await
-        .expect("deferred resubmission exceeded the original proof deadline");
-        assert_eq!(
-            resumed,
-            vec![
-                Token::Tuple(2),
-                Token::Atom("ok".into()),
-                Token::Tuple(3),
-                Token::Atom("kept".into()),
-                Token::Cons,
-                Token::Small(1),
-                Token::Cons,
-                Token::Small(2),
-                Token::Nil,
-                Token::End,
-                Token::End,
-                Token::Small(41),
-                Token::End,
-                Token::End
-            ]
-        );
-        assert_eq!(
-            CALLBACKS.load(std::sync::atomic::Ordering::SeqCst),
-            before_deferred + 1,
-            "resubmission enters the original callback exactly once"
-        );
-        let counts = metrics.dirty_work_snapshot()[0];
-        assert_eq!((counts.queued, counts.executing), (0, 0));
     });
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn saturated_tokio_admission_rejects_rustler_dirty_work_before_effects() {
-    let _serial = PROOF_LOCK.lock().await;
-    let (mut scheduler, owner) = initialized().await;
-    let pool = scheduler
-        .arc_environment()
-        .vm_registries
-        .blocking_pool
-        .clone();
-    let mut admitted = Vec::new();
-    while let Ok(seat) = pool.try_admit_tokio() {
-        admitted.push(seat);
-    }
-    CALLBACKS.store(0, std::sync::atomic::Ordering::SeqCst);
-    let caller = spawn(&mut scheduler, &owner, "runtime_admission");
-    assert_eq!(
-        run(&mut scheduler, &caller).await,
-        vec![
-            Token::Tuple(5),
-            Token::Atom("error".into()),
-            Token::Atom("system_limit".into()),
-            Token::Atom("rustler_fallible_consume_timeslice".into()),
-            Token::Cons,
-            Token::Small(0),
-            Token::Nil,
-            Token::End,
-            Token::Small(1),
-            Token::End,
-        ]
-    );
-    assert_eq!(
-        CALLBACKS.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "refused worker admission cannot invoke its captured body"
-    );
-    drop(admitted);
-    let caller = spawn(&mut scheduler, &owner, "runtime_sends");
-    assert_eq!(
-        run(&mut scheduler, &caller).await,
-        vec![Token::Atom("ok".into())]
-    );
-    assert_eq!(
-        CALLBACKS.load(std::sync::atomic::Ordering::SeqCst),
-        2,
-        "later admission invokes fresh bodies after the refused holder retires"
-    );
+#[test]
+fn dropped_dirty_resource_completion_does_not_cancel_or_drop_early() {
+    on_scheduler_stack(|| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .expect("create the bounded dirty-entry proof runtime");
+        runtime.block_on(async {
+            async fn set_online(
+                scheduler: &mut dreamvm_sched::Scheduler,
+                owner: &std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule>,
+                count: u8,
+                deadline: std::time::Instant,
+            ) -> Vec<Token> {
+                let function = scheduler
+                    .atom_table()
+                    .intern("runtime_set_dirty_online")
+                    .unwrap();
+                let entry = scheduler
+                    .prepare_selected_direct_entry(function, &[erly_etf::Term::SmallInteger(count)])
+                    .unwrap();
+                let caller = scheduler.spawn_activated_module(
+                    owner.clone(),
+                    entry,
+                    dreamvm_process::SpawnOpts::default(),
+                );
+                loop {
+                    match scheduler.run_one() {
+                        dreamvm_sched::RunResult::Exited(
+                            done,
+                            dreamvm_sched::SchedulerExitReason::Normal,
+                            value,
+                        ) if done == caller => return tokens(value),
+                        dreamvm_sched::RunResult::Exited(done, reason, _) if done == caller => {
+                            panic!("real online setter exits abnormally: {reason:?}")
+                        }
+                        dreamvm_sched::RunResult::Exception(done, error) if done == caller => {
+                            panic!(
+                                "real online setter raised: {}",
+                                exception_observation(error)
+                            )
+                        }
+                        _ => {}
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "online setter exceeded the existing proof deadline"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            }
+            let _serial = PROOF_LOCK.lock().await;
+            reset_body();
+            let _release = ReleaseBody;
+            DIRTY_RESOURCE_COMPLETION_DROPS.store(0, std::sync::atomic::Ordering::SeqCst);
+            let (scheduler, owner) = initialized().await;
+            let mut homes = dreamvm_sched::SchedulerSet::build(scheduler, 2).into_schedulers();
+            let mut scheduler = homes.remove(0);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            assert_eq!(
+                set_online(&mut scheduler, &owner, 1, deadline).await,
+                vec![Token::Small(2)]
+            );
+            let caller = spawn(&mut scheduler, &owner, "runtime_cancel");
+            while !DIRTY_RESOURCE_BODY_STARTED.load(std::sync::atomic::Ordering::Acquire) {
+                match scheduler.run_one() {
+                    dreamvm_sched::RunResult::Exception(done, error) if done == caller => {
+                        panic!(
+                            "dirty cancellation fixture raised before body start: {}",
+                            exception_observation(error)
+                        );
+                    }
+                    dreamvm_sched::RunResult::Exited(done, reason, _) if done == caller => {
+                        panic!("dirty cancellation fixture exited before body start: {reason:?}");
+                    }
+                    _ => {}
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "dirty body did not start"
+                );
+                tokio::task::yield_now().await;
+            }
+            // This real caller reaches the same dirty entry while the existing held
+            // callback occupies the only CPU seat. Its body must await seat release.
+            let metrics =
+                std::sync::Arc::clone(&scheduler.arc_environment().vm_registries.runtime_metrics);
+            let callbacks_before_waiter = CALLBACKS.load(std::sync::atomic::Ordering::SeqCst);
+            let waiter = spawn(&mut scheduler, &owner, "runtime_admission");
+            while metrics.dirty_work_snapshot()[0].queued == 0 {
+                match scheduler.run_one() {
+                    dreamvm_sched::RunResult::Exception(done, error) if done == waiter => {
+                        panic!("seat waiter raised: {}", exception_observation(error))
+                    }
+                    dreamvm_sched::RunResult::Exited(done, reason, _) if done == waiter => {
+                        panic!("seat waiter exited before release: {reason:?}")
+                    }
+                    _ => {}
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "dirty caller did not reach its seat wait"
+                );
+                tokio::task::yield_now().await;
+            }
+            // Let the admitted trap poll its asynchronous seat notification.
+            tokio::task::yield_now().await;
+            let counts = metrics.dirty_work_snapshot()[0];
+            assert_eq!((counts.queued, counts.executing), (1, 1));
+            assert_eq!(
+                CALLBACKS.load(std::sync::atomic::Ordering::SeqCst),
+                callbacks_before_waiter,
+                "a queued logical-seat waiter cannot enter its native body"
+            );
+            let mut waiter_result = None;
+            scheduler.terminate_process(&caller, dreamvm_process::ExitReason::Normal);
+            assert_eq!(
+                DIRTY_RESOURCE_COMPLETION_DROPS.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "running callback retains its resource after caller cancellation"
+            );
+            DIRTY_RESOURCE_BODY_RELEASE.store(true, std::sync::atomic::Ordering::Release);
+            while !DIRTY_RESOURCE_BODY_FINISHED.load(std::sync::atomic::Ordering::Acquire)
+                || DIRTY_RESOURCE_COMPLETION_DROPS.load(std::sync::atomic::Ordering::SeqCst) == 0
+                || waiter_result.is_none()
+            {
+                match scheduler.run_one() {
+                    dreamvm_sched::RunResult::Exited(
+                        done,
+                        dreamvm_sched::SchedulerExitReason::Normal,
+                        value,
+                    ) if done == waiter => {
+                        assert!(waiter_result.is_none(), "the waiter returns once");
+                        waiter_result = Some(tokens(value));
+                    }
+                    dreamvm_sched::RunResult::Exited(done, reason, _) if done == waiter => {
+                        panic!("released seat waiter exits abnormally: {reason:?}")
+                    }
+                    dreamvm_sched::RunResult::Exception(done, error) if done == waiter => panic!(
+                        "released seat waiter raised: {}",
+                        exception_observation(error)
+                    ),
+                    _ => {}
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "cancelled dirty callback did not retire its last owner"
+                );
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                DIRTY_RESOURCE_COMPLETION_DROPS.load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
+            assert_eq!(
+                waiter_result.unwrap(),
+                vec![
+                    Token::Tuple(2),
+                    Token::Atom("ok".into()),
+                    Token::Tuple(3),
+                    Token::Atom("kept".into()),
+                    Token::Cons,
+                    Token::Small(1),
+                    Token::Cons,
+                    Token::Small(2),
+                    Token::Nil,
+                    Token::End,
+                    Token::End,
+                    Token::Small(41),
+                    Token::End,
+                    Token::End,
+                ]
+            );
+            assert_eq!(
+                CALLBACKS.load(std::sync::atomic::Ordering::SeqCst),
+                callbacks_before_waiter + 1,
+                "asynchronous seat reacquisition invokes the original body once"
+            );
+            let counts = metrics.dirty_work_snapshot()[0];
+            assert_eq!((counts.queued, counts.executing), (0, 0));
+            // One real held callback and this source-free backend barrier occupy both
+            // workers. A second real invocation can reserve a seat, but not enter yet.
+            assert_eq!(
+                set_online(&mut scheduler, &owner, 2, deadline).await,
+                vec![Token::Small(1)]
+            );
+            reset_body();
+            let barrier_started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let barrier_release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            struct ReleaseBackend(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for ReleaseBackend {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let _release_backend = ReleaseBackend(std::sync::Arc::clone(&barrier_release));
+            let worker_started = std::sync::Arc::clone(&barrier_started);
+            let worker_release = std::sync::Arc::clone(&barrier_release);
+            let barrier = tokio::task::spawn_blocking(move || {
+                worker_started.store(true, std::sync::atomic::Ordering::Release);
+                while !worker_release.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            });
+            while !barrier_started.load(std::sync::atomic::Ordering::Acquire) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "backend barrier did not enter"
+                );
+                tokio::task::yield_now().await;
+            }
+            let held = spawn(&mut scheduler, &owner, "runtime_cancel");
+            while !DIRTY_RESOURCE_BODY_STARTED.load(std::sync::atomic::Ordering::Acquire) {
+                match scheduler.run_one() {
+                    dreamvm_sched::RunResult::Exited(done, reason, _) if done == held => {
+                        panic!("held entry exits before callback: {reason:?}")
+                    }
+                    dreamvm_sched::RunResult::Exception(done, error) if done == held => {
+                        panic!("held entry raised: {}", exception_observation(error))
+                    }
+                    _ => {}
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "held callback did not occupy seat zero"
+                );
+                tokio::task::yield_now().await;
+            }
+            let before_deferred = CALLBACKS.load(std::sync::atomic::Ordering::SeqCst);
+            let counts = metrics.dirty_work_snapshot()[0];
+            assert_eq!((counts.queued, counts.executing), (0, 1));
+            // Seat zero is running and seat one is free and online, so this
+            // caller acquires its logical seat synchronously before worker park.
+            let deferred = spawn(&mut scheduler, &owner, "runtime_admission");
+            let mut parked_backend = false;
+            while !parked_backend {
+                match scheduler.run_one() {
+                    dreamvm_sched::RunResult::Waiting(done) if done == deferred => {
+                        parked_backend = true
+                    }
+                    dreamvm_sched::RunResult::Exited(done, reason, _) if done == deferred => {
+                        panic!("queued worker exits before backend entry: {reason:?}")
+                    }
+                    dreamvm_sched::RunResult::Exception(done, error) if done == deferred => {
+                        panic!("queued worker raised: {}", exception_observation(error))
+                    }
+                    _ => {}
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "worker submission did not park"
+                );
+                tokio::task::yield_now().await;
+            }
+            let counts = metrics.dirty_work_snapshot()[0];
+            assert_eq!((counts.queued, counts.executing), (1, 1));
+            assert_eq!(
+                CALLBACKS.load(std::sync::atomic::Ordering::SeqCst),
+                before_deferred
+            );
+            assert_eq!(
+                set_online(&mut scheduler, &owner, 1, deadline).await,
+                vec![Token::Small(2)]
+            );
+            barrier_release.store(true, std::sync::atomic::Ordering::Release);
+            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), barrier)
+                .await
+                .expect("backend barrier exceeded the proof deadline")
+                .expect("backend barrier returned normally");
+            let mut parked_again = false;
+            while !parked_again {
+                match scheduler.run_one() {
+                    dreamvm_sched::RunResult::Waiting(done) if done == deferred => {
+                        parked_again = true
+                    }
+                    dreamvm_sched::RunResult::Exited(done, reason, _) if done == deferred => {
+                        panic!("offline entry exits before reacquisition: {reason:?}")
+                    }
+                    dreamvm_sched::RunResult::Exception(done, error) if done == deferred => {
+                        panic!("offline entry raised: {}", exception_observation(error))
+                    }
+                    _ => {}
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "offline worker did not return its deferred receipt"
+                );
+                tokio::task::yield_now().await;
+            }
+            // The fixture has no other asynchronous operation. Its second Waiting
+            // disposition is the restored deferred worker parking on seat zero.
+            assert_eq!(
+                CALLBACKS.load(std::sync::atomic::Ordering::SeqCst),
+                before_deferred,
+                "offline worker entry does not invoke or replay the callback"
+            );
+            let counts = metrics.dirty_work_snapshot()[0];
+            assert_eq!((counts.queued, counts.executing), (1, 1));
+            scheduler.terminate_process(&held, dreamvm_process::ExitReason::Normal);
+            DIRTY_RESOURCE_BODY_RELEASE.store(true, std::sync::atomic::Ordering::Release);
+            let resumed = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                run(&mut scheduler, &deferred),
+            )
+            .await
+            .expect("deferred resubmission exceeded the original proof deadline");
+            assert_eq!(
+                resumed,
+                vec![
+                    Token::Tuple(2),
+                    Token::Atom("ok".into()),
+                    Token::Tuple(3),
+                    Token::Atom("kept".into()),
+                    Token::Cons,
+                    Token::Small(1),
+                    Token::Cons,
+                    Token::Small(2),
+                    Token::Nil,
+                    Token::End,
+                    Token::End,
+                    Token::Small(41),
+                    Token::End,
+                    Token::End
+                ]
+            );
+            assert_eq!(
+                CALLBACKS.load(std::sync::atomic::Ordering::SeqCst),
+                before_deferred + 1,
+                "resubmission enters the original callback exactly once"
+            );
+            let counts = metrics.dirty_work_snapshot()[0];
+            assert_eq!((counts.queued, counts.executing), (0, 0));
+        });
+    });
+}
+
+#[test]
+fn saturated_tokio_admission_rejects_rustler_dirty_work_before_effects() {
+    // This fixture drives actual BEAM wrappers on the canonical scheduler stack.
+    on_scheduler_stack(|| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+            .enable_all()
+            .build()
+            .expect("create production-stack admission runtime");
+        runtime.block_on(async {
+            let _serial = PROOF_LOCK.lock().await;
+            let (mut scheduler, owner) = initialized().await;
+            let pool = scheduler
+                .arc_environment()
+                .vm_registries
+                .blocking_pool
+                .clone();
+            let mut admitted = Vec::new();
+            while let Ok(seat) = pool.try_admit_tokio() {
+                admitted.push(seat);
+            }
+            CALLBACKS.store(0, std::sync::atomic::Ordering::SeqCst);
+            let caller = spawn(&mut scheduler, &owner, "runtime_admission");
+            assert_eq!(
+                run(&mut scheduler, &caller).await,
+                vec![
+                    Token::Tuple(5),
+                    Token::Atom("error".into()),
+                    Token::Atom("system_limit".into()),
+                    Token::Atom("rustler_fallible_consume_timeslice".into()),
+                    Token::Cons,
+                    Token::Small(0),
+                    Token::Nil,
+                    Token::End,
+                    Token::Small(1),
+                    Token::End,
+                ]
+            );
+            assert_eq!(
+                CALLBACKS.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "refused worker admission cannot invoke its captured body"
+            );
+            drop(admitted);
+            let caller = spawn(&mut scheduler, &owner, "runtime_sends");
+            assert_eq!(
+                run(&mut scheduler, &caller).await,
+                vec![Token::Atom("ok".into())]
+            );
+            assert_eq!(
+                CALLBACKS.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "later admission invokes fresh bodies after the refused holder retires"
+            );
+        });
+    });
 }

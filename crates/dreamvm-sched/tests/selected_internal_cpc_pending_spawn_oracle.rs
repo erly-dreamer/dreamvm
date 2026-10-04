@@ -8,7 +8,7 @@ use dreamvm_ir::lower;
 use dreamvm_process::{
     ProcessExecutionRootKind, ProcessStatus, ResolvedPidRouteState, SpawnIntent, SpawnOpts,
 };
-use dreamvm_sched::{CrossSchedSignal, RunResult, Scheduler};
+use dreamvm_sched::{CrossSchedSignal, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{AtomIndex, OwnedTerm, Pid as DreamPid};
 
 const DRIVE_BUDGET: usize = 5_000;
@@ -19,7 +19,12 @@ fn load_fixture(scheduler: &mut Scheduler) -> AtomIndex {
     let module = lower(&repr, &BifTable::new()).expect("lower purge live-frame fixture");
     let name = scheduler
         .atom_table()
-        .intern(module.name.as_str())
+        .intern(
+            module
+                .atom(module.name)
+                .expect("module name belongs to its portable atom image")
+                .as_str(),
+        )
         .expect("qualify fixture module in this VM");
     scheduler
         .activate_portable_module(Arc::new(module))
@@ -64,6 +69,10 @@ fn drive_until(
 fn internal_cpc_remains_unresolved_until_pending_spawn_activates_once() {
     let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
     let module = load_fixture(&mut scheduler);
+    // The canonical scheduler set installs the stable routing directory even
+    // for the single-home case; pending children keep home zero throughout.
+    let mut schedulers = SchedulerSet::build(scheduler, 1).into_schedulers();
+    let mut scheduler = schedulers.remove(0);
     let requester = scheduler.test_admit_resident(SpawnOpts::default());
     let target = pending_park(&mut scheduler, &module);
     assert!(matches!(
@@ -150,6 +159,10 @@ fn internal_cpc_remains_unresolved_until_pending_spawn_activates_once() {
 fn exit_before_activation_settles_internal_cpc_false_and_cleans_all_holders() {
     let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
     let module = load_fixture(&mut scheduler);
+    // The canonical scheduler set installs the stable routing directory even
+    // for the single-home case; pending children keep home zero throughout.
+    let mut schedulers = SchedulerSet::build(scheduler, 1).into_schedulers();
+    let mut scheduler = schedulers.remove(0);
     let requester = scheduler.test_admit_resident(SpawnOpts::default());
     let target = pending_park(&mut scheduler, &module);
     let resident_count_with_target = scheduler.test_resident_count();
