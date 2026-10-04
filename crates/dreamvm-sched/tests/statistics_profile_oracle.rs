@@ -38,35 +38,62 @@
 //! allocator walk -- documented in the dreamvm-gc / dreamvm-port accounting
 //! modules). Shapes and invariants are exact.
 
-use dreamvm_term::{ReprView, Term};
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 /// Run a zero-arity function of the `statistics_profile_probe` fixture through
 /// the scheduler and return its result term.
 fn run_probe(func: &str) -> Term {
-    let mut harness = Harness::new();
-    harness
-        .load_fixture("statistics_profile_probe")
-        .expect("statistics_profile_probe fixture must load cleanly");
-    harness
-        .run_scheduled("statistics_profile_probe", func, &[])
-        .expect_ok()
-}
-
-/// Extract a non-negative integer from a term, panicking with `label` otherwise.
-fn expect_non_neg_int(term: &Term, label: &str) -> i64 {
-    match term.view() {
-        ReprView::Int(n) => {
-            assert!(n >= 0, "{label} must be non-negative, got {n}");
-            n
-        }
-        other => panic!("{label} must be an integer, got: {other:?}"),
+    let func = func.to_owned();
+    let outcome = std::thread::Builder::new()
+        .name("statistics-profile-probe".into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(move || {
+            let mut harness = Harness::new();
+            harness
+                .load_fixture("statistics_profile_probe")
+                .expect("statistics_profile_probe fixture must load cleanly");
+            let value = harness
+                .run_scheduled("statistics_profile_probe", &func, &[])
+                .expect_ok();
+            dreamvm_etf::owned_to_etf(value).expect("project exact selected probe result")
+        })
+        .expect("spawn BEAM interpreter thread")
+        .join();
+    match outcome {
+        Ok(result) => result,
+        Err(incident) => std::panic::resume_unwind(incident),
     }
 }
 
+/// Extract a non-negative integer from a portable result boundary.
+fn expect_non_neg_int(term: &Term, label: &str) -> i64 {
+    let n = match term {
+        Term::SmallInteger(n) => i64::from(*n),
+        Term::Integer(n) => i64::from(*n),
+        Term::BigInt(n) => {
+            assert_eq!(
+                n.sign,
+                erly_etf::Sign::Positive,
+                "{label} must be non-negative"
+            );
+            let mut bytes = [0; 8];
+            assert!(
+                n.digits.len() <= bytes.len(),
+                "{label} must fit the original i64 result bound"
+            );
+            bytes[..n.digits.len()].copy_from_slice(&n.digits);
+            i64::try_from(u64::from_le_bytes(bytes)).expect("original i64 result bound")
+        }
+        other => panic!("{label} must be an integer, got: {other:?}"),
+    };
+    assert!(n >= 0, "{label} must be non-negative, got {n}");
+    n
+}
+
 fn atom_str(term: &Term) -> Option<String> {
-    match term.view() {
-        ReprView::Atom(a) => Some(a.atom().as_str().to_string()),
+    match term {
+        Term::Atom(a) => Some(a.as_str().to_string()),
         _ => None,
     }
 }
@@ -80,14 +107,14 @@ fn atom_str(term: &Term) -> Option<String> {
 #[test]
 fn statistics_garbage_collection_is_3_tuple_with_zero_third() {
     let result = run_probe("gc_shape");
-    let (before, after) = match result.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => (elems[0].clone(), elems[1].clone()),
+    let (before, after) = match &result {
+        Term::Tuple(elems) if elems.len() == 2 => (elems[0].clone(), elems[1].clone()),
         other => panic!("gc_shape/0 must return {{Before, After}}, got: {other:?}"),
     };
 
     for (label, snap) in [("before", &before), ("after", &after)] {
-        match snap.view() {
-            ReprView::Tuple(e) if e.len() == 3 => {
+        match snap {
+            Term::Tuple(e) if e.len() == 3 => {
                 expect_non_neg_int(&e[0], &format!("gc {label} NumGcs"));
                 expect_non_neg_int(&e[1], &format!("gc {label} WordsReclaimed"));
                 let third = expect_non_neg_int(&e[2], &format!("gc {label} third element"));
@@ -110,13 +137,13 @@ fn statistics_garbage_collection_is_3_tuple_with_zero_third() {
 #[test]
 fn statistics_garbage_collection_counters_are_monotone() {
     let result = run_probe("gc_shape");
-    let (before, after) = match result.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => (elems[0].clone(), elems[1].clone()),
+    let (before, after) = match &result {
+        Term::Tuple(elems) if elems.len() == 2 => (elems[0].clone(), elems[1].clone()),
         other => panic!("gc_shape/0 must return {{Before, After}}, got: {other:?}"),
     };
     let triple = |t: &Term| -> (i64, i64) {
-        match t.view() {
-            ReprView::Tuple(e) if e.len() == 3 => (
+        match t {
+            Term::Tuple(e) if e.len() == 3 => (
                 expect_non_neg_int(&e[0], "NumGcs"),
                 expect_non_neg_int(&e[1], "WordsReclaimed"),
             ),
@@ -151,11 +178,11 @@ fn statistics_garbage_collection_counters_are_monotone() {
 #[test]
 fn statistics_io_has_input_output_nested_tuple_shape() {
     let result = run_probe("io_shape");
-    match result.view() {
-        ReprView::Tuple(outer) if outer.len() == 2 => {
+    match &result {
+        Term::Tuple(outer) if outer.len() == 2 => {
             // {input, In}
-            match outer[0].view() {
-                ReprView::Tuple(inp) if inp.len() == 2 => {
+            match &outer[0] {
+                Term::Tuple(inp) if inp.len() == 2 => {
                     assert_eq!(
                         atom_str(&inp[0]).as_deref(),
                         Some("input"),
@@ -166,8 +193,8 @@ fn statistics_io_has_input_output_nested_tuple_shape() {
                 other => panic!("statistics(io) first element must be {{input, N}}, got {other:?}"),
             }
             // {output, Out}
-            match outer[1].view() {
-                ReprView::Tuple(out) if out.len() == 2 => {
+            match &outer[1] {
+                Term::Tuple(out) if out.len() == 2 => {
                     assert_eq!(
                         atom_str(&out[0]).as_deref(),
                         Some("output"),
@@ -195,8 +222,8 @@ fn statistics_io_has_input_output_nested_tuple_shape() {
 #[test]
 fn system_profile_runnable_procs_emits_profile_5_tuple() {
     let result = run_probe("profile_shape");
-    let (count, sample) = match result.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => (
+    let (count, sample) = match &result {
+        Term::Tuple(elems) if elems.len() == 2 => (
             expect_non_neg_int(&elems[0], "profile count"),
             elems[1].clone(),
         ),
@@ -209,8 +236,8 @@ fn system_profile_runnable_procs_emits_profile_5_tuple() {
          for a worker that runs >= 1 scheduler slot; got count={count}"
     );
 
-    match sample.view() {
-        ReprView::Tuple(e) if e.len() == 5 => {
+    match &sample {
+        Term::Tuple(e) if e.len() == 5 => {
             assert_eq!(
                 atom_str(&e[0]).as_deref(),
                 Some("profile"),
@@ -218,7 +245,7 @@ fn system_profile_runnable_procs_emits_profile_5_tuple() {
             );
             // e[1] is the Pid of the profiled process.
             assert!(
-                matches!(e[1].view(), ReprView::Pid(_)),
+                matches!(&e[1], Term::Pid(_)),
                 "profile message element 2 must be a Pid, got: {:?}",
                 e[1]
             );
@@ -229,26 +256,26 @@ fn system_profile_runnable_procs_emits_profile_5_tuple() {
                 "profile activity must be `active` or `inactive`, got: {activity:?}"
             );
             // e[3] is {M,F,A} or 0.
-            match e[3].view() {
-                ReprView::Tuple(mfa) if mfa.len() == 3 => {
+            match &e[3] {
+                Term::Tuple(mfa) if mfa.len() == 3 => {
                     assert!(
-                        matches!(mfa[0].view(), ReprView::Atom(_)),
+                        matches!(&mfa[0], Term::Atom(_)),
                         "MFA module must be an atom"
                     );
                     assert!(
-                        matches!(mfa[1].view(), ReprView::Atom(_)),
+                        matches!(&mfa[1], Term::Atom(_)),
                         "MFA function must be an atom"
                     );
                     expect_non_neg_int(&mfa[2], "MFA arity");
                 }
-                ReprView::Int(0) => { /* OTP's no-current-MFA fallback */ }
+                Term::SmallInteger(0) | Term::Integer(0) => { /* OTP's no-current-MFA fallback */ }
                 other => panic!(
                     "profile `where` must be {{M,F,A}} or 0 (OTP am_undefined -> 0), got: {other:?}"
                 ),
             }
             // e[4] is the timestamp; default NOW form is a {Mega, Sec, Micro} triple.
-            match e[4].view() {
-                ReprView::Tuple(ts) if ts.len() == 3 => {
+            match &e[4] {
+                Term::Tuple(ts) if ts.len() == 3 => {
                     for (i, c) in ts.iter().enumerate() {
                         expect_non_neg_int(c, &format!("profile NOW timestamp element {i}"));
                     }
@@ -286,8 +313,8 @@ fn system_profile_runnable_procs_emits_profile_5_tuple() {
 
 /// Decode a `{Active, Inactive}` integer 2-tuple into a pair of counts.
 fn count_pair(term: &Term) -> (i64, i64) {
-    match term.view() {
-        ReprView::Tuple(e) if e.len() == 2 => (
+    match term {
+        Term::Tuple(e) if e.len() == 2 => (
             expect_non_neg_int(&e[0], "active count"),
             expect_non_neg_int(&e[1], "inactive count"),
         ),

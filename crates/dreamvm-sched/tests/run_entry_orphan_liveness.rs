@@ -50,7 +50,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::OwnedTerm;
 
 /// Generous enough that ordinary scheduling jitter or a loaded host never trips
 /// it, while the defect it pins is unbounded and trips it every time.
@@ -73,53 +73,61 @@ fn lower_fixture(name: &str) -> DreamModule {
 /// `{error, closed}`.
 #[test]
 fn run_entry_returns_while_a_spinning_orphan_is_still_runnable() {
-    // A `Term` is scheduler-local (`!Send`), so the driving thread reduces the
-    // result to a plain integer before handing it back.
+    // Observe the scalar terminal on the owning driver before handing the
+    // result back to the deadline observer.
     let (tx, rx) = std::sync::mpsc::channel::<i64>();
 
-    std::thread::spawn(move || {
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    std::thread::Builder::new()
+        .name("run-entry-orphan-driver".into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(move || {
+            let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+            let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
 
-        let spinner = lower_fixture("fairness_balanced");
-        let spinner = sched
-            .activate_portable_module(Arc::new(spinner))
-            .expect("activate exact spinner owner");
-        let spin = sched
-            .atom_table()
-            .intern("spin")
-            .expect("intern spin/1 name");
-        // Larger than the number of reductions this test can burn through
-        // inside its cap, so the orphan is still counting down when the
-        // assertion runs.
-        sched.spawn_activated_module(
-            spinner,
-            EntryPoint {
-                function: spin,
-                args: vec![Term::int(1_000_000_000)],
-            },
-            SpawnOpts::default(),
-        );
+            let spinner = lower_fixture("fairness_balanced");
+            let spinner = sched
+                .activate_portable_module(Arc::new(spinner))
+                .expect("activate exact spinner owner");
+            let spin = sched
+                .atom_table()
+                .intern("spin")
+                .expect("intern spin/1 name");
+            // Larger than the number of reductions this test can burn through
+            // inside its cap, so the orphan is still counting down when the
+            // assertion runs.
+            sched.spawn_activated_module(
+                spinner,
+                EntryPoint {
+                    function: spin,
+                    args: vec![OwnedTerm::portable_small(1_000_000_000).expect("small countdown")],
+                },
+                SpawnOpts::default(),
+            );
 
-        let arith = lower_fixture("arith");
-        let arith = sched
-            .activate_portable_module(Arc::new(arith))
-            .expect("activate exact arithmetic owner");
-        let add = sched.atom_table().intern("add").expect("intern add/2 name");
-        let entry = sched.spawn_activated_module(
-            arith,
-            EntryPoint {
-                function: add,
-                args: vec![Term::int(2), Term::int(3)],
-            },
-            SpawnOpts::default(),
-        );
+            let arith = lower_fixture("arith");
+            let arith = sched
+                .activate_portable_module(Arc::new(arith))
+                .expect("activate exact arithmetic owner");
+            let add = sched.atom_table().intern("add").expect("intern add/2 name");
+            let entry = sched.spawn_activated_module(
+                arith,
+                EntryPoint {
+                    function: add,
+                    args: vec![
+                        OwnedTerm::portable_small(2).expect("small input"),
+                        OwnedTerm::portable_small(3).expect("small input"),
+                    ],
+                },
+                SpawnOpts::default(),
+            );
 
-        let value = sched.run_entry(&entry).expect("arith:add/2 must not raise");
-        let ReprView::Int(n) = value.view() else {
-            panic!("arith:add/2 must answer an integer, got {value:?}")
-        };
-        let _ = tx.send(n);
-    });
+            let value = sched.run_entry(&entry).expect("arith:add/2 must not raise");
+            let n = value
+                .as_portable_small()
+                .expect("arith:add/2 must answer a small integer");
+            let _ = tx.send(n);
+        })
+        .expect("spawn production-sized orphan driver");
 
     let deadline = Instant::now() + CAP;
     let value = loop {

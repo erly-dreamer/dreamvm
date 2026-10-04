@@ -7,8 +7,9 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
-use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Term};
+use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
+use erly_etf::Term;
 use erly_symbols::Atom;
 
 const FIXTURE: &str = "native_records";
@@ -61,7 +62,7 @@ fn decode(value: OwnedTerm) -> Vec<Token> {
     let mut visitor = TokenVisitor::default();
     value
         .visit_consuming(&mut visitor)
-        .expect("selected native-record result has one portable shape");
+        .unwrap_or_else(|_| panic!("selected native-record result has one portable shape"));
     visitor.0
 }
 
@@ -72,11 +73,13 @@ struct Scenario {
 
 impl Scenario {
     fn new() -> Self {
+        let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
             .expect("parse native_records.beam");
-        let module: DreamModule =
-            lower(&repr, &BifTable::new()).expect("lower native-record fixture");
-        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let module: DreamModule = lower(&repr, &bifs).expect("lower native-record fixture");
+        let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
         let owner = scheduler
             .activate_portable_module(Arc::new(module))
             .expect("activate exact selected native-record owner");
@@ -89,9 +92,13 @@ impl Scenario {
             .atom_table()
             .intern(function)
             .expect("intern native-record fixture function");
+        let args = self
+            .scheduler
+            .prepare_selected_direct_entry(function, &args)
+            .expect("qualify native-record inputs in their VM");
         let entry = self.scheduler.spawn_activated_module(
             Arc::clone(&self.owner),
-            EntryPoint { function, args },
+            args,
             SpawnOpts::default(),
         );
 
@@ -157,9 +164,19 @@ fn run_pinned_otp() -> Option<String> {
 
 #[test]
 fn selected_native_records_match_pinned_otp() {
+    std::thread::Builder::new()
+        .name("native-record-update-oracle".into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(selected_native_records_match_pinned_otp_on_beam_stack)
+        .expect("spawn production-sized native-record driver")
+        .join()
+        .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+}
+
+fn selected_native_records_match_pinned_otp_on_beam_stack() {
     let mut scenario = Scenario::new();
     assert_eq!(
-        scenario.run("update", vec![Term::int(1), Term::int(7)]),
+        scenario.run("update", vec![Term::Integer(1), Term::Integer(7)]),
         vec![
             Token::BeginTuple(2),
             Token::Small(7),
@@ -168,7 +185,7 @@ fn selected_native_records_match_pinned_otp() {
         ]
     );
     assert_eq!(
-        scenario.run("err_badfield_update", vec![Term::int(1)]),
+        scenario.run("err_badfield_update", vec![Term::Integer(1)]),
         vec![
             Token::BeginTuple(2),
             Token::Atom("badfield".to_owned()),
@@ -185,7 +202,7 @@ fn selected_native_records_match_pinned_otp() {
     assert_eq!(
         scenario.run(
             "err_badrecord_update",
-            vec![Term::atom(Atom::known("notrec"))],
+            vec![Term::Atom(Atom::known("notrec"))],
         ),
         vec![
             Token::BeginTuple(2),
@@ -199,19 +216,19 @@ fn selected_native_records_match_pinned_otp() {
         ]
     );
     assert_eq!(
-        scenario.run("rname", vec![Term::atom(Atom::known("a"))]),
+        scenario.run("rname", vec![Term::Atom(Atom::known("a"))]),
         vec![Token::Atom("point".to_owned())]
     );
     assert_eq!(
-        scenario.run("rname", vec![Term::atom(Atom::known("b"))]),
+        scenario.run("rname", vec![Term::Atom(Atom::known("b"))]),
         vec![Token::Atom("pt3".to_owned())]
     );
     assert_eq!(
-        scenario.run("rname", vec![Term::atom(Atom::known("other"))]),
+        scenario.run("rname", vec![Term::Atom(Atom::known("other"))]),
         vec![Token::Atom("other".to_owned())]
     );
     assert_eq!(
-        scenario.run("accessible", vec![Term::atom(Atom::known("exported"))]),
+        scenario.run("accessible", vec![Term::Atom(Atom::known("exported"))]),
         vec![
             Token::BeginTuple(2),
             Token::Atom("ok".to_owned()),
@@ -220,7 +237,7 @@ fn selected_native_records_match_pinned_otp() {
         ]
     );
     assert_eq!(
-        scenario.run("accessible", vec![Term::atom(Atom::known("wrong"))]),
+        scenario.run("accessible", vec![Term::Atom(Atom::known("wrong"))]),
         vec![
             Token::BeginTuple(2),
             Token::Atom("error".to_owned()),
@@ -240,7 +257,7 @@ fn selected_native_records_match_pinned_otp() {
         ]
     );
     assert_eq!(
-        scenario.run("mk_get", vec![Term::int(5), Term::int(6)]),
+        scenario.run("mk_get", vec![Term::Integer(5), Term::Integer(6)]),
         vec![
             Token::BeginTuple(2),
             Token::Small(5),
@@ -249,7 +266,7 @@ fn selected_native_records_match_pinned_otp() {
         ]
     );
     assert_eq!(
-        scenario.run("ext_mk_get", vec![Term::int(5), Term::int(6)]),
+        scenario.run("ext_mk_get", vec![Term::Integer(5), Term::Integer(6)]),
         vec![
             Token::BeginTuple(3),
             Token::Small(5),
@@ -276,7 +293,7 @@ fn selected_native_records_match_pinned_otp() {
     assert_eq!(
         scenario.run(
             "err_badrecord_read",
-            vec![Term::atom(Atom::known("notrec"))],
+            vec![Term::Atom(Atom::known("notrec"))],
         ),
         vec![
             Token::BeginTuple(2),
