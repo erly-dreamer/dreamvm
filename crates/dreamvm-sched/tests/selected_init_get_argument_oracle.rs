@@ -8,10 +8,10 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_interp::InitArgs;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
+use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
 use erly_etf::Term;
 
-use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
+use dreamvm_term::{OwnedTermVisitEvent, OwnedTermVisitor};
 use erly_symbols::Atom;
 
 const FIXTURE: &str = "init_get_argument_probe";
@@ -162,19 +162,25 @@ fn expected_tokens(term: Term) -> Vec<Token> {
 
 #[test]
 fn selected_init_get_argument_matches_pinned_otp() {
+    std::thread::Builder::new()
+        .name("init-get-argument-oracle".into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(selected_init_get_argument_matches_pinned_otp_on_beam_stack)
+        .expect("spawn production-sized init argument driver")
+        .join()
+        .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+}
+
+fn selected_init_get_argument_matches_pinned_otp_on_beam_stack() {
     let (mut scheduler, owner) = configured_scheduler();
     let function = scheduler
         .atom_table()
         .intern("read_pair")
         .expect("intern fixture function");
-    let entry = scheduler.spawn_activated_module(
-        owner,
-        EntryPoint {
-            function,
-            args: vec![atom("dream_probe"), atom("missing_probe")],
-        },
-        SpawnOpts::default(),
-    );
+    let arguments = scheduler
+        .prepare_selected_direct_entry(function, &[atom("dream_probe"), atom("missing_probe")])
+        .expect("qualify init argument entry in its VM");
+    let entry = scheduler.spawn_activated_module(owner, arguments, SpawnOpts::default());
     for _ in 0..DRIVE_BUDGET {
         match scheduler.run_one() {
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
