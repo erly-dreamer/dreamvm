@@ -12613,6 +12613,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'scope>,
+        environment: &crate::Environment,
     ) -> Result<RunningYieldingSlice, dreamvm_error::YieldingResumeFailure> {
         let mut continuation = task.interp.take_resident_yielding_continuation()?;
         let (step, terminal) = {
@@ -12620,6 +12621,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 resident: self,
                 task,
                 heap_scope,
+                environment,
             };
             let mut context = dreamvm_error::YieldingResumeContext::new(&mut destination);
             let step = continuation.resume(&mut context);
@@ -41786,6 +41788,7 @@ struct RunningYieldingResumeDestination<'resume, 'scope> {
     resident: &'resume mut ActiveBeamKernelResidentScope<'scope>,
     task: &'resume mut crate::Task<crate::LatencyPolicy>,
     heap_scope: &'resume mut dreamvm_gc::ProcessTermScope<'scope>,
+    environment: &'resume crate::Environment,
 }
 
 #[cfg(feature = "beam")]
@@ -42574,6 +42577,51 @@ impl RunningYieldingResumeDestination<'_, '_> {
 
 #[cfg(feature = "beam")]
 impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestination<'_, '_> {
+    fn admit_trace_transaction(&mut self)
+        -> Result<dreamvm_error::YieldingTracerModuleQualification, dreamvm_error::YieldingResumeFailure>
+    {
+        use crate::selected_tracer_callback::SelectedTracerAdmissionProgress as Progress;
+        use dreamvm_error::{YieldingTracerModuleQualification as Answer, YieldingResumeFailure as Failure};
+        if self.task.interp.resident_yielding_trace_admission().is_some() {
+            return Ok(Answer::Qualified);
+        }
+        let progress = crate::selected_tracer_callback::admit_selected_trace_transaction(
+            &self.environment.code_server,
+            &self.environment.bifs.bif_table,
+            &self.environment.bifs.process_bif_table,
+            self.resident.services.identity_domain(),
+        ).map_err(|incident| {
+            crate::host_attachment::retire_panic_contained(incident);
+            Failure::BackendInvariant
+        })?;
+        match progress {
+            Progress::Busy(retry) => {
+                self.task.interp.retain_resident_yielding_trace_admission_retry(retry);
+                Ok(Answer::Pending)
+            }
+            Progress::Rejected(_) => Ok(Answer::Rejected),
+            Progress::Admitted(admission) => {
+                assert!(self.task.interp.replace_resident_yielding_trace_admission(admission).is_none(),
+                    "fresh trace transaction installs once");
+                Ok(Answer::Qualified)
+            }
+        }
+    }
+
+    fn qualify_tracer_module(&mut self, module: &erly_symbols::Atom)
+        -> Result<dreamvm_error::YieldingTracerModuleQualification, dreamvm_error::YieldingResumeFailure>
+    {
+        use dreamvm_error::{YieldingTracerModuleQualification as Answer, YieldingResumeFailure as Failure};
+        let _admission = self.task.interp.resident_yielding_trace_admission()
+            .ok_or(Failure::BackendInvariant)?;
+        // OTP's builtin module uses the selected semantic callback adapter.
+        if module.as_str() == "erl_tracer" {
+            return Ok(Answer::Qualified);
+        }
+        // Custom producer activation waits for the target/event consumers.
+        Ok(Answer::Rejected)
+    }
+
     fn settle_trace4(
         &mut self,
         request: &dreamvm_error::YieldingTrace4Request,

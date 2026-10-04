@@ -238,7 +238,8 @@ pub struct BifDispatch {
     /// `erlang:spawn/3`, `erlang:send/2`, `erlang:self/0`. Separate from
     /// `bif_table` because their function signature carries `ProcessBifCtx`,
     /// which the pure `BifFn` type cannot accommodate.
-    pub process_bif_table: ProcessBifTable,
+    /// Shared immutable table built once for this VM's dispatch and admission.
+    pub process_bif_table: Arc<ProcessBifTable>,
 }
 
 impl BifDispatch {
@@ -932,7 +933,7 @@ impl Environment {
 
         let bifs = Arc::new(BifDispatch {
             bif_table: Arc::new(bif_table),
-            process_bif_table,
+            process_bif_table: Arc::new(process_bif_table),
         });
         vm_registries
             .services

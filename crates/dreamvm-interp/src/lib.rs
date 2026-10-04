@@ -11361,6 +11361,8 @@ mod selected_resident_yielding_root_tests {
             },
             trace_origin: None,
             trace_change: None,
+            trace_admission: None,
+            trace_admission_retry: None,
             parked_purpose: None,
             _thread_bound: core::marker::PhantomData,
         };
@@ -11690,6 +11692,8 @@ mod selected_resident_yielding_snapshot_tests {
             semantic_pair: ResidentYieldingSemanticPair::new(),
             portable_hash: ResidentYieldingPortableHash::new(),
             trace_change: None,
+            trace_admission: None,
+            trace_admission_retry: None,
             parked_purpose: None,
             _thread_bound: core::marker::PhantomData,
         };
@@ -12538,6 +12542,8 @@ struct ResidentYieldingBif {
     semantic_pair: ResidentYieldingSemanticPair,
     portable_hash: ResidentYieldingPortableHash,
     trace_change: Option<ResidentYieldingTraceChange>,
+    trace_admission: Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>,
+    trace_admission_retry: Option<dreamvm_code_server::CodePermissionRetry>,
     // Scalar publication coordinates; all values remain in the same root slab.
     parked_purpose: Option<ResidentYieldingParkedPurpose>,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
@@ -12572,6 +12578,8 @@ impl ResidentYieldingBif {
             semantic_pair: ResidentYieldingSemanticPair::new(),
             portable_hash: ResidentYieldingPortableHash::new(),
             trace_change: None,
+            trace_admission: None,
+            trace_admission_retry: None,
             trace_origin: None,
             parked_purpose: None,
             _thread_bound: core::marker::PhantomData,
@@ -41236,6 +41244,44 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::AlreadyTerminal)?
             .restore_continuation(continuation)
+    }
+
+    /// Borrow this exact yielding owner's source-free trace transaction.
+    #[doc(hidden)]
+    pub fn resident_yielding_trace_admission(&self)
+        -> Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>
+    {
+        self.yielding_bif.as_ref()?.trace_admission.clone()
+    }
+
+    /// Replace only this wrapper's callback cohort, retaining the same permission.
+    /// The displaced reference must be retired by the scheduler outside guards.
+    #[doc(hidden)]
+    pub fn replace_resident_yielding_trace_admission(&mut self,
+        admission: Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>)
+        -> Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>
+    {
+        self.yielding_bif.as_mut().expect("trace admission retains its wrapper")
+            .trace_admission.replace(admission)
+    }
+
+    /// Retain the exact blocking permission's wakeable retry with this wrapper.
+    #[doc(hidden)]
+    pub fn retain_resident_yielding_trace_admission_retry(&mut self,
+        retry: dreamvm_code_server::CodePermissionRetry)
+    {
+        let slot = &mut self.yielding_bif.as_mut().expect("trace retry retains its wrapper")
+            .trace_admission_retry;
+        assert!(slot.is_none(), "one trace admission retry is outstanding");
+        *slot = Some(retry);
+    }
+
+    /// Transfer the exact retry into the owner-bound parked future.
+    #[doc(hidden)]
+    pub fn take_resident_yielding_trace_admission_retry(&mut self)
+        -> Option<dreamvm_code_server::CodePermissionRetry>
+    {
+        self.yielding_bif.as_mut()?.trace_admission_retry.take()
     }
 
     /// Retire the complete selected yielding wrapper after its return or
