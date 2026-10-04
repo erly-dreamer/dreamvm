@@ -3848,6 +3848,14 @@ pub enum ResidentEtsOperation {
 pub struct ResidentEtsClearRetirementOwner {
     receipt: Option<dreamvm_ets::ResidentEtsPreparedClear>,
     displaced: Option<dreamvm_ets::ResidentEtsClearRetirement>,
+    point: Option<ResidentEtsPointRetirement>,
+}
+
+struct ResidentEtsPointRetirement {
+    table: Option<Arc<ResidentEtsTable>>,
+    route: Option<ResidentEtsInsertRoute>,
+    key: Option<dreamvm_term::OwnedTerm>,
+    object: Option<dreamvm_term::OwnedTerm>,
 }
 
 impl ResidentEtsClearRetirementOwner {
@@ -3855,10 +3863,23 @@ impl ResidentEtsClearRetirementOwner {
     /// the first cleanup incident while still attempting the remaining owner.
     ///
     /// # Errors
-    /// Returns the first cleanup panic after both owners have retired.
+    /// Returns the first cleanup panic after every owner has retired.
     pub fn retire(mut self) -> std::thread::Result<()> {
         let mut incident = None;
+        let mut point = self.point.take();
         for result in [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(point.as_mut().and_then(|point| point.route.take()))
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(point.as_mut().and_then(|point| point.key.take()))
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(point.as_mut().and_then(|point| point.object.take()))
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(point.as_mut().and_then(|point| point.table.take()))
+            })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.displaced.take()))),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.receipt.take()))),
         ] {
@@ -4280,6 +4301,8 @@ impl ResidentEtsCounter {
         self.fields
             .len()
             .checked_add(1)
+            .and_then(|count| count.checked_add(usize::from(self.operations_cursor.is_some())))
+            .and_then(|count| count.checked_add(usize::from(self.pending_operation.is_some())))
             .and_then(|count| count.checked_add(usize::from(self.replacement_root.is_some())))
             .expect("counter root count overflowed")
     }
@@ -19453,6 +19476,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             self.pending_ets_clear_retirement = Some(ResidentEtsClearRetirementOwner {
                 receipt: Some(receipt),
                 displaced: None,
+                point: None,
             });
         }
     }
@@ -20362,6 +20386,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.pending_ets_clear_retirement = Some(ResidentEtsClearRetirementOwner {
             receipt: Some(receipt),
             displaced: None,
+            point: None,
         });
         match outcome {
             Ok(displaced) => {
@@ -22946,6 +22971,124 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         updates.push(update);
         counter.pending_operation = None;
         Ok(false)
+    }
+
+    /// Commit a prepared counter replacement only after the numeric answer
+    /// exists. Rejected mutation sources enter the same postlease cleanup seat.
+    #[doc(hidden)]
+    pub fn commit_ets_counter(
+        &mut self,
+        request: &ResidentEtsRequest,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        if self.pending_ets_clear_retirement.is_some() {
+            return Err(ResidentEtsFailure::Retry);
+        }
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        if !matches!(
+            holder.operation,
+            ResidentEtsOperation::UpdateCounter | ResidentEtsOperation::UpdateCounterDefault
+        ) || holder.counter.is_none()
+            || holder.result_root.is_none()
+            || !matches!(
+                holder.stage,
+                ResidentEtsStage::InsertSources {
+                    route: Some(
+                        ResidentEtsInsertRoute::HashPrepared { .. }
+                            | ResidentEtsInsertRoute::OrderedPrepared { .. }
+                    ),
+                    key: Some(_),
+                    object: Some(_),
+                }
+            )
+        {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        let result = holder.result_root.expect("validated answer");
+        let ResidentEtsStage::InsertSources { route, key, object } =
+            std::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg)
+        else {
+            unreachable!()
+        };
+        let mut retirement = ResidentEtsPointRetirement {
+            table: None,
+            route,
+            key,
+            object,
+        };
+        let (table, outcome) = match retirement.route.take().expect("prepared route") {
+            ResidentEtsInsertRoute::HashPrepared { table, mutation } => {
+                let outcome = match holder.registry.commit_hash_mutation(&table, mutation) {
+                    Ok((_, displaced)) => Ok(displaced),
+                    Err((mutation, rejection)) => {
+                        retirement.route = Some(ResidentEtsInsertRoute::HashPrepared {
+                            table: Arc::clone(&table),
+                            mutation,
+                        });
+                        Err(rejection)
+                    }
+                };
+                (table, outcome)
+            }
+            ResidentEtsInsertRoute::OrderedPrepared { table, mutation } => {
+                let outcome = match holder.registry.commit_ordered_mutation(&table, mutation) {
+                    Ok((_, displaced)) => Ok(displaced),
+                    Err((mutation, rejection)) => {
+                        retirement.route = Some(ResidentEtsInsertRoute::OrderedPrepared {
+                            table: Arc::clone(&table),
+                            mutation,
+                        });
+                        Err(rejection)
+                    }
+                };
+                (table, outcome)
+            }
+            _ => unreachable!("prepared route was checked"),
+        };
+        retirement.table = Some(Arc::clone(&table));
+        self.pending_ets_clear_retirement = Some(ResidentEtsClearRetirementOwner {
+            receipt: None,
+            displaced: None,
+            point: Some(retirement),
+        });
+        match outcome {
+            Ok(displaced) => {
+                self.pending_ets_clear_retirement
+                    .as_mut()
+                    .expect("cleanup seat")
+                    .displaced = Some(displaced);
+                self.finish_ets_result_validated(result);
+                Ok(())
+            }
+            Err(dreamvm_ets::ResidentEtsClearRejection::StalePublication) => {
+                holder.result_root = None;
+                holder.candidate_root = None;
+                if let Some(counter) = holder.counter.as_mut() {
+                    counter.fields.clear();
+                    counter.original_integers.clear();
+                    counter.next_field = 0;
+                    counter.recipe = None;
+                    counter.plan = None;
+                    counter.replacement_root = None;
+                }
+                holder.stage = if let Some(ordered) = table.ordered() {
+                    ResidentEtsStage::OrderedCandidates {
+                        table: Arc::clone(&table),
+                        step: ordered.snapshot().query(),
+                    }
+                } else {
+                    ResidentEtsStage::Hash { table }
+                };
+                Err(ResidentEtsFailure::Retry)
+            }
+            Err(dreamvm_ets::ResidentEtsClearRejection::Missing) => Err(ResidentEtsFailure::Badarg),
+            Err(dreamvm_ets::ResidentEtsClearRejection::SystemLimit) => {
+                Err(ResidentEtsFailure::Allocation)
+            }
+            Err(dreamvm_ets::ResidentEtsClearRejection::Invariant) => {
+                Err(ResidentEtsFailure::Table)
+            }
+        }
     }
 
     /// Publish one allocation-complete set or ordered-set insert.
