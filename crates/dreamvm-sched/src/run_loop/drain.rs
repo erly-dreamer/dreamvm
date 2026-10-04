@@ -10450,19 +10450,7 @@ impl Scheduler {
             self.port_table_mut().flush_ip_tracers();
         }
 
-        // --- Custom `erl_tracer` module tracers ---
-        //
-        // The trace-emit sites queue a decomposed `ModuleTraceIntent` for every
-        // event on a tracee whose tracer is a MODULE (installed via
-        // `erlang:trace(Pid, true, [{tracer, Module, State}])`). Running the
-        // module's `enabled/3` + `trace/5` callbacks means applying loaded
-        // bytecode on a scheduled process -- the native-callback-into-BEAM
-        // transient applier (`docs/design/native/native-callback-into-beam.md`). Spawn
-        // the `enabled/3` stage here; its outcome (via the `ModuleTraceEnabled`
-        // route) spawns the follow-on `trace/5` stage or honors `remove`.
-        //
-        // Gate on `has_module_tracers`: when no module tracer is registered,
-        // the thread-local check is pure waste (~2% of ring's cycles).
+
     }
 
     /// Stage classic-inet reader barriers before the old-owner delivery drain.

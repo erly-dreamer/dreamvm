@@ -1,13 +1,7 @@
 //! Current-generation qualification for selected custom tracer callbacks.
 //!
-//! The inactive admission cohort retains one code permission and its callback
-//! generation across caller and target ownership. Canonical writers and the
-//! complete trace consumer must join before this becomes runtime authority.
-
-#![allow(
-    dead_code,
-    reason = "the exact callback qualifier awaits its selected tracer consumer"
-)]
+//! Admission retains one code permission across caller and target ownership.
+//! Ordinary events independently select and pin their current loaded callbacks.
 
 use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
 use dreamvm_bif_traits::{
