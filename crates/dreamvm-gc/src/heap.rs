@@ -4789,7 +4789,7 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         plan: PreparedTermBuildPlan,
         pins: Vec<RegionSetPinnedTerm>,
-        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        mut resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
     ) -> Result<ProcessRegionTermTailBuildAttempt, ProcessRegionTermTailBuildFailure<ResolveError>>
     {
         use ProcessRegionTermBuildPreparationFailure as Failure;
@@ -4802,6 +4802,25 @@ impl ProcessTermScope<'_> {
                 });
             }
         };
+        if pins.is_empty() {
+            match plan.prepare_rootless_scalar(|atom| resolve_atom.resolve(atom)) {
+                Ok(Some(word)) => {
+                    return Ok(ProcessRegionTermTailBuildAttempt::Appended(
+                        ProcessBuiltTerm {
+                            word,
+                            _thread_bound: core::marker::PhantomData,
+                        },
+                    ));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(ProcessRegionTermTailBuildFailure::Unprepared {
+                        plan,
+                        failure: Failure::Plan(error),
+                    });
+                }
+            }
+        }
         let pin_count = pins.len();
         let local_roots = match self.heap.region_set.combine_complete_roots_and_pins(
             &identity,

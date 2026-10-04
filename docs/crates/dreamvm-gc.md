@@ -19,6 +19,11 @@ binary accounting and all resident roots. A moving fallback validates the same
 publication and original source words before rebinding complete-root ordinals.
 Unpublished sources retire through their existing containment on refusal.
 
+A sealed rootless scalar result resolves through the canonical plan and atom
+resolver after exact process lease qualification. Small integers, atoms and nil
+need no destination scratch, heap mutation or allocation debit. Every other
+plan retains the ordinary selected tail installation and complete-root fallback.
+
 Yielding owned return builds use recoverable source preparation and return the
 original role cohort and semantic plan after installation. The scheduler moves
 that recipe into its existing cleanup receipt on success and refusal, retiring

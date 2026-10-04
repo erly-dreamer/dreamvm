@@ -18963,6 +18963,48 @@ impl PreparedTermBuildPlan {
         builder.prepare()
     }
 
+    /// Resolve one sealed rootless scalar without allocating destination scratch.
+    /// All other plans retain the ordinary preparation and installation path.
+    ///
+    /// # Errors
+    /// Returns the same atom-resolution, identity, or immediate rejection as
+    /// ordinary plan preparation. The borrowed plan remains intact on refusal.
+    #[doc(hidden)]
+    pub fn prepare_rootless_scalar<ResolveError>(
+        &self,
+        mut resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+    ) -> Result<Option<ExecutionWord>, TermBuildPlanPreparationRejection<ResolveError>> {
+        if self.local_root_count != 0
+            || !self.nodes.is_empty()
+            || self.direct_words != 0
+            || self.allocation_words != 0
+            || self.cold_descriptors != 0
+            || self.young_binary_words != 0
+            || self.values.len() != 1
+            || self.root != 0
+        {
+            return Ok(None);
+        }
+        let word = match &self.values[0] {
+            TermBuildValue::Small(value) => ExecutionWord::small(*value)
+                .map_err(TermBuildPlanPreparationRejection::ImmediateWord)?,
+            TermBuildValue::Atom(atom) => {
+                let resolved = resolve_atom
+                    .resolve(atom.clone())
+                    .map_err(TermBuildPlanPreparationRejection::AtomResolution)?;
+                if resolved.atom() != atom || resolved.generation() != 0 || resolved.reserved() != 0
+                {
+                    return Err(TermBuildPlanPreparationRejection::AtomIdentity);
+                }
+                ExecutionWord::atom(resolved.index())
+                    .map_err(TermBuildPlanPreparationRejection::ImmediateWord)?
+            }
+            TermBuildValue::Nil => ExecutionWord::nil(),
+            TermBuildValue::ExistingRoot(_) | TermBuildValue::Node(_) => return Ok(None),
+        };
+        Ok(Some(word))
+    }
+
     /// Whether this sealed plan is a bounded construction of rooted conses.
     ///
     /// This permits the selected heap transaction to append into vacant direct
