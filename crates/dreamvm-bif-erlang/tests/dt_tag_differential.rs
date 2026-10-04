@@ -5,54 +5,80 @@
 //! accepts either boolean and returns `true`, while `dt_restore_tag/1` accepts
 //! only that `true` token. Invalid arguments raise `error:badarg`.
 
-#![cfg(not(feature = "term-heap-kernel-migration"))]
-
-use dreamvm_bif_erlang::BIF_REGISTRY;
 use dreamvm_error::Class;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 use erly_symbols::Atom;
 
 fn atom(name: &str) -> Term {
-    Term::atom(Atom::from_utf8(name.as_bytes()).expect("valid test atom"))
+    Term::Atom(Atom::from_utf8(name.as_bytes()).expect("valid test atom"))
 }
 
-fn call(function: &str, argument: Term) -> Result<Term, dreamvm_error::Exception> {
-    let entry = BIF_REGISTRY
-        .iter()
-        .find(|entry| entry.module == "erlang" && entry.function == function && entry.arity == 1)
-        .unwrap_or_else(|| panic!("missing erlang:{function}/1"));
-    (entry.func)(&[argument]).into_sync_result()
+fn call(function: &str, argument: Term) -> Result<Term, ()> {
+    let mut harness = Harness::new();
+    harness
+        .load_fixture("fun_call_test")
+        .expect("load real apply fixture");
+    let result = harness.call(
+        "fun_call_test",
+        "apply_one",
+        &[atom("erlang"), atom(function), argument],
+    );
+    if result.result.is_err() {
+        let (class, _, reason, _) = result.expect_exception().into_parts();
+        assert_eq!(class, Class::Error);
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(reason).expect("project exact exception reason"),
+            atom("badarg")
+        );
+        Err(())
+    } else {
+        Ok(dreamvm_etf::owned_to_etf(result.expect_ok()).expect("project selected result"))
+    }
 }
 
-fn assert_true(result: Result<Term, dreamvm_error::Exception>) {
-    let value = result.expect("OTP-valid tracing tag must return");
-    assert!(
-        matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "true"),
-        "no-probe tracing tag result must be true"
+fn on_beam_stack(name: &str, run: fn()) {
+    let outcome = std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(run)
+        .expect("spawn BEAM interpreter thread")
+        .join();
+    if let Err(incident) = outcome {
+        std::panic::resume_unwind(incident);
+    }
+}
+
+fn assert_true(result: Result<Term, ()>) {
+    assert_eq!(
+        result.expect("OTP-valid tracing tag must return"),
+        atom("true")
     );
 }
 
-fn assert_badarg(result: Result<Term, dreamvm_error::Exception>) {
-    let exception = result.expect_err("invalid tracing tag must raise");
-    assert_eq!(exception.class, Class::Error);
+fn assert_badarg(result: Result<Term, ()>) {
     assert!(
-        matches!(exception.value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "badarg"),
+        result.is_err(),
         "invalid tracing tag must raise error:badarg"
     );
 }
 
 #[test]
 fn no_probe_spread_accepts_both_booleans_and_returns_true() {
-    assert_true(call("dt_spread_tag", atom("true")));
-    assert_true(call("dt_spread_tag", atom("false")));
-    assert_badarg(call("dt_spread_tag", atom("undefined")));
-    assert_badarg(call("dt_spread_tag", Term::from(1_i64)));
+    on_beam_stack("dt-spread", || {
+        assert_true(call("dt_spread_tag", atom("true")));
+        assert_true(call("dt_spread_tag", atom("false")));
+        assert_badarg(call("dt_spread_tag", atom("undefined")));
+        assert_badarg(call("dt_spread_tag", Term::SmallInteger(1)));
+    });
 }
 
 #[test]
 fn no_probe_restore_accepts_only_the_spread_token() {
-    assert_true(call("dt_restore_tag", atom("true")));
-    assert_badarg(call("dt_restore_tag", atom("false")));
-    assert_badarg(call("dt_restore_tag", atom("undefined")));
-    assert_badarg(call("dt_restore_tag", Term::from(1_i64)));
+    on_beam_stack("dt-restore", || {
+        assert_true(call("dt_restore_tag", atom("true")));
+        assert_badarg(call("dt_restore_tag", atom("false")));
+        assert_badarg(call("dt_restore_tag", atom("undefined")));
+        assert_badarg(call("dt_restore_tag", Term::SmallInteger(1)));
+    });
 }
