@@ -1540,15 +1540,20 @@ mod tests {
         let mut vm = dreamvm_test::Vm::with_otp().expect("pinned runtime dependencies");
         vm.load_erl(
             r#"
+            -module('Elixir.NativeSdkConsumer.Nif').
+            -export([list_size/1, byte_count/1, increment/1, echo/1]).
+            list_size(_) -> erlang:nif_error(nif_not_loaded).
+            byte_count(_) -> erlang:nif_error(nif_not_loaded).
+            increment(_) -> erlang:nif_error(nif_not_loaded).
+            echo(_) -> erlang:nif_error(nif_not_loaded).
+        "#,
+        )
+        .expect("load genuine containing-module NIF stubs");
+        vm.load_erl(
+            r#"
             -module(native_sdk_lexical_probe).
             -export([run/0]).
             run() ->
-                try probe() catch Class:Reason:Stack ->
-                    iolist_to_binary(io_lib:format("~0p", [
-                        {lexical_probe_failure, Class, Reason, Stack}
-                    ]))
-                end.
-            probe() ->
                 3 = 'Elixir.NativeSdkConsumer.Nif':list_size([1,2,3]),
                 true = try 'Elixir.NativeSdkConsumer.Nif':list_size([1,nope]) of
                     _ -> false catch error:badarg -> true end,
@@ -1568,17 +1573,7 @@ mod tests {
         let result = vm
             .call("native_sdk_lexical_probe", "run", &[])
             .expect("real BEAM calls lexical providers");
-        let observed = if result.as_portable_atom().map(Atom::as_str) == Some("true") {
-            String::new()
-        } else {
-            let bytes: Bytes = vm.decode(&result).expect("decode exact probe failure");
-            String::from_utf8_lossy(bytes.as_slice()).into_owned()
-        };
-        assert_eq!(
-            result.as_portable_atom().map(Atom::as_str),
-            Some("true"),
-            "exact BEAM lexical probe result: {observed:?}"
-        );
+        assert_eq!(result.as_portable_atom().map(Atom::as_str), Some("true"));
     }
 
     #[test]
