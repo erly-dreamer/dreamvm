@@ -1242,7 +1242,12 @@ impl CodePath {
         } else {
             entry.clone()
         };
-        if directory.is_relative() {
+        // code_server:del_ebin_1 makes only bare ebin and App/ebin
+        // absolute. Longer relative application paths retain their spelling.
+        if directory.is_relative()
+            && entry.file_name() == Some(OsStr::new("ebin"))
+            && entry.components().count() <= 2
+        {
             directory = std::env::current_dir().ok()?.join(directory);
         }
         if let Some(archive) = directory
@@ -1255,7 +1260,10 @@ impl CodePath {
         let archive = PathBuf::from(format!("{}.ez", directory.to_string_lossy()));
         // OTP selects the first archive root that can be listed, then tests
         // its subdirectories. A later root cannot supply a missing priv dir.
-        for name in [application, base.as_ref()] {
+        let unversioned_base = base
+            .rsplit_once('-')
+            .map_or(base.as_ref(), |(name, _)| name);
+        for name in [unversioned_base, base.as_ref()] {
             let root = archive.join(name);
             if let Some(Some(names)) = self.loader_virtual_list_dir(&root) {
                 let candidate = root.join("priv");
@@ -2710,6 +2718,26 @@ mod tests {
         fs::write(&ez, zip).unwrap();
         assert_eq!(path.loader_virtual_list_dir(&ez.join("app/ebin")), expected);
         assert_eq!(path.loader_virtual_list_dir(temp.path()), None);
+        // Name lookup strips the first hyphen; archive lookup strips the last.
+        let compound_archive = temp.path().join("foo-bar-1.0.ez");
+        fs::write(
+            &compound_archive,
+            make_zip_with_files(&[
+                ("foo-bar/ebin/module.beam", b"BEAM"),
+                ("foo-bar/priv/data", b"private"),
+            ]),
+        )
+        .unwrap();
+        let compound_path = CodePath::from_dirs([temp.path().join("foo-bar-1.0/ebin")]);
+        assert_eq!(
+            compound_path.priv_dir("foo"),
+            Some(compound_archive.join("foo-bar/priv"))
+        );
+        let relative = CodePath::from_dirs([PathBuf::from("relative/foo-1.0/ebin")]);
+        assert_eq!(
+            relative.priv_dir("foo"),
+            Some(PathBuf::from("relative/foo-1.0/priv"))
+        );
     }
 
     #[test]
