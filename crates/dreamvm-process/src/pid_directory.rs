@@ -699,6 +699,17 @@ impl ResolvedPidRoute {
         self.state
     }
 
+    /// Observe the exact current route's existing arrival prefix without
+    /// installing ingress or taking its move-only owner claim.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a stale generation, epoch, or publication phase.
+    #[doc(hidden)]
+    pub fn has_staged_arrival(&self) -> Result<bool, PidMigrationError> {
+        self.route.has_staged_arrival().map_err(Into::into)
+    }
+
     /// Lazily install or retrieve the selected ingress for this still-current route.
     ///
     /// # Errors

@@ -1432,6 +1432,44 @@ impl Drop for ResolvedRoute {
 }
 
 impl ResolvedRoute {
+    /// Observe an existing ingress without installing or claiming one.
+    pub(crate) fn has_staged_arrival(&self) -> Result<bool, RouteMigrationError> {
+        let state = self
+            .cell
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.cell.generation != self.generation {
+            return Err(RouteMigrationError::StaleGeneration);
+        }
+        let decoded = self
+            .cell
+            .decode(&state)
+            .map_err(|_| RouteMigrationError::CorruptState)?;
+        if decoded.epoch != self.epoch {
+            return Err(RouteMigrationError::StaleEpoch);
+        }
+        let current_phase = match decoded.phase {
+            ArrivalPhase::PendingSpawn => ResolvedRoutePhase::PendingSpawn {
+                home: decoded.home.ok_or(RouteMigrationError::MissingRoute)?,
+            },
+            ArrivalPhase::Active => ResolvedRoutePhase::Active {
+                home: decoded.home.ok_or(RouteMigrationError::MissingRoute)?,
+            },
+            ArrivalPhase::Moving => return Err(RouteMigrationError::NotActive),
+            ArrivalPhase::Reserved | ArrivalPhase::Closing | ArrivalPhase::Dead => {
+                return Err(RouteMigrationError::NotLive);
+            }
+        };
+        if current_phase != self.phase {
+            return Err(RouteMigrationError::NotActive);
+        }
+        Ok(self
+            .cell
+            .ingress()
+            .is_some_and(|ingress| ingress.has_staged()))
+    }
+
     pub(crate) fn open_arrival_ingress(&self) -> Result<Arc<ArrivalIngress>, RouteMigrationError> {
         let state = self
             .cell

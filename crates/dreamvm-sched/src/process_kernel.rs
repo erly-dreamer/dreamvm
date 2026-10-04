@@ -13427,6 +13427,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    /// Observe the current resident's accepted FIFO prefix even before its
+    /// posted notice transfers the arrival owner claim to this scheduler.
+    pub(crate) fn has_current_staged_arrival(&self) -> bool {
+        self.process().has_staged_arrival()
+            || self
+                .context
+                .state
+                .pid_directory_handle()
+                .resolve_route(&self.process().pid)
+                .ok()
+                .and_then(|route| route.has_staged_arrival().ok())
+                .unwrap_or(false)
+    }
+
     fn has_current_resident_action(&self) -> bool {
         match &self.context.residents {
             ResidentAccess::Current(resident) => resident.has_current_pending_action(),
