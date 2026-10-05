@@ -13552,16 +13552,41 @@ impl ResidentYieldingBif {
         origin_bif: Option<BifRef>,
         nil: ProcessWord,
     ) -> Result<Self, dreamvm_error::YieldingResumeFailure> {
+        let mut retained = Some(start);
+        Self::prepare_retaining_start(
+            wrapper_generation,
+            &mut retained,
+            arguments,
+            origin_bif,
+            nil,
+        )
+    }
+
+    // The caller owns an unchanged seed through every pre-bind refusal or
+    // declaration panic. Only bind consumes it, after both root cohorts exist.
+    fn prepare_retaining_start(
+        wrapper_generation: core::num::NonZeroU64,
+        retained: &mut Option<dreamvm_error::YieldingBifStart>,
+        arguments: &[ProcessWord],
+        origin_bif: Option<BifRef>,
+        nil: ProcessWord,
+    ) -> Result<Self, dreamvm_error::YieldingResumeFailure> {
+        let start = retained
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         let (roots, ids, origin_arguments) = ResidentYieldingRootSlab::prepare(
             wrapper_generation,
-            &start,
+            start,
             arguments,
             origin_bif.is_some(),
             nil,
         )?;
         let (map_snapshots, map_snapshot_ids) =
-            ResidentYieldingMapSnapshotSlab::prepare(wrapper_generation, &start, &roots, &ids)?;
-        let continuation = start.bind(&ids, &map_snapshot_ids)?;
+            ResidentYieldingMapSnapshotSlab::prepare(wrapper_generation, start, &roots, &ids)?;
+        let continuation = retained
+            .take()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .bind(&ids, &map_snapshot_ids)?;
         Ok(Self {
             continuation: Some(continuation),
             roots,
@@ -47009,7 +47034,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     fn install_yielding_bif_from_arguments(
         &mut self,
-        start: dreamvm_error::YieldingBifStart,
+        start: &mut Option<dreamvm_error::YieldingBifStart>,
         arguments: &[ProcessWord],
         origin_bif: Option<BifRef>,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
@@ -47019,7 +47044,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let wrapper_generation = self
             .next_yielding_bif_generation
             .ok_or(dreamvm_error::YieldingResumeFailure::GenerationExhausted)?;
-        let candidate = ResidentYieldingBif::prepare(
+        let candidate = ResidentYieldingBif::prepare_retaining_start(
             wrapper_generation,
             start,
             arguments,
@@ -69815,9 +69840,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         ResidentBifTarget::Stateless(bif) => Some(bif),
                         _ => None,
                     };
-                    self.process
-                        .install_yielding_bif_from_arguments(start, &holder.arguments, origin_bif)
-                        .map_err(|_| ResidentStatelessBifFailure::YieldingAdmission)?;
+                    let mut retained_start = Some(start);
+                    let admission = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.process.install_yielding_bif_from_arguments(
+                            &mut retained_start,
+                            &holder.arguments,
+                            origin_bif,
+                        )
+                    }));
+                    if let Some(start) = retained_start {
+                        holder.terminal = Some(ResidentStatelessBifTerminal::Yielding(start));
+                    }
+                    match admission {
+                        Ok(result) => {
+                            result.map_err(|_| ResidentStatelessBifFailure::YieldingAdmission)?
+                        }
+                        Err(incident) => std::panic::resume_unwind(incident),
+                    }
                     self.process.yielding_bif_dst = holder.destination;
                     self.process.yielding_bif_fail = holder.fail;
                     if !holder.tail {
