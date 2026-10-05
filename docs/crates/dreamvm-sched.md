@@ -3234,6 +3234,18 @@ finite deadline, while structural failures retain the prepared close for
 contained physical retirement. Holder and pending-plan destructors are
 contained, and the chronologically first panic is replayed only after physical
 resident close.
+
+Ordinary and contained prepared exits release the caller's complete nested
+ETS fixation counts before table transfer or deletion. One cold cleanup seat
+retains a live-table identity scan and one exact revision-qualified request.
+Each bounded progress slice reparks the same prepared exit immediately;
+scratch refusal uses the existing finite backoff. Displaced global-table
+versions and stale requests retire outside resident leases before the next
+slice, so writer churn cannot accumulate a retirement backlog. Remaining
+scan and request sources retire through the existing postphysical cleanup.
+Scheduler teardown still requires its separate fixation cleanup join before
+the public fixation producer can be enabled.
+
 Rust-host send recipe normalization runs before the resident callback scope.
 A failed prepared send returns its original owner to the outer FIFO driver for
 explicit retirement after that scope ends. Callback event loans similarly

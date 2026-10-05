@@ -6880,6 +6880,8 @@ pub(crate) struct PreparedResidentTerminalCleanup {
     #[cfg(feature = "beam")]
     ets_clear_retirement: Option<dreamvm_interp::ResidentEtsClearRetirementOwner>,
     #[cfg(feature = "beam")]
+    ets_fixation_exit: Vec<PreparedEtsFixationExit>,
+    #[cfg(feature = "beam")]
     trace_callback_retirement: Option<crate::task::ResidentMaterializationSeat>,
     #[cfg(feature = "beam")]
     active_completion: Option<crate::run_loop::PendingActiveBeamCompletion>,
@@ -6976,6 +6978,8 @@ impl PreparedResidentTerminalCleanup {
             nif_init_retirement: None,
             #[cfg(feature = "beam")]
             ets_clear_retirement: None,
+            #[cfg(feature = "beam")]
+            ets_fixation_exit: Vec::new(),
             #[cfg(feature = "beam")]
             trace_callback_retirement: None,
             #[cfg(feature = "beam")]
@@ -10907,6 +10911,48 @@ pub(crate) struct PreparedSelectedResidentTerminal {
     prepared: PreparedResidentTerminal,
 }
 
+/// One cold, guard-free global-table cleanup purpose in the existing terminal.
+/// Its bounded scan retains identities; table rows remain canonically owned.
+#[cfg(feature = "beam")]
+struct PreparedEtsFixationExit {
+    scan: dreamvm_ets::ResidentEtsFixationExitScan,
+    request: Option<dreamvm_ets::ResidentEtsPreparedFixation>,
+    retirement: Option<dreamvm_ets::ResidentEtsPreparedFixation>,
+    displaced: Option<dreamvm_ets::ResidentEtsClearRetirement>,
+    complete: bool,
+}
+
+#[cfg(feature = "beam")]
+impl PreparedEtsFixationExit {
+    fn retire_step(&mut self) -> std::thread::Result<()> {
+        let mut first = None;
+        retain_first_panic(
+            self.retirement
+                .take()
+                .map_or(Ok(()), dreamvm_ets::ResidentEtsPreparedFixation::retire),
+            &mut first,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.displaced.take()))),
+            &mut first,
+        );
+        first.map_or(Ok(()), Err)
+    }
+
+    fn retire(mut self) -> std::thread::Result<()> {
+        let mut first = None;
+        retain_first_panic(self.retire_step(), &mut first);
+        retain_first_panic(
+            self.request
+                .take()
+                .map_or(Ok(()), dreamvm_ets::ResidentEtsPreparedFixation::retire),
+            &mut first,
+        );
+        retain_first_panic(self.scan.retire(), &mut first);
+        first.map_or(Ok(()), Err)
+    }
+}
+
 pub(crate) struct PreparedSelectedResidentCloseState {
     closing: PreparedClosingResident,
     #[cfg(any(feature = "beam", test))]
@@ -10951,6 +10997,90 @@ impl std::ops::DerefMut for PreparedSelectedResidentTerminal {
 }
 
 impl PreparedSelectedResidentTerminal {
+    /// Advance global-table fixation release outside any resident lease.
+    /// Each completed or stale table receipt retires before the next slice,
+    /// keeping rollback storage independent of writer churn or table count.
+    #[cfg(feature = "beam")]
+    pub(crate) fn advance_ets_fixation_exit(
+        &mut self,
+        registry: &dreamvm_ets::ResidentEtsRegistry,
+        budget: usize,
+    ) -> Result<bool, dreamvm_ets::ResidentEtsFixationRejection> {
+        use dreamvm_ets::{
+            ResidentEtsFixationExitStep as Step, ResidentEtsFixationRejection as Failure,
+        };
+        if self.prepared.cleanup.ets_fixation_exit.is_empty() {
+            self.prepared
+                .cleanup
+                .ets_fixation_exit
+                .try_reserve_exact(1)
+                .map_err(|_| Failure::Allocation)?;
+            let scan = registry.begin_fixation_exit(self.pid().clone())?;
+            self.prepared
+                .cleanup
+                .ets_fixation_exit
+                .push(PreparedEtsFixationExit {
+                    scan,
+                    request: None,
+                    retirement: None,
+                    displaced: None,
+                    complete: false,
+                });
+        }
+        let incident = self.prepared.cleanup.ets_fixation_exit[0].retire_step();
+        self.retain_preclose_panic(incident);
+        let state = &mut self.prepared.cleanup.ets_fixation_exit[0];
+        if state.complete {
+            return Ok(true);
+        }
+        if state.request.is_none() {
+            match registry.advance_fixation_exit(&mut state.scan, budget)? {
+                Step::Pending => return Ok(false),
+                Step::Request(request) => state.request = Some(request),
+                Step::Complete => {
+                    state.complete = true;
+                    return Ok(true);
+                }
+            }
+        }
+        let request = state
+            .request
+            .as_mut()
+            .expect("the scan retains one exact release request");
+        match registry.advance_fixation(request, budget) {
+            Ok(false) => return Ok(false),
+            Ok(true) => {}
+            Err(Failure::Stale) => {
+                let retry = request.retry_request();
+                state.retirement = state.request.replace(retry);
+                return Ok(false);
+            }
+            Err(failure) => return Err(failure),
+        }
+        match registry.commit_fixation(
+            request,
+            dreamvm_ets::ResidentEtsFixationTime {
+                monotonic: 0,
+                timestamp: [0; 3],
+            },
+        ) {
+            Ok(displaced) => {
+                state.displaced = displaced;
+                state.retirement = state.request.take();
+            }
+            Err(Failure::Stale) => {
+                let retry = request.retry_request();
+                state.retirement = state.request.replace(retry);
+            }
+            Err(Failure::Badarg) => {
+                // The exact table can disappear while the admitted scan yields.
+                state.retirement = state.request.take();
+            }
+            Err(failure) => return Err(failure),
+        }
+        Ok(false)
+    }
+
     fn new(
         mut prepared: PreparedResidentTerminal,
         close_state: PreparedSelectedResidentCloseState,
@@ -11070,9 +11200,7 @@ impl PreparedSelectedResidentTerminal {
     /// notification and physical close before replaying the chronological
     /// first panic.
     pub(crate) fn retain_preclose_panic(&mut self, result: std::thread::Result<()>) {
-        if self.prepared.holder_drop_panic.is_none() {
-            self.prepared.holder_drop_panic = result.err();
-        }
+        retain_first_panic(result, &mut self.prepared.holder_drop_panic);
     }
 
     /// Retain a durable-publication incident as the first contained close
@@ -12017,6 +12145,10 @@ fn finish_prepared_resident_close(
 
     #[cfg(feature = "beam")]
     if let Some(retirement) = cleanup.ets_clear_retirement.take() {
+        retain_first_panic(retirement.retire(), &mut first);
+    }
+    #[cfg(feature = "beam")]
+    for retirement in cleanup.ets_fixation_exit.drain(..) {
         retain_first_panic(retirement.retire(), &mut first);
     }
     #[cfg(feature = "beam")]

@@ -613,6 +613,7 @@ impl Scheduler {
         if prepared.requires_containment() {
             return self.finish_contained_prepared_selected_process_immediately(prepared);
         }
+        prepared = self.gate_selected_ets_fixation_close(prepared)?;
         let pid = prepared.pid().clone();
         let preserve_transient_route = prepared.active_completion_preserves_transient_route();
         let node_down = prepared.was_application_controller()
@@ -757,6 +758,7 @@ impl Scheduler {
         &mut self,
         mut prepared: crate::process_kernel::PreparedSelectedResidentTerminal,
     ) -> Option<(Option<RunResult>, super::PostBeamSlotEffect)> {
+        prepared = self.gate_selected_ets_fixation_close(prepared)?;
         let pid = prepared.pid().clone();
         let preserve_transient_route = prepared.active_completion_preserves_transient_route();
         let node_down = prepared.was_application_controller()
@@ -886,6 +888,38 @@ impl Scheduler {
             std::panic::resume_unwind(payload);
         }
         active_completion
+    }
+
+    /// Release canonical table fixations before owner transfer or deletion.
+    /// A bounded progress slice reparks the same prepared close immediately;
+    /// allocation refusal alone uses the existing admission backoff.
+    fn gate_selected_ets_fixation_close(
+        &mut self,
+        mut prepared: crate::process_kernel::PreparedSelectedResidentTerminal,
+    ) -> Option<crate::process_kernel::PreparedSelectedResidentTerminal> {
+        use dreamvm_ets::ResidentEtsFixationRejection as Failure;
+        if prepared.scheduler_cleanup_complete() {
+            return Some(prepared);
+        }
+        let (ready, allocation_refused) = match prepared.advance_ets_fixation_exit(&self.env.resident_ets_registry, 64) {
+            Ok(ready) => (ready, false),
+            Err(Failure::Allocation) => (false, true),
+            Err(failure) => panic!("selected exit fixation preparation violates its invariant: {failure:?}"),
+        };
+        if ready {
+            return Some(prepared);
+        }
+        let (attempt, delay) = if allocation_refused {
+            let attempt = prepared.retry_attempt().saturating_add(1);
+            (attempt, crate::process_kernel::selected_owner_exit_retry_delay_ms(attempt))
+        } else {
+            (0, 0)
+        };
+        self.kernel.park_prepared_selected_owner_exit_retry(
+            prepared, attempt, dreamvm_timer::now_ms().saturating_add(delay),
+        );
+        self.schedule_timer_wake(delay);
+        None
     }
 
     /// Admit the late source-free edge before consuming the original close.
