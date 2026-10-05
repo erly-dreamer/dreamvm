@@ -548,6 +548,16 @@ Application boot failure after construction also invokes abort before the
 scheduler is joined. The service is owned by one `SchedulerRuntime`; two
 embedded VMs never share one accidentally.
 
+Selected init-stop notices retain the same accepted action while runtime
+workers perform cooperative shutdown. The primary settles applications and
+advances the exact boot-heart notification before waiting for sibling drain
+acknowledgements. Siblings continue ordinary service driving until that same
+stop completes. A real immediate halt supersedes the pending stop. The existing
+host shutdown deadline remains authoritative; expiry reports timeout and does
+not claim a heart acknowledgement or consume the retained action as success.
+Term and code publication remain admitted for callbacks until completion or
+forced final teardown, when the runtime seals those owners.
+
 The BEAM `VmConfig` carries type-erased service factories through both owned
 and borrowed Tokio runtime boot. Factories start and drive in attachment order;
 shutdown and abort release them in reverse order. If a later factory fails,

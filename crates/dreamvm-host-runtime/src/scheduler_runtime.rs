@@ -691,6 +691,16 @@ impl SchedulerRuntime {
                         if let Some(service) = service.as_mut() {
                             service.drive(&mut sibling, &sibling_handle);
                         }
+                        // A selected init stop is owned by the primary's
+                        // cooperative transaction. Keep this worker and its
+                        // service available until the existing shutdown request.
+                        #[cfg(feature = "beam")]
+                        if matches!(result, RunResult::HaltRequested(_))
+                            && sibling.has_pending_init_stop()
+                        {
+                            sibling.begin_cooperative_shutdown();
+                            continue;
+                        }
                         if sibling_run_is_terminal(&result) {
                             if let Some(service) = service.take() {
                                 service.abort(&mut sibling, &sibling_handle);
@@ -860,6 +870,36 @@ impl SchedulerRuntime {
                     let result = run_scheduler_once(&mut scheduler);
                     if let Some(service) = service.as_mut() {
                         service.drive(&mut scheduler, &drive_handle);
+                    }
+                    // The initial notice is not final: applications and the
+                    // exact boot heart retain normal publication authority until
+                    // the accepted stop's cooperative completion finishes.
+                    #[cfg(feature = "beam")]
+                    if scheduler.has_pending_init_stop() {
+                        let _outcome = drain_for_shutdown(
+                            &mut scheduler,
+                            service.as_deref_mut(),
+                            &drive_handle,
+                            Instant::now(),
+                            None,
+                            &sibling_shutdown_handles,
+                        );
+                        if let Some(service) = service.take() {
+                            service.finish_shutdown(&mut scheduler, &drive_handle);
+                        }
+                        // Completion already seals, while a bounded timeout
+                        // still uses the existing final-owner shutdown law.
+                        scheduler.begin_vm_shutdown();
+                        return;
+                    }
+                    if sibling_run_is_terminal(&result) {
+                        // Actual Immediate halt or node death follows the same
+                        // terminal service law as a sibling, not the paused
+                        // cooperative stop transaction above.
+                        if let Some(service) = service.take() {
+                            service.abort(&mut scheduler, &drive_handle);
+                        }
+                        return;
                     }
                     if park_for_process_capacity_if_needed(&result, &mut scheduler) {
                         continue;
@@ -1151,8 +1191,16 @@ fn drain_for_shutdown(
         && scheduler.apply_kernel_shutdown_hooks_bounded(&mut timeout_ms, started, fallback_ms);
     let sibling_replies = request_sibling_shutdown(sibling_shutdown_handles, deadline);
     scheduler.begin_shutdown_drain();
-    let primary_drained =
-        hooks_completed && drive_until_terminal(scheduler, service, runtime, deadline, true);
+    let primary_drained = hooks_completed
+        && drive_until_terminal(scheduler, service.as_deref_mut(), runtime, deadline, true);
+    // Siblings are already in their ordinary shutdown service loop. Complete
+    // the exact heart notification while they still drive; waiting for their
+    // acknowledgements first would strand a heart owned by a sibling.
+    #[cfg(feature = "beam")]
+    let stop_completed =
+        primary_drained && complete_init_stop(scheduler, service, runtime, deadline);
+    #[cfg(not(feature = "beam"))]
+    let stop_completed = primary_drained;
     let mut sibling_stopped = false;
     let mut sibling_timed_out = false;
     // Each sibling applies `deadline` inside its own drain and therefore
@@ -1171,7 +1219,7 @@ fn drain_for_shutdown(
         sibling_timed_out |= matches!(outcome, ShutdownOutcome::TimedOut);
     }
 
-    if !settled || !primary_drained || sibling_timed_out {
+    if !settled || !primary_drained || !stop_completed || sibling_timed_out {
         ShutdownOutcome::TimedOut
     } else if sibling_stopped {
         ShutdownOutcome::SchedulerStopped
@@ -1227,11 +1275,56 @@ fn drain_sibling_for_shutdown(
         service.begin_shutdown(scheduler, runtime);
     }
     scheduler.begin_shutdown_drain();
-    if drive_until_terminal(scheduler, service, runtime, deadline, true) {
-        ShutdownOutcome::Drained
-    } else {
-        ShutdownOutcome::TimedOut
+    loop {
+        if !drive_until_terminal(scheduler, service.as_deref_mut(), runtime, deadline, true) {
+            return ShutdownOutcome::TimedOut;
+        }
+        if !scheduler.has_pending_init_stop() {
+            return ShutdownOutcome::Drained;
+        }
+        // Local quiescence is not the shared stop's heart acknowledgement.
+        // Keep service and resident owner alive until the primary completes
+        // it, or the existing host shutdown deadline forces typed teardown.
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return ShutdownOutcome::TimedOut;
+        }
+        scheduler.park_for_io_public(1);
     }
+}
+
+#[cfg(feature = "beam")]
+fn complete_init_stop(
+    scheduler: &mut Scheduler,
+    mut service: Option<&mut dyn SchedulerRuntimeService>,
+    runtime: &tokio::runtime::Handle,
+    deadline: Option<Instant>,
+) -> bool {
+    use dreamvm_sched::InitStopCompletion;
+    while scheduler.has_pending_init_stop() {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            // A timeout never masquerades as heart completion or consumes the
+            // retained original action. The caller applies existing teardown.
+            return false;
+        }
+        match scheduler.advance_init_stop_completion() {
+            InitStopCompletion::Complete(_) => return true,
+            InitStopCompletion::Waiting => {}
+        }
+        let result = scheduler.run_one();
+        if let Some(service) = service.as_deref_mut() {
+            service.drive(scheduler, runtime);
+        }
+        if park_for_process_capacity_if_needed(&result, scheduler)
+            || park_for_resident_action_if_needed(&result, scheduler)
+        {
+            continue;
+        }
+        if matches!(result, RunResult::Drained) && !scheduler_has_pollable_traps(scheduler) {
+            scheduler.park_for_io_public(1);
+        }
+    }
+    // A real Immediate halt can supersede and consume the selected stop.
+    true
 }
 
 fn drive_until_terminal(
