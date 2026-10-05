@@ -7985,6 +7985,20 @@ mod tests {
                 // VM totals also include legitimate source-free trace work.
                 // The resident has consumed no opcode reductions at this stop.
                 assert_eq!(sched.test_with_resident(&pid, |process| process.reductions), Some(0));
+                // Immediate halt withholds ordinary target service. The
+                // accepted schedule recipes still belong to this taskless
+                // tracer's arrival stream; mailbox take does not build them.
+                // Complete that exact canonical stream without running BEAM.
+                for _ in 0..64 {
+                    sched.kernel.drain_selected_process_signals_with_ports(
+                        &tracer, Some(true), &mut sched.io.port_table,
+                    );
+                    if sched.test_with_resident(&tracer, |process| process.inbox.message_len()) == Some(2) {
+                        break;
+                    }
+                }
+                assert_eq!(sched.test_with_resident(&tracer, |process| process.inbox.message_len()), Some(2),
+                    "both accepted schedule edges reach the exact tracer mailbox");
                 let mut operations = Vec::new();
                 loop {
                     let mut observed = None;
