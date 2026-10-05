@@ -233,3 +233,11 @@ the same-generation hash-version mode, deleted-key anchors, final-unfix purge,
 and non-owner process-exit release before the producer is enabled. Hash anchors
 will occupy the existing key seat with an empty object bucket; they must not
 become visible rows or a second snapshot owner.
+
+The hash prerequisite propagates the derived anchor mode through immutable
+versions, exact collision routes, prepared mutations and source-preserving
+refusals. A fixed point deletion publishes an empty bucket in the original key
+seat. Object snapshots skip that bucket and logical counts exclude it. Mode
+publication, bounded bulk clear and final-release purge, raw deleted-anchor
+qualification, and metadata/exit consumer joins remain inactive prerequisites;
+ordinary unfixed mutations retain their existing behavior.

@@ -348,6 +348,7 @@ fn mutation_failure(
 #[must_use = "an ETS hash version owns every retained key and object root"]
 pub struct ResidentEtsHashStoreVersion {
     vm: VmIdentityDomain,
+    fixed: bool,
     map: OtpHamtMap<PersistentRoot, ResidentEtsObjectBucket>,
     object_count: usize,
 }
@@ -374,6 +375,7 @@ impl Clone for ResidentEtsHashStoreVersion {
     fn clone(&self) -> Self {
         Self {
             vm: self.vm.clone(),
+            fixed: self.fixed,
             map: self.map.clone(),
             object_count: self.object_count,
         }
@@ -382,9 +384,13 @@ impl Clone for ResidentEtsHashStoreVersion {
 
 /// One immutable object vector retained under an exact ETS key.
 #[derive(Clone)]
-struct ResidentEtsObjectBucket(Arc<[PersistentRoot]>);
+struct ResidentEtsObjectBucket(Option<Arc<[PersistentRoot]>>);
 
 impl ResidentEtsObjectBucket {
+    fn objects(&self) -> &[PersistentRoot] {
+        self.0.as_deref().unwrap_or(&[])
+    }
+
     fn from_owned(
         objects: Vec<OwnedTerm>,
     ) -> Result<Self, (Vec<OwnedTerm>, ResidentEtsSetStoreRejection)> {
@@ -397,7 +403,7 @@ impl ResidentEtsObjectBucket {
             return Err((objects, ResidentEtsSetStoreRejection::Allocation));
         }
         roots.extend(objects.into_iter().map(owned_into_ets_root));
-        Ok(Self(Arc::from(roots.into_boxed_slice())))
+        Ok(Self(Some(Arc::from(roots.into_boxed_slice()))))
     }
 }
 
@@ -406,6 +412,7 @@ impl ResidentEtsObjectBucket {
 #[must_use = "an ETS hash route retains its exact immutable source version"]
 pub struct ResidentEtsHashQueryRoute {
     vm: VmIdentityDomain,
+    fixed: bool,
     object_count: usize,
     route: OtpHamtQueryRoute<PersistentRoot, ResidentEtsObjectBucket>,
 }
@@ -424,6 +431,7 @@ pub struct ResidentEtsHashCandidate {
 #[must_use = "a selected ETS route must prepare or retire its point operation"]
 pub struct ResidentEtsHashSelectedRoute {
     vm: VmIdentityDomain,
+    fixed: bool,
     object_count: usize,
     selected: OtpHamtSelectedQuery<PersistentRoot, ResidentEtsObjectBucket>,
 }
@@ -432,7 +440,7 @@ pub struct ResidentEtsHashSelectedRoute {
 #[doc(hidden)]
 #[must_use = "an ETS object cursor retains its selected immutable bucket"]
 pub struct ResidentEtsObjectCursor {
-    objects: Arc<[PersistentRoot]>,
+    objects: ResidentEtsObjectBucket,
     next: usize,
 }
 
@@ -506,7 +514,10 @@ impl ResidentEtsHashSnapshot {
             let Some(entry) = self.cursor.current() else {
                 return Ok(ResidentEtsHashSnapshotStep::End);
             };
-            let objects = Arc::clone(&entry.value().0);
+            let Some(objects) = entry.value().0.as_ref().map(Arc::clone) else {
+                self.cursor.advance().map_err(ets_hamt_rejection)?;
+                continue;
+            };
             self.object_position = if self.reverse { objects.len() } else { 0 };
             self.objects = Some(objects);
         }
@@ -517,13 +528,13 @@ impl ResidentEtsObjectCursor {
     /// Number of objects in this exact key bucket.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.objects.len()
+        self.objects.objects().len()
     }
 
     /// Whether no object remains in this cursor.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.next >= self.objects.len()
+        self.next >= self.objects.objects().len()
     }
 
     /// Clone at most one independently owned object and advance.
@@ -537,7 +548,7 @@ impl ResidentEtsObjectCursor {
         reason = "this fallible bounded cursor reports typed progress and retains retry state"
     )]
     pub fn next(&mut self) -> Result<Option<OwnedTerm>, ResidentEtsSetStoreRejection> {
-        let Some(root) = self.objects.get(self.next).cloned() else {
+        let Some(root) = self.objects.objects().get(self.next).cloned() else {
             return Ok(None);
         };
         self.next = self
@@ -700,15 +711,36 @@ impl ResidentEtsHashStoreVersion {
     pub fn new(vm: VmIdentityDomain) -> Self {
         Self {
             vm,
+            fixed: false,
             map: OtpHamtMap::new(),
             object_count: 0,
         }
     }
 
+    /// Whether this version retains deleted-key anchors for fixation.
+    #[must_use]
+    pub const fn retains_deleted_anchors(&self) -> bool {
+        self.fixed
+    }
+
+    /// Prepare the first-fix mode from this immutable version.
+    /// The table publisher must commit it through its existing generation gate.
+    pub fn prepare_fixed_version(&self) -> Self {
+        let mut version = self.clone();
+        version.fixed = true;
+        version
+    }
+
     /// Number of distinct exact keys.
     #[must_use]
     pub fn key_count(&self) -> usize {
-        self.map.len()
+        if !self.fixed {
+            return self.map.len();
+        }
+        self.map
+            .iter()
+            .filter(|entry| !entry.value().objects().is_empty())
+            .count()
     }
 
     /// Number of retained ETS objects across all keys.
@@ -725,7 +757,7 @@ impl ResidentEtsHashStoreVersion {
     /// geometry rather than fabricating chained-linear-hash capacity.
     #[must_use]
     pub fn statistics(&self) -> ResidentEtsHashStatistics {
-        let active_slots = self.map.len();
+        let active_slots = self.key_count();
         if active_slots == 0 {
             return ResidentEtsHashStatistics {
                 active_slots: 0,
@@ -741,7 +773,10 @@ impl ResidentEtsHashStoreVersion {
         let mut minimum = usize::MAX;
         let mut maximum = 0_usize;
         for entry in self.map.iter() {
-            let count = entry.value().0.len();
+            let count = entry.value().objects().len();
+            if count == 0 {
+                continue;
+            }
             sum = sum.saturating_add(count as u128);
             square_sum = square_sum.saturating_add((count as u128).saturating_mul(count as u128));
             minimum = minimum.min(count);
@@ -801,6 +836,7 @@ impl ResidentEtsHashStoreVersion {
             .map_err(ets_hamt_rejection)?;
         Ok(ResidentEtsHashQueryRoute {
             vm: self.vm.clone(),
+            fixed: self.fixed,
             object_count: self.object_count,
             route,
         })
@@ -829,7 +865,7 @@ impl ResidentEtsHashQueryRoute {
             .map(|candidate| {
                 Ok(ResidentEtsHashCandidate {
                     key: ets_root_into_owned(candidate.key().clone())?,
-                    object_count: candidate.value().0.len(),
+                    object_count: candidate.value().objects().len(),
                 })
             })
             .transpose()
@@ -848,6 +884,7 @@ impl ResidentEtsHashQueryRoute {
         let selected = self.route.select(index).map_err(ets_hamt_rejection)?;
         Ok(ResidentEtsHashSelectedRoute {
             vm: self.vm,
+            fixed: self.fixed,
             object_count: self.object_count,
             selected,
         })
@@ -897,7 +934,7 @@ impl ResidentEtsHashQueryRoute {
                 });
             }
         };
-        let added = bucket.0.len();
+        let added = bucket.objects().len();
         let next_count = match self.object_count.checked_add(added) {
             Some(count) => count,
             None => {
@@ -919,13 +956,19 @@ impl ResidentEtsHashQueryRoute {
                 Ok(ResidentEtsHashPreparedMutation {
                     version: ResidentEtsHashStoreVersion {
                         vm: self.vm,
+                        fixed: self.fixed,
                         map: mutation.map,
                         object_count: next_count,
                     },
                     inserted: mutation.inserted,
                 })
             }
-            Err(error) => Err(hash_missing_error(self.vm, self.object_count, error)),
+            Err(error) => Err(hash_missing_error(
+                self.vm,
+                self.fixed,
+                self.object_count,
+                error,
+            )),
         }
     }
 }
@@ -940,7 +983,7 @@ impl ResidentEtsHashSelectedRoute {
     pub fn objects(&self) -> Result<ResidentEtsObjectCursor, ResidentEtsSetStoreRejection> {
         let bucket = self.selected.value().map_err(ets_hamt_rejection)?;
         Ok(ResidentEtsObjectCursor {
-            objects: Arc::clone(&bucket.0),
+            objects: bucket.clone(),
             next: 0,
         })
     }
@@ -982,7 +1025,7 @@ impl ResidentEtsHashSelectedRoute {
             }
         };
         let old_len = match self.selected.value() {
-            Ok(previous) => previous.0.len(),
+            Ok(previous) => previous.objects().len(),
             Err(error) => {
                 return Err(hash_selected_failure(
                     self,
@@ -1000,7 +1043,7 @@ impl ResidentEtsHashSelectedRoute {
                 ResidentEtsSetStoreRejection::Invariant,
             ));
         };
-        let Some(next_count) = without_previous.checked_add(bucket.0.len()) else {
+        let Some(next_count) = without_previous.checked_add(bucket.objects().len()) else {
             return Err(hash_selected_failure(
                 self,
                 key,
@@ -1014,13 +1057,19 @@ impl ResidentEtsHashSelectedRoute {
                 Ok(ResidentEtsHashPreparedMutation {
                     version: ResidentEtsHashStoreVersion {
                         vm: self.vm,
+                        fixed: self.fixed,
                         map: mutation.map,
                         object_count: next_count,
                     },
                     inserted: mutation.inserted,
                 })
             }
-            Err(error) => Err(hash_selected_error(self.vm, self.object_count, error)),
+            Err(error) => Err(hash_selected_error(
+                self.vm,
+                self.fixed,
+                self.object_count,
+                error,
+            )),
         }
     }
 
@@ -1034,7 +1083,7 @@ impl ResidentEtsHashSelectedRoute {
         self,
     ) -> Result<ResidentEtsHashPreparedRemoval, ResidentEtsHashRemovalFailure> {
         let removed_objects = match self.selected.value() {
-            Ok(previous) => previous.0.len(),
+            Ok(previous) => previous.objects().len(),
             Err(error) => {
                 return Err(ResidentEtsHashRemovalFailure {
                     route: self,
@@ -1048,25 +1097,73 @@ impl ResidentEtsHashSelectedRoute {
                 rejection: ResidentEtsSetStoreRejection::Invariant,
             });
         };
+        if self.fixed {
+            let key = match self.selected.key() {
+                Ok(key) => key.clone(),
+                Err(error) => {
+                    return Err(ResidentEtsHashRemovalFailure {
+                        route: self,
+                        rejection: ets_hamt_rejection(error),
+                    });
+                }
+            };
+            // Retain the canonical key seat, without retaining deleted rows.
+            // A later traversal can qualify this deleted-key anchor until the
+            // final fixation publishes its purge version.
+            let empty = ResidentEtsObjectBucket(None);
+            return match self.selected.try_prepare_replace(key, empty) {
+                Ok(prepared) => {
+                    let mutation = prepared.commit().into_parts();
+                    Ok(ResidentEtsHashPreparedRemoval {
+                        version: ResidentEtsHashStoreVersion {
+                            vm: self.vm,
+                            fixed: true,
+                            map: mutation.map,
+                            object_count: next_count,
+                        },
+                        removed_objects,
+                    })
+                }
+                Err(error) => {
+                    let (cause, selected, _key, _bucket) = error.into_parts();
+                    Err(ResidentEtsHashRemovalFailure {
+                        route: ResidentEtsHashSelectedRoute {
+                            vm: self.vm,
+                            fixed: true,
+                            object_count: self.object_count,
+                            selected,
+                        },
+                        rejection: ets_hamt_rejection(cause),
+                    })
+                }
+            };
+        }
         match self.selected.try_prepare_remove() {
             Ok(prepared) => {
                 let removed = prepared.commit();
                 Ok(ResidentEtsHashPreparedRemoval {
                     version: ResidentEtsHashStoreVersion {
                         vm: self.vm,
+                        fixed: self.fixed,
                         map: removed.map,
                         object_count: next_count,
                     },
                     removed_objects,
                 })
             }
-            Err(error) => Err(hash_removal_error(self.vm, self.object_count, error)),
+            Err(error) => Err(hash_removal_error(
+                self.vm,
+                self.fixed,
+                self.object_count,
+                error,
+            )),
         }
     }
 }
 
 fn hash_removal_error(
     vm: VmIdentityDomain,
+    fixed: bool,
     object_count: usize,
     error: OtpHamtSelectedRemovalError<PersistentRoot, ResidentEtsObjectBucket>,
 ) -> ResidentEtsHashRemovalFailure {
@@ -1074,6 +1171,7 @@ fn hash_removal_error(
     ResidentEtsHashRemovalFailure {
         route: ResidentEtsHashSelectedRoute {
             vm,
+            fixed,
             object_count,
             selected,
         },
@@ -1083,6 +1181,7 @@ fn hash_removal_error(
 
 fn hash_missing_error(
     vm: VmIdentityDomain,
+    fixed: bool,
     object_count: usize,
     error: OtpHamtMissingInsertError<PersistentRoot, ResidentEtsObjectBucket>,
 ) -> ResidentEtsHashMutationFailure {
@@ -1091,6 +1190,7 @@ fn hash_missing_error(
         route: ResidentEtsHashMutationRoute::Missing {
             route: ResidentEtsHashQueryRoute {
                 vm,
+                fixed,
                 object_count,
                 route,
             },
@@ -1103,6 +1203,7 @@ fn hash_missing_error(
 
 fn hash_selected_error(
     vm: VmIdentityDomain,
+    fixed: bool,
     object_count: usize,
     error: OtpHamtSelectedReplacementError<PersistentRoot, ResidentEtsObjectBucket>,
 ) -> ResidentEtsHashMutationFailure {
@@ -1110,6 +1211,7 @@ fn hash_selected_error(
     ResidentEtsHashMutationFailure {
         route: ResidentEtsHashMutationRoute::Selected(ResidentEtsHashSelectedRoute {
             vm,
+            fixed,
             object_count,
             selected,
         }),
@@ -1274,6 +1376,27 @@ mod tests {
         };
         assert_eq!(removed.removed_objects(), 1);
         assert_eq!(removed.into_version().key_count(), 0);
+
+        let fixed = one.prepare_fixed_version();
+        let removed = match fixed
+            .query(0x1234)
+            .unwrap()
+            .select(0)
+            .unwrap()
+            .prepare_remove()
+        {
+            Ok(prepared) => prepared,
+            Err(_) => panic!("fixed removal must retain its selected anchor"),
+        };
+        let anchored = removed.into_version();
+        assert!(anchored.retains_deleted_anchors());
+        assert_eq!(anchored.object_count(), 0);
+        assert_eq!(anchored.key_count(), 0);
+        let route = anchored.query(0x1234).unwrap();
+        assert_eq!(route.candidate_count(), 1);
+        assert_eq!(route.candidate(0).unwrap().unwrap().object_count, 0);
+        assert!(route.select(0).unwrap().objects().unwrap().is_empty());
+        assert_eq!(one.object_count(), 1, "old versions retain their live rows");
     }
 
     #[test]
