@@ -76674,9 +76674,11 @@ mod tests {
 
         let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&activation.lease).unwrap();
         let mut process = heap.with_term_scope(|scope| Process::new_in_term_scope(pid, scope));
+        process.seed_activated_dispatch_module(Arc::clone(&module));
+        let owner = process.dispatch_module.as_ref().unwrap().dispatch_borrow();
         process
             .begin_ets_settlement(
-                test_dispatch_borrow(&module),
+                owner,
                 ResidentEtsOperation::RawNext,
                 Arc::clone(&registry),
             )
