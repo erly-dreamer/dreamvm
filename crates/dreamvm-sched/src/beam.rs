@@ -13068,7 +13068,8 @@ mod tests {
         let target = sched.test_admit_resident(SpawnOpts::default());
         let tracer = sched.test_admit_resident(SpawnOpts::default());
         {
-            let mut sessions = sched.vm_registries().trace.write().expect("trace registry");
+            let vm = sched.vm_registries();
+            let mut sessions = vm.trace.write().expect("trace registry");
             let reservation = sessions
                 .reserve_selected_tracee(dreamvm_trace::registry::SESSION_DEFAULT, 1)
                 .expect("the native tracee seat reserves");
@@ -13144,7 +13145,8 @@ mod tests {
         let caller = sched.test_admit_resident(SpawnOpts::default());
         let tracer = sched.test_admit_resident(SpawnOpts::default());
         {
-            let mut sessions = sched.vm_registries().trace.write().expect("trace registry");
+            let vm = sched.vm_registries();
+            let mut sessions = vm.trace.write().expect("trace registry");
             let reservation = sessions
                 .reserve_selected_tracee(dreamvm_trace::registry::SESSION_DEFAULT, 1)
                 .expect("the native tracee seat reserves");
