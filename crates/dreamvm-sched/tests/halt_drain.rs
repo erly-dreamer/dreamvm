@@ -784,20 +784,11 @@ fn erlang_halt_no_badmatch_ok_from_caller_continuation() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// GAP-12 regression for native higher-order BIFs: an external
-/// `fun erlang:halt/1` called from a native loop such as `lists:filtermap/2`
-/// must stop the calling process at the callback site. The outer BIF still
-/// returns a placeholder value internally so the scheduler can arm the
-/// flush-drain, but the native loop must not continue to the next element.
-///
-/// Failing-first proof: before the fix, `lists:filtermap/2` treats the internal
-/// `ok` placeholder from the halt intercept as a real callback result, or keeps
-/// iterating and passes the invalid atom `bad` to `erlang:halt/1`. Either way
-/// the test sees `RunResult::Exception`. With the fix, the caller exits normally
-/// at the first callback's halt site, and the child still drains before
-/// `HaltRequested(0)` surfaces.
+/// A genuine OTP higher-order wrapper must stop at its first halt callback.
+/// The explicit yield lets the child finish before the Immediate halt; the
+/// invalid second callback argument and trailing error must never execute.
 #[test]
-fn erlang_halt_in_native_ho_bif_stops_callback_loop() {
+fn erlang_halt_in_otp_ho_wrapper_stops_callback_loop() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
@@ -812,6 +803,7 @@ fn erlang_halt_in_native_ho_bif_stops_callback_loop() {
          -export([run/0, child/0]).\n\
          run() ->\n\
              spawn(ho_halt_caller, child, []),\n\
+             erlang:yield(),\n\
              lists:filtermap(fun erlang:halt/1, [0, bad]),\n\
              error(after_halt_ran).\n\
          child() ->\n\
@@ -874,14 +866,8 @@ fn erlang_halt_in_native_ho_bif_stops_callback_loop() {
     );
     assert_eq!(
         exited, 1,
-        "the child's one exit lands BEFORE the halt is reached, not after: \
-         DREAM's native higher-order BIF yields on entry, so the child takes a \
-         slot while `filtermap` is still walking toward its first callback. \
-         Once that callback calls halt, the halt is classified Immediate and \
-         surfaces in the same slot, so nothing can be scheduled between the \
-         halt and its surfacing. The caller itself is removed at the halt site \
-         and reports the halt rather than an exit -- which is why this is 1 and \
-         not 2. What this test pins is `saw_exception` above"
+        "the explicit pre-halt yield lets the child exit once; no process slot \
+         or further callback may run after the Immediate halt"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

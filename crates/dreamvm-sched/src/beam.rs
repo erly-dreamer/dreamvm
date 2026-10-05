@@ -7878,6 +7878,20 @@ mod tests {
             .name("cleanup-source-halt".into())
             .stack_size(crate::BEAM_INTERP_STACK_SIZE)
             .spawn(|| {
+                fn first_x(interp: &mut dreamvm_interp::ProcessImpl<LatencyPolicy>) -> dreamvm_term::ExecutionWord {
+                    let mut first = None;
+                    interp.visit_execution_roots_mut(
+                        dreamvm_interp::InterpreterExecutionRootLifecycle::Running { x_extent: 1, y_extent: 0 },
+                        |role, word| {
+                            if role == dreamvm_interp::InterpreterExecutionRootRole::XRegister {
+                                first = Some(*word);
+                            }
+                        },
+                        |_, _, _, _| {}, |_, _, _, _| {}, |_, _, _, _| {},
+                        |_, _, _, _, _| {}, |_, _, _, _, _, _| {},
+                    );
+                    first.expect("the real entry's first argument is inventoried")
+                }
                 struct HaltOnDrop {
                     environment: Arc<crate::environment::Environment>,
                     drops: Arc<std::sync::atomic::AtomicUsize>,
@@ -7916,7 +7930,7 @@ mod tests {
                     ).expect("reserve the running tracee");
                     let displaced = sessions.publish_selected_tracee(&reservation, pid.clone(),
                         dreamvm_trace::registry::SelectedTraceePublication::Set {
-                            flags: dreamvm_trace::flags::TRACE_RUNNING,
+                            flags: dreamvm_trace::flags::TRACE_SCHED,
                             association: dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
                                 dreamvm_trace::registry::SelectedTraceDestination::Process(tracer.clone()),
                             ),
@@ -7927,7 +7941,7 @@ mod tests {
                     drop(reservation);
                 }
                 sched.test_with_resident_mut_preserving_membership(&pid, |process| {
-                    process.flags.trace_flags = dreamvm_trace::flags::TRACE_RUNNING;
+                    process.flags.trace_flags = dreamvm_trace::flags::TRACE_SCHED;
                 }).expect("retain the producer's running trace gate");
 
                 let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -7948,7 +7962,7 @@ mod tests {
                     builder.select_result(nil)
                 }).expect("prepare the source-free output recipe");
                 let original = sched.kernel.with_beam_task_mut(&pid, |task| {
-                    let original = (task.interp.ip, task.interp.x_regs[0]);
+                    let original = (task.interp.ip, first_x(&mut task.interp));
                     task.interp.retain_resident_code_mutation_retirement(
                         dreamvm_interp::ResidentCodeMutationRetirement::OwnedBuildRecipe(vec![source], plan),
                     );
@@ -7966,7 +7980,7 @@ mod tests {
                 }
                 assert!(halted);
                 assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
-                assert_eq!(sched.kernel.with_beam_task(&pid, |task| (task.interp.ip, task.interp.x_regs[0])), Some(original));
+                assert_eq!(sched.kernel.with_beam_task_mut(&pid, |task| (task.interp.ip, first_x(&mut task.interp))), Some(original));
                 assert_eq!(environment.vm_registries.runtime_metrics.context_switches() - switches, 1);
                 // VM totals also include legitimate source-free trace work.
                 // The resident has consumed no opcode reductions at this stop.
@@ -7984,7 +7998,7 @@ mod tests {
                         }
                     }
                     let Some(message) = observed.expect("bounded mailbox observation completes") else { break; };
-                    let erly_etf::Term::Tuple(fields) = dreamvm_etf::owned_to_etf(message).unwrap() else { panic!("running trace is a tuple"); };
+                    let erly_etf::Term::Tuple(ref fields) = dreamvm_etf::owned_to_etf(message).unwrap() else { panic!("running trace is a tuple"); };
                     assert_eq!(fields.len(), 4);
                     assert_eq!(fields[0], erly_etf::Term::Atom(erly_symbols::Atom::known("trace")));
                     assert_eq!(fields[1], erly_etf::Term::Pid(pid.to_erly()));
