@@ -467,9 +467,12 @@ fn otp_profile_init_stop_runs_ordered_callbacks_without_a_host_stop_request() {
 
     // The stop transaction can close the eval endpoint before its reply arrives.
     // Only the complete callback log below proves that the actual stop ran.
-    let requested =
-        vm.node()
-            .eval_blocking::<OwnedTerm, _>("init", "stop", &[3_i64], Duration::from_secs(10));
+    let requested = vm.node().eval_selected_sources_blocking(
+        "init",
+        "stop",
+        vec![dreamvm_nif::SelectedEncodeSource::from_owned(3_i64)],
+        Duration::from_secs(10),
+    );
     assert!(
         matches!(
             &requested,
