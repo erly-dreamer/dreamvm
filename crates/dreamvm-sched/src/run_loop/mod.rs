@@ -1428,8 +1428,7 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::FailedNativeBuild(pending) => {
-            task.pending_resident_materialization =
-                Some(PendingResidentMaterialization::FailedNativeBuild(pending));
+            task.pending_resident_materialization.set(Some(PendingResidentMaterialization::FailedNativeBuild(pending)));
             PendingResidentMaterializationAttempt::Fatal(InterpError::SelectedSendFailed(
                 dreamvm_interp::SelectedSendFailure::Detach,
             ))
@@ -4405,22 +4404,22 @@ impl Scheduler {
                 macro_rules! finish_slot {
                     ($result:expr) => {{
                         let result = $result;
-                        if matches!(task.pending_resident_materialization,
+                        if matches!(task.pending_resident_materialization.as_ref(),
                             Some(crate::task::PendingResidentMaterialization::Send(_))) {
                             selected_send_trace_callback.replace(Some(active_kernel.process().pid.clone()));
                         }
 
-                        if matches!(task.pending_resident_materialization,
+                        if matches!(task.pending_resident_materialization.as_ref(),
                             Some(crate::task::PendingResidentMaterialization::CallTrace(_)
                                 | crate::task::PendingResidentMaterialization::ExceptionFrom(_))) {
                             selected_call_trace_callback.replace(Some(active_kernel.process().pid.clone()));
                         }
 
-                        if matches!(task.pending_resident_materialization, Some(crate::task::PendingResidentMaterialization::RootlessTrace(_))) {
+                        if matches!(task.pending_resident_materialization.as_ref(), Some(crate::task::PendingResidentMaterialization::RootlessTrace(_))) {
                             selected_rootless_trace_callback.replace(Some(active_kernel.process().pid.clone()));
                         }
 
-                        if matches!(task.pending_resident_materialization, Some(crate::task::PendingResidentMaterialization::NameRegistry(_))) {
+                        if matches!(task.pending_resident_materialization.as_ref(), Some(crate::task::PendingResidentMaterialization::NameRegistry(_))) {
                             selected_name_trace_callback.replace(Some(active_kernel.process().pid.clone()));
                         }
                         if let Some(retirement) = task.interp.take_on_load_trace_retirement() {
@@ -4543,6 +4542,10 @@ impl Scheduler {
             // slot service can construct an escaping completion. Refusal leaves
             // the producer-entry IP and all sources intact. Scalar wake/autoload
             // resume folds already committed above remain committed.
+            if task.pending_resident_materialization.try_admit().is_err() {
+                active_kernel.process_mut().status = ProcessStatus::Runnable;
+                finish_slot!(RunResult::Yielded(erl_pid));
+            }
             if task.try_prepare_terminal_cleanup().is_err() {
                 active_kernel.process_mut().status = ProcessStatus::Runnable;
                 finish_slot!(RunResult::Yielded(erl_pid));
@@ -5325,8 +5328,7 @@ impl Scheduler {
                             request,
                             allocation_retry,
                         } => {
-                            task.pending_resident_materialization =
-                                Some(PendingResidentMaterialization::NifInit(request));
+                            task.pending_resident_materialization.set(Some(PendingResidentMaterialization::NifInit(request)));
                             if allocation_retry {
                                 active_kernel.process_mut().status = ProcessStatus::Waiting;
                                 selected_nif_init_retry.replace(Some(erl_pid.clone()));
@@ -5355,7 +5357,7 @@ impl Scheduler {
                                 selected_receive_removal_retry
                                     .replace(Some((erl_pid.clone(), attempt)));
                             }
-                            task.pending_resident_materialization = Some(request);
+                            task.pending_resident_materialization.set(Some(request));
                             break (
                                 Err(InterpError::Yielded {
                                     resume_ip: task.interp.ip,
@@ -5367,7 +5369,7 @@ impl Scheduler {
                             );
                         }
                         PendingResidentMaterializationAttempt::Fatal(error) => {
-                            if matches!(task.pending_resident_materialization,
+                            if matches!(task.pending_resident_materialization.as_ref(),
                                 Some(PendingResidentMaterialization::FailedNativeBuild(_))) {
                                 // The failed recipe is cleanup-only. Select the
                                 // same native system-limit terminal without
@@ -5448,13 +5450,13 @@ impl Scheduler {
                                     dreamvm_process::SelectedDistSpawnTicketOutcome::Ready(
                                         publication,
                                     ) => {
-                                        task.pending_resident_materialization = Some(
+                                        task.pending_resident_materialization.set(Some(
                                             PendingResidentMaterialization::DistSpawn(
                                                 crate::task::PendingResidentDistSpawn::new(
                                                     publication,
                                                 ),
                                             ),
-                                        );
+                                        ));
                                         continue;
                                     }
                                     dreamvm_process::SelectedDistSpawnTicketOutcome::Canceled {
@@ -5938,9 +5940,9 @@ impl Scheduler {
                         ) {
                             RunningResidentMaterialization::Installed => continue,
                             RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization = Some(
+                                task.pending_resident_materialization.set(Some(
                                     PendingResidentMaterialization::Operand(request),
-                                );
+                                ));
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -6078,9 +6080,9 @@ impl Scheduler {
                                 continue;
                             }
                             crate::process_kernel::RunningWritableConstructionSettlement::RetryPhaseOne(request) => {
-                                task.pending_resident_materialization = Some(
+                                task.pending_resident_materialization.set(Some(
                                     PendingResidentMaterialization::WritableConstruction(request),
-                                );
+                                ));
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -6092,11 +6094,11 @@ impl Scheduler {
                                 );
                             }
                             crate::process_kernel::RunningWritableConstructionSettlement::RetryException(request) => {
-                                task.pending_resident_materialization = Some(
+                                task.pending_resident_materialization.set(Some(
                                     PendingResidentMaterialization::WritableConstructionException(
                                         request,
                                     ),
-                                );
+                                ));
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -6132,9 +6134,9 @@ impl Scheduler {
                         ) {
                             crate::process_kernel::RunningWritableInitialization::Installed => continue,
                             crate::process_kernel::RunningWritableInitialization::Retry(request) => {
-                                task.pending_resident_materialization = Some(
+                                task.pending_resident_materialization.set(Some(
                                     PendingResidentMaterialization::WritableInitialization(request),
-                                );
+                                ));
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -6170,9 +6172,9 @@ impl Scheduler {
                         ) {
                             RunningResidentMaterialization::Installed => continue,
                             RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization = Some(
+                                task.pending_resident_materialization.set(Some(
                                     PendingResidentMaterialization::ListDeconstruction(request),
-                                );
+                                ));
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -6208,9 +6210,9 @@ impl Scheduler {
                         ) {
                             RunningResidentMaterialization::Installed => continue,
                             RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization = Some(
+                                task.pending_resident_materialization.set(Some(
                                     PendingResidentMaterialization::TupleElement(request),
-                                );
+                                ));
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -6246,9 +6248,9 @@ impl Scheduler {
                         ) {
                             RunningResidentMaterialization::Installed => continue,
                             RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization = Some(
+                                task.pending_resident_materialization.set(Some(
                                     PendingResidentMaterialization::UpdateRecord(request),
-                                );
+                                ));
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -6284,9 +6286,9 @@ impl Scheduler {
                         ) {
                             RunningResidentMaterialization::Installed => continue,
                             RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization = Some(
+                                task.pending_resident_materialization.set(Some(
                                     PendingResidentMaterialization::PersistentTerm(request),
-                                );
+                                ));
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -6322,8 +6324,7 @@ impl Scheduler {
                         ) {
                             RunningResidentMaterialization::Installed => continue,
                             RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization =
-                                    Some(PendingResidentMaterialization::Ets(request));
+                                task.pending_resident_materialization.set(Some(PendingResidentMaterialization::Ets(request)));
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -6374,9 +6375,9 @@ impl Scheduler {
                                 match materialization {
                                     RunningResidentMaterialization::Installed => continue,
                                     RunningResidentMaterialization::Retry(request) => {
-                                        task.pending_resident_materialization = Some(
+                                        task.pending_resident_materialization.set(Some(
                                             PendingResidentMaterialization::StatelessBif(request),
-                                        );
+                                        ));
                                         break (
                                             Err(InterpError::Yielded {
                                                 resume_ip: task.interp.ip,
@@ -6402,8 +6403,7 @@ impl Scheduler {
                                 request,
                                 allocation_retry,
                             } => {
-                                task.pending_resident_materialization =
-                                    Some(PendingResidentMaterialization::NifInit(request));
+                                task.pending_resident_materialization.set(Some(PendingResidentMaterialization::NifInit(request)));
                                 if allocation_retry {
                                     active_kernel.process_mut().status = ProcessStatus::Waiting;
                                     selected_nif_init_retry.replace(Some(erl_pid.clone()));
@@ -6422,8 +6422,7 @@ impl Scheduler {
                             crate::process_kernel::RunningResidentNifInitSettlement::Send(
                                 pending,
                             ) => {
-                                task.pending_resident_materialization =
-                                    Some(PendingResidentMaterialization::Send(pending));
+                                task.pending_resident_materialization.set(Some(PendingResidentMaterialization::Send(pending)));
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -6461,9 +6460,9 @@ impl Scheduler {
                         ) {
                             RunningResidentMaterialization::Installed => continue,
                             RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization = Some(
+                                task.pending_resident_materialization.set(Some(
                                     PendingResidentMaterialization::SelectVal(request),
-                                );
+                                ));
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -6499,9 +6498,9 @@ impl Scheduler {
                         ) {
                             RunningResidentMaterialization::Installed => continue,
                             RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization = Some(
+                                task.pending_resident_materialization.set(Some(
                                     PendingResidentMaterialization::PutRecord(request),
-                                );
+                                ));
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -6537,9 +6536,9 @@ impl Scheduler {
                         ) {
                             RunningResidentMaterialization::Installed => continue,
                             RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization = Some(
+                                task.pending_resident_materialization.set(Some(
                                     PendingResidentMaterialization::ModuleInfo(request),
-                                );
+                                ));
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -6576,9 +6575,9 @@ impl Scheduler {
                         ) {
                             RunningResidentMaterialization::Installed => continue,
                             RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization = Some(
+                                task.pending_resident_materialization.set(Some(
                                     PendingResidentMaterialization::TracePatternSource(request),
-                                );
+                                ));
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -6614,8 +6613,7 @@ impl Scheduler {
                         ) {
                             RunningResidentMaterialization::Installed => continue,
                             RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization =
-                                    Some(PendingResidentMaterialization::CallTrace(request));
+                                task.pending_resident_materialization.set(Some(PendingResidentMaterialization::CallTrace(request)));
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -6709,8 +6707,7 @@ impl Scheduler {
                             crate::process_kernel::RunningResidentSendSettlement::Retry(
                                 pending,
                             ) => {
-                                task.pending_resident_materialization =
-                                    Some(PendingResidentMaterialization::Send(pending));
+                                task.pending_resident_materialization.set(Some(PendingResidentMaterialization::Send(pending)));
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -6800,8 +6797,7 @@ impl Scheduler {
                                 "a runtime debugger send cannot settle an inet owner transfer"
                             ),
                             crate::process_kernel::RunningResidentSendSettlement::Retry(pending) => {
-                                task.pending_resident_materialization =
-                                    Some(PendingResidentMaterialization::Send(pending));
+                                task.pending_resident_materialization.set(Some(PendingResidentMaterialization::Send(pending)));
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -6847,9 +6843,9 @@ impl Scheduler {
                                     .max(1);
                                 selected_receive_removal_retry
                                     .replace(Some((erl_pid.clone(), attempt)));
-                                task.pending_resident_materialization = Some(
+                                task.pending_resident_materialization.set(Some(
                                     PendingResidentMaterialization::ReceiveRemoval(pending),
-                                );
+                                ));
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -6935,9 +6931,9 @@ impl Scheduler {
                         match materialization {
                             RunningResidentMaterialization::Installed => continue,
                             RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization = Some(
+                                task.pending_resident_materialization.set(Some(
                                     PendingResidentMaterialization::StatelessBif(request),
-                                );
+                                ));
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -6979,7 +6975,7 @@ impl Scheduler {
                         ) {
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Continue) => continue,
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::NameRegistry(pending)) => {
-                                task.pending_resident_materialization = Some(PendingResidentMaterialization::NameRegistry(pending));
+                                task.pending_resident_materialization.set(Some(PendingResidentMaterialization::NameRegistry(pending)));
                                 finish_slot!(RunResult::Yielded(erl_pid));
                             }
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::TraceDelivered(start)) => {
@@ -7077,9 +7073,9 @@ impl Scheduler {
                             }) => {
                                 let pending = active_kernel
                                     .seed_running_selected_mailbox_await_start(call, start);
-                                task.pending_resident_materialization = Some(
+                                task.pending_resident_materialization.set(Some(
                                     PendingResidentMaterialization::MailboxAwaitStart(pending),
-                                );
+                                ));
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -7430,14 +7426,14 @@ impl Scheduler {
                             )) => match exception_from {
                                 None => continue,
                                 Some(terminal) => {
-                                    task.pending_resident_materialization = Some(
+                                    task.pending_resident_materialization.set(Some(
                                         PendingResidentMaterialization::ExceptionFrom(
                                             crate::task::PendingResidentExceptionFromSequence::caught(
                                                 erl_pid.clone(),
                                                 terminal,
                                             ),
                                         ),
-                                    );
+                                    ));
                                     break (
                                         Err(InterpError::Yielded {
                                             resume_ip: task.interp.ip,
@@ -7454,14 +7450,14 @@ impl Scheduler {
                                 terminal,
                             )) => {
                                 if terminal.has_exception_from_marks() {
-                                    task.pending_resident_materialization = Some(
+                                    task.pending_resident_materialization.set(Some(
                                         PendingResidentMaterialization::ExceptionFrom(
                                             crate::task::PendingResidentExceptionFromSequence::uncaught(
                                                 erl_pid.clone(),
                                                 terminal,
                                             ),
                                         ),
-                                    );
+                                    ));
                                     break (
                                         Err(InterpError::Yielded {
                                             resume_ip: task.interp.ip,
@@ -8819,19 +8815,19 @@ impl Scheduler {
                 assert!(selected_nif_init_retirement.borrow().is_none());
                 selected_nif_init_retirement.replace(Some((erl_pid.clone(), retirement)));
             }
-            if matches!(task.pending_resident_materialization,
+            if matches!(task.pending_resident_materialization.as_ref(),
                 Some(crate::task::PendingResidentMaterialization::CallTrace(_)
                                 | crate::task::PendingResidentMaterialization::ExceptionFrom(_))) {
                 selected_call_trace_callback.replace(Some(erl_pid.clone()));
             }
-            if matches!(task.pending_resident_materialization,
+            if matches!(task.pending_resident_materialization.as_ref(),
                 Some(crate::task::PendingResidentMaterialization::Send(_))) {
                 selected_send_trace_callback.replace(Some(erl_pid.clone()));
             }
-            if matches!(task.pending_resident_materialization, Some(crate::task::PendingResidentMaterialization::RootlessTrace(_))) {
+            if matches!(task.pending_resident_materialization.as_ref(), Some(crate::task::PendingResidentMaterialization::RootlessTrace(_))) {
                 selected_rootless_trace_callback.replace(Some(erl_pid.clone()));
             }
-            if matches!(task.pending_resident_materialization, Some(crate::task::PendingResidentMaterialization::NameRegistry(_))) {
+            if matches!(task.pending_resident_materialization.as_ref(), Some(crate::task::PendingResidentMaterialization::NameRegistry(_))) {
                 selected_name_trace_callback.replace(Some(erl_pid.clone()));
             }
             let slot_result = match result {
@@ -8897,6 +8893,15 @@ impl Scheduler {
                     if slot.unpark_if_pending_inbox(&mut active_kernel, &erl_pid, task, resume_ip) {
                         finish_slot!(RunResult::Yielded(erl_pid));
                     }
+                    if task.pending_resident_materialization.is_none()
+                        && active_kernel.process().pending_trap.is_none()
+                        && selected_call_trace_callback.borrow().is_none()
+                        && selected_send_trace_callback.borrow().is_none()
+                        && selected_name_trace_callback.borrow().is_none()
+                        && selected_rootless_trace_callback.borrow().is_none()
+                    {
+                        task.pending_resident_materialization.release_empty();
+                    }
                     RunResult::Waiting(erl_pid)
                 }
                 Err(InterpError::WaitingForTimeout {
@@ -8943,6 +8948,15 @@ impl Scheduler {
                     // when the pending inbox entry does not satisfy the receive.
                     if slot.unpark_if_pending_inbox(&mut active_kernel, &erl_pid, task, resume_ip) {
                         finish_slot!(RunResult::Yielded(erl_pid));
+                    }
+                    if task.pending_resident_materialization.is_none()
+                        && active_kernel.process().pending_trap.is_none()
+                        && selected_call_trace_callback.borrow().is_none()
+                        && selected_send_trace_callback.borrow().is_none()
+                        && selected_name_trace_callback.borrow().is_none()
+                        && selected_rootless_trace_callback.borrow().is_none()
+                    {
+                        task.pending_resident_materialization.release_empty();
                     }
                     RunResult::Waiting(erl_pid)
                 }

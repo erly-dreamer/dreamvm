@@ -8546,13 +8546,13 @@ impl CloseTransaction<'_> {
     #[cfg(feature = "beam")]
     pub(crate) fn take_trace_callback_retirement(
         &mut self,
-    ) -> Option<crate::task::PendingResidentMaterialization> {
+    ) -> Option<crate::task::ResidentMaterializationSeat> {
         let ResidentExecution::Active(ActiveExecution::Beam(task)) = &mut self.body_mut().execution
         else {
             return None;
         };
         if matches!(
-            task.pending_resident_materialization,
+            task.pending_resident_materialization.as_ref(),
             Some(
                 crate::task::PendingResidentMaterialization::CallTrace(_)
                     | crate::task::PendingResidentMaterialization::ExceptionFrom(_)
@@ -8562,7 +8562,7 @@ impl CloseTransaction<'_> {
                     | crate::task::PendingResidentMaterialization::FailedNativeBuild(_)
             )
         ) {
-            task.pending_resident_materialization.take()
+            Some(task.pending_resident_materialization.withdraw())
         } else {
             None
         }

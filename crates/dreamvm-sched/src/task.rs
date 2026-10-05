@@ -36,9 +36,46 @@ pub(crate) enum OnLoadCoordinatorDestination {
     },
 }
 
+/// Sole fallibly admitted storage for one resident materialization purpose.
+/// Empty storage persists while a purpose is loaned to postlease work.
+#[derive(Default)]
+pub(crate) struct ResidentMaterializationSeat(Vec<Option<PendingResidentMaterialization>>);
+
+impl ResidentMaterializationSeat {
+    pub(crate) fn try_admit(&mut self) -> Result<(), std::collections::TryReserveError> {
+        if self.0.is_empty() {
+            self.0.try_reserve_exact(1)?;
+            self.0.push(None);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_some(&self) -> bool { self.as_ref().is_some() }
+    pub(crate) fn is_none(&self) -> bool { self.as_ref().is_none() }
+    pub(crate) fn as_ref(&self) -> Option<&PendingResidentMaterialization> {
+        self.0.first().and_then(Option::as_ref)
+    }
+    pub(crate) fn as_mut(&mut self) -> Option<&mut PendingResidentMaterialization> {
+        self.0.first_mut().and_then(Option::as_mut)
+    }
+    pub(crate) fn take(&mut self) -> Option<PendingResidentMaterialization> {
+        self.0.first_mut().and_then(Option::take)
+    }
+    pub(crate) fn replace(&mut self, value: PendingResidentMaterialization) -> Option<PendingResidentMaterialization> {
+        self.0.first_mut().expect("materialization effects require admitted storage").replace(value)
+    }
+    pub(crate) fn set(&mut self, value: Option<PendingResidentMaterialization>) {
+        *self.0.first_mut().expect("materialization effects require admitted storage") = value;
+    }
+    pub(crate) fn withdraw(&mut self) -> Self { std::mem::take(self) }
+    pub(crate) fn release_empty(&mut self) {
+        assert!(self.is_none(), "only an empty materialization seat can be released");
+        self.0 = Vec::new();
+    }
+}
+
 /// Exact prepublication request retained while a runnable resident reparks.
-// Keep the move-only transaction inline: advancing a prepared effect or
-// retaining its refusal must not add a new allocation.
+// Advancing or retaining a prepared effect uses its preadmitted cold seat.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingResidentMaterialization {
     Operand(OperandMaterializationRequest),
@@ -3842,7 +3879,7 @@ pub struct Task<P: SchedulingPolicy> {
     pub(crate) on_load_destination: Option<OnLoadCoordinatorDestination>,
 
     /// Move-only request reparking after a retryable prepublication refusal.
-    pub(crate) pending_resident_materialization: Option<PendingResidentMaterialization>,
+    pub(crate) pending_resident_materialization: ResidentMaterializationSeat,
 
     /// Consumer half of one selected yielding distributed-spawn admission.
     ///
@@ -3922,7 +3959,7 @@ impl<P: SchedulingPolicy> Task<P> {
             pending_hibernate_collection: None,
             on_load_destination: None,
 
-            pending_resident_materialization: None,
+            pending_resident_materialization: ResidentMaterializationSeat::default(),
 
             pending_selected_dist_spawn: None,
 
@@ -3976,7 +4013,7 @@ impl<P: SchedulingPolicy> Task<P> {
         let _: &Option<dreamvm_interp::HibernateContinuation> = pending_hibernate_collection;
         let _: &Option<OnLoadCoordinatorDestination> = on_load_destination;
 
-        let _: &Option<PendingResidentMaterialization> = pending_resident_materialization;
+        let _: &ResidentMaterializationSeat = pending_resident_materialization;
 
         let _: &Option<dreamvm_process::SelectedDistSpawnTicket> = pending_selected_dist_spawn;
 

@@ -326,6 +326,10 @@ drain_mo('$end_of_table', Acc) -> lists:reverse(Acc);
 drain_mo({Page, Cont}, Acc) -> drain_mo(ets:match_object(Cont), [Page | Acc]).
 
 continuations() ->
+    p("continuation_terminal_aliases", fun() ->
+        E = '$end_of_table',
+        {ets:select(E), ets:select_reverse(E), ets:match(E), ets:match_object(E)}
+    end),
     p("sel3_pages", fun() ->
         T = ets:new(t, [ordered_set]),
         [ets:insert(T, {N, N * N}) || N <- lists:seq(1, 10)],

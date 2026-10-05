@@ -14,6 +14,16 @@ its empty storage token so cancellation or retry restores the original FIFO
 purpose without allocating. The plan retains only canonical detached sources;
 process heap roots and startup lifecycle qualification remain unchanged.
 
+Resident materialization retains one fallibly admitted cold seat on its Task.
+Instruction entry reserves the empty seat before producers run. Trap polling
+reserves before consuming wake inputs or Ready results; inet quiescence refusal
+restores the unchanged completion to its existing FIFO batch before registry
+pause. Occupied purposes and temporarily empty postlease loans keep the same
+allocation through retries. Only genuine receive parking, after the final inbox
+race check and with no trap or callback loan, releases empty storage. Terminal
+withdrawal transfers that same seat to the existing guard-free cleanup receipt.
+The seat retains only detached roles; interpreter roots remain authoritative.
+
 Ordinary owner exit admits its cold cleanup cohort before withdrawing terminal
 sources or invoking callbacks. Active BEAM execution reserves its unique empty
 cohort on the Task before instruction producers run.

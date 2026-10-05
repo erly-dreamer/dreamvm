@@ -6880,7 +6880,7 @@ pub(crate) struct PreparedResidentTerminalCleanup {
     #[cfg(feature = "beam")]
     ets_clear_retirement: Option<dreamvm_interp::ResidentEtsClearRetirementOwner>,
     #[cfg(feature = "beam")]
-    trace_callback_retirement: Option<crate::task::PendingResidentMaterialization>,
+    trace_callback_retirement: Option<crate::task::ResidentMaterializationSeat>,
     #[cfg(feature = "beam")]
     active_completion: Option<crate::run_loop::PendingActiveBeamCompletion>,
     #[cfg(feature = "beam")]
@@ -11716,7 +11716,7 @@ impl PreparedResidentTerminal {
             .with_active_beam(|scope| {
                 let (task, _heap, _store_roots, _resident) = scope.into_parts();
                 if matches!(
-                    task.pending_resident_materialization,
+                    task.pending_resident_materialization.as_ref(),
                     Some(
                         crate::task::PendingResidentMaterialization::CallTrace(_)
                             | crate::task::PendingResidentMaterialization::ExceptionFrom(_)
@@ -11728,7 +11728,7 @@ impl PreparedResidentTerminal {
                 ) {
                     assert!(self.cleanup.trace_callback_retirement.is_none());
                     self.cleanup.trace_callback_retirement =
-                        task.pending_resident_materialization.take();
+                        Some(task.pending_resident_materialization.withdraw());
                 }
                 if let Some(retirement) = task.interp.take_ets_clear_cancellation() {
                     assert!(self.cleanup.ets_clear_retirement.is_none());
@@ -12024,8 +12024,11 @@ fn finish_prepared_resident_close(
         retain_first_panic(retirement.retire(), &mut first);
     }
     #[cfg(feature = "beam")]
-    if let Some(retirement) = cleanup.trace_callback_retirement.take() {
-        match retirement {
+    if let Some(mut retirement) = cleanup.trace_callback_retirement.take() {
+        match retirement
+            .take()
+            .expect("a withdrawn callback seat retains its purpose")
+        {
             crate::task::PendingResidentMaterialization::FailedNativeBuild(pending) => {
                 retain_first_panic(pending.retire(), &mut first)
             }
@@ -15084,9 +15087,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Some(vm) => dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm),
             None => {
                 assert!(task.pending_resident_materialization.is_none());
-                task.pending_resident_materialization = Some(
+                task.pending_resident_materialization.set(Some(
                     crate::task::PendingResidentMaterialization::CallTrace(pending),
-                );
+                ));
                 return RunningResidentMaterialization::Fatal(Failure::ProgramGeneration);
             }
         };
@@ -15452,11 +15455,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         purpose: crate::task::PendingNativeBuildPurpose,
     ) {
         assert!(task.pending_resident_materialization.is_none());
-        task.pending_resident_materialization = Some(
+        task.pending_resident_materialization.set(Some(
             crate::task::PendingResidentMaterialization::FailedNativeBuild(
                 crate::task::PendingNativeBuildRetirement { source, purpose },
             ),
-        );
+        ));
     }
 
     /// Build one destination-neutral native encoding under the sender owner.
@@ -21117,8 +21120,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &mut pending,
                     Failure::ProgramGeneration,
                 );
-                task.pending_resident_materialization =
-                    Some(crate::task::PendingResidentMaterialization::Send(pending));
+                task.pending_resident_materialization.set(Some(
+                    crate::task::PendingResidentMaterialization::Send(pending),
+                ));
                 return RunningResidentSendSettlement::Fatal(failure);
             }
         };
@@ -21165,7 +21169,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if let crate::task::PendingResidentSendCompletion::Beam(request) = &completion
             && let Err(failure) = task.interp.validate_selected_send(request)
         {
-            task.pending_resident_materialization = Some(
+            task.pending_resident_materialization.set(Some(
                 crate::task::PendingResidentMaterialization::Send(PendingResidentSend::Prepared {
                     admission,
                     completion,
@@ -21173,14 +21177,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     seq_trace,
                     payload,
                 }),
-            );
+            ));
             return RunningResidentSendSettlement::Fatal(failure);
         }
         if let crate::task::PendingResidentSendCompletion::RuntimeDebugger(request) = &completion
             && let Err(failure) = task.interp.runtime_debugger_send_target(request)
         {
             let failure = self.abort_selected_send_completion(task, &mut completion, failure);
-            task.pending_resident_materialization = Some(
+            task.pending_resident_materialization.set(Some(
                 crate::task::PendingResidentMaterialization::Send(PendingResidentSend::Prepared {
                     admission,
                     completion,
@@ -21188,7 +21192,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     seq_trace,
                     payload,
                 }),
-            );
+            ));
             return RunningResidentSendSettlement::Fatal(failure);
         }
         for index in 0..ordinary.len() {
@@ -21225,8 +21229,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         &mut completion,
                         Failure::Publication,
                     );
-                    task.pending_resident_materialization =
-                        Some(crate::task::PendingResidentMaterialization::Send(
+                    task.pending_resident_materialization.set(Some(
+                        crate::task::PendingResidentMaterialization::Send(
                             PendingResidentSend::Prepared {
                                 admission,
                                 completion,
@@ -21234,7 +21238,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 seq_trace,
                                 payload,
                             },
-                        ));
+                        ),
+                    ));
                     return RunningResidentSendSettlement::Fatal(failure);
                 }
             }
@@ -21344,7 +21349,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             let failure =
                 self.abort_selected_send_completion(task, &mut completion, Failure::Publication);
-            task.pending_resident_materialization = Some(
+            task.pending_resident_materialization.set(Some(
                 crate::task::PendingResidentMaterialization::Send(PendingResidentSend::Prepared {
                     admission,
                     completion,
@@ -21352,7 +21357,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     seq_trace,
                     payload,
                 }),
-            );
+            ));
             return RunningResidentSendSettlement::Fatal(failure);
         }
 
@@ -21396,8 +21401,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &mut completion,
                     Failure::Publication,
                 );
-                task.pending_resident_materialization =
-                    Some(crate::task::PendingResidentMaterialization::Send(
+                task.pending_resident_materialization.set(Some(
+                    crate::task::PendingResidentMaterialization::Send(
                         PendingResidentSend::Prepared {
                             admission,
                             completion,
@@ -21405,7 +21410,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             seq_trace,
                             payload,
                         },
-                    ));
+                    ),
+                ));
                 return RunningResidentSendSettlement::Fatal(failure);
             }
             return RunningResidentSendSettlement::Retry(PendingResidentSend::Prepared {
@@ -23143,8 +23149,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &mut completion,
                     Failure::ProgramGeneration,
                 );
-                task.pending_resident_materialization =
-                    Some(crate::task::PendingResidentMaterialization::Send(
+                task.pending_resident_materialization.set(Some(
+                    crate::task::PendingResidentMaterialization::Send(
                         crate::task::PendingResidentSend::Prepared {
                             admission,
                             completion,
@@ -23152,7 +23158,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             seq_trace,
                             payload,
                         },
-                    ));
+                    ),
+                ));
                 return RunningResidentSendSettlement::Fatal(failure);
             }
         };
@@ -23161,8 +23168,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             && let Err(failure) = task.interp.validate_selected_send_completion(request)
         {
             let failure = self.abort_selected_send_completion(task, &mut completion, failure);
-            task.pending_resident_materialization =
-                Some(crate::task::PendingResidentMaterialization::Send(
+            task.pending_resident_materialization.set(Some(
+                crate::task::PendingResidentMaterialization::Send(
                     crate::task::PendingResidentSend::Prepared {
                         admission,
                         completion,
@@ -23170,15 +23177,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         seq_trace,
                         payload,
                     },
-                ));
+                ),
+            ));
             return RunningResidentSendSettlement::Fatal(failure);
         }
         if let crate::task::PendingResidentSendCompletion::RuntimeDebugger(request) = &completion
             && let Err(failure) = task.interp.runtime_debugger_send_target(request)
         {
             let failure = self.abort_selected_send_completion(task, &mut completion, failure);
-            task.pending_resident_materialization =
-                Some(crate::task::PendingResidentMaterialization::Send(
+            task.pending_resident_materialization.set(Some(
+                crate::task::PendingResidentMaterialization::Send(
                     crate::task::PendingResidentSend::Prepared {
                         admission,
                         completion,
@@ -23186,7 +23194,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         seq_trace,
                         payload,
                     },
-                ));
+                ),
+            ));
             return RunningResidentSendSettlement::Fatal(failure);
         }
         let beam_completion = match &completion {
@@ -23201,8 +23210,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Err(failure) => {
                         let failure =
                             self.abort_selected_send_completion(task, &mut completion, failure);
-                        task.pending_resident_materialization =
-                            Some(crate::task::PendingResidentMaterialization::Send(
+                        task.pending_resident_materialization.set(Some(
+                            crate::task::PendingResidentMaterialization::Send(
                                 crate::task::PendingResidentSend::Prepared {
                                     admission,
                                     completion,
@@ -23210,7 +23219,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     seq_trace,
                                     payload,
                                 },
-                            ));
+                            ),
+                        ));
                         return RunningResidentSendSettlement::Fatal(failure);
                     }
                 }
@@ -23230,8 +23240,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Err(failure) => {
                         let failure =
                             self.abort_selected_send_completion(task, &mut completion, failure);
-                        task.pending_resident_materialization =
-                            Some(crate::task::PendingResidentMaterialization::Send(
+                        task.pending_resident_materialization.set(Some(
+                            crate::task::PendingResidentMaterialization::Send(
                                 crate::task::PendingResidentSend::Prepared {
                                     admission,
                                     completion,
@@ -23239,7 +23249,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     seq_trace,
                                     payload,
                                 },
-                            ));
+                            ),
+                        ));
                         return RunningResidentSendSettlement::Fatal(failure);
                     }
                 }
@@ -23358,8 +23369,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 SelectedNativeFiberPrepublication::Fatal(failure) => {
                     let failure =
                         self.abort_selected_send_completion(task, &mut completion, failure);
-                    task.pending_resident_materialization =
-                        Some(crate::task::PendingResidentMaterialization::Send(
+                    task.pending_resident_materialization.set(Some(
+                        crate::task::PendingResidentMaterialization::Send(
                             crate::task::PendingResidentSend::Prepared {
                                 admission,
                                 completion,
@@ -23367,7 +23378,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 seq_trace,
                                 payload,
                             },
-                        ));
+                        ),
+                    ));
                     return RunningResidentSendSettlement::Fatal(failure);
                 }
             }
@@ -23386,8 +23398,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &mut completion,
                     Failure::Publication,
                 );
-                task.pending_resident_materialization =
-                    Some(crate::task::PendingResidentMaterialization::Send(
+                task.pending_resident_materialization.set(Some(
+                    crate::task::PendingResidentMaterialization::Send(
                         crate::task::PendingResidentSend::Prepared {
                             admission,
                             completion,
@@ -23395,7 +23407,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             seq_trace,
                             payload,
                         },
-                    ));
+                    ),
+                ));
                 return RunningResidentSendSettlement::Fatal(failure);
             }
             return RunningResidentSendSettlement::Retry(
@@ -29089,6 +29102,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Ok(()) => RunningResidentMaterialization::Installed,
                 Err(failure) => abort(task, request, failure),
             },
+            Action::ProjectPageResume => {
+                let source = match task.interp.ets_page_resume_source(&request) {
+                    Ok(source) => source,
+                    Err(failure) => return abort(task, request, failure),
+                };
+                let mut anchor = heap_scope.nil();
+                task.interp.charge_reductions(1);
+                match heap_scope.project_tuple_element_into(source, 1, &mut anchor) {
+                    Ok(true) => match task
+                        .interp
+                        .finish_ets_page_resume_projection(&request, anchor)
+                    {
+                        Ok(()) => RunningResidentMaterialization::Installed,
+                        Err(failure) => abort(task, request, failure),
+                    },
+                    Ok(false) | Err(_) => abort(task, request, Failure::Projection),
+                }
+            }
             Action::ProjectHeirData => {
                 use dreamvm_interp::ResidentEtsHeirDataProjection as Projection;
                 let projection = match task.interp.ets_heir_data_projection(&request) {
@@ -32379,9 +32410,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         crate::task::PendingResidentMailboxAwaitCall::Stateless(target),
                         start,
                     );
-                    task.pending_resident_materialization = Some(
+                    task.pending_resident_materialization.set(Some(
                         crate::task::PendingResidentMaterialization::MailboxAwaitStart(pending),
-                    );
+                    ));
                     Ok(())
                 }
                 ResidentStatelessBifInvocation::Trap(future) => task
@@ -34068,8 +34099,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Some(events) => (Some(events.request), Some(events.reply)),
                 None => (None, None),
             };
-            task.pending_resident_materialization =
-                Some(crate::task::PendingResidentMaterialization::RootlessTrace(
+            task.pending_resident_materialization.set(Some(
+                crate::task::PendingResidentMaterialization::RootlessTrace(
                     PendingSelectedRootlessTrace {
                         cohorts: [request, Some(trace), reply],
                         next: 0,
@@ -34079,7 +34110,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         retired: false,
                         terminal_incident: None,
                     },
-                ));
+                ),
+            ));
             Ok(())
         } else {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -34510,8 +34542,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         if trace.has_module() {
             assert!(task.pending_resident_materialization.is_none());
-            task.pending_resident_materialization =
-                Some(crate::task::PendingResidentMaterialization::RootlessTrace(
+            task.pending_resident_materialization.set(Some(
+                crate::task::PendingResidentMaterialization::RootlessTrace(
                     PendingSelectedRootlessTrace {
                         cohorts: [Some(trace), None, None],
                         next: 0,
@@ -34521,7 +34553,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         retired: false,
                         terminal_incident: None,
                     },
-                ));
+                ),
+            ));
         } else {
             let publication = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 publish_selected_relationship_trace(&mut self.context, Some(port_table), trace)
@@ -35322,9 +35355,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     ) {
                         crate::host_attachment::retire_panic_contained(incident);
                         assert!(task.pending_resident_materialization.is_none());
-                        task.pending_resident_materialization = Some(
+                        task.pending_resident_materialization.set(Some(
                             crate::task::PendingResidentMaterialization::NameRegistry(pending),
-                        );
+                        ));
                         return RunningResidentMaterialization::Fatal(Failure::TerminalInstall);
                     }
                 }
@@ -35339,9 +35372,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     if delivered && let Err(incident) = event.finish_after_port_commit() {
                         crate::host_attachment::retire_panic_contained(incident);
                         assert!(task.pending_resident_materialization.is_none());
-                        task.pending_resident_materialization = Some(
+                        task.pending_resident_materialization.set(Some(
                             crate::task::PendingResidentMaterialization::NameRegistry(pending),
-                        );
+                        ));
                         return RunningResidentMaterialization::Fatal(Failure::TerminalInstall);
                     }
                 }
@@ -35355,9 +35388,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Ok(()) => RunningResidentMaterialization::Installed,
             Err(failure) => {
                 assert!(task.pending_resident_materialization.is_none());
-                task.pending_resident_materialization = Some(
+                task.pending_resident_materialization.set(Some(
                     crate::task::PendingResidentMaterialization::NameRegistry(pending),
-                );
+                ));
                 RunningResidentMaterialization::Fatal(failure)
             }
         }
@@ -48423,16 +48456,16 @@ impl ProcessKernel {
     pub(crate) fn accept_selected_inet_control_quiesced(
         &mut self,
         completion: crate::io::SelectedInetControlQuiesced,
-    ) -> bool {
+    ) -> Result<bool, crate::io::SelectedInetControlQuiesced> {
         if self.residents.claim_current_thread().is_err() {
-            return false;
+            return Ok(false);
         }
         let caller = completion.caller.clone();
         let Some(mut lease) = (match self.residents.lease_pid(&caller) {
             Ok(lease) => lease,
-            Err(_) => return false,
+            Err(_) => return Ok(false),
         }) else {
-            return false;
+            return Ok(false);
         };
         let mut completion = Some(completion);
         let admitted = lease
@@ -48442,6 +48475,9 @@ impl ProcessKernel {
                     || resident.process().pending_trap.is_none()
                     || task.pending_resident_materialization.is_some()
                 {
+                    return Some(false);
+                }
+                if task.pending_resident_materialization.try_admit().is_err() {
                     return None;
                 }
                 let crate::io::SelectedInetControlQuiesced {
@@ -48493,17 +48529,17 @@ impl ProcessKernel {
                     lease.finish_queued(false),
                     "a joined inet transfer retains its exact BEAM seat"
                 );
-                true
+                Ok(true)
             }
             Some(false) => {
                 lease.finish_parked();
-                true
+                Ok(true)
             }
             None => {
                 lease
                     .restore_origin()
                     .expect("a rejected inet completion restores its exact old-owner seat");
-                false
+                Err(completion.expect("admission refusal preserves the original inet completion"))
             }
         }
     }
@@ -52717,7 +52753,7 @@ impl ProcessKernel {
         use crate::task::PendingResidentMaterialization as Materialization;
         let mut pending = self.with_beam_task_mut(pid, |task| {
             if !matches!(
-                task.pending_resident_materialization,
+                task.pending_resident_materialization.as_ref(),
                 Some(Materialization::RootlessTrace(_))
             ) {
                 return None;
@@ -52793,7 +52829,8 @@ impl ProcessKernel {
             assert!(task.pending_resident_materialization.is_none());
             task.interp
                 .charge_reductions(u32::try_from(total_work).unwrap_or(u32::MAX));
-            task.pending_resident_materialization = Some(Materialization::RootlessTrace(pending));
+            task.pending_resident_materialization
+                .set(Some(Materialization::RootlessTrace(pending)));
         });
         assert!(
             restored.is_some(),
@@ -56289,7 +56326,7 @@ impl ProcessKernel {
             .with_active_beam(|scope| {
                 let (task, _heap, _roots, _resident) = scope.into_parts();
                 if matches!(
-                    task.pending_resident_materialization,
+                    task.pending_resident_materialization.as_ref(),
                     Some(crate::task::PendingResidentMaterialization::Send(
                         crate::task::PendingResidentSend::RetiringNoProcess { .. }
                     ))
@@ -56359,12 +56396,13 @@ impl ProcessKernel {
                         task.pending_resident_materialization.is_none(),
                         "the same send retirement owns its completed outcome"
                     );
-                    task.pending_resident_materialization =
-                        Some(crate::task::PendingResidentMaterialization::Send(
+                    task.pending_resident_materialization.set(Some(
+                        crate::task::PendingResidentMaterialization::Send(
                             crate::task::PendingResidentSend::Retired(
                                 outcome.take().expect("one retired send outcome"),
                             ),
-                        ));
+                        ),
+                    ));
                 });
                 if lease.restore_origin().is_err() {
                     first = Some(Box::new("retired send outcome origin restoration failed")
@@ -56830,7 +56868,7 @@ impl ProcessKernel {
         let _ = lease.with_active_beam(|scope| {
             let (task, _heap, _roots, mut resident) = scope.into_parts();
             if !matches!(
-                task.pending_resident_materialization,
+                task.pending_resident_materialization.as_ref(),
                 Some(
                     crate::task::PendingResidentMaterialization::CallTrace(_)
                         | crate::task::PendingResidentMaterialization::ExceptionFrom(_)
@@ -65841,6 +65879,15 @@ impl ProcessKernel {
             return false;
         }
 
+        if self.with_beam_task_mut(&caller, |task| {
+            task.pending_resident_materialization.try_admit().is_ok()
+        }) != Some(true)
+        {
+            drop(source);
+            let _ = reply.send(false);
+            return false;
+        }
+
         let recipe = match source.seal_in(&local) {
             Ok(recipe) => recipe,
             Err(failure) => {
@@ -65856,12 +65903,13 @@ impl ProcessKernel {
             if task.pending_resident_materialization.is_some() {
                 return false;
             }
-            task.pending_resident_materialization =
-                Some(crate::task::PendingResidentMaterialization::Send(
+            task.pending_resident_materialization.set(Some(
+                crate::task::PendingResidentMaterialization::Send(
                     pending
                         .take()
                         .expect("one Rustler NIF query owns one pending send"),
-                ));
+                ),
+            ));
             true
         }) == Some(true);
         if !installed {
