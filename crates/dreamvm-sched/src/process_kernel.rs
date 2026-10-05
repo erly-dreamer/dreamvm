@@ -11111,17 +11111,23 @@ impl PreparedSelectedResidentTerminal {
             return Ok(ResidentTerminalSelection::Continue);
         }
 
-        let PreparedTerminalAttachment::RustHost(host) = &self.prepared.attachment else {
+        let PreparedResidentTerminalCleanup {
+            record, owner_exit, ..
+        } = &mut *self.prepared.cleanup;
+        let record = record
+            .as_ref()
+            .expect("ordinary terminal retains its admitted metadata");
+        let PreparedTerminalAttachment::RustHost(host) = &record.attachment else {
             return Ok(ResidentTerminalSelection::Continue);
         };
         if !host.is_live() {
             return Ok(ResidentTerminalSelection::Continue);
         }
+        let owner_exit = owner_exit
+            .as_mut()
+            .expect("prepared close retains its admitted owner exit");
         if hosts.callback_exit_waiting(host) {
-            let attachment_reason = self
-                .prepared
-                .cleanup
-                .owner_exit_mut()
+            let attachment_reason = owner_exit
                 .take_rust_host_attachment_reason()
                 .ok_or(ResidentTerminalPrepareError::HostTerminalChanged)?;
             hosts
@@ -11129,22 +11135,16 @@ impl PreparedSelectedResidentTerminal {
                     debug_assert!(matches!(lease.process().status, ProcessStatus::Exiting(_)));
                 })
                 .map_err(|()| ResidentTerminalPrepareError::HostTerminalChanged)?;
-            return Ok(if self.prepared.force_immediate {
+            return Ok(if record.force_immediate {
                 ResidentTerminalSelection::Continue
             } else {
                 ResidentTerminalSelection::Deferred
             });
         }
-        let callback_reason = self
-            .prepared
-            .cleanup
-            .owner_exit_mut()
+        let callback_reason = owner_exit
             .take_rust_host_callback_reason()
             .ok_or(ResidentTerminalPrepareError::HostTerminalChanged)?;
-        let attachment_reason = self
-            .prepared
-            .cleanup
-            .owner_exit_mut()
+        let attachment_reason = owner_exit
             .take_rust_host_attachment_reason()
             .ok_or(ResidentTerminalPrepareError::HostTerminalChanged)?;
         hosts
@@ -11152,8 +11152,8 @@ impl PreparedSelectedResidentTerminal {
                 host,
                 callback_reason,
                 attachment_reason,
-                self.prepared.force_immediate,
-                self.prepared.host_exit_policy,
+                record.force_immediate,
+                record.host_exit_policy,
                 || {
                     debug_assert!(matches!(lease.process().status, ProcessStatus::Exiting(_)));
                 },
@@ -76712,6 +76712,60 @@ mod tests {
             Some(2),
             "taskless and RustHost arrivals each publish one receive event"
         );
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn selected_active_halt_scope_panic_closes_before_resuming_original_incident() {
+        let outcome = std::thread::Builder::new()
+            .name("active-halt-unwind".into())
+            .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+            .spawn(|| {
+                let mut bifs = dreamvm_bif_erlang::BifTable::new();
+                bifs.extend_process_bif_resolver();
+                let mut scheduler = crate::Scheduler::new(
+                    dreamvm_atom_table::AtomTable::default(),
+                    bifs,
+                );
+                let environment = scheduler.arc_environment();
+                let beam = dreamvm_loader::parse_beam(
+                    dreamvm_test_fixtures::fixture_bytes("arith"),
+                ).expect("parse committed arithmetic fixture");
+                let module = dreamvm_ir::lower(&beam, environment.bifs.bif_table.as_ref())
+                    .expect("lower arithmetic fixture");
+                let module = scheduler.activate_portable_module(Arc::new(module))
+                    .expect("activate arithmetic fixture");
+                let function = scheduler.atom_table().intern("add").unwrap();
+                let entry = scheduler.prepare_selected_direct_entry(
+                    function,
+                    &[erly_etf::Term::SmallInteger(1), erly_etf::Term::SmallInteger(2)],
+                ).expect("prepare selected arithmetic arguments");
+                let pid = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
+                // Activate the genuine Task without executing its entry producer.
+                reject_next_terminal_cleanup_allocation_for_test();
+                assert!(matches!(scheduler.run_one(), crate::RunResult::Yielded(ref target) if target == &pid));
+                let directory = scheduler.kernel.state.pid_directory_handle();
+                assert!(directory.directory_generation(&pid).is_some());
+                let original = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = scheduler.kernel.drive_next_beam(
+                        &environment.dist_buf_busy_limit,
+                        |scope| {
+                            let (_task, _heap, mut active) = scope.into_parts();
+                            active.remove_halted().expect("select transient Halt");
+                            std::panic::panic_any("active Halt scope incident");
+                        },
+                    );
+                })).expect_err("selected Halt resumes the original scope incident");
+                assert_eq!(original.downcast_ref::<&str>(), Some(&"active Halt scope incident"));
+                assert!(directory.directory_generation(&pid).is_none());
+                assert_eq!(scheduler.kernel.pending_owner_exit_retry_len(), 0);
+                assert!(scheduler.kernel.resident_pid(&pid).is_none());
+            })
+            .expect("spawn canonical interpreter stack")
+            .join();
+        if let Err(incident) = outcome {
+            std::panic::resume_unwind(incident);
+        }
     }
 
     #[cfg(feature = "beam")]
