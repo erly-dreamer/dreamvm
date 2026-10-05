@@ -11,6 +11,10 @@
 #[cfg(not(target_pointer_width = "64"))]
 compile_error!("DREAM execution words require a 64-bit pointer target");
 
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub mod collection_allocation_observation;
+
 mod arena;
 mod atom_index;
 /// Process-wide atom identities used by immediate atom terms.

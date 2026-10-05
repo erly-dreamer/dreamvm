@@ -9561,6 +9561,11 @@ impl ProcessHeap {
             reserved_young_words,
             excluded_roots,
         } = policy;
+        #[cfg(feature = "test-observability")]
+        self.region_set.record_collection_allocation_phase(
+            kind,
+            dreamvm_term::collection_allocation_observation::CollectionAllocationPhase::Begin,
+        );
         let started = Instant::now();
         let young_before = self.region_set.young_word_len();
         let old_before = self.region_set.old_word_len();
@@ -9675,6 +9680,11 @@ impl ProcessHeap {
         };
         #[cfg(feature = "test-observability")]
         crate::observability::record_completed_collection(kind, roots.len(), &result.stats);
+        #[cfg(feature = "test-observability")]
+        self.region_set.record_collection_allocation_phase(
+            kind,
+            dreamvm_term::collection_allocation_observation::CollectionAllocationPhase::Settled,
+        );
         Ok(result)
     }
 

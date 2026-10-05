@@ -11,7 +11,7 @@ default = []
 # Caller-thread counters for focused collection and term-storage measurements,
 # plus one postcommit term-build retirement-incident seam. Normal builds contain
 # neither the observation storage nor its recording and injection calls.
-test-observability = []
+test-observability = ["dreamvm-term/test-observability"]
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

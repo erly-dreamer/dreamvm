@@ -41,6 +41,46 @@ impl WritableBinary {
     }
 }
 
+#[cfg(feature = "test-observability")]
+mod collection_phases {
+    use super::*;
+    use dreamvm_term::collection_allocation_observation::{
+        CollectionAllocationPhase, CollectionAllocationSnapshot,
+    };
+    // Fixed storage ensures observing allocator totals does not allocate.
+    static PHASES: std::sync::Mutex<
+        [Option<(CollectionAllocationSnapshot, stats_alloc::Stats)>; 5],
+    > = std::sync::Mutex::new([None; 5]);
+    pub fn record(snapshot: CollectionAllocationSnapshot) {
+        if snapshot.kind != dreamvm_term::RegionSetCollectionKind::Full {
+            return;
+        }
+        let index = match snapshot.phase {
+            CollectionAllocationPhase::Begin => 0,
+            CollectionAllocationPhase::Prepared => 1,
+            CollectionAllocationPhase::Committed => 2,
+            CollectionAllocationPhase::Retired => 3,
+            CollectionAllocationPhase::Settled => 4,
+        };
+        let stats = GLOBAL.stats();
+        let mut phases = PHASES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if index == 0 {
+            *phases = [None; 5];
+        }
+        phases[index] = Some((snapshot, stats));
+    }
+    pub fn take() -> [Option<(CollectionAllocationSnapshot, stats_alloc::Stats)>; 5] {
+        std::mem::replace(
+            &mut *PHASES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            [None; 5],
+        )
+    }
+}
+
 #[test]
 fn private_append_retires_vm_and_detached_result_allocations() {
     const OUTPUT_SIZE: i64 = 4096;
@@ -57,12 +97,74 @@ fn private_append_retires_vm_and_detached_result_allocations() {
         drop(portable(warm_output));
     }
 
+    #[cfg(feature = "test-observability")]
+    let allocation_baseline = GLOBAL.stats();
+    #[cfg(feature = "test-observability")]
+    let _phase_observer =
+        dreamvm_term::collection_allocation_observation::observe_collection_allocations(
+            collection_phases::record,
+        )
+        .unwrap_or_else(|_| panic!("the isolated lifetime test owns its collection observer"));
     let region = Region::new(GLOBAL);
     let fixture = WritableBinary::new();
     assert_eq!(portable(fixture.run(0)), Term::Binary(Vec::new()));
     assert_eq!(portable(fixture.run(1)), Term::Binary(vec![0]));
     assert_eq!(portable(fixture.run(8)), Term::Binary((0..8).collect()));
     let output = fixture.run_collected(OUTPUT_SIZE);
+    #[cfg(feature = "test-observability")]
+    {
+        let phases = collection_phases::take()
+            .map(|phase| phase.expect("the real full collection exposes each owning phase"));
+        let [
+            (begin, _before),
+            (prepared, at_prepare),
+            (committed, at_commit),
+            (retired, at_retire),
+            (settled, at_settle),
+        ] = phases;
+        assert_eq!(begin.candidate_bytes, 0);
+        assert_eq!(prepared.source_bytes, begin.source_bytes);
+        assert_eq!(prepared.source_bytes, committed.source_bytes);
+        assert_eq!(prepared.candidate_bytes, committed.candidate_bytes);
+        assert_eq!(retired.source_bytes, 0);
+        assert_eq!(settled.source_bytes, 0);
+        assert_eq!(retired.candidate_bytes, prepared.candidate_bytes);
+        assert_eq!(settled.candidate_bytes, prepared.candidate_bytes);
+        // Gross requests cover all intervening tracing/forwarding/HashSet and
+        // temporary candidate scratch, even if freed before the next sample.
+        // Use gross requests since fresh lifetime admission, not net bytes at
+        // Begin: a shrinking realloc can transiently overlap both allocations
+        // without adding positive realloc bytes. Prior gross requests cover it.
+        // Carry-in outside this fresh lifetime is excluded, not inferred zero.
+        let requested_upper = (at_settle - allocation_baseline)
+            .bytes_allocated
+            .checked_mul(2)
+            .unwrap();
+        let b5_overlap = prepared
+            .source_bytes
+            .checked_add(prepared.candidate_bytes)
+            .unwrap();
+        assert!(requested_upper >= b5_overlap);
+        for (label, stats) in [
+            ("prepared", at_prepare),
+            ("committed", at_commit),
+            ("retired", at_retire),
+            ("settled", at_settle),
+        ] {
+            let stage = stats - allocation_baseline;
+            let retained = stage
+                .bytes_allocated
+                .checked_sub(stage.bytes_deallocated)
+                .expect("scope-born phase retention is conserved");
+            eprintln!("fullGC {label}: scope-born retained requested bytes={retained}");
+        }
+        eprintln!(
+            "fullGC exact B5 overlap={b5_overlap}; postretirement B5 backing={}; scope-born requested-byte upper including scratch={requested_upper}; external carry-in/shared backing excluded",
+            retired.candidate_bytes
+        );
+        // Full collection's minimum capacity can limit shrink. Record actual
+        // backing after retirement rather than asserting an invented ratio.
+    }
     drop(fixture);
     // Entry and VM owners are gone, but detached output remains readable.
     let retained = region.change();

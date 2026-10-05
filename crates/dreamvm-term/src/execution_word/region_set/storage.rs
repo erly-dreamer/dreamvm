@@ -39851,6 +39851,13 @@ impl RegionSetOwner {
                 retirement_incident: None,
             });
         }
+        #[cfg(feature = "test-observability")]
+        let _observation =
+            crate::collection_allocation_observation::CollectionScope::enter(match mode {
+                B5CollectionMode::Minor => RegionSetCollectionKind::Minor,
+                B5CollectionMode::Hibernate => RegionSetCollectionKind::Hibernate,
+                _ => RegionSetCollectionKind::Full,
+            });
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.relocation_attempts += 1);
         let prepared = match self.prepare_stopped_collection(lease, &roots, mode, excluded, &faults)
@@ -39951,7 +39958,24 @@ impl RegionSetOwner {
         );
         candidate.handle = None;
         self.handle = Some(replacement);
-        B5RetirementGuard::new(previous, retirement).finish()
+        #[cfg(feature = "test-observability")]
+        if let Some(kind) = crate::collection_allocation_observation::active_kind() {
+            crate::collection_allocation_observation::record(crate::collection_allocation_observation::CollectionAllocationSnapshot {
+                kind,
+                phase: crate::collection_allocation_observation::CollectionAllocationPhase::Committed,
+                source_bytes: retirement.allocation.size(),
+                candidate_bytes: self.requested_bytes().expect("published B5 backing retains its layout"),
+            });
+        }
+        let incident = B5RetirementGuard::new(previous, retirement).finish();
+        #[cfg(feature = "test-observability")]
+        if let Some(kind) = crate::collection_allocation_observation::active_kind() {
+            self.record_collection_allocation_phase(
+                kind,
+                crate::collection_allocation_observation::CollectionAllocationPhase::Retired,
+            );
+        }
+        incident
     }
 
     fn prepare_stopped_relocation(
@@ -42898,6 +42922,15 @@ impl RegionSetOwner {
             .map_err(|_| B5RelocationRejection::RootAllocationFailure)?;
         faults.check(RelocationFaultPoint::BeforeSwap)?;
 
+        #[cfg(feature = "test-observability")]
+        if let Some(kind) = crate::collection_allocation_observation::active_kind() {
+            crate::collection_allocation_observation::record(crate::collection_allocation_observation::CollectionAllocationSnapshot {
+                kind,
+                phase: crate::collection_allocation_observation::CollectionAllocationPhase::Prepared,
+                source_bytes: self.requested_bytes().expect("qualified source retains its layout"),
+                candidate_bytes: candidate.requested_bytes().expect("validated candidate retains its layout"),
+            });
+        }
         Ok(PreparedB5Collection {
             candidate,
             roots: rewritten_roots,
@@ -42919,6 +42952,36 @@ impl RegionSetOwner {
             },
             retirement: source.retirement_plan(),
         })
+    }
+
+    /// Record scalar physical backing at an owning collection checkpoint.
+    /// Ordinary builds omit this diagnostic method and all calls.
+    ///
+    /// # Panics
+    /// Panics if an admitted live B5 owner has lost its physical layout.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn record_collection_allocation_phase(
+        &self,
+        kind: RegionSetCollectionKind,
+        phase: crate::collection_allocation_observation::CollectionAllocationPhase,
+    ) {
+        let bytes = self
+            .requested_bytes()
+            .expect("collection owner retains its physical layout");
+        let retired = matches!(
+            phase,
+            crate::collection_allocation_observation::CollectionAllocationPhase::Retired
+                | crate::collection_allocation_observation::CollectionAllocationPhase::Settled
+        );
+        crate::collection_allocation_observation::record(
+            crate::collection_allocation_observation::CollectionAllocationSnapshot {
+                kind,
+                phase,
+                source_bytes: if retired { 0 } else { bytes },
+                candidate_bytes: if retired { bytes } else { 0 },
+            },
+        );
     }
 
     fn requested_bytes(&self) -> Result<usize, B5ProjectionRejection> {

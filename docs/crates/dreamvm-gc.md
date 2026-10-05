@@ -659,3 +659,19 @@ the lower immutable cancellation sources before execution seats leave their
 session. The cancellation owner has no root visitor or resume API. It retires
 each role and output independently after the caller's resident scope ends,
 preserving the first incident while releasing the remaining sources.
+
+### Collection allocation evidence
+
+The diagnostic observer records scalar physical B5 requested bytes before
+root-vector copying, while the validated candidate and collection workspaces
+coexist, immediately after publication, after original backing retirement, and
+after coordinator accounting. Ordinary builds omit the observer. Its isolated
+real-bytecode lifetime consumer uses fixed observation storage and allocator
+totals to bound intervening scope-born requests, including scratch freed
+between samples. Doubling gross requests covers realloc overlap conservatively;
+this is not an exact peak or RSS. Phase net totals describe requested-byte
+retention, while B5 source and candidate subtotals exclude shared external
+backing and other carry-in owners. Detached output remains independently held
+after VM death and its later retirement closes the measured lifetime. These
+observations do not establish a population threshold, backlog envelope, or a
+post-collection shrink ratio.
