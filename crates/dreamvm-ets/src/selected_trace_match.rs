@@ -548,7 +548,7 @@ impl SelectedTraceMatchProgram {
     /// Read ordered-key classification facts for one qualified syntax node.
     ///
     /// The tuple contains `(has_variable, has_map)`. A fully bound key has no
-    /// variable; a nonvariable root with variables below it is partly bound
+    /// variable or map; a nonvariable root with variables below it is partly bound
     /// only when no map occurs, as in OTP's `key_boundness`. This accessor
     /// provides immutable syntax facts, never a resident root or storage locus.
     #[must_use]
@@ -558,6 +558,72 @@ impl SelectedTraceMatchProgram {
         }
         let node = self.nodes.get(node.ordinal as usize)?;
         Some((node.ordered_variable, node.ordered_map))
+    }
+
+    /// Open bounded syntax navigation for ordered table key analysis.
+    /// The returned node identifies the immutable, validated clause list.
+    #[must_use]
+    pub fn ordered_clause_root(&self) -> Option<SelectedTraceProgramNode> {
+        self.ets_ordered_bounds.then_some(SelectedTraceProgramNode {
+            program: self.identity,
+            ordinal: self.root.0,
+        })
+    }
+
+    /// Observe a sole validated clause's head with constant syntax work.
+    /// Multiple clauses require the bounded extrema consumer instead.
+    #[must_use]
+    pub fn ordered_single_clause_head(&self) -> Option<SelectedTraceProgramNode> {
+        let root = self.ordered_clause_root()?;
+        if !matches!(
+            self.program_node_shape(root)?,
+            SelectedTraceProgramNodeShape::Cons
+        ) {
+            return None;
+        }
+        let mut list = self.ordered_children(root)?;
+        let clause = self.ordered_next_child(&mut list)?;
+        let tail = self.ordered_next_child(&mut list)?;
+        if !matches!(
+            self.program_node_shape(tail)?,
+            SelectedTraceProgramNodeShape::Nil
+        ) {
+            return None;
+        }
+        let mut fields = self.ordered_children(clause)?;
+        self.ordered_next_child(&mut fields)
+    }
+
+    /// Open an ordered child cursor without traversing the source graph.
+    #[must_use]
+    pub fn ordered_children(
+        &self,
+        node: SelectedTraceProgramNode,
+    ) -> Option<SelectedTraceOrderedChildren> {
+        if node.program != self.identity || !self.ets_ordered_bounds {
+            return None;
+        }
+        Some(SelectedTraceOrderedChildren {
+            program: self.identity,
+            next: self.nodes.get(node.ordinal as usize)?.first_child,
+        })
+    }
+
+    /// Observe at most one syntax edge in a program-qualified child cursor.
+    /// A foreign cursor is rejected without advancing it.
+    pub fn ordered_next_child(
+        &self,
+        cursor: &mut SelectedTraceOrderedChildren,
+    ) -> Option<SelectedTraceProgramNode> {
+        if cursor.program != self.identity || !self.ets_ordered_bounds {
+            return None;
+        }
+        let edge = self.edges.get(cursor.next? as usize)?;
+        cursor.next = edge.next;
+        Some(SelectedTraceProgramNode {
+            program: self.identity,
+            ordinal: edge.child.0,
+        })
     }
 
     /// Recover one rootless source role step for a qualified syntax node.
@@ -626,6 +692,14 @@ pub enum SelectedTraceInputPathStep {
 pub struct SelectedTraceProgramNode {
     program: u64,
     ordinal: u32,
+}
+
+/// One rootless cursor over immutable ordered-key syntax edges.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub struct SelectedTraceOrderedChildren {
+    program: u64,
+    next: Option<u32>,
 }
 
 /// Opaque evaluator-owned input path identifier.

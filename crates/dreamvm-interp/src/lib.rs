@@ -4793,6 +4793,11 @@ struct ResidentEtsPaginationRequest {
     pattern: ResidentEtsPagePattern,
 }
 
+struct ResidentEtsOrderedKeyScan {
+    children: dreamvm_ets::SelectedTraceOrderedChildren,
+    remaining: usize,
+}
+
 struct ResidentEtsPagination {
     table: Arc<ResidentEtsTable>,
     limit: usize,
@@ -4807,6 +4812,8 @@ struct ResidentEtsPagination {
     resumed: bool,
     seek_complete: bool,
     pattern_synthesized: bool,
+    ordered_key_scan: Option<ResidentEtsOrderedKeyScan>,
+    single_bound_key: bool,
     chunked: bool,
     overflow_count: i64,
     buffered_count: usize,
@@ -23966,6 +23973,37 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if !matches!(&holder.stage, ResidentEtsStage::MatchPatternCompile { .. }) {
             return Err(ResidentEtsFailure::StaleRequest);
         }
+        if let Some(page) = holder.pagination.as_mut()
+            && let Some(scan) = page.ordered_key_scan.as_mut()
+        {
+            let program = holder
+                .match_program
+                .as_ref()
+                .ok_or(ResidentEtsFailure::StaleRequest)?;
+            let node = program
+                .ordered_next_child(&mut scan.children)
+                .ok_or(ResidentEtsFailure::Projection)?;
+            scan.remaining = scan
+                .remaining
+                .checked_sub(1)
+                .ok_or(ResidentEtsFailure::Projection)?;
+            self.fcalls = self.fcalls.saturating_sub(1);
+            if scan.remaining == 0 {
+                let (has_variable, has_map) = program
+                    .ordered_key_properties(node)
+                    .ok_or(ResidentEtsFailure::Projection)?;
+                // Ground map heads still match supersets, so they cannot
+                // qualify OTP's exact ordered-key lookup branch.
+                page.single_bound_key = !has_variable && !has_map;
+                page.ordered_key_scan = None;
+                let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+                let ResidentEtsStage::MatchPatternCompile { table: Some(table) } = old else {
+                    return Err(ResidentEtsFailure::StaleRequest);
+                };
+                holder.stage = ResidentEtsStage::FoldStart { table };
+            }
+            return Ok(());
+        }
         let workspace = holder
             .match_compile
             .as_mut()
@@ -24004,6 +24042,33 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     return Err(ResidentEtsFailure::StaleRequest);
                 };
                 holder.match_compile = None;
+                // The sole-clause probe observes a fixed number of syntax
+                // edges. A nondefault key position advances separately below.
+                if holder
+                    .pagination
+                    .as_ref()
+                    .is_some_and(|page| !page.hash && !page.resumed)
+                {
+                    self.fcalls = self.fcalls.saturating_sub(8);
+                }
+                if let Some(page) = holder.pagination.as_mut()
+                    && !page.hash
+                    && !page.resumed
+                    && let Some(head) = program.ordered_single_clause_head()
+                    && let Some(SelectedTraceProgramNodeShape::Tuple { arity }) =
+                        program.program_node_shape(head)
+                    && arity >= page.table.keypos()
+                {
+                    page.ordered_key_scan = Some(ResidentEtsOrderedKeyScan {
+                        children: program
+                            .ordered_children(head)
+                            .ok_or(ResidentEtsFailure::Projection)?,
+                        remaining: page.table.keypos(),
+                    });
+                    holder.match_program = Some(program);
+                    holder.stage = ResidentEtsStage::MatchPatternCompile { table };
+                    return Ok(());
+                }
                 holder.match_program = Some(program);
                 holder.stage = match table {
                     Some(table) => ResidentEtsStage::FoldStart { table },
@@ -24261,7 +24326,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let exhausted = if page.hash {
             !page.chunked || (page.slot == 16 && page.surplus == 0)
         } else {
-            !page.chunked || page.overflow_count < page.chunk_size || !page.visited
+            // OTP's analyze_pattern exact-key branch cannot have another
+            // matching ordered object, even when this page fills its limit.
+            page.single_bound_key
+                || !page.chunked
+                || page.overflow_count < page.chunk_size
+                || !page.visited
         };
         let extras = if !page.chunked {
             1
@@ -65083,6 +65153,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             resumed: true,
                             seek_complete: false,
                             pattern_synthesized: true,
+                            ordered_key_scan: None,
+                            single_bound_key: false,
                             chunked: true,
                             overflow_count: 0,
                             buffered_count: 0,
@@ -65554,6 +65626,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             resumed: false,
                             seek_complete: true,
                             pattern_synthesized: false,
+                            ordered_key_scan: None,
+                            single_bound_key: false,
                             chunked: true,
                             overflow_count: 0,
                             buffered_count: 0,

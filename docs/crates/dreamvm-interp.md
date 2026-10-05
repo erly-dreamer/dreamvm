@@ -2252,6 +2252,11 @@ the canonical physical head-slot cursor and completes each slot before
 splitting surplus results into the visible tuple6. Resume qualifies a fresh
 version at that same head slot; no dense object ordinal or saved version is
 published. Each cursor outcome, including refusal, debits its reported work.
+The initial ordered sole-clause key analysis advances one syntax child per
+charged step. A fully bound key returns the terminal marker with its page,
+including when that page fills the limit. Partial-bound least/most selection
+and multi-clause extrema remain an open pagination parity boundary; retaining
+the caller's resume end role alone does not implement that initial analysis.
 
 Selected `ets:select_replace/2` admits write access and rejects bag tables
 before compiling its source. Set, ordered-set, and duplicate-bag tables use

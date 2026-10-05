@@ -84,7 +84,7 @@ pub use selected_trace_match::{
     SelectedTraceMatchCompileWorkspace, SelectedTraceMatchEvaluationCapacity,
     SelectedTraceMatchEvaluationFailure, SelectedTraceMatchEvaluationProgress,
     SelectedTraceMatchEvaluationRejection, SelectedTraceMatchEvaluationWorkspace,
-    SelectedTraceMatchProgram, SelectedTraceProgramLiteralCapacity,
+    SelectedTraceMatchProgram, SelectedTraceOrderedChildren, SelectedTraceProgramLiteralCapacity,
     SelectedTraceProgramLiteralCursor, SelectedTraceProgramLiteralFailure,
     SelectedTraceProgramLiteralProgress, SelectedTraceProgramLiteralRejection,
     SelectedTraceProgramNode, SelectedTraceProgramNodeShape, SelectedTraceResolvedFlagAction,

@@ -344,6 +344,19 @@ continuations() ->
         {Page, element(2, Next), element(6, Next), element(8, Next),
          ets:select(setelement(4, B, 0))}
     end),
+    p("sel3_bound_key_terminal", fun() ->
+        T = ets:new(t, [ordered_set, {keypos, 2}]),
+        ets:insert(T, [{a, {k, 1}}, {b, {k, 2}}, {c, {k, 3}}]),
+        MS = [{{'$1', {k, 2}}, [], ['$_']}],
+        {ets:select(T, MS, 1), ets:select_reverse(T, MS, 1)}
+    end),
+    p("sel3_ground_map_key_pages", fun() ->
+        T = ets:new(t, [ordered_set]),
+        ets:insert(T, [{#{}, empty}, {#{k => 1}, superset}]),
+        MS = [{{#{}, '$1'}, [], ['$1']}],
+        {drain(ets:select(T, MS, 1)),
+         drain(ets:select_reverse(T, MS, 1))}
+    end),
     p("sel3_bag_surplus", fun() ->
         T = ets:new(t, [bag]),
         ets:insert(T, [{k, N} || N <- lists:seq(1, 7)]),
