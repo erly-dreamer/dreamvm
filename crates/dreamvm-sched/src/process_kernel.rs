@@ -57105,6 +57105,11 @@ impl ProcessKernel {
         if let Err(error) = self.residents.claim_current_thread() {
             return Err((error, token));
         }
+        match self.residents.resident_has_pending_owner_exit(pid) {
+            Ok(true) => return Ok(token),
+            Ok(false) => {}
+            Err(error) => return Err((error, token)),
+        }
         let mut lease = match self.residents.lease_pid(pid) {
             Ok(Some(lease)) => lease,
             Ok(None) => return Ok(token),

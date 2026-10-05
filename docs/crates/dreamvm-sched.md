@@ -36,7 +36,11 @@ sources or invoking callbacks. Active BEAM execution reserves its unique empty
 cohort on the Task before instruction producers run.
 Its ETS retirement field is a thin owner only. The existing ETS operation
 admits the payload allocation before effects; postlease cleanup either returns
-that same empty token to its exact ongoing holder or consumes it after close. Refusal yields with the
+that same empty token to its exact ongoing holder or consumes it after close.
+A stronger selected terminal purpose prevents restoration into an ordinary
+BEAM lease; the unchanged empty token instead retires outside the lease while
+the existing terminal authority completes close. Exact lookup refusal returns
+the same token with its typed error. Refusal yields with the
 producer-entry IP and sources retained; terminal selection transfers that same
 storage instead of allocating after producing a completion. The empty spare
 owns neither resident words nor detached sources. Ordinary taskless refusal

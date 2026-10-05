@@ -3956,6 +3956,42 @@ impl ResidentStore {
         &self,
         pid: &Pid,
     ) -> Result<bool, ResidentSeatError> {
+        let key = ResidentKey::from_pid(&self.identity_domain, pid)
+            .ok_or(ResidentSeatError::ForeignPid)?;
+        let Some(slot_id) = self.index.get(&key).copied() else {
+            return Ok(false);
+        };
+        let slot = self
+            .arena
+            .get(slot_id.index())
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if slot.key != key {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        let body = slot
+            .body
+            .as_ref()
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if body.process.pid != *pid {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        let closing = body
+            .pending_owner_exit
+            .as_ref()
+            .and_then(crate::process_kernel::PendingSelectedResidentTerminal::prepared_closing)
+            .or(body.deferred_owner_exit.as_ref());
+        if let Some(prepared) = closing {
+            let closing = prepared.closing_resident();
+            if closing.address.slot != slot_id || closing.address.key != key {
+                return Err(ResidentSeatError::StaleDirectory);
+            }
+            self.prevalidate_closing_installed(
+                closing.address,
+                closing,
+                prepared.closing_owner_exit(),
+            )?;
+            return Ok(true);
+        }
         let Some(address) = self.observe(pid)? else {
             return Ok(false);
         };
