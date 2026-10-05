@@ -6100,7 +6100,7 @@ impl<'store> RunLease<'store> {
     /// No exit reason is consumed because the ready runtime has no pending
     /// close terminal. A non-ready owner remains installed for the selected
     /// supplemental owned-reason fanout.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(test)]
     pub(crate) fn select_ready_startup_terminal(&mut self) -> bool {
         let selected = {
             let Some(cleanup) = self.body_mut().startup_cleanup.as_mut() else {
