@@ -19294,11 +19294,62 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         })
     }
 
+    /// Pin a zero-allocation dictionary result under its exact pending call.
+    #[doc(hidden)]
+    pub fn pin_resident_process_dictionary_result(
+        &self,
+        target: PreparedResidentStatelessBifTarget,
+        prepared: &PreparedResidentProcessDictionary,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    ) -> Result<Option<Vec<RegionSetPinnedTerm>>, ResidentStatelessBifFailure> {
+        let credit = &prepared.target;
+        let holder = self
+            .resident_stateless_bif
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.generation != target.generation
+            || credit.generation != target.generation
+            || holder.target
+                != (ResidentBifTarget::ProcessDictionary {
+                    bif: credit.bif,
+                    operation: credit.operation,
+                })
+            || holder.terminal.is_some()
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        if credit.operation != ProcessDictionaryOperation::Get {
+            return Ok(None);
+        }
+        let mut pins = Vec::new();
+        if let Some(index) = credit.matched {
+            if prepared.roots.as_ref() != [ProcessDictionaryBuildRoot::Value(index)] {
+                return Err(ResidentStatelessBifFailure::StaleRequest);
+            }
+            let word = self
+                .pdict
+                .get(index)
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?
+                .1;
+            pins.try_reserve_exact(1)
+                .map_err(|_| ResidentStatelessBifFailure::ProcessDictionaryBuildAllocation)?;
+            let pin = scope
+                .with_term_ref(word, |value| {
+                    dreamvm_gc::ProcessTermScope::pin_term_ref(&value)
+                })
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            pins.push(pin);
+        } else if !prepared.roots.is_empty() {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        Ok(Some(pins))
+    }
+
     /// Commit one prepared dictionary mutation and arm the generic terminal.
     ///
-    /// The scheduler calls this only after building the result under the
-    /// complete running inventory and charging the retained BIF row. All
-    /// validation is complete before the first dictionary write.
+    /// The scheduler qualifies the result and charges the retained BIF row
+    /// before this call. Validation completes before the first dictionary write.
     #[doc(hidden)]
     pub fn finish_resident_process_dictionary(
         &mut self,

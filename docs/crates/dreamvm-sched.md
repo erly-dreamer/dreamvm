@@ -1392,13 +1392,17 @@ without invoking the save hook; after the allocation dies, the same shell
 builds an ordinary reference.
 
 Process-dictionary calls reuse that withdrawn stateless holder while retaining
-process-owned semantics. The scheduler admits the complete running root
-inventory, builds the old-value or enumeration result from exact dictionary
-coordinates, and charges the holder's `BifRef` only after every retryable build
-step. The allocation-free tail then mutates the dictionary, publishes the
-result, and arms the generic same-IP terminal. Exact-key replacement does not
-reserve growth, and any fatal build or ownership rejection aborts before a
-dictionary write.
+process-owned semantics. For `get/1`, the scheduler first attempts tail
+admission with a request-qualified pin for the existing value, or rootless
+scalar admission for `undefined`. This preserves owner and publication
+qualification without admitting the complete inventory for a result that
+requires no allocation. A tail miss retains the prepared target and falls back
+to the complete running root inventory. Mutations and enumeration retain their
+complete-inventory construction path. The scheduler charges the holder's
+`BifRef` only after every retryable build step, then commits the allocation-free
+dictionary update, publishes the result, and arms the generic same-IP terminal.
+Exact-key replacement does not reserve growth, and any fatal build or ownership
+rejection aborts before a dictionary write.
 
 Other selected process BIFs use a distinct lexical authority. All selected
 `Bif0`, external-call, tail-call, and `nif_start` process sites invoke the

@@ -1670,11 +1670,16 @@ Selected process-dictionary calls are a process-owned target within this same
 holder. The interpreter recognizes the exact registered `BifRef` before
 ordinary stateless dispatch for `Bif0`, `Bif1`, and `Bif2`, and external or
 dynamic direct-MFA calls retain the same row with their exact call shape.
-Matching uses resident exact equality. The scheduler builds the old-value or
-enumeration result before any mutation, charges the retained row once, and
-then commits the allocation-free dictionary update and generic terminal.
-Only a genuinely absent `put/2` key reserves growth. Fresh holder requests
-restore the lexical opcode charge so same-IP replay bears it once.
+Matching uses resident exact equality. For `get/1`, an exact pending-call
+projection pins the matched dictionary value under the current term scope;
+an absent key supplies a rootless `undefined` plan. The scheduler attempts
+qualified tail admission first and retains the prepared target through any
+complete-inventory fallback. Mutations and enumeration keep their existing
+complete-inventory result construction before any dictionary write. The
+scheduler charges the retained row once, then commits the allocation-free
+dictionary update and generic terminal. Only a genuinely absent `put/2` key
+reserves growth. Fresh holder requests restore the lexical opcode charge so
+same-IP replay bears it once.
 
 Nested values retained by a selected stateless body stay as private
 transaction-local pins in that holder. The resident backend reports private
