@@ -197,3 +197,6 @@ pub use udp::close_owned_udp_for_owner_with_owned_reason;
 // I/O-shaped trap adapters. The neutral scheduling machinery lives in
 // dreamvm-resources so unrelated layer-6 crates do not depend on networking.
 pub use trap::trap_io;
+
+#[doc(hidden)]
+pub use tcp::{SelectedClassicSendfileSocket, select_classic_sendfile_socket};

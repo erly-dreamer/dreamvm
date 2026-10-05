@@ -547,6 +547,23 @@ where
         .spawn_fallback(cancel, work)
 }
 
+/// Reserve one worker credit together with its exact existing accounting owner.
+///
+/// Deferred operations retain this pair across readiness waits and return the
+/// same credit from each bounded worker turn. Focused standalone callers use
+/// the existing unattributed accounting owner, never a new pool.
+///
+/// # Errors
+/// Returns the existing saturation refusal before any operation runs.
+#[doc(hidden)]
+pub fn admit_tokio_with_owner(
+    accounting: Option<Arc<BlockingPoolAccounting>>,
+) -> Result<(Arc<BlockingPoolAccounting>, BlockingAdmission), BlockingAdmissionError> {
+    let admission = admit_tokio(accounting)?;
+    let owner = Arc::clone(&admission.accounting);
+    Ok((owner, admission))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

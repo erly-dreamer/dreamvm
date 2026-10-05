@@ -1571,3 +1571,15 @@ is retried or canceled. They transfer as the descriptors encoded in control
 DATA only after the destination result is accepted; abandoning the holder
 closes them. All receive scratch and descriptor tracking capacity is reserved
 before the consuming syscall.
+
+## Classic file transfer writer
+
+The file provider qualifies classic socket resources through the current VM's
+TCP registry. Its retained capability uses the existing socket state and
+write-half mutex. It introduces no descriptor registry or writer queue.
+The transfer bypasses packet framing, applies the existing send timeout and
+`send_timeout_close`, and uses the ordinary write terminal. Canonical socket closure wakes every
+writer and worker wait. Classic sendfile keeps its reply byte prefix separate
+from ordinary send statistics, matching `inet_drv` native sendfile accounting.
+File reads use the caller's retained canonical blocking accounting and credit;
+socket writes use the original Tokio half's readiness implementation.

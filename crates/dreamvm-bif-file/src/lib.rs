@@ -77,6 +77,7 @@
 
 #![forbid(unsafe_code)]
 
+mod classic_sendfile_selected;
 mod encoding;
 mod errno;
 mod handles;

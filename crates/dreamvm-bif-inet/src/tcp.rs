@@ -272,6 +272,102 @@ pub(crate) fn is_closed_handle_pub(rref: &dreamvm_term::ResourceRef) -> bool {
     is_closed_handle(rref)
 }
 
+/// Exact VM-local classic socket retained by a selected file transfer.
+/// This capability owns the existing socket state, not a descriptor copy.
+#[doc(hidden)]
+pub struct SelectedClassicSendfileSocket(Resource<SocketState>);
+
+/// Qualify a classic socket in the current VM's canonical TCP registry.
+#[doc(hidden)]
+#[must_use]
+pub fn select_classic_sendfile_socket(
+    reference: &dreamvm_term::ResourceRef,
+) -> Option<SelectedClassicSendfileSocket> {
+    lookup_socket(reference).map(SelectedClassicSendfileSocket)
+}
+
+impl SelectedClassicSendfileSocket {
+    /// Check the current controlling identity before transfer admission.
+    ///
+    /// # Errors
+    /// Returns the canonical socket error without changing its owner.
+    pub fn check_owner(&self, caller: &dreamvm_term::Pid) -> Result<(), erly_symbols::Atom> {
+        self.0
+            .with_value(|socket| socket.owner().as_ref() == Some(caller))
+            .map_err(|_| atom_closed())?
+            .then_some(())
+            .ok_or_else(|| erly_symbols::Atom::known("not_owner"))
+    }
+
+    /// Transfer an admitted raw-file source without changing its file offset.
+    ///
+    /// # Errors
+    /// Returns the host transfer failure, timeout, closure or owner refusal.
+    pub async fn transfer<F>(
+        self,
+        caller: dreamvm_term::Pid,
+        offset: u64,
+        count: u64,
+        duplicate: F,
+        workers: (
+            Arc<dreamvm_resources::blocking_pool::BlockingPoolAccounting>,
+            dreamvm_resources::blocking_pool::BlockingAdmission,
+        ),
+        bytes: Vec<u8>,
+        cancellation: (
+            dreamvm_resources::CancelToken,
+            dreamvm_resources::CancelOnDrop,
+        ),
+    ) -> Result<u64, erly_symbols::Atom>
+    where
+        F: FnOnce() -> Result<std::os::fd::OwnedFd, std::io::Error> + Send + 'static,
+    {
+        self.check_owner(&caller)?;
+        let (inner, timeout, close) = self
+            .0
+            .with_value(|state| {
+                (
+                    state.clone_inner(),
+                    state.send_timeout_ms(),
+                    state.send_timeout_close(),
+                )
+            })
+            .map_err(|_| atom_closed())?;
+        let operation = crate::resource::socket_sendfile_selected(
+            inner.clone(),
+            offset,
+            count,
+            duplicate,
+            workers,
+            bytes,
+            cancellation,
+        );
+        let result = match timeout {
+            Some(ms) => {
+                match tokio::time::timeout(std::time::Duration::from_millis(ms), operation).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        if close {
+                            socket_close(&inner);
+                        }
+                        return Err(atom_timeout());
+                    }
+                }
+            }
+            None => operation.await,
+        };
+        result.map_err(|error| {
+            if error.get_ref().is_some_and(|source| {
+                source.is::<crate::resource::ClassicSendfileWorkerUnavailable>()
+            }) {
+                erly_symbols::Atom::known("system_limit")
+            } else {
+                io_error_atom(&error)
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 fn register_listener_on(
     registry: &TcpRegistry,

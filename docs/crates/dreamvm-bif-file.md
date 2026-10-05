@@ -593,3 +593,23 @@ DragonFly uses the safe POSIX allocation call directly. Syscall references
 are gated to the safe libraries' target availability; targets without the
 allocation primitive return OTP's unsupported-operation result. Advice
 remains a successful recommendation when no native advice primitive exists.
+
+## Classic socket sendfile
+
+The selected `file:sendfile/5` bridge applies only to a VM-qualified classic
+TCP resource and a raw `prim_file` descriptor. Other socket and descriptor
+shapes return `NotHandled` before argument mutation, preserving OTP's wrapper.
+The public filename `/2` continues through OTP's open, `/5`, and close sequence.
+The rooted continuation performs the first-match `chunk_size` option lookup
+before validating the offset and count, file controller, and socket owner.
+The native path ignores the validated chunk option as OTP's native path does.
+
+One buffer and one existing blocking-worker credit are admitted before transfer.
+The async operation holds the socket's canonical write-half lock across bounded
+positioned reads and ordinary readiness-driven writes. The file is duplicated
+on that worker after writer admission. Each read returns the same descriptor,
+buffer and worker credit. Positioned reads leave the source offset unchanged;
+partial writes advance only their successfully written prefix. Cancellation
+retires the async writer and leaves an in-flight read owning its own descriptor
+and buffer. It cannot perform a later socket write. Results remain semantic
+byte counts or errors until the resumed caller installs its reply.
