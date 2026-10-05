@@ -222,3 +222,14 @@ version to postlease cleanup. Terminal close withdraws the same owners before
 Task destruction and retires them after resident and directory close. OTP
 returns a non-`undefined` continuation argument unchanged after table and write
 access checks; that branch performs no additional clear.
+
+## Fixation ownership prerequisite
+
+Canonical table metadata contains the per-process nested fixation counts and
+first-fixer clock values. A root-free prepared fixation receipt retains the
+exact table and caller until publication or postlease retirement. This
+prerequisite does not activate `safe_fixtable/2`: metadata publication must join
+the same-generation hash-version mode, deleted-key anchors, final-unfix purge,
+and non-owner process-exit release before the producer is enabled. Hash anchors
+will occupy the existing key seat with an empty object bucket; they must not
+become visible rows or a second snapshot owner.

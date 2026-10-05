@@ -1166,11 +1166,40 @@ struct ResidentEtsTableOptions {
     decentralized_counters: bool,
 }
 
+/// First-fixer clock values supplied by the scheduler's canonical clock.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResidentEtsFixationTime {
+    /// Native monotonic time exposed by `safe_fixed_monotonic_time`.
+    pub monotonic: i64,
+    /// Wall-clock timestamp captured at the same first-fix transition.
+    pub timestamp: [u64; 3],
+}
+
+#[derive(Default)]
+struct ResidentEtsFixation {
+    processes: Vec<(Pid, u64)>,
+    total: u64,
+    time: Option<ResidentEtsFixationTime>,
+}
+
+/// A detached observation of the canonical table fixation metadata.
+#[doc(hidden)]
+pub struct ResidentEtsFixationSnapshot {
+    /// Exact per-process nested fixation counts.
+    pub processes: Vec<(Pid, u64)>,
+    /// Total outstanding fixation count.
+    pub total: u64,
+    /// Clock values retained from the first outstanding fixation.
+    pub time: Option<ResidentEtsFixationTime>,
+}
+
 struct ResidentEtsTableMetadata {
     access: AccessMode,
     name: Atom,
     owner: Pid,
     heir: Option<(Pid, Option<OwnedTerm>)>,
+    fixation: ResidentEtsFixation,
 }
 
 /// One selected table with typed metadata and table-owned Store state.
@@ -1244,6 +1273,42 @@ impl ResidentEtsSetOptions {
     pub fn retire(mut self) -> std::thread::Result<()> {
         let gift = self.heir.take().flatten().and_then(|(_, data)| data);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(gift)))
+    }
+}
+
+/// Exact fixation request retained until metadata and hash mode publish together.
+#[doc(hidden)]
+#[must_use = "a fixation receipt must publish or retire after the resident lease"]
+pub struct ResidentEtsPreparedFixation {
+    table: Arc<ResidentEtsTable>,
+    caller: Pid,
+    fix: bool,
+    time: ResidentEtsFixationTime,
+}
+
+impl ResidentEtsPreparedFixation {
+    /// Exact table whose indexed identity must be revalidated at commit.
+    pub fn table(&self) -> &Arc<ResidentEtsTable> {
+        &self.table
+    }
+    /// Process whose nested fixation count changes.
+    pub fn caller(&self) -> &Pid {
+        &self.caller
+    }
+    /// Whether this request increments rather than releases a fixation.
+    pub fn fixes(&self) -> bool {
+        self.fix
+    }
+    /// Candidate first-fixer timestamp, unused for an already fixed table.
+    pub fn time(&self) -> ResidentEtsFixationTime {
+        self.time
+    }
+    /// Retire the exact table outside directory, metadata and resident guards.
+    ///
+    /// # Errors
+    /// Returns a contained panic from final table retirement.
+    pub fn retire(self) -> std::thread::Result<()> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
     }
 }
 
@@ -1416,6 +1481,28 @@ impl ResidentEtsTable {
     #[must_use]
     pub const fn id(&self) -> TableId {
         self.id
+    }
+
+    /// Freeze the current fixation counts without exposing the metadata lock.
+    ///
+    /// # Errors
+    /// Returns allocation refusal before cloning any process identity.
+    #[doc(hidden)]
+    pub fn fixation_snapshot(
+        &self,
+    ) -> Result<ResidentEtsFixationSnapshot, std::collections::TryReserveError> {
+        let metadata = self
+            .metadata
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut processes = Vec::new();
+        processes.try_reserve_exact(metadata.fixation.processes.len())?;
+        processes.extend(metadata.fixation.processes.iter().cloned());
+        Ok(ResidentEtsFixationSnapshot {
+            processes,
+            total: metadata.fixation.total,
+            time: metadata.fixation.time,
+        })
     }
 
     /// Clone the current canonical table name.
@@ -2189,6 +2276,7 @@ impl ResidentEtsRegistry {
             name,
             owner,
             heir,
+            fixation: ResidentEtsFixation::default(),
         };
         let storage = if table_type.is_ordered() {
             ResidentEtsTableStorage::Ordered(ResidentEtsOrderedTable::new(id, self.vm.clone()))
@@ -2491,6 +2579,24 @@ impl ResidentEtsRegistry {
         self.commit_delete(receipt)
             .map_err(|_| ResidentEtsCreateFailure::Invariant)?;
         Ok(true)
+    }
+
+    /// Retain a validated fixation request without changing metadata or storage.
+    /// The consumer must qualify read access and boolean syntax first.
+    #[doc(hidden)]
+    pub fn prepare_fixation(
+        &self,
+        table: Arc<ResidentEtsTable>,
+        caller: Pid,
+        fix: bool,
+        time: ResidentEtsFixationTime,
+    ) -> ResidentEtsPreparedFixation {
+        ResidentEtsPreparedFixation {
+            table,
+            caller,
+            fix,
+            time,
+        }
     }
 
     /// Retain a decoded rename request without changing the directory.

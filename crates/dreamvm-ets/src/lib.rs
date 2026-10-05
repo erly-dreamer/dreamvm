@@ -53,14 +53,15 @@ pub use selected_registry::{
     ResidentEtsClearRejection, ResidentEtsClearRetirement, ResidentEtsCreateCommitFailure,
     ResidentEtsCreateFailure, ResidentEtsCreateOptions, ResidentEtsCreatePreparationFailure,
     ResidentEtsCreateRequest, ResidentEtsDeleteFailure, ResidentEtsDeleteReceipt,
-    ResidentEtsDirectorySnapshot, ResidentEtsDirectorySnapshotFailure, ResidentEtsHostTableInfo,
-    ResidentEtsInfoItem, ResidentEtsInfoSnapshot, ResidentEtsInfoStatistics, ResidentEtsInfoValue,
+    ResidentEtsDirectorySnapshot, ResidentEtsDirectorySnapshotFailure, ResidentEtsFixationSnapshot,
+    ResidentEtsFixationTime, ResidentEtsHostTableInfo, ResidentEtsInfoItem,
+    ResidentEtsInfoSnapshot, ResidentEtsInfoStatistics, ResidentEtsInfoValue,
     ResidentEtsOwnerExitBatch, ResidentEtsOwnerTransfer, ResidentEtsPreparedClear,
-    ResidentEtsPreparedCreate, ResidentEtsPreparedRename, ResidentEtsPreparedSetOptions,
-    ResidentEtsPublicHandle, ResidentEtsRawKeyCursor, ResidentEtsRawKeyRejection,
-    ResidentEtsRegistry, ResidentEtsRenameRejection, ResidentEtsSetOptions,
-    ResidentEtsSetOptionsRejection, ResidentEtsTable, ResidentEtsTableLookup, ResidentEtsTid,
-    ResidentEtsTidClass, ResidentEtsTryHostSnapshotFailure,
+    ResidentEtsPreparedCreate, ResidentEtsPreparedFixation, ResidentEtsPreparedRename,
+    ResidentEtsPreparedSetOptions, ResidentEtsPublicHandle, ResidentEtsRawKeyCursor,
+    ResidentEtsRawKeyRejection, ResidentEtsRegistry, ResidentEtsRenameRejection,
+    ResidentEtsSetOptions, ResidentEtsSetOptionsRejection, ResidentEtsTable,
+    ResidentEtsTableLookup, ResidentEtsTid, ResidentEtsTidClass, ResidentEtsTryHostSnapshotFailure,
 };
 
 pub use selected_store::{
