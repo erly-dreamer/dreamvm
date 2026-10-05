@@ -1396,12 +1396,12 @@ without invoking the save hook; after the allocation dies, the same shell
 builds an ordinary reference.
 
 Process-dictionary calls reuse that withdrawn stateless holder while retaining
-process-owned semantics. For `get/1`, the scheduler first attempts tail
-admission with a request-qualified pin for the existing value, or rootless
+process-owned semantics. For `get/1`, `put/2`, and `erase/1`, the scheduler first
+attempts tail admission with a request-qualified pin for the existing value, or rootless
 scalar admission for `undefined`. This preserves owner and publication
 qualification without admitting the complete inventory for a result that
 requires no allocation. A tail miss retains the prepared target and falls back
-to the complete running root inventory. Mutations and enumeration retain their
+to the complete running root inventory. Enumeration retains its
 complete-inventory construction path. The scheduler charges the holder's
 `BifRef` only after every retryable build step, then commits the allocation-free
 dictionary update, publishes the result, and arms the generic same-IP terminal.

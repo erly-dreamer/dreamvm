@@ -19303,7 +19303,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         })
     }
 
-    /// Pin a zero-allocation dictionary result under its exact pending call.
+    /// Pin a nonmoving dictionary result under its exact pending call.
     #[doc(hidden)]
     pub fn pin_resident_process_dictionary_result(
         &self,
@@ -19327,7 +19327,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
-        if credit.operation != ProcessDictionaryOperation::Get {
+        if !matches!(
+            credit.operation,
+            ProcessDictionaryOperation::Get
+                | ProcessDictionaryOperation::Put
+                | ProcessDictionaryOperation::Erase
+        ) {
             return Ok(None);
         }
         let mut pins = Vec::new();
