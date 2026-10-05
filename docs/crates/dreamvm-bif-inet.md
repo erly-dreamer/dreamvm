@@ -26,6 +26,11 @@ retain OTP's floating average and receive-deviation recurrences. Ordinary TCP se
 tracks the exact buffer remainder through FIFO writes and cancellation; native
 sendfile does not enter that ordinary output backlog or packet accounting.
 
+An invalid classic socket or non-list Stats argument raises `function_clause`
+at the real `prim_inet:getstat/2` guard boundary. The frame retains the original
+socket and Stats graph; `getstat/1` uses its default names from the same provider
+list in an existing inventoried root. No resource argument passes through ETF.
+Real port and module-backend socket forms keep their own dispatch boundary.
 An improper statistics-list tail raises the genuine `function_clause`
 parser error. Its retained tail is the failing `prim_inet:enc_stats/1`
 argument; validated names contribute recursive parser frames before the

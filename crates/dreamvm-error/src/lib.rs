@@ -2945,6 +2945,19 @@ pub trait YieldingBinaryWindowPairVisitor {
     fn visit(&mut self, left: &[u8], right: &[u8]);
 }
 
+/// Closed source-defined statistics parser failure identity.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InetStatsFunctionClauseKind {
+    /// The original socket or Stats shape fails the prim_inet guard.
+    Argument,
+    /// A nonempty name list reaches its exact retained improper tail.
+    ImproperTail {
+        /// Number of names already validated by the recursive parser.
+        encoded_names: usize,
+    },
+}
+
 /// Scheduler-owned operations for one bounded yielding slice.
 ///
 /// The implementation joins the exact resident root slab, process heap,
@@ -3477,16 +3490,17 @@ pub trait YieldingResumeDestination {
 
     /// Install the selected classic statistics parser's improper-tail error.
     ///
-    /// The destination qualifies the retained `inet:getstat/2` origin and
-    /// joins `tail` to its resident slab. `encoded_names` supplies only the
-    /// number of already validated recursive parser frames, never an MFA or
-    /// caller-supplied stack. A refusal preserves both the tail and progress.
+    /// The destination qualifies the retained `inet:getstat/1,2` origin and
+    /// uses the original socket and Stats roles for the argument failure, or
+    /// joins `tail` to its resident slab for an improper-list failure. The
+    /// closed kind carries no caller-supplied MFA or stack. A refusal preserves
+    /// both the exact source roles and parser progress.
     fn install_inet_stats_function_clause(
         &mut self,
         tail: YieldingRootId,
-        encoded_names: usize,
+        kind: InetStatsFunctionClauseKind,
     ) -> Result<(), YieldingResumeFailure> {
-        let _ = (tail, encoded_names);
+        let _ = (tail, kind);
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
@@ -4753,13 +4767,13 @@ impl<'resume> YieldingResumeContext<'resume> {
     pub fn raise_inet_stats_function_clause(
         &mut self,
         tail: YieldingRootId,
-        encoded_names: usize,
+        kind: InetStatsFunctionClauseKind,
     ) -> Result<(), YieldingResumeFailure> {
         self.require_active()?;
         self.terminal = YieldingResumeTerminal::Failed;
         match self
             .destination
-            .install_inet_stats_function_clause(tail, encoded_names)
+            .install_inet_stats_function_clause(tail, kind)
         {
             Ok(()) => {
                 self.terminal = YieldingResumeTerminal::Raised;

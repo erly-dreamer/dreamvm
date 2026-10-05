@@ -47752,17 +47752,33 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
     fn install_inet_stats_function_clause(
         &mut self,
         tail: dreamvm_error::YieldingRootId,
-        encoded_names: usize,
+        kind: dreamvm_error::InetStatsFunctionClauseKind,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         let plan = self
             .task
             .interp
-            .prepare_inet_stats_function_clause_plan(encoded_names)?;
-        self.install_exception_plan(
-            plan,
-            &[tail],
-            dreamvm_error::ResidentExceptionInstallMetadata::function_clause_with_captured_stacktrace(),
-        )
+            .prepare_inet_stats_function_clause_plan(kind)?;
+        let metadata = dreamvm_error::ResidentExceptionInstallMetadata::function_clause_with_captured_stacktrace();
+        match kind {
+            dreamvm_error::InetStatsFunctionClauseKind::Argument => {
+                // The plan qualifier checks the exact inet:getstat/1,2 origin.
+                // /1's default list occupies an existing inventoried root;
+                // /2 retains the original Stats argument at that same boundary.
+                let (_, arguments) = self
+                    .task
+                    .interp
+                    .resident_yielding_bif_origin()
+                    .ok_or(dreamvm_error::YieldingResumeFailure::BackendInvariant)?;
+                let socket = arguments
+                    .first()
+                    .ok_or(dreamvm_error::YieldingResumeFailure::BackendInvariant)?;
+                let roots = [*socket, tail];
+                self.install_exception_plan(plan, &roots, metadata)
+            }
+            dreamvm_error::InetStatsFunctionClauseKind::ImproperTail { .. } => {
+                self.install_exception_plan(plan, &[tail], metadata)
+            }
+        }
     }
 
     fn install_length_badarg(

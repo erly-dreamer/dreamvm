@@ -26,39 +26,62 @@ fn start<'call>(
     args: BifArgs<'call>,
     default: bool,
 ) -> NativeOutcome<'call> {
-    let supported = args.with_term_ref(0, |value| {
-        value.retain_resource().map(|reference| {
-            reference.is_some_and(|reference| {
+    let classic = args.with_term_ref(0, |value| {
+        use dreamvm_term::{LexicalTermClass, RegionSetTermProjectionRejection};
+        if let Some(reference) = value.retain_resource()? {
+            return Ok::<_, RegionSetTermProjectionRejection>(Some(
                 crate::tcp::lookup_socket(&reference).is_some()
                     || crate::tcp::lookup_listener(&reference).is_some()
                     || crate::udp::lookup_udp(&reference).is_some()
-                    || crate::tcp::is_closed_handle_pub(&reference)
-            })
-        })
+                    || crate::tcp::is_closed_handle_pub(&reference),
+            ));
+        }
+        // These forms have their own genuine port or module backend. This
+        // classic resource bridge does not replace that dispatch authority.
+        if value.class()? == LexicalTermClass::Port {
+            return Ok(None);
+        }
+        if value.tuple_arity()? == Some(3) {
+            let tag = value
+                .with_tuple_element(0, |part| part.as_atom())?
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)??;
+            let module = value
+                .with_tuple_element(1, |part| part.as_atom())?
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)??;
+            if tag.is_some_and(|tag| tag.as_str() == "$inet") && module.is_some() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(false))
     });
-    match supported {
-        Ok(Ok(true)) => {}
-        Ok(Ok(false)) => return NativeOutcome::NotHandled,
+    let invalid_socket = match classic {
+        Ok(Ok(Some(valid))) => !valid,
+        Ok(Ok(None)) => return NativeOutcome::NotHandled,
         _ => {
             return call
                 .raise(dreamvm_bif_traits::ExceptionSpec::RustPanic)
                 .expect("statistics projection leaves the terminal available");
         }
-    }
-    if !default {
+    };
+    let malformed_stats = if default {
+        false
+    } else {
         match args.with_term_ref(1, |value| value.class()) {
             Ok(Ok(
                 dreamvm_term::LexicalTermClass::Nil | dreamvm_term::LexicalTermClass::ListCell,
-            )) => {}
-            Ok(Ok(_)) => return NativeOutcome::NotHandled,
+            )) => false,
+            Ok(Ok(_)) => true,
             _ => {
                 return call
                     .raise(dreamvm_bif_traits::ExceptionSpec::RustPanic)
                     .expect("statistics shape projection leaves the terminal available");
             }
         }
-    }
-    NativeOutcome::YieldingBifStart(YieldingBifStart::new(Seed { default }))
+    };
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(Seed {
+        default,
+        argument_failure: invalid_socket || malformed_stats,
+    }))
 }
 
 /// Read the canonical classic driver statistics in OTP default order.
@@ -80,6 +103,7 @@ pub fn getstat_2<'call>(
 
 struct Seed {
     default: bool,
+    argument_failure: bool,
 }
 impl YieldingBifSeed for Seed {
     fn root_seed_count(&self) -> usize {
@@ -123,6 +147,9 @@ impl YieldingBifSeed for Seed {
             values: None,
             next: None,
             validated: self.default,
+            argument_failure: self.argument_failure,
+            default: self.default,
+            default_stats_ready: false,
         }))
     }
 }
@@ -135,6 +162,9 @@ struct Query {
     values: Option<[u64; 10]>,
     next: Option<usize>,
     validated: bool,
+    argument_failure: bool,
+    default: bool,
+    default_stats_ready: bool,
 }
 impl Query {
     fn error(
@@ -157,6 +187,29 @@ impl YieldingBifContinuation for Query {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.argument_failure {
+            let stats = if self.default {
+                if !self.default_stats_ready {
+                    context.replace_root(self.output, &[], |builder, _| {
+                        let mut list = builder.nil()?;
+                        for key in KEYS.iter().rev() {
+                            let key = builder.atom(Atom::known(key))?;
+                            list = builder.cons(key, list)?;
+                        }
+                        builder.select_result(list)
+                    })?;
+                    self.default_stats_ready = true;
+                }
+                self.output
+            } else {
+                self.cursor
+            };
+            context.raise_inet_stats_function_clause(
+                stats,
+                dreamvm_error::InetStatsFunctionClauseKind::Argument,
+            )?;
+            return Ok(YieldingBifStep::Complete { reductions: 1 });
+        }
         let mut work = 0u32;
         while work < 256 {
             if !self.validated {
@@ -181,7 +234,12 @@ impl YieldingBifContinuation for Query {
                     YieldingListCell::Cons { head } => self.pending = Some(head),
                     YieldingListCell::Nil => self.validated = true,
                     YieldingListCell::Improper => {
-                        context.raise_inet_stats_function_clause(self.cursor, self.keys.len())?;
+                        context.raise_inet_stats_function_clause(
+                            self.cursor,
+                            dreamvm_error::InetStatsFunctionClauseKind::ImproperTail {
+                                encoded_names: self.keys.len(),
+                            },
+                        )?;
                         return Ok(YieldingBifStep::Complete { reductions: work });
                     }
                 }

@@ -49429,7 +49429,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Prepare the classic statistics parser's qualified improper-tail stack.
     ///
-    /// One local role is the exact retained tail. The closed `prim_inet`
+    /// The argument failure uses the original socket and Stats roles; an
+    /// improper-list failure uses one exact retained tail role. The `prim_inet`
     /// prefix follows its preloaded parser: one failing `enc_stats/1` argument
     /// frame, one recursive frame per validated name, then `encode_stats/1`
     /// and `getstat/2`. These pinned preloaded frames carry no line locations.
@@ -49443,9 +49444,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[doc(hidden)]
     pub fn prepare_inet_stats_function_clause_plan(
         &self,
-        encoded_names: usize,
+        kind: dreamvm_error::InetStatsFunctionClauseKind,
     ) -> Result<PreparedTermBuildPlan, dreamvm_error::YieldingResumeFailure> {
-        use dreamvm_error::YieldingResumeFailure;
+        use dreamvm_error::{InetStatsFunctionClauseKind, YieldingResumeFailure};
         let (bif, arguments) = self
             .resident_yielding_bif_origin()
             .ok_or(YieldingResumeFailure::BackendInvariant)?;
@@ -49456,10 +49457,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .ok_or(YieldingResumeFailure::BackendInvariant)?;
         if entry.module != "inet"
             || entry.function != "getstat"
-            || entry.arity != 2
+            || !matches!(entry.arity, 1 | 2)
             || entry.visibility != dreamvm_bif_traits::BifVisibility::Public
             || entry.native_impl != "dreamvm-bif-inet"
-            || arguments.len() != 2
+            || usize::try_from(entry.arity).ok() != Some(arguments.len())
+            || matches!(kind, InetStatsFunctionClauseKind::ImproperTail { .. }) && entry.arity != 2
         {
             return Err(YieldingResumeFailure::BackendInvariant);
         }
@@ -49471,7 +49473,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let cap = dreamvm_bif_erlang::vm_registries::spawn_defaults_snapshot()
             .backtrace_depth
             .max(1);
-        let prefix_len = encoded_names.saturating_add(3).min(cap);
+        let (root_count, prefix_len) = match kind {
+            InetStatsFunctionClauseKind::Argument => (2, 1),
+            InetStatsFunctionClauseKind::ImproperTail { encoded_names } => {
+                (1, encoded_names.saturating_add(3).min(cap))
+            }
+        };
         let omit_raise_site = matches!(
             current.instructions.get(self.ip),
             Some(
@@ -49484,7 +49491,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let frames = self
             .resident_stacktrace_frames(&current, omit_raise_site, cap.saturating_sub(prefix_len))
             .map_err(|_| YieldingResumeFailure::Build)?;
-        PreparedTermBuildPlan::build(1, move |builder, roots| {
+        PreparedTermBuildPlan::build(root_count, move |builder, roots| {
             let tail = builder.existing(
                 roots
                     .get(0)
@@ -49517,17 +49524,35 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             // call. Unlike tail delegation in inet:getstat/2, these frames stay.
             for ordinal in (0..prefix_len).rev() {
                 let module = builder.atom(Atom::known("prim_inet"))?;
-                let (name, arity) = if ordinal <= encoded_names {
-                    ("enc_stats", 1)
-                } else if ordinal == encoded_names.saturating_add(1) {
-                    ("encode_stats", 1)
-                } else {
-                    ("getstat", 2)
+                let (name, arity) = match kind {
+                    InetStatsFunctionClauseKind::Argument => ("getstat", 2),
+                    InetStatsFunctionClauseKind::ImproperTail { encoded_names } => {
+                        if ordinal <= encoded_names {
+                            ("enc_stats", 1)
+                        } else if ordinal == encoded_names.saturating_add(1) {
+                            ("encode_stats", 1)
+                        } else {
+                            ("getstat", 2)
+                        }
+                    }
                 };
                 let function = builder.atom(Atom::known(name))?;
                 let args_or_arity = if ordinal == 0 {
                     let nil = builder.nil()?;
-                    builder.cons(tail, nil)?
+                    match kind {
+                        InetStatsFunctionClauseKind::Argument => {
+                            let stats = builder.existing(
+                                roots
+                                    .get(1)
+                                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                            )?;
+                            let stats_args = builder.cons(stats, nil)?;
+                            builder.cons(tail, stats_args)?
+                        }
+                        InetStatsFunctionClauseKind::ImproperTail { .. } => {
+                            builder.cons(tail, nil)?
+                        }
+                    }
                 } else {
                     builder.small(arity)?
                 };
