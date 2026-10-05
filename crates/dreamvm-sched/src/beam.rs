@@ -13070,12 +13070,29 @@ mod tests {
             .expect("the native sender is registered");
         let target = sched.test_admit_resident(SpawnOpts::default());
         let tracer = sched.test_admit_resident(SpawnOpts::default());
-        sched
-            .test_with_resident_mut_preserving_membership(&sender, |process| {
-                process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SEND;
-                process.flags.tracer = Some(tracer.clone());
-            })
-            .expect("native sender exists");
+        {
+            let mut sessions = sched.vm_registries().trace.write().expect("trace registry");
+            let reservation = sessions
+                .reserve_selected_tracee(dreamvm_trace::registry::SESSION_DEFAULT, 1)
+                .expect("the native tracee seat reserves");
+            let displaced = sessions
+                .publish_selected_tracee(
+                    &reservation,
+                    sender.clone(),
+                    dreamvm_trace::registry::SelectedTraceePublication::Set {
+                        flags: dreamvm_trace::flags::TRACE_SEND,
+                        association: dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
+                            dreamvm_trace::registry::SelectedTraceDestination::Process(
+                                tracer.clone(),
+                            ),
+                        ),
+                    },
+                )
+                .expect("the native trace association publishes");
+            drop(sessions);
+            drop(displaced);
+            drop(reservation);
+        }
 
         sched
             .host_op_sender()
@@ -13129,12 +13146,29 @@ mod tests {
             .expect("the native sender is registered");
         let caller = sched.test_admit_resident(SpawnOpts::default());
         let tracer = sched.test_admit_resident(SpawnOpts::default());
-        sched
-            .test_with_resident_mut_preserving_membership(&sender, |process| {
-                process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SEND;
-                process.flags.tracer = Some(tracer.clone());
-            })
-            .expect("native sender exists");
+        {
+            let mut sessions = sched.vm_registries().trace.write().expect("trace registry");
+            let reservation = sessions
+                .reserve_selected_tracee(dreamvm_trace::registry::SESSION_DEFAULT, 1)
+                .expect("the native tracee seat reserves");
+            let displaced = sessions
+                .publish_selected_tracee(
+                    &reservation,
+                    sender.clone(),
+                    dreamvm_trace::registry::SelectedTraceePublication::Set {
+                        flags: dreamvm_trace::flags::TRACE_SEND,
+                        association: dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
+                            dreamvm_trace::registry::SelectedTraceDestination::Process(
+                                tracer.clone(),
+                            ),
+                        ),
+                    },
+                )
+                .expect("the native trace association publishes");
+            drop(sessions);
+            drop(displaced);
+            drop(reservation);
+        }
 
         let capability = dreamvm_messaging::ReplyTo::from_selected_parts(
             caller.clone(),
