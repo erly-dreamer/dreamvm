@@ -366,6 +366,14 @@ continuations() ->
         {element(3, element(2, Forward)), element(3, element(2, Reverse)),
          drain(Forward), drain(Reverse)}
     end),
+    p("sel3_resume_end_boundary", fun() ->
+        T = ets:new(t, [ordered_set]),
+        ets:insert(T, [{N, row} || N <- lists:seq(1, 1002)]),
+        MS = [{{'$1', '$2'}, [{'orelse', {'=:=', '$1', 1},
+                                      {'=:=', '$1', 1002}}], ['$_']}],
+        {[{1, row}], C} = ets:select(T, MS, 1),
+        ets:select(setelement(3, C, 0))
+    end),
     p("sel3_bag_surplus", fun() ->
         T = ets:new(t, [bag]),
         ets:insert(T, [{k, N} || N <- lists:seq(1, 7)]),

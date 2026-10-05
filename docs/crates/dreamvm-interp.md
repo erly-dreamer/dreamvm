@@ -2269,7 +2269,10 @@ its exact original source role as the visible end condition. Initial traversal
 compares this endpoint through bounded tuple/cons navigation, stopping at the
 first match variable and using the existing arithmetic-order service for
 other leaves. Navigation retains only child ordinals; projected operands use
-the holder's inventoried roots. Resumed internal traversal endpoint checks and
+the holder's inventoried roots. Resumed endpoint checks run after 1000
+evaluated rows, with chunk equality taking precedence; scheduler work slices
+do not alter that boundary. Chunk-zero traversal uses the reversed endpoint
+direction. Fresh-version admission at internal traversal boundaries and
 multi-clause least/most selection remain an open pagination parity boundary.
 
 Selected `ets:select_replace/2` admits write access and rejects bag tables

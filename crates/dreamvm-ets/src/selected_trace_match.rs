@@ -565,8 +565,7 @@ impl SelectedTraceMatchProgram {
     #[doc(hidden)]
     #[must_use]
     pub fn ordered_endpoint_atom_is_variable(&self, name: &str) -> bool {
-        self.ets_ordered_bounds
-            && (name == "_" || matches!(parse_ets_dollar_var(name), Ok(Some(_))))
+        name == "_" || matches!(parse_ets_dollar_var(name), Ok(Some(_)))
     }
 
     /// Open bounded syntax navigation for ordered table key analysis.

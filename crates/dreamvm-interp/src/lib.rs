@@ -4549,6 +4549,9 @@ enum ResidentEtsTerminal {
 }
 
 enum ResidentEtsCandidateContinuation {
+    PageBoundaryEndpoint {
+        cursor: ResidentEtsFoldCursor,
+    },
     PageEndpoint {
         cursor: ResidentEtsFoldCursor,
     },
@@ -4840,6 +4843,8 @@ struct ResidentEtsPagination {
     endpoint_root_ready: bool,
     endpoint_checked: bool,
     endpoint_compare: Option<ResidentEtsEndpointCompare>,
+    ordered_rows: usize,
+    endpoint_boundary: bool,
     single_bound_key: bool,
     chunked: bool,
     overflow_count: i64,
@@ -24536,6 +24541,67 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || (!page.resumed && page.end_condition.is_some() && !page.endpoint_checked))
     }
 
+    // OTP's resumed tree select checks its original endpoint only after an
+    // internal traversal of 1000 evaluated rows. Scheduler slices do not
+    // change this boundary, and chunk equality takes precedence over it.
+    fn prepare_ets_page_boundary(&mut self) -> Result<bool, ResidentEtsFailure> {
+        let holder = self
+            .resident_ets
+            .as_mut()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        let Some(page) = holder.pagination.as_mut() else {
+            return Ok(false);
+        };
+        if page.hash || !page.resumed || page.ordered_rows != 1000 || page.stopped {
+            return Ok(false);
+        }
+        let Some(endpoint) = page
+            .end_condition
+            .as_ref()
+            .filter(|end| !end.is_portable_nil())
+        else {
+            page.ordered_rows = 0;
+            return Ok(false);
+        };
+        if holder.match_retirement.is_some() {
+            return Ok(true);
+        }
+        let plan = Self::ets_existing_plan()?;
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(1)
+            .map_err(|_| ResidentEtsFailure::Allocation)?;
+        owned.push(if page.endpoint_root_ready {
+            page.last_key
+                .as_ref()
+                .ok_or(ResidentEtsFailure::Projection)?
+                .clone()
+        } else {
+            endpoint.clone()
+        });
+        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let ResidentEtsStage::FoldCursor { cursor } = old else {
+            holder.stage = old;
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        let continuation = if page.endpoint_root_ready {
+            page.endpoint_compare = Some(ResidentEtsEndpointCompare::default());
+            page.endpoint_boundary = true;
+            holder.fold_fun_root = None;
+            holder.fold_acc_root = None;
+            ResidentEtsCandidateContinuation::PageCompare { cursor }
+        } else {
+            ResidentEtsCandidateContinuation::PageBoundaryEndpoint { cursor }
+        };
+        holder.candidate_root = None;
+        holder.stage = ResidentEtsStage::CandidateImport {
+            continuation: Some(continuation),
+            owned: Some(owned),
+            plan: Some(plan),
+        };
+        Ok(true)
+    }
+
     // The path contains only child ordinals. Every projected operand occupies
     // an existing inventoried holder seat before this function can yield.
     fn advance_ets_endpoint_comparison(
@@ -24708,7 +24774,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 holder.stage = old;
                 return Err(ResidentEtsFailure::StaleRequest);
             };
-            let beyond = if page.reverse {
+            let beyond = if page.reverse == page.chunked {
                 ordering == core::cmp::Ordering::Greater
             } else {
                 ordering == core::cmp::Ordering::Less
@@ -24718,6 +24784,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             holder.candidate_root = None;
             holder.fold_fun_root = None;
             holder.fold_acc_root = None;
+            if page.endpoint_boundary {
+                page.endpoint_boundary = false;
+                page.ordered_rows = 0;
+                if beyond {
+                    page.stopped = true;
+                    page.exhausted = true;
+                }
+                holder.stage = ResidentEtsStage::FoldCursor { cursor };
+                return Ok(());
+            }
             if beyond {
                 if holder.match_retirement.is_some() {
                     return Err(ResidentEtsFailure::StaleRequest);
@@ -24838,6 +24914,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         if self.advance_ets_page_buffer()? {
             return Ok(false);
+        }
+        if self.prepare_ets_page_boundary()? {
+            return Ok(true);
         }
         if let Some(page) = self
             .resident_ets
@@ -26520,6 +26599,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         };
         holder.candidate_root = Some(candidate);
         holder.stage = match continuation {
+            ResidentEtsCandidateContinuation::PageBoundaryEndpoint { cursor } => {
+                holder.key_root = Some(candidate);
+                holder.candidate_root = None;
+                holder
+                    .pagination
+                    .as_mut()
+                    .ok_or(ResidentEtsFailure::StaleRequest)?
+                    .endpoint_root_ready = true;
+                ResidentEtsStage::FoldCursor { cursor }
+            }
             ResidentEtsCandidateContinuation::PageEndpoint { cursor } => {
                 holder.key_root = Some(candidate);
                 holder.candidate_root = None;
@@ -26727,6 +26816,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .ok_or(ResidentEtsFailure::StaleRequest)?;
             }
             if !page.hash {
+                if page.resumed {
+                    page.ordered_rows = page
+                        .ordered_rows
+                        .checked_add(1)
+                        .filter(|rows| *rows <= 1000)
+                        .ok_or(ResidentEtsFailure::StaleRequest)?;
+                }
                 page.stopped = page.chunked && page.overflow_count == page.chunk_size;
             }
         }
@@ -65435,6 +65531,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             endpoint_root_ready: false,
                             endpoint_checked: false,
                             endpoint_compare: None,
+                            ordered_rows: 0,
+                            endpoint_boundary: false,
                             single_bound_key: false,
                             chunked: true,
                             overflow_count: 0,
@@ -65911,6 +66009,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             endpoint_root_ready: false,
                             endpoint_checked: false,
                             endpoint_compare: None,
+                            ordered_rows: 0,
+                            endpoint_boundary: false,
                             single_bound_key: false,
                             chunked: true,
                             overflow_count: 0,
