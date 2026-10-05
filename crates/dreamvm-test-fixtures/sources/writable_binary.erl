@@ -25,7 +25,7 @@
 %% (erts_bs_init_writable); beam_ssa_codegen.erl (private_append path).
 -module(writable_binary).
 
--export([build/1, greet/1]).
+-export([build/1, build_collect/1, greet/1]).
 
 %% Build a binary <<0, 1, 2, ..., N-1>> using the writable-binary optimization.
 %%
@@ -46,3 +46,11 @@ build(Max, I, Acc) ->
 %% Exercises the regular (non-private) `append` segment.
 greet(Name) ->
     <<"hello, ", Name/binary>>.
+
+%% Keep the completed binary live across a confirmed explicit major collection.
+build_collect(N) ->
+    Binary = build(N),
+    {Before, _, 0} = erlang:statistics(garbage_collection),
+    true = erlang:garbage_collect(),
+    {After, _, 0} = erlang:statistics(garbage_collection),
+    {Before, After, Binary}.

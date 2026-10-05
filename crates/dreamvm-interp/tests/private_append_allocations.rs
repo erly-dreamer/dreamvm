@@ -7,7 +7,7 @@ mod portable_terms;
 use dreamvm_term::OwnedTerm;
 use dreamvm_test_harness::Harness;
 use erly_etf::Term;
-use portable_terms::{integer, portable};
+use portable_terms::{integer, portable, small_integer};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
 #[global_allocator]
@@ -24,6 +24,13 @@ impl WritableBinary {
             .load_fixture("writable_binary")
             .expect("writable binary fixture loads");
         Self { harness }
+    }
+
+    fn run_collected(&self, count: i64) -> OwnedTerm {
+        self.harness
+            .call("writable_binary", "build_collect", &[integer(count)])
+            .result
+            .expect("writable_binary:build_collect/1")
     }
 
     fn run(&self, count: i64) -> OwnedTerm {
@@ -45,7 +52,7 @@ fn private_append_retires_vm_and_detached_result_allocations() {
         for count in [0, 1, 8] {
             drop(portable(warm.run(count)));
         }
-        let warm_output = warm.run(OUTPUT_SIZE);
+        let warm_output = warm.run_collected(OUTPUT_SIZE);
         drop(warm);
         drop(portable(warm_output));
     }
@@ -55,7 +62,7 @@ fn private_append_retires_vm_and_detached_result_allocations() {
     assert_eq!(portable(fixture.run(0)), Term::Binary(Vec::new()));
     assert_eq!(portable(fixture.run(1)), Term::Binary(vec![0]));
     assert_eq!(portable(fixture.run(8)), Term::Binary((0..8).collect()));
-    let output = fixture.run(OUTPUT_SIZE);
+    let output = fixture.run_collected(OUTPUT_SIZE);
     drop(fixture);
     // Entry and VM owners are gone, but detached output remains readable.
     let retained = region.change();
@@ -68,10 +75,18 @@ fn private_append_retires_vm_and_detached_result_allocations() {
         "detached binary output must retain backing bytes after VM death"
     );
     {
-        let Term::Binary(actual) = portable(output) else {
-            panic!("writable_binary:build/1 returns a binary");
+        let Term::Tuple(parts) = portable(output) else {
+            panic!("writable_binary:build_collect/1 returns its collection counters and binary");
         };
-        assert_eq!(actual, expected);
+        let [before, after, Term::Binary(actual)] = parts.as_slice() else {
+            panic!("collection result has two counters and the retained binary");
+        };
+        assert!(
+            small_integer(after).expect("collection count fits the bounded fixture")
+                > small_integer(before).expect("collection count fits the bounded fixture"),
+            "the explicit major collection increments canonical collection accounting"
+        );
+        assert_eq!(actual, &expected);
     }
     let final_stats = region.change();
     let requested_byte_upper_bound = final_stats

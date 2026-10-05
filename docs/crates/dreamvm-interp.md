@@ -1912,7 +1912,10 @@ notes and performance measurements remain available in git history and
 ## Verification
 
 The existing private-append allocation oracle measures a complete warmed
-Harness lifetime and retains a real detached binary after VM destruction.
+Harness lifetime, confirms canonical collection-accounting growth across an
+explicit major collection, and retains its real detached binary after VM
+destruction. Its whole-lifetime observation includes collector scratch as well
+as the source and replacement owners.
 After inspecting and dropping that output, allocation owners and requested
 bytes must return exactly to the pre-Harness baseline. This replaces the
 retired dispatch's whole-call allocation-count bound. Its doubled gross
