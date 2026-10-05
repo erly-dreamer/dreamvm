@@ -77988,6 +77988,187 @@ mod tests {
         assert!(process.take_ets_clear_retirement().is_none());
     }
 
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn stateless_cancellation_retires_callbacks_and_sources_after_scope() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        struct ResourceDrop {
+            drops: Arc<AtomicUsize>,
+            in_scope: Arc<AtomicBool>,
+            guarded: Arc<AtomicBool>,
+        }
+        impl Drop for ResourceDrop {
+            fn drop(&mut self) {
+                if self.in_scope.load(Ordering::SeqCst) {
+                    self.guarded.store(true, Ordering::SeqCst);
+                }
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl dreamvm_term::ErasedResource for ResourceDrop {
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn force_close(&self) {}
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        struct CallbackDrop {
+            drops: Arc<AtomicUsize>,
+            in_scope: Arc<AtomicBool>,
+            guarded: Arc<AtomicBool>,
+        }
+        impl std::future::Future for CallbackDrop {
+            type Output = dreamvm_error::TrapCompletion;
+            fn poll(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Self::Output> {
+                std::task::Poll::Pending
+            }
+        }
+        impl Drop for CallbackDrop {
+            fn drop(&mut self) {
+                if self.in_scope.load(Ordering::SeqCst) {
+                    self.guarded.store(true, Ordering::SeqCst);
+                }
+                self.drops.fetch_add(1, Ordering::SeqCst);
+                panic!("stateless callback retirement incident");
+            }
+        }
+        let atoms = Arc::new(make_atom_table());
+        let bifs = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+        let domain = activation
+            .server
+            .lock()
+            .unwrap()
+            .vm_identity_domain()
+            .clone();
+        let portable = lower_test_module(dreamvm_test_fixtures::fixture_bytes("arith"), &bifs);
+        let name = portable.module_name().clone();
+        let module = activation.publish(
+            Arc::new(portable),
+            dreamvm_loader::LoadedModuleInfo {
+                name,
+                md5: [0; 16],
+                on_load: None,
+            },
+            None,
+        );
+        let pid = domain.mint_pid(1, 0).unwrap();
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&activation.lease).unwrap();
+        let mut process = heap.with_term_scope(|scope| Process::new_in_term_scope(pid, scope));
+        process.seed_activated_dispatch_module(Arc::clone(&module));
+        let original = process.x_regs[0];
+        let ip = process.ip;
+        let request = match process.reserve_resident_stateless_bif(
+            ResidentBifTarget::Stateless(bifs.lookup("erlang", "length", 1).unwrap()),
+            ResidentStatelessBifSite::Bif,
+            Register::X(0),
+            Label::NO_FAIL,
+            false,
+            test_dispatch_borrow(&module),
+            vec![original],
+            Vec::new(),
+            Vec::new(),
+            None,
+        ) {
+            Err(InterpError::StatelessBifDispatchRequested { request }) => request,
+            _ => panic!("one canonical stateless operation is admitted"),
+        };
+        process.prepare_resident_stateless_bif(&request).unwrap();
+        drop(request);
+        let lifecycle = InterpreterExecutionRootLifecycle::Running {
+            x_extent: 1,
+            y_extent: 0,
+        };
+        assert_eq!(
+            process
+                .execution_root_counts(lifecycle, false)
+                .get(InterpreterExecutionRootRole::ResidentStatelessBif),
+            2
+        );
+        let mut visits = 0;
+        process.visit_execution_roots_mut(
+            lifecycle,
+            |role, _| {
+                if role == InterpreterExecutionRootRole::ResidentStatelessBif {
+                    visits += 1;
+                }
+            },
+            |_, _, _, _| {},
+            |_, _, _, _| {},
+            |_, _, _, _| {},
+            |_, _, _, _, _| {},
+            |_, _, _, _, _, _| {},
+        );
+        assert_eq!(visits, 2);
+        let in_scope = Arc::new(AtomicBool::new(false));
+        let guarded = Arc::new(AtomicBool::new(false));
+        let callback_drops = Arc::new(AtomicUsize::new(0));
+        let source_drops = Arc::new(AtomicUsize::new(0));
+        process.resident_stateless_bif.as_mut().unwrap().terminal =
+            Some(ResidentStatelessBifTerminal::Trap(Box::pin(CallbackDrop {
+                drops: Arc::clone(&callback_drops),
+                in_scope: Arc::clone(&in_scope),
+                guarded: Arc::clone(&guarded),
+            })));
+        let resource = dreamvm_term::ResourceRef::from_erased(
+            Arc::new(ResourceDrop {
+                drops: Arc::clone(&source_drops),
+                in_scope: Arc::clone(&in_scope),
+                guarded: Arc::clone(&guarded),
+            }),
+            "stateless_cancel_resource",
+        );
+        let source_plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+            let value = builder.resource(resource)?;
+            builder.select_result(value)
+        })
+        .unwrap();
+        let (source, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            &activation.lease,
+            source_plan,
+            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+        )
+        .unwrap();
+        assert!(!incident);
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let nil = builder.nil()?;
+            builder.select_result(nil)
+        })
+        .unwrap();
+        // A previously retained immutable source shares the canonical receipt.
+        // The callback incident must not skip this later source's retirement.
+        process.retain_resident_code_mutation_retirement(
+            ResidentCodeMutationRetirement::OwnedBuildRecipe(vec![source], plan),
+        );
+        let retirement = heap.with_term_scope(|_| {
+            in_scope.store(true, Ordering::SeqCst);
+            let retirement = process.take_resident_nif_init_cancellation().unwrap();
+            assert!(process.resident_stateless_bif.is_none());
+            assert_eq!(process.ip, ip);
+            assert_eq!(process.x_regs[0], original);
+            assert_eq!(callback_drops.load(Ordering::SeqCst), 0);
+            assert_eq!(source_drops.load(Ordering::SeqCst), 0);
+            in_scope.store(false, Ordering::SeqCst);
+            retirement
+        });
+        let incident = retirement
+            .retire()
+            .expect_err("first callback incident is preserved");
+        assert_eq!(
+            incident.downcast_ref::<&'static str>(),
+            Some(&"stateless callback retirement incident")
+        );
+        assert_eq!(callback_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(source_drops.load(Ordering::SeqCst), 1);
+        assert!(!guarded.load(Ordering::SeqCst));
+        assert!(process.take_resident_code_mutation_retirement().is_none());
+    }
+
     // Constructed state tests retain only canonical immediates before admission.
     fn test_process(pid: Pid) -> Process {
         Process::new_with_nil(pid, dreamvm_term::execution_word_proof().nil())
