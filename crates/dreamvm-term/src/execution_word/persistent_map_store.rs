@@ -8326,6 +8326,38 @@ fn map_infallible_otp_hamt_error(
 }
 
 impl PersistentSemanticPlanBindingSession {
+    pub(super) fn retire(self) -> std::thread::Result<()> {
+        let Self {
+            fragment_edges,
+            fragment_indices: _,
+            nested_stores,
+            nested_indices: _,
+        } = self;
+        let mut incident = None;
+        let mut record = |result: std::thread::Result<()>| {
+            if let Err(error) = result {
+                if incident.is_none() {
+                    incident = Some(error);
+                } else if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(error)))
+                {
+                    core::mem::forget(payload);
+                }
+            }
+        };
+        for (_, edge) in fragment_edges {
+            record(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(edge),
+            )));
+        }
+        for (_, store) in nested_stores {
+            record(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(store),
+            )));
+        }
+        incident.map_or(Ok(()), Err)
+    }
+
     pub(super) fn new() -> Self {
         Self {
             fragment_edges: Vec::new(),

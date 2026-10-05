@@ -686,3 +686,11 @@ Map-update source classification retains its existing lease and lexical-kind
 checks, then borrows one published source for the selected descriptor reference
 and payload projection. These exact slot, generation, extent and payload checks
 reuse the same immutable source without reconstructing unrelated cold records.
+
+Cancelled Fragment detaches expose only immutable partial map stores, roots
+and semantic bindings to their retirement owner. Execution words and source
+coordinates are discarded under the original session. Exact map retirement
+capacity is reserved from the already discovered node cohort before session
+publication and before replacing that cohort. Hybrid semantic schedules pair
+retirement binding capacity with schedule admission. Cancellation neither
+allocates nor resolves a source; each retained source retires independently.

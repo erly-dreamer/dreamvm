@@ -59,13 +59,13 @@ impl core::ops::DerefMut for ResidentEtsOwner {
     }
 }
 
-// Cancellation alone may own these scrubbed sessions. No resolution or resume
-// operation is exposed after withdrawal from the inventoried execution owner.
+// Cancellation owns only immutable outputs projected before execution seats
+// leave their original holder. No resolution or resume operation is exposed.
 pub(super) struct CancellationSources {
     owner: super::ExecutionModuleDispatchBorrow,
     registry: std::sync::Arc<super::ResidentEtsRegistry>,
-    detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession>,
-    batch: Option<super::selected_ets_insert::Batch>,
+    detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
+    batch: Option<super::selected_ets_insert::CancellationSources>,
     compile: Option<super::SelectedTraceMatchCompileWorkspace>,
     object_compile: Option<super::SelectedTraceMatchCompileWorkspace>,
     program: Option<std::sync::Arc<super::SelectedTraceMatchProgram>>,
@@ -81,15 +81,15 @@ pub(super) struct CancellationSources {
 }
 
 impl CancellationSources {
-    fn withdraw(holder: &mut ResidentEtsHolder, nil: super::ProcessWord) -> Self {
-        let mut detach = holder.source_detach.take().map(|(_, session)| session);
-        if let Some(session) = &mut detach {
-            session.visit_roots_mut(|word| *word = nil);
-        }
-        let mut batch = holder.insert_batch.take();
-        if let Some(batch) = &mut batch {
-            batch.visit_roots_mut(|word| *word = nil);
-        }
+    fn withdraw(holder: &mut ResidentEtsHolder) -> Self {
+        let detach = holder
+            .source_detach
+            .take()
+            .map(|(_, session)| session.into_cancellation());
+        let batch = holder
+            .insert_batch
+            .take()
+            .map(super::selected_ets_insert::Batch::into_cancellation);
         let counter =
             holder
                 .counter
@@ -167,8 +167,12 @@ impl CancellationSources {
                 )));
             };
         }
-        retire!(detach);
-        retire!(batch);
+        if let Some(detach) = detach {
+            record(detach.retire());
+        }
+        if let Some(batch) = batch {
+            record(batch.retire());
+        }
         retire!(compile);
         retire!(object_compile);
         retire!(program);
@@ -237,7 +241,7 @@ impl<P: super::SchedulingPolicy> super::ProcessImpl<P> {
             token
         };
         assert!(token.cancellation.is_none());
-        token.cancellation = Some(CancellationSources::withdraw(holder, self.nil_word));
+        token.cancellation = Some(CancellationSources::withdraw(holder));
         token.next = self.pending_ets_clear_retirement.take();
         self.pending_ets_clear_retirement = Some(token);
     }

@@ -2199,6 +2199,16 @@ compatibility result. Missing or invalid names return `{error, bad_name}`;
 other argument classes execute the genuine OTP wrapper's clause error.
 Local calls in the activated `code` module use the same query producer.
 
+Selected ETS execution uses one fallibly admitted cold holder. Admission
+precedes destination reservation and generation publication. Nested folds move
+the same allocation into their parked owner and restore it without allocation;
+current and parked holders expose the unchanged complete root roles.
+Cancellation projects immutable sources into each operation's existing
+retirement token and links crossed tokens without allocation. Execution seat
+arrays are discarded in their original owner. Detach and insert transactions
+project owned outputs and immutable versions through cancellation-only APIs,
+so no execution coordinate or resumable holder enters postlease cleanup.
+
 Selected ETS admission reserves its unique cold retirement slot before
 advancing the request generation, admitting sources or publishing table effects.
 Allocation refusal retains the original call and yields; request identities do

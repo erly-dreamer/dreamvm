@@ -17,7 +17,57 @@ pub(super) struct Batch {
     final_mutation: Option<ResidentEtsInsertRoute>,
 }
 
+// Only immutable table/version/mutation owners survive cancellation.
+pub(super) struct CancellationSources {
+    table: Arc<ResidentEtsTable>,
+    snapshot: Snapshot,
+    final_mutation: Option<ResidentEtsInsertRoute>,
+}
+
+impl CancellationSources {
+    pub(super) fn retire(self) -> std::thread::Result<()> {
+        let Self {
+            table,
+            snapshot,
+            final_mutation,
+        } = self;
+        let mut incident = None;
+        for result in [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(final_mutation))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(snapshot))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(table))),
+        ] {
+            if let Err(error) = result {
+                if incident.is_none() {
+                    incident = Some(error);
+                } else {
+                    contain_inline_owned_drop(error);
+                }
+            }
+        }
+        incident.map_or(Ok(()), Err)
+    }
+}
+
 impl Batch {
+    pub(super) fn into_cancellation(self) -> CancellationSources {
+        let Self {
+            table,
+            cursor: _,
+            list_tail: _,
+            roots: _,
+            next: _,
+            inserting: _,
+            snapshot,
+            final_mutation,
+        } = self;
+        CancellationSources {
+            table,
+            snapshot,
+            final_mutation,
+        }
+    }
+
     pub(super) fn new(
         table: &Arc<ResidentEtsTable>,
         cursor: ProcessWord,

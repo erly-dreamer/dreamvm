@@ -653,3 +653,9 @@ frame and need qualify the existing source and nil tail; no complete process
 inventory is built for this projection. Allocation refusal retains the pending
 need and original charged retry, while collection keeps visiting and refreshing
 the same session roots.
+
+Cancelled cohort detach projects inline roles, completed owned outputs and
+the lower immutable cancellation sources before execution seats leave their
+session. The cancellation owner has no root visitor or resume API. It retires
+each role and output independently after the caller's resident scope ends,
+preserving the first incident while releasing the remaining sources.

@@ -1691,7 +1691,74 @@ pub struct ProcessOwnedTermCohortDetachSession {
     detach: Option<RegionSetFragmentDetachSession>,
 }
 
+/// Immutable outputs withdrawn from a cancelled process cohort detach.
+/// This owner has no execution seat or resume operation.
+#[doc(hidden)]
+pub struct ProcessOwnedTermCohortDetachCancellation {
+    roles: Vec<ProcessOwnedTermCohortProjection>,
+    outputs: Vec<OwnedTerm>,
+    detach: Option<dreamvm_term::RegionSetFragmentDetachCancellation>,
+}
+
+impl ProcessOwnedTermCohortDetachCancellation {
+    /// Retire all partial outputs, preserving the first cleanup incident.
+    ///
+    /// # Errors
+    /// Returns the first panic after the remaining outputs retire.
+    pub fn retire(self) -> std::thread::Result<()> {
+        let Self {
+            roles,
+            outputs,
+            detach,
+        } = self;
+        let mut incident = None;
+        let mut record = |result: std::thread::Result<()>| {
+            if let Err(error) = result {
+                if incident.is_none() {
+                    incident = Some(error);
+                } else if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(error)))
+                {
+                    core::mem::forget(payload);
+                }
+            }
+        };
+        for role in roles {
+            if let ProcessOwnedTermCohortProjection::Inline(owned) = role {
+                record(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || drop(owned),
+                )));
+            }
+        }
+        for output in outputs {
+            record(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(output),
+            )));
+        }
+        if let Some(detach) = detach {
+            record(detach.retire());
+        }
+        incident.map_or(Ok(()), Err)
+    }
+}
+
 impl ProcessOwnedTermCohortDetachSession {
+    /// Consume execution seats locally and retain only immutable partial outputs.
+    #[must_use]
+    pub fn into_cancellation(self) -> ProcessOwnedTermCohortDetachCancellation {
+        let Self {
+            roles,
+            outputs,
+            compound_count: _,
+            detach,
+        } = self;
+        ProcessOwnedTermCohortDetachCancellation {
+            roles,
+            outputs,
+            detach: detach.map(RegionSetFragmentDetachSession::into_cancellation),
+        }
+    }
+
     /// Visit every source root retained by the suspended lower transaction.
     pub fn visit_roots_mut<'roots>(&'roots mut self, visit: impl FnMut(&'roots mut ExecutionWord)) {
         if let Some(detach) = &mut self.detach {

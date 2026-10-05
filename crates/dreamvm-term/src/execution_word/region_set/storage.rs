@@ -4661,6 +4661,7 @@ pub struct PreparedMapUpdateCandidateSemanticWorkspace {
     pending_resident_identity_capacity: bool,
     flat_snapshot_entry: Option<PreparedMapUpdateFlatSnapshotEntry>,
     hybrid_schedules: Vec<PreparedMapUpdateHybridSchedule>,
+    cancellation_bindings: Vec<PersistentSemanticPlanBindingSession>,
     hybrid_schedule_indices: HashMap<usize, usize>,
     pending_hybrid_schedule: Option<PreparedMapUpdatePendingHybridSchedule>,
     pending_binding_parent_role: Option<usize>,
@@ -7580,6 +7581,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             pending_resident_identity_capacity: false,
             flat_snapshot_entry: None,
             hybrid_schedules: Vec::new(),
+            cancellation_bindings: Vec::new(),
             hybrid_schedule_indices: HashMap::new(),
             pending_hybrid_schedule: None,
             pending_binding_parent_role: None,
@@ -7852,6 +7854,10 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 .try_reserve(1)
                 .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)?;
         }
+        // Pair source-only retirement capacity before publishing a schedule.
+        self.cancellation_bindings
+            .try_reserve(self.hybrid_schedules.len() + 1)
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)?;
         let mut entries = Vec::new();
         entries
             .try_reserve_exact(pending.version.logical_len)
@@ -30472,11 +30478,24 @@ impl RegionSetOwner {
             RegionSetFragmentDetachFaultSelector::default(),
         )?;
         let hybrid = prepare_detach_hybrid_materializer(&traversal)?;
+        // Discovery already owns this exact node cohort. Reserve only its
+        // immutable map owners, without revisiting the source graph.
+        let mut cancellation_maps = Vec::new();
+        cancellation_maps
+            .try_reserve_exact(
+                traversal
+                    .nodes
+                    .iter()
+                    .filter(|node| node.persistent_map.is_some())
+                    .count(),
+            )
+            .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
         Ok(RegionSetFragmentDetachSession {
             identity,
             roots: retained_roots,
             traversal,
             hybrid,
+            cancellation_maps,
         })
     }
 
@@ -30496,6 +30515,7 @@ impl RegionSetOwner {
             &session.roots,
             &mut session.traversal,
             &mut session.hybrid,
+            &mut session.cancellation_maps,
         )
     }
 
@@ -30667,6 +30687,7 @@ impl RegionSetOwner {
             roots,
             traversal,
             hybrid,
+            cancellation_maps: _,
         } = session;
         let mut commit = seal_region_set_detach_traversal(
             self,
@@ -52045,9 +52066,151 @@ pub struct RegionSetFragmentDetachSession {
     roots: Vec<ExecutionWord>,
     traversal: RegionSetDetachTraversal,
     hybrid: RegionSetDetachHybridMaterializer,
+    cancellation_maps: Vec<Arc<PersistentMapStore>>,
+}
+
+/// Immutable sources withdrawn from a cancelled detach transaction.
+/// No execution word, heap coordinate or resumable session is retained.
+#[doc(hidden)]
+pub struct RegionSetFragmentDetachCancellation {
+    maps: Vec<Arc<PersistentMapStore>>,
+    current_store: Option<PersistentMapStore>,
+    current_key: Option<PersistentRoot>,
+    current_value: Option<PersistentRoot>,
+    bindings: Option<PersistentSemanticPlanBindingSession>,
+    route_plan: Option<Arc<PersistentSemanticPlan>>,
+    hybrid_bindings: Vec<PersistentSemanticPlanBindingSession>,
+    replacements: Vec<RegionSetDetachHybridReplacement>,
+    detached_roots: HashMap<usize, PersistentRoot>,
+}
+
+impl RegionSetFragmentDetachCancellation {
+    /// Retire every immutable source outside the former execution scope.
+    ///
+    /// # Errors
+    /// Returns the first retirement panic after all other sources retire.
+    pub fn retire(self) -> std::thread::Result<()> {
+        let Self {
+            maps,
+            current_store,
+            current_key,
+            current_value,
+            bindings,
+            route_plan,
+            hybrid_bindings,
+            replacements,
+            detached_roots,
+        } = self;
+        let mut incident = None;
+        let mut record = |result: std::thread::Result<()>| {
+            if let Err(error) = result {
+                if incident.is_none() {
+                    incident = Some(error);
+                } else if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(error)))
+                {
+                    core::mem::forget(payload);
+                }
+            }
+        };
+        macro_rules! retire {
+            ($value:expr) => {
+                record(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || drop($value),
+                )));
+            };
+        }
+        for map in maps {
+            retire!(map);
+        }
+        retire!(current_key);
+        retire!(current_value);
+        retire!(current_store);
+        retire!(route_plan);
+        if let Some(bindings) = bindings {
+            record(bindings.retire());
+        }
+        for bindings in hybrid_bindings {
+            record(bindings.retire());
+        }
+        for replacement in replacements {
+            retire!(replacement.store);
+        }
+        for (_, root) in detached_roots {
+            retire!(root);
+        }
+        incident.map_or(Ok(()), Err)
+    }
 }
 
 impl RegionSetFragmentDetachSession {
+    /// Withdraw immutable partial outputs before dropping execution seats.
+    /// This consumes the transaction without resolving a source or allocating.
+    ///
+    /// # Panics
+    /// Panics if admitted retirement capacity or private semantic workspace
+    /// invariants are violated.
+    #[must_use]
+    pub fn into_cancellation(self) -> RegionSetFragmentDetachCancellation {
+        let Self {
+            identity: _,
+            roots: _,
+            traversal,
+            hybrid,
+            mut cancellation_maps,
+        } = self;
+        for mut node in traversal.nodes {
+            if let Some(map) = node.persistent_map.take() {
+                assert!(cancellation_maps.len() < cancellation_maps.capacity());
+                cancellation_maps.push(map);
+            }
+        }
+        let mut current_store = None;
+        let mut current_key = None;
+        let mut current_value = None;
+        let mut bindings = None;
+        let mut route_plan = None;
+        let mut hybrid_bindings = Vec::new();
+        if let Some(current) = hybrid.current {
+            current_store = Some(current.store);
+            if let Some(entry) = current.entry {
+                current_key = entry.key;
+                current_value = entry.value;
+            }
+            let mut workspace = current.workspace;
+            // Candidate comparison never enters GetMapElements selection.
+            assert!(workspace.semantic.get_map_elements.is_none());
+            route_plan = workspace
+                .routed_lookup
+                .take()
+                .map(|route| route.receipt.plan);
+            bindings = Some(core::mem::replace(
+                &mut workspace.bindings,
+                PersistentSemanticPlanBindingSession::new(),
+            ));
+            hybrid_bindings = core::mem::take(&mut workspace.cancellation_bindings);
+            for mut schedule in workspace.hybrid_schedules {
+                assert!(schedule.order_semantic.get_map_elements.is_none());
+                assert!(hybrid_bindings.len() < hybrid_bindings.capacity());
+                hybrid_bindings.push(core::mem::replace(
+                    &mut schedule.bindings,
+                    PersistentSemanticPlanBindingSession::new(),
+                ));
+            }
+        }
+        RegionSetFragmentDetachCancellation {
+            maps: cancellation_maps,
+            current_store,
+            current_key,
+            current_value,
+            bindings,
+            route_plan,
+            hybrid_bindings,
+            replacements: hybrid.replacements,
+            detached_roots: hybrid.detached_roots,
+        }
+    }
+
     /// Visit every root retained by the suspended transaction.
     pub fn visit_roots_mut<'roots>(
         &'roots mut self,
@@ -53327,6 +53490,7 @@ fn advance_detach_hybrid_materializer(
     roots: &[ExecutionWord],
     traversal: &mut RegionSetDetachTraversal,
     hybrid: &mut RegionSetDetachHybridMaterializer,
+    cancellation_maps: &mut Vec<Arc<PersistentMapStore>>,
 ) -> Result<RegionSetFragmentDetachProgress, RegionSetFragmentDetachRejection> {
     if hybrid.replacements_applied {
         return Ok(RegionSetFragmentDetachProgress::Ready { work_charged: 0 });
@@ -53341,6 +53505,15 @@ fn advance_detach_hybrid_materializer(
                 RegionSetFragmentDetachFaultSelector::default(),
                 Some(&hybrid.replacements),
             )?;
+            cancellation_maps
+                .try_reserve(
+                    replaced
+                        .nodes
+                        .iter()
+                        .filter(|node| node.persistent_map.is_some())
+                        .count(),
+                )
+                .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
             *traversal = replaced;
             hybrid.active_writable_slots.sort_unstable();
             hybrid.active_writable_slots.dedup();
