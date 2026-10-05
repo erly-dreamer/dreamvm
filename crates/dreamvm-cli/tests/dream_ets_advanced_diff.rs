@@ -285,6 +285,11 @@ select_replace() ->
         T = ets:new(t, [set]), ets:insert(T, {a, 1}),
         ets:select_replace(T, [{{'$1', '$2'}, [], [{{'$2', '$1'}}]}])
     end),
+    p("sr_signed_zero_key_badarg_atomic", fun() ->
+        T = ets:new(t, [set]), ets:insert(T, {0.0, old}),
+        Spec = [{{0.0, '_'}, [], [{const, {-0.0, replaced}}]}],
+        failure_and_contents(fun() -> ets:select_replace(T, Spec) end, T)
+    end),
     p("sr_ordered", fun() ->
         T = ets:new(t, [ordered_set]), ets:insert(T, [{1, x}, {2, y}, {3, z}]),
         N = ets:select_replace(T, [{{'$1', '$2'}, [{'==', '$1', 2}], [{{'$1', replaced}}]}]),
