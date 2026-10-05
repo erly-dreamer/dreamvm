@@ -527,12 +527,120 @@ impl ResidentEtsHashAnchorTransform {
     }
 }
 
+/// Current-call traversal over the canonical sixteen physical HAMT head slots.
+/// A continuation carries only the next slot; a resumed call opens a fresh
+/// version and never retains this cursor in its public continuation term.
+#[doc(hidden)]
+#[must_use = "a slot cursor owns its current-call source until postlease retirement"]
+pub struct ResidentEtsHashSlotCursor {
+    cursor: OtpHamtCursor<PersistentRoot, ResidentEtsObjectBucket>,
+    slot: usize,
+    object: usize,
+    advance_key: bool,
+    source: ResidentEtsHashStoreVersion,
+}
+
+/// One work-charged physical head-slot traversal outcome.
+#[doc(hidden)]
+pub enum ResidentEtsHashSlotStep {
+    /// Seek or key work consumed the available slice.
+    Pending { work: usize },
+    /// One live object from the current physical slot.
+    Object { object: OwnedTerm, work: usize },
+    /// The whole current slot completed, including deleted-key anchors.
+    SlotEnd { next_slot: usize, work: usize },
+    /// No physical head slots remain.
+    End { work: usize },
+}
+
+/// Typed refusal preserving the current unconsumed slot/object source.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResidentEtsHashSlotFailure {
+    /// Existing storage refusal taxonomy.
+    pub rejection: ResidentEtsSetStoreRejection,
+    /// Work attempted in this slice before refusal.
+    pub work: usize,
+}
+
+impl ResidentEtsHashSlotCursor {
+    /// Examine at most `budget` seat, skip, advance or object steps.
+    /// Empty fixed anchors are visited but never returned as objects.
+    ///
+    /// # Errors
+    /// Returns typed source/cursor refusal and its attempted work. Object
+    /// projection refusal never advances the object coordinate.
+    pub fn advance(
+        &mut self,
+        budget: usize,
+    ) -> Result<ResidentEtsHashSlotStep, ResidentEtsHashSlotFailure> {
+        if self.slot == 16 {
+            return Ok(ResidentEtsHashSlotStep::End { work: 0 });
+        }
+        for index in 0..budget {
+            let work = index + 1;
+            if self.advance_key {
+                self.cursor
+                    .advance()
+                    .map_err(|rejection| ResidentEtsHashSlotFailure {
+                        rejection: ets_hamt_rejection(rejection),
+                        work,
+                    })?;
+                self.advance_key = false;
+                self.object = 0;
+                continue;
+            }
+            let Some(entry) = self.cursor.current() else {
+                self.slot += 1;
+                return Ok(ResidentEtsHashSlotStep::SlotEnd {
+                    next_slot: self.slot,
+                    work,
+                });
+            };
+            let entry_slot = (entry.hash().get() & 15) as usize;
+            if entry_slot < self.slot {
+                self.advance_key = true;
+                continue;
+            }
+            if entry_slot > self.slot {
+                self.slot += 1;
+                return Ok(ResidentEtsHashSlotStep::SlotEnd {
+                    next_slot: self.slot,
+                    work,
+                });
+            }
+            let Some(root) = entry.value().objects().get(self.object) else {
+                self.advance_key = true;
+                continue;
+            };
+            let object = ets_root_into_owned(root.clone())
+                .map_err(|rejection| ResidentEtsHashSlotFailure { rejection, work })?;
+            self.object += 1;
+            return Ok(ResidentEtsHashSlotStep::Object { object, work });
+        }
+        Ok(ResidentEtsHashSlotStep::Pending { work: budget })
+    }
+
+    /// Current physical slot, always in the inclusive range zero through sixteen.
+    #[must_use]
+    pub const fn slot(&self) -> usize {
+        self.slot
+    }
+
+    /// Live row count of the call-local source; this is not continuation state.
+    #[must_use]
+    pub const fn source_object_count(&self) -> usize {
+        self.source.object_count
+    }
+}
+
 /// One canonical hash key-seat traversal, including retained deleted anchors.
 #[doc(hidden)]
 #[must_use = "the key cursor retains its exact immutable version"]
 pub struct ResidentEtsHashKeyCursor {
     cursor: OtpHamtCursor<PersistentRoot, ResidentEtsObjectBucket>,
     advance: bool,
+    _source: ResidentEtsHashStoreVersion,
 }
 
 impl ResidentEtsHashKeyCursor {
@@ -939,6 +1047,28 @@ impl ResidentEtsHashStoreVersion {
         })
     }
 
+    /// Open this current version at a canonical physical head-slot coordinate.
+    /// The sixteen low-hash-nibble slots keep their identity across ordinary
+    /// insertions, head representation changes and fixed deleted anchors.
+    ///
+    /// # Errors
+    /// Rejects coordinates above sixteen or typed cursor admission failure.
+    pub fn begin_slots(
+        &self,
+        slot: usize,
+    ) -> Result<ResidentEtsHashSlotCursor, ResidentEtsSetStoreRejection> {
+        if slot > 16 {
+            return Err(ResidentEtsSetStoreRejection::Invariant);
+        }
+        Ok(ResidentEtsHashSlotCursor {
+            cursor: self.map.cursor().map_err(ets_hamt_rejection)?,
+            slot,
+            object: 0,
+            advance_key: false,
+            source: self.clone(),
+        })
+    }
+
     /// Begin canonical key-seat traversal including deleted fixation anchors.
     ///
     /// # Errors
@@ -947,6 +1077,7 @@ impl ResidentEtsHashStoreVersion {
         Ok(ResidentEtsHashKeyCursor {
             cursor: self.map.cursor().map_err(ets_hamt_rejection)?,
             advance: false,
+            _source: self.clone(),
         })
     }
 
@@ -1621,6 +1752,27 @@ mod tests {
             };
         assert_eq!(one.key_count(), 1);
         assert_eq!(one.object_count(), 1);
+        let mut slots = one.begin_slots(4).unwrap();
+        assert!(matches!(
+            slots.advance(1).unwrap(),
+            ResidentEtsHashSlotStep::Object { work: 1, .. }
+        ));
+        assert!(matches!(
+            slots.advance(1).unwrap(),
+            ResidentEtsHashSlotStep::Pending { work: 1 }
+        ));
+        assert!(matches!(
+            slots.advance(1).unwrap(),
+            ResidentEtsHashSlotStep::Pending { work: 1 }
+        ));
+        assert!(matches!(
+            slots.advance(1).unwrap(),
+            ResidentEtsHashSlotStep::SlotEnd {
+                next_slot: 5,
+                work: 1
+            }
+        ));
+        assert!(one.begin_slots(17).is_err());
         let route = one.query(0x1234).unwrap();
         assert_eq!(route.candidate_count(), 1);
         assert_eq!(route.candidate(0).unwrap().unwrap().object_count, 1);

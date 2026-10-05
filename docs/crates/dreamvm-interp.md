@@ -2272,3 +2272,11 @@ heir gifts detach through the bounded source session. The information-result
 build prepares `true` before the exact metadata commit; displaced and refused
 gifts retire through the same postlease ETS cleanup seat. The existing table
 creation heir projection also advances one list cell per service turn.
+
+Fixation information observes the canonical table revision in bounded turns.
+The detached process/count cohort stays frozen through per-PID result builds,
+whose list tail remains in the existing inventoried ETS result root. Stale
+observations reserve their successor before withdrawing the original to the
+operation's preadmitted postlease receipt. Completion and cancellation retire
+the same observation outside resident guards; no parallel fixation authority
+or eager whole-process-list term construction is introduced.

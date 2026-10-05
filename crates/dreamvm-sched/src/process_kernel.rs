@@ -28905,6 +28905,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
         };
         match action {
+            Action::AdvanceFixation => match task.interp.advance_ets_fixation(&request) {
+                Ok(()) => RunningResidentMaterialization::Installed,
+                Err(Failure::Allocation | Failure::RootInventory) => {
+                    RunningResidentMaterialization::Retry(request)
+                }
+                Err(failure) => abort(task, request, failure),
+            },
             action @ (Action::BuildInfo | Action::BuildCompiledMatchSpecCons) => {
                 use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as BuildFailure;
                 let cons = matches!(action, Action::BuildCompiledMatchSpecCons);
@@ -29015,7 +29022,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 }
                                 Err(failure) => return abort(task, request, failure),
                             };
-                            task.interp.finish_ets_info(&request, result, heir_alive)
+                            let micros = dreamvm_bif_erlang::os_system_time_us().max(0) as u64;
+                            let seconds = micros / 1_000_000;
+                            let fixation_time = dreamvm_ets::ResidentEtsFixationTime {
+                                monotonic: dreamvm_timer::now_ns(),
+                                timestamp: [
+                                    seconds / 1_000_000,
+                                    seconds % 1_000_000,
+                                    micros % 1_000_000,
+                                ],
+                            };
+                            task.interp
+                                .finish_ets_info(&request, result, heir_alive, fixation_time)
                         } {
                             Ok(()) => RunningResidentMaterialization::Installed,
                             Err(failure) => abort(task, request, failure),
@@ -29027,9 +29045,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Ok(Err(failure)) => abort(task, request, failure),
                 }
             }
-            Action::BeginInfoBinary => {
+            action @ (Action::BeginInfoBinary | Action::BeginInfoFixation) => {
                 let tail = heap_scope.nil();
-                match task.interp.begin_ets_info_binary(&request, tail) {
+                match if matches!(action, Action::BeginInfoFixation) {
+                    task.interp.begin_ets_info_fixation(&request, tail)
+                } else {
+                    task.interp.begin_ets_info_binary(&request, tail)
+                } {
                     Ok(()) => RunningResidentMaterialization::Installed,
                     Err(Failure::Allocation | Failure::RootInventory) => {
                         RunningResidentMaterialization::Retry(request)
@@ -29037,21 +29059,31 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Err(failure) => abort(task, request, failure),
                 }
             }
-            Action::AdvanceInfoBinary => match task.interp.advance_ets_info_binary(&request) {
-                Ok(work_charged) => {
-                    task.interp
-                        .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
-                    RunningResidentMaterialization::Installed
+            action @ (Action::AdvanceInfoBinary | Action::AdvanceInfoFixation) => {
+                match if matches!(action, Action::AdvanceInfoFixation) {
+                    task.interp.advance_ets_info_fixation(&request)
+                } else {
+                    task.interp.advance_ets_info_binary(&request)
+                } {
+                    Ok(work_charged) => {
+                        task.interp
+                            .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                        RunningResidentMaterialization::Installed
+                    }
+                    Err(Failure::Allocation | Failure::RootInventory) => {
+                        RunningResidentMaterialization::Retry(request)
+                    }
+                    Err(failure) => abort(task, request, failure),
                 }
-                Err(Failure::Allocation | Failure::RootInventory) => {
-                    RunningResidentMaterialization::Retry(request)
-                }
-                Err(failure) => abort(task, request, failure),
-            },
-            Action::BuildInfoBinaryItem => {
+            }
+            action @ (Action::BuildInfoBinaryItem | Action::BuildInfoFixationItem) => {
                 use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as BuildFailure;
-
-                let (tail, plan) = match task.interp.take_ets_info_binary_build(&request) {
+                let fixation = matches!(action, Action::BuildInfoFixationItem);
+                let (tail, plan) = match if fixation {
+                    task.interp.take_ets_info_fixation_build(&request)
+                } else {
+                    task.interp.take_ets_info_binary_build(&request)
+                } {
                     Ok(build) => build,
                     Err(Failure::Allocation | Failure::RootInventory) => {
                         return RunningResidentMaterialization::Retry(request);
@@ -29123,7 +29155,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Ok(Ok(built)) => {
                         let mut result = heap_scope.nil();
                         built.publish_into(&mut result);
-                        match task.interp.finish_ets_info_binary_item(&request, result) {
+                        match if fixation {
+                            task.interp.finish_ets_info_fixation_item(&request, result)
+                        } else {
+                            task.interp.finish_ets_info_binary_item(&request, result)
+                        } {
                             Ok(()) => {
                                 task.interp.charge_reductions(1);
                                 RunningResidentMaterialization::Installed
@@ -29138,6 +29174,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
             Action::FinishInfoBinary => match task.interp.finish_ets_info_binary(&request) {
+                Ok(()) => RunningResidentMaterialization::Installed,
+                Err(failure) => abort(task, request, failure),
+            },
+            Action::FinishInfoFixation => match task.interp.finish_ets_info_fixation(&request) {
                 Ok(()) => RunningResidentMaterialization::Installed,
                 Err(failure) => abort(task, request, failure),
             },

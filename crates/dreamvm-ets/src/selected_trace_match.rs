@@ -292,6 +292,8 @@ struct SourceNode {
     last_child: Option<u32>,
     pattern_opcode: Option<SelectedTracePatternOpcode>,
     expression_opcode: Option<SelectedTraceExpressionOpcode>,
+    ordered_variable: bool,
+    ordered_map: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -346,6 +348,7 @@ pub struct SelectedTraceMatchProgram {
     ets_object: bool,
     ets_match_spec: bool,
     ets_replace_keypos: Option<usize>,
+    ets_ordered_bounds: bool,
     ets_events: Option<Vec<OwnedTermBoundedVisitEvent>>,
     ets_node_owners: Vec<Option<OwnedTermNodeSource>>,
 }
@@ -540,6 +543,21 @@ impl SelectedTraceMatchProgram {
                 field_count: *field_count,
             },
         })
+    }
+
+    /// Read ordered-key classification facts for one qualified syntax node.
+    ///
+    /// The tuple contains `(has_variable, has_map)`. A fully bound key has no
+    /// variable; a nonvariable root with variables below it is partly bound
+    /// only when no map occurs, as in OTP's `key_boundness`. This accessor
+    /// provides immutable syntax facts, never a resident root or storage locus.
+    #[must_use]
+    pub fn ordered_key_properties(&self, node: SelectedTraceProgramNode) -> Option<(bool, bool)> {
+        if node.program != self.identity || !self.ets_ordered_bounds {
+            return None;
+        }
+        let node = self.nodes.get(node.ordinal as usize)?;
+        Some((node.ordered_variable, node.ordered_map))
     }
 
     /// Recover one rootless source role step for a qualified syntax node.
@@ -1411,6 +1429,8 @@ impl SourceIndexBuilder {
             last_child: None,
             pattern_opcode: None,
             expression_opcode: None,
+            ordered_variable: false,
+            ordered_map: false,
         });
         Ok(SourceNodeId(ordinal))
     }
@@ -2158,6 +2178,8 @@ pub struct SelectedTraceMatchCompileWorkspace {
     ets_object: bool,
     ets_match_spec: bool,
     ets_replace_keypos: Option<usize>,
+    ets_ordered_bounds: bool,
+    ordered_bounds_next: Option<usize>,
     ets_events: Vec<OwnedTermBoundedVisitEvent>,
     ets_node_owners: Vec<Option<OwnedTermNodeSource>>,
     cursor: Option<OwnedTermVisitCursor>,
@@ -3028,6 +3050,8 @@ impl SelectedTraceMatchCompileWorkspace {
             ets_object: false,
             ets_match_spec: false,
             ets_replace_keypos: None,
+            ets_ordered_bounds: false,
+            ordered_bounds_next: None,
             ets_events: Vec::new(),
             ets_node_owners: Vec::new(),
             cursor: Some(OwnedTermVisitCursor::new(source)),
@@ -3074,6 +3098,16 @@ impl SelectedTraceMatchCompileWorkspace {
     pub fn new_ets_match_spec(source: OwnedTerm) -> Self {
         let mut workspace = Self::new(source, TraceMatchSpecTarget::Call);
         workspace.ets_match_spec = true;
+        workspace
+    }
+
+    /// Compile the table dialect with bounded ordered-key metadata.
+    /// Variable and map presence follows OTP's `key_boundness` analysis;
+    /// each source node propagates its flags once after syntax validation.
+    #[must_use]
+    pub fn new_ets_ordered_match_spec(source: OwnedTerm) -> Self {
+        let mut workspace = Self::new_ets_match_spec(source);
+        workspace.ets_ordered_bounds = true;
         workspace
     }
 
@@ -3425,6 +3459,48 @@ impl SelectedTraceMatchCompileWorkspace {
                         work_charged += 1;
                         continue;
                     }
+                    if self.ets_ordered_bounds {
+                        let next = *self
+                            .ordered_bounds_next
+                            .get_or_insert(self.builder.nodes.len());
+                        if next > 0 {
+                            let ordinal = next - 1;
+                            let node = &self.builder.nodes[ordinal];
+                            let variable = match &node.kind {
+                                SourceNodeKind::Atom(atom) => {
+                                    atom.as_str() == "_"
+                                        || parse_ets_dollar_var(atom.as_str())
+                                            .ok()
+                                            .flatten()
+                                            .is_some()
+                                }
+                                _ => false,
+                            };
+                            let has_variable = node.ordered_variable || variable;
+                            let has_map =
+                                node.ordered_map || matches!(node.kind, SourceNodeKind::Map { .. });
+                            let parent = node.parent;
+                            self.builder.nodes[ordinal].ordered_variable = has_variable;
+                            self.builder.nodes[ordinal].ordered_map = has_map;
+                            if let Some(parent) = parent {
+                                if parent.0 as usize >= ordinal {
+                                    return Err(self.fail(
+                                        SelectedTraceMatchCompileRejection::SourceProjection,
+                                        work_charged + 1,
+                                    ));
+                                }
+                                let parent = &mut self.builder.nodes[parent.0 as usize];
+                                parent.ordered_variable |= has_variable;
+                                parent.ordered_map |= has_map;
+                            }
+                            *self
+                                .ordered_bounds_next
+                                .as_mut()
+                                .expect("admitted metadata cursor") = ordinal;
+                            work_charged += 1;
+                            continue;
+                        }
+                    }
                     let source = self
                         .cursor
                         .take()
@@ -3446,6 +3522,7 @@ impl SelectedTraceMatchCompileWorkspace {
                         ets_object: self.ets_object,
                         ets_match_spec: self.ets_match_spec,
                         ets_replace_keypos: self.ets_replace_keypos,
+                        ets_ordered_bounds: self.ets_ordered_bounds,
                         ets_node_owners: core::mem::take(&mut self.ets_node_owners),
                         ets_events: (self.ets_pattern || self.ets_object)
                             .then(|| core::mem::take(&mut self.ets_events)),
@@ -5777,6 +5854,7 @@ mod tests {
             ets_object: false,
             ets_match_spec: false,
             ets_replace_keypos: None,
+            ets_ordered_bounds: false,
             ets_events: None,
             ets_node_owners: Vec::new(),
         })
@@ -5834,6 +5912,7 @@ mod tests {
             ets_object: !pattern,
             ets_match_spec: false,
             ets_replace_keypos: None,
+            ets_ordered_bounds: false,
             ets_events: Some(events),
             ets_node_owners: Vec::new(),
         })

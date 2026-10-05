@@ -129,6 +129,13 @@ frame sizes can change its boundary. The pinned default scheduler accepts a
 4096-level nested OR and rejects a 5000-level expression with `system_limit`,
 while accepting the same deep graph inside `const`.
 
+Ordered pagination requests also ask this compiler for key-bound metadata.
+After syntax validation, one charged step per source node propagates variable
+and map presence to its parent. The qualified node accessor supplies those
+immutable facts without exposing a source coordinate or traversing the graph
+again. Endpoint selection and partly-bound comparison remain the pagination
+consumer's responsibility; this metadata alone does not choose an endpoint.
+
 The same compiler can qualify the table match-specification dialect. It
 retains general object heads, shared guard primitives, constructors and
 literal roles, excludes trace-only operations, and rejects an empty table
@@ -277,3 +284,14 @@ sources. Result builders borrow the completed observation while its exact
 table remains retained until postlease retirement. The scalar `fixed` query
 reads the canonical total directly. The old eager PID-list snapshot is removed;
 safe-fixed result encoding still awaits the interpreter consumer.
+
+Hash pagination uses the canonical HAMT head's sixteen low-hash-nibble slots.
+These physical bucket identities survive insertion, fixed deleted anchors,
+and bitmap-to-array head representation changes. This is DREAM's existing
+backend geometry, not a claim that its bucket count equals OTP's linear hash
+storage. A resumed call qualifies the current table and opens a fresh version
+at a checked slot coordinate. Bounded advancement reports seek/key/object work
+and whole-slot boundaries; deleted anchors consume work without returning rows.
+Only the next scalar slot and ordinary result/program roles enter the public
+continuation. The call-local cursor retains its entire original source until
+postlease retirement, including after logical exhaustion.

@@ -208,7 +208,9 @@ mod selected_call_trace;
 
 mod selected_ets_counter;
 mod selected_ets_delete;
+mod selected_ets_fix_operation;
 
+mod selected_ets_fixation;
 mod selected_ets_insert;
 
 mod selected_init_loaded;
@@ -3811,6 +3813,8 @@ pub enum ResidentEtsOperation {
     Rename,
     /// Change protection or heir metadata for the current table owner.
     SetOptions,
+    /// Change this caller's nested fixation count through canonical metadata.
+    Fixation,
     DeleteTable,
     /// Atomically remove every object while retaining the table identity.
     ClearObjects,
@@ -4208,6 +4212,13 @@ fn retire_resident_ets_source_stage(stage: ResidentEtsStage) -> std::thread::Res
             let [gift, table] = receipt.retire();
             [gift, table, Ok(())]
         }
+        ResidentEtsStage::FixationBuild {
+            receipt, displaced, ..
+        } => [
+            receipt.retire(),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(displaced))),
+            Ok(()),
+        ],
         ResidentEtsStage::CandidateImport {
             continuation: Some(ResidentEtsCandidateContinuation::RawKeys { cursor, .. }),
             owned,
@@ -4267,6 +4278,21 @@ enum ResidentEtsStage {
     },
     InfoBuild {
         value: ResidentEtsInfoValue,
+    },
+    InfoFixationStart {
+        table: Arc<ResidentEtsTable>,
+        monotonic: bool,
+    },
+    InfoFixation {
+        observation: dreamvm_ets::ResidentEtsFixationObservation,
+        monotonic: bool,
+        phase: selected_ets_fixation::InfoPhase,
+        plan: Option<PreparedTermBuildPlan>,
+    },
+    FixationBuild {
+        receipt: dreamvm_ets::ResidentEtsPreparedFixation,
+        displaced: Option<dreamvm_ets::ResidentEtsClearRetirement>,
+        ready: bool,
     },
     RenameBuild {
         receipt: dreamvm_ets::ResidentEtsPreparedRename,
@@ -4809,6 +4835,8 @@ struct ResidentEtsHolder {
 /// Next scheduler-owned action for one selected ETS point call.
 #[doc(hidden)]
 pub enum ResidentEtsAction {
+    /// Advance one bounded canonical fixation preparation before result build.
+    AdvanceFixation,
     /// Project the exact ordered continuation anchor into an existing root seat.
     ProjectPageResume,
     AdvanceCounter,
@@ -4825,6 +4853,14 @@ pub enum ResidentEtsAction {
     /// Build one frozen scalar or identity `ets:info/2` result.
     BuildInfo,
     /// Freeze one table version and seed a nil tail for binary diagnostics.
+    /// Admit one bounded fixation observation and seed its inventoried tail.
+    BeginInfoFixation,
+    /// Copy one revision-qualified per-process fixation count.
+    AdvanceInfoFixation,
+    /// Build one PID/count cell or the final clock/list tuple.
+    BuildInfoFixationItem,
+    /// Publish completed fixation information and withdraw its observation.
+    FinishInfoFixation,
     BeginInfoBinary,
     /// Advance one source-free table or object-graph observation step.
     AdvanceInfoBinary,
@@ -20283,6 +20319,23 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     fn withdraw_ets_clear_receipt(&mut self) {
+        if self.resident_ets.as_ref().is_some_and(|holder| {
+            matches!(
+                holder.stage,
+                ResidentEtsStage::InfoFixationStart { .. } | ResidentEtsStage::InfoFixation { .. }
+            )
+        }) {
+            self.withdraw_ets_stage_source();
+            return;
+        }
+        if self
+            .resident_ets
+            .as_ref()
+            .is_some_and(|holder| matches!(holder.stage, ResidentEtsStage::FixationBuild { .. }))
+        {
+            self.withdraw_ets_stage_source();
+            return;
+        }
         let Some(holder) = self.resident_ets.as_mut() else {
             return;
         };
@@ -20879,6 +20932,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .map_err(|_| ResidentEtsFailure::Projection)?;
             return Self::ets_info_plan(&ResidentEtsInfoValue::Unsigned(count));
         }
+        if matches!(holder.stage, ResidentEtsStage::FixationBuild { .. }) {
+            return Self::ets_info_plan(&ResidentEtsInfoValue::Boolean(true));
+        }
         if let ResidentEtsStage::SelectCountResult { cursor } = &holder.stage {
             if cursor.remaining != 0 {
                 return Err(ResidentEtsFailure::StaleRequest);
@@ -21020,8 +21076,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &ResidentEtsRequest,
         result: ProcessWord,
         heir_alive: bool,
+        fixation_time: dreamvm_ets::ResidentEtsFixationTime,
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
+        if self
+            .resident_ets
+            .as_ref()
+            .is_some_and(|holder| matches!(holder.stage, ResidentEtsStage::FixationBuild { .. }))
+        {
+            return self.commit_ets_fixation(request, result, fixation_time);
+        }
         if self
             .resident_ets
             .as_ref()
@@ -22375,11 +22439,24 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             | ResidentEtsStage::RenameBuild { .. }
             | ResidentEtsStage::SetOptionsBuild { .. }
             | ResidentEtsStage::ClearBuildCount { .. } => Ok(ResidentEtsAction::BuildInfo),
+            ResidentEtsStage::FixationBuild { ready, .. } => Ok(if *ready {
+                ResidentEtsAction::BuildInfo
+            } else {
+                ResidentEtsAction::AdvanceFixation
+            }),
             ResidentEtsStage::ClearCommit { .. } => Ok(ResidentEtsAction::CommitClearObjects),
             ResidentEtsStage::SelectDeleteCount | ResidentEtsStage::SelectCountResult { .. } => {
                 Ok(ResidentEtsAction::BuildInfo)
             }
             ResidentEtsStage::SelectDeleteDrive => Ok(ResidentEtsAction::AdvanceSelectDelete),
+            ResidentEtsStage::InfoFixationStart { .. } => Ok(ResidentEtsAction::BeginInfoFixation),
+            ResidentEtsStage::InfoFixation { phase, .. } => Ok(match phase {
+                selected_ets_fixation::InfoPhase::Scan => ResidentEtsAction::AdvanceInfoFixation,
+                selected_ets_fixation::InfoPhase::Build { .. } => {
+                    ResidentEtsAction::BuildInfoFixationItem
+                }
+                selected_ets_fixation::InfoPhase::Finish => ResidentEtsAction::FinishInfoFixation,
+            }),
             ResidentEtsStage::InfoBinaryStart { .. } => Ok(ResidentEtsAction::BeginInfoBinary),
             ResidentEtsStage::InfoBinaryScan { .. } => Ok(ResidentEtsAction::AdvanceInfoBinary),
             ResidentEtsStage::InfoBinaryBuild { next: 0, .. } => {
@@ -23516,6 +23593,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         source,
                         table.as_ref().expect("replacement table").keypos(),
                     )
+                } else if holder.pagination.is_some() {
+                    SelectedTraceMatchCompileWorkspace::new_ets_ordered_match_spec(source)
                 } else {
                     SelectedTraceMatchCompileWorkspace::new_ets_match_spec(source)
                 }
@@ -64584,6 +64663,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 | ResidentEtsOperation::RawLast
                                 | ResidentEtsOperation::RawNext
                                 | ResidentEtsOperation::RawPrevious
+                                | ResidentEtsOperation::Fixation
                                 | ResidentEtsOperation::LookupBinaryInfo,
                                 dreamvm_ets::AccessMode::Public
                                 | dreamvm_ets::AccessMode::Protected,
@@ -64791,6 +64871,46 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .stage = ResidentEtsStage::RawStart { table };
                         continue;
                     }
+                    if operation == ResidentEtsOperation::Fixation {
+                        let fix =
+                            with_selected_resident_term(terms, self.process.x_regs[1], |value| {
+                                Ok(value.as_atom().map_err(|_| ())?.and_then(|atom| {
+                                    match atom.as_str() {
+                                        "true" => Some(true),
+                                        "false" => Some(false),
+                                        _ => None,
+                                    }
+                                }))
+                            });
+                        let Ok(Some(fix)) = fix else {
+                            self.process
+                                .resident_ets
+                                .as_mut()
+                                .expect("admitted holder")
+                                .stage = ResidentEtsStage::Badarg;
+                            continue;
+                        };
+                        let receipt = registry.prepare_fixation(
+                            table,
+                            self.process.pid.clone(),
+                            self.process.ets_super_user,
+                            fix,
+                            dreamvm_ets::ResidentEtsFixationTime {
+                                monotonic: 0,
+                                timestamp: [0; 3],
+                            },
+                        );
+                        self.process
+                            .resident_ets
+                            .as_mut()
+                            .expect("admitted holder")
+                            .stage = ResidentEtsStage::FixationBuild {
+                            receipt,
+                            displaced: None,
+                            ready: false,
+                        };
+                        continue;
+                    }
                     if operation == ResidentEtsOperation::Info {
                         if arity == 1 {
                             let value = match table.snapshot_info_all() {
@@ -64826,6 +64946,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 .stage = ResidentEtsStage::Badarg;
                             continue;
                         };
+                        if matches!(
+                            item,
+                            ResidentEtsInfoItem::SafeFixed
+                                | ResidentEtsInfoItem::SafeFixedMonotonicTime
+                        ) {
+                            self.process
+                                .resident_ets
+                                .as_mut()
+                                .expect("admitted info holder")
+                                .stage = ResidentEtsStage::InfoFixationStart {
+                                table,
+                                monotonic: item == ResidentEtsInfoItem::SafeFixedMonotonicTime,
+                            };
+                            continue;
+                        }
                         let snapshot = table.snapshot_info(item);
                         let Some(value) = snapshot.value else {
                             if snapshot.item != ResidentEtsInfoItem::Binary {
@@ -65822,10 +65957,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     | ResidentEtsStage::AllStart
                     | ResidentEtsStage::AllBuild { .. }
                     | ResidentEtsStage::InfoBuild { .. }
+                    | ResidentEtsStage::FixationBuild { .. }
                     | ResidentEtsStage::RenameBuild { .. }
                     | ResidentEtsStage::SetOptions { .. }
                     | ResidentEtsStage::SetOptionsBuild { .. }
                     | ResidentEtsStage::InfoBinaryStart { .. }
+                    | ResidentEtsStage::InfoFixationStart { .. }
+                    | ResidentEtsStage::InfoFixation { .. }
                     | ResidentEtsStage::InfoBinaryScan { .. }
                     | ResidentEtsStage::InfoBinaryBuild { .. }
                     | ResidentEtsStage::NewProjectHeirData { .. }

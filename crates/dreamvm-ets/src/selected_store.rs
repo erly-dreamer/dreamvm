@@ -407,6 +407,19 @@ pub struct ResidentEtsHashTableSnapshot {
 }
 
 impl ResidentEtsHashTableSnapshot {
+    /// Open a fresh call-local physical head-slot cursor at zero through sixteen.
+    /// Resume callers must qualify the current table before taking this snapshot.
+    ///
+    /// # Errors
+    /// Returns malformed coordinate or typed source admission refusal.
+    pub fn begin_slots(
+        &self,
+        slot: usize,
+    ) -> Result<dreamvm_term::ResidentEtsHashSlotCursor, dreamvm_term::ResidentEtsSetStoreRejection>
+    {
+        self.version.begin_slots(slot)
+    }
+
     pub(crate) fn fixed(&self) -> bool {
         self.version.retains_deleted_anchors()
     }
