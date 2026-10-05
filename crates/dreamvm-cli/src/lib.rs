@@ -2631,7 +2631,21 @@ fn cmd_run(
             use dreamvm_interp::InterpError;
             match *interp_err {
                 InterpError::OwnedUncaughtException(exc) => {
-                    eprintln!("error: runtime exception: {exc:?}");
+                    let (class, _, reason, stacktrace) = exc.into_parts();
+                    match (
+                        dreamvm_etf::owned_to_etf(reason),
+                        dreamvm_etf::owned_to_etf(stacktrace),
+                    ) {
+                        (Ok(reason), Ok(stacktrace)) => eprintln!(
+                            "error: runtime exception: {class:?}:{}\n{}",
+                            erly_dialect::Dialect::Erlang.term(&reason),
+                            erly_dialect::Dialect::Erlang.term(&stacktrace),
+                        ),
+                        (reason, stacktrace) => eprintln!(
+                            "error: runtime exception: {class:?}; cannot format \
+                             detached exception roles: {reason:?}, {stacktrace:?}"
+                        ),
+                    }
                     ExitCode::from(EXIT_EXCEPTION)
                 }
                 other => {

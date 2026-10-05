@@ -92,6 +92,9 @@ $ dreamvm run --pa _build/prod/lib/my_app/ebin my_app main/0
 `run` is intended for a bounded call. Use `daemon` when the application needs
 a persistent node or OTP application lifecycle.
 
+If the called function raises an exception, `run` prints its class, Erlang
+reason, and stacktrace to stderr and exits with status 1.
+
 ## Start a node
 
 `dreamvm daemon` starts the VM, loads its runtime and configuration, starts the
