@@ -1216,7 +1216,6 @@ pub enum ResidentEtsRenameRejection {
 
 impl ResidentEtsPreparedRename {
     /// Freeze the return shape without publishing the new name.
-    #[must_use]
     pub fn result(&self) -> ResidentEtsInfoValue {
         if self.table.options.named_table {
             ResidentEtsInfoValue::Atom(self.name.clone())
@@ -2407,7 +2406,6 @@ impl ResidentEtsRegistry {
 
     /// Retain a decoded rename request without changing the directory.
     /// The interpreter has already validated write access and the atom name.
-    #[must_use]
     pub fn prepare_rename(
         &self,
         table: Arc<ResidentEtsTable>,
