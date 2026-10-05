@@ -351,17 +351,17 @@ fn shared_halt_cell_poll_surfaces_halt_without_local_pending() {
     };
     let dir = unique_tmpdir("sharedhalt");
 
-    // A tight tail-recursive spinner: it yields each slot (reduction budget)
-    // and re-enqueues, so the run queue never empties on its own. The ONLY way
-    // this loop ends is the halt-cell poll arming a drain whose backstop
-    // surfaces the halt.
+    // A real yielding spinner keeps the queue nonempty. This test observes
+    // the completed-slot backstop, so each slot yields explicitly rather than
+    // spending an entire instruction budget before advancing that scalar.
+    // The immediate-halt spinner below still consumes its full slot budget.
     compile(
         &erlc,
         &dir,
         "spinner_loop",
         "-module(spinner_loop).\n\
          -export([run/0]).\n\
-         run() -> run().\n",
+         run() -> erlang:yield(), run().\n",
     );
 
     let mut sched = fixture_scheduler();
@@ -819,6 +819,14 @@ fn erlang_halt_in_native_ho_bif_stops_callback_loop() {
     );
 
     let mut sched = fixture_scheduler();
+    // filtermap is the genuine OTP wrapper; its external halt fun resolves
+    // through the production erlang selected-call boundary.
+    let lists = dreamvm_test_fixtures::otp_fixture_bytes("lists")
+        .expect("pinned OTP lists wrapper is present");
+    let lists = dreamvm_loader::parse_beam(lists).expect("parse OTP lists wrapper");
+    let lists = lower(&lists, &fixture_bif_table()).expect("lower OTP lists wrapper");
+    sched.activate_portable_module(Arc::new(lists))
+        .expect("activate real filtermap wrapper");
     sched.code_path_mut().add_pathz(dir.clone());
 
     let bytes = std::fs::read(dir.join("ho_halt_caller.beam")).expect("read .beam");

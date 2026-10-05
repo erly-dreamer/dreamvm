@@ -7873,6 +7873,132 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_source_halt_finishes_the_invoking_slot_without_another_opcode() {
+        std::thread::Builder::new()
+            .name("cleanup-source-halt".into())
+            .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+            .spawn(|| {
+                struct HaltOnDrop {
+                    environment: Arc<crate::environment::Environment>,
+                    drops: Arc<std::sync::atomic::AtomicUsize>,
+                }
+                impl Drop for HaltOnDrop {
+                    fn drop(&mut self) {
+                        self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        self.environment.request_global_halt(23, crate::HaltKind::Immediate);
+                    }
+                }
+                impl dreamvm_term::ErasedResource for HaltOnDrop {
+                    fn is_closed(&self) -> bool { false }
+                    fn force_close(&self) {}
+                    fn as_any(&self) -> &dyn std::any::Any { self }
+                }
+
+                let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+                let repr = dreamvm_loader::parse_beam(
+                    dreamvm_test_fixtures::fixture_bytes("arith"),
+                ).expect("parse real arithmetic fixture");
+                let module = dreamvm_ir::lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+                    .expect("lower real arithmetic fixture");
+                let module = sched.activate_portable_module(Arc::new(module))
+                    .expect("activate exact arithmetic owner");
+                let function = sched.atom_table().intern("add").expect("add entry");
+                let entry = sched.prepare_selected_direct_entry(function, &[
+                    erly_etf::Term::SmallInteger(1), erly_etf::Term::SmallInteger(2),
+                ]).expect("prepare genuine add/2 arguments");
+                let pid = sched.spawn_activated_module(module, entry, SpawnOpts::default());
+                let tracer = sched.test_admit_resident(SpawnOpts::default());
+                let environment = sched.arc_environment();
+                {
+                    let mut sessions = environment.vm_registries.trace.write().unwrap();
+                    let reservation = sessions.reserve_selected_tracee(
+                        dreamvm_trace::registry::SESSION_DEFAULT, 1,
+                    ).expect("reserve the running tracee");
+                    let displaced = sessions.publish_selected_tracee(&reservation, pid.clone(),
+                        dreamvm_trace::registry::SelectedTraceePublication::Set {
+                            flags: dreamvm_trace::flags::TRACE_RUNNING,
+                            association: dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
+                                dreamvm_trace::registry::SelectedTraceDestination::Process(tracer.clone()),
+                            ),
+                        },
+                    ).expect("publish canonical running trace association");
+                    drop(sessions);
+                    drop(displaced);
+                    drop(reservation);
+                }
+                sched.test_with_resident_mut_preserving_membership(&pid, |process| {
+                    process.flags.trace_flags = dreamvm_trace::flags::TRACE_RUNNING;
+                }).expect("retain the producer's running trace gate");
+
+                let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let resource = dreamvm_term::ResourceRef::from_erased(Arc::new(HaltOnDrop {
+                    environment: Arc::clone(&environment), drops: Arc::clone(&drops),
+                }), "cleanup_halt_resource");
+                let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, _| {
+                    let resource = builder.resource(resource)?;
+                    builder.select_result(resource)
+                }).expect("prepare the same owned resource recipe used by cancellation tests");
+                let (source, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                    sched.kernel.state().term_domain_lease(), plan,
+                    |_| -> Result<dreamvm_term::AtomIndex, std::convert::Infallible> { unreachable!() },
+                ).expect("build immutable resource source");
+                assert!(!incident);
+                let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                    let nil = builder.nil()?;
+                    builder.select_result(nil)
+                }).expect("prepare the source-free output recipe");
+                let original = sched.kernel.with_beam_task_mut(&pid, |task| {
+                    let original = (task.interp.ip, task.interp.x_regs[0]);
+                    task.interp.retain_resident_code_mutation_retirement(
+                        dreamvm_interp::ResidentCodeMutationRetirement::OwnedBuildRecipe(vec![source], plan),
+                    );
+                    original
+                }).expect("the real BEAM task retains its canonical source receipt");
+                let switches = environment.vm_registries.runtime_metrics.context_switches();
+                let mut halted = false;
+                for _ in 0..400 {
+                    match sched.run_one() {
+                        RunResult::HaltRequested(23) => halted = true,
+                        RunResult::Yielded(ref owner) if owner == &pid => {},
+                        RunResult::ProfileDeliveryWait => {},
+                        other => panic!("cleanup halt must not execute add/2: {other:?}"),
+                    }
+                }
+                assert!(halted);
+                assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+                assert_eq!(sched.kernel.with_beam_task(&pid, |task| (task.interp.ip, task.interp.x_regs[0])), Some(original));
+                assert_eq!(environment.vm_registries.runtime_metrics.context_switches() - switches, 1);
+                // VM totals also include legitimate source-free trace work.
+                // The resident has consumed no opcode reductions at this stop.
+                assert_eq!(sched.test_with_resident(&pid, |process| process.reductions), Some(0));
+                let mut operations = Vec::new();
+                loop {
+                    let mut observed = None;
+                    for _ in 0..64 {
+                        match sched.test_take_mailbox_message(&tracer) {
+                            Ok(message) => { observed = Some(message); break; },
+                            Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
+                                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                            )) => {},
+                            Err(error) => panic!("running trace observation failed: {error:?}"),
+                        }
+                    }
+                    let Some(message) = observed.expect("bounded mailbox observation completes") else { break; };
+                    let erly_etf::Term::Tuple(fields) = dreamvm_etf::owned_to_etf(message).unwrap() else { panic!("running trace is a tuple"); };
+                    assert_eq!(fields.len(), 4);
+                    assert_eq!(fields[0], erly_etf::Term::Atom(erly_symbols::Atom::known("trace")));
+                    assert_eq!(fields[1], erly_etf::Term::Pid(pid.to_erly()));
+                    operations.push(fields[2].clone());
+                }
+                assert_eq!(operations, vec![
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("in")),
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("out")),
+                ]);
+            }).expect("spawn canonical BEAM stack")
+            .join().unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+    }
+
+    #[test]
     fn scheduler_drop_closes_retained_on_load_effect_after_resident_sweep() {
         let mut scheduler = make_scheduler_with_atom_table(AtomTable::default());
         let environment = scheduler.arc_environment();
