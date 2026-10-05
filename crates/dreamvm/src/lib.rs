@@ -828,17 +828,23 @@ impl Vm {
         function: &str,
         args: &[OwnedTerm],
     ) -> Result<VmRunValue, VmError> {
-        self.execute_entry_with(module, function, args.len(), |_scheduler, function| {
-            let mut owned = Vec::new();
-            owned
-                .try_reserve_exact(args.len())
-                .map_err(|_| VmError::DirectSpawn(dreamvm_sched::DirectSpawnError::SystemLimit))?;
-            owned.extend_from_slice(args);
-            Ok(dreamvm_sched::EntryPoint {
-                function,
-                args: owned,
-            })
-        })
+        self.execute_entry_with(
+            module,
+            function,
+            args.len(),
+            false,
+            |_scheduler, function| {
+                let mut owned = Vec::new();
+                owned.try_reserve_exact(args.len()).map_err(|_| {
+                    VmError::DirectSpawn(dreamvm_sched::DirectSpawnError::SystemLimit)
+                })?;
+                owned.extend_from_slice(args);
+                Ok(dreamvm_sched::EntryPoint {
+                    function,
+                    args: owned,
+                })
+            },
+        )
     }
 
     /// Run one selected entry from a portable ETF term tree.
@@ -860,7 +866,38 @@ impl Vm {
         function: &str,
         args: &[EtfTerm],
     ) -> Result<OwnedTerm, VmError> {
-        self.execute_entry_with(module, function, args.len(), |scheduler, function| {
+        self.execute_entry_with(
+            module,
+            function,
+            args.len(),
+            false,
+            |scheduler, function| {
+                scheduler
+                    .prepare_selected_direct_entry(function, args)
+                    .map_err(VmError::from)
+            },
+        )
+    }
+
+    /// Run a CLI entry with the canonical non-interactive kernel I/O servers.
+    ///
+    /// Bootstrap and the entry use one private scheduler. The entry receives
+    /// the registered user group leader before publication, so ordinary I/O
+    /// requests and children use the same BEAM I/O authority as launcher tools.
+    /// Low-level execution methods retain their explicit, unbooted contract.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError::SchedulerError`] if kernel I/O bootstrap fails, and
+    /// the same entry admission or execution errors as [`Self::run_scheduled_etf`].
+    #[doc(hidden)]
+    pub fn run_scheduled_etf_with_kernel_io(
+        &self,
+        module: &str,
+        function: &str,
+        args: &[EtfTerm],
+    ) -> Result<OwnedTerm, VmError> {
+        self.execute_entry_with(module, function, args.len(), true, |scheduler, function| {
             scheduler
                 .prepare_selected_direct_entry(function, args)
                 .map_err(VmError::from)
@@ -878,6 +915,7 @@ impl Vm {
         module: &str,
         function: &str,
         argument_count: usize,
+        bootstrap_kernel_io: bool,
         prepare: impl FnOnce(
             &dreamvm_sched::Scheduler,
             AtomIndex,
@@ -890,8 +928,14 @@ impl Vm {
                 .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
                 .spawn_scoped(scope, move || {
                     let _runtime = self.runtime.handle().enter();
-                    self.execute_entry_on_beam_thread(module, function, argument_count, prepare)
-                        .map_err(EntryThreadError::from_worker)
+                    self.execute_entry_on_beam_thread(
+                        module,
+                        function,
+                        argument_count,
+                        bootstrap_kernel_io,
+                        prepare,
+                    )
+                    .map_err(EntryThreadError::from_worker)
                 })
                 .map_err(|error| {
                     VmError::SchedulerError(format!("start BEAM execution thread: {error}"))
@@ -907,6 +951,7 @@ impl Vm {
         module: &str,
         function: &str,
         argument_count: usize,
+        bootstrap_kernel_io: bool,
         prepare: impl FnOnce(
             &dreamvm_sched::Scheduler,
             AtomIndex,
@@ -942,12 +987,33 @@ impl Vm {
             .get(&module_idx)
             .map(Arc::clone)
             .expect("the published scheduler-seed snapshot retains every source module");
+        if bootstrap_kernel_io {
+            use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
+            let script = BootScript {
+                name: "kernel_io".into(),
+                version: "1.0".into(),
+                instructions: vec![BootInstruction::Apply(ApplyEntry {
+                    module: erly_symbols::Atom::known("dreamvm_user_io"),
+                    function: erly_symbols::Atom::known("ensure_kernel_io"),
+                    args: vec![],
+                })],
+            };
+            dreamvm_sched::controllers::boot_executor::BootExecutor::new(&mut scheduler)
+                .run(&script)
+                .map_err(|error| {
+                    VmError::SchedulerError(format!("kernel I/O bootstrap: {error}"))
+                })?;
+        }
         let entry = prepare(&scheduler, function_idx)?;
-        let entry_pid = scheduler.try_spawn_activated_module(
-            activated,
-            entry,
-            dreamvm_sched::SpawnOpts::default(),
-        )?;
+        let entry_pid = if bootstrap_kernel_io {
+            scheduler.try_spawn_activated_boot_driver(activated, entry)?
+        } else {
+            scheduler.try_spawn_activated_module(
+                activated,
+                entry,
+                dreamvm_sched::SpawnOpts::default(),
+            )?
+        };
 
         scheduler.run_entry(&entry_pid).map_err(|e| match e {
             dreamvm_interp::InterpError::FunctionNotFound { .. } => VmError::UnknownFunction {

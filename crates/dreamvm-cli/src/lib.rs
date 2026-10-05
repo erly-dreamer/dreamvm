@@ -2588,12 +2588,10 @@ fn cmd_run(
     // daemon uses, without any structural changes to the boot path.
     vm.configure_code_path(code_path);
 
-    // Use the scheduled path for all calls: it handles both single-process
-    // functions (like factorial) and multi-process functions (like ring) that
-    // use spawn/send/receive. The v0.1 `Vm::call()` synchronous path is still
-    // available for embedding use but is not appropriate for the CLI's general
-    // run subcommand, which must support process-bearing modules.
-    let run_result = vm.run_scheduled_etf(&module, &function, &args);
+    // Bootstrap the ordinary BEAM I/O servers in the same private scheduler
+    // before admitting the CLI entry. Its user group leader is installed before
+    // publication and is inherited by children, just as in launcher boot.
+    let run_result = vm.run_scheduled_etf_with_kernel_io(&module, &function, &args);
 
     match run_result {
         Ok(result) => match dreamvm_etf::owned_to_etf(result) {

@@ -127,6 +127,12 @@ compiler to build the same independent owners for callers that already hold
 ETF trees. All three paths share name resolution, exact activated-owner
 lookup, process admission, and result egress.
 
+These low-level methods do not implicitly boot OTP services. The hidden CLI
+entry bridge first runs the canonical kernel I/O bootstrap on the same private
+scheduler, then uses fallible boot-driver admission to install the registered
+`user` group leader before publishing its entry. Bootstrap failures remain
+facade errors; no separate I/O or process registry is introduced.
+
 ## BIF composition
 
 `build_bif_table` begins with lexical inventory registrations. Explicit link

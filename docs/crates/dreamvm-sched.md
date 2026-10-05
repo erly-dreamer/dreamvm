@@ -1952,7 +1952,11 @@ and installs the complete batch through the child's purpose-named fresh-root
 scope. Task construction and pid publication occur only after that import
 commits.
 
-The embedded boot driver follows that same direct-admission transaction. The
+The embedded boot driver follows that same direct-admission transaction.
+Its fallible admission seam also serves the CLI's bounded function entry after
+canonical kernel I/O bootstrap. It snapshots the registered group leader and
+prepares the private candidate before publication; refusal returns the existing
+`DirectSpawnError` without publishing an entry. The
 scheduler first ensures the VM-local `erl_prim_loader` persistent config through
 one cfg-specific construction authority. Its table update is atomic and
 idempotent, so an eager host or CLI seed followed by `BootExecutor` does not

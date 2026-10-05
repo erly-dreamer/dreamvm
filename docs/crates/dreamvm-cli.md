@@ -90,7 +90,13 @@ expression bytes.
 `run` parses its integer, atom, proper-list, and tuple arguments into portable
 ETF semantic values using an explicit parser work stack. The existing selected
 scheduled entry validates and builds those sources under the destination VM's
-identity domain before process publication. The CLI owns no temporary VM term
+identity domain before process publication. Before admitting the entry, `run`
+uses the canonical `BootExecutor` to call `dreamvm_user_io:ensure_kernel_io/0`
+on that same private scheduler. Boot-driver admission installs the registered
+`user` group leader on the private entry candidate, so children inherit the
+normal I/O authority without a postpublication process mutation. Bootstrap
+and admission failures propagate through the existing typed facade result.
+The CLI owns no temporary VM term
 or atom-index space, and result formatting consumes the returned canonical
 `OwnedTerm` through the existing ETF conversion boundary. With an embedded
 OTP archive, formatting executes the actual `io_lib:format/2` through the

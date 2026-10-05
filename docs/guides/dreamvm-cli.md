@@ -37,6 +37,8 @@ dreamvm run factorial.beam factorial:fact/1 20
 ```
 
 It loads a `.beam` file directly or resolves a module already on the code path.
+Before calling the function, it starts the non-interactive BEAM I/O servers.
+The function and its children can use ordinary calls such as `io:format/2`.
 
 ## `dreamvm new`
 

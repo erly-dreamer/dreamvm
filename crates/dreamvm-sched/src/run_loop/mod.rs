@@ -2689,6 +2689,24 @@ impl Scheduler {
         module: Arc<ActivatedExecutionModule>,
         entry: EntryPoint,
     ) -> DreamPid {
+        self.try_spawn_activated_boot_driver(module, entry)
+            .unwrap_or_else(|error| panic!("direct BEAM spawn failed: {error}"))
+    }
+
+    /// Admit one startup entry with its registered boot group leader.
+    ///
+    /// The group leader and initial-call metadata are installed while the
+    /// candidate is private, through the same preparation used by boot scripts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DirectSpawnError`] before publication if entry admission fails.
+    #[doc(hidden)]
+    pub fn try_spawn_activated_boot_driver(
+        &mut self,
+        module: Arc<ActivatedExecutionModule>,
+        entry: EntryPoint,
+    ) -> Result<DreamPid, DirectSpawnError> {
         let preparation =
             BootDriverPreparation::snapshot(&self.env.atom_table, &self.kernel.services);
         let scheduler_count = self.scheduler_count() as usize;
@@ -2699,19 +2717,16 @@ impl Scheduler {
             module,
             entry,
             SpawnOpts::default(),
-        )
-        .unwrap_or_else(|error| panic!("direct BEAM spawn failed: {error}"));
+        )?;
         reserved.prepare_boot_driver(preparation);
         #[cfg(all(test, feature = "fault-inject"))]
         if direct_admission_failpoint(
             DirectAdmissionFailpoint::BeforePublication,
             Some(reserved.process.pid()),
         ) {
-            panic!("direct BEAM spawn failed: system limit");
+            return Err(DirectSpawnError::SystemLimit);
         }
-        reserved
-            .publish(&mut self.kernel)
-            .expect("boot driver admission stays capacity-complete")
+        reserved.publish(&mut self.kernel)
     }
 
     /// Prepare and publish one ordinary direct BEAM child.

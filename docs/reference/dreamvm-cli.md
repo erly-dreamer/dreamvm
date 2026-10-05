@@ -66,6 +66,9 @@ generated source tree follows that ecosystem's normal conventions.
 
 `dreamvm run` loads a `.beam` file or resolves a module on the code path, calls
 one exported function, and prints its return value using Erlang term syntax.
+It starts the non-interactive kernel I/O servers and assigns the registered
+`user` process as the entry's group leader before publication. Ordinary I/O
+requests and spawned children use those same servers.
 
 ```console
 $ dreamvm run factorial.beam factorial:fact/1 20
