@@ -1270,14 +1270,14 @@ impl ResidentEtsPreparedSetOptions {
     }
 
     /// Retire unused gift and exact table owners separately after the lease.
-    ///
-    /// # Errors
-    /// Returns the first contained panic after both owners retire.
-    pub fn retire(self) -> std::thread::Result<()> {
+    /// Both results return to the caller's existing first-incident cleanup
+    /// carrier, which must contain retirement of any later panic payload.
+    pub fn retire(self) -> [std::thread::Result<()>; 2] {
         let Self { table, options, .. } = self;
-        let first = options.retire();
-        let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(table)));
-        first.and(second)
+        [
+            options.retire(),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(table))),
+        ]
     }
 }
 
@@ -2590,7 +2590,6 @@ impl ResidentEtsRegistry {
 
     /// Retain validated options until the scheduler installs their `true` result.
     #[doc(hidden)]
-    #[must_use]
     pub fn prepare_setopts(
         &self,
         table: Arc<ResidentEtsTable>,

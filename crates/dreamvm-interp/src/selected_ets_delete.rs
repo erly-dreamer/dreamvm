@@ -970,6 +970,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         allocation_retry: true,
                     })?;
             }
+            let slot = SelectedCallTraceEvaluationOwner::reserve(ets.resume_ip)?;
             let source = ets
                 .match_candidate
                 .as_ref()
@@ -993,60 +994,63 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .get()
                 .checked_add(1)
                 .and_then(core::num::NonZeroU64::new);
-            self.process.selected_call_trace = Some(SelectedCallTraceEvaluationHolder {
-                purpose: SelectedCallTracePurpose::EtsPredicate {
-                    ets_generation: ets.generation,
-                    owner: ets.owner.shared_dispatch_borrow(),
-                },
-                generation,
-                resume_ip: ets.resume_ip,
-                provider_generation: 0,
-                tracee: self.process.pid.clone(),
-                module: Atom::known("ets"),
-                function: Atom::known(match ets.operation {
-                    ResidentEtsOperation::Select => "select",
-                    ResidentEtsOperation::SelectReverse => "select_reverse",
-                    ResidentEtsOperation::SelectReplace => "select_replace",
-                    ResidentEtsOperation::RunMatchSpec => "match_spec_run_r",
-                    _ => "internal_select_delete",
-                }),
-                arity: if ets.operation == ResidentEtsOperation::RunMatchSpec {
-                    3
-                } else {
-                    2
-                },
-                routes: Vec::new(),
-                supports_exception_trace: false,
-                include_global: false,
-                tail_call: ets.tail_call,
-                caller_mfa: None,
-                process_dump: Vec::new(),
-                caller_line: None,
-                stack_frames: Vec::new(),
-                next_route: 0,
-                workspace: Some(
-                    if matches!(
-                        ets.operation,
-                        ResidentEtsOperation::Select
-                            | ResidentEtsOperation::SelectReverse
-                            | ResidentEtsOperation::SelectReplace
-                            | ResidentEtsOperation::RunMatchSpec
-                    ) {
-                        SelectedTraceMatchEvaluationWorkspace::new_ets_select(program)
-                    } else {
-                        SelectedTraceMatchEvaluationWorkspace::new(program)
+            self.process.selected_call_trace = Some(SelectedCallTraceEvaluationOwner::publish(
+                slot,
+                SelectedCallTraceEvaluationHolder {
+                    purpose: SelectedCallTracePurpose::EtsPredicate {
+                        ets_generation: ets.generation,
+                        owner: ets.owner.shared_dispatch_borrow(),
                     },
-                ),
-                pending_emission: None,
-                meta_callback: None,
-                meta_probe_accepted: false,
-                armed_return_trace: None,
-                arguments_source: Some(SelectedCallTraceSource::Ready(source)),
-                exact_inputs: None,
-                source_cache: Default::default(),
-                expression_result: None,
-                primitive: None,
-            });
+                    generation,
+                    resume_ip: ets.resume_ip,
+                    provider_generation: 0,
+                    tracee: self.process.pid.clone(),
+                    module: Atom::known("ets"),
+                    function: Atom::known(match ets.operation {
+                        ResidentEtsOperation::Select => "select",
+                        ResidentEtsOperation::SelectReverse => "select_reverse",
+                        ResidentEtsOperation::SelectReplace => "select_replace",
+                        ResidentEtsOperation::RunMatchSpec => "match_spec_run_r",
+                        _ => "internal_select_delete",
+                    }),
+                    arity: if ets.operation == ResidentEtsOperation::RunMatchSpec {
+                        3
+                    } else {
+                        2
+                    },
+                    routes: Vec::new(),
+                    supports_exception_trace: false,
+                    include_global: false,
+                    tail_call: ets.tail_call,
+                    caller_mfa: None,
+                    process_dump: Vec::new(),
+                    caller_line: None,
+                    stack_frames: Vec::new(),
+                    next_route: 0,
+                    workspace: Some(
+                        if matches!(
+                            ets.operation,
+                            ResidentEtsOperation::Select
+                                | ResidentEtsOperation::SelectReverse
+                                | ResidentEtsOperation::SelectReplace
+                                | ResidentEtsOperation::RunMatchSpec
+                        ) {
+                            SelectedTraceMatchEvaluationWorkspace::new_ets_select(program)
+                        } else {
+                            SelectedTraceMatchEvaluationWorkspace::new(program)
+                        },
+                    ),
+                    pending_emission: None,
+                    meta_callback: None,
+                    meta_probe_accepted: false,
+                    armed_return_trace: None,
+                    arguments_source: Some(SelectedCallTraceSource::Ready(source)),
+                    exact_inputs: None,
+                    source_cache: Default::default(),
+                    expression_result: None,
+                    primitive: None,
+                },
+            ));
         }
         let (matched, return_trace, exception_trace) =
             self.advance_selected_match_program(false)?;

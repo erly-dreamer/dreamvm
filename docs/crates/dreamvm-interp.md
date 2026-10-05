@@ -2102,8 +2102,16 @@ consumption, return-mark withdrawal, status probes and match-program effects.
 Retries retain the same transaction and its existing execution root roles.
 Clear and terminal cancellation withdraw accepted callback and route source
 owners through the existing postlease retirement receipt before releasing the
-slot. Refused slot admission likewise retires the exact route snapshot after
-the lease; an ordinary untraced interpreter carries only the empty thin owner.
+slot. The same receipt also retains evaluator scratch, exact source requests,
+source caches, detached arguments, expression results and primitive source
+owners. Cancellation discards direct word-only source stages and clears the
+primitive argument inventory while the original resident scope remains active.
+For a suspended detach session, its authoritative root visitor replaces every
+root and nested hybrid coordinate with canonical nil before transfer. The
+private cancellation wrapper has no resume or projection API; its drop only
+retires owned backing data after the lease, and nil carries no heap authority.
+Refused slot admission likewise retires the exact route snapshot after the
+lease; an ordinary untraced interpreter carries only the empty thin owner.
 
 The existing normal or tail return boundary retains the public call trace,
 while `kernel_refc` owns enable references and caller-death cleanup.
@@ -2230,3 +2238,11 @@ commit. The word-free rename stage retains the table receipt through retries
 and moves into the existing postlease ETS cleanup seat on success, refusal,
 or cancellation. Anonymous references keep their identity; named return values
 and table metadata use the newly committed atom.
+
+Selected `ets:setopts/2` resolves write access before parsing options, then
+checks owner access after the complete list. Each list cell and fixed tuple
+projection uses the existing inventoried cursor and candidate roots. Arbitrary
+heir gifts detach through the bounded source session. The information-result
+build prepares `true` before the exact metadata commit; displaced and refused
+gifts retire through the same postlease ETS cleanup seat. The existing table
+creation heir projection also advances one list cell per service turn.

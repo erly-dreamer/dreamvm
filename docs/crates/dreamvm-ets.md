@@ -47,6 +47,12 @@ changing `info(name)`. A collision leaves the old name and indexes unchanged.
 The retained receipt retires after the resident lease, including cancellation
 or table removal during result preparation.
 
+`setopts/2` validates a tuple or complete proper option list before changing
+protection or heir metadata. Duplicate option classes are rejected atomically.
+The commit revalidates the exact table and current owner, and observes heir
+liveness through the scheduler's canonical process view. Old gifts and an
+unused gift for a dead heir remain in the existing postlease retirement cohort.
+
 `match_spec_compile/1` detaches its qualified source through the complete-root
 ETS transaction and uses the table-dialect compiler without resolving a table.
 The completed program is retained in the canonical magic-reference payload;

@@ -28854,7 +28854,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         match if cons {
                             task.interp.finish_ets_compiled_run_cons(&request, result)
                         } else {
-                            task.interp.finish_ets_info(&request, result)
+                            let heir_alive = match task.interp.ets_setopts_heir_target(&request) {
+                                Ok(heir) => {
+                                    heir.is_none_or(|pid| self.context.is_alive_observed(pid))
+                                }
+                                Err(failure) => return abort(task, request, failure),
+                            };
+                            task.interp.finish_ets_info(&request, result, heir_alive)
                         } {
                             Ok(()) => RunningResidentMaterialization::Installed,
                             Err(failure) => abort(task, request, failure),
@@ -29084,24 +29090,81 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Err(failure) => abort(task, request, failure),
             },
             Action::ProjectHeirData => {
-                let (mut cursor, option_ordinal) =
-                    match task.interp.ets_heir_data_projection(&request) {
-                        Ok(projection) => projection,
-                        Err(failure) => return abort(task, request, failure),
-                    };
-                let mut option = heap_scope.nil();
-                for _ in 0..=option_ordinal {
-                    match heap_scope.project_list_cell_into(&mut cursor, &mut option) {
-                        Ok(dreamvm_term::RegionSetResidentListCell::Cons) => {}
-                        Ok(dreamvm_term::RegionSetResidentListCell::Nil)
-                        | Ok(dreamvm_term::RegionSetResidentListCell::Improper) => {
-                            return abort(task, request, Failure::Projection);
-                        }
-                        Err(_) => return abort(task, request, Failure::Projection),
+                use dreamvm_interp::ResidentEtsHeirDataProjection as Projection;
+                let projection = match task.interp.ets_heir_data_projection(&request) {
+                    Ok(projection) => projection,
+                    Err(failure) => return abort(task, request, failure),
+                };
+                task.interp.charge_reductions(1);
+                let tuple = match projection {
+                    Projection::OptionsTuple(option) => {
+                        return match task.interp.finish_ets_setopts_option_projection(
+                            &request,
+                            Some(option),
+                            heap_scope.nil(),
+                        ) {
+                            Ok(()) => RunningResidentMaterialization::Installed,
+                            Err(failure) => abort(task, request, failure),
+                        };
                     }
-                }
+                    Projection::OptionsList(mut cursor) => {
+                        let mut option = heap_scope.nil();
+                        return match heap_scope.project_list_cell_into(&mut cursor, &mut option) {
+                            Ok(dreamvm_term::RegionSetResidentListCell::Cons) => {
+                                match task.interp.finish_ets_setopts_option_projection(
+                                    &request,
+                                    Some(option),
+                                    cursor,
+                                ) {
+                                    Ok(()) => RunningResidentMaterialization::Installed,
+                                    Err(failure) => abort(task, request, failure),
+                                }
+                            }
+                            Ok(dreamvm_term::RegionSetResidentListCell::Nil) => {
+                                match task.interp.finish_ets_setopts_option_projection(
+                                    &request,
+                                    None,
+                                    heap_scope.nil(),
+                                ) {
+                                    Ok(()) => RunningResidentMaterialization::Installed,
+                                    Err(failure) => abort(task, request, failure),
+                                }
+                            }
+                            Ok(dreamvm_term::RegionSetResidentListCell::Improper) => {
+                                match task.interp.reject_ets_setopts_options(&request) {
+                                    Ok(()) => RunningResidentMaterialization::Installed,
+                                    Err(failure) => abort(task, request, failure),
+                                }
+                            }
+                            Err(_) => abort(task, request, Failure::Projection),
+                        };
+                    }
+                    Projection::GiftTuple(tuple) => tuple,
+                    Projection::NewList {
+                        mut cursor,
+                        remaining,
+                    } => {
+                        let mut option = heap_scope.nil();
+                        match heap_scope.project_list_cell_into(&mut cursor, &mut option) {
+                            Ok(dreamvm_term::RegionSetResidentListCell::Cons) => {}
+                            Ok(dreamvm_term::RegionSetResidentListCell::Nil)
+                            | Ok(dreamvm_term::RegionSetResidentListCell::Improper)
+                            | Err(_) => return abort(task, request, Failure::Projection),
+                        }
+                        if remaining != 0 {
+                            return match task
+                                .interp
+                                .advance_ets_heir_data_projection(&request, cursor)
+                            {
+                                Ok(()) => RunningResidentMaterialization::Installed,
+                                Err(failure) => abort(task, request, failure),
+                            };
+                        }
+                        option
+                    }
+                };
                 let mut data = heap_scope.nil();
-                match heap_scope.project_tuple_element_into(option, 2, &mut data) {
+                match heap_scope.project_tuple_element_into(tuple, 2, &mut data) {
                     Ok(true) => {}
                     Ok(false) | Err(_) => return abort(task, request, Failure::Projection),
                 }

@@ -473,6 +473,32 @@ table_info() ->
     p("setopts_heir_none", fun() ->
         T = ets:new(t, [public]), ets:setopts(T, {heir, none})
     end),
+    p("setopts_options_atomicity_and_gift", fun() ->
+        Parent = self(),
+        Gift = {gift, [1, 2], #{key => value}},
+        Owner = spawn(fun() ->
+            T = ets:new(setopts_owned, [public]),
+            true = ets:insert(T, {x, payload}),
+            true = ets:setopts(T, [{protection, private}, {heir, Parent, Gift}]),
+            Bad = try ets:setopts(T, [{protection, public}, {protection, private}])
+                  catch error:badarg -> badarg end,
+            Parent ! {options_ready, T, Bad, ets:info(T, protection)},
+            receive release -> ok end
+        end),
+        receive
+            {options_ready, T, Bad, Unchanged} ->
+                Owner ! release,
+                receive
+                    {'ETS-TRANSFER', T, Owner, Received} ->
+                        true = ets:setopts(T, {protection, public}),
+                        true = ets:setopts(T, {heir, none}),
+                        {Bad, Unchanged, ets:info(T, protection),
+                         Received =:= Gift, ets:lookup(T, x), ets:info(T, heir)}
+                after 3000 -> error(transfer_timeout)
+                end
+        after 3000 -> error(options_timeout)
+        end
+    end),
     %% safe_fixtable is a no-op for traversal (DREAM snapshots), but the logical
     %% fixation state must still be visible through info/2. Reduce the
     %% non-portable pieces (the now/monotonic time + the local pid) to a shape.

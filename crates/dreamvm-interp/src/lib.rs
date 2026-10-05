@@ -3809,6 +3809,8 @@ pub enum ResidentEtsOperation {
     Info,
     /// Change a table's current name without changing its anonymous identity.
     Rename,
+    /// Change protection or heir metadata for the current table owner.
+    SetOptions,
     DeleteTable,
     /// Atomically remove every object while retaining the table identity.
     ClearObjects,
@@ -3958,13 +3960,10 @@ impl ResidentEtsClearRetirementOwner {
                         .and_then(|source| source.prepared_plan.take()),
                 )
             })),
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop(
-                    counter_source
-                        .as_mut()
-                        .and_then(|source| source.stage.take()),
-                )
-            })),
+            counter_source
+                .as_mut()
+                .and_then(|source| source.stage.take())
+                .map_or(Ok(()), retire_resident_ets_source_stage),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(
                     counter_source
@@ -4060,6 +4059,51 @@ impl core::fmt::Debug for ResidentEtsRequest {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResidentEtsSetOptionsPhase {
+    ProjectOption,
+    ParseOption,
+    ProjectGift,
+    DetachGift,
+    Prepare,
+}
+
+struct ResidentEtsSetOptionsSource {
+    table: Arc<ResidentEtsTable>,
+    locator: Option<Atom>,
+    options: dreamvm_ets::ResidentEtsSetOptions,
+    tuple: bool,
+}
+
+impl ResidentEtsSetOptionsSource {
+    fn retire(self) -> [std::thread::Result<()>; 2] {
+        let Self { table, options, .. } = self;
+        [
+            options.retire(),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(table))),
+        ]
+    }
+}
+
+fn retire_resident_ets_source_stage(stage: ResidentEtsStage) -> std::thread::Result<()> {
+    let results = match stage {
+        ResidentEtsStage::SetOptions { source, .. } => source.retire(),
+        ResidentEtsStage::SetOptionsBuild { receipt, .. } => receipt.retire(),
+        other => return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(other))),
+    };
+    let mut incident = None;
+    for result in results {
+        if let Err(next) = result {
+            if incident.is_none() {
+                incident = Some(next);
+            } else {
+                contain_inline_owned_drop(next);
+            }
+        }
+    }
+    incident.map_or(Ok(()), Err)
+}
+
 enum ResidentEtsStage {
     DeleteObjectValidate {
         table: Arc<ResidentEtsTable>,
@@ -4088,6 +4132,14 @@ enum ResidentEtsStage {
     },
     RenameBuild {
         receipt: dreamvm_ets::ResidentEtsPreparedRename,
+        value: ResidentEtsInfoValue,
+    },
+    SetOptions {
+        source: ResidentEtsSetOptionsSource,
+        phase: ResidentEtsSetOptionsPhase,
+    },
+    SetOptionsBuild {
+        receipt: dreamvm_ets::ResidentEtsPreparedSetOptions,
         value: ResidentEtsInfoValue,
     },
     InfoBinaryStart {
@@ -4392,6 +4444,24 @@ enum ResidentEtsDeleteRoute {
     OrderedPrepared {
         table: Arc<ResidentEtsTable>,
         mutation: dreamvm_ets::ResidentEtsOrderedTableMutation,
+    },
+}
+
+/// One bounded projection from the admitted ETS argument/root seats.
+#[doc(hidden)]
+pub enum ResidentEtsHeirDataProjection {
+    /// Consume one current options-list cell.
+    OptionsList(ProcessWord),
+    /// Validate a single tuple option without constructing a list wrapper.
+    OptionsTuple(ProcessWord),
+    /// Project field two of the retained three-tuple option.
+    GiftTuple(ProcessWord),
+    /// Advance one cell toward an admitted `new/2` heir option.
+    NewList {
+        /// The admitted current list tail.
+        cursor: ProcessWord,
+        /// Cells still preceding the exact heir option.
+        remaining: usize,
     },
 }
 
@@ -5965,10 +6035,11 @@ struct SelectedCallTraceEvaluationOwner(Vec<SelectedCallTraceEvaluationHolder>);
 impl SelectedCallTraceEvaluationOwner {
     fn reserve(resume_ip: usize) -> Result<Vec<SelectedCallTraceEvaluationHolder>, InterpError> {
         let mut slot = Vec::new();
-        slot.try_reserve_exact(1).map_err(|_| InterpError::SelectedTraceSemanticService {
-            resume_ip,
-            allocation_retry: true,
-        })?;
+        slot.try_reserve_exact(1)
+            .map_err(|_| InterpError::SelectedTraceSemanticService {
+                resume_ip,
+                allocation_retry: true,
+            })?;
         Ok(slot)
     }
 
@@ -5993,6 +6064,86 @@ impl core::ops::Deref for SelectedCallTraceEvaluationOwner {
 impl core::ops::DerefMut for SelectedCallTraceEvaluationOwner {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0[0]
+    }
+}
+
+/// Cancellation-only admitted slot. Every resident coordinate is erased before
+/// transfer; it cannot resume or expose execution roots after the lease ends.
+#[doc(hidden)]
+pub struct SelectedCallTraceRetirement(SelectedCallTraceEvaluationOwner);
+
+impl SelectedCallTraceRetirement {
+    fn prepare(mut owner: SelectedCallTraceEvaluationOwner, nil: ProcessWord) -> Self {
+        fn erase(source: &mut Option<SelectedCallTraceSource>, nil: ProcessWord) {
+            match source {
+                Some(
+                    SelectedCallTraceSource::Building(_)
+                    | SelectedCallTraceSource::AwaitingDetach(_),
+                ) => *source = None,
+                Some(SelectedCallTraceSource::Detaching(session)) => {
+                    session.visit_roots_mut(|word| *word = nil)
+                }
+                Some(SelectedCallTraceSource::Ready(_)) | None => {}
+            }
+        }
+        erase(&mut owner.arguments_source, nil);
+        if let Some(primitive) = &mut owner.primitive {
+            primitive.arguments.clear();
+            erase(&mut primitive.result, nil);
+        }
+        Self(owner)
+    }
+
+    fn retire(mut self) -> std::thread::Result<()> {
+        let mut holder = self
+            .0
+            .0
+            .pop()
+            .expect("one admitted call trace retires once");
+        let mut first = None;
+        fn settle(
+            first: &mut Option<Box<dyn std::any::Any + Send>>,
+            result: std::thread::Result<()>,
+        ) {
+            if let Err(incident) = result {
+                if first.is_none() {
+                    *first = Some(incident);
+                } else {
+                    contain_inline_owned_drop(incident);
+                }
+            }
+        }
+        macro_rules! retire {
+            ($value:expr) => {
+                settle(
+                    &mut first,
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop($value))),
+                );
+            };
+        }
+        for route in std::mem::take(&mut holder.routes) {
+            retire!(route);
+        }
+        if let Some(owner) = holder.meta_callback.take() {
+            settle(&mut first, owner.retire());
+        }
+        retire!(holder.workspace.take());
+        retire!(holder.exact_inputs.take());
+        retire!(std::mem::take(&mut holder.source_cache));
+        retire!(holder.arguments_source.take());
+        retire!(holder.expression_result.take());
+        retire!(holder.pending_emission.take());
+        retire!(holder.armed_return_trace.take());
+        if let Some(mut primitive) = holder.primitive.take() {
+            for source in std::mem::take(&mut primitive.sources) {
+                retire!(source);
+            }
+            retire!(primitive.once_plan.take());
+            retire!(primitive.result.take());
+            retire!(primitive);
+        }
+        retire!(holder);
+        first.map_or(Ok(()), Err)
     }
 }
 
@@ -6246,6 +6397,7 @@ pub enum ResidentCodeMutationRetirement {
     TraceCleanup(ResidentTraceRetirement),
     MetaCallback(Box<dyn dreamvm_bif_traits::SelectedMetaTraceCallbackOwner>),
     CallTraceRoutes(Vec<dreamvm_trace::registry::SelectedCallTraceRoute>),
+    CallTraceHolder(SelectedCallTraceRetirement),
     MetaPattern(dreamvm_trace::registry::MetaPattern),
     MetaTracer(dreamvm_trace::registry::MetaTracer),
     OwnedBuildRecipe(Vec<OwnedTerm>, PreparedTermBuildPlan),
@@ -6268,6 +6420,7 @@ pub struct ResidentTraceRetirement {
     notification: Option<ResidentInitNotificationRetirement>,
     meta_callback: Option<Box<dyn dreamvm_bif_traits::SelectedMetaTraceCallbackOwner>>,
     call_routes: Option<Vec<dreamvm_trace::registry::SelectedCallTraceRoute>>,
+    call_holder: Option<SelectedCallTraceRetirement>,
     meta_pattern: Option<dreamvm_trace::registry::MetaPattern>,
     meta_tracer: Option<dreamvm_trace::registry::MetaTracer>,
     owned_trace_pattern: Option<OwnedTracePatternStateRetirement>,
@@ -6288,6 +6441,7 @@ impl ResidentTraceRetirement {
             notification: None,
             meta_callback: None,
             call_routes: None,
+            call_holder: None,
             meta_pattern: None,
             meta_tracer: None,
             owned_trace_pattern: None,
@@ -6313,6 +6467,13 @@ impl ResidentTraceRetirement {
                     "one call route retains one meta callback owner"
                 );
                 self.meta_callback = Some(owner);
+            }
+            ResidentCodeMutationRetirement::CallTraceHolder(holder) => {
+                assert!(
+                    self.call_holder.is_none(),
+                    "one call transaction retires before another producer"
+                );
+                self.call_holder = Some(holder);
             }
             ResidentCodeMutationRetirement::CallTraceRoutes(routes) => {
                 assert!(
@@ -6404,6 +6565,9 @@ impl ResidentTraceRetirement {
                 if let Some(pattern) = other.meta_pattern {
                     self.absorb(ResidentCodeMutationRetirement::MetaPattern(pattern));
                 }
+                if let Some(holder) = other.call_holder {
+                    self.absorb(ResidentCodeMutationRetirement::CallTraceHolder(holder));
+                }
                 if let Some(routes) = other.call_routes {
                     self.absorb(ResidentCodeMutationRetirement::CallTraceRoutes(routes));
                 }
@@ -6457,6 +6621,9 @@ impl ResidentTraceRetirement {
                 })
             }))
             .chain(std::iter::once_with(|| {
+                self.call_holder.map_or(Ok(()), |holder| holder.retire())
+            }))
+            .chain(std::iter::once_with(|| {
                 self.call_routes.map_or(Ok(()), |routes| {
                     ResidentCodeMutationRetirement::CallTraceRoutes(routes).retire()
                 })
@@ -6503,6 +6670,7 @@ impl ResidentCodeMutationRetirement {
             Self::TraceAdmission(admission) => admission.retire(),
             Self::TraceCleanup(retirement) => retirement.retire(),
             Self::MetaCallback(owner) => owner.retire(),
+            Self::CallTraceHolder(holder) => holder.retire(),
             Self::OwnedTracePatternState(state) => {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(state)))
             }
@@ -16295,6 +16463,78 @@ fn with_selected_resident_term<R>(
     result.expect("an admitted selected resident read invokes its callback")
 }
 
+enum ParsedResidentEtsSetOption {
+    Protection(dreamvm_ets::AccessMode),
+    Heir { pid: Option<Pid>, gift: bool },
+}
+
+fn parse_resident_ets_set_option(
+    context: &dreamvm_process::ProcessTermContext<'_>,
+    registry: &ResidentEtsRegistry,
+    word: ExecutionWord,
+) -> Result<Option<ParsedResidentEtsSetOption>, ()> {
+    with_selected_resident_term(context, word, |option| {
+        let arity = match option.tuple_arity().map_err(|_| ())? {
+            Some(arity @ (2 | 3)) => arity,
+            _ => return Ok(None),
+        };
+        let key = match option
+            .with_tuple_element(0, |field| field.as_atom())
+            .map_err(|_| ())?
+        {
+            Some(Ok(Some(key))) => key,
+            Some(Err(_)) => return Err(()),
+            _ => return Ok(None),
+        };
+        match key.as_str() {
+            "protection" if arity == 2 => {
+                let access = match option
+                    .with_tuple_element(1, |field| field.as_atom())
+                    .map_err(|_| ())?
+                {
+                    Some(Ok(Some(atom))) => match atom.as_str() {
+                        "private" => dreamvm_ets::AccessMode::Private,
+                        "protected" => dreamvm_ets::AccessMode::Protected,
+                        "public" => dreamvm_ets::AccessMode::Public,
+                        _ => return Ok(None),
+                    },
+                    Some(Err(_)) => return Err(()),
+                    _ => return Ok(None),
+                };
+                Ok(Some(ParsedResidentEtsSetOption::Protection(access)))
+            }
+            "heir" => {
+                let heir = option
+                    .with_tuple_element(1, |field| -> Result<Option<Option<Pid>>, ()> {
+                        if arity == 2
+                            && field
+                                .as_atom()
+                                .map_err(|_| ())?
+                                .is_some_and(|atom| atom.as_str() == "none")
+                        {
+                            return Ok(Some(None));
+                        }
+                        Ok(field
+                            .with_pid(Clone::clone)
+                            .map_err(|_| ())?
+                            .filter(|pid| pid.local_parts(registry.identity_domain()).is_some())
+                            .map(Some))
+                    })
+                    .map_err(|_| ())?;
+                match heir {
+                    Some(Ok(Some(pid))) => Ok(Some(ParsedResidentEtsSetOption::Heir {
+                        pid,
+                        gift: arity == 3,
+                    })),
+                    Some(Err(_)) => Err(()),
+                    _ => Ok(None),
+                }
+            }
+            _ => Ok(None),
+        }
+    })
+}
+
 struct ParsedResidentEtsCreateOptions {
     options: ResidentEtsCreateOptions,
     heir_data_option: Option<usize>,
@@ -19707,15 +19947,23 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let Some(holder) = self.resident_ets.as_mut() else {
             return;
         };
-        if holder.operation == ResidentEtsOperation::Rename {
-            if !matches!(holder.stage, ResidentEtsStage::RenameBuild { .. }) {
+        if matches!(
+            holder.operation,
+            ResidentEtsOperation::Rename | ResidentEtsOperation::SetOptions
+        ) {
+            if !matches!(
+                holder.stage,
+                ResidentEtsStage::RenameBuild { .. }
+                    | ResidentEtsStage::SetOptions { .. }
+                    | ResidentEtsStage::SetOptionsBuild { .. }
+            ) {
                 return;
             }
             let source = ResidentEtsCounterSourceRetirement {
                 match_compile: None,
                 match_program: None,
                 match_candidate: None,
-                match_retirement: None,
+                match_retirement: holder.match_retirement.take(),
                 element_plan: None,
                 stage: Some(core::mem::replace(
                     &mut holder.stage,
@@ -20155,12 +20403,114 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ));
         }
         let value = match &holder.stage {
-            ResidentEtsStage::InfoBuild { value } | ResidentEtsStage::RenameBuild { value, .. } => {
-                value
-            }
+            ResidentEtsStage::InfoBuild { value }
+            | ResidentEtsStage::RenameBuild { value, .. }
+            | ResidentEtsStage::SetOptionsBuild { value, .. } => value,
             _ => return Err(ResidentEtsFailure::StaleRequest),
         };
         Self::ets_info_plan(value)
+    }
+
+    /// Borrow the exact prepared options heir for immediate scheduler lookup.
+    ///
+    /// # Errors
+    /// Returns an exact request refusal before exposing any retained identity.
+    #[doc(hidden)]
+    pub fn ets_setopts_heir_target(
+        &self,
+        request: &ResidentEtsRequest,
+    ) -> Result<Option<&Pid>, ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        let holder = self.resident_ets.as_ref().expect("validated holder");
+        Ok(match &holder.stage {
+            ResidentEtsStage::SetOptionsBuild { receipt, .. } => receipt.heir(),
+            _ => None,
+        })
+    }
+
+    fn finish_ets_setopts_option(
+        &mut self,
+        parsed: Option<ParsedResidentEtsSetOption>,
+    ) -> Result<(), ResidentEtsFailure> {
+        let holder = self
+            .resident_ets
+            .as_mut()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        let ResidentEtsStage::SetOptions { source, phase } = &mut holder.stage else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        if *phase != ResidentEtsSetOptionsPhase::ParseOption {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        let gift = match parsed {
+            Some(ParsedResidentEtsSetOption::Protection(access))
+                if source.options.protection.is_none() =>
+            {
+                source.options.protection = Some(access);
+                false
+            }
+            Some(ParsedResidentEtsSetOption::Heir { pid, gift })
+                if source.options.heir.is_none() =>
+            {
+                source.options.heir = Some(pid.map(|pid| (pid, None)));
+                gift
+            }
+            _ => {
+                self.withdraw_ets_clear_receipt();
+                self.resident_ets.as_mut().expect("admitted holder").stage =
+                    ResidentEtsStage::Badarg;
+                return Ok(());
+            }
+        };
+        *phase = if gift {
+            ResidentEtsSetOptionsPhase::ProjectGift
+        } else if source.tuple {
+            ResidentEtsSetOptionsPhase::Prepare
+        } else {
+            ResidentEtsSetOptionsPhase::ProjectOption
+        };
+        if !gift {
+            holder.candidate_root = None;
+        }
+        self.fcalls = self.fcalls.saturating_sub(1);
+        Ok(())
+    }
+
+    fn prepare_ets_setopts_result(&mut self) -> Result<(), ResidentEtsFailure> {
+        let holder = self
+            .resident_ets
+            .as_mut()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        let ResidentEtsStage::SetOptions {
+            source,
+            phase: ResidentEtsSetOptionsPhase::Prepare,
+        } = &holder.stage
+        else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        // OTP parses every option before enforcing its owner-only check.
+        if source.table.owner() != self.pid {
+            self.withdraw_ets_clear_receipt();
+            self.resident_ets.as_mut().expect("admitted holder").stage = ResidentEtsStage::Badarg;
+            return Ok(());
+        }
+        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let ResidentEtsStage::SetOptions { source, .. } = old else {
+            unreachable!("qualified options source")
+        };
+        let receipt = holder.registry.prepare_setopts(
+            source.table,
+            source.locator,
+            self.pid.clone(),
+            source.options,
+        );
+        holder.key_root = None;
+        holder.candidate_root = None;
+        holder.stage = ResidentEtsStage::SetOptionsBuild {
+            receipt,
+            value: ResidentEtsInfoValue::Atom(Atom::known("true")),
+        };
+        Ok(())
     }
 
     /// Publish a completely built frozen ETS information or mutation count.
@@ -20173,8 +20523,41 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         request: &ResidentEtsRequest,
         result: ProcessWord,
+        heir_alive: bool,
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
+        if self
+            .resident_ets
+            .as_ref()
+            .is_some_and(|holder| matches!(holder.stage, ResidentEtsStage::SetOptionsBuild { .. }))
+        {
+            let holder = self.resident_ets.as_mut().expect("validated holder");
+            let ResidentEtsStage::SetOptionsBuild { receipt, .. } = &mut holder.stage else {
+                unreachable!("qualified options build")
+            };
+            let outcome = holder.registry.commit_setopts(receipt, heir_alive);
+            match outcome {
+                Ok(displaced) => {
+                    assert!(holder.match_retirement.is_none());
+                    holder.match_retirement = displaced;
+                    self.withdraw_ets_clear_receipt();
+                    self.finish_ets_result_validated(result);
+                }
+                Err(
+                    dreamvm_ets::ResidentEtsSetOptionsRejection::Missing
+                    | dreamvm_ets::ResidentEtsSetOptionsRejection::Access,
+                ) => {
+                    self.withdraw_ets_clear_receipt();
+                    self.resident_ets.as_mut().expect("validated holder").stage =
+                        ResidentEtsStage::Badarg;
+                }
+                Err(dreamvm_ets::ResidentEtsSetOptionsRejection::Invariant) => {
+                    return Err(ResidentEtsFailure::Table);
+                }
+            }
+            return Ok(());
+        }
+
         if self
             .resident_ets
             .as_ref()
@@ -20502,23 +20885,120 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
-    /// Return the options list and exact three-tuple ordinal whose transfer
-    /// data must enter the holder's root inventory.
+    /// Select one qualified option cursor or gift tuple for bounded projection.
+    ///
+    /// # Errors
+    /// Returns an exact request or stage rejection without changing its roots.
     #[doc(hidden)]
     pub fn ets_heir_data_projection(
         &self,
         request: &ResidentEtsRequest,
-    ) -> Result<(ProcessWord, usize), ResidentEtsFailure> {
+    ) -> Result<ResidentEtsHeirDataProjection, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_ref().expect("validated holder");
-        let ResidentEtsStage::NewProjectHeirData { option_ordinal, .. } = &holder.stage else {
-            return Err(ResidentEtsFailure::StaleRequest);
-        };
-        Ok((self.x_regs[1], *option_ordinal))
+        match &holder.stage {
+            ResidentEtsStage::NewProjectHeirData { option_ordinal, .. } => {
+                Ok(ResidentEtsHeirDataProjection::NewList {
+                    cursor: holder.heir_data_root.unwrap_or(self.x_regs[1]),
+                    remaining: *option_ordinal,
+                })
+            }
+            ResidentEtsStage::SetOptions {
+                source,
+                phase: ResidentEtsSetOptionsPhase::ProjectOption,
+            } => {
+                let cursor = holder.key_root.ok_or(ResidentEtsFailure::StaleRequest)?;
+                Ok(if source.tuple {
+                    ResidentEtsHeirDataProjection::OptionsTuple(cursor)
+                } else {
+                    ResidentEtsHeirDataProjection::OptionsList(cursor)
+                })
+            }
+            ResidentEtsStage::SetOptions {
+                phase: ResidentEtsSetOptionsPhase::ProjectGift,
+                ..
+            } => Ok(ResidentEtsHeirDataProjection::GiftTuple(
+                holder
+                    .candidate_root
+                    .ok_or(ResidentEtsFailure::StaleRequest)?,
+            )),
+            _ => Err(ResidentEtsFailure::StaleRequest),
+        }
     }
 
-    /// Bind one exact projected heir-data field into the mutable ETS root
-    /// category before any detach can allocate or collect.
+    /// Retain one advanced options cursor without rereading its original prefix.
+    ///
+    /// # Errors
+    /// Returns an exact request or stage refusal before changing roots.
+    #[doc(hidden)]
+    pub fn advance_ets_heir_data_projection(
+        &mut self,
+        request: &ResidentEtsRequest,
+        cursor: ProcessWord,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        let ResidentEtsStage::NewProjectHeirData { option_ordinal, .. } = &mut holder.stage else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        *option_ordinal = option_ordinal
+            .checked_sub(1)
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        holder.heir_data_root = Some(cursor);
+        Ok(())
+    }
+
+    /// Bind a projected option and remaining list tail into existing root seats.
+    ///
+    /// # Errors
+    /// Returns a stale request or stage without consuming its source.
+    #[doc(hidden)]
+    pub fn finish_ets_setopts_option_projection(
+        &mut self,
+        request: &ResidentEtsRequest,
+        option: Option<ProcessWord>,
+        tail: ProcessWord,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        let ResidentEtsStage::SetOptions { phase, .. } = &mut holder.stage else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        if *phase != ResidentEtsSetOptionsPhase::ProjectOption {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        holder.key_root = Some(tail);
+        holder.candidate_root = option;
+        *phase = if option.is_some() {
+            ResidentEtsSetOptionsPhase::ParseOption
+        } else {
+            ResidentEtsSetOptionsPhase::Prepare
+        };
+        Ok(())
+    }
+
+    /// Reject malformed options only after withdrawing their retained owners.
+    ///
+    /// # Errors
+    /// Returns an exact request refusal without changing another operation.
+    #[doc(hidden)]
+    pub fn reject_ets_setopts_options(
+        &mut self,
+        request: &ResidentEtsRequest,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        if request.operation != ResidentEtsOperation::SetOptions {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        self.withdraw_ets_clear_receipt();
+        self.resident_ets.as_mut().expect("validated holder").stage = ResidentEtsStage::Badarg;
+        Ok(())
+    }
+
+    /// Bind the projected gift field before its bounded detach can collect.
+    ///
+    /// # Errors
+    /// Returns an exact request or stage refusal without losing its source.
     #[doc(hidden)]
     pub fn finish_ets_heir_data_projection(
         &mut self,
@@ -20527,9 +21007,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
+        if let ResidentEtsStage::SetOptions { phase, .. } = &mut holder.stage {
+            if *phase != ResidentEtsSetOptionsPhase::ProjectGift {
+                return Err(ResidentEtsFailure::StaleRequest);
+            }
+            holder.heir_data_root = Some(data);
+            *phase = ResidentEtsSetOptionsPhase::DetachGift;
+            return Ok(());
+        }
+        if !matches!(holder.stage, ResidentEtsStage::NewProjectHeirData { .. }) {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
         let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::NewProjectHeirData { name, options, .. } = old else {
-            return Err(ResidentEtsFailure::StaleRequest);
+            unreachable!("qualified new heir projection")
         };
         holder.heir_data_root = Some(data);
         holder.stage = ResidentEtsStage::NewDetachHeirData { name, options };
@@ -20544,7 +21035,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<ProcessWord, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_ref().expect("validated holder");
-        if !matches!(holder.stage, ResidentEtsStage::NewDetachHeirData { .. }) {
+        if !matches!(
+            holder.stage,
+            ResidentEtsStage::NewDetachHeirData { .. }
+                | ResidentEtsStage::SetOptions {
+                    phase: ResidentEtsSetOptionsPhase::DetachGift,
+                    ..
+                }
+        ) {
             return Err(ResidentEtsFailure::StaleRequest);
         }
         holder
@@ -20564,6 +21062,26 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err((failure, data));
         }
         let holder = self.resident_ets.as_mut().expect("validated holder");
+        if let ResidentEtsStage::SetOptions { source, phase } = &mut holder.stage {
+            if *phase != ResidentEtsSetOptionsPhase::DetachGift {
+                return Err((ResidentEtsFailure::StaleRequest, data));
+            }
+            let Some(Some((_, slot))) = source.options.heir.as_mut() else {
+                return Err((ResidentEtsFailure::StaleRequest, data));
+            };
+            if slot.is_some() {
+                return Err((ResidentEtsFailure::StaleRequest, data));
+            }
+            *slot = Some(data);
+            holder.heir_data_root = None;
+            holder.candidate_root = None;
+            *phase = if source.tuple {
+                ResidentEtsSetOptionsPhase::Prepare
+            } else {
+                ResidentEtsSetOptionsPhase::ProjectOption
+            };
+            return Ok(());
+        }
         let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::NewDetachHeirData {
             name,
@@ -21355,6 +21873,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsStage::AllBuild { .. } => Ok(ResidentEtsAction::BuildAllItem),
             ResidentEtsStage::InfoBuild { .. }
             | ResidentEtsStage::RenameBuild { .. }
+            | ResidentEtsStage::SetOptionsBuild { .. }
             | ResidentEtsStage::ClearBuildCount { .. } => Ok(ResidentEtsAction::BuildInfo),
             ResidentEtsStage::ClearCommit { .. } => Ok(ResidentEtsAction::CommitClearObjects),
             ResidentEtsStage::SelectDeleteCount | ResidentEtsStage::SelectCountResult { .. } => {
@@ -21367,6 +21886,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 Ok(ResidentEtsAction::FinishInfoBinary)
             }
             ResidentEtsStage::InfoBinaryBuild { .. } => Ok(ResidentEtsAction::BuildInfoBinaryItem),
+            ResidentEtsStage::SetOptions {
+                phase:
+                    ResidentEtsSetOptionsPhase::ProjectOption | ResidentEtsSetOptionsPhase::ProjectGift,
+                ..
+            } => Ok(ResidentEtsAction::ProjectHeirData),
+            ResidentEtsStage::SetOptions {
+                phase: ResidentEtsSetOptionsPhase::DetachGift,
+                ..
+            } => Ok(ResidentEtsAction::DetachHeirData),
+            ResidentEtsStage::SetOptions { .. } => Err(ResidentEtsFailure::StaleRequest),
             ResidentEtsStage::NewProjectHeirData { .. } => Ok(ResidentEtsAction::ProjectHeirData),
             ResidentEtsStage::NewDetachHeirData { .. } => Ok(ResidentEtsAction::DetachHeirData),
             ResidentEtsStage::NewPrepare { .. } => Ok(ResidentEtsAction::PrepareCreate),
@@ -25919,7 +26448,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     fn clear_selected_call_trace(&mut self) {
         self.withdraw_selected_meta_callback();
         self.withdraw_selected_meta_routes();
-        self.selected_call_trace = None;
+        if let Some(holder) = self.selected_call_trace.take() {
+            let retirement = SelectedCallTraceRetirement::prepare(holder, self.nil_word);
+            self.retain_resident_code_mutation_retirement(
+                ResidentCodeMutationRetirement::CallTraceHolder(retirement),
+            );
+        }
     }
 
     /// Transfer the unique inert cleanup receipt before finishing the lease.
@@ -25937,8 +26471,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
     ) -> Option<ResidentCodeMutationRetirement> {
         self.withdraw_resident_init_notification();
-        self.withdraw_selected_meta_callback();
-        self.withdraw_selected_meta_routes();
+        self.clear_selected_call_trace();
         self.withdraw_selected_trace_pattern_meta();
         let source = self
             .yielding_bif
@@ -53937,40 +54470,43 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .get()
                 .checked_add(1)
                 .and_then(core::num::NonZeroU64::new);
-            self.process.selected_call_trace = Some(SelectedCallTraceEvaluationOwner::publish(slot, SelectedCallTraceEvaluationHolder {
-                purpose: SelectedCallTracePurpose::Return {
-                    frame_depth: depth,
-                    caller,
-                    return_to_phase: false,
+            self.process.selected_call_trace = Some(SelectedCallTraceEvaluationOwner::publish(
+                slot,
+                SelectedCallTraceEvaluationHolder {
+                    purpose: SelectedCallTracePurpose::Return {
+                        frame_depth: depth,
+                        caller,
+                        return_to_phase: false,
+                    },
+                    generation,
+                    resume_ip: self.process.ip,
+                    provider_generation,
+                    tracee: self.process.pid.clone(),
+                    module,
+                    function,
+                    arity,
+                    routes: Vec::new(),
+                    supports_exception_trace: true,
+                    include_global: false,
+                    tail_call: false,
+                    caller_mfa: None,
+                    process_dump: Vec::new(),
+                    caller_line: None,
+                    stack_frames: Vec::new(),
+                    next_route: 0,
+                    workspace: None,
+                    pending_emission: None,
+                    meta_callback: None,
+                    meta_probe_accepted: false,
+                    armed_return_trace: Some(mark),
+                    arguments_source: needs_value
+                        .then(|| SelectedCallTraceSource::AwaitingDetach(self.process.x_regs[0])),
+                    exact_inputs: None,
+                    source_cache: Default::default(),
+                    expression_result: None,
+                    primitive: None,
                 },
-                generation,
-                resume_ip: self.process.ip,
-                provider_generation,
-                tracee: self.process.pid.clone(),
-                module,
-                function,
-                arity,
-                routes: Vec::new(),
-                supports_exception_trace: true,
-                include_global: false,
-                tail_call: false,
-                caller_mfa: None,
-                process_dump: Vec::new(),
-                caller_line: None,
-                stack_frames: Vec::new(),
-                next_route: 0,
-                workspace: None,
-                pending_emission: None,
-                meta_callback: None,
-                meta_probe_accepted: false,
-                armed_return_trace: Some(mark),
-                arguments_source: needs_value
-                    .then(|| SelectedCallTraceSource::AwaitingDetach(self.process.x_regs[0])),
-                exact_inputs: None,
-                source_cache: Default::default(),
-                expression_result: None,
-                primitive: None,
-            }));
+            ));
         }
         loop {
             let holder = self
@@ -55127,41 +55663,46 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .get()
                 .checked_add(1)
                 .and_then(core::num::NonZeroU64::new);
-            self.process.selected_call_trace = Some(SelectedCallTraceEvaluationOwner::publish(slot, SelectedCallTraceEvaluationHolder {
-                purpose: SelectedCallTracePurpose::Entry,
-                generation,
-                resume_ip: self.process.ip,
-                provider_generation,
-                tracee: self.process.pid.clone(),
-                module,
-                function: name,
-                arity,
-                routes,
-                supports_exception_trace,
-                include_global,
-                tail_call,
-                caller_mfa,
-                process_dump,
-                caller_line,
-                stack_frames,
-                next_route: 0,
-                workspace: None,
-                pending_emission: None,
-                meta_callback: None,
-                meta_probe_accepted: false,
-                armed_return_trace: Some(Box::new(ReturnTraceMark {
-                    routes: terminal_routes,
-                    profile_returns: Vec::new(),
-                    native_origin: None,
-                    return_from: false,
-                    return_to: false,
-                })),
-                arguments_source: Some(SelectedCallTraceSource::Building(self.process.nil_word)),
-                exact_inputs: None,
-                source_cache: Default::default(),
-                expression_result: None,
-                primitive: None,
-            }));
+            self.process.selected_call_trace = Some(SelectedCallTraceEvaluationOwner::publish(
+                slot,
+                SelectedCallTraceEvaluationHolder {
+                    purpose: SelectedCallTracePurpose::Entry,
+                    generation,
+                    resume_ip: self.process.ip,
+                    provider_generation,
+                    tracee: self.process.pid.clone(),
+                    module,
+                    function: name,
+                    arity,
+                    routes,
+                    supports_exception_trace,
+                    include_global,
+                    tail_call,
+                    caller_mfa,
+                    process_dump,
+                    caller_line,
+                    stack_frames,
+                    next_route: 0,
+                    workspace: None,
+                    pending_emission: None,
+                    meta_callback: None,
+                    meta_probe_accepted: false,
+                    armed_return_trace: Some(Box::new(ReturnTraceMark {
+                        routes: terminal_routes,
+                        profile_returns: Vec::new(),
+                        native_origin: None,
+                        return_from: false,
+                        return_to: false,
+                    })),
+                    arguments_source: Some(SelectedCallTraceSource::Building(
+                        self.process.nil_word,
+                    )),
+                    exact_inputs: None,
+                    source_cache: Default::default(),
+                    expression_result: None,
+                    primitive: None,
+                },
+            ));
         }
 
         loop {
@@ -62300,6 +62841,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("info", 1 | 2) => (ResidentEtsOperation::Info, "info"),
                 ("whereis", 1) => (ResidentEtsOperation::Whereis, "whereis"),
                 ("rename", 2) => (ResidentEtsOperation::Rename, "rename"),
+                ("setopts", 2) => (ResidentEtsOperation::SetOptions, "setopts"),
                 ("first", 1) => (ResidentEtsOperation::RawFirst, "first"),
                 ("last", 1) => (ResidentEtsOperation::RawLast, "last"),
                 ("next", 2) => (ResidentEtsOperation::RawNext, "next"),
@@ -62721,6 +63263,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             )));
                         }
                     };
+                    if operation == ResidentEtsOperation::SetOptions {
+                        // Retain the indexed table before later argument or
+                        // access refusal can overlap its owner's close.
+                        self.process
+                            .resident_ets
+                            .as_mut()
+                            .expect("admitted holder")
+                            .stage = ResidentEtsStage::SetOptions {
+                            source: ResidentEtsSetOptionsSource {
+                                table: Arc::clone(&table),
+                                locator: None,
+                                options: dreamvm_ets::ResidentEtsSetOptions::default(),
+                                tuple: false,
+                            },
+                            phase: ResidentEtsSetOptionsPhase::ProjectOption,
+                        };
+                    }
                     let caller = &self.process.pid;
                     let allowed = self.process.ets_super_user
                         || match (operation, table.access()) {
@@ -62756,11 +63315,65 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             ) => table.owner() == *caller,
                         };
                     if !allowed {
+                        if operation == ResidentEtsOperation::SetOptions {
+                            self.process.withdraw_ets_clear_receipt();
+                        }
                         self.process
                             .resident_ets
                             .as_mut()
                             .expect("an ETS holder was admitted")
                             .stage = ResidentEtsStage::Badarg;
+                        continue;
+                    }
+                    if operation == ResidentEtsOperation::SetOptions {
+                        let shape =
+                            with_selected_resident_term(terms, self.process.x_regs[1], |term| {
+                                if term.tuple_arity().map_err(|_| ())?.is_some() {
+                                    return Ok(Some(true));
+                                }
+                                if term.is_nil()
+                                    || term.with_cons(|_, _| ()).map_err(|_| ())?.is_some()
+                                {
+                                    return Ok(Some(false));
+                                }
+                                Ok(None)
+                            });
+                        let tuple = match shape {
+                            Ok(Some(tuple)) => tuple,
+                            Ok(None) => {
+                                self.process.withdraw_ets_clear_receipt();
+                                self.process
+                                    .resident_ets
+                                    .as_mut()
+                                    .expect("admitted holder")
+                                    .stage = ResidentEtsStage::Badarg;
+                                continue;
+                            }
+                            Err(_) => {
+                                return Some(Err(InterpError::EtsSettlementFailed(
+                                    ResidentEtsFailure::Projection,
+                                )));
+                            }
+                        };
+                        let locator = match with_selected_resident_term(
+                            terms,
+                            self.process.x_regs[0],
+                            |term| term.as_atom().map_err(|_| ()),
+                        ) {
+                            Ok(locator) => locator,
+                            Err(_) => {
+                                return Some(Err(InterpError::EtsSettlementFailed(
+                                    ResidentEtsFailure::Projection,
+                                )));
+                            }
+                        };
+                        let holder = self.process.resident_ets.as_mut().expect("admitted holder");
+                        holder.key_root = Some(self.process.x_regs[1]);
+                        let ResidentEtsStage::SetOptions { source, .. } = &mut holder.stage else {
+                            unreachable!("retained options table")
+                        };
+                        source.locator = locator;
+                        source.tuple = tuple;
                         continue;
                     }
                     if operation == ResidentEtsOperation::Rename {
@@ -63682,6 +64295,42 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                     };
                 }
+                Some(ResidentEtsStage::SetOptions {
+                    phase: ResidentEtsSetOptionsPhase::ParseOption,
+                    ..
+                }) => {
+                    let holder = self.process.resident_ets.as_ref().expect("admitted holder");
+                    let word = match holder.candidate_root {
+                        Some(word) => word,
+                        None => {
+                            return Some(Err(InterpError::EtsSettlementFailed(
+                                ResidentEtsFailure::StaleRequest,
+                            )));
+                        }
+                    };
+                    let parsed = match parse_resident_ets_set_option(terms, &holder.registry, word)
+                    {
+                        Ok(parsed) => parsed,
+                        Err(_) => {
+                            return Some(Err(InterpError::EtsSettlementFailed(
+                                ResidentEtsFailure::Projection,
+                            )));
+                        }
+                    };
+                    if let Err(failure) = self.process.finish_ets_setopts_option(parsed) {
+                        return Some(Err(InterpError::EtsSettlementFailed(failure)));
+                    }
+                    continue;
+                }
+                Some(ResidentEtsStage::SetOptions {
+                    phase: ResidentEtsSetOptionsPhase::Prepare,
+                    ..
+                }) => {
+                    if let Err(failure) = self.process.prepare_ets_setopts_result() {
+                        return Some(Err(InterpError::EtsSettlementFailed(failure)));
+                    }
+                    continue;
+                }
                 Some(
                     ResidentEtsStage::RawStart { .. }
                     | ResidentEtsStage::RawKeys { .. }
@@ -63689,6 +64338,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     | ResidentEtsStage::AllBuild { .. }
                     | ResidentEtsStage::InfoBuild { .. }
                     | ResidentEtsStage::RenameBuild { .. }
+                    | ResidentEtsStage::SetOptions { .. }
+                    | ResidentEtsStage::SetOptionsBuild { .. }
                     | ResidentEtsStage::InfoBinaryStart { .. }
                     | ResidentEtsStage::InfoBinaryScan { .. }
                     | ResidentEtsStage::InfoBinaryBuild { .. }
