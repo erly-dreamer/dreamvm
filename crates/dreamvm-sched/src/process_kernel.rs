@@ -6477,32 +6477,34 @@ pub(crate) enum PreparedResidentAttachment {
 
 impl PreparedResidentAttachment {
     fn matches_execution(&self, execution: &ResidentExecution) -> bool {
-        match (self, execution) {
+        match (self, execution.view()) {
             (
                 Self::PendingRustHost(prepared),
-                ResidentExecution::PendingSpawn(crate::resident_store::PendingPlan::RustHost {
-                    attachment,
-                    ..
-                }),
+                crate::resident_store::ResidentExecutionView::PendingSpawn(
+                    crate::resident_store::PendingPlan::RustHost { attachment, .. },
+                ),
             ) => prepared.key() == *attachment,
             (
                 Self::ActiveRustHost(prepared),
-                ResidentExecution::Active(ActiveExecution::RustHost(attachment)),
+                crate::resident_store::ResidentExecutionView::Active(ActiveExecution::RustHost(
+                    attachment,
+                )),
             ) => prepared.key() == *attachment,
             (
                 Self::NativeFiber(prepared),
-                ResidentExecution::PendingSpawn(crate::resident_store::PendingPlan::Fiber {
+                crate::resident_store::ResidentExecutionView::PendingSpawn(
+                    crate::resident_store::PendingPlan::Fiber { attachment, .. },
+                )
+                | crate::resident_store::ResidentExecutionView::Active(ActiveExecution::Fiber(
                     attachment,
-                    ..
-                })
-                | ResidentExecution::Active(ActiveExecution::Fiber(attachment)),
+                )),
             ) => prepared.key() == *attachment,
             #[cfg(feature = "beam")]
             (
                 Self::None,
-                ResidentExecution::PendingSpawn(crate::resident_store::PendingPlan::BeamFiber {
-                    ..
-                }),
+                crate::resident_store::ResidentExecutionView::PendingSpawn(
+                    crate::resident_store::PendingPlan::BeamFiber { .. },
+                ),
             ) => true,
             _ => false,
         }
@@ -33516,6 +33518,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if scheduler.is_some_and(|requested| requested != 0 && requested != home + 1) {
             return Err(ResidentStatelessBifFailure::Dispatch);
         }
+        let pending_storage = crate::resident_store::PreparedPendingPlanStorage::try_new()
+            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
         let reserved = self
             .context
             .state
@@ -33823,6 +33827,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 self.context.state,
                 reserved,
                 intent,
+                pending_storage,
                 inherited,
                 child_flags,
                 system_process,

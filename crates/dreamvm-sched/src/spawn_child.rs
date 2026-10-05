@@ -1597,6 +1597,7 @@ struct StagedChild {
 pub struct ChildAdmission<'a> {
     scheduler: &'a mut Scheduler,
     reserved: Option<ReservedProcess>,
+    pending_plan_storage: Option<crate::resident_store::PreparedPendingPlanStorage>,
     seated: Option<StagedChild>,
     key: Arc<()>,
     ready_link: Option<ReadyLinkAuthority>,
@@ -1615,12 +1616,15 @@ impl<'a> ChildAdmission<'a> {
         let eval_handle = scheduler
             .try_eval_handle()
             .ok_or(ChildAdmissionError::VmStopped)?;
+        let pending_plan_storage = crate::resident_store::PreparedPendingPlanStorage::try_new()
+            .map_err(|_| ChildAdmissionError::ProcessLimit)?;
         let reserved = Self::kernel_mut_of(scheduler)
             .reserve_child_process(opts)
             .map_err(|_| ChildAdmissionError::ProcessLimit)?;
         Ok(Self {
             scheduler,
             reserved: Some(reserved),
+            pending_plan_storage: Some(pending_plan_storage),
             seated: None,
             key: Arc::new(()),
             ready_link,
@@ -1754,7 +1758,7 @@ impl<'a> ChildAdmission<'a> {
     fn publish_pending(
         &mut self,
         tracker: Option<dreamvm_process::PendingMessageTracker>,
-        mut execution: crate::resident_store::ResidentExecution,
+        plan: crate::resident_store::PendingPlan,
         prepared_attachment: crate::process_kernel::PreparedResidentAttachment,
         config: &ChildConfig,
         kind: ChildExecutionKind,
@@ -1763,6 +1767,12 @@ impl<'a> ChildAdmission<'a> {
         if self.seated.is_some() {
             return Err(ChildAdmissionError::AlreadySeated);
         }
+        let mut execution = crate::resident_store::ResidentExecution::PendingSpawn(
+            self.pending_plan_storage
+                .take()
+                .ok_or(ChildAdmissionError::AlreadySeated)?
+                .install(plan),
+        );
         let mut reserved = self
             .reserved
             .take()
@@ -1780,24 +1790,24 @@ impl<'a> ChildAdmission<'a> {
         );
         let exact_cleanup = ExactChildCleanup::new(pid.clone(), generation, kind);
         let startup_ticket = Arc::clone(&exact_cleanup.ticket);
-        let cleanup = match &mut execution {
+        let cleanup = match execution.view_mut() {
             #[cfg(feature = "beam")]
-            crate::resident_store::ResidentExecution::PendingSpawn(
+            crate::resident_store::ResidentExecutionViewMut::PendingSpawn(
                 crate::resident_store::PendingPlan::BeamFiber { cleanup, .. },
             ) => cleanup,
-            crate::resident_store::ResidentExecution::PendingSpawn(
+            crate::resident_store::ResidentExecutionViewMut::PendingSpawn(
                 crate::resident_store::PendingPlan::RustHost { cleanup, .. }
                 | crate::resident_store::PendingPlan::Fiber { cleanup, .. },
             ) => cleanup,
             #[cfg(feature = "beam")]
-            crate::resident_store::ResidentExecution::PendingSpawn(
+            crate::resident_store::ResidentExecutionViewMut::PendingSpawn(
                 crate::resident_store::PendingPlan::Beam(_, _),
             )
-            | crate::resident_store::ResidentExecution::Active(_) => {
+            | crate::resident_store::ResidentExecutionViewMut::Active => {
                 unreachable!("child admission publishes one pending native owner")
             }
             #[cfg(not(feature = "beam"))]
-            crate::resident_store::ResidentExecution::Active(_) => {
+            crate::resident_store::ResidentExecutionViewMut::Active => {
                 unreachable!("child admission publishes one pending native owner")
             }
         };
@@ -1971,13 +1981,11 @@ impl<'a> ChildAdmission<'a> {
             self.kernel_mut()
                 .prepare_pending_rust_host(Box::new(host), generation, gate.clone());
         let kind = ChildExecutionKind::RustHost(prepared.key());
-        let execution = crate::resident_store::ResidentExecution::PendingSpawn(
-            crate::resident_store::PendingPlan::RustHost {
-                attachment: prepared.key(),
-                drive_gate: Some(gate.clone()),
-                cleanup: None,
-            },
-        );
+        let execution = crate::resident_store::PendingPlan::RustHost {
+            attachment: prepared.key(),
+            drive_gate: Some(gate.clone()),
+            cleanup: None,
+        };
         let (pid, published_generation) = self.publish_pending(
             tracker,
             execution,
@@ -2019,13 +2027,11 @@ impl<'a> ChildAdmission<'a> {
         let kind = ChildExecutionKind::NativeFiber;
         #[cfg(feature = "beam")]
         let (execution, prepared_attachment) = (
-            crate::resident_store::ResidentExecution::PendingSpawn(
-                crate::resident_store::PendingPlan::BeamFiber {
-                    fiber: Some(fiber),
-                    drive_gate: Some(gate.clone()),
-                    cleanup: None,
-                },
-            ),
+            crate::resident_store::PendingPlan::BeamFiber {
+                fiber: Some(fiber),
+                drive_gate: Some(gate.clone()),
+                cleanup: None,
+            },
             crate::process_kernel::PreparedResidentAttachment::None,
         );
         #[cfg(not(feature = "beam"))]
@@ -2042,13 +2048,11 @@ impl<'a> ChildAdmission<'a> {
                 .map_err(|_| ChildAdmissionError::ProcessLimit)?;
             let attachment = prepared.key();
             (
-                crate::resident_store::ResidentExecution::PendingSpawn(
-                    crate::resident_store::PendingPlan::Fiber {
-                        attachment,
-                        drive_gate: Some(gate.clone()),
-                        cleanup: None,
-                    },
-                ),
+                crate::resident_store::PendingPlan::Fiber {
+                    attachment,
+                    drive_gate: Some(gate.clone()),
+                    cleanup: None,
+                },
                 crate::process_kernel::PreparedResidentAttachment::NativeFiber(Box::new(prepared)),
             )
         };

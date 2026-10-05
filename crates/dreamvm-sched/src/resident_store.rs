@@ -328,6 +328,65 @@ pub(crate) enum PendingPlan {
     },
 }
 
+/// Source-free storage reserved before pending execution sources transfer.
+pub(crate) struct PreparedPendingPlanStorage {
+    storage: Vec<PendingPlan>,
+}
+
+impl PreparedPendingPlanStorage {
+    pub(crate) fn try_new() -> Result<Self, ResidentSeatError> {
+        let mut storage = Vec::new();
+        storage
+            .try_reserve_exact(1)
+            .map_err(|_| ResidentSeatError::Allocation)?;
+        Ok(Self { storage })
+    }
+
+    pub(crate) fn install(mut self, plan: PendingPlan) -> ColdPendingPlan {
+        assert!(self.storage.is_empty());
+        self.storage.push(plan);
+        ColdPendingPlan {
+            storage: self.storage,
+        }
+    }
+}
+
+pub(crate) struct ColdPendingPlan {
+    storage: Vec<PendingPlan>,
+}
+
+impl ColdPendingPlan {
+    fn plan(&self) -> &PendingPlan {
+        &self.storage[0]
+    }
+    fn plan_mut(&mut self) -> &mut PendingPlan {
+        &mut self.storage[0]
+    }
+    #[cfg(feature = "beam")]
+    fn into_parts(mut self) -> (PendingPlan, PreparedPendingPlanStorage) {
+        let plan = self
+            .storage
+            .pop()
+            .expect("pending execution retains one admitted plan");
+        (
+            plan,
+            PreparedPendingPlanStorage {
+                storage: self.storage,
+            },
+        )
+    }
+}
+
+pub(crate) enum ResidentExecutionView<'a> {
+    PendingSpawn(&'a PendingPlan),
+    Active(&'a ActiveExecution),
+}
+
+pub(crate) enum ResidentExecutionViewMut<'a> {
+    PendingSpawn(&'a mut PendingPlan),
+    Active,
+}
+
 /// Rootless scheduler view of the exact pending BEAM intent at the spawn FIFO
 /// front.
 #[cfg(feature = "beam")]
@@ -354,7 +413,7 @@ pub(crate) enum ActiveExecution {
 
 /// Exhaustive pending or active execution association.
 pub(crate) enum ResidentExecution {
-    PendingSpawn(PendingPlan),
+    PendingSpawn(ColdPendingPlan),
     Active(ActiveExecution),
 }
 
@@ -471,10 +530,25 @@ impl NativeSelectedResidentStoreRootAuthority<'_> {
 }
 
 impl ResidentExecution {
+    pub(crate) fn view(&self) -> ResidentExecutionView<'_> {
+        match self {
+            Self::PendingSpawn(plan) => ResidentExecutionView::PendingSpawn(plan.plan()),
+            Self::Active(active) => ResidentExecutionView::Active(active),
+        }
+    }
+
+    pub(crate) fn view_mut(&mut self) -> ResidentExecutionViewMut<'_> {
+        match self {
+            Self::PendingSpawn(plan) => ResidentExecutionViewMut::PendingSpawn(plan.plan_mut()),
+            Self::Active(_) => ResidentExecutionViewMut::Active,
+        }
+    }
+
     fn assert_gc_field_contract(&self) {
         match self {
             Self::PendingSpawn(plan) => {
-                let _: &PendingPlan = plan;
+                let _: &ColdPendingPlan = plan;
+                let _: &PendingPlan = plan.plan();
                 let _: fn(&PendingPlan) = PendingPlan::assert_gc_field_contract;
             }
             Self::Active(execution) => {
@@ -571,22 +645,22 @@ impl ResidentExecution {
         &self,
         process: &Process,
     ) -> Option<crate::spawn_child::ChildExecutionKind> {
-        match self {
-            Self::PendingSpawn(PendingPlan::RustHost { attachment, .. })
-            | Self::Active(ActiveExecution::RustHost(attachment)) => Some(
+        match self.view() {
+            ResidentExecutionView::PendingSpawn(PendingPlan::RustHost { attachment, .. })
+            | ResidentExecutionView::Active(ActiveExecution::RustHost(attachment)) => Some(
                 crate::spawn_child::ChildExecutionKind::RustHost(*attachment),
             ),
             #[cfg(feature = "beam")]
-            Self::PendingSpawn(PendingPlan::BeamFiber { .. }) => {
+            ResidentExecutionView::PendingSpawn(PendingPlan::BeamFiber { .. }) => {
                 Some(crate::spawn_child::ChildExecutionKind::BeamFiber)
             }
             #[cfg(feature = "beam")]
-            Self::Active(ActiveExecution::Beam(_)) if process.flags.is_fiber => {
+            ResidentExecutionView::Active(ActiveExecution::Beam(_)) if process.flags.is_fiber => {
                 Some(crate::spawn_child::ChildExecutionKind::BeamFiber)
             }
             #[cfg(not(feature = "beam"))]
-            Self::PendingSpawn(PendingPlan::Fiber { .. })
-            | Self::Active(ActiveExecution::Fiber(_)) => {
+            ResidentExecutionView::PendingSpawn(PendingPlan::Fiber { .. })
+            | ResidentExecutionView::Active(ActiveExecution::Fiber(_)) => {
                 Some(crate::spawn_child::ChildExecutionKind::NativeFiber)
             }
             _ => None,
@@ -594,22 +668,26 @@ impl ResidentExecution {
     }
 
     pub(crate) fn terminal_attachment(&self) -> ResidentTerminalAttachment {
-        match self {
+        match self.view() {
             #[cfg(feature = "beam")]
-            Self::PendingSpawn(PendingPlan::Beam(_, _) | PendingPlan::BeamFiber { .. }) => {
-                ResidentTerminalAttachment::None
-            }
-            Self::PendingSpawn(PendingPlan::RustHost { attachment, .. })
-            | Self::Active(ActiveExecution::RustHost(attachment)) => {
+            ResidentExecutionView::PendingSpawn(
+                PendingPlan::Beam(_, _) | PendingPlan::BeamFiber { .. },
+            ) => ResidentTerminalAttachment::None,
+            ResidentExecutionView::PendingSpawn(PendingPlan::RustHost { attachment, .. })
+            | ResidentExecutionView::Active(ActiveExecution::RustHost(attachment)) => {
                 ResidentTerminalAttachment::RustHost(*attachment)
             }
-            Self::PendingSpawn(PendingPlan::Fiber { attachment, .. })
-            | Self::Active(ActiveExecution::Fiber(attachment)) => {
+            ResidentExecutionView::PendingSpawn(PendingPlan::Fiber { attachment, .. })
+            | ResidentExecutionView::Active(ActiveExecution::Fiber(attachment)) => {
                 ResidentTerminalAttachment::Fiber(*attachment)
             }
-            Self::Active(ActiveExecution::Taskless) => ResidentTerminalAttachment::None,
+            ResidentExecutionView::Active(ActiveExecution::Taskless) => {
+                ResidentTerminalAttachment::None
+            }
             #[cfg(feature = "beam")]
-            Self::Active(ActiveExecution::Beam(_)) => ResidentTerminalAttachment::None,
+            ResidentExecutionView::Active(ActiveExecution::Beam(_)) => {
+                ResidentTerminalAttachment::None
+            }
         }
     }
 
@@ -680,30 +758,42 @@ impl ResidentExecution {
     ) -> bool {
         let host = |key: HostAttachmentKey| key.matches(domain, pid, directory);
         let fiber = |key: FiberAttachmentKey| key.matches(domain, pid, directory);
-        match self {
+        match self.view() {
             #[cfg(feature = "beam")]
-            Self::PendingSpawn(PendingPlan::Beam(_, _) | PendingPlan::BeamFiber { .. }) => true,
-            Self::PendingSpawn(PendingPlan::RustHost { attachment, .. })
-            | Self::Active(ActiveExecution::RustHost(attachment)) => host(*attachment),
-            Self::PendingSpawn(PendingPlan::Fiber { attachment, .. })
-            | Self::Active(ActiveExecution::Fiber(attachment)) => fiber(*attachment),
-            Self::Active(ActiveExecution::Taskless) => true,
+            ResidentExecutionView::PendingSpawn(
+                PendingPlan::Beam(_, _) | PendingPlan::BeamFiber { .. },
+            ) => true,
+            ResidentExecutionView::PendingSpawn(PendingPlan::RustHost { attachment, .. })
+            | ResidentExecutionView::Active(ActiveExecution::RustHost(attachment)) => {
+                host(*attachment)
+            }
+            ResidentExecutionView::PendingSpawn(PendingPlan::Fiber { attachment, .. })
+            | ResidentExecutionView::Active(ActiveExecution::Fiber(attachment)) => {
+                fiber(*attachment)
+            }
+            ResidentExecutionView::Active(ActiveExecution::Taskless) => true,
             #[cfg(feature = "beam")]
-            Self::Active(ActiveExecution::Beam(_)) => true,
+            ResidentExecutionView::Active(ActiveExecution::Beam(_)) => true,
         }
     }
 
     #[cfg(test)]
     #[cfg(all(test, feature = "test-observability"))]
     fn has_external_attachment(&self) -> bool {
-        match self {
+        match self.view() {
             #[cfg(feature = "beam")]
-            Self::PendingSpawn(PendingPlan::Beam(_, _) | PendingPlan::BeamFiber { .. }) => false,
-            Self::PendingSpawn(PendingPlan::RustHost { .. } | PendingPlan::Fiber { .. }) => true,
-            Self::Active(ActiveExecution::Taskless) => false,
+            ResidentExecutionView::PendingSpawn(
+                PendingPlan::Beam(_, _) | PendingPlan::BeamFiber { .. },
+            ) => false,
+            ResidentExecutionView::PendingSpawn(
+                PendingPlan::RustHost { .. } | PendingPlan::Fiber { .. },
+            ) => true,
+            ResidentExecutionView::Active(ActiveExecution::Taskless) => false,
             #[cfg(feature = "beam")]
-            Self::Active(ActiveExecution::Beam(_)) => false,
-            Self::Active(ActiveExecution::RustHost(_) | ActiveExecution::Fiber(_)) => true,
+            ResidentExecutionView::Active(ActiveExecution::Beam(_)) => false,
+            ResidentExecutionView::Active(
+                ActiveExecution::RustHost(_) | ActiveExecution::Fiber(_),
+            ) => true,
         }
     }
 
@@ -987,30 +1077,30 @@ impl ResidentBody {
         heap: ProcessHeap,
         mut execution: ResidentExecution,
     ) -> Box<Self> {
-        let (startup_cleanup, startup_drive_gate) = match &mut execution {
+        let (startup_cleanup, startup_drive_gate) = match execution.view_mut() {
             #[cfg(feature = "beam")]
-            ResidentExecution::PendingSpawn(PendingPlan::BeamFiber {
+            ResidentExecutionViewMut::PendingSpawn(PendingPlan::BeamFiber {
                 cleanup,
                 drive_gate,
                 ..
             })
-            | ResidentExecution::PendingSpawn(PendingPlan::RustHost {
+            | ResidentExecutionViewMut::PendingSpawn(PendingPlan::RustHost {
                 cleanup,
                 drive_gate,
                 ..
             })
-            | ResidentExecution::PendingSpawn(PendingPlan::Fiber {
+            | ResidentExecutionViewMut::PendingSpawn(PendingPlan::Fiber {
                 cleanup,
                 drive_gate,
                 ..
             }) => (cleanup.take(), drive_gate.take()),
             #[cfg(not(feature = "beam"))]
-            ResidentExecution::PendingSpawn(PendingPlan::RustHost {
+            ResidentExecutionViewMut::PendingSpawn(PendingPlan::RustHost {
                 cleanup,
                 drive_gate,
                 ..
             })
-            | ResidentExecution::PendingSpawn(PendingPlan::Fiber {
+            | ResidentExecutionViewMut::PendingSpawn(PendingPlan::Fiber {
                 cleanup,
                 drive_gate,
                 ..
@@ -1965,6 +2055,11 @@ impl ResidentStore {
         opts: SpawnOpts,
         intent: SpawnIntent,
     ) -> Result<Pid, SpawnLimitError> {
+        let pending_storage = match PreparedPendingPlanStorage::try_new() {
+            Ok(storage) => storage,
+            Err(_) => return Err(SpawnLimitError),
+        };
+
         let reserved = state.reserve_child_process(opts, self.home())?;
         let (candidate, mut publication) = reserved
             .into_runtime_admission()
@@ -1974,7 +2069,9 @@ impl ResidentStore {
             .prepare_runtime_seat(
                 candidate,
                 &publication,
-                ResidentExecution::PendingSpawn(PendingPlan::Beam(intent, None)),
+                ResidentExecution::PendingSpawn(
+                    pending_storage.install(PendingPlan::Beam(intent, None)),
+                ),
                 InitialMembership::Parked,
             )
             .map_err(|_| SpawnLimitError)?;
@@ -2003,6 +2100,11 @@ impl ResidentStore {
         monitor: bool,
         reply: dreamvm_process::SelectedDistSpawnReplyAdmission,
     ) -> Result<Pid, SelectedDistSpawnAdmissionFailure> {
+        let pending_storage = match PreparedPendingPlanStorage::try_new() {
+            Ok(storage) => storage,
+            Err(_) => return Err(SelectedDistSpawnAdmissionFailure::SystemLimit(reply)),
+        };
+
         let reserved = match state.reserve_child_process(opts, self.home()) {
             Ok(reserved) => reserved,
             Err(_) => return Err(SelectedDistSpawnAdmissionFailure::SystemLimit(reply)),
@@ -2027,7 +2129,9 @@ impl ResidentStore {
         let seat = match self.prepare_runtime_seat(
             candidate,
             &publication,
-            ResidentExecution::PendingSpawn(PendingPlan::Beam(intent, None)),
+            ResidentExecution::PendingSpawn(
+                pending_storage.install(PendingPlan::Beam(intent, None)),
+            ),
             InitialMembership::Parked,
         ) {
             Ok(seat) => seat,
@@ -2656,7 +2760,9 @@ impl ResidentStore {
         let address = *self.pending_spawn.order.first()?;
         self.prevalidate_address(address).ok()?;
         let body = self.resident_body(address);
-        let ResidentExecution::PendingSpawn(PendingPlan::Beam(intent, _)) = &body.execution else {
+        let ResidentExecutionView::PendingSpawn(PendingPlan::Beam(intent, _)) =
+            body.execution.view()
+        else {
             return None;
         };
         let header = match intent {
@@ -2689,8 +2795,8 @@ impl ResidentStore {
             return Ok(false);
         };
         if !matches!(
-            lease.body().execution,
-            ResidentExecution::PendingSpawn(PendingPlan::Beam(_, _))
+            lease.body().execution.view(),
+            ResidentExecutionView::PendingSpawn(PendingPlan::Beam(_, _))
         ) {
             lease.restore_origin()?;
             return Ok(false);
@@ -4944,6 +5050,7 @@ pub(crate) struct RunLease<'store> {
 pub(crate) struct PendingBeamIntentClaim<'claim, 'store> {
     lease: &'claim mut RunLease<'store>,
     intent: Option<SpawnIntent>,
+    storage: Option<PreparedPendingPlanStorage>,
     seq_trace: Option<PendingBeamSeqTrace>,
     pending: Option<PreparedPendingResident>,
 }
@@ -5060,7 +5167,12 @@ impl Drop for PendingBeamIntentClaim<'_, '_> {
             .expect("an uncommitted pending-spawn claim retains its intent");
         let prior = std::mem::replace(
             &mut self.lease.body_mut().execution,
-            ResidentExecution::PendingSpawn(PendingPlan::Beam(intent, self.seq_trace.take())),
+            ResidentExecution::PendingSpawn(
+                self.storage
+                    .take()
+                    .expect("rollback retains admitted storage")
+                    .install(PendingPlan::Beam(intent, self.seq_trace.take())),
+            ),
         );
         assert!(
             matches!(prior, ResidentExecution::Active(ActiveExecution::Taskless)),
@@ -5206,8 +5318,8 @@ impl<'store> RunLease<'store> {
         &mut self,
     ) -> Result<PendingBeamIntentClaim<'_, 'store>, ResidentSeatError> {
         if !matches!(
-            self.body().execution,
-            ResidentExecution::PendingSpawn(PendingPlan::Beam(_, _))
+            self.body().execution.view(),
+            ResidentExecutionView::PendingSpawn(PendingPlan::Beam(_, _))
         ) {
             return Err(ResidentSeatError::StaleDirectory);
         }
@@ -5216,12 +5328,16 @@ impl<'store> RunLease<'store> {
             &mut self.body_mut().execution,
             ResidentExecution::Active(ActiveExecution::Taskless),
         );
-        let ResidentExecution::PendingSpawn(PendingPlan::Beam(intent, seq_trace)) = prior else {
+        let ResidentExecution::PendingSpawn(plan) = prior else {
             unreachable!("the pending-spawn variant was checked before withdrawal")
+        };
+        let (PendingPlan::Beam(intent, seq_trace), storage) = plan.into_parts() else {
+            unreachable!("the qualified pending plan remains a BEAM intent")
         };
         Ok(PendingBeamIntentClaim {
             lease: self,
             intent: Some(intent),
+            storage: Some(storage),
             seq_trace,
             pending: Some(pending),
         })
@@ -6141,9 +6257,9 @@ impl<'store> RunLease<'store> {
         {
             return false;
         }
-        let matches = match (&self.body().execution, kind) {
+        let matches = match (self.body().execution.view(), kind) {
             (
-                ResidentExecution::PendingSpawn(PendingPlan::RustHost {
+                ResidentExecutionView::PendingSpawn(PendingPlan::RustHost {
                     attachment,
                     cleanup,
                     ..
@@ -6161,7 +6277,7 @@ impl<'store> RunLease<'store> {
             }
             #[cfg(feature = "beam")]
             (
-                ResidentExecution::PendingSpawn(PendingPlan::BeamFiber { cleanup, .. }),
+                ResidentExecutionView::PendingSpawn(PendingPlan::BeamFiber { cleanup, .. }),
                 crate::spawn_child::ChildExecutionKind::BeamFiber,
             ) => {
                 cleanup.is_none()
@@ -6174,7 +6290,7 @@ impl<'store> RunLease<'store> {
             }
             #[cfg(not(feature = "beam"))]
             (
-                ResidentExecution::PendingSpawn(PendingPlan::Fiber { cleanup, .. }),
+                ResidentExecutionView::PendingSpawn(PendingPlan::Fiber { cleanup, .. }),
                 crate::spawn_child::ChildExecutionKind::NativeFiber,
             ) => {
                 cleanup.is_none()
@@ -6202,10 +6318,10 @@ impl<'store> RunLease<'store> {
             }
             #[cfg(not(feature = "beam"))]
             crate::spawn_child::ChildExecutionKind::NativeFiber => {
-                let attachment = match self.body().execution {
-                    ResidentExecution::PendingSpawn(PendingPlan::Fiber { attachment, .. }) => {
-                        attachment
-                    }
+                let attachment = match self.body().execution.view() {
+                    ResidentExecutionView::PendingSpawn(PendingPlan::Fiber {
+                        attachment, ..
+                    }) => *attachment,
                     _ => unreachable!("a matched native child retains its fiber attachment"),
                 };
                 self.body_mut().execution =
@@ -6237,8 +6353,8 @@ impl<'store> RunLease<'store> {
         {
             return Err(ResidentSeatError::StaleDirectory);
         }
-        let ResidentExecution::PendingSpawn(PendingPlan::BeamFiber { fiber, .. }) =
-            &mut self.body_mut().execution
+        let ResidentExecutionViewMut::PendingSpawn(PendingPlan::BeamFiber { fiber, .. }) =
+            self.body_mut().execution.view_mut()
         else {
             return Err(ResidentSeatError::AdmissionMismatch);
         };
@@ -6272,8 +6388,8 @@ impl<'store> RunLease<'store> {
         {
             return Err(ResidentSeatError::StaleDirectory);
         }
-        let ResidentExecution::PendingSpawn(PendingPlan::BeamFiber { fiber, cleanup, .. }) =
-            &self.body().execution
+        let ResidentExecutionView::PendingSpawn(PendingPlan::BeamFiber { fiber, cleanup, .. }) =
+            self.body().execution.view()
         else {
             return Err(ResidentSeatError::AdmissionMismatch);
         };
@@ -6301,8 +6417,8 @@ impl<'store> RunLease<'store> {
         {
             return false;
         }
-        let ResidentExecution::PendingSpawn(PendingPlan::BeamFiber { fiber, cleanup, .. }) =
-            &self.body().execution
+        let ResidentExecutionView::PendingSpawn(PendingPlan::BeamFiber { fiber, cleanup, .. }) =
+            self.body().execution.view()
         else {
             return false;
         };
@@ -6425,6 +6541,7 @@ impl<'store> RunLease<'store> {
                 Err(SpawnLimitError)
             };
         }
+        let pending_storage = PreparedPendingPlanStorage::try_new().map_err(|_| SpawnLimitError)?;
         let reserved = state.reserve_child_process(opts, self.store().home())?;
         self.with_active_beam(|scope| {
             let (_, _, _, mut resident) = scope.into_parts();
@@ -6432,6 +6549,7 @@ impl<'store> RunLease<'store> {
                 state,
                 reserved,
                 intent,
+                pending_storage,
                 None,
                 None,
                 false,
@@ -7690,6 +7808,7 @@ impl ActiveBeamResidentScope<'_> {
         state: &mut ProcessState,
         reserved: dreamvm_process::ReservedProcess,
         intent: SpawnIntent,
+        pending_storage: PreparedPendingPlanStorage,
         seq_trace: Option<PendingBeamSeqTrace>,
         trace_flags: Option<u32>,
         system_process: bool,
@@ -7748,7 +7867,9 @@ impl ActiveBeamResidentScope<'_> {
             .prepare_runtime_seat(
                 candidate,
                 &publication,
-                ResidentExecution::PendingSpawn(PendingPlan::Beam(intent, seq_trace)),
+                ResidentExecution::PendingSpawn(
+                    pending_storage.install(PendingPlan::Beam(intent, seq_trace)),
+                ),
                 InitialMembership::Parked,
             )
             .map_err(|_| SpawnLimitError)?;
@@ -8951,7 +9072,11 @@ mod tests {
         .expect("fixture fiber key");
         let cases = [
             (
-                ResidentExecution::PendingSpawn(PendingPlan::Beam(test_spawn_intent(), None)),
+                ResidentExecution::PendingSpawn(
+                    PreparedPendingPlanStorage::try_new()
+                        .unwrap()
+                        .install(PendingPlan::Beam(test_spawn_intent(), None)),
+                ),
                 ResidentExecutionKind::PendingSpawn,
             ),
             (
@@ -9143,8 +9268,11 @@ mod tests {
                 .store
                 .lease(address)
                 .expect("pending child resident");
-            lease.body_mut().execution =
-                ResidentExecution::PendingSpawn(PendingPlan::Beam(test_spawn_intent(), None));
+            lease.body_mut().execution = ResidentExecution::PendingSpawn(
+                PreparedPendingPlanStorage::try_new()
+                    .unwrap()
+                    .install(PendingPlan::Beam(test_spawn_intent(), None)),
+            );
             lease.finish_parked();
             let pending = fixture
                 .store

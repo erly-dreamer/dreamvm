@@ -5,6 +5,15 @@ reactor. The existing multi-scheduling block and unblock flags do not yet
 suspend scheduler owners; the observation does not invent a blocked state.
 
 
+Pending execution keeps its complete spawn plan in one fallibly admitted cold
+slot. Local BEAM spawn reserves that empty slot before detaching argument roles;
+native child admission reserves it before preparing a host or future attachment.
+Seat installation and PID publication move the same owner without allocation.
+Activation borrows the exact plan, and a temporarily withdrawn BEAM intent keeps
+its empty storage token so cancellation or retry restores the original FIFO
+purpose without allocating. The plan retains only canonical detached sources;
+process heap roots and startup lifecycle qualification remain unchanged.
+
 Ordinary owner exit admits its cold cleanup cohort before withdrawing terminal
 sources or invoking callbacks. Active BEAM execution reserves its unique empty
 cohort on the Task before instruction producers run. Refusal yields with the
