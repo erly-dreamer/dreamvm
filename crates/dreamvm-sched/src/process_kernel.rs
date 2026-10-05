@@ -11873,6 +11873,7 @@ impl PreparedResidentTerminal {
 /// and resident-body failure is contained until `Dead`, `+P` release, and the
 /// startup completion ticket are settled. The chronologically first panic is
 /// returned for the caller to resume last.
+#[cfg(test)]
 fn finish_prepared_resident_terminal_with_claim(
     lease: RunLease<'_>,
     prepared: PreparedResidentTerminal,
