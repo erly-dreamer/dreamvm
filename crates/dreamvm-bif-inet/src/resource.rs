@@ -2899,20 +2899,21 @@ impl Drop for PendingSocketSend {
     }
 }
 
-/// Construct the same FIFO write operation with its scalar backlog admitted
-/// before its future is published. Cancellation retires only its remaining
-/// bytes, while each successful host write drains them once.
+/// Construct the same FIFO write operation without publishing output effects.
+/// On its first poll after host-trap admission, output accounting and scalar
+/// backlog are admitted before the writer lock wait. Cancellation retires only
+/// the remaining bytes; each successful host write drains them once.
 pub fn socket_send(
     inner: &SocketInner,
     data: Vec<u8>,
 ) -> impl std::future::Future<Output = Result<(), std::io::Error>> + Send + 'static + use<> {
     let inner = inner.clone();
-    let admitted = inner
-        .preflight_io(IoDirection::Write)
-        .and_then(|()| PendingSocketSend::admit(Arc::clone(&inner.stats), data.len()));
     async move {
         use tokio::io::AsyncWriteExt;
-        let mut pending = admitted?;
+        // Host trap admission completes before this future can be polled.
+        // Admit output once, before waiting for the existing writer lock.
+        inner.preflight_io(IoDirection::Write)?;
+        let mut pending = PendingSocketSend::admit(Arc::clone(&inner.stats), data.len())?;
         let mut wh = inner.write_half.lock().await;
         inner.preflight_io(IoDirection::Write)?;
         match &mut *wh {
