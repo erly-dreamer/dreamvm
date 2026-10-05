@@ -4537,6 +4537,14 @@ impl Scheduler {
                 selected_signal_service.replace(Some(erl_pid.clone()));
                 finish_slot!(RunResult::Waiting(erl_pid));
             }
+            // Admit the unique empty terminal cohort before any instruction or
+            // slot service can construct an escaping completion. Refusal leaves
+            // the producer-entry IP and all sources intact. Scalar wake/autoload
+            // resume folds already committed above remain committed.
+            if task.try_prepare_terminal_cleanup().is_err() {
+                active_kernel.process_mut().status = ProcessStatus::Runnable;
+                finish_slot!(RunResult::Yielded(erl_pid));
+            }
             {
                 let proc = active_kernel.process_mut();
                 proc.status = ProcessStatus::Running;

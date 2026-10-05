@@ -6826,14 +6826,14 @@ pub(crate) struct PreparedResidentTerminal {
 }
 
 /// One fallibly admitted cleanup cohort, moved unchanged through terminal retries.
-enum PreparedResidentTerminalCleanupOwner {
+pub(crate) enum PreparedResidentTerminalCleanupOwner {
     /// No retry fanout is admitted after VM halt has committed.
     Halt,
     /// Ordinary terminal cleanup has one fallibly admitted storage element.
     Admitted(Vec<PreparedResidentTerminalCleanup>),
 }
 
-struct PreparedResidentTerminalCleanup {
+pub(crate) struct PreparedResidentTerminalCleanup {
     owner_exit: Option<dreamvm_process::PreparedSelectedOwnerExit>,
     live_panic_retirement: Option<LivePanicOwnerExitPayload>,
     #[cfg(feature = "beam")]
@@ -6874,7 +6874,7 @@ impl PreparedResidentTerminalCleanupOwner {
         }
     }
 
-    fn try_new() -> Result<Self, ResidentTerminalPrepareError> {
+    pub(crate) fn try_new() -> Result<Self, ResidentTerminalPrepareError> {
         #[cfg(all(test, feature = "beam"))]
         if REJECT_NEXT_TERMINAL_CLEANUP_ALLOCATION.with(|reject| reject.replace(false)) {
             return Err(ResidentTerminalPrepareError::CleanupAllocation);
@@ -8858,10 +8858,10 @@ fn build_pending_work_overflow_reason<'roots>(
 /// rootless watcher DTO here, so it adds no process root and cannot alias the
 /// ordinary preparation holder.
 /// Inputs retained before fallible cleanup admission. Resident reasons remain
-/// in the existing Process root slot; active values are detached and root-free.
+/// in the existing Process root slot. Active execution preadmits its cohort
+/// before any instruction can produce a terminal completion.
 pub(crate) struct TerminalCleanupAdmission {
     directory: dreamvm_process::DirectoryGeneration,
-    payload: TerminalCleanupAdmissionPayload,
     incident: Option<crate::host_attachment::HostPanic>,
     force_immediate: bool,
     containment: bool,
@@ -8875,35 +8875,8 @@ pub(crate) struct TerminalCleanupAdmission {
 
 impl TerminalCleanupAdmission {
     pub(crate) fn retire(mut self) -> std::thread::Result<()> {
-        let mut first = self.incident.take();
-        match self.payload {
-            TerminalCleanupAdmissionPayload::ResidentReason => {}
-            #[cfg(feature = "beam")]
-            TerminalCleanupAdmissionPayload::Active { reason, completion } => {
-                retain_first_panic(
-                    retire_selected_send_values(reason).map_or(Ok(()), Err),
-                    &mut first,
-                );
-                retain_first_panic(
-                    retire_selected_send_values(completion).map_or(Ok(()), Err),
-                    &mut first,
-                );
-            }
-        }
-        first.map_or(Ok(()), Err)
+        self.incident.take().map_or(Ok(()), Err)
     }
-}
-
-// Allocation refusal retains the original active completion without another
-// fallible allocation. Its detached owners contain no resident execution words.
-#[allow(clippy::large_enum_variant)]
-enum TerminalCleanupAdmissionPayload {
-    ResidentReason,
-    #[cfg(feature = "beam")]
-    Active {
-        reason: ActiveSelectedExitReason,
-        completion: crate::run_loop::PendingActiveBeamCompletion,
-    },
 }
 
 pub(crate) enum PendingSelectedResidentTerminal {
@@ -10063,10 +10036,8 @@ fn arm_pending_owner_exit_claim(
             .pending_owner_exit
             .as_ref(),
         Some(
-            PendingSelectedResidentTerminal::Admission(TerminalCleanupAdmission {
-                payload: TerminalCleanupAdmissionPayload::ResidentReason,
-                ..
-            }) | PendingSelectedResidentTerminal::Prepare { .. }
+            PendingSelectedResidentTerminal::Admission(_)
+                | PendingSelectedResidentTerminal::Prepare { .. }
                 | PendingSelectedResidentTerminal::LivePanic { .. }
         )
     );
@@ -10282,66 +10253,33 @@ fn admit_pending_terminal_cleanup(
             Err(()) => prepared.exit_trace_snapshot_pending = true,
         }
     }
-    let reason = match admission.payload {
-        TerminalCleanupAdmissionPayload::ResidentReason => {
-            let reason = claim
-                .reason
-                .take()
-                .expect("resident admission retains its original reason root");
-            prepared.host_exit_policy = if reason.is_kill() {
-                crate::host_attachment::HostTerminalExitPolicy::UntrappableKill
-            } else {
-                crate::host_attachment::HostTerminalExitPolicy::Orderly
-            };
-            if matches!(
-                &prepared.attachment,
-                PreparedTerminalAttachment::RustHost(_)
-            ) {
-                let pid = lease.process().pid.clone();
-                if hosts.receive_trace_pending(&pid) {
-                    assert!(hosts.arm_exit_behind_receive_trace(
-                        &pid,
-                        admission.directory,
-                        match lease.terminal_attachment() {
-                            ResidentTerminalAttachment::RustHost(key) => key,
-                            _ => unreachable!("a prepared host retains its attachment"),
-                        }
-                    ));
-                }
-            }
-            reason
-        }
-        #[cfg(feature = "beam")]
-        TerminalCleanupAdmissionPayload::Active { reason, completion } => {
-            assert_eq!(lease.execution_kind(), ResidentExecutionKind::Beam);
-            assert!(matches!(
-                prepared.attachment,
-                PreparedTerminalAttachment::None
-            ));
-            prepared.startup_selected = lease.select_ready_startup_terminal();
-            let (replacement, status) = match reason {
-                ActiveSelectedExitReason::Normal => (None, ExitStatusReason { is_normal: true }),
-                ActiveSelectedExitReason::Abnormal(reason) => {
-                    (Some(reason), ExitStatusReason { is_normal: false })
-                }
-            };
-            if admission.containment {
-                prepared.cleanup.active_reason_retirement = replacement;
-            } else {
-                prepared.cleanup.active_reason_replacement = replacement;
-            }
-            prepared.cleanup.active_status_replacement = Some(status.clone());
-            prepared.cleanup.active_completion = Some(completion);
-            prepared.selected_prefix_drained = false;
-            lease.process_mut().transition_to_exiting(status);
-            lease.process_mut().seal_running_resident_inbox_admission();
-            if admission.containment {
-                prepared.cleanup.active_status_replacement = None;
-                ExitReason::SystemLimit
-            } else {
-                ExitReason::Normal
+    let reason = {
+        let reason = claim
+            .reason
+            .take()
+            .expect("resident admission retains its original reason root");
+        prepared.host_exit_policy = if reason.is_kill() {
+            crate::host_attachment::HostTerminalExitPolicy::UntrappableKill
+        } else {
+            crate::host_attachment::HostTerminalExitPolicy::Orderly
+        };
+        if matches!(
+            &prepared.attachment,
+            PreparedTerminalAttachment::RustHost(_)
+        ) {
+            let pid = lease.process().pid.clone();
+            if hosts.receive_trace_pending(&pid) {
+                assert!(hosts.arm_exit_behind_receive_trace(
+                    &pid,
+                    admission.directory,
+                    match lease.terminal_attachment() {
+                        ResidentTerminalAttachment::RustHost(key) => key,
+                        _ => unreachable!("a prepared host retains its attachment"),
+                    }
+                ));
             }
         }
+        reason
     };
     claim.work = Some(ClaimedSelectedOwnerExitWork::Prepare {
         selected: Some(SelectedResidentTerminal {
@@ -43968,11 +43906,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Some(PreparedBeamTerminal::Selected(selected)) => {
                 selected.retain_contained_publication_incident(incident)
             }
-            Some(PreparedBeamTerminal::Admission { admission, .. }) => {
-                admission.containment = true;
-                admission.force_immediate = true;
-                retain_first_panic(Err(incident), &mut admission.incident);
-            }
             None => panic!("a selected publication incident requires an active terminal purpose"),
         }
     }
@@ -44005,28 +43938,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let ResidentAccess::Current(resident) = &mut self.context.residents else {
                 unreachable!("an active BEAM terminal owns its current resident")
             };
-            match prepare_active_resident_terminal(resident, self.hosts, self.fibers) {
-                Ok(prepared) => prepared,
-                Err(ResidentTerminalPrepareError::CleanupAllocation) => {
-                    *self.terminal = Some(PreparedBeamTerminal::Admission {
-                        admission: TerminalCleanupAdmission {
-                            directory: resident.directory_generation(),
-                            payload: TerminalCleanupAdmissionPayload::Active { reason, completion },
-                            incident: None,
-                            force_immediate: false,
-                            containment: false,
-                            pending_work_overflow: None,
-                            port_signal_terminal: false,
-                            schedule_exit_entry_published: false,
-                            attempt: 0,
-                            retry_not_before_ms: dreamvm_timer::now_ms(),
-                        },
-                        retry,
-                    });
-                    return Ok(ResidentTerminalSelection::Deferred);
-                }
-                Err(error) => return Err(error),
-            }
+            let cleanup = task.take_terminal_cleanup();
+            prepare_active_resident_terminal_with_cleanup(
+                resident,
+                self.hosts,
+                self.fibers,
+                cleanup,
+            )?
         };
         match snapshot_selected_exit_trace(self.vm_registries, self.process()) {
             Ok((exit_traces, trace_incident)) => {
@@ -47107,13 +47025,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
 }
 
 #[cfg(feature = "beam")]
-// The withdrawn lease must return refused admission inputs without allocating.
-#[allow(clippy::large_enum_variant)]
 enum PreparedBeamTerminal {
-    Admission {
-        admission: TerminalCleanupAdmission,
-        retry: PreparedPendingResident,
-    },
     Selected(SelectedResidentTerminal),
 }
 
@@ -48079,26 +47991,12 @@ impl ProcessKernel {
                     Some(PreparedBeamTerminal::Selected(selected)) => {
                         park_selected_owner_exit_on_lease(lease, selected, false, None, 0, 0);
                     }
-                    Some(PreparedBeamTerminal::Admission { admission, retry }) => {
-                        park_terminal_cleanup_admission_on_lease(lease, admission, retry);
-                    }
                     None => drop(lease),
                 }
                 std::panic::resume_unwind(first_panic);
             }
         };
 
-        let terminal = match terminal {
-            Some(PreparedBeamTerminal::Admission { admission, retry }) => {
-                park_terminal_cleanup_admission_on_lease(lease, admission, retry);
-                return Ok(Some(DrivenBeam {
-                    value,
-                    prepared_terminal: None,
-                    owner_exit_retry_delay_ms: Some(1),
-                }));
-            }
-            other => other,
-        };
         if let Some(PreparedBeamTerminal::Selected(mut selected)) = terminal {
             if selected.halted {
                 // VM halt suppresses ordinary owner-exit fanout and owns no
@@ -57135,7 +57033,6 @@ impl ProcessKernel {
             Err(ResidentTerminalPrepareError::CleanupAllocation) => {
                 let admission = TerminalCleanupAdmission {
                     directory: lease.address().directory_generation(),
-                    payload: TerminalCleanupAdmissionPayload::ResidentReason,
                     incident: preclose_panic,
                     force_immediate: reason.is_kill() || mode.force_immediate(),
                     containment: false,

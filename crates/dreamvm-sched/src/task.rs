@@ -3826,6 +3826,10 @@ pub struct Task<P: SchedulingPolicy> {
     /// This scalar purpose marker owns no execution word or heap inventory.
     pub(crate) pending_schedule_in: Option<dreamvm_process::DirectoryGeneration>,
 
+    /// Empty unique terminal cleanup admitted before instruction execution.
+    /// Sources enter only when this owner transfers to the selected terminal.
+    terminal_cleanup: Option<crate::process_kernel::PreparedResidentTerminalCleanupOwner>,
+
     /// One original slot outcome waiting only for its GC trace publication.
     /// All escaping values are already canonical owned sources, not heap words.
     pub(crate) pending_post_dispatch_gc: Option<crate::run_loop::GcRetrySeat>,
@@ -3913,6 +3917,7 @@ impl<P: SchedulingPolicy> Task<P> {
             module,
             profile_runnable: false,
             pending_schedule_in: None,
+            terminal_cleanup: None,
             pending_post_dispatch_gc: None,
             pending_hibernate_collection: None,
             on_load_destination: None,
@@ -3942,6 +3947,7 @@ impl<P: SchedulingPolicy> Task<P> {
             module,
             profile_runnable,
             pending_schedule_in,
+            terminal_cleanup,
             pending_post_dispatch_gc,
             pending_hibernate_collection,
             on_load_destination,
@@ -3962,6 +3968,9 @@ impl<P: SchedulingPolicy> Task<P> {
         let _: &Arc<ActivatedExecutionModule> = module;
         let _: &bool = profile_runnable;
         let _: &Option<dreamvm_process::DirectoryGeneration> = pending_schedule_in;
+        // The spare cohort is empty, so it owns neither words nor detached sources.
+        let _: &Option<crate::process_kernel::PreparedResidentTerminalCleanupOwner> =
+            terminal_cleanup;
         // The GC continuation retains only owned values and scalar phase metadata.
         let _: &Option<crate::run_loop::GcRetrySeat> = pending_post_dispatch_gc;
         let _: &Option<dreamvm_interp::HibernateContinuation> = pending_hibernate_collection;
@@ -3982,6 +3991,24 @@ impl<P: SchedulingPolicy> Task<P> {
             interp,
             detached: TaskDetachedRootAuthority { _private: () },
         }
+    }
+
+    pub(crate) fn try_prepare_terminal_cleanup(
+        &mut self,
+    ) -> Result<(), crate::process_kernel::ResidentTerminalPrepareError> {
+        if self.terminal_cleanup.is_none() {
+            self.terminal_cleanup =
+                Some(crate::process_kernel::PreparedResidentTerminalCleanupOwner::try_new()?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_terminal_cleanup(
+        &mut self,
+    ) -> crate::process_kernel::PreparedResidentTerminalCleanupOwner {
+        self.terminal_cleanup
+            .take()
+            .expect("instruction entry preadmits terminal cleanup")
     }
 
     /// Fallibly materialize and preflight the cold root-task slot.

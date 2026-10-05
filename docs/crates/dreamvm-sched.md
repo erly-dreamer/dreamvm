@@ -6,8 +6,12 @@ suspend scheduler owners; the observation does not invent a blocked state.
 
 
 Ordinary owner exit admits its cold cleanup cohort before withdrawing terminal
-sources or invoking callbacks. A refused admission keeps the original resident
-reason or detached active completion in the existing owner-exit holder and FIFO.
+sources or invoking callbacks. Active BEAM execution reserves its unique empty
+cohort on the Task before instruction producers run. Refusal yields with the
+producer-entry IP and sources retained; terminal selection transfers that same
+storage instead of allocating after producing a completion. The empty spare
+owns neither resident words nor detached sources. Ordinary taskless refusal
+keeps the original resident reason in the existing owner-exit holder and FIFO.
 The resident seating transaction already reserves discovery capacity for each
 live owner. The prepared relationship publication owner occupies that same cold
 cohort, so idle pending and deferred terminal slots contain no inline fanout
