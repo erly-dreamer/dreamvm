@@ -131,3 +131,37 @@ measured binary. This one debug repetition does not establish memory
 acceptance, a valid DREAM 100,000-worker row, or retained, simultaneous peak,
 shrink, backlog-retirement and post-owner-death bounds. The remaining ordinary
 process cost still requires source attribution and the complete current proof.
+
+## Cold ETS operation holder
+
+The current ETS operation now occupies one fallibly admitted cold allocation.
+Active and parked folds move that same allocation. Cancellation projects only
+immutable sources into its existing postlease receipt and discards execution
+seats locally. A partial Hybrid resource regression verifies that those sources
+survive original owner close and retire the resource exactly once.
+
+The [matched diagnostic](../evidence/c1-cold-call-trace-density-2026-10-05/cold-ets-holder.json.gz)
+records binary SHA256
+`2cfe450666ef9dd7bb4a159cb67ec3dca1f40b81d64b7bb3ec46520cb15eb7f2`.
+Its valid 10,000-worker pair uses the same committed fixture, pinned OTP,
+one debug repetition and existing safety guards. Static DWARF from that binary
+reports a 24-byte ETS holder seat, a 36,776-byte ProcessImpl and a 40,728-byte
+Task. The latter two decrease by 12,672 bytes relative to the previous
+materialization diagnostic.
+
+| Measurement | Cold materialization seat | Cold ETS operation holder |
+| --- | ---: | ---: |
+| DREAM marginal PSS per worker, KiB | 78.7240 | 65.9912 |
+| Pinned OTP marginal PSS per worker, KiB | 2.5396 | 2.8112 |
+
+The descriptive DREAM difference is 12.7328 KiB per worker. It does not isolate
+allocator or unrelated source effects. The matched pair passes topology,
+process conservation, memory, pressure, swap and cleanup checks.
+
+The attempted 100,000-worker DREAM row stops at 42,253 workers when host memory
+pressure's full fraction reaches 0.014060, exceeding the existing 0.010000
+guard. That row is invalid; no completed DREAM population or marginal estimate
+is inferred from it. The campaign records the refusal and reaps its owned
+children. The valid smaller pair remains descriptive evidence. Full retained,
+simultaneous peak, shrink, backlog-retirement and post-owner-death bounds, plus
+a valid larger population remain open.
