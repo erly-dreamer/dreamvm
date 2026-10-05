@@ -3502,10 +3502,12 @@ application shutdown. Cooperative shutdown pauses that notice without
 sealing the term and code admission needed by callbacks. Siblings keep
 servicing accepted work. After AC finishes, the runtime sends the prepared
 shutdown EXIT to Heart and waits for that exact process before sealing and
-publishing the final action. Controller drive scopes and public run loops
-retain the same pending-stop admission until their runtime owner completes
-cleanup; observing the initial notice does not seal the VM. An actual
-immediate halt can supersede this
+publishing the final action. Sender selection qualifies a locally installed
+Store directly, including standalone runtimes without a scheduler-set
+coordination directory; sibling publication follows the routed owner.
+Controller drive scopes and public run loops retain the same pending-stop
+admission until their runtime owner completes cleanup; observing the initial
+notice does not seal the VM. An actual immediate halt can supersede this
 pending stop; another control cannot replay the accepted transaction. The
 same relay consumes `{stop,reboot}` through its qualified private receiver.
 Reboot uses the existing negative sentinel and application drain, but has no

@@ -61029,6 +61029,11 @@ impl ProcessKernel {
         &self,
         resident: &DreamPid,
     ) -> Option<dreamvm_node_substrate::HostOpSender> {
+        if self.contains_resident(resident) {
+            // Standalone residents have no scheduler-set coordination row.
+            // Their installed Store is the exact local ingress authority.
+            return Some(self.host_op_sender());
+        }
         let home = self.state.coordination_owner_home(resident)?;
         let Some(router) = &self.host_op_router else {
             return Some(self.host_op_sender());

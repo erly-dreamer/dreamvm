@@ -161,18 +161,22 @@ fn observe(erl: &Path, case: &Path, ending: Ending) -> String {
     let os_pid = wait_for_pid(&pid_file)
         .unwrap_or_else(|| panic!("{} never reported its OS pid", erl.display()));
 
-    match ending {
+    let eval_terminated = match ending {
         // The node ends itself; the watchdog only acts once it is gone, so
         // the bound below starts from there rather than from the launch.
-        Ending::Eval(_) => {
-            wait_until(SETTLE, || node.try_wait().ok().flatten().is_some());
+        Ending::Eval(_) => wait_until(SETTLE, || node.try_wait().ok().flatten().is_some()),
+        Ending::Kill => {
+            signal(os_pid, rustix::process::Signal::KILL);
+            true
         }
-        Ending::Kill => signal(os_pid, rustix::process::Signal::KILL),
         // A stopped VM is still alive but no longer beats. This is the wedge
         // the watchdog exists for, and the only case where the watchdog has
         // to kill the node itself.
-        Ending::Wedge => signal(os_pid, rustix::process::Signal::STOP),
-    }
+        Ending::Wedge => {
+            signal(os_pid, rustix::process::Signal::STOP);
+            true
+        }
+    };
 
     let bound = if ending == Ending::Wedge {
         WEDGE_SETTLE
@@ -186,6 +190,14 @@ fn observe(erl: &Path, case: &Path, ending: Ending) -> String {
     // Whatever is left of the node must be gone before the next case starts.
     signal(os_pid, rustix::process::Signal::KILL);
     drain(&mut node);
+
+    // Check after cleanup so a failed deliberate stop leaves no child behind.
+    // A later watchdog kill does not prove the eval ended the node itself.
+    assert!(
+        eval_terminated,
+        "{} did not terminate for {ending:?} within {SETTLE:?}",
+        erl.display()
+    );
 
     let verdict = if rebooted { "rebooted" } else { "no-reboot" };
     match ending {

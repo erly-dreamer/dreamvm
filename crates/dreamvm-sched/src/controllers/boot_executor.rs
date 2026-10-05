@@ -1930,6 +1930,99 @@ mod tests {
             .expect("portable fixture activates and publishes atomically")
     }
 
+    /// A boot-eval stop notice precedes runtime application cleanup. The
+    /// controller drive context must preserve actual callback admission until
+    /// the runtime completes the retained stop transaction.
+    #[test]
+    fn boot_stop_notice_preserves_callback_admission_until_completion() {
+        std::thread::Builder::new()
+            .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .expect("stop admission runtime");
+                let _runtime_context = runtime.enter();
+                let Some(erlc) = erlc_path() else {
+                    eprintln!("skipping: mise OTP 29.0.5 not installed");
+                    return;
+                };
+                let dir = unique_tmpdir("stop-admission");
+                compile(
+                    &erlc,
+                    &dir,
+                    "boot_stop_admission",
+                    "-module(boot_stop_admission).\n\
+                     -export([go/0, callback/1]).\n\
+                     go() -> init:stop(), receive after infinity -> ok end.\n\
+                     callback(Value) -> {Value, [1,2,3]}.\n",
+                );
+                let mut bifs = BifTable::new();
+                bifs.extend_process_bif_resolver();
+                let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+                load_io_dependencies(&mut scheduler);
+                let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+                    .expect("the pinned compiler installation remains available");
+                let init_bytes = std::fs::read(
+                    otp.app_ebin("erts").expect("preloaded module directory").join("init.beam"),
+                ).expect("read real OTP init wrapper");
+                let init_repr = dreamvm_loader::parse_beam(&init_bytes).expect("parse real init");
+                let init_module = lower(&init_repr, &BifTable::new()).expect("lower real init");
+                scheduler.activate_portable_module(Arc::new(init_module))
+                    .expect("activate real init stop sender");
+                BootExecutor::new(&mut scheduler)
+                    .with_apply_slot_budget(128)
+                    .run(&apply_script("dreamvm_user_io", "ensure_init_relay"))
+                    .expect("register the shipped init receiver");
+                let module = load_beam(&mut scheduler, &dir, "boot_stop_admission");
+                assert!(matches!(
+                    BootExecutor::new(&mut scheduler)
+                        .with_apply_slot_budget(128)
+                        .run(&apply_script("boot_stop_admission", "go")),
+                    Err(BootExecError::HaltRequested(0))
+                ));
+                assert!(scheduler.has_pending_init_stop());
+                scheduler.begin_cooperative_shutdown();
+                let callback = scheduler.atom_table().intern("callback").expect("callback atom");
+                let callback_pid = scheduler.try_spawn_activated_module(
+                    module,
+                    EntryPoint {
+                        function: callback,
+                        args: vec![OwnedTerm::portable_atom(Atom::known("after_stop"))],
+                    },
+                    SpawnOpts::default(),
+                ).expect("the stop notice must not seal actual callback admission");
+                let returned = match drive_until_exit(
+                    &mut scheduler, &callback_pid, 128, RETRY_SLEEP_BUDGET_MS, None, None,
+                ) {
+                    DriveOutcome::Returned(value) => value,
+                    _ => panic!("admitted callback must execute its tuple build"),
+                };
+                assert_eq!(
+                    dreamvm_etf::owned_to_etf(returned).expect("callback result is plain ETF"),
+                    erly_etf::Term::Tuple(vec![
+                        erly_etf::Term::Atom(Atom::known("after_stop")),
+                        etf_proper_list(vec![
+                            erly_etf::Term::SmallInteger(1),
+                            erly_etf::Term::SmallInteger(2),
+                            erly_etf::Term::SmallInteger(3),
+                        ]),
+                    ])
+                );
+                assert!(scheduler.has_pending_init_stop());
+                assert!(matches!(
+                    scheduler.advance_init_stop_completion(),
+                    crate::InitStopCompletion::Complete(0)
+                ));
+                assert!(!scheduler.has_pending_init_stop());
+                let _ = std::fs::remove_dir_all(dir);
+            })
+            .expect("start actual stop admission owner thread")
+            .join()
+            .expect("boot stop admission regression succeeds");
+    }
+
     /// The optional progress hook is absent from ordinary boot execution and,
     /// when installed, runs once per bounded scheduler slot rather than from
     /// an unbounded inner service loop.
