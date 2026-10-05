@@ -1,4 +1,4 @@
-//! Allocation regression for the `private_append` binary-construction path.
+//! Owner-lifetime allocation conservation for real private-append bytecode.
 
 use std::alloc::System;
 
@@ -8,7 +8,7 @@ use dreamvm_term::OwnedTerm;
 use dreamvm_test_harness::Harness;
 use erly_etf::Term;
 use portable_terms::{integer, portable};
-use stats_alloc::{INSTRUMENTED_SYSTEM, Region, Stats, StatsAlloc};
+use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
 #[global_allocator]
 static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
@@ -32,54 +32,65 @@ impl WritableBinary {
             .result
             .expect("writable_binary:build/1")
     }
-
-    fn measured_run(&self, count: i64) -> (Stats, Term) {
-        let region = Region::new(GLOBAL);
-        let result = self.run(count);
-        let stats = region.change();
-        // Measure execution and result publication, not assertion projection.
-        (stats, portable(result))
-    }
 }
 
 #[test]
-fn private_append_does_not_allocate_a_dead_register_placeholder() {
+fn private_append_retires_vm_and_detached_result_allocations() {
+    const OUTPUT_SIZE: i64 = 4096;
+    let expected: Vec<u8> = (0..OUTPUT_SIZE).map(|index| (index % 256) as u8).collect();
+    // Warm the identical complete owner lifetime, including result projection,
+    // so one-time atom and runtime initialization precede the measurement.
+    {
+        let warm = WritableBinary::new();
+        for count in [0, 1, 8, OUTPUT_SIZE] {
+            drop(portable(warm.run(count)));
+        }
+    }
+
+    let region = Region::new(GLOBAL);
     let fixture = WritableBinary::new();
-    // Warm process-local and allocator state before taking snapshots.
-    let _ = fixture.run(8);
-
-    let (empty, empty_result) = fixture.measured_run(0);
-    let (one, one_result) = fixture.measured_run(1);
-    let (eight, eight_result) = fixture.measured_run(8);
-
-    assert_eq!(empty_result, Term::Binary(Vec::new()));
-    assert_eq!(one_result, Term::Binary(vec![0]));
-    assert_eq!(eight_result, Term::Binary((0..8).collect()));
-
-    // Module/process setup is constant and intentionally cancels against the
-    // zero-append run. Each private append currently needs four allocations
-    // for activated dispatch and ordinary call/result machinery. The former
-    // boxed-empty-binary register sentinel added two more allocations per
-    // append (six total).
-    // Use an upper bound so a later improvement remains welcome while
-    // reintroducing an allocating placeholder fails this regression.
-    let one_append_allocations = one
-        .allocations
-        .checked_sub(empty.allocations)
-        .expect("one append must not allocate less than the constant setup");
+    assert_eq!(portable(fixture.run(0)), Term::Binary(Vec::new()));
+    assert_eq!(portable(fixture.run(1)), Term::Binary(vec![0]));
+    assert_eq!(portable(fixture.run(8)), Term::Binary((0..8).collect()));
+    let output = fixture.run(OUTPUT_SIZE);
+    drop(fixture);
+    // Entry and VM owners are gone, but detached output remains readable.
+    let retained = region.change();
     assert!(
-        one_append_allocations <= 4,
-        "one private append allocated {one_append_allocations} times beyond setup; \
-         the dead-register placeholder must remain allocation-free"
+        retained.allocations > retained.deallocations,
+        "detached binary output must retain an allocation after VM death"
     );
-
-    let eight_append_allocations = eight
-        .allocations
-        .checked_sub(empty.allocations)
-        .expect("eight appends must not allocate less than the constant setup");
     assert!(
-        eight_append_allocations <= 8 * 4,
-        "eight private appends allocated {eight_append_allocations} times beyond setup; \
-         the dead-register placeholder must remain allocation-free"
+        retained.bytes_allocated > retained.bytes_deallocated,
+        "detached binary output must retain backing bytes after VM death"
+    );
+    {
+        let Term::Binary(actual) = portable(output) else {
+            panic!("writable_binary:build/1 returns a binary");
+        };
+        assert_eq!(actual, expected);
+    }
+    let final_stats = region.change();
+    let requested_byte_upper_bound = final_stats
+        .bytes_allocated
+        .checked_mul(2)
+        .expect("the bounded fixture's requested-byte envelope fits usize");
+    // stats_alloc counts positive realloc size deltas. Doubling all scope-born
+    // requested bytes also covers simultaneous old/new realloc backing. This
+    // is a conservative upper bound, not an exact peak or an RSS observation.
+    assert_eq!(
+        final_stats.allocations, final_stats.deallocations,
+        "VM and detached result death conserve scope-born allocation owners"
+    );
+    assert_eq!(
+        final_stats.bytes_allocated, final_stats.bytes_deallocated,
+        "VM and detached result death conserve scope-born requested bytes"
+    );
+    eprintln!(
+        "after VM death: retained allocations={}, retained bytes={}; \
+        scope-born requested-byte upper bound={requested_byte_upper_bound}; \
+        after detached result death: net allocations=0, net bytes=0",
+        retained.allocations - retained.deallocations,
+        retained.bytes_allocated - retained.bytes_deallocated
     );
 }

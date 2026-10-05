@@ -1906,6 +1906,14 @@ notes and performance measurements remain available in git history and
 
 ## Verification
 
+The existing private-append allocation oracle measures a complete warmed
+Harness lifetime and retains a real detached binary after VM destruction.
+After inspecting and dropping that output, allocation owners and requested
+bytes must return exactly to the pre-Harness baseline. This replaces the
+retired dispatch's whole-call allocation-count bound. Its doubled gross
+requested-byte total conservatively covers scope-born reallocation overlap;
+it is neither an exact simultaneous peak nor an RSS or shared-backing bound.
+
 Run the crate suite and strict rustdoc:
 
 ```console
