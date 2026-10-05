@@ -24544,9 +24544,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || (!page.resumed && page.end_condition.is_some() && !page.endpoint_checked))
     }
 
-    // OTP's resumed tree select checks its original endpoint only after an
-    // internal traversal of 1000 evaluated rows. Scheduler slices do not
-    // change this boundary, and chunk equality takes precedence over it.
+    // Tree select transitions to an internal continuation after 1000
+    // evaluated rows. Resumed batches check their original endpoint here.
+    // Scheduler slices do not change this boundary; chunk equality wins.
     fn prepare_ets_page_boundary(&mut self) -> Result<bool, ResidentEtsFailure> {
         let holder = self
             .resident_ets
@@ -24555,7 +24555,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let Some(page) = holder.pagination.as_mut() else {
             return Ok(false);
         };
-        if page.hash || !page.resumed || page.ordered_rows != 1000 || page.stopped {
+        if page.hash || page.ordered_rows != 1000 || page.stopped {
             return Ok(false);
         }
         if holder.match_retirement.is_some() {
@@ -24629,7 +24629,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .pagination
             .as_ref()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
-        if page.hash || !page.resumed || page.ordered_rows != 1000 {
+        if page.hash || page.ordered_rows != 1000 {
             return Err(ResidentEtsFailure::StaleRequest);
         }
         let tid = page.table.continuation_tid();
@@ -26680,6 +26680,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .as_mut()
                     .ok_or(ResidentEtsFailure::StaleRequest)?;
                 page.ordered_rows = 0;
+                // Subsequent batches follow the internal continuation path,
+                // while the original public entry MFA and program stay owned.
+                page.resumed = true;
                 page.seek_complete = false;
                 page.endpoint_root_ready = false;
                 ResidentEtsStage::FoldStart {
@@ -26903,13 +26906,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .ok_or(ResidentEtsFailure::StaleRequest)?;
             }
             if !page.hash {
-                if page.resumed {
-                    page.ordered_rows = page
-                        .ordered_rows
-                        .checked_add(1)
-                        .filter(|rows| *rows <= 1000)
-                        .ok_or(ResidentEtsFailure::StaleRequest)?;
-                }
+                page.ordered_rows = page
+                    .ordered_rows
+                    .checked_add(1)
+                    .filter(|rows| *rows <= 1000)
+                    .ok_or(ResidentEtsFailure::StaleRequest)?;
                 page.stopped = page.chunked && page.overflow_count == page.chunk_size;
             }
         }
