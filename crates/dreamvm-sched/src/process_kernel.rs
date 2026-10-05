@@ -8894,6 +8894,9 @@ impl TerminalCleanupAdmission {
     }
 }
 
+// Allocation refusal retains the original active completion without another
+// fallible allocation. Its detached owners contain no resident execution words.
+#[allow(clippy::large_enum_variant)]
 enum TerminalCleanupAdmissionPayload {
     ResidentReason,
     #[cfg(feature = "beam")]
@@ -47104,6 +47107,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
 }
 
 #[cfg(feature = "beam")]
+// The withdrawn lease must return refused admission inputs without allocating.
+#[allow(clippy::large_enum_variant)]
 enum PreparedBeamTerminal {
     Admission {
         admission: TerminalCleanupAdmission,
