@@ -1158,7 +1158,6 @@ impl ResidentEtsCreatePreparationFailure {
 
 struct ResidentEtsTableOptions {
     table_type: TableType,
-    access: AccessMode,
     named_table: bool,
     keypos: usize,
     read_concurrency: bool,
@@ -1168,6 +1167,7 @@ struct ResidentEtsTableOptions {
 }
 
 struct ResidentEtsTableMetadata {
+    access: AccessMode,
     name: Atom,
     owner: Pid,
     heir: Option<(Pid, Option<OwnedTerm>)>,
@@ -1223,6 +1223,74 @@ impl ResidentEtsPreparedRename {
             ResidentEtsInfoValue::Tid(self.table.tid.clone())
         }
     }
+}
+
+/// Fully validated metadata changes, retained before their return is built.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct ResidentEtsSetOptions {
+    /// `None` preserves the current protection.
+    pub protection: Option<AccessMode>,
+    /// `None` preserves the heir; `Some(None)` clears it. A PID without data
+    /// retains OTP's shorthand that transfers ownership without a gift event.
+    pub heir: Option<Option<(Pid, Option<OwnedTerm>)>>,
+}
+
+impl ResidentEtsSetOptions {
+    /// Retire detached gift data outside all registry and resident guards.
+    ///
+    /// # Errors
+    /// Returns a contained cleanup panic from its retained gift owner.
+    pub fn retire(mut self) -> std::thread::Result<()> {
+        let gift = self.heir.take().flatten().and_then(|(_, data)| data);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(gift)))
+    }
+}
+
+/// Exact source retained through one metadata update and postlease cleanup.
+#[doc(hidden)]
+#[must_use = "options and table owners must retire after the resident lease"]
+pub struct ResidentEtsPreparedSetOptions {
+    table: Arc<ResidentEtsTable>,
+    locator: Option<Atom>,
+    caller: Pid,
+    options: ResidentEtsSetOptions,
+    committed: bool,
+}
+
+impl ResidentEtsPreparedSetOptions {
+    /// Borrow the requested heir for the scheduler's current liveness proof.
+    #[must_use]
+    pub fn heir(&self) -> Option<&Pid> {
+        self.options
+            .heir
+            .as_ref()
+            .and_then(Option::as_ref)
+            .map(|(pid, _)| pid)
+    }
+
+    /// Retire unused gift and exact table owners separately after the lease.
+    ///
+    /// # Errors
+    /// Returns the first contained panic after both owners retire.
+    pub fn retire(self) -> std::thread::Result<()> {
+        let Self { table, options, .. } = self;
+        let first = options.retire();
+        let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(table)));
+        first.and(second)
+    }
+}
+
+/// An options commit refuses before changing any field.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentEtsSetOptionsRejection {
+    /// The original table or named locator is no longer live.
+    Missing,
+    /// Only the current table owner may change these options.
+    Access,
+    /// The exact indexed identity or once-only commit law was violated.
+    Invariant,
 }
 
 /// One exact table version prepared for atomic deletion of every object.
@@ -1392,10 +1460,13 @@ impl ResidentEtsTable {
             .clone()
     }
 
-    /// Read access policy.
+    /// Read the current access policy.
     #[must_use]
-    pub const fn access(&self) -> AccessMode {
-        self.options.access
+    pub fn access(&self) -> AccessMode {
+        self.metadata
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .access
     }
 
     /// Parsed read-concurrency hint.
@@ -1473,6 +1544,20 @@ impl ResidentEtsTable {
         };
         for (name, item) in ITEMS {
             let value = match item {
+                Item::Protection => {
+                    ResidentEtsInfoValue::Atom(Atom::known(match metadata.access {
+                        AccessMode::Public => "public",
+                        AccessMode::Protected => "protected",
+                        AccessMode::Private => "private",
+                    }))
+                }
+                Item::WriteConcurrency => {
+                    ResidentEtsInfoValue::WriteConcurrency(effective_write_concurrency(
+                        self.options.table_type,
+                        metadata.access,
+                        self.options.write_concurrency,
+                    ))
+                }
                 Item::Name => ResidentEtsInfoValue::Atom(metadata.name.clone()),
                 Item::Owner => ResidentEtsInfoValue::Pid(metadata.owner.clone()),
                 Item::Node => ResidentEtsInfoValue::Atom(metadata.owner.node_atom()),
@@ -1558,7 +1643,7 @@ impl ResidentEtsTable {
                 Some(ResidentEtsInfoValue::Pid(metadata.owner.clone()))
             }
             ResidentEtsInfoItem::Protection => Some(ResidentEtsInfoValue::Atom(Atom::known(
-                match self.options.access {
+                match self.access() {
                     AccessMode::Public => "public",
                     AccessMode::Protected => "protected",
                     AccessMode::Private => "private",
@@ -1598,7 +1683,7 @@ impl ResidentEtsTable {
             ResidentEtsInfoItem::WriteConcurrency => Some(ResidentEtsInfoValue::WriteConcurrency(
                 effective_write_concurrency(
                     self.options.table_type,
-                    self.options.access,
+                    self.access(),
                     self.options.write_concurrency,
                 ),
             )),
@@ -2099,7 +2184,12 @@ impl ResidentEtsRegistry {
                     heir,
                 },
         } = request;
-        let metadata = ResidentEtsTableMetadata { name, owner, heir };
+        let metadata = ResidentEtsTableMetadata {
+            access,
+            name,
+            owner,
+            heir,
+        };
         let storage = if table_type.is_ordered() {
             ResidentEtsTableStorage::Ordered(ResidentEtsOrderedTable::new(id, self.vm.clone()))
         } else {
@@ -2111,7 +2201,6 @@ impl ResidentEtsRegistry {
                 tid,
                 options: ResidentEtsTableOptions {
                     table_type,
-                    access,
                     named_table,
                     keypos,
                     read_concurrency,
@@ -2465,7 +2554,7 @@ impl ResidentEtsRegistry {
             return Err(ResidentEtsRenameRejection::Invariant);
         }
         if !receipt.super_user
-            && receipt.table.options.access != AccessMode::Public
+            && metadata.access != AccessMode::Public
             && metadata.owner != receipt.caller
         {
             return Err(ResidentEtsRenameRejection::Access);
@@ -2497,6 +2586,92 @@ impl ResidentEtsRegistry {
         metadata.name = receipt.name.clone();
         *generation = next_generation;
         Ok(())
+    }
+
+    /// Retain validated options until the scheduler installs their `true` result.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn prepare_setopts(
+        &self,
+        table: Arc<ResidentEtsTable>,
+        locator: Option<Atom>,
+        caller: Pid,
+        options: ResidentEtsSetOptions,
+    ) -> ResidentEtsPreparedSetOptions {
+        ResidentEtsPreparedSetOptions {
+            table,
+            locator,
+            caller,
+            options,
+            committed: false,
+        }
+    }
+
+    /// Publish a fully admitted owner-only options change without allocation.
+    /// The old gift returns to the caller for postlease retirement. If the
+    /// requested heir is dead, its unused gift remains in the receipt.
+    ///
+    /// # Errors
+    /// Returns exact-identity, original-locator, owner, or replay refusal before
+    /// mutation. The receipt retains all original source owners on refusal.
+    pub fn commit_setopts(
+        &self,
+        receipt: &mut ResidentEtsPreparedSetOptions,
+        heir_alive: bool,
+    ) -> Result<Option<OwnedTerm>, ResidentEtsSetOptionsRejection> {
+        if receipt.committed {
+            return Err(ResidentEtsSetOptionsRejection::Invariant);
+        }
+        let tables = self.tables();
+        let Some(table) = tables.get(&receipt.table.id()) else {
+            return Err(ResidentEtsSetOptionsRejection::Missing);
+        };
+        if !Arc::ptr_eq(table, &receipt.table) {
+            return Err(ResidentEtsSetOptionsRejection::Invariant);
+        }
+        let names = self
+            .names
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let references = self
+            .references
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut metadata = table
+            .metadata
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if references.get(table.tid.identity()) != Some(&table.id())
+            || (table.options.named_table && names.get(&metadata.name) != Some(&table.id()))
+        {
+            return Err(ResidentEtsSetOptionsRejection::Invariant);
+        }
+        if receipt
+            .locator
+            .as_ref()
+            .is_some_and(|name| *name != metadata.name)
+        {
+            return Err(ResidentEtsSetOptionsRejection::Missing);
+        }
+        if metadata.owner != receipt.caller {
+            return Err(ResidentEtsSetOptionsRejection::Access);
+        }
+        let displaced = if receipt.options.heir.is_some() {
+            let new = if heir_alive {
+                receipt.options.heir.take().flatten()
+            } else {
+                None
+            };
+            let old = core::mem::replace(&mut metadata.heir, new);
+            old.and_then(|(_, gift)| gift)
+        } else {
+            None
+        };
+        if let Some(access) = receipt.options.protection {
+            metadata.access = access;
+        }
+        receipt.committed = true;
+        Ok(displaced)
     }
 
     /// Resolve one canonical named-table atom.

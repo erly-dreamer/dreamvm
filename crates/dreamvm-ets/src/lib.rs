@@ -56,9 +56,10 @@ pub use selected_registry::{
     ResidentEtsDirectorySnapshot, ResidentEtsDirectorySnapshotFailure, ResidentEtsHostTableInfo,
     ResidentEtsInfoItem, ResidentEtsInfoSnapshot, ResidentEtsInfoStatistics, ResidentEtsInfoValue,
     ResidentEtsOwnerExitBatch, ResidentEtsOwnerTransfer, ResidentEtsPreparedClear,
-    ResidentEtsPreparedCreate, ResidentEtsPreparedRename, ResidentEtsPublicHandle,
-    ResidentEtsRawKeyCursor, ResidentEtsRawKeyRejection, ResidentEtsRegistry,
-    ResidentEtsRenameRejection, ResidentEtsTable, ResidentEtsTableLookup, ResidentEtsTid,
+    ResidentEtsPreparedCreate, ResidentEtsPreparedRename, ResidentEtsPreparedSetOptions,
+    ResidentEtsPublicHandle, ResidentEtsRawKeyCursor, ResidentEtsRawKeyRejection,
+    ResidentEtsRegistry, ResidentEtsRenameRejection, ResidentEtsSetOptions,
+    ResidentEtsSetOptionsRejection, ResidentEtsTable, ResidentEtsTableLookup, ResidentEtsTid,
     ResidentEtsTidClass, ResidentEtsTryHostSnapshotFailure,
 };
 
