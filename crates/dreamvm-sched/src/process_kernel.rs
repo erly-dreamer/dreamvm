@@ -149,8 +149,7 @@ use dreamvm_process::{
 use dreamvm_process::{
     ExitReason, ExitStatusReason, MonitorRef, NameRegError, PendingWorkDefaultsStore,
     PendingWorkLimits, ProcessLimit, ProcessServices, ProcessState, ProcessStatus, RegName,
-    ResidentOwner, ResidentRetirement, SignalDispatch, SpawnDefaultsStore,
-    SpawnOpts,
+    ResidentOwner, ResidentRetirement, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
 };
 
 use dreamvm_process::{
@@ -2094,8 +2093,8 @@ pub(crate) struct PreparedSelectedProcessBifEffect {
 }
 
 #[cfg(feature = "beam")]
-// Keep exact allocation-complete relationship and signal carriers inline;
-// boxing adds a refusal after preparation.
+// Keep complete relationship actions by value. Their retained trace storage
+// is admitted before producer effects.
 #[allow(clippy::large_enum_variant)]
 enum PreparedSelectedProcessBifRelationship {
     GroupLeader {
@@ -2147,8 +2146,8 @@ enum PreparedSelectedProcessBifRelationship {
 }
 
 #[cfg(feature = "beam")]
-// Keep exact allocation-complete relationship and signal carriers inline;
-// boxing adds a refusal after preparation.
+// Keep complete relationship actions by value. Their retained trace storage
+// is admitted before producer effects.
 #[allow(clippy::large_enum_variant)]
 enum PreparedSelectedRelationshipTraceEvent {
     Complete,
@@ -2159,6 +2158,11 @@ enum PreparedSelectedRelationshipTraceEvent {
 
 #[cfg(feature = "beam")]
 pub(crate) struct PreparedSelectedRelationshipTrace {
+    storage: Vec<PreparedSelectedRelationshipTraceState>,
+}
+
+#[cfg(feature = "beam")]
+pub(crate) struct PreparedSelectedRelationshipTraceState {
     cursor: usize,
     events: Vec<PreparedSelectedRelationshipTraceEvent>,
     ports: Option<dreamvm_port::PreparedSelectedTracePortBatch>,
@@ -2167,15 +2171,35 @@ pub(crate) struct PreparedSelectedRelationshipTrace {
 
 #[cfg(feature = "beam")]
 impl PreparedSelectedRelationshipTrace {
+    /// Reserve the retained header before any event or port seat is prepared.
+    fn try_empty() -> Result<Self, ()> {
+        let mut storage = Vec::new();
+        storage.try_reserve_exact(1).map_err(|_| ())?;
+        storage.push(PreparedSelectedRelationshipTraceState {
+            cursor: 0,
+            events: Vec::new(),
+            ports: None,
+            work_charged: 0,
+        });
+        Ok(Self { storage })
+    }
+
+    fn into_state(mut self) -> PreparedSelectedRelationshipTraceState {
+        self.storage
+            .pop()
+            .expect("relationship trace keeps its preadmitted header")
+    }
+
     fn has_module(&self) -> bool {
         self.events
             .iter()
             .any(|event| matches!(event, PreparedSelectedRelationshipTraceEvent::Module(_)))
     }
 
-    pub(crate) fn retire(mut self) -> std::thread::Result<()> {
+    pub(crate) fn retire(self) -> std::thread::Result<()> {
+        let mut source = self.into_state();
         let mut first = None;
-        for event in self.events.drain(..) {
+        for event in source.events.drain(..) {
             let retired = match event {
                 PreparedSelectedRelationshipTraceEvent::Module(event) => event.retire(),
                 event => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event))),
@@ -2183,7 +2207,7 @@ impl PreparedSelectedRelationshipTrace {
             retain_first_panic(retired, &mut first);
         }
         retain_first_panic(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.ports.take()))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source.ports.take()))),
             &mut first,
         );
         first.map_or(Ok(()), Err)
@@ -2191,8 +2215,22 @@ impl PreparedSelectedRelationshipTrace {
 }
 
 #[cfg(feature = "beam")]
-// Keep exact allocation-complete relationship and signal carriers inline;
-// boxing adds a refusal after preparation.
+impl std::ops::Deref for PreparedSelectedRelationshipTrace {
+    type Target = PreparedSelectedRelationshipTraceState;
+    fn deref(&self) -> &Self::Target {
+        &self.storage[0]
+    }
+}
+#[cfg(feature = "beam")]
+impl std::ops::DerefMut for PreparedSelectedRelationshipTrace {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.storage[0]
+    }
+}
+
+#[cfg(feature = "beam")]
+// Keep complete relationship actions by value. Their retained trace storage
+// is admitted before producer effects.
 #[allow(clippy::large_enum_variant)]
 enum PreparedSelectedCallerRelationship {
     Noop,
@@ -2218,8 +2256,8 @@ enum PreparedSelectedCallerRelationship {
 }
 
 #[cfg(feature = "beam")]
-// Keep exact allocation-complete relationship and signal carriers inline;
-// boxing adds a refusal after preparation.
+// Keep complete relationship actions by value. Their retained trace storage
+// is admitted before producer effects.
 #[allow(clippy::large_enum_variant)]
 enum PreparedSelectedCallerLinkRoute {
     Local {
@@ -2556,6 +2594,10 @@ fn prepare_selected_spawn_seq_trace(
     group_leader: DreamPid,
 ) -> Result<PreparedSelectedSpawnSeqTrace, dreamvm_interp::ResidentStatelessBifFailure> {
     use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+    let mut request_header =
+        PreparedSelectedRelationshipTrace::try_empty().map_err(|_| Failure::TerminalInstall)?;
+    let mut reply_header =
+        PreparedSelectedRelationshipTrace::try_empty().map_err(|_| Failure::TerminalInstall)?;
     let mut request_events = Vec::new();
     let mut reply_events = Vec::new();
     request_events
@@ -2724,19 +2766,11 @@ fn prepare_selected_spawn_seq_trace(
             events.push(PreparedSelectedRelationshipTraceEvent::Process(delivery));
         }
     }
+    request_header.events = request_events;
+    reply_header.events = reply_events;
     Ok(PreparedSelectedSpawnSeqTrace {
-        request: PreparedSelectedRelationshipTrace {
-            cursor: 0,
-            events: request_events,
-            ports: None,
-            work_charged: 0,
-        },
-        reply: PreparedSelectedRelationshipTrace {
-            cursor: 0,
-            events: reply_events,
-            ports: None,
-            work_charged: 0,
-        },
+        request: request_header,
+        reply: reply_header,
         reply_metadata,
     })
 }
@@ -2754,6 +2788,7 @@ fn prepare_selected_rootless_trace_with_modules(
     scheduler_id: Option<u32>,
 ) -> Result<PreparedSelectedRelationshipTrace, ()> {
     use dreamvm_trace::registry::SelectedTraceDestination as Destination;
+    let mut header = PreparedSelectedRelationshipTrace::try_empty()?;
     let mut events = Vec::new();
     let mut payloads = Vec::new();
     events.try_reserve_exact(routes.len()).map_err(|_| ())?;
@@ -2826,12 +2861,10 @@ fn prepare_selected_rootless_trace_with_modules(
                 .map_err(|_| ())?,
         )
     };
-    Ok(PreparedSelectedRelationshipTrace {
-        cursor: 0,
-        events,
-        ports,
-        work_charged,
-    })
+    header.events = events;
+    header.ports = ports;
+    header.work_charged = work_charged;
+    Ok(header)
 }
 
 #[cfg(feature = "beam")]
@@ -2847,9 +2880,9 @@ fn publish_selected_relationship_trace(
             .all(|event| !matches!(event, PreparedSelectedRelationshipTraceEvent::Module(_))),
         "module callbacks settle outside resident ownership"
     );
-    let PreparedSelectedRelationshipTrace {
+    let PreparedSelectedRelationshipTraceState {
         events, mut ports, ..
-    } = prepared;
+    } = prepared.into_state();
     for event in events {
         match event {
             PreparedSelectedRelationshipTraceEvent::Complete => {}
@@ -2887,8 +2920,8 @@ struct PreparedSelectedProcessMonitorOptions {
 }
 
 #[cfg(feature = "beam")]
-// Keep exact allocation-complete relationship and signal carriers inline;
-// boxing adds a refusal after preparation.
+// Keep complete relationship actions by value. Their retained trace storage
+// is admitted before producer effects.
 #[allow(clippy::large_enum_variant)]
 enum PreparedSelectedProcessMonitor {
     SelfTarget,
@@ -7283,8 +7316,8 @@ struct PendingSelectedReceiveTraceBatch {
 }
 
 #[cfg(feature = "beam")]
-// Keep exact allocation-complete relationship and signal carriers inline;
-// boxing adds a refusal after preparation.
+// Keep complete relationship actions by value. Their retained trace storage
+// is admitted before producer effects.
 #[allow(clippy::large_enum_variant)]
 enum PendingSelectedReceiveTraceRoute {
     Process(dreamvm_process::PreparedResidentSignalDelivery),
@@ -10859,8 +10892,8 @@ fn advance_deferred_owner_exit_override(
 
 /// Selected owner-exit carriers prepared before external cleanup.
 #[cfg(feature = "beam")]
-// Keep exact allocation-complete relationship and signal carriers inline;
-// boxing adds a refusal after preparation.
+// Keep complete relationship actions by value. Their retained trace storage
+// is admitted before producer effects.
 #[allow(clippy::large_enum_variant)]
 enum SelectedScheduledExitTrace {
     Module(crate::selected_tracer_event::SelectedTracerEvent),
@@ -52761,6 +52794,7 @@ impl ProcessKernel {
         prepared: &mut PreparedSelectedRelationshipTrace,
     ) -> Result<(usize, std::thread::Result<()>), ()> {
         use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
+        let prepared = &mut **prepared;
         // Every builtin route is already admitted. Prepare every module's
         // arguments before the first route, preserving the original route order.
         let mut terminal_failure = None;

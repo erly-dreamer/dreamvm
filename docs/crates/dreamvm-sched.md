@@ -34,8 +34,16 @@ transient terminal purpose that cannot enter the ordinary owner-exit FIFO.
 Fresh halt carries exact prevalidation metadata without allocating; adoption
 moves a parked terminal's same admitted cohort and retains its reason owners.
 Both paths withdraw cancellation receipts into lexical cleanup and retire them
-after physical resident close, including active-scope unwind. The first incident remains retained
-until every independent cleanup completes.
+after physical resident close, including active-scope unwind. The first incident
+remains retained until every independent cleanup completes.
+
+Retained relationship traces keep their cursor, prepared event sources, port
+batch, and charged work in one cold header. Preparation admits that header
+before building any event or reserving port delivery seats; spawn sequence
+traces admit both request and reply headers before preparing either fanout.
+Publication, Service retry, and terminal cancellation move the same owner.
+Port reservation and route order remain unchanged, and explicit retirement
+consumes each callback source and the port batch outside resident guards.
 
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
