@@ -55,6 +55,12 @@ source/destination overlap, shrink, retained maps/Fragments, deep backlogs or
 post-owner-death external manifests. Existing physical collection/lifecycle
 evidence and the committed GC scope describe those distinct obligations.
 
+The subsequent stop publication remains inside Vec-backed cold stateless
+cohorts, so its larger payload changes no inline Task or ProcessImpl field.
+Its pending action cell grows once per VM. This embedding preserves the idle
+resident geometry covered here; the campaign does not measure the larger
+active stateless cohort allocations or stop/shutdown retention.
+
 ADR 0049 requires fresh current 10K/100K density evidence; the current
 architecture stop condition prohibits material lightweight-process density
 regression. The harness itself supplies no numeric acceptance threshold.

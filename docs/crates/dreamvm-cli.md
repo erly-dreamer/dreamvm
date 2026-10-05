@@ -737,7 +737,11 @@ boot driver records the exact kernel Heart PID in that relay before later
 boot directives run. The runtime first runs application shutdown callbacks,
 then sends Heart the original init owner's shutdown EXIT and waits for Heart
 to finish its `SHUT_DOWN` protocol before publishing the final halt. A later
-immediate `erlang:halt` can supersede a pending deliberate stop. `halt/0`,
+immediate `erlang:halt` can supersede a pending deliberate stop. All CLI halt
+settlement sites reread that same transaction's final published code. If a
+sibling has reserved an immediate winner and is still sealing admission, the
+CLI waits without driving ordinary process slots; it never returns the
+superseded Drain status. `halt/0`,
 `init:reboot/0`, a killed VM, and a wedged VM reach the reboot path. The
 watchdog is Unix-only: it reboots by `kill(2)` and `/bin/sh -c`, so elsewhere
 `-heart` is withheld with a warning and OTP takes its unconfigured path.

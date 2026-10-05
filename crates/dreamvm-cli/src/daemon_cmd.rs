@@ -7845,15 +7845,7 @@ fn run_erl_shim_inner(
             // then the system halts because `init:stop` sends `{stop, stop}`
             // to init, which calls `do_stop` -> `erl_prim_loader:stop` -> OS
             // exit. DREAM's halt-drain path surfaces the exit code here.
-            if scheduler.has_pending_init_stop() {
-                drain_on_signal_shutdown(scheduler, shutdown_time_ms);
-            }
-            let code = scheduler
-                .arc_environment()
-                .halt_cell
-                .get()
-                .map(|(final_code, _)| final_code)
-                .unwrap_or(code);
+            let code = settle_cli_observed_halt(scheduler, shutdown_time_ms).unwrap_or(code);
             let os_code = halt_code_for_exit(code);
             daemon_enote!(
                 "dreamvm daemon: halt requested during erl shim (code={code}, os={os_code})"
@@ -10979,34 +10971,32 @@ async fn drive_scheduler_until_signal(
         // `-noshell` node distributed (matching OTP).
         let mut on_demand: Option<OnDemandDist> = boot_on_demand_dist;
 
-        let finish =
-            |code: Option<i32>, on_demand: &mut Option<OnDemandDist>, scheduler: &mut Scheduler| {
-                let pending_stop = scheduler.has_pending_init_stop();
-                if pending_stop {
+        let finish = |code: Option<i32>,
+                      observed_halt: bool,
+                      on_demand: &mut Option<OnDemandDist>,
+                      scheduler: &mut Scheduler| {
+            let code = if observed_halt {
+                settle_cli_observed_halt(scheduler, shutdown_time_ms)
+                    .map(|final_code| halt_code_for_exit(final_code) as i32)
+                    .or(code)
+            } else {
+                if scheduler.has_pending_init_stop() {
                     drain_on_signal_shutdown(scheduler, shutdown_time_ms);
                 }
-                let code = if pending_stop {
-                    scheduler
-                        .arc_environment()
-                        .halt_cell
-                        .get()
-                        .map(|(final_code, _)| halt_code_for_exit(final_code) as i32)
-                        .or(code)
-                } else {
-                    code
-                };
-                if let Some(distribution) = on_demand.take() {
-                    finish_on_demand_dist(distribution, scheduler, &handle);
-                }
-                if let Some(c) = code {
-                    halt_code_drive.store(c, Ordering::Relaxed);
-                }
-                drive_done_signal.store(true, Ordering::Release);
+                code
             };
+            if let Some(distribution) = on_demand.take() {
+                finish_on_demand_dist(distribution, scheduler, &handle);
+            }
+            if let Some(c) = code {
+                halt_code_drive.store(c, Ordering::Relaxed);
+            }
+            drive_done_signal.store(true, Ordering::Release);
+        };
 
         'drive: loop {
             if forced_scheduler_stop_requested(&stop_drive, &scheduler) {
-                finish(None, &mut on_demand, &mut scheduler);
+                finish(None, false, &mut on_demand, &mut scheduler);
                 break 'drive;
             }
             // Teardown phase: apply kernel env hooks once, then deliver
@@ -11086,7 +11076,7 @@ async fn drive_scheduler_until_signal(
             }
             for _ in 0..1024 {
                 if forced_scheduler_stop_requested(&stop_drive, &scheduler) {
-                    finish(None, &mut on_demand, &mut scheduler);
+                    finish(None, false, &mut on_demand, &mut scheduler);
                     break 'drive;
                 }
                 if dynamic_dist_cadence.check_due()
@@ -11114,7 +11104,7 @@ async fn drive_scheduler_until_signal(
                         // complete only after the shared live-set watch proves
                         // that sibling-owned application masters also exited.
                         if teardown_started && cli_graceful_shutdown_complete(&mut scheduler) {
-                            finish(None, &mut on_demand, &mut scheduler);
+                            finish(None, false, &mut on_demand, &mut scheduler);
                             break 'drive;
                         }
                         // Idle with live work parked (e.g. a process blocked
@@ -11154,7 +11144,7 @@ async fn drive_scheduler_until_signal(
                         // stderr as before.  OTP's erl prints nothing for
                         // this event on the interactive tty.
                         daemon_enote!("dreamvm daemon: node terminated: {reason:?}");
-                        finish(Some(1), &mut on_demand, &mut scheduler);
+                        finish(Some(1), false, &mut on_demand, &mut scheduler);
                         break 'drive;
                     }
                     RunResult::HaltRequested(code) => {
@@ -11164,7 +11154,7 @@ async fn drive_scheduler_until_signal(
                         daemon_enote!(
                             "dreamvm daemon: halt requested (init exit code={code}, os={os_code})"
                         );
-                        finish(Some(os_code as i32), &mut on_demand, &mut scheduler);
+                        finish(Some(os_code as i32), true, &mut on_demand, &mut scheduler);
                         break 'drive;
                     }
                     _ => {}
@@ -11614,6 +11604,30 @@ fn finish_cli_init_stop(scheduler: &mut Scheduler) {
     }
 }
 
+// Settle the same shared transaction that produced an observed halt. A sibling
+// may have withdrawn the stop action to reserve an Immediate winner already.
+// Its guard-free sealing callbacks must finish before we return that code.
+fn settle_cli_observed_halt(
+    scheduler: &mut Scheduler,
+    shutdown_time_ms: Option<u64>,
+) -> Option<i32> {
+    let environment = scheduler.arc_environment();
+    loop {
+        if scheduler.has_pending_init_stop() {
+            drain_on_signal_shutdown(scheduler, shutdown_time_ms);
+        }
+        if let Some((code, _)) = environment.halt_cell.get() {
+            return Some(code);
+        }
+        if !environment.halt_cell.is_pending() {
+            return None;
+        }
+        // No action remains during sealing. Do not run ordinary slots or
+        // settle the old Drain code while the reserved winner is unpublished.
+        std::thread::yield_now();
+    }
+}
+
 /// Drive the unified single-scheduler node loop until a shutdown signal fires.
 ///
 /// This is the event-driven node loop, not a polled tick: it interleaves BEAM
@@ -12045,7 +12059,9 @@ async fn run_until_signal(
         tokio::task::block_in_place(|| drain_on_signal_shutdown(scheduler, shutdown_time_ms));
     }
 
-    if let Some((code, _)) = scheduler.arc_environment().halt_cell.get() {
+    if let Some(code) =
+        tokio::task::block_in_place(|| settle_cli_observed_halt(scheduler, shutdown_time_ms))
+    {
         forced_exit_code = Some(halt_code_for_exit(code));
     }
     forced_exit_code.unwrap_or(EXIT_SUCCESS)
