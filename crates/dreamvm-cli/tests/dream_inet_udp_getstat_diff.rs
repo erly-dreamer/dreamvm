@@ -42,6 +42,17 @@ main(_) ->
     io:format("non_list=~p~n",
               [caught(fun() -> inet:getstat(Sender, not_a_list) end)]),
 
+    ParserError =
+        try inet:getstat(Sender, [recv_oct, send_oct | {tail, [1,2]}]) of
+            Unexpected -> {returned, Unexpected}
+        catch Class:Reason:Stack ->
+            {Class, Reason,
+             [{Module, Function, Args, Location}
+              || {Module, Function, Args, Location} <- Stack,
+                 Module =:= prim_inet]}
+        end,
+    io:format("improper=~0p~n", [ParserError]),
+
     gen_udp:close(Sender),
     io:format("closed=~p~n", [inet:getstat(Sender)]),
     io:format("invalid_socket=~p~n",
@@ -97,6 +108,7 @@ fn udp_getstat_matches_otp() {
         "unknown={error,einval}",
         "non_atom={error,einval}",
         "non_list={error,function_clause}",
+        "improper={error,function_clause,[{prim_inet,enc_stats,[{tail,[1,2]}],[]},{prim_inet,enc_stats,1,[]},{prim_inet,enc_stats,1,[]},{prim_inet,encode_stats,1,[]},{prim_inet,getstat,2,[]}]}",
         "closed={error,einval}",
         "invalid_socket={error,function_clause}",
     ];
