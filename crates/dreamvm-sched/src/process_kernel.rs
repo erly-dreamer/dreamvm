@@ -58446,7 +58446,10 @@ impl ProcessKernel {
         let now_ms = dreamvm_timer::now_ms();
         let pid = selected.pid().clone();
         let generation = selected.prepared.directory;
-        let immediate_startup_close = selected.prepared.startup_selected;
+        // Startup-close requests and untrappable kill already require immediate
+        // settlement. That policy does not mean the startup fanout role was
+        // consumed: the exact owner-exit advance must still select that role.
+        let immediate_close = selected.prepared.force_immediate;
         let _pending_pid = if let Some(reason) = preselection_replacement {
             self.park_live_panic_owner_exit_retry(
                 selected,
@@ -58465,9 +58468,10 @@ impl ProcessKernel {
                 now_ms,
             )
         };
-        // A claimed startup close must settle in its spawn-request drain.
-        // Its sealed prefix is already folded; advance only this exact due purpose.
-        if !immediate_startup_close {
+        // Immediate close settles in this owner turn after its sealed prefix
+        // was folded. Advance only this exact due purpose; partial preparation
+        // and storage refusal keep the same ordinary retry holder.
+        if !immediate_close {
             return Ok(None);
         }
         match self.drive_pending_owner_exit(now_ms, Some((&pid, generation))) {
