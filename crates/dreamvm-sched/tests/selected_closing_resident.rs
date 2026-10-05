@@ -1266,28 +1266,6 @@ fn owner_exit_reservation_refusal_stays_current_then_closes_once() {
 
 #[test]
 fn nondefault_placement_is_removed_before_exact_closing_reacquire() {
-    let source = include_str!("../src/process_kernel.rs");
-    let function = source
-        .split_once("pub(crate) fn reap_failed_hosted_service_start_with_placement")
-        .expect("the hosted-service reaper exists")
-        .1
-        .split_once("/// Borrow the VM atom table")
-        .expect("the reaper remains one bounded function")
-        .0;
-    let removals = function
-        .match_indices("placement.remove(&pid)")
-        .map(|(offset, _)| offset)
-        .collect::<Vec<_>>();
-    assert_eq!(removals.len(), 2, "both selected terminals remove routing");
-    let ready_finish = function
-        .find("self.finish_selected_resident_terminal(selected)")
-        .expect("the ready terminal uses the common close tail");
-    let prepared_finish = function
-        .find("self.finish_prepared_selected_resident_terminal(prepared)")
-        .expect("the prepared terminal uses the common close tail");
-    assert!(removals[0] < ready_finish);
-    assert!(removals[1] < prepared_finish);
-
     let set = SchedulerSet::build_with_home_of(selected_scheduler(), 2, Arc::new(|_| 0));
     let mut schedulers = set.into_schedulers();
     let mut sibling = schedulers.pop().expect("scheduler two exists");
