@@ -2071,7 +2071,38 @@ const MAX_SELECTED_EXPRESSION_DESCENTS: usize = 4096;
 enum ValidationTask {
     ClauseList(SourceNodeId),
     Clause(SourceNodeId),
+    ReplaceBody {
+        pattern: SourceNodeId,
+        body: SourceNodeId,
+    },
+    ReplaceKeySeat {
+        pattern_edge: u32,
+        body_edge: u32,
+        remaining: usize,
+        constant: bool,
+    },
+    ReplaceKeyPair {
+        pattern: SourceNodeId,
+        body: SourceNodeId,
+        constant: bool,
+    },
+    ReplaceKeyChildren {
+        pattern_edge: Option<u32>,
+        body_edge: Option<u32>,
+        remaining: usize,
+        constant: bool,
+    },
+    ReplaceKeyEvents {
+        pattern: SourceNodeId,
+        body: SourceNodeId,
+        offset: usize,
+    },
+    ClauseExpressions {
+        guards: SourceNodeId,
+        body: SourceNodeId,
+    },
     ClauseAfterPattern {
+        pattern: SourceNodeId,
         guards: SourceNodeId,
         body: SourceNodeId,
     },
@@ -2119,6 +2150,7 @@ pub struct SelectedTraceMatchCompileWorkspace {
     ets_pattern: bool,
     ets_object: bool,
     ets_match_spec: bool,
+    ets_replace_keypos: Option<usize>,
     ets_events: Vec<OwnedTermBoundedVisitEvent>,
     ets_node_owners: Vec<Option<OwnedTermNodeSource>>,
     cursor: Option<OwnedTermVisitCursor>,
@@ -2344,10 +2376,229 @@ fn install_validation_opcode(
     Ok(())
 }
 
+// erl_db_util.c db_match_keeps_key/db_match_eq_body: this is a syntax proof,
+// not a comparison between one sampled input and its computed replacement.
+fn replace_key_expansion(
+    builder: &SourceIndexBuilder,
+    events: &[OwnedTermBoundedVisitEvent],
+    keypos: usize,
+    task: ValidationTask,
+) -> Result<[Option<ValidationTask>; 2], SelectedTraceMatchCompileRejection> {
+    let projection = SelectedTraceMatchCompileRejection::SourceProjection;
+    let node = |id| builder.node(id).ok_or(projection.clone());
+    let atom = |id, expected: &str| {
+        matches!(builder.node(id).map(|n| &n.kind),
+            Some(SourceNodeKind::Atom(value)) if value.as_str() == expected)
+    };
+    let first = |id| node(id)?.first_child.ok_or(projection.clone());
+    let edge = |id| builder.edge(id).ok_or(projection.clone());
+    let rejected = || invalid("replacement match specification does not preserve the key");
+    let one = |task| Ok([Some(task), None]);
+    match task {
+        ValidationTask::ReplaceBody { pattern, body } => {
+            if keypos == 0 || !matches!(node(body)?.kind, SourceNodeKind::Cons) {
+                return Err(rejected());
+            }
+            let (expression, tail) = builder.two_children(body)?;
+            if !matches!(node(tail)?.kind, SourceNodeKind::Nil) {
+                return Err(rejected());
+            }
+            if atom(expression, "$_") {
+                return Ok([None, None]);
+            }
+            let (constructed, constant) = match node(expression)?.kind {
+                SourceNodeKind::Tuple { arity: 1 } => (edge(first(expression)?)?.child, false),
+                SourceNodeKind::Tuple { arity: 2 } => {
+                    let (operator, value) = builder.two_children(expression)?;
+                    if !atom(operator, "const") {
+                        return Err(rejected());
+                    }
+                    (value, true)
+                }
+                _ => return Err(rejected()),
+            };
+            if !matches!(node(pattern)?.kind, SourceNodeKind::Tuple { arity } if arity >= keypos)
+                || !matches!(node(constructed)?.kind, SourceNodeKind::Tuple { arity } if arity >= keypos)
+            {
+                return Err(rejected());
+            }
+            one(ValidationTask::ReplaceKeySeat {
+                pattern_edge: first(pattern)?,
+                body_edge: first(constructed)?,
+                remaining: keypos,
+                constant,
+            })
+        }
+        ValidationTask::ReplaceKeySeat {
+            pattern_edge,
+            body_edge,
+            remaining,
+            constant,
+        } => {
+            let a = edge(pattern_edge)?;
+            let b = edge(body_edge)?;
+            if remaining > 1 {
+                return one(ValidationTask::ReplaceKeySeat {
+                    pattern_edge: a.next.ok_or(projection.clone())?,
+                    body_edge: b.next.ok_or(projection.clone())?,
+                    remaining: remaining - 1,
+                    constant,
+                });
+            }
+            if !constant && matches!(node(b.child)?.kind, SourceNodeKind::Tuple { arity: 3 }) {
+                let (operator, position, object) = builder.three_children(b.child)?;
+                if atom(operator, "element")
+                    && atom(object, "$_")
+                    && matches!(node(position)?.kind, SourceNodeKind::Small(value) if usize::try_from(value).ok() == Some(keypos))
+                {
+                    return Ok([None, None]);
+                }
+            }
+            one(ValidationTask::ReplaceKeyPair {
+                pattern: a.child,
+                body: b.child,
+                constant,
+            })
+        }
+        ValidationTask::ReplaceKeyPair {
+            pattern,
+            body,
+            constant,
+        } => {
+            let a = node(pattern)?;
+            let mut body = body;
+            let mut constant = constant;
+            if !constant && matches!(node(body)?.kind, SourceNodeKind::Tuple { .. }) {
+                match node(body)?.kind {
+                    SourceNodeKind::Tuple { arity: 1 } => {
+                        body = edge(first(body)?)?.child;
+                        if !matches!(node(body)?.kind, SourceNodeKind::Tuple { .. }) {
+                            return Err(rejected());
+                        }
+                    }
+                    SourceNodeKind::Tuple { arity: 2 } => {
+                        let (operator, value) = builder.two_children(body)?;
+                        if !atom(operator, "const") {
+                            return Err(rejected());
+                        }
+                        body = value;
+                        constant = true;
+                    }
+                    _ => return Err(rejected()),
+                }
+            }
+            let b = node(body)?;
+            let count = match (&a.kind, &b.kind) {
+                (SourceNodeKind::Tuple { arity: left }, SourceNodeKind::Tuple { arity: right })
+                    if left == right =>
+                {
+                    Some(*left)
+                }
+                (SourceNodeKind::Cons, SourceNodeKind::Cons) => Some(2),
+                (
+                    _,
+                    SourceNodeKind::Tuple { .. }
+                    | SourceNodeKind::Cons
+                    | SourceNodeKind::Map { .. },
+                ) => return Err(rejected()),
+                (SourceNodeKind::Atom(left), SourceNodeKind::Atom(right)) => {
+                    if left != right
+                        || matches!(left.as_str(), "_" | "$$" | "$_")
+                        || (constant && parse_ets_dollar_var(left.as_str())?.is_some())
+                    {
+                        return Err(rejected());
+                    }
+                    return Ok([None, None]);
+                }
+                _ => None,
+            };
+            if let Some(remaining) = count {
+                one(ValidationTask::ReplaceKeyChildren {
+                    pattern_edge: a.first_child,
+                    body_edge: b.first_child,
+                    remaining,
+                    constant,
+                })
+            } else {
+                one(ValidationTask::ReplaceKeyEvents {
+                    pattern,
+                    body,
+                    offset: 0,
+                })
+            }
+        }
+        ValidationTask::ReplaceKeyChildren {
+            pattern_edge,
+            body_edge,
+            remaining,
+            constant,
+        } => {
+            if remaining == 0 {
+                return Ok([None, None]);
+            }
+            let a = edge(pattern_edge.ok_or(projection.clone())?)?;
+            let b = edge(body_edge.ok_or(projection.clone())?)?;
+            Ok([
+                Some(ValidationTask::ReplaceKeyPair {
+                    pattern: a.child,
+                    body: b.child,
+                    constant,
+                }),
+                Some(ValidationTask::ReplaceKeyChildren {
+                    pattern_edge: a.next,
+                    body_edge: b.next,
+                    remaining: remaining - 1,
+                    constant,
+                }),
+            ])
+        }
+        ValidationTask::ReplaceKeyEvents {
+            pattern,
+            body,
+            offset,
+        } => {
+            let a = node(pattern)?;
+            let b = node(body)?;
+            let len = a
+                .event_end
+                .checked_sub(a.event_start)
+                .ok_or(projection.clone())?;
+            if len
+                != b.event_end
+                    .checked_sub(b.event_start)
+                    .ok_or(projection.clone())?
+            {
+                return Err(rejected());
+            }
+            if offset == len {
+                return Ok([None, None]);
+            }
+            if !ets_exact_event_equal(
+                events
+                    .get(a.event_start + offset)
+                    .ok_or(projection.clone())?,
+                events
+                    .get(b.event_start + offset)
+                    .ok_or(projection.clone())?,
+            ) {
+                return Err(rejected());
+            }
+            one(ValidationTask::ReplaceKeyEvents {
+                pattern,
+                body,
+                offset: offset + 1,
+            })
+        }
+        _ => Err(projection.clone()),
+    }
+}
+
 fn validation_expansion(
     builder: &SourceIndexBuilder,
     target: TraceMatchSpecTarget,
     ets_match_spec: bool,
+    replace_keypos: Option<usize>,
+    events: &[OwnedTermBoundedVisitEvent],
     task: ValidationTask,
 ) -> Result<[Option<ValidationTask>; 2], SelectedTraceMatchCompileRejection> {
     let none = [None, None];
@@ -2383,10 +2634,41 @@ fn validation_expansion(
                     node: pattern,
                     ground_map_key: false,
                 }),
-                Some(ValidationTask::ClauseAfterPattern { guards, body }),
+                Some(ValidationTask::ClauseAfterPattern {
+                    pattern,
+                    guards,
+                    body,
+                }),
             ])
         }
-        ValidationTask::ClauseAfterPattern { guards, body } => Ok([
+        ValidationTask::ClauseAfterPattern {
+            pattern,
+            guards,
+            body,
+        } => {
+            if replace_keypos.is_some() {
+                Ok([
+                    Some(ValidationTask::ReplaceBody { pattern, body }),
+                    Some(ValidationTask::ClauseExpressions { guards, body }),
+                ])
+            } else {
+                Ok([
+                    Some(ValidationTask::ClauseExpressions { guards, body }),
+                    None,
+                ])
+            }
+        }
+        ValidationTask::ReplaceBody { .. }
+        | ValidationTask::ReplaceKeySeat { .. }
+        | ValidationTask::ReplaceKeyPair { .. }
+        | ValidationTask::ReplaceKeyChildren { .. }
+        | ValidationTask::ReplaceKeyEvents { .. } => replace_key_expansion(
+            builder,
+            events,
+            replace_keypos.ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?,
+            task,
+        ),
+        ValidationTask::ClauseExpressions { guards, body } => Ok([
             Some(ValidationTask::GuardList(guards)),
             Some(ValidationTask::BodyList {
                 node: body,
@@ -2728,6 +3010,7 @@ impl SelectedTraceMatchCompileWorkspace {
             ets_pattern: false,
             ets_object: false,
             ets_match_spec: false,
+            ets_replace_keypos: None,
             ets_events: Vec::new(),
             ets_node_owners: Vec::new(),
             cursor: Some(OwnedTermVisitCursor::new(source)),
@@ -2774,6 +3057,15 @@ impl SelectedTraceMatchCompileWorkspace {
     pub fn new_ets_match_spec(source: OwnedTerm) -> Self {
         let mut workspace = Self::new(source, TraceMatchSpecTarget::Call);
         workspace.ets_match_spec = true;
+        workspace
+    }
+
+    /// Compile replacement clauses with OTP's syntactic key-preservation proof.
+    /// Each syntax edge or literal token consumes one compiler step.
+    #[must_use]
+    pub fn new_ets_replace_match_spec(source: OwnedTerm, keypos: usize) -> Self {
+        let mut workspace = Self::new_ets_match_spec(source);
+        workspace.ets_replace_keypos = Some(keypos);
         workspace
     }
 
@@ -2904,7 +3196,9 @@ impl SelectedTraceMatchCompileWorkspace {
                                 required,
                             });
                         }
-                        if (self.ets_pattern || self.ets_object)
+                        if (self.ets_pattern
+                            || self.ets_object
+                            || self.ets_replace_keypos.is_some())
                             && self.ets_events.try_reserve(1).is_err()
                         {
                             self.event.0 = Some(event);
@@ -2925,7 +3219,8 @@ impl SelectedTraceMatchCompileWorkspace {
                         } else {
                             self.event.1 = None;
                         }
-                        if self.ets_pattern || self.ets_object {
+                        if self.ets_pattern || self.ets_object || self.ets_replace_keypos.is_some()
+                        {
                             self.ets_events.push(event);
                         }
                         work_charged += 1;
@@ -3029,6 +3324,8 @@ impl SelectedTraceMatchCompileWorkspace {
                             &self.builder,
                             self.target,
                             self.ets_match_spec,
+                            self.ets_replace_keypos,
+                            &self.ets_events,
                             task,
                         ) {
                             Ok(expansion) => expansion,
@@ -5375,7 +5672,7 @@ mod tests {
         let mut bindings = Vec::with_capacity(MAX_SELECTED_TRACE_VARIABLES);
         let mut work = 0;
         while let Some(task) = tasks.pop() {
-            let expansion = validation_expansion(builder, target, false, task)?;
+            let expansion = validation_expansion(builder, target, false, None, &[], task)?;
             install_validation_opcode(builder, &mut bindings, target, false, task)?;
             if let Some(second) = expansion[1] {
                 tasks.push(second);
@@ -5424,9 +5721,15 @@ mod tests {
                 ground_map_key: false,
             }];
             while let Some(task) = tasks.pop() {
-                let expansion =
-                    validation_expansion(&builder, TraceMatchSpecTarget::Call, false, task)
-                        .unwrap();
+                let expansion = validation_expansion(
+                    &builder,
+                    TraceMatchSpecTarget::Call,
+                    false,
+                    None,
+                    &[],
+                    task,
+                )
+                .unwrap();
                 if let ValidationTask::Pattern { node, .. } = task {
                     let opcode = ets_pattern_opcode_for(&builder, node).unwrap();
                     builder.nodes[node.0 as usize].pattern_opcode = Some(opcode);
