@@ -3832,6 +3832,7 @@ pub enum ResidentEtsOperation {
     Select,
     SelectReverse,
     SelectDelete,
+    SelectReplace,
     SelectCount,
     CompileMatchSpec,
     IsCompiledMatchSpec,
@@ -3854,6 +3855,8 @@ pub struct ResidentEtsClearRetirementOwner {
     displaced: Option<dreamvm_ets::ResidentEtsClearRetirement>,
     point: Option<ResidentEtsPointRetirement>,
     counter_source: Option<ResidentEtsCounterSourceRetirement>,
+    select_step: Option<selected_ets_delete::RetiredStep>,
+    select_publication: Option<selected_ets_delete::Publication>,
 }
 
 struct ResidentEtsPointRetirement {
@@ -3891,6 +3894,12 @@ impl ResidentEtsClearRetirementOwner {
         let mut point = self.point.take();
         let mut counter_source = self.counter_source.take();
         for result in [
+            self.select_step
+                .take()
+                .map_or(Ok(()), selected_ets_delete::RetiredStep::retire),
+            self.select_publication
+                .take()
+                .map_or(Ok(()), selected_ets_delete::Publication::retire),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(
                     counter_source
@@ -19522,6 +19531,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         | ResidentEtsOperation::Select
                         | ResidentEtsOperation::SelectReverse
                         | ResidentEtsOperation::SelectDelete
+                        | ResidentEtsOperation::SelectReplace
                         | ResidentEtsOperation::SelectCount
                         | ResidentEtsOperation::RawNext
                         | ResidentEtsOperation::RawPrevious
@@ -19653,7 +19663,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let Some(holder) = self.resident_ets.as_mut() else {
             return;
         };
-        if holder.operation == ResidentEtsOperation::SelectCount {
+        if matches!(
+            holder.operation,
+            ResidentEtsOperation::SelectCount | ResidentEtsOperation::SelectReplace
+        ) {
             if matches!(
                 holder.stage,
                 ResidentEtsStage::Ready | ResidentEtsStage::Badarg | ResidentEtsStage::SystemLimit
@@ -19661,6 +19674,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 && holder.match_program.is_none()
                 && holder.match_candidate.is_none()
                 && holder.match_retirement.is_none()
+                && holder.select_delete.is_none()
+                && holder.select_delete_table.is_none()
+                && holder.match_results.is_empty()
             {
                 return;
             }
@@ -19687,10 +19703,24 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     displaced: None,
                     point: None,
                     counter_source: None,
+                    select_step: None,
+                    select_publication: None,
                 }
             });
             assert!(retirement.counter_source.is_none());
             retirement.counter_source = Some(source);
+            retirement.select_publication = holder.select_delete.take().or_else(|| {
+                holder.select_delete_table.take().map(|table| {
+                    selected_ets_delete::Publication::for_retirement(
+                        table,
+                        core::mem::take(&mut holder.match_results),
+                    )
+                })
+            });
+            assert!(
+                holder.match_results.is_empty(),
+                "replacement results retain their table cohort"
+            );
             return;
         }
         if let Some(counter) = holder.counter.as_mut() {
@@ -19738,6 +19768,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         displaced: None,
                         point: None,
                         counter_source: None,
+                        select_step: None,
+                        select_publication: None,
                     }
                 });
                 assert!(retirement.counter_source.is_none());
@@ -19757,6 +19789,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 displaced: None,
                 point: None,
                 counter_source: None,
+                select_step: None,
+                select_publication: None,
             });
         }
     }
@@ -20685,6 +20719,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             displaced: None,
             point: None,
             counter_source: None,
+            select_step: None,
+            select_publication: None,
         });
         match outcome {
             Ok(displaced) => {
@@ -21570,7 +21606,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             | ResidentEtsStage::Missing { .. }
                 if matches!(
                     operation,
-                    ResidentEtsOperation::SelectDelete | ResidentEtsOperation::DeleteObject
+                    ResidentEtsOperation::SelectDelete
+                        | ResidentEtsOperation::SelectReplace
+                        | ResidentEtsOperation::DeleteObject
                 ) =>
             {
                 self.install_ets_select_delete_bucket(request)?;
@@ -22207,14 +22245,25 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 ResidentEtsOperation::Select
                     | ResidentEtsOperation::SelectReverse
                     | ResidentEtsOperation::SelectDelete
+                    | ResidentEtsOperation::SelectReplace
                     | ResidentEtsOperation::SelectCount
                     | ResidentEtsOperation::CompileMatchSpec
             ) {
-                if holder.operation == ResidentEtsOperation::SelectDelete {
+                if matches!(
+                    holder.operation,
+                    ResidentEtsOperation::SelectDelete | ResidentEtsOperation::SelectReplace
+                ) {
                     holder.select_delete_table =
                         Some(Arc::clone(table.as_ref().expect("table deletion source")));
                 }
-                SelectedTraceMatchCompileWorkspace::new_ets_match_spec(source)
+                if holder.operation == ResidentEtsOperation::SelectReplace {
+                    SelectedTraceMatchCompileWorkspace::new_ets_replace_match_spec(
+                        source,
+                        table.as_ref().expect("replacement table").keypos(),
+                    )
+                } else {
+                    SelectedTraceMatchCompileWorkspace::new_ets_match_spec(source)
+                }
             } else {
                 SelectedTraceMatchCompileWorkspace::new_ets_pattern(source)
             },
@@ -22631,8 +22680,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<bool, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         if self.resident_ets.as_ref().is_some_and(|holder| {
-            holder.operation == ResidentEtsOperation::SelectCount
-                && holder.match_retirement.is_some()
+            matches!(
+                holder.operation,
+                ResidentEtsOperation::SelectCount | ResidentEtsOperation::SelectReplace
+            ) && holder.match_retirement.is_some()
         }) {
             return Ok(false);
         }
@@ -22659,11 +22710,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 holder.stage = ResidentEtsStage::SelectCountResult { cursor };
                 return Ok(true);
             }
-            if self
-                .resident_ets
-                .as_ref()
-                .is_some_and(|holder| holder.operation == ResidentEtsOperation::SelectDelete)
-            {
+            if self.resident_ets.as_ref().is_some_and(|holder| {
+                matches!(
+                    holder.operation,
+                    ResidentEtsOperation::SelectDelete | ResidentEtsOperation::SelectReplace
+                )
+            }) {
                 self.begin_ets_select_delete_publication(request)?;
                 return Ok(true);
             }
@@ -22735,6 +22787,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     | ResidentEtsOperation::Select
                     | ResidentEtsOperation::SelectReverse
                     | ResidentEtsOperation::SelectDelete
+                    | ResidentEtsOperation::SelectReplace
                     | ResidentEtsOperation::SelectCount
             )
         });
@@ -23996,6 +24049,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             displaced: None,
             point: Some(retirement),
             counter_source: None,
+            select_step: None,
+            select_publication: None,
         });
         match outcome {
             Ok(displaced) => {
@@ -24327,6 +24382,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 | ResidentEtsOperation::Select
                 | ResidentEtsOperation::SelectReverse
                 | ResidentEtsOperation::SelectDelete
+                | ResidentEtsOperation::SelectReplace
                 | ResidentEtsOperation::SelectCount
                 | ResidentEtsOperation::RunMatchSpec
         ) {
@@ -24357,8 +24413,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Ok(());
         }
         if matched
+            && holder.operation == ResidentEtsOperation::SelectReplace
+            && holder.match_retirement.is_none()
+        {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        if matched
             && holder.operation != ResidentEtsOperation::Match
-            && holder.match_results.len() >= holder.match_results.capacity()
+            && holder.match_results.len().saturating_add(
+                if holder.operation == ResidentEtsOperation::SelectReplace {
+                    2
+                } else {
+                    1
+                },
+            ) > holder.match_results.capacity()
         {
             return Err(ResidentEtsFailure::Allocation);
         }
@@ -24384,6 +24452,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .take()
             .expect("candidate was checked");
         if matched && holder.operation != ResidentEtsOperation::Match {
+            if holder.operation == ResidentEtsOperation::SelectReplace {
+                let original = holder
+                    .match_retirement
+                    .take()
+                    .ok_or(ResidentEtsFailure::StaleRequest)?;
+                holder.match_results.push(original);
+            }
             holder.match_results.push(candidate);
         }
         holder.candidate_root = None;
@@ -36398,6 +36473,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     ResidentEtsOperation::Select
                         | ResidentEtsOperation::SelectReverse
                         | ResidentEtsOperation::SelectDelete
+                        | ResidentEtsOperation::SelectReplace
                         | ResidentEtsOperation::SelectCount
                         | ResidentEtsOperation::RunMatchSpec
                 )
@@ -62127,6 +62203,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("match", 2) => (ResidentEtsOperation::Match, "match"),
                 ("select", 2) => (ResidentEtsOperation::Select, "select"),
                 ("select_reverse", 2) => (ResidentEtsOperation::SelectReverse, "select_reverse"),
+                ("select_replace", 2) => (ResidentEtsOperation::SelectReplace, "select_replace"),
                 ("match_spec_compile", 1) => {
                     (ResidentEtsOperation::CompileMatchSpec, "match_spec_compile")
                 }
@@ -62668,6 +62745,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         counter.default_checked = true;
                         counter.keypos = Some(keypos);
                     }
+                    if operation == ResidentEtsOperation::SelectReplace
+                        && table.table_type() == dreamvm_ets::TableType::Bag
+                    {
+                        self.process
+                            .resident_ets
+                            .as_mut()
+                            .expect("ETS holder")
+                            .stage = ResidentEtsStage::Badarg;
+                        continue;
+                    }
                     if operation == ResidentEtsOperation::ClearObjects {
                         let second = self.process.x_regs[1];
                         let starts_clear = with_selected_resident_term(terms, second, |value| {
@@ -62794,6 +62881,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             | ResidentEtsOperation::Select
                             | ResidentEtsOperation::SelectReverse
                             | ResidentEtsOperation::SelectDelete
+                            | ResidentEtsOperation::SelectReplace
                             | ResidentEtsOperation::SelectCount
                     ) {
                         self.process
@@ -63035,6 +63123,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         ResidentEtsOperation::Select
                             | ResidentEtsOperation::SelectReverse
                             | ResidentEtsOperation::SelectDelete
+                            | ResidentEtsOperation::SelectReplace
                             | ResidentEtsOperation::SelectCount
                             | ResidentEtsOperation::RunMatchSpec
                     ) {

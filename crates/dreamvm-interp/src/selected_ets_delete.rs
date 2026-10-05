@@ -5,6 +5,7 @@ use dreamvm_term::{OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace
 pub(super) struct Publication {
     pub(super) table: Arc<ResidentEtsTable>,
     matched: Vec<dreamvm_term::OwnedTerm>,
+    replacing: bool,
     next: usize,
     total: u64,
     key: Option<dreamvm_term::OwnedTerm>,
@@ -19,6 +20,8 @@ enum Phase {
     Prepare,
     Commit,
     Finish,
+    Badarg,
+    SystemLimit,
 }
 
 enum Route {
@@ -41,6 +44,39 @@ struct Bucket {
     pair: Option<OwnedTermExactCompareWorkspace>,
     survivors: Vec<dreamvm_term::OwnedTerm>,
     removed: u64,
+}
+
+/// Immutable consumed route owners, withdrawn before a subsequent scan step.
+pub(super) struct RetiredStep {
+    key: Option<dreamvm_term::OwnedTerm>,
+    bucket: Option<Bucket>,
+}
+
+fn retire_value<T>(value: T, incident: &mut Option<Box<dyn std::any::Any + Send>>) {
+    if let Err(next) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))) {
+        if incident.is_none() {
+            *incident = Some(next);
+        } else {
+            contain_inline_owned_drop(next);
+        }
+    }
+}
+
+impl RetiredStep {
+    pub(super) fn retire(mut self) -> std::thread::Result<()> {
+        let mut incident = None;
+        if let Some(mut bucket) = self.bucket.take() {
+            retire_value(bucket.current.take(), &mut incident);
+            retire_value(bucket.pair.take(), &mut incident);
+            for owner in bucket.survivors.drain(..) {
+                retire_value(owner, &mut incident);
+            }
+            retire_value(bucket.route.take(), &mut incident);
+            retire_value(bucket.objects, &mut incident);
+        }
+        retire_value(self.key.take(), &mut incident);
+        incident.map_or(Ok(()), Err)
+    }
 }
 
 fn storage(rejection: dreamvm_term::ResidentEtsSetStoreRejection) -> ResidentEtsFailure {
@@ -72,6 +108,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         holder.select_delete = Some(Publication {
             table: Arc::clone(table),
             matched,
+            replacing: false,
             next: 0,
             total: 0,
             key: None,
@@ -91,6 +128,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .resident_ets
             .as_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
+        if holder.operation == ResidentEtsOperation::SelectReplace {
+            let table = holder
+                .select_delete_table
+                .as_ref()
+                .ok_or(ResidentEtsFailure::StaleRequest)?;
+            if !holder
+                .match_program
+                .as_ref()
+                .is_some_and(|program| program.preserves_ets_replacement_key(table.keypos()))
+                || holder.match_results.len() % 2 != 0
+            {
+                return Err(ResidentEtsFailure::StaleRequest);
+            }
+        }
         let table = holder
             .select_delete_table
             .take()
@@ -98,6 +149,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         holder.select_delete = Some(Publication {
             table,
             matched: core::mem::take(&mut holder.match_results),
+            replacing: holder.operation == ResidentEtsOperation::SelectReplace,
             next: 0,
             total: 0,
             key: None,
@@ -107,7 +159,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         holder.key_root = None;
         holder.candidate_root = None;
         holder.match_candidate = None;
-        holder.match_program = None;
+        if holder.operation != ResidentEtsOperation::SelectReplace {
+            holder.match_program = None;
+        }
         holder.stage = ResidentEtsStage::SelectDeleteDrive;
         Ok(())
     }
@@ -176,6 +230,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &ResidentEtsRequest,
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
+        if self.pending_ets_clear_retirement.is_some() {
+            return Err(ResidentEtsFailure::Retry);
+        }
         if self.fcalls <= 0 {
             return Ok(());
         }
@@ -298,7 +355,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             .take()
                             .ok_or(ResidentEtsFailure::StaleRequest)?;
                         bucket.pair = None;
-                        if ordering == core::cmp::Ordering::Equal {
+                        if ordering == core::cmp::Ordering::Equal
+                            && (!publication.replacing || bucket.removed == 0)
+                        {
+                            // A frozen duplicate-bag row represents one occurrence.
+                            // Preserve other equal occurrences for their own cursor steps.
+                            if publication.replacing {
+                                bucket
+                                    .survivors
+                                    .push(publication.matched[publication.next + 1].clone());
+                            }
                             bucket.removed = bucket
                                 .removed
                                 .checked_add(1)
@@ -322,13 +388,79 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .as_mut()
                     .ok_or(ResidentEtsFailure::StaleRequest)?;
                 if bucket.removed == 0 {
-                    publication.advance();
+                    if publication.replacing {
+                        let step = publication.take_retired_step(true);
+                        self.pending_ets_clear_retirement = Some(ResidentEtsClearRetirementOwner {
+                            receipt: None,
+                            displaced: None,
+                            point: None,
+                            counter_source: None,
+                            select_step: Some(step),
+                            select_publication: None,
+                        });
+                    } else {
+                        publication.advance();
+                    }
+                    self.fcalls = self.fcalls.saturating_sub(1);
                     return Ok(());
                 }
-                publication.prepare()?;
+                if let Err(failure) = publication.prepare() {
+                    let exhausted =
+                        publication.replacing
+                            && publication
+                                .bucket
+                                .as_ref()
+                                .and_then(|bucket| bucket.route.as_ref())
+                                .is_some_and(|route| match route {
+                                    Route::Replace(ResidentEtsInsertRoute::HashRetry {
+                                        failure,
+                                        ..
+                                    }) => failure.rejection()
+                                        == dreamvm_term::ResidentEtsSetStoreRejection::SystemLimit,
+                                    Route::Replace(ResidentEtsInsertRoute::OrderedRetry {
+                                        failure,
+                                        ..
+                                    }) => {
+                                        failure.rejection()
+                                            == dreamvm_ets::ResidentEtsOrderedRejection::SystemLimit
+                                    }
+                                    _ => false,
+                                });
+                    if exhausted {
+                        self.withdraw_ets_clear_receipt();
+                        self.resident_ets.as_mut().expect("ETS holder").stage =
+                            ResidentEtsStage::SystemLimit;
+                        return Ok(());
+                    }
+                    return Err(failure);
+                }
                 holder.stage = ResidentEtsStage::SelectDeleteCount;
             }
             Phase::Commit => {
+                if publication.replacing {
+                    self.fcalls = self.fcalls.saturating_sub(1);
+                    let committed = publication.commit_replacement(
+                        &holder.registry,
+                        &mut self.pending_ets_clear_retirement,
+                    )?;
+                    holder.candidate_root = None;
+                    let terminal = publication.phase;
+                    if matches!(terminal, Phase::Badarg | Phase::SystemLimit) {
+                        self.withdraw_ets_clear_receipt();
+                        self.resident_ets.as_mut().expect("ETS holder").stage =
+                            if terminal == Phase::Badarg {
+                                ResidentEtsStage::Badarg
+                            } else {
+                                ResidentEtsStage::SystemLimit
+                            };
+                        return Ok(());
+                    }
+                    if !committed {
+                        holder.result_root = None;
+                        return Err(ResidentEtsFailure::Retry);
+                    }
+                    return Ok(());
+                }
                 let committed = publication.commit()?;
                 if committed {
                     publication.advance();
@@ -340,7 +472,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     return Err(ResidentEtsFailure::Retry);
                 }
             }
-            Phase::Finish => return Err(ResidentEtsFailure::StaleRequest),
+            Phase::Finish | Phase::Badarg | Phase::SystemLimit => {
+                return Err(ResidentEtsFailure::StaleRequest);
+            }
         }
         self.fcalls = self.fcalls.saturating_sub(1);
         Ok(())
@@ -377,6 +511,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         if publication.phase == Phase::Finish {
+            if publication.replacing {
+                self.withdraw_ets_clear_receipt();
+            }
             return self.finish_ets_result(request, result);
         }
         if publication.phase != Phase::Prepare {
@@ -390,8 +527,139 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 }
 
 impl Publication {
+    pub(super) fn for_retirement(
+        table: Arc<ResidentEtsTable>,
+        matched: Vec<dreamvm_term::OwnedTerm>,
+    ) -> Self {
+        Self {
+            table,
+            matched,
+            replacing: true,
+            next: 0,
+            total: 0,
+            key: None,
+            bucket: None,
+            phase: Phase::Finish,
+        }
+    }
+
+    fn take_retired_step(&mut self, advance: bool) -> RetiredStep {
+        let step = RetiredStep {
+            key: self.key.take(),
+            bucket: self.bucket.take(),
+        };
+        if advance {
+            self.next += 2;
+        }
+        self.phase = Phase::Query;
+        step
+    }
+
+    pub(super) fn retire(mut self) -> std::thread::Result<()> {
+        let mut incident = self.take_retired_step(false).retire().err();
+        for owner in self.matched.drain(..) {
+            retire_value(owner, &mut incident);
+        }
+        retire_value(self.table, &mut incident);
+        incident.map_or(Ok(()), Err)
+    }
+
+    fn commit_replacement(
+        &mut self,
+        registry: &dreamvm_ets::ResidentEtsRegistry,
+        cleanup: &mut Option<ResidentEtsClearRetirementOwner>,
+    ) -> Result<bool, ResidentEtsFailure> {
+        if cleanup.is_some() {
+            return Err(ResidentEtsFailure::Retry);
+        }
+        let bucket = self
+            .bucket
+            .as_mut()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        let total = self
+            .total
+            .checked_add(bucket.removed)
+            .ok_or(ResidentEtsFailure::Allocation)?;
+        if !matches!(
+            bucket.route,
+            Some(Route::Replace(
+                ResidentEtsInsertRoute::HashPrepared { .. }
+                    | ResidentEtsInsertRoute::OrderedPrepared { .. }
+            ))
+        ) {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        let route = bucket.route.take().expect("qualified replacement route");
+        let mut point = ResidentEtsPointRetirement {
+            table: None,
+            route: None,
+            key: None,
+            object: None,
+        };
+        let outcome = match route {
+            Route::Replace(ResidentEtsInsertRoute::HashPrepared { table, mutation }) => {
+                let outcome = registry.commit_hash_mutation(&table, mutation);
+                point.table = Some(Arc::clone(&table));
+                match outcome {
+                    Ok((_, displaced)) => Ok(displaced),
+                    Err((mutation, rejection)) => {
+                        point.route =
+                            Some(ResidentEtsInsertRoute::HashPrepared { table, mutation });
+                        Err(rejection)
+                    }
+                }
+            }
+            Route::Replace(ResidentEtsInsertRoute::OrderedPrepared { table, mutation }) => {
+                let outcome = registry.commit_ordered_mutation(&table, mutation);
+                point.table = Some(Arc::clone(&table));
+                match outcome {
+                    Ok((_, displaced)) => Ok(displaced),
+                    Err((mutation, rejection)) => {
+                        point.route =
+                            Some(ResidentEtsInsertRoute::OrderedPrepared { table, mutation });
+                        Err(rejection)
+                    }
+                }
+            }
+            _ => unreachable!("replacement route was qualified"),
+        };
+        let committed = outcome.is_ok();
+        if committed {
+            self.total = total;
+        }
+        let step = self.take_retired_step(committed);
+        let mut retirement = ResidentEtsClearRetirementOwner {
+            receipt: None,
+            displaced: None,
+            point: Some(point),
+            counter_source: None,
+            select_step: Some(step),
+            select_publication: None,
+        };
+        let result = match outcome {
+            Ok(displaced) => {
+                retirement.displaced = Some(displaced);
+                Ok(true)
+            }
+            Err(dreamvm_ets::ResidentEtsClearRejection::StalePublication) => Ok(false),
+            Err(dreamvm_ets::ResidentEtsClearRejection::Missing) => {
+                self.phase = Phase::Badarg;
+                Ok(false)
+            }
+            Err(dreamvm_ets::ResidentEtsClearRejection::SystemLimit) => {
+                self.phase = Phase::SystemLimit;
+                Ok(false)
+            }
+            Err(dreamvm_ets::ResidentEtsClearRejection::Invariant) => {
+                Err(ResidentEtsFailure::Table)
+            }
+        };
+        *cleanup = Some(retirement);
+        result
+    }
+
     fn advance(&mut self) {
-        self.next += 1;
+        self.next += if self.replacing { 2 } else { 1 };
         self.key = None;
         self.bucket = None;
         self.phase = Phase::Query;
@@ -441,6 +709,32 @@ impl Publication {
                     return Err(storage(rejection));
                 }
             },
+            Route::Ordered(selected) if self.replacing => {
+                match selected.prepare_replace(
+                    self.key
+                        .as_ref()
+                        .ok_or(ResidentEtsFailure::Projection)?
+                        .clone(),
+                    core::mem::take(&mut bucket.survivors),
+                ) {
+                    Ok(mutation) => {
+                        Route::Replace(ResidentEtsInsertRoute::OrderedPrepared { table, mutation })
+                    }
+                    Err(failure) => {
+                        let allocation = failure.rejection()
+                            == dreamvm_ets::ResidentEtsOrderedRejection::Allocation;
+                        bucket.route = Some(Route::Replace(ResidentEtsInsertRoute::OrderedRetry {
+                            table,
+                            failure,
+                        }));
+                        return Err(if allocation {
+                            ResidentEtsFailure::Allocation
+                        } else {
+                            ResidentEtsFailure::Table
+                        });
+                    }
+                }
+            }
             Route::Ordered(selected) => {
                 if !bucket.survivors.is_empty() {
                     return Err(ResidentEtsFailure::Table);
@@ -480,7 +774,28 @@ impl Publication {
                     }
                 }
             }
+            Route::Replace(ResidentEtsInsertRoute::OrderedRetry { table, failure }) => {
+                match failure.retry() {
+                    Ok(mutation) => {
+                        Route::Replace(ResidentEtsInsertRoute::OrderedPrepared { table, mutation })
+                    }
+                    Err(failure) => {
+                        let allocation = failure.rejection()
+                            == dreamvm_ets::ResidentEtsOrderedRejection::Allocation;
+                        bucket.route = Some(Route::Replace(ResidentEtsInsertRoute::OrderedRetry {
+                            table,
+                            failure,
+                        }));
+                        return Err(if allocation {
+                            ResidentEtsFailure::Allocation
+                        } else {
+                            ResidentEtsFailure::Table
+                        });
+                    }
+                }
+            }
             route @ (Route::Replace(ResidentEtsInsertRoute::HashPrepared { .. })
+            | Route::Replace(ResidentEtsInsertRoute::OrderedPrepared { .. })
             | Route::Remove(ResidentEtsDeleteRoute::HashPrepared { .. })
             | Route::Remove(ResidentEtsDeleteRoute::OrderedPrepared { .. })) => route,
             _ => return Err(ResidentEtsFailure::StaleRequest),
@@ -578,6 +893,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("select", ResidentEtsOperation::Select, 2)
                     | ("select_reverse", ResidentEtsOperation::SelectReverse, 2)
                     | ("select_count", ResidentEtsOperation::SelectCount, 2)
+                    | ("select_replace", ResidentEtsOperation::SelectReplace, 2)
                     | (
                         "internal_select_delete",
                         ResidentEtsOperation::SelectDelete,
@@ -613,6 +929,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             ResidentEtsOperation::Select
                 | ResidentEtsOperation::SelectReverse
                 | ResidentEtsOperation::SelectDelete
+                | ResidentEtsOperation::SelectReplace
                 | ResidentEtsOperation::SelectCount
                 | ResidentEtsOperation::RunMatchSpec
         ) || !matches!(
@@ -631,12 +948,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
             }
             if ets.operation != ResidentEtsOperation::SelectCount {
-                ets.match_results.try_reserve(1).map_err(|_| {
-                    InterpError::SelectedTraceSemanticService {
+                ets.match_results
+                    .try_reserve(if ets.operation == ResidentEtsOperation::SelectReplace {
+                        2
+                    } else {
+                        1
+                    })
+                    .map_err(|_| InterpError::SelectedTraceSemanticService {
                         resume_ip: ets.resume_ip,
                         allocation_retry: true,
-                    }
-                })?;
+                    })?;
             }
             let source = ets
                 .match_candidate
@@ -674,6 +995,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 function: Atom::known(match ets.operation {
                     ResidentEtsOperation::Select => "select",
                     ResidentEtsOperation::SelectReverse => "select_reverse",
+                    ResidentEtsOperation::SelectReplace => "select_replace",
                     ResidentEtsOperation::RunMatchSpec => "match_spec_run_r",
                     _ => "internal_select_delete",
                 }),
@@ -696,6 +1018,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         ets.operation,
                         ResidentEtsOperation::Select
                             | ResidentEtsOperation::SelectReverse
+                            | ResidentEtsOperation::SelectReplace
                             | ResidentEtsOperation::RunMatchSpec
                     ) {
                         SelectedTraceMatchEvaluationWorkspace::new_ets_select(program)
@@ -738,6 +1061,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ets.operation,
                 ResidentEtsOperation::Select
                     | ResidentEtsOperation::SelectReverse
+                    | ResidentEtsOperation::SelectReplace
                     | ResidentEtsOperation::RunMatchSpec
             )
         });
@@ -769,7 +1093,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     ResidentEtsFailure::StaleRequest,
                 ));
             }
-            if matched && ets.match_results.len() >= ets.match_results.capacity() {
+            if matched
+                && ets.match_results.len().saturating_add(
+                    if ets.operation == ResidentEtsOperation::SelectReplace {
+                        2
+                    } else {
+                        1
+                    },
+                ) > ets.match_results.capacity()
+            {
                 return Err(InterpError::EtsSettlementFailed(
                     ResidentEtsFailure::Allocation,
                 ));

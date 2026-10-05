@@ -345,6 +345,7 @@ pub struct SelectedTraceMatchProgram {
     ets_pattern: bool,
     ets_object: bool,
     ets_match_spec: bool,
+    ets_replace_keypos: Option<usize>,
     ets_events: Option<Vec<OwnedTermBoundedVisitEvent>>,
     ets_node_owners: Vec<Option<OwnedTermNodeSource>>,
 }
@@ -469,6 +470,12 @@ impl SelectedTraceMatchProgram {
     #[must_use]
     pub const fn is_ets_match_spec(&self) -> bool {
         self.ets_match_spec
+    }
+
+    /// Whether this compiled program proves replacement keys for this table.
+    #[must_use]
+    pub fn preserves_ets_replacement_key(&self, keypos: usize) -> bool {
+        self.ets_replace_keypos == Some(keypos)
     }
 
     /// Clone the immutable source specifically for `trace_info` read-back.
@@ -2573,15 +2580,26 @@ fn replace_key_expansion(
             if offset == len {
                 return Ok([None, None]);
             }
-            let left = events.get(a.event_start + offset).ok_or(projection.clone())?;
-            let right = events.get(b.event_start + offset).ok_or(projection.clone())?;
+            let left = events
+                .get(a.event_start + offset)
+                .ok_or(projection.clone())?;
+            let right = events
+                .get(b.event_start + offset)
+                .ok_or(projection.clone())?;
             // OTP boxed equality preserves signed-zero bits and local fun entry identity.
             let equal = match (left, right) {
-                (OwnedTermBoundedVisitEvent::Float(a), OwnedTermBoundedVisitEvent::Float(b)) => a.to_bits() == b.to_bits(),
-                (OwnedTermBoundedVisitEvent::BeginFun(a), OwnedTermBoundedVisitEvent::BeginFun(b)) => a.new_uniq == b.new_uniq && ets_exact_event_equal(left, right),
+                (OwnedTermBoundedVisitEvent::Float(a), OwnedTermBoundedVisitEvent::Float(b)) => {
+                    a.to_bits() == b.to_bits()
+                }
+                (
+                    OwnedTermBoundedVisitEvent::BeginFun(a),
+                    OwnedTermBoundedVisitEvent::BeginFun(b),
+                ) => a.new_uniq == b.new_uniq && ets_exact_event_equal(left, right),
                 _ => ets_exact_event_equal(left, right),
             };
-            if !equal { return Err(rejected()); }
+            if !equal {
+                return Err(rejected());
+            }
             one(ValidationTask::ReplaceKeyEvents {
                 pattern,
                 body,
@@ -3427,6 +3445,7 @@ impl SelectedTraceMatchCompileWorkspace {
                         ets_pattern: self.ets_pattern,
                         ets_object: self.ets_object,
                         ets_match_spec: self.ets_match_spec,
+                        ets_replace_keypos: self.ets_replace_keypos,
                         ets_node_owners: core::mem::take(&mut self.ets_node_owners),
                         ets_events: (self.ets_pattern || self.ets_object)
                             .then(|| core::mem::take(&mut self.ets_events)),
@@ -5684,6 +5703,60 @@ mod tests {
         Ok(work)
     }
 
+    #[test]
+    fn replacement_key_proof_distinguishes_local_fun_generation() {
+        let fun = |uniq| {
+            vec![
+                OwnedTermBoundedVisitEvent::BeginFun(OwnedTermFunHeader {
+                    kind: dreamvm_term::FunKind::Local,
+                    module: Atom::known("erlang"),
+                    function: Atom::known("self"),
+                    arity: 0,
+                    fun_label: 1,
+                    index: 1,
+                    old_index: 1,
+                    old_uniq: 7,
+                    new_uniq: Some([uniq; 16]),
+                    creator: None,
+                    env_len: 0,
+                }),
+                OwnedTermBoundedVisitEvent::End,
+            ]
+        };
+        for (replacement_uniq, accepted) in [(1, true), (2, false)] {
+            let events = list(vec![clause(
+                tuple(vec![fun(1)]),
+                vec![],
+                vec![call("const", vec![tuple(vec![fun(replacement_uniq)])])],
+            )]);
+            let builder = build_source_index(&events);
+            let (clause, _) = builder.two_children(builder.root.unwrap()).unwrap();
+            let (pattern, _, body) = builder.three_children(clause).unwrap();
+            let mut tasks = vec![ValidationTask::ReplaceBody { pattern, body }];
+            let mut result = Ok(());
+            let mut steps = 0;
+            while let Some(task) = tasks.pop() {
+                steps += 1;
+                match replace_key_expansion(&builder, &events, 1, task) {
+                    Ok(expansion) => {
+                        if let Some(second) = expansion[1] {
+                            tasks.push(second);
+                        }
+                        if let Some(first) = expansion[0] {
+                            tasks.push(first);
+                        }
+                    }
+                    Err(rejection) => {
+                        result = Err(rejection);
+                        break;
+                    }
+                }
+            }
+            assert_eq!(result.is_ok(), accepted);
+            assert!(steps <= events.len());
+        }
+    }
+
     fn synthetic_program(
         events: Vec<OwnedTermBoundedVisitEvent>,
         target: TraceMatchSpecTarget,
@@ -5703,6 +5776,7 @@ mod tests {
             ets_pattern: false,
             ets_object: false,
             ets_match_spec: false,
+            ets_replace_keypos: None,
             ets_events: None,
             ets_node_owners: Vec::new(),
         })
@@ -5759,6 +5833,7 @@ mod tests {
             ets_pattern: pattern,
             ets_object: !pattern,
             ets_match_spec: false,
+            ets_replace_keypos: None,
             ets_events: Some(events),
             ets_node_owners: Vec::new(),
         })

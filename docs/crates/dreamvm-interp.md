@@ -2198,3 +2198,15 @@ retirement of `select/2`. Ordered tables freeze a backward object cursor;
 hash tables retain the normal traversal, as OTP's hash selector ignores its
 reverse argument. The operation admits read access before source compilation
 and retains the same issued owner, snapshot and result across retries.
+
+Selected `ets:select_replace/2` admits write access and rejects bag tables
+before compiling its source. Set, ordered-set, and duplicate-bag tables use
+the same qualified path; each duplicate-bag scan row replaces one occurrence. The bounded compiler follows OTP's syntactic
+key-preservation proof, including the original object and key-element forms.
+The same immutable scan and table evaluator retain original and replacement
+rows together. Each current row is compared with its scanned original before
+preparing a replacement; changed or deleted rows advance without replacement.
+A version refusal retries only that uncommitted row. The numeric answer is
+built before each qualified point commit, and successful commits advance once.
+Consumed routes, displaced versions, and final scan/program owners retire
+through the existing postlease ETS cleanup seat, including cancellation.
