@@ -75,7 +75,7 @@ fn private_append_retires_vm_and_detached_result_allocations() {
         "detached binary output must retain backing bytes after VM death"
     );
     {
-        let Term::Tuple(parts) = portable(output) else {
+        let Term::Tuple(ref parts) = portable(output) else {
             panic!("writable_binary:build_collect/1 returns its collection counters and binary");
         };
         let [before, after, Term::Binary(actual)] = parts.as_slice() else {
