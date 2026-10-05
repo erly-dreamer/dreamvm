@@ -1365,6 +1365,56 @@ fn decode_owned_apply(inner: &OwnedTerm) -> Option<BootExecError> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn boot_apply_failure_retains_native_resource_reason() {
+        std::thread::Builder::new()
+            .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+            .spawn(|| {
+                let payload = Arc::new(());
+                let weak = Arc::downgrade(&payload);
+                let resource = dreamvm_resources::Resource::new_unregistered(payload);
+                let reference = resource.as_resource_ref();
+                let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+                let target = scheduler.test_admit_resident(SpawnOpts::default());
+                let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                    let reason = builder.resource(reference.clone())?;
+                    let tag = builder.atom(Atom::known("apply"))?;
+                    let module = builder.atom(Atom::known("boot_resource_probe"))?;
+                    let function = builder.atom(Atom::known("start"))?;
+                    let arity = builder.small(0)?;
+                    let inner = builder.tuple(&[tag, module, function, arity, reason])?;
+                    let outer_tag = builder.atom(Atom::known("boot_failed"))?;
+                    let outer = builder.tuple(&[outer_tag, inner])?;
+                    builder.select_result(outer)
+                }).expect("the actual resource directive plan is valid");
+                assert!(scheduler.kernel.publish_selected_message_build_plan(&target, plan, false)
+                    .expect("the selected mailbox publishes the directive").is_some());
+                let envelope = (0..64).find_map(|_| match scheduler.test_take_mailbox_message(&target) {
+                    Ok(Some(value)) => Some(value),
+                    Ok(None) => None,
+                    Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. })) => None,
+                    Err(error) => panic!("directive observation failed: {error:?}"),
+                }).expect("the actual owned directive arrives");
+                let inner = owned_tuple_role(&envelope, 1).expect("inner directive role");
+                let original = owned_tuple_role(&inner, 4).expect("original resource reason role");
+                let BootExecError::ApplyFailed { module, function, arity, reason } = boot_failed_to_error(&envelope) else {
+                    panic!("the native resource must not prevent directive classification");
+                };
+                assert_eq!((module.as_str(), function.as_str(), arity), ("boot_resource_probe", "start", 0));
+                assert!(reason.has_same_retained_root(&original));
+                assert!(reason.as_resource_ref().expect("valid retained resource").is_some());
+                drop(original);
+                drop(inner);
+                drop(envelope);
+                drop(reference);
+                drop(resource);
+                drop(scheduler);
+                assert!(weak.upgrade().is_some(), "the returned reason keeps its resource alive");
+                drop(reason);
+                assert!(weak.upgrade().is_none(), "dropping the final reason releases its resource");
+            }).expect("canonical test thread starts").join().expect("resource protocol regression succeeds");
+    }
+
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::mpsc::channel;
