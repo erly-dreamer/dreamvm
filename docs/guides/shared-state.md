@@ -73,6 +73,14 @@ A caveat worth planning around: a table dies with its owning process. If BEAM
 code owns the table, a Rust reader must handle the table disappearing during a
 restart.
 
+For an `ordered_set`, BEAM code can read bounded pages with
+`ets:select(Table, MatchSpec, Limit)`, then call `ets:select(Continuation)`
+until it returns `'$end_of_table'`. `match/3`, `match_object/3`, and
+`select_reverse/3` use the same continuation protocol. A continuation reads
+the current table on each call; it does not freeze the table. The table must
+remain accessible to the calling process. Hash-table pagination is not yet
+available.
+
 ## `persistent_term` for read-mostly data
 
 For configuration and lookup tables that are read constantly and written almost

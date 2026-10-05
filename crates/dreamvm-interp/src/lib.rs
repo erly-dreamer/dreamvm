@@ -64118,9 +64118,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("foldl", 3) => (ResidentEtsOperation::FoldLeft, "foldl"),
                 ("foldr", 3) => (ResidentEtsOperation::FoldRight, "foldr"),
                 ("match_object", 2) => (ResidentEtsOperation::MatchObject, "match_object"),
+                ("match_object", 1 | 3) => (ResidentEtsOperation::Select, "match_object"),
                 ("match", 2) => (ResidentEtsOperation::Match, "match"),
-                ("select", 2) => (ResidentEtsOperation::Select, "select"),
-                ("select_reverse", 2) => (ResidentEtsOperation::SelectReverse, "select_reverse"),
+                ("match", 1 | 3) => (ResidentEtsOperation::Select, "match"),
+                ("select", 1..=3) => (ResidentEtsOperation::Select, "select"),
+                ("select_reverse", 1..=3) => {
+                    (ResidentEtsOperation::SelectReverse, "select_reverse")
+                }
                 ("select_replace", 2) => (ResidentEtsOperation::SelectReplace, "select_replace"),
                 ("match_spec_compile", 1) => {
                     (ResidentEtsOperation::CompileMatchSpec, "match_spec_compile")

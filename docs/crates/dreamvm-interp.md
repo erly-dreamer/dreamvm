@@ -2229,6 +2229,19 @@ hash tables retain the normal traversal, as OTP's hash selector ignores its
 reverse argument. The operation admits read access before source compilation
 and retains the same issued owner, snapshot and result across retries.
 
+Ordered paginated `select/3`, `select_reverse/3`, `match/3`, and
+`match_object/3` share that compiler and evaluator. Pattern forms synthesize
+one table-dialect clause through the existing bounded source builder. The
+visible tuple continuation carries the canonical table identity, last key,
+compiled-program magic reference, and ordinary accumulator fields. Each `/1`
+resume rechecks current table access and seeks through a fresh canonical
+ordered cursor; no continuation registry or retained table snapshot exists.
+Signed continuation scalars and exact end/accumulator graph roles remain
+retained across refusal. Buffered cells advance one at a time, and each prior
+cursor retires in the existing postlease seat. Result construction preserves
+OTP's equality stop and chunk-zero accumulator ordering. Hash pagination
+remains unjoined pending its current key-anchor consumer.
+
 Selected `ets:select_replace/2` admits write access and rejects bag tables
 before compiling its source. Set, ordered-set, and duplicate-bag tables use
 the same qualified path; each duplicate-bag scan row replaces one occurrence. The bounded compiler follows OTP's syntactic

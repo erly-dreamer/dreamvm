@@ -268,3 +268,12 @@ The terminal consumer must settle and retire each receipt and displaced
 version before advancing the next identity, then run owner deletion or heir
 transfer. The scheduler exit consumer and fixation-info encoding remain
 unjoined, so fixation dispatch remains inactive.
+
+Fixation info preparation captures revision, list length, total and first-fix
+clock roles under the metadata guard, then admits its detached list storage
+outside that guard. Observation advancement copies only the supplied budget
+of PID/count entries and rejects a changed revision without discarding copied
+sources. Result builders borrow the completed observation while its exact
+table remains retained until postlease retirement. The scalar `fixed` query
+reads the canonical total directly. The old eager PID-list snapshot is removed;
+safe-fixed result encoding still awaits the interpreter consumer.

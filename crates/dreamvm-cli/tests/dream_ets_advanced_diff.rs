@@ -335,6 +335,15 @@ continuations() ->
         [ets:insert(T, {N, N * N}) || N <- lists:seq(1, 10)],
         drain(ets:select(T, [{{'$1', '$2'}, [], ['$_']}], 3))
     end),
+    p("sel3_buffered_resume", fun() ->
+        T = ets:new(t, [ordered_set]),
+        ets:insert(T, [{1, a}, {2, b}, {3, c}]),
+        {[{1, a}], C} = ets:select(T, [{'_', [], ['$_']}], 1),
+        B = setelement(8, setelement(6, C, [buffer_b, buffer_a]), 2),
+        {Page, Next} = ets:select(B),
+        {Page, element(2, Next), element(6, Next), element(8, Next),
+         ets:select(setelement(4, B, 0))}
+    end),
     p("sel3_eot", fun() ->
         T = ets:new(t, [set]), ets:insert(T, {a, 1}),
         drain(ets:select(T, [{'_', [], ['$_']}], 5))

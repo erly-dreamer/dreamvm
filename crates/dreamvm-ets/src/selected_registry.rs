@@ -1212,6 +1212,75 @@ pub struct ResidentEtsFixationSnapshot {
     pub time: Option<ResidentEtsFixationTime>,
 }
 
+/// Work-bounded detached observation under the table's sole fixation revision.
+#[doc(hidden)]
+#[must_use = "observation sources must retire after the resident lease"]
+pub struct ResidentEtsFixationObservation {
+    table: Arc<ResidentEtsTable>,
+    revision: u64,
+    length: usize,
+    next: usize,
+    snapshot: ResidentEtsFixationSnapshot,
+}
+
+impl ResidentEtsFixationObservation {
+    /// Copy at most `budget` per-process entries from the qualified metadata.
+    /// A stale observation retains its already copied sources for retirement.
+    ///
+    /// # Errors
+    /// Returns `Stale` if fixation changed before copying completes, or
+    /// `Invariant` if its admitted source length or capacity is inconsistent.
+    pub fn advance(&mut self, budget: usize) -> Result<bool, ResidentEtsFixationRejection> {
+        if self.next == self.length {
+            return Ok(true);
+        }
+        let metadata = self
+            .table
+            .metadata
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if metadata.fixation.revision != self.revision {
+            return Err(ResidentEtsFixationRejection::Stale);
+        }
+        for _ in 0..budget {
+            let Some(entry) = metadata.fixation.processes.get(self.next) else {
+                return Err(ResidentEtsFixationRejection::Invariant);
+            };
+            if self.snapshot.processes.len() == self.snapshot.processes.capacity() {
+                return Err(ResidentEtsFixationRejection::Invariant);
+            }
+            self.snapshot.processes.push(entry.clone());
+            self.next += 1;
+            if self.next == self.length {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Borrow immutable scalar and process roles only after bounded completion.
+    #[must_use]
+    pub fn snapshot(&self) -> Option<&ResidentEtsFixationSnapshot> {
+        (self.next == self.length).then_some(&self.snapshot)
+    }
+
+    /// Prepare the same exact table after staleness without discarding this owner.
+    ///
+    /// # Errors
+    /// Returns scratch refusal while this original observation remains owned.
+    pub fn retry(&self) -> Result<Self, ResidentEtsFixationRejection> {
+        self.table.prepare_fixation_observation()
+    }
+
+    /// Retire observation and table sources after the resident lease ends.
+    ///
+    /// # Errors
+    /// Returns a contained final backing-owner panic.
+    pub fn retire(self) -> std::thread::Result<()> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
+    }
+}
+
 struct ResidentEtsTableMetadata {
     access: AccessMode,
     name: Atom,
@@ -1628,25 +1697,42 @@ impl ResidentEtsTable {
         self.id
     }
 
-    /// Freeze the current fixation counts without exposing the metadata lock.
+    /// Admit a bounded fixation observation without copying the process list.
+    /// Scalar roles are captured under one revision; scratch admission occurs
+    /// outside the metadata guard and later copies revalidate that revision.
     ///
     /// # Errors
-    /// Returns allocation refusal before cloning any process identity.
+    /// Returns scratch refusal before copying any process identity.
     #[doc(hidden)]
-    pub fn fixation_snapshot(
-        &self,
-    ) -> Result<ResidentEtsFixationSnapshot, std::collections::TryReserveError> {
-        let metadata = self
-            .metadata
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pub fn prepare_fixation_observation(
+        self: &Arc<Self>,
+    ) -> Result<ResidentEtsFixationObservation, ResidentEtsFixationRejection> {
+        let (revision, length, total, time) = {
+            let metadata = self
+                .metadata
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                metadata.fixation.revision,
+                metadata.fixation.processes.len(),
+                metadata.fixation.total,
+                metadata.fixation.time,
+            )
+        };
         let mut processes = Vec::new();
-        processes.try_reserve_exact(metadata.fixation.processes.len())?;
-        processes.extend(metadata.fixation.processes.iter().cloned());
-        Ok(ResidentEtsFixationSnapshot {
-            processes,
-            total: metadata.fixation.total,
-            time: metadata.fixation.time,
+        processes
+            .try_reserve_exact(length)
+            .map_err(|_| ResidentEtsFixationRejection::Allocation)?;
+        Ok(ResidentEtsFixationObservation {
+            table: Arc::clone(self),
+            revision,
+            length,
+            next: 0,
+            snapshot: ResidentEtsFixationSnapshot {
+                processes,
+                total,
+                time,
+            },
         })
     }
 
@@ -1839,9 +1925,16 @@ impl ResidentEtsTable {
             ResidentEtsInfoItem::DecentralizedCounters => Some(ResidentEtsInfoValue::Boolean(
                 self.options.decentralized_counters,
             )),
-            ResidentEtsInfoItem::Fixed
-            | ResidentEtsInfoItem::SafeFixed
-            | ResidentEtsInfoItem::SafeFixedMonotonicTime => {
+            ResidentEtsInfoItem::Fixed => {
+                let metadata = self
+                    .metadata
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Some(ResidentEtsInfoValue::Boolean(metadata.fixation.total != 0))
+            }
+            ResidentEtsInfoItem::SafeFixed | ResidentEtsInfoItem::SafeFixedMonotonicTime => {
+                // The bounded info producer consumes prepare_fixation_observation.
+                // Until that producer is joined, unfixed observations are false.
                 Some(ResidentEtsInfoValue::Boolean(false))
             }
             ResidentEtsInfoItem::Heir => {
