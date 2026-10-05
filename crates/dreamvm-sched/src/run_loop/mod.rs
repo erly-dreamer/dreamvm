@@ -9314,14 +9314,29 @@ impl Scheduler {
 
             // Atomic clear retains both source snapshot and displaced version
             // until the exact running lease and resident borrow have ended.
-            if let Some((pid, retirement)) = selected_ets_clear_retirement.borrow_mut().take()
-                && let Err(incident) = retirement.retire()
-            {
-                self.terminate_process_immediately_with_incident(
-                    &pid,
-                    ExitReason::SystemLimit,
-                    incident,
-                );
+            if let Some((pid, retirement)) = selected_ets_clear_retirement.borrow_mut().take() {
+                let (token, result) = retirement.retire_and_reuse();
+                let returned = match self.kernel.restore_selected_ets_retirement_token(&pid, token) {
+                    Ok(token) => token,
+                    Err((_error, token)) => {
+                        // The token is empty and retains no user owner. It
+                        // leaves this short lease through the typed return.
+                        drop(token);
+                        if let Err(incident) = result {
+                            std::panic::resume_unwind(incident);
+                        }
+                        panic!("ETS cleanup token membership restoration failed");
+                    }
+                };
+                // A completed/closed holder does not need the empty admission.
+                drop(returned);
+                if let Err(incident) = result {
+                    self.terminate_process_immediately_with_incident(
+                        &pid,
+                        ExitReason::SystemLimit,
+                        incident,
+                    );
+                }
             }
 
             // The original detached row pins evaluator aliases until the

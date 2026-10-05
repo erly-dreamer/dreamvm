@@ -2191,6 +2191,19 @@ compatibility result. Missing or invalid names return `{error, bad_name}`;
 other argument classes execute the genuine OTP wrapper's clause error.
 Local calls in the activated `code` module use the same query producer.
 
+Selected ETS admission reserves its unique cold retirement slot before
+advancing the request generation, admitting sources or publishing table effects.
+Allocation refusal retains the original call and yields; request identities do
+not wrap. The empty slot stays on the exact ETS holder until a source or
+publication receipt moves it into the existing postlease retirement boundary.
+Mid-operation cleanup returns that same emptied allocation to a holder only
+when its PID, canonical registry identity, generation and resume IP still match.
+No new allocation follows a table effect. Completion or terminal close consumes
+the token outside the lease when no matching holder remains. The token payload
+contains no live execution word; existing argument seats remain the sole
+inventoried roots. Ordinary processes that never enter ETS allocate no ETS
+retirement backing, including in their preadmitted terminal cleanup cohort.
+
 Selected `ets:update_element/3,4` shares the exact point-update route and
 postlease retirement seat with counter updates. Write access precedes default
 validation; the default is validated even for an existing row. Missing rows

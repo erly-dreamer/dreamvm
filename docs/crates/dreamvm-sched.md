@@ -16,7 +16,10 @@ process heap roots and startup lifecycle qualification remain unchanged.
 
 Ordinary owner exit admits its cold cleanup cohort before withdrawing terminal
 sources or invoking callbacks. Active BEAM execution reserves its unique empty
-cohort on the Task before instruction producers run. Refusal yields with the
+cohort on the Task before instruction producers run.
+Its ETS retirement field is a thin owner only. The existing ETS operation
+admits the payload allocation before effects; postlease cleanup either returns
+that same empty token to its exact ongoing holder or consumes it after close. Refusal yields with the
 producer-entry IP and sources retained; terminal selection transfers that same
 storage instead of allocating after producing a completion. The empty spare
 owns neither resident words nor detached sources. Ordinary taskless refusal

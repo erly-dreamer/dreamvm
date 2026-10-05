@@ -1527,6 +1527,14 @@ impl ResidentEtsTable {
         self.options.keypos
     }
 
+    /// Clone this table's stable anonymous identity for a continuation.
+    /// The handle grants no lookup or access permission by itself.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn continuation_tid(&self) -> ResidentEtsTid {
+        self.tid.clone()
+    }
+
     /// Current public handle shape.
     #[must_use]
     pub fn public_handle(&self) -> ResidentEtsPublicHandle {

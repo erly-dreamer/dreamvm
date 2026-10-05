@@ -499,8 +499,8 @@ table_info() ->
         after 3000 -> error(options_timeout)
         end
     end),
-    %% safe_fixtable is a no-op for traversal (DREAM snapshots), but the logical
-    %% fixation state must still be visible through info/2. Reduce the
+    %% Fixation preserves deleted-key traversal anchors and its logical state
+    %% must be visible through info/2. Reduce the
     %% non-portable pieces (the now/monotonic time + the local pid) to a shape.
     p("info_fixed_state", fun() ->
         T = ets:new(t, [set]), ets:insert(T, [{a, 1}]),

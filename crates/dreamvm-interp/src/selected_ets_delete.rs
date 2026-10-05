@@ -401,14 +401,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 if bucket.removed == 0 {
                     if publication.replacing {
                         let step = publication.take_retired_step(true);
-                        self.pending_ets_clear_retirement = Some(ResidentEtsClearRetirementOwner {
-                            receipt: None,
-                            displaced: None,
-                            point: None,
-                            counter_source: None,
-                            select_step: Some(step),
-                            select_publication: None,
-                        });
+                        self.pending_ets_clear_retirement =
+                            Some(ResidentEtsClearRetirementOwner::fill(
+                                &mut holder.retirement_token,
+                                ResidentEtsClearRetirementState {
+                                    pagination: None,
+                                    receipt: None,
+                                    displaced: None,
+                                    point: None,
+                                    counter_source: None,
+                                    select_step: Some(step),
+                                    select_publication: None,
+                                },
+                            ));
                     } else {
                         publication.advance();
                     }
@@ -453,6 +458,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     let committed = publication.commit_replacement(
                         &holder.registry,
                         &mut self.pending_ets_clear_retirement,
+                        &mut holder.retirement_token,
                     )?;
                     holder.candidate_root = None;
                     let terminal = publication.phase;
@@ -579,6 +585,7 @@ impl Publication {
         &mut self,
         registry: &dreamvm_ets::ResidentEtsRegistry,
         cleanup: &mut Option<ResidentEtsClearRetirementOwner>,
+        token: &mut Option<ResidentEtsClearRetirementOwner>,
     ) -> Result<bool, ResidentEtsFailure> {
         if cleanup.is_some() {
             return Err(ResidentEtsFailure::Retry);
@@ -639,14 +646,18 @@ impl Publication {
             self.total = total;
         }
         let step = self.take_retired_step(committed);
-        let mut retirement = ResidentEtsClearRetirementOwner {
-            receipt: None,
-            displaced: None,
-            point: Some(point),
-            counter_source: None,
-            select_step: Some(step),
-            select_publication: None,
-        };
+        let mut retirement = ResidentEtsClearRetirementOwner::fill(
+            token,
+            ResidentEtsClearRetirementState {
+                pagination: None,
+                receipt: None,
+                displaced: None,
+                point: Some(point),
+                counter_source: None,
+                select_step: Some(step),
+                select_publication: None,
+            },
+        );
         let result = match outcome {
             Ok(displaced) => {
                 retirement.displaced = Some(displaced);
@@ -929,6 +940,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     // adding an allocation after predicate effects or during retry restoration.
     #[allow(clippy::result_large_err)]
     pub(super) fn advance_selected_ets_predicate(&mut self) -> Result<(), InterpError> {
+        if self
+            .process
+            .prepare_ets_page_candidate()
+            .map_err(InterpError::EtsSettlementFailed)?
+        {
+            return Err(InterpError::SelectedTraceSemanticService {
+                resume_ip: self.process.ip,
+                allocation_retry: false,
+            });
+        }
         let ets = self
             .process
             .resident_ets

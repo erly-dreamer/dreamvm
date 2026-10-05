@@ -3855,6 +3855,17 @@ pub enum ResidentEtsOperation {
 #[doc(hidden)]
 #[must_use = "clear storage must retire outside the resident lease"]
 pub struct ResidentEtsClearRetirementOwner {
+    storage: Vec<ResidentEtsClearRetirementState>,
+    pid: Pid,
+    registry: std::sync::Weak<ResidentEtsRegistry>,
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+}
+
+/// Root-free payload in the one operation-admitted retirement slot.
+#[doc(hidden)]
+pub struct ResidentEtsClearRetirementState {
+    pagination: Option<ResidentEtsPagination>,
     receipt: Option<dreamvm_ets::ResidentEtsPreparedClear>,
     displaced: Option<dreamvm_ets::ResidentEtsClearRetirement>,
     point: Option<ResidentEtsPointRetirement>,
@@ -3887,17 +3898,104 @@ struct ResidentEtsCounterSourceRetirement {
     original_integers: Option<Vec<Option<num_bigint::BigInt>>>,
 }
 
+impl core::ops::Deref for ResidentEtsClearRetirementOwner {
+    type Target = ResidentEtsClearRetirementState;
+    fn deref(&self) -> &Self::Target {
+        &self.storage[0]
+    }
+}
+
+impl core::ops::DerefMut for ResidentEtsClearRetirementOwner {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.storage[0]
+    }
+}
+
 impl ResidentEtsClearRetirementOwner {
+    fn try_new(
+        generation: core::num::NonZeroU64,
+        resume_ip: usize,
+        pid: Pid,
+        registry: std::sync::Weak<ResidentEtsRegistry>,
+    ) -> Result<Self, ResidentEtsFailure> {
+        let mut storage = Vec::new();
+        storage
+            .try_reserve_exact(1)
+            .map_err(|_| ResidentEtsFailure::Allocation)?;
+        storage.push(ResidentEtsClearRetirementState {
+            pagination: None,
+            receipt: None,
+            displaced: None,
+            point: None,
+            counter_source: None,
+            select_step: None,
+            select_publication: None,
+        });
+        Ok(Self {
+            storage,
+            pid,
+            registry,
+            generation,
+            resume_ip,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pagination.is_none()
+            && self.receipt.is_none()
+            && self.displaced.is_none()
+            && self.point.is_none()
+            && self.counter_source.is_none()
+            && self.select_step.is_none()
+            && self.select_publication.is_none()
+    }
+
+    fn fill(token: &mut Option<Self>, state: ResidentEtsClearRetirementState) -> Self {
+        let mut owner = token
+            .take()
+            .expect("ETS admission retains its unique cleanup slot");
+        assert!(
+            owner.is_empty(),
+            "ETS cleanup admission contains no displaced owner"
+        );
+        *owner = state;
+        owner
+    }
+
+    /// Retire the exact payload and return its empty admitted slot for the
+    /// same operation. Cleanup incidents do not discard that admission.
+    #[doc(hidden)]
+    pub fn retire_and_reuse(mut self) -> (Self, std::thread::Result<()>) {
+        let result = self.retire_payload();
+        (self, result)
+    }
+
     /// Retire each persistent owner after the resident lease ends, preserving
     /// the first cleanup incident while still attempting the remaining owner.
     ///
     /// # Errors
     /// Returns the first cleanup panic after every owner has retired.
     pub fn retire(mut self) -> std::thread::Result<()> {
+        self.retire_payload()
+    }
+
+    fn retire_payload(&mut self) -> std::thread::Result<()> {
         let mut incident = None;
         let mut point = self.point.take();
         let mut counter_source = self.counter_source.take();
+        let mut pagination = self.pagination.take();
         for result in [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(pagination.as_mut().and_then(|page| page.last_key.take()))
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(
+                    pagination
+                        .as_mut()
+                        .and_then(|page| page.program_reference.take()),
+                )
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pagination.take()))),
             self.select_step
                 .take()
                 .map_or(Ok(()), selected_ets_delete::RetiredStep::retire),
@@ -4016,6 +4114,8 @@ impl ResidentEtsClearRetirementOwner {
 #[doc(hidden)]
 #[derive(Debug, Error)]
 pub enum ResidentEtsFailure {
+    #[error("ETS request identity exhausted")]
+    RequestExhausted,
     #[error("stale ETS request")]
     StaleRequest,
     #[error("ETS destination reservation failed")]
@@ -4200,6 +4300,11 @@ enum ResidentEtsStage {
         table: Option<Arc<ResidentEtsTable>>,
     },
     CompiledMatchSpecResult,
+    PageResult {
+        cursor: ResidentEtsFoldCursor,
+        session: dreamvm_term::SelectedTermBuildSession,
+        next: usize,
+    },
     RunNext,
     RunCandidateDetach,
     RunCallback,
@@ -4567,7 +4672,20 @@ impl ResidentEtsCounter {
     }
 }
 
+// Pagination state is immutable graph ownership and scalar progress only.
+// Live operand coordinates remain in the existing holder root seats.
+struct ResidentEtsPagination {
+    table: Arc<ResidentEtsTable>,
+    limit: usize,
+    reverse: bool,
+    last_key: Option<dreamvm_term::OwnedTerm>,
+    candidate_prepared: bool,
+    program_reference: Option<(dreamvm_term::Ref, dreamvm_term::MagicPayload)>,
+    exhausted: bool,
+}
+
 struct ResidentEtsHolder {
+    retirement_token: Option<ResidentEtsClearRetirementOwner>,
     generation: core::num::NonZeroU64,
     resume_ip: usize,
     owner: ExecutionModuleDispatchBorrow,
@@ -4603,6 +4721,7 @@ struct ResidentEtsHolder {
     counter: Option<ResidentEtsCounter>,
     select_delete_table: Option<Arc<ResidentEtsTable>>,
     select_delete: Option<selected_ets_delete::Publication>,
+    pagination: Option<ResidentEtsPagination>,
     tail_call: bool,
     stage: ResidentEtsStage,
 }
@@ -19781,17 +19900,27 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if self.resident_ets.is_some() {
             return Err(ResidentEtsFailure::StaleRequest);
         }
+        let next_generation = self
+            .next_resident_ets_generation
+            .get()
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new)
+            .ok_or(ResidentEtsFailure::RequestExhausted)?;
+        let retirement_token = ResidentEtsClearRetirementOwner::try_new(
+            self.next_resident_ets_generation,
+            self.ip,
+            self.pid.clone(),
+            Arc::downgrade(&registry),
+        )?;
         let destination = match self.reserve_operand_destination(Register::X(0)) {
             Ok(destination) => destination,
             Err(_) => return Err(ResidentEtsFailure::DestinationReservation),
         };
         let generation = self.next_resident_ets_generation;
-        self.next_resident_ets_generation = generation
-            .get()
-            .checked_add(1)
-            .and_then(core::num::NonZeroU64::new)
-            .unwrap_or(core::num::NonZeroU64::MIN);
+        self.next_resident_ets_generation = next_generation;
         self.resident_ets = Some(ResidentEtsHolder {
+            retirement_token: Some(retirement_token),
+            pagination: None,
             generation,
             resume_ip: self.ip,
             owner: owner.shared_dispatch_borrow(),
@@ -19938,6 +20067,35 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.pending_ets_clear_retirement.take()
     }
 
+    /// Restore the unique emptied cleanup slot only to its exact operation.
+    #[doc(hidden)]
+    pub fn restore_ets_retirement_token(
+        &mut self,
+        token: ResidentEtsClearRetirementOwner,
+    ) -> Option<ResidentEtsClearRetirementOwner> {
+        let Some(holder) = self.resident_ets.as_mut() else {
+            return Some(token);
+        };
+        if !token.is_empty()
+            || self.pid != token.pid
+            || !std::sync::Weak::ptr_eq(&token.registry, &Arc::downgrade(&holder.registry))
+            || holder.generation != token.generation
+            || holder.resume_ip != token.resume_ip
+        {
+            return Some(token);
+        }
+        assert!(
+            holder.retirement_token.is_none(),
+            "one operation owns one cleanup slot"
+        );
+        assert!(
+            self.pending_ets_clear_retirement.is_none(),
+            "restore follows receipt withdrawal"
+        );
+        holder.retirement_token = Some(token);
+        None
+    }
+
     /// Withdraw all clear storage through exact terminal ownership.
     #[doc(hidden)]
     pub fn take_ets_clear_cancellation(&mut self) -> Option<ResidentEtsClearRetirementOwner> {
@@ -19949,6 +20107,47 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let Some(holder) = self.resident_ets.as_mut() else {
             return;
         };
+        if let Some(pagination) = holder.pagination.take() {
+            let source = ResidentEtsCounterSourceRetirement {
+                match_compile: holder.match_compile.take(),
+                match_program: holder.match_program.take(),
+                match_candidate: holder.match_candidate.take(),
+                match_retirement: holder.match_retirement.take(),
+                element_plan: None,
+                stage: Some(core::mem::replace(
+                    &mut holder.stage,
+                    ResidentEtsStage::Badarg,
+                )),
+                input: None,
+                recipe: None,
+                plan: None,
+                prepared_plan: None,
+                decoded_values: None,
+                original_integers: None,
+            };
+            let retirement = self.pending_ets_clear_retirement.get_or_insert_with(|| {
+                ResidentEtsClearRetirementOwner::fill(
+                    &mut holder.retirement_token,
+                    ResidentEtsClearRetirementState {
+                        pagination: None,
+                        receipt: None,
+                        displaced: None,
+                        point: None,
+                        counter_source: None,
+                        select_step: None,
+                        select_publication: None,
+                    },
+                )
+            });
+            assert!(retirement.pagination.is_none() && retirement.counter_source.is_none());
+            retirement.select_publication = Some(selected_ets_delete::Publication::for_retirement(
+                Arc::clone(&pagination.table),
+                core::mem::take(&mut holder.match_results),
+            ));
+            retirement.pagination = Some(pagination);
+            retirement.counter_source = Some(source);
+            return;
+        }
         if matches!(
             holder.operation,
             ResidentEtsOperation::Rename | ResidentEtsOperation::SetOptions
@@ -19979,14 +20178,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 original_integers: None,
             };
             let retirement = self.pending_ets_clear_retirement.get_or_insert_with(|| {
-                ResidentEtsClearRetirementOwner {
-                    receipt: None,
-                    displaced: None,
-                    point: None,
-                    counter_source: None,
-                    select_step: None,
-                    select_publication: None,
-                }
+                ResidentEtsClearRetirementOwner::fill(
+                    &mut holder.retirement_token,
+                    ResidentEtsClearRetirementState {
+                        pagination: None,
+                        receipt: None,
+                        displaced: None,
+                        point: None,
+                        counter_source: None,
+                        select_step: None,
+                        select_publication: None,
+                    },
+                )
             });
             assert!(retirement.counter_source.is_none());
             retirement.counter_source = Some(source);
@@ -20027,14 +20230,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 original_integers: None,
             };
             let retirement = self.pending_ets_clear_retirement.get_or_insert_with(|| {
-                ResidentEtsClearRetirementOwner {
-                    receipt: None,
-                    displaced: None,
-                    point: None,
-                    counter_source: None,
-                    select_step: None,
-                    select_publication: None,
-                }
+                ResidentEtsClearRetirementOwner::fill(
+                    &mut holder.retirement_token,
+                    ResidentEtsClearRetirementState {
+                        pagination: None,
+                        receipt: None,
+                        displaced: None,
+                        point: None,
+                        counter_source: None,
+                        select_step: None,
+                        select_publication: None,
+                    },
+                )
             });
             assert!(retirement.counter_source.is_none());
             retirement.counter_source = Some(source);
@@ -20092,14 +20299,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 || source.original_integers.is_some()
             {
                 let retirement = self.pending_ets_clear_retirement.get_or_insert_with(|| {
-                    ResidentEtsClearRetirementOwner {
-                        receipt: None,
-                        displaced: None,
-                        point: None,
-                        counter_source: None,
-                        select_step: None,
-                        select_publication: None,
-                    }
+                    ResidentEtsClearRetirementOwner::fill(
+                        &mut holder.retirement_token,
+                        ResidentEtsClearRetirementState {
+                            pagination: None,
+                            receipt: None,
+                            displaced: None,
+                            point: None,
+                            counter_source: None,
+                            select_step: None,
+                            select_publication: None,
+                        },
+                    )
                 });
                 assert!(retirement.counter_source.is_none());
                 retirement.counter_source = Some(source);
@@ -20113,14 +20324,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         };
         if let Some(receipt) = receipt {
             assert!(self.pending_ets_clear_retirement.is_none());
-            self.pending_ets_clear_retirement = Some(ResidentEtsClearRetirementOwner {
-                receipt: Some(receipt),
-                displaced: None,
-                point: None,
-                counter_source: None,
-                select_step: None,
-                select_publication: None,
-            });
+            self.pending_ets_clear_retirement = Some(ResidentEtsClearRetirementOwner::fill(
+                &mut holder.retirement_token,
+                ResidentEtsClearRetirementState {
+                    pagination: None,
+                    receipt: Some(receipt),
+                    displaced: None,
+                    point: None,
+                    counter_source: None,
+                    select_step: None,
+                    select_publication: None,
+                },
+            ));
         }
     }
 
@@ -21351,14 +21566,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let receipt = receipt
             .take()
             .expect("the clear retained its receipt through publication");
-        self.pending_ets_clear_retirement = Some(ResidentEtsClearRetirementOwner {
-            receipt: Some(receipt),
-            displaced: None,
-            point: None,
-            counter_source: None,
-            select_step: None,
-            select_publication: None,
-        });
+        self.pending_ets_clear_retirement = Some(ResidentEtsClearRetirementOwner::fill(
+            &mut holder.retirement_token,
+            ResidentEtsClearRetirementState {
+                pagination: None,
+                receipt: Some(receipt),
+                displaced: None,
+                point: None,
+                counter_source: None,
+                select_step: None,
+                select_publication: None,
+            },
+        ));
         match outcome {
             Ok(displaced) => {
                 self.pending_ets_clear_retirement
@@ -21915,6 +22134,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsStage::MatchPatternCompile { .. } => {
                 Ok(ResidentEtsAction::AdvanceMatchPatternCompile)
             }
+            ResidentEtsStage::PageResult { .. }
+                if holder
+                    .pagination
+                    .as_ref()
+                    .is_some_and(|page| !page.exhausted && page.program_reference.is_none()) =>
+            {
+                Ok(ResidentEtsAction::BuildCompiledMatchSpec)
+            }
+            ResidentEtsStage::PageResult { .. } => Ok(ResidentEtsAction::AdvanceMatchResultPlan),
             ResidentEtsStage::CompiledMatchSpecResult => {
                 Ok(ResidentEtsAction::BuildCompiledMatchSpec)
             }
@@ -23086,8 +23314,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        if holder.operation != ResidentEtsOperation::CompileMatchSpec
-            || !matches!(holder.stage, ResidentEtsStage::CompiledMatchSpecResult)
+        let page_result = matches!(holder.stage, ResidentEtsStage::PageResult { .. });
+        if !(page_result
+            || (holder.operation == ResidentEtsOperation::CompileMatchSpec
+                && matches!(holder.stage, ResidentEtsStage::CompiledMatchSpecResult)))
             || identity.local_parts(&vm).is_none()
         {
             return Err(ResidentEtsFailure::StaleRequest);
@@ -23104,6 +23334,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         )
         .map_err(|_| ResidentEtsFailure::Allocation)?
         .ok_or(ResidentEtsFailure::Projection)?;
+        if page_result {
+            let page = holder
+                .pagination
+                .as_mut()
+                .ok_or(ResidentEtsFailure::StaleRequest)?;
+            if page.exhausted || page.program_reference.is_some() {
+                return Err(ResidentEtsFailure::StaleRequest);
+            }
+            page.program_reference = Some((identity, payload));
+            return Ok(());
+        }
         let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
             if !roots.is_empty() {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -23320,6 +23561,92 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    fn prepare_ets_page_result(&mut self) -> Result<(), ResidentEtsFailure> {
+        let holder = self
+            .resident_ets
+            .as_mut()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        let ResidentEtsStage::FoldCursor { cursor } = &holder.stage else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        let page = holder
+            .pagination
+            .as_mut()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        let exhausted = cursor.remaining == 0;
+        if !exhausted {
+            holder
+                .match_results
+                .try_reserve(1)
+                .map_err(|_| ResidentEtsFailure::Allocation)?;
+            let key = page
+                .last_key
+                .take()
+                .ok_or(ResidentEtsFailure::StaleRequest)?;
+            holder.match_results.push(key);
+        }
+        page.exhausted = exhausted;
+        let roots = holder.match_results.len();
+        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let ResidentEtsStage::FoldCursor { cursor } = old else {
+            unreachable!("validated page cursor")
+        };
+        holder.stage = ResidentEtsStage::PageResult {
+            cursor,
+            session: dreamvm_term::SelectedTermBuildSession::with_source_root_count(roots),
+            next: 0,
+        };
+        Ok(())
+    }
+
+    // Retain the exact current key before the evaluator can replace its row by
+    // an arbitrary body value. A preceding key retires in the existing seat.
+    fn prepare_ets_page_candidate(&mut self) -> Result<bool, ResidentEtsFailure> {
+        let holder = self
+            .resident_ets
+            .as_mut()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        let Some(page) = holder.pagination.as_mut() else {
+            return Ok(false);
+        };
+        if page.candidate_prepared {
+            return Ok(false);
+        }
+        if holder.match_retirement.is_some() {
+            return Ok(true);
+        }
+        let object = holder
+            .match_candidate
+            .as_ref()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        let index = page
+            .table
+            .keypos()
+            .checked_sub(1)
+            .ok_or(ResidentEtsFailure::Projection)?;
+        let paths = Self::ets_lookup_element_paths(index)?;
+        let selection = object
+            .clone()
+            .select_same_backing_roles(paths)
+            .map_err(|failure| {
+                // The original inventoried candidate still pins every source owner.
+                match failure.rejection {
+                    dreamvm_term::OwnedTermRoleSelectionRejection::Storage => {
+                        ResidentEtsFailure::Allocation
+                    }
+                    _ => ResidentEtsFailure::Projection,
+                }
+            })?;
+        let key = selection
+            .into_roles()
+            .pop()
+            .ok_or(ResidentEtsFailure::Projection)?;
+        holder.match_retirement = page.last_key.replace(key);
+        page.candidate_prepared = true;
+        self.fcalls = self.fcalls.saturating_sub(1);
+        Ok(holder.match_retirement.is_some())
+    }
+
     /// Advance one exact fold object without replaying a completed callback.
     #[doc(hidden)]
     pub fn advance_ets_fold(
@@ -23327,6 +23654,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &ResidentEtsRequest,
     ) -> Result<bool, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
+        if self
+            .resident_ets
+            .as_ref()
+            .is_some_and(|holder| holder.pagination.is_some() && holder.match_retirement.is_some())
+        {
+            return Ok(false);
+        }
+        if self.resident_ets.as_ref().is_some_and(|holder| {
+            holder.pagination.as_ref().is_some_and(|page| holder.match_results.len() >= page.limit)
+                || (holder.pagination.is_some() && matches!(&holder.stage, ResidentEtsStage::FoldCursor { cursor } if cursor.remaining == 0))
+        }) {
+            self.prepare_ets_page_result()?;
+            return Ok(true);
+        }
         if self.resident_ets.as_ref().is_some_and(|holder| {
             matches!(
                 holder.operation,
@@ -23504,6 +23845,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             unreachable!("the fold cursor stage was checked")
         };
         if match_object {
+            if let Some(page) = holder.pagination.as_mut() {
+                page.candidate_prepared = false;
+            }
             holder.match_candidate = Some(object);
             holder.stage = ResidentEtsStage::FoldCallback { cursor };
         } else {
@@ -24692,14 +25036,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             _ => unreachable!("prepared route was checked"),
         };
         retirement.table = Some(Arc::clone(&table));
-        self.pending_ets_clear_retirement = Some(ResidentEtsClearRetirementOwner {
-            receipt: None,
-            displaced: None,
-            point: Some(retirement),
-            counter_source: None,
-            select_step: None,
-            select_publication: None,
-        });
+        self.pending_ets_clear_retirement = Some(ResidentEtsClearRetirementOwner::fill(
+            &mut holder.retirement_token,
+            ResidentEtsClearRetirementState {
+                pagination: None,
+                receipt: None,
+                displaced: None,
+                point: Some(retirement),
+                counter_source: None,
+                select_step: None,
+                select_publication: None,
+            },
+        ));
         match outcome {
             Ok(displaced) => {
                 self.pending_ets_clear_retirement
@@ -25342,6 +25690,151 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    /// Build one ordered page and its ordinary OTP continuation tuple.
+    /// The recipe retains only immutable sources; sealing and imports remain
+    /// bounded by the existing result session and complete-root transaction.
+    fn advance_ets_page_result(
+        &mut self,
+        request: &ResidentEtsRequest,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        if self.fcalls <= 0 {
+            return Ok(());
+        }
+        let budget = usize::try_from(self.fcalls).unwrap_or(usize::MAX).min(64);
+        let holder = self.resident_ets.as_mut().expect("validated page holder");
+        let page = holder
+            .pagination
+            .as_ref()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        let root_count = holder.match_results.len();
+        let count = root_count
+            .checked_sub(usize::from(!page.exhausted))
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        let ResidentEtsStage::PageResult {
+            cursor,
+            session,
+            next,
+        } = &mut holder.stage
+        else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        if page.exhausted != (cursor.remaining == 0) {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        let tid = page.table.continuation_tid();
+        let tid_payload = tid.payload();
+        let terminal = Atom::known("$end_of_table");
+        let progress = (|| {
+            // Every result role is pushed in scan order. The last extra role,
+            // when present, is the exact last key rather than a table snapshot.
+            if count == 0 && page.exhausted {
+                if *next == 0 {
+                    let progress = session.apply_bounded(
+                        dreamvm_term::SelectedTermBuildStep::Atom(&terminal),
+                        budget,
+                    )?;
+                    return Ok(match progress {
+                        dreamvm_term::SelectedTermBuildProgress::Pending { work } => (None, work),
+                        dreamvm_term::SelectedTermBuildProgress::Complete { work } => {
+                            *next += 1;
+                            (None, work)
+                        }
+                    });
+                }
+                return session.finish_bounded(budget);
+            }
+            if *next < count {
+                session.apply_existing_source_root(*next)?;
+                *next += 1;
+                return Ok((None, 1));
+            }
+            let offset = *next - count;
+            let step = if offset == 0 {
+                Some(dreamvm_term::SelectedTermBuildStep::Nil)
+            } else if offset == 1 {
+                Some(dreamvm_term::SelectedTermBuildStep::List(count))
+            } else if page.exhausted {
+                match offset {
+                    2 => Some(dreamvm_term::SelectedTermBuildStep::Atom(&terminal)),
+                    3 => Some(dreamvm_term::SelectedTermBuildStep::Tuple(2)),
+                    _ => None,
+                }
+            } else {
+                let (reference, payload) = page
+                    .program_reference
+                    .as_ref()
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                match offset {
+                    2 => Some(dreamvm_term::SelectedTermBuildStep::MagicReference {
+                        reference: tid.identity(),
+                        payload: &tid_payload,
+                    }),
+                    3 => {
+                        session.apply_existing_source_root(count)?;
+                        *next += 1;
+                        return Ok((None, 1));
+                    }
+                    4 | 7 => Some(dreamvm_term::SelectedTermBuildStep::Nil),
+                    5 => Some(dreamvm_term::SelectedTermBuildStep::Small(
+                        i64::try_from(page.limit)
+                            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )),
+                    6 => Some(dreamvm_term::SelectedTermBuildStep::MagicReference {
+                        reference,
+                        payload,
+                    }),
+                    8 => Some(dreamvm_term::SelectedTermBuildStep::Small(i64::from(
+                        page.reverse,
+                    ))),
+                    9 => Some(dreamvm_term::SelectedTermBuildStep::Small(0)),
+                    10 => Some(dreamvm_term::SelectedTermBuildStep::Tuple(8)),
+                    11 => Some(dreamvm_term::SelectedTermBuildStep::Tuple(2)),
+                    _ => None,
+                }
+            };
+            match step {
+                Some(step) => Ok(match session.apply_bounded(step, budget)? {
+                    dreamvm_term::SelectedTermBuildProgress::Pending { work } => (None, work),
+                    dreamvm_term::SelectedTermBuildProgress::Complete { work } => {
+                        *next += 1;
+                        (None, work)
+                    }
+                }),
+                None => session.finish_bounded(budget),
+            }
+        })();
+        let (plan, charged) = match progress {
+            Ok(progress) => progress,
+            Err(failure) => {
+                *session =
+                    dreamvm_term::SelectedTermBuildSession::with_source_root_count(root_count);
+                *next = 0;
+                return Err(match failure {
+                    RegionSetTermBuildRejection::Allocation => ResidentEtsFailure::Allocation,
+                    _ => ResidentEtsFailure::Projection,
+                });
+            }
+        };
+        self.fcalls = self
+            .fcalls
+            .saturating_sub(i32::try_from(charged).unwrap_or(i32::MAX));
+        if let Some(plan) = plan {
+            let roots = core::mem::take(&mut holder.match_results);
+            // Withdraw cursor, program and pagination sources before replacing
+            // the stage. Their final owners retire after the resident lease.
+            self.withdraw_ets_clear_receipt();
+            self.resident_ets
+                .as_mut()
+                .expect("page holder survives withdrawal")
+                .stage = ResidentEtsStage::ResultImport {
+                owned: Some(roots),
+                plan: Some(plan),
+            };
+        }
+        Ok(())
+    }
+
     /// Build the nested result list under charged postfix and sealing work.
     #[doc(hidden)]
     pub fn advance_ets_match_result_plan(
@@ -25349,6 +25842,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &ResidentEtsRequest,
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
+        if self
+            .resident_ets
+            .as_ref()
+            .is_some_and(|holder| matches!(holder.stage, ResidentEtsStage::PageResult { .. }))
+        {
+            return self.advance_ets_page_result(request);
+        }
         if self.fcalls <= 0 {
             return Ok(());
         }
@@ -62954,7 +63454,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 operation,
                 Arc::clone(&registry),
             ) {
-                return Some(Err(InterpError::EtsSettlementFailed(failure)));
+                return Some(Err(
+                    if matches!(failure, ResidentEtsFailure::RequestExhausted) {
+                        self.process
+                            .request_system_limit_materialization()
+                            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)
+                    } else if matches!(failure, ResidentEtsFailure::Allocation) {
+                        InterpError::SelectedTraceSemanticService {
+                            resume_ip: self.process.ip,
+                            allocation_retry: true,
+                        }
+                    } else {
+                        InterpError::EtsSettlementFailed(failure)
+                    },
+                ));
             }
             self.process
                 .resident_ets
@@ -63708,6 +64221,63 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .expect("an ETS holder was admitted")
                             .lookup_element_index = position.checked_sub(1);
                     }
+                    if arity == 3
+                        && matches!(
+                            operation,
+                            ResidentEtsOperation::Select | ResidentEtsOperation::SelectReverse
+                        )
+                    {
+                        let holder = self
+                            .process
+                            .resident_ets
+                            .as_mut()
+                            .expect("admitted page holder");
+                        // Retain the resolved table before any later refusal.
+                        holder.pagination = Some(ResidentEtsPagination {
+                            table: Arc::clone(&table),
+                            limit: 0,
+                            reverse: operation == ResidentEtsOperation::SelectReverse,
+                            last_key: None,
+                            candidate_prepared: false,
+                            program_reference: None,
+                            exhausted: false,
+                        });
+                        let limit =
+                            with_selected_resident_term(terms, self.process.x_regs[2], |term| {
+                                term.as_small()
+                                    .map(|value| {
+                                        value
+                                            .filter(|value| *value > 0)
+                                            .and_then(|value| usize::try_from(value).ok())
+                                    })
+                                    .map_err(|_| ())
+                            });
+                        let limit = match limit {
+                            Ok(Some(limit)) if table.ordered().is_some() => limit,
+                            Ok(_) => {
+                                self.process.withdraw_ets_clear_receipt();
+                                self.process
+                                    .resident_ets
+                                    .as_mut()
+                                    .expect("page holder")
+                                    .stage = ResidentEtsStage::Badarg;
+                                continue;
+                            }
+                            Err(_) => {
+                                return Some(Err(InterpError::EtsSettlementFailed(
+                                    ResidentEtsFailure::Projection,
+                                )));
+                            }
+                        };
+                        self.process
+                            .resident_ets
+                            .as_mut()
+                            .expect("page holder")
+                            .pagination
+                            .as_mut()
+                            .expect("admitted pagination")
+                            .limit = limit;
+                    }
                     let inserting = matches!(
                         operation,
                         ResidentEtsOperation::Insert | ResidentEtsOperation::InsertNew
@@ -64413,6 +64983,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     | ResidentEtsStage::MatchPatternDetach { .. }
                     | ResidentEtsStage::MatchPatternCompile { .. }
                     | ResidentEtsStage::CompiledMatchSpecResult
+                    | ResidentEtsStage::PageResult { .. }
                     | ResidentEtsStage::RunNext
                     | ResidentEtsStage::RunAttachNext
                     | ResidentEtsStage::RunAttachBuild

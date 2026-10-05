@@ -56720,6 +56720,41 @@ impl ProcessKernel {
         first.map_or(Ok(stale), Err)
     }
 
+    /// Return an empty admitted cleanup slot to its exact ongoing ETS call.
+    /// The unique token leaves every refusal after the scoped lease ends.
+    #[cfg(feature = "beam")]
+    pub(crate) fn restore_selected_ets_retirement_token(
+        &mut self,
+        pid: &DreamPid,
+        token: dreamvm_interp::ResidentEtsClearRetirementOwner,
+    ) -> Result<
+        Option<dreamvm_interp::ResidentEtsClearRetirementOwner>,
+        (
+            ResidentSeatError,
+            Option<dreamvm_interp::ResidentEtsClearRetirementOwner>,
+        ),
+    > {
+        let mut token = Some(token);
+        if let Err(error) = self.residents.claim_current_thread() {
+            return Err((error, token));
+        }
+        let mut lease = match self.residents.lease_pid(pid) {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return Ok(token),
+            Err(error) => return Err((error, token)),
+        };
+        let _ = lease.with_active_beam(|scope| {
+            let (task, _heap, _roots, _resident) = scope.into_parts();
+            token = task.interp.restore_ets_retirement_token(
+                token.take().expect("one exact ETS retirement token"),
+            );
+        });
+        match lease.restore_origin() {
+            Ok(()) => Ok(token),
+            Err(error) => Err((error, token)),
+        }
+    }
+
     /// Extract one event while preserving the exact resident queue membership.
     /// The returned event is advanced only after this scoped lease is restored.
     #[cfg(feature = "beam")]
