@@ -207,7 +207,9 @@ mod selected_receive_trace_match;
 mod selected_call_trace;
 
 mod selected_ets_cold_holder;
+mod selected_stateless_cold_holder;
 use selected_ets_cold_holder::ResidentEtsOwner;
+use selected_stateless_cold_holder::{ResidentStatelessBifOwner, StatelessRetirement};
 mod selected_ets_counter;
 mod selected_ets_delete;
 mod selected_ets_fix_operation;
@@ -6730,6 +6732,7 @@ pub struct ResidentNifInitResultReceipt {
 // Preserve the admitted owner without a new allocation during cleanup.
 #[allow(clippy::large_enum_variant)]
 pub enum ResidentCodeMutationRetirement {
+    Stateless(StatelessRetirement),
     TraceAdmission(Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>),
     TraceCleanup(ResidentTraceRetirement),
     MetaCallback(Box<dyn dreamvm_bif_traits::SelectedMetaTraceCallbackOwner>),
@@ -6751,6 +6754,7 @@ pub enum ResidentCodeMutationRetirement {
 /// Source-free trace cleanup combined in the existing post-lease receipt.
 #[doc(hidden)]
 pub struct ResidentTraceRetirement {
+    stateless: Option<StatelessRetirement>,
     admissions: [Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>; 2],
     source: Option<dreamvm_process::SelectedTraceChangeRequest>,
     incident: Option<Box<dyn std::any::Any + Send>>,
@@ -6772,6 +6776,7 @@ pub struct ResidentTraceRetirement {
 impl ResidentTraceRetirement {
     fn empty() -> Self {
         Self {
+            stateless: None,
             admissions: [None, None],
             source: None,
             incident: None,
@@ -6790,6 +6795,13 @@ impl ResidentTraceRetirement {
 
     fn absorb(&mut self, retirement: ResidentCodeMutationRetirement) {
         match retirement {
+            ResidentCodeMutationRetirement::Stateless(owner) => {
+                assert!(
+                    self.stateless.is_none(),
+                    "postlease barrier retires one stateless owner before another"
+                );
+                self.stateless = Some(owner);
+            }
             ResidentCodeMutationRetirement::TraceAdmission(admission) => {
                 let slot = self
                     .admissions
@@ -6873,6 +6885,9 @@ impl ResidentTraceRetirement {
                 self.attempt = Some((attempt, rollback));
             }
             ResidentCodeMutationRetirement::TraceCleanup(other) => {
+                if let Some(owner) = other.stateless {
+                    self.absorb(ResidentCodeMutationRetirement::Stateless(owner));
+                }
                 for admission in other.admissions.into_iter().flatten() {
                     self.absorb(ResidentCodeMutationRetirement::TraceAdmission(admission));
                 }
@@ -6934,6 +6949,9 @@ impl ResidentTraceRetirement {
             .admissions
             .into_iter()
             .map(|admission| admission.map_or(Ok(()), |admission| admission.retire()))
+            .chain(std::iter::once_with(|| {
+                self.stateless.map_or(Ok(()), |owner| owner.retire())
+            }))
             .chain(std::iter::once_with(|| {
                 self.source.map_or(Ok(()), |source| source.retire())
             }))
@@ -7008,6 +7026,7 @@ impl ResidentCodeMutationRetirement {
             Self::TraceCleanup(retirement) => retirement.retire(),
             Self::MetaCallback(owner) => owner.retire(),
             Self::CallTraceHolder(holder) => holder.retire(),
+            Self::Stateless(owner) => owner.retire(),
             Self::OwnedTracePatternState(state) => {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(state)))
             }
@@ -7349,13 +7368,18 @@ enum ResidentStatelessBifTerminal {
 #[doc(hidden)]
 pub struct ResidentInitNotificationRetirement {
     source: Option<OwnedTerm>,
-    detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession>,
+    detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
 }
 
 impl ResidentInitNotificationRetirement {
     fn retire(self) -> std::thread::Result<()> {
         let source = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.source)));
-        let detach = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.detach)));
+        let detach = self.detach.map_or(Ok(()), |detach| {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| detach.retire())) {
+                Ok(result) => result,
+                Err(incident) => Err(incident),
+            }
+        });
         match (source, detach) {
             (Err(first), Err(later)) => {
                 contain_inline_owned_drop(later);
@@ -7381,6 +7405,7 @@ impl Drop for ResidentInitNotification {
 }
 
 struct ResidentStatelessBifCohort {
+    retirement: Option<StatelessRetirement>,
     generation: core::num::NonZeroU64,
     resume_ip: usize,
     target: ResidentBifTarget,
@@ -14320,7 +14345,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
 
     /// Complete ordered argument and terminal holder for selected stateless
     /// BIF dispatch.
-    resident_stateless_bif: Option<ResidentStatelessBifCohort>,
+    resident_stateless_bif: Option<ResidentStatelessBifOwner>,
 
     /// Exact direct process-BIF continuation paired with `Process::pending_trap`.
     ///
@@ -28928,7 +28953,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub fn take_resident_nif_init_cancellation(
         &mut self,
     ) -> Option<ResidentCodeMutationRetirement> {
-        self.withdraw_resident_init_notification();
+        self.clear_resident_stateless_bif();
         self.clear_selected_call_trace();
         self.withdraw_selected_trace_pattern_meta();
         let source = self
@@ -29423,6 +29448,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             return Err(ResidentStatelessBifFailure::HolderAllocation.into());
         }
+        let (mut admitted, retirement) = ResidentStatelessBifOwner::try_admit()?;
         self.reserve_operand_destination(destination)
             .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
         let generation = self
@@ -29432,7 +29458,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .get()
             .checked_add(1)
             .and_then(core::num::NonZeroU64::new);
-        self.resident_stateless_bif = Some(ResidentStatelessBifCohort {
+        admitted.install(ResidentStatelessBifCohort {
+            retirement: Some(retirement),
             generation,
             resume_ip,
             target,
@@ -29461,6 +29488,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             terminal: None,
             once_terminal: None,
         });
+        self.resident_stateless_bif = Some(admitted);
         Err(InterpError::StatelessBifDispatchRequested {
             request: ResidentStatelessBifRequest {
                 generation,
@@ -41396,7 +41424,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &RuntimeDebuggerSendRequest,
     ) -> Result<(), SelectedSendFailure> {
         self.validate_runtime_debugger_send_request(request)?;
-        self.resident_stateless_bif = None;
+        self.clear_resident_stateless_bif();
         Ok(())
     }
 
@@ -42502,7 +42530,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 ResidentCodeMutationRetirement::InitNotification(
                     ResidentInitNotificationRetirement {
                         source: owner.source.take(),
-                        detach: owner.detach.take(),
+                        detach: owner.detach.take().map(
+                            dreamvm_gc::ProcessOwnedTermCohortDetachSession::into_cancellation,
+                        ),
                     },
                 ),
             );
@@ -43189,6 +43219,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             self.resident_stateless_bif = Some(holder);
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
+        self.retire_stateless_owner(holder);
         Ok(())
     }
 
@@ -44178,10 +44209,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: ResidentStatelessBifRequest,
     ) -> Result<(), ResidentStatelessBifFailure> {
         self.validate_resident_stateless_bif_request(&request)?;
-        self.withdraw_resident_init_notification();
-        self.resident_stateless_bif
-            .take()
-            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        self.clear_resident_stateless_bif();
         Ok(())
     }
 
@@ -51136,7 +51164,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.resident_module_info = None;
         self.resident_introspect_source = None;
         self.withdraw_resident_init_notification();
-        self.resident_stateless_bif = None;
+        self.clear_resident_stateless_bif();
         self.parked_direct_process_bif_trap = None;
         self.resident_lexical_semantic.clear();
         self.cancel_current_ets_holder();
@@ -69680,135 +69708,146 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 },
             });
         }
-        let mut holder = self
+        let holder = self
             .process
             .resident_stateless_bif
             .take()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        let terminal = holder
-            .terminal
-            .take()
-            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        match terminal {
-            ResidentStatelessBifTerminal::Return => {
-                if holder.target == ResidentBifTarget::BinaryMatch {
-                    let answer = holder
-                        .binary_match
+        let mut owner = Some(holder);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let holder = &mut **owner.as_mut().expect("retained replay owner");
+            let terminal = holder
+                .terminal
+                .take()
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            match terminal {
+                ResidentStatelessBifTerminal::Return => {
+                    if holder.target == ResidentBifTarget::BinaryMatch {
+                        let answer = holder
+                            .binary_match
+                            .take()
+                            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+                        let outputs = holder
+                            .arguments
+                            .get(answer.input_count..)
+                            .filter(|outputs| outputs.len() == answer.destinations.len())
+                            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+                        for (destination, value) in answer
+                            .destinations
+                            .iter()
+                            .copied()
+                            .zip(outputs.iter().copied())
+                        {
+                            self.process.write_process_word(destination, value)?;
+                        }
+                        self.process.ip += 1;
+                        return Ok(DispatchStep::Continue);
+                    }
+                    if holder.target == ResidentBifTarget::CompatibilityBuild {
+                        holder
+                            .compatibility_build
+                            .as_mut()
+                            .ok_or(ResidentStatelessBifFailure::Dispatch)?
+                            .commit_effect();
+                    }
+                    if let Some(verdict) = holder.erl_debugger_breakpoint.as_ref() {
+                        verdict.commit();
+                    }
+                    self.process
+                        .write_process_word(holder.destination, holder.result)?;
+                    match holder.site {
+                        ResidentStatelessBifSite::CallExt => {
+                            debug_assert!(!holder.tail);
+                            self.process.ip += 1;
+                            Ok(DispatchStep::Continue)
+                        }
+                        ResidentStatelessBifSite::CallExtOnly
+                        | ResidentStatelessBifSite::NifStartBifIntercept => {
+                            debug_assert!(holder.tail);
+                            self.tail_return_step()
+                        }
+                        ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif => {
+                            debug_assert!(!holder.tail);
+                            self.process.ip += 1;
+                            Ok(DispatchStep::Continue)
+                        }
+                    }
+                }
+                ResidentStatelessBifTerminal::GuardFailed => {
+                    if holder.fail == Label::NO_FAIL {
+                        return Err(InterpError::GuardFailedNoBranch);
+                    }
+                    self.process.ip = resolve_label(&self.cur_module, holder.fail)?;
+                    Ok(DispatchStep::Continue)
+                }
+                ResidentStatelessBifTerminal::MailboxAwait => {
+                    self.process.resident_stateless_bif = owner.take();
+                    Err(ResidentStatelessBifFailure::StaleRequest.into())
+                }
+                ResidentStatelessBifTerminal::Exception => {
+                    let exception = holder
+                        .exception
                         .take()
                         .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-                    let outputs = holder
-                        .arguments
-                        .get(answer.input_count..)
-                        .filter(|outputs| outputs.len() == answer.destinations.len())
-                        .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-                    for (destination, value) in answer
-                        .destinations
-                        .iter()
-                        .copied()
-                        .zip(outputs.iter().copied())
-                    {
-                        self.process.write_process_word(destination, value)?;
-                    }
-                    self.process.ip += 1;
-                    return Ok(DispatchStep::Continue);
+                    self.process.install_resident_exception(exception);
+                    Err(InterpError::ResidentExceptionReady)
                 }
-                if holder.target == ResidentBifTarget::CompatibilityBuild {
-                    holder
-                        .compatibility_build
-                        .as_mut()
-                        .ok_or(ResidentStatelessBifFailure::Dispatch)?
-                        .commit_effect();
-                }
-                if let Some(verdict) = holder.erl_debugger_breakpoint.as_ref() {
-                    verdict.commit();
-                }
-                self.process
-                    .write_process_word(holder.destination, holder.result)?;
-                match holder.site {
-                    ResidentStatelessBifSite::CallExt => {
-                        debug_assert!(!holder.tail);
-                        self.process.ip += 1;
-                        Ok(DispatchStep::Continue)
-                    }
-                    ResidentStatelessBifSite::CallExtOnly
+                ResidentStatelessBifTerminal::Trap(future) => match holder.site {
+                    ResidentStatelessBifSite::CallExt
+                    | ResidentStatelessBifSite::CallExtOnly
                     | ResidentStatelessBifSite::NifStartBifIntercept => {
-                        debug_assert!(holder.tail);
-                        self.tail_return_step()
+                        self.bif_trap_step(future, holder.tail)
                     }
                     ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif => {
-                        debug_assert!(!holder.tail);
+                        Err(InterpError::Trapped {
+                            resume_ip: self.process.ip + 1,
+                            future: DebugFuture(future),
+                        })
+                    }
+                },
+                ResidentStatelessBifTerminal::Yielding(start) => {
+                    let origin_bif = match holder.target {
+                        ResidentBifTarget::Stateless(bif) => Some(bif),
+                        _ => None,
+                    };
+                    self.process
+                        .install_yielding_bif_from_arguments(start, &holder.arguments, origin_bif)
+                        .map_err(|_| ResidentStatelessBifFailure::YieldingAdmission)?;
+                    self.process.yielding_bif_dst = holder.destination;
+                    self.process.yielding_bif_fail = holder.fail;
+                    if !holder.tail {
                         self.process.ip += 1;
-                        Ok(DispatchStep::Continue)
-                    }
-                }
-            }
-            ResidentStatelessBifTerminal::GuardFailed => {
-                if holder.fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                }
-                self.process.ip = resolve_label(&self.cur_module, holder.fail)?;
-                Ok(DispatchStep::Continue)
-            }
-            ResidentStatelessBifTerminal::MailboxAwait => {
-                self.process.resident_stateless_bif = Some(holder);
-                Err(ResidentStatelessBifFailure::StaleRequest.into())
-            }
-            ResidentStatelessBifTerminal::Exception => {
-                let exception = holder
-                    .exception
-                    .take()
-                    .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-                self.process.install_resident_exception(exception);
-                Err(InterpError::ResidentExceptionReady)
-            }
-            ResidentStatelessBifTerminal::Trap(future) => match holder.site {
-                ResidentStatelessBifSite::CallExt
-                | ResidentStatelessBifSite::CallExtOnly
-                | ResidentStatelessBifSite::NifStartBifIntercept => {
-                    self.bif_trap_step(future, holder.tail)
-                }
-                ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif => {
-                    Err(InterpError::Trapped {
-                        resume_ip: self.process.ip + 1,
-                        future: DebugFuture(future),
-                    })
-                }
-            },
-            ResidentStatelessBifTerminal::Yielding(start) => {
-                let origin_bif = match holder.target {
-                    ResidentBifTarget::Stateless(bif) => Some(bif),
-                    _ => None,
-                };
-                self.process
-                    .install_yielding_bif_from_arguments(start, &holder.arguments, origin_bif)
-                    .map_err(|_| ResidentStatelessBifFailure::YieldingAdmission)?;
-                self.process.yielding_bif_dst = holder.destination;
-                self.process.yielding_bif_fail = holder.fail;
-                if !holder.tail {
-                    self.process.ip += 1;
-                } else {
-                    match self.process.call_stack.pop() {
-                        Some(frame)
-                            if frame.return_ip == APPLY_FUN_RETURN_SENTINEL
-                                || frame.return_trace.is_some() =>
-                        {
-                            self.process.call_stack.push(frame);
-                            self.process.resume_via_sentinel_return = true;
-                        }
-                        Some(frame) => {
-                            self.process.y_top = frame.caller_y_top;
-                            self.process.restore_stack_words(frame.caller_stack_words);
-                            self.process.ip = frame.return_ip;
-                            if let Some(module) = frame.return_module {
-                                drop(self.cur_module.replace(module));
+                    } else {
+                        match self.process.call_stack.pop() {
+                            Some(frame)
+                                if frame.return_ip == APPLY_FUN_RETURN_SENTINEL
+                                    || frame.return_trace.is_some() =>
+                            {
+                                self.process.call_stack.push(frame);
+                                self.process.resume_via_sentinel_return = true;
                             }
+                            Some(frame) => {
+                                self.process.y_top = frame.caller_y_top;
+                                self.process.restore_stack_words(frame.caller_stack_words);
+                                self.process.ip = frame.return_ip;
+                                if let Some(module) = frame.return_module {
+                                    drop(self.cur_module.replace(module));
+                                }
+                            }
+                            None => self.process.terminate_on_resume = true,
                         }
-                        None => self.process.terminate_on_resume = true,
                     }
+                    self.save_dispatch_module();
+                    Err(InterpError::ResidentYieldingBifReady)
                 }
-                self.save_dispatch_module();
-                Err(InterpError::ResidentYieldingBifReady)
             }
+        }));
+        if let Some(owner) = owner {
+            self.process.retire_stateless_owner(owner);
+        }
+        match result {
+            Ok(result) => result,
+            Err(incident) => std::panic::resume_unwind(incident),
         }
     }
 

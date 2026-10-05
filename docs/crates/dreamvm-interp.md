@@ -1665,9 +1665,22 @@ without constructing an exception, while non-guard exceptions reenter the
 resident unwind authority.
 
 The holder is part of the running complete-root inventory, including its
-argument cohort, return slot, and any staged `ResidentException`. Replay
-consumes the holder at the same instruction position. Abort and resident
-transaction failure retire it, and both hibernate lifecycles reject an
+argument cohort, return slot, and any staged `ResidentException`. An actual
+operation admits both its sole cold live seat and immutable retirement capacity
+before destination reservation, generation advancement, or effects. Idle
+interpreters retain no backing for this transaction. Take and restore move the
+same live allocation across retries; root enumeration still visits the original
+holder seats.
+
+Replay consumes the holder at the same instruction position. Normal completion,
+abort, transaction failure, and owner cancellation withdraw immutable sources,
+unconsumed futures, and yielding seeds into the existing postlease cleanup
+receipt. Configuration and atomic-load detach state uses immutable cancellation
+projection, with no execution coordinate or resume operation in cleanup. Word
+seats and staged resident exceptions remain in their original lexical owner
+until publication or consumption. No cleanup allocation occurs after effects.
+Retirement attempts each source after guard release, retaining the first
+incident while containing later incidents. Both hibernate lifecycles reject an
 in-flight holder.
 
 Selected process-dictionary calls are a process-owned target within this same

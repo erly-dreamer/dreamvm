@@ -1,0 +1,181 @@
+//! Operation-admitted live storage and immutable postlease stateless sources.
+use super::*;
+
+pub(super) struct ResidentStatelessBifOwner(Vec<ResidentStatelessBifCohort>);
+impl ResidentStatelessBifOwner {
+    pub(super) fn try_admit() -> Result<(Self, StatelessRetirement), ResidentStatelessBifFailure> {
+        let mut live = Vec::new();
+        live.try_reserve_exact(1)
+            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        let mut cleanup = Vec::new();
+        cleanup
+            .try_reserve_exact(1)
+            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        Ok((Self(live), StatelessRetirement(cleanup)))
+    }
+    pub(super) fn install(&mut self, holder: ResidentStatelessBifCohort) {
+        assert!(self.0.is_empty() && self.0.capacity() >= 1);
+        self.0.push(holder);
+    }
+    fn into_retirement(mut self) -> StatelessRetirement {
+        let mut holder = self.0.pop().expect("occupied stateless owner");
+        let mut cleanup = holder
+            .retirement
+            .take()
+            .expect("operation admitted its cleanup before effects");
+        let (future, yielding) = match holder.terminal.take() {
+            Some(ResidentStatelessBifTerminal::Trap(future)) => (Some(future), None),
+            Some(ResidentStatelessBifTerminal::Yielding(seed)) => (None, Some(seed)),
+            _ => (None, None),
+        };
+        let init_notification = holder.init_notification.take().map(|mut notification| {
+            ResidentInitNotificationRetirement {
+                source: notification.source.take(),
+                detach: notification
+                    .detach
+                    .take()
+                    .map(dreamvm_gc::ProcessOwnedTermCohortDetachSession::into_cancellation),
+            }
+        });
+        cleanup.0.push(StatelessSources {
+            owner: Some(holder.owner),
+            init_get_argument: holder.init_get_argument.take(),
+            config_fd: holder
+                .config_fd
+                .take()
+                .map(|owner| owner.into_cancellation()),
+            code_atomic_load: holder
+                .code_atomic_load
+                .take()
+                .map(|owner| owner.into_cancellation()),
+            system_info_sequential_tracer: holder.system_info_sequential_tracer.take(),
+            system_logger_next: holder.system_logger_next.take(),
+            net_kernel_result: holder.net_kernel_result.take(),
+            compatibility_build: holder.compatibility_build.take(),
+            init_notification: init_notification,
+            runtime_debugger_notify: holder.runtime_debugger_notify.take(),
+            make_fun3: holder.make_fun3.take(),
+            binary_match: holder.binary_match.take(),
+            erl_debugger_breakpoint: holder.erl_debugger_breakpoint.take(),
+            once_terminal: holder.once_terminal.take(),
+            future: future,
+            yielding: yielding,
+        });
+        // Arguments, result and exception seats disappear only with this lexical
+        // holder. No execution coordinate enters StatelessSources.
+        cleanup
+    }
+}
+impl core::ops::Deref for ResidentStatelessBifOwner {
+    type Target = ResidentStatelessBifCohort;
+    fn deref(&self) -> &Self::Target {
+        self.0.first().expect("occupied stateless owner")
+    }
+}
+impl core::ops::DerefMut for ResidentStatelessBifOwner {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.first_mut().expect("occupied stateless owner")
+    }
+}
+
+/// Preadmitted cleanup backing; no execution seat or resume operation.
+pub struct StatelessRetirement(Vec<StatelessSources>);
+struct StatelessSources {
+    owner: Option<ExecutionModuleDispatchBorrow>,
+    init_get_argument: Option<InitGetArgumentAnswer>,
+    config_fd: Option<selected_config_fd::ConfigFdCancellation>,
+    code_atomic_load: Option<selected_atomic_load::AtomicLoadCancellation>,
+    system_info_sequential_tracer: Option<SystemInfoSequentialTracerAnswer>,
+    system_logger_next: Option<dreamvm_bif_erlang::vm_registries::SystemLoggerDestination>,
+    net_kernel_result: Option<NetKernelResultAnswer>,
+    compatibility_build: Option<ResidentCompatibilityBuildAnswer>,
+    init_notification: Option<ResidentInitNotificationRetirement>,
+    runtime_debugger_notify: Option<RuntimeDebuggerNotifyAnswer>,
+    make_fun3: Option<ResidentMakeFun3Answer>,
+    binary_match: Option<ResidentBinaryMatchAnswer>,
+    erl_debugger_breakpoint: Option<ErlDebuggerBreakpointVerdict>,
+    once_terminal: Option<ResidentStatelessBifOnceTerminal>,
+    future: Option<dreamvm_error::TrapFuture>,
+    yielding: Option<dreamvm_error::YieldingBifStart>,
+}
+impl StatelessRetirement {
+    pub(super) fn retire(self) -> std::thread::Result<()> {
+        let mut first = None;
+        macro_rules! keep {
+            ($result:expr) => {
+                if let Err(incident) = $result {
+                    if first.is_none() {
+                        first = Some(incident);
+                    } else {
+                        contain_inline_owned_drop(incident);
+                    }
+                }
+            };
+        }
+        macro_rules! retire {
+            ($value:expr) => {
+                keep!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || drop($value)
+                )));
+            };
+        }
+        for sources in self.0 {
+            retire!(sources.owner);
+            retire!(sources.init_get_argument);
+            if let Some(owner) = sources.config_fd {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| owner.retire())) {
+                    Ok(result) => {
+                        keep!(result);
+                    }
+                    Err(incident) => {
+                        keep!(Err(incident));
+                    }
+                }
+            }
+            if let Some(owner) = sources.code_atomic_load {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| owner.retire())) {
+                    Ok(result) => {
+                        keep!(result);
+                    }
+                    Err(incident) => {
+                        keep!(Err(incident));
+                    }
+                }
+            }
+            retire!(sources.system_info_sequential_tracer);
+            retire!(sources.system_logger_next);
+            retire!(sources.net_kernel_result);
+            retire!(sources.compatibility_build);
+            if let Some(owner) = sources.init_notification {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| owner.retire())) {
+                    Ok(result) => {
+                        keep!(result);
+                    }
+                    Err(incident) => {
+                        keep!(Err(incident));
+                    }
+                }
+            }
+            retire!(sources.runtime_debugger_notify);
+            retire!(sources.make_fun3);
+            retire!(sources.binary_match);
+            retire!(sources.erl_debugger_breakpoint);
+            retire!(sources.once_terminal);
+            retire!(sources.future);
+            retire!(sources.yielding);
+        }
+        first.map_or(Ok(()), Err)
+    }
+}
+impl<P: SchedulingPolicy> ProcessImpl<P> {
+    fn retire_stateless_owner(&mut self, owner: ResidentStatelessBifOwner) {
+        self.retain_resident_code_mutation_retirement(ResidentCodeMutationRetirement::Stateless(
+            owner.into_retirement(),
+        ));
+    }
+    fn clear_resident_stateless_bif(&mut self) {
+        if let Some(owner) = self.resident_stateless_bif.take() {
+            self.retire_stateless_owner(owner);
+        }
+    }
+}
