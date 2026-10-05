@@ -911,9 +911,10 @@ impl BeamSlotDriver<'_> {
         &mut self,
         active: &crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
         task: &Task<LatencyPolicy>,
+        containment_selected: bool,
     ) -> bool {
         use dreamvm_trace::registry::SelectedScheduleTraceOperation as Operation;
-        let exiting = active.has_selected_terminal();
+        let exiting = active.has_selected_terminal() || containment_selected;
         let operation = if exiting {
             Operation::OutExiting
         } else {
@@ -4025,6 +4026,7 @@ impl Scheduler {
         // This records only the original slot's exact identity and accounting.
         let mut same_slot: Option<(dreamvm_term::Pid,
             crate::resident_store::ResidentAddress, i32, bool, std::time::Duration)> = None;
+        let mut same_slot_incident: Option<crate::PendingSelectedSlotIncident> = None;
 
         loop {
             if same_slot.is_none() {
@@ -4372,6 +4374,7 @@ impl Scheduler {
             let selected_gc_start_trace = std::cell::Cell::new(false);
             let query_environment = slot.env;
             let resuming_slot = same_slot.take();
+            let resuming_incident = same_slot_incident.is_some();
             let restore_origin = std::cell::Cell::new(false);
             let next_same_slot = std::cell::RefCell::new(None);
             let run_slice = |scope: crate::process_kernel::ActiveBeamKernelScope<'_>| {
@@ -4455,7 +4458,7 @@ impl Scheduler {
                             selected_nif_init_retirement.replace(Some((active_kernel.process().pid.clone(), retirement)));
                         }
                         if schedule_trace_armed {
-                            selected_schedule_out_retained.set(slot.retain_schedule_out(&active_kernel, task));
+                            selected_schedule_out_retained.set(slot.retain_schedule_out(&active_kernel, task, resuming_incident));
                         }
                         if active_kernel.has_selected_terminal() {
                             // A receive candidate can request post-slot
@@ -4489,11 +4492,83 @@ impl Scheduler {
                     }};
                 }
 
+                macro_rules! emit_slot_long_schedule {
+                    ($elapsed:expr, $mfa:expr) => {{
+            if let Some(slot_elapsed) = $elapsed {
+                // Check long_schedule threshold.
+                // Uses sub-ms precision: `slot_elapsed` is a `Duration`; threshold
+                // is stored in ms. OTP fires when `diff > threshold`; with
+                // zero means the selected option is disabled.
+
+                match dreamvm_bif_erlang::trace::system_monitor_sessions_on(
+                    &slot.env.vm_registries,
+                ) {
+                    Ok(sessions) => {
+                        for (_, snap) in sessions {
+                            let Some(mon_pid) = snap.pid else {
+                                continue;
+                            };
+                            if snap.long_schedule_ms == 0
+                                || slot_elapsed
+                                    <= std::time::Duration::from_millis(snap.long_schedule_ms)
+                            {
+                                continue;
+                            }
+                            mon_pid
+                                .local_parts(active_kernel.identity_domain())
+                                .expect("system monitor target must belong to this VM");
+                            let event = SelectedSystemMonitorEvent::LongSchedule {
+                                process: erl_pid.clone(),
+                                elapsed_ms: slot_elapsed.as_millis() as u64,
+                                in_mfa: ($mfa)
+                                    .as_ref()
+                                    .expect("an armed long-schedule hook retains its MFA snapshot")
+                                    .clone(),
+                            };
+                            let _ = queue_selected_system_monitor_event(
+                                &selected_system_monitor_sender,
+                                &mon_pid,
+                                event,
+                            );
+                        }
+                    }
+                    Err(_) => tracing::error!(
+                        target: "dreamvm_sched::system_monitor",
+                        "system-monitor long-schedule session snapshot capacity refused"
+                    ),
+                }
+
+            }
+
+                    }};
+                }
+
                 // A close callback can publish global halt while the lease is
                 // released. Finish the existing slot edges and reductions, but
                 // do not execute another instruction after that publication.
-                if dispatch_halted && resuming_slot.is_some() {
-                    finish_slot!(RunResult::Yielded(erl_pid));
+                if (dispatch_halted || resuming_incident) && resuming_slot.is_some() {
+                    // No signal or opcode producer runs after cleanup selected
+                    // containment or immediate halt. Preserve the ordinary
+                    // terminal profile edge and accumulated slot timing first.
+                    if resuming_incident && task.profile_runnable {
+                        task.profile_runnable = false;
+                        let module = task.interp.current_dispatch_activated_module()
+                            .unwrap_or(task.module.as_ref());
+                        if let Some(event) = dreamvm_bif_erlang::system_profile::selected_runnable_process_event(
+                            &slot.env.vm_registries, erl_pid.clone(), false,
+                            selected_profile_mfa_at_ip(module, task.interp.ip),
+                        ) {
+                            slot.pending_profile_events.push(event);
+                        }
+                    }
+                    let timing_on = dreamvm_bif_erlang::trace::system_monitor_long_schedule_on(
+                        &slot.env.vm_registries);
+                    let mfa = timing_on.then(|| task.interp.current_dispatch_activated_module()
+                        .and_then(|module| selected_system_monitor_mfa_at_ip(module, task.interp.ip)));
+                    emit_slot_long_schedule!(timing_on.then(|| resuming_slot.as_ref()
+                        .expect("cleanup epilogue retains its slot").4), mfa);
+                    finish_slot!(if resuming_incident { RunResult::Waiting(erl_pid) }
+                        else { RunResult::Yielded(erl_pid) });
                 }
 
                 // The process selected for this slot is held by this scheduler's
@@ -7639,7 +7714,7 @@ impl Scheduler {
 
             if schedule_trace_armed {
                 if !matches!(&result, Ok(_) | Err(InterpError::ResidentExceptionUncaughtReady { .. })) {
-                    selected_schedule_out_retained.set(slot.retain_schedule_out(&active_kernel, task));
+                    selected_schedule_out_retained.set(slot.retain_schedule_out(&active_kernel, task, false));
                 }
                 schedule_trace_armed = false;
             }
@@ -7720,51 +7795,10 @@ impl Scheduler {
             // `erts_system_monitor_long_schedule` after each process context-out.
             // The `in_fp` / `out_fp` MFA pointers are used for `{in,...}/{out,...}`;
             // DREAM approximates with the module/function at the current IP.
-            if long_schedule_timing_on && let Some(slot_elapsed) = slot_elapsed {
-                // Check long_schedule threshold.
-                // Uses sub-ms precision: `slot_elapsed` is a `Duration`; threshold
-                // is stored in ms. OTP fires when `diff > threshold`; with
-                // zero means the selected option is disabled.
-
-                match dreamvm_bif_erlang::trace::system_monitor_sessions_on(
-                    &slot.env.vm_registries,
-                ) {
-                    Ok(sessions) => {
-                        for (_, snap) in sessions {
-                            let Some(mon_pid) = snap.pid else {
-                                continue;
-                            };
-                            if snap.long_schedule_ms == 0
-                                || slot_elapsed
-                                    <= std::time::Duration::from_millis(snap.long_schedule_ms)
-                            {
-                                continue;
-                            }
-                            mon_pid
-                                .local_parts(active_kernel.identity_domain())
-                                .expect("system monitor target must belong to this VM");
-                            let event = SelectedSystemMonitorEvent::LongSchedule {
-                                process: erl_pid.clone(),
-                                elapsed_ms: slot_elapsed.as_millis() as u64,
-                                in_mfa: post_long_schedule_mfa
-                                    .as_ref()
-                                    .expect("an armed long-schedule hook retains its MFA snapshot")
-                                    .clone(),
-                            };
-                            let _ = queue_selected_system_monitor_event(
-                                &selected_system_monitor_sender,
-                                &mon_pid,
-                                event,
-                            );
-                        }
-                    }
-                    Err(_) => tracing::error!(
-                        target: "dreamvm_sched::system_monitor",
-                        "system-monitor long-schedule session snapshot capacity refused"
-                    ),
-                }
-
-            }
+            emit_slot_long_schedule!(
+                long_schedule_timing_on.then_some(slot_elapsed).flatten(),
+                post_long_schedule_mfa
+            );
 
             // system_monitor({long_message_queue, {Off, On}}) hook (observability O3).
             //
@@ -9380,9 +9414,9 @@ impl Scheduler {
                 // drive_selected_beam consumed restore_origin. No Store lease,
                 // resident loan, heap projection or code guard remains here.
                 if let Err(incident) = retirement.retire() {
-                    self.terminate_process_immediately_with_incident(
-                        &continuation.0, ExitReason::SystemLimit, incident);
-                    return RunResult::Waiting(continuation.0);
+                    assert!(same_slot_incident.is_none(), "one cleanup incident finishes the slot");
+                    same_slot_incident = Some(crate::PendingSelectedSlotIncident::new(
+                        continuation.0.clone(), incident));
                 }
                 same_slot = Some(continuation);
                 continue;
@@ -9535,8 +9569,9 @@ impl Scheduler {
                 driven,
                 on_load_effect: on_load_terminal_effect.borrow_mut().take(),
                 gc_start_trace_pending: selected_gc_start_trace.get(),
+                cleanup_incident: same_slot_incident.take(),
             };
-            if selected_schedule_out_retained.get() {
+            if selected_schedule_out_retained.get() || completed.cleanup_incident.is_some() {
                 self.pending_profile_events.push_completed_slot(completed);
                 if !self.drain_selected_profile_events() {
                     return RunResult::ProfileDeliveryWait;
@@ -9562,7 +9597,15 @@ impl Scheduler {
             driven,
             on_load_effect,
             gc_start_trace_pending,
+            mut cleanup_incident,
         } = slot;
+        if let Some(incident) = cleanup_incident.as_mut() {
+            let (pid, payload) = incident.take();
+            // The original out edge has crossed the FIFO. No lease or source
+            // guard survives here, so canonical containment may now close.
+            self.terminate_process_immediately_with_incident(
+                &pid, ExitReason::SystemLimit, payload);
+        }
         let active_completion = driven
             .prepared_terminal
             .and_then(|prepared| self.finish_prepared_selected_process_immediately(prepared));

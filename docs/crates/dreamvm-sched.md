@@ -4308,5 +4308,11 @@ not an ordinary yield. New suspend and fatal controls use the existing active
 slot admission and finish paths. An immediate global halt published during
 cleanup finishes the existing slot edges and reductions without executing
 another instruction. Final schedule-out and reduction accounting run once at
-the actual slot end. Destructor incidents use the existing selected
-containment and close path.
+the actual slot end. Cleanup halt and destructor incidents preserve
+accumulated long-schedule observations. A selected cleanup incident also
+publishes the runnable inactive edge and the existing exiting schedule edge;
+immediate global halt leaves its runnable transition to node teardown.
+The rootless first incident stays in the existing completed-slot FIFO until
+the out edge publishes. Only then does canonical containment select and close
+the resident. The incident itself grants no owner-exit authority, and aborted
+slot/FIFO retirement contains its payload destructor outside source guards.

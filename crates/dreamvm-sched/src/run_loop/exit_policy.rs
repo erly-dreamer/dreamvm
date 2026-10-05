@@ -985,6 +985,7 @@ impl Scheduler {
                 },
                 on_load_effect: None,
                 gc_start_trace_pending: false,
+                cleanup_incident: None,
             });
         None
     }
@@ -1487,6 +1488,7 @@ mod selected_port_owner_close_retry_tests {
                 },
                 on_load_effect: None,
                 gc_start_trace_pending: false,
+                cleanup_incident: None,
             });
         crate::process_kernel::ProcessKernel::test_refuse_next_schedule_trace_publication();
         assert!(

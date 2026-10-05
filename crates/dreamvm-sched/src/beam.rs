@@ -890,6 +890,35 @@ pub(crate) struct PendingSelectedCompletedSlot {
     pub(crate) on_load_effect: Option<crate::task::OnLoadCoordinatorTerminalEffect>,
     // Derived from the original exact task lease, not a task-state mirror.
     pub(crate) gc_start_trace_pending: bool,
+    // Rootless cleanup incident, selected before the original out edge. Close
+    // cannot consume the resident until that edge crosses the existing FIFO.
+    pub(crate) cleanup_incident: Option<PendingSelectedSlotIncident>,
+}
+
+/// One invoking slot's caught cleanup incident. This carries no terminal
+/// authority; only the canonical selector can claim the still-current owner.
+/// Aborted FIFO/slot retirement contains an arbitrary panic-payload destructor.
+pub(crate) struct PendingSelectedSlotIncident {
+    pid: dreamvm_term::Pid,
+    payload: Option<crate::host_attachment::HostPanic>,
+}
+
+impl PendingSelectedSlotIncident {
+    pub(crate) fn new(pid: dreamvm_term::Pid, payload: crate::host_attachment::HostPanic) -> Self {
+        Self { pid, payload: Some(payload) }
+    }
+
+    pub(crate) fn take(&mut self) -> (dreamvm_term::Pid, crate::host_attachment::HostPanic) {
+        (self.pid.clone(), self.payload.take().expect("one slot incident transfers once"))
+    }
+}
+
+impl Drop for PendingSelectedSlotIncident {
+    fn drop(&mut self) {
+        if let Some(payload) = self.payload.take() {
+            crate::host_attachment::retire_panic_contained(payload);
+        }
+    }
 }
 
 #[allow(
@@ -1439,6 +1468,10 @@ impl Drop for Scheduler {
                         .cancel_selected_system_profile_delivery(event.sequence);
                 }
                 PendingSelectedSystemEvent::CompletedSlot(slot) => {
+                    // Shutdown closes the actual resident through its existing
+                    // sweep. The rootless first incident retires independently
+                    // of arbitrary value/terminal destructor unwinding below.
+                    drop(slot.cleanup_incident);
                     if let Some(effect) = slot.on_load_effect {
                         effects.push_back(effect);
                     }
