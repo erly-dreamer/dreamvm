@@ -439,6 +439,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             Some(ResidentEtsClearRetirementOwner::fill(
                                 &mut holder.retirement_token,
                                 ResidentEtsClearRetirementState {
+                                    cancellation: None,
+                                    next: None,
                                     pagination: None,
                                     receipt: None,
                                     displaced: None,
@@ -683,6 +685,8 @@ impl Publication {
         let mut retirement = ResidentEtsClearRetirementOwner::fill(
             token,
             ResidentEtsClearRetirementState {
+                cancellation: None,
+                next: None,
                 pagination: None,
                 receipt: None,
                 displaced: None,
@@ -1029,8 +1033,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if !program.is_ets_match_spec() {
                 return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
             }
-            let (function, arity) = predicate_entry_mfa(ets)
-                .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+            let (function, arity) =
+                predicate_entry_mfa(ets).ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
             let generation = self
                 .process
                 .next_selected_call_trace_generation

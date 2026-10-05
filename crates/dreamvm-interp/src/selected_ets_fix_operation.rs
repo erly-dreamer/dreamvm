@@ -11,6 +11,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsClearRetirementOwner::fill(
                 &mut holder.retirement_token,
                 ResidentEtsClearRetirementState {
+                    cancellation: None,
+                    next: None,
                     pagination: None,
                     receipt: None,
                     displaced: None,

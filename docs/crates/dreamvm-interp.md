@@ -334,6 +334,14 @@ it is not an `EnvOps` or SDK app-env authority.
 
 `ProcessBifCtx` carries the resident ETS registry. Selected `ets:*` calls use
 the process-owned settlement holder; loaded `ets.beam` handles wrapper calls.
+The holder occupies one fallibly admitted cold allocation. Admission precedes
+destination reservation and generation consumption; nested fold callbacks move
+that same allocation into and out of their lexical parking cohort. Current and
+parked holders retain their existing root visitor and count contracts. Crossed
+callbacks withdraw immutable owners into their already admitted retirement
+receipts, which retire iteratively outside the lease. The cancellation join
+still requires immutable detach and insert-batch extraction to remove scrubbed
+execution-coordinate carriers from that source-only receipt.
 The interpreter has no inverse ETS BIF or higher-order dispatch table.
 `ets:match/2` uses the same pattern and snapshot traversal as object matching.
 Successful rows retain canonical object-node owners in numeric variable order.

@@ -206,6 +206,8 @@ mod selected_receive_trace_match;
 
 mod selected_call_trace;
 
+mod selected_ets_cold_holder;
+use selected_ets_cold_holder::ResidentEtsOwner;
 mod selected_ets_counter;
 mod selected_ets_delete;
 mod selected_ets_fix_operation;
@@ -3869,6 +3871,8 @@ pub struct ResidentEtsClearRetirementOwner {
 /// Root-free payload in the one operation-admitted retirement slot.
 #[doc(hidden)]
 pub struct ResidentEtsClearRetirementState {
+    cancellation: Option<selected_ets_cold_holder::CancellationSources>,
+    next: Option<ResidentEtsClearRetirementOwner>,
     pagination: Option<ResidentEtsPagination>,
     receipt: Option<dreamvm_ets::ResidentEtsPreparedClear>,
     displaced: Option<dreamvm_ets::ResidentEtsClearRetirement>,
@@ -3927,6 +3931,8 @@ impl ResidentEtsClearRetirementOwner {
             .try_reserve_exact(1)
             .map_err(|_| ResidentEtsFailure::Allocation)?;
         storage.push(ResidentEtsClearRetirementState {
+            cancellation: None,
+            next: None,
             pagination: None,
             receipt: None,
             displaced: None,
@@ -3945,7 +3951,9 @@ impl ResidentEtsClearRetirementOwner {
     }
 
     fn is_empty(&self) -> bool {
-        self.pagination.is_none()
+        self.cancellation.is_none()
+            && self.next.is_none()
+            && self.pagination.is_none()
             && self.receipt.is_none()
             && self.displaced.is_none()
             && self.point.is_none()
@@ -3970,7 +3978,7 @@ impl ResidentEtsClearRetirementOwner {
     /// same operation. Cleanup incidents do not discard that admission.
     #[doc(hidden)]
     pub fn retire_and_reuse(mut self) -> (Self, std::thread::Result<()>) {
-        let result = self.retire_payload();
+        let result = self.retire_all_payloads();
         (self, result)
     }
 
@@ -3980,7 +3988,23 @@ impl ResidentEtsClearRetirementOwner {
     /// # Errors
     /// Returns the first cleanup panic after every owner has retired.
     pub fn retire(mut self) -> std::thread::Result<()> {
-        self.retire_payload()
+        self.retire_all_payloads()
+    }
+
+    fn retire_all_payloads(&mut self) -> std::thread::Result<()> {
+        let mut incident = self.retire_payload().err();
+        while let Some(mut next) = self.next.take() {
+            let following = next.next.take();
+            if let Err(error) = next.retire_payload() {
+                if incident.is_none() {
+                    incident = Some(error);
+                } else {
+                    contain_inline_owned_drop(error);
+                }
+            }
+            self.next = following;
+        }
+        incident.map_or(Ok(()), Err)
     }
 
     fn retire_payload(&mut self) -> std::thread::Result<()> {
@@ -3989,6 +4013,10 @@ impl ResidentEtsClearRetirementOwner {
         let mut counter_source = self.counter_source.take();
         let mut pagination = self.pagination.take();
         for result in [
+            self.cancellation.take().map_or(
+                Ok(()),
+                selected_ets_cold_holder::CancellationSources::retire,
+            ),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(pagination.as_mut().and_then(|page| page.last_key.take()))
             })),
@@ -14014,14 +14042,14 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// Rooted composite semantic state for an ordinary lexical opcode.
     resident_lexical_semantic: ResidentLexicalSemanticHolder,
     /// One table-owned selected ETS transaction at the current call.
-    resident_ets: Option<ResidentEtsHolder>,
+    resident_ets: ResidentEtsOwner,
     resident_port_source: Option<ResidentPortSourceHolder>,
     parked_port_request: Option<ResidentPortSettlementRequest>,
     completed_return: Option<ResidentCompletedReturnHolder>,
     /// OTP's caller-local ETS super-user access flag.
     ets_super_user: bool,
     /// LIFO fold callbacks parked while their ordinary BEAM fun executes.
-    parked_resident_ets_folds: Vec<ResidentEtsHolder>,
+    parked_resident_ets_folds: Vec<ResidentEtsOwner>,
 
     next_resident_ets_generation: core::num::NonZeroU64,
     /// Current cross-module dispatch module.
@@ -18716,7 +18744,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
             resident_lexical_semantic: ResidentLexicalSemanticHolder::new(),
 
-            resident_ets: None,
+            resident_ets: ResidentEtsOwner::default(),
             resident_port_source: None,
             parked_port_request: None,
             completed_return: None,
@@ -20146,6 +20174,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .checked_add(1)
             .and_then(core::num::NonZeroU64::new)
             .ok_or(ResidentEtsFailure::RequestExhausted)?;
+        // Reserve the sole holder before any destination, generation or source moves.
+        let mut admitted = ResidentEtsOwner::try_admit()?;
         let retirement_token = ResidentEtsClearRetirementOwner::try_new(
             self.next_resident_ets_generation,
             self.ip,
@@ -20158,7 +20188,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         };
         let generation = self.next_resident_ets_generation;
         self.next_resident_ets_generation = next_generation;
-        self.resident_ets = Some(ResidentEtsHolder {
+        admitted.install(ResidentEtsHolder {
             retirement_token: Some(retirement_token),
             pagination: None,
             pagination_request: None,
@@ -20282,6 +20312,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 ResidentEtsStage::ResolveTable
             },
         });
+        self.resident_ets = admitted;
         Ok(())
     }
 
@@ -20340,7 +20371,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Withdraw all clear storage through exact terminal ownership.
     #[doc(hidden)]
     pub fn take_ets_clear_cancellation(&mut self) -> Option<ResidentEtsClearRetirementOwner> {
-        self.withdraw_ets_clear_receipt();
+        self.cancel_ets_holders_from(0);
         self.pending_ets_clear_retirement.take()
     }
 
@@ -20383,6 +20414,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 ResidentEtsClearRetirementOwner::fill(
                     &mut holder.retirement_token,
                     ResidentEtsClearRetirementState {
+                        cancellation: None,
+                        next: None,
                         pagination: None,
                         receipt: None,
                         displaced: None,
@@ -20446,6 +20479,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 ResidentEtsClearRetirementOwner::fill(
                     &mut holder.retirement_token,
                     ResidentEtsClearRetirementState {
+                        cancellation: None,
+                        next: None,
                         pagination: None,
                         receipt: None,
                         displaced: None,
@@ -20498,6 +20533,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 ResidentEtsClearRetirementOwner::fill(
                     &mut holder.retirement_token,
                     ResidentEtsClearRetirementState {
+                        cancellation: None,
+                        next: None,
                         pagination: None,
                         receipt: None,
                         displaced: None,
@@ -20550,6 +20587,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 ResidentEtsClearRetirementOwner::fill(
                     &mut holder.retirement_token,
                     ResidentEtsClearRetirementState {
+                        cancellation: None,
+                        next: None,
                         pagination: None,
                         receipt: None,
                         displaced: None,
@@ -20619,6 +20658,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     ResidentEtsClearRetirementOwner::fill(
                         &mut holder.retirement_token,
                         ResidentEtsClearRetirementState {
+                            cancellation: None,
+                            next: None,
                             pagination: None,
                             receipt: None,
                             displaced: None,
@@ -20644,6 +20685,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             self.pending_ets_clear_retirement = Some(ResidentEtsClearRetirementOwner::fill(
                 &mut holder.retirement_token,
                 ResidentEtsClearRetirementState {
+                    cancellation: None,
+                    next: None,
                     pagination: None,
                     receipt: Some(receipt),
                     displaced: None,
@@ -21938,6 +21981,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.pending_ets_clear_retirement = Some(ResidentEtsClearRetirementOwner::fill(
             &mut holder.retirement_token,
             ResidentEtsClearRetirementState {
+                cancellation: None,
+                next: None,
                 pagination: None,
                 receipt: Some(receipt),
                 displaced: None,
@@ -22123,8 +22168,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .ets_super_user_target
                     .expect("ready super-user settlement retains its validated flag");
             }
-            self.withdraw_ets_clear_receipt();
-            self.resident_ets = None;
+            self.cancel_current_ets_holder();
         }
         Ok(terminal)
     }
@@ -22150,8 +22194,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
             self.clear_selected_call_trace();
         }
-        self.withdraw_ets_clear_receipt();
-        self.resident_ets = None;
+        self.cancel_current_ets_holder();
         Ok(())
     }
 
@@ -24077,6 +24120,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         Some(ResidentEtsClearRetirementOwner::fill(
                             &mut holder.retirement_token,
                             ResidentEtsClearRetirementState {
+                                cancellation: None,
+                                next: None,
                                 pagination: None,
                                 receipt: None,
                                 displaced: None,
@@ -24147,6 +24192,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             self.pending_ets_clear_retirement = Some(ResidentEtsClearRetirementOwner::fill(
                 &mut holder.retirement_token,
                 ResidentEtsClearRetirementState {
+                    cancellation: None,
+                    next: None,
                     pagination: None,
                     receipt: None,
                     displaced: None,
@@ -25902,6 +25949,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.pending_ets_clear_retirement = Some(ResidentEtsClearRetirementOwner::fill(
             &mut holder.retirement_token,
             ResidentEtsClearRetirementState {
+                cancellation: None,
+                next: None,
                 pagination: None,
                 receipt: None,
                 displaced: None,
@@ -27149,7 +27198,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         holder.candidate_root = None;
         holder.stage = ResidentEtsStage::FoldCursor { cursor };
         self.ip = holder.resume_ip;
-        self.resident_ets = Some(holder);
+        self.resident_ets = holder;
         Ok(())
     }
 
@@ -45048,12 +45097,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // The abandoned instruction cannot retain semantic roots or a
         // same-IP continuation across the exception's execution frontier.
         self.finish_resident_lexical_semantic();
-        self.parked_resident_ets_folds.truncate(
-            self.parked_resident_ets_folds
-                .len()
-                .checked_sub(crossed_ets_folds)
-                .expect("crossed fold count was validated"),
-        );
+        let retained_folds = self
+            .parked_resident_ets_folds
+            .len()
+            .checked_sub(crossed_ets_folds)
+            .expect("crossed fold count was validated");
+        self.cancel_ets_holders_from(retained_folds);
         let ResidentExceptionUnwindRequest {
             class,
             flags,
@@ -49495,11 +49544,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         visit(InterpreterExecutionRootRole::ResidentPortSource, root)
                     });
                 }
-                for holder in self
-                    .resident_ets
-                    .iter_mut()
-                    .chain(self.parked_resident_ets_folds.iter_mut())
-                {
+                for holder in self.resident_ets.iter_mut().chain(
+                    self.parked_resident_ets_folds
+                        .iter_mut()
+                        .flat_map(ResidentEtsOwner::iter_mut),
+                ) {
                     if let Some((_, detach)) = holder.source_detach.as_mut() {
                         detach.visit_roots_mut(|root| {
                             visit(InterpreterExecutionRootRole::ResidentEts, root)
@@ -49900,7 +49949,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     counts[InterpreterExecutionRootRole::ResidentEts as usize] = self
                         .resident_ets
                         .iter()
-                        .chain(self.parked_resident_ets_folds.iter())
+                        .chain(
+                            self.parked_resident_ets_folds
+                                .iter()
+                                .flat_map(ResidentEtsOwner::iter),
+                        )
                         .map(|holder| {
                             holder
                                 .insert_batch
@@ -50161,12 +50214,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.resident_stateless_bif = None;
         self.parked_direct_process_bif_trap = None;
         self.resident_lexical_semantic.clear();
-        self.withdraw_ets_clear_receipt();
-        self.resident_ets = None;
+        self.cancel_current_ets_holder();
         contain_inline_owned_drop(self.completed_return.take());
         contain_inline_owned_drop(self.resident_port_source.take());
         contain_inline_owned_drop(self.parked_port_request.take());
-        self.parked_resident_ets_folds.clear();
+        self.cancel_ets_holders_from(0);
         self.clear_selected_trace_pattern_compile();
         self.exception = Some(exception);
     }
@@ -76677,11 +76729,7 @@ mod tests {
         process.seed_activated_dispatch_module(Arc::clone(&module));
         let owner = process.dispatch_module.as_ref().unwrap().dispatch_borrow();
         process
-            .begin_ets_settlement(
-                owner,
-                ResidentEtsOperation::RawNext,
-                Arc::clone(&registry),
-            )
+            .begin_ets_settlement(owner, ResidentEtsOperation::RawNext, Arc::clone(&registry))
             .unwrap();
         process.resident_ets.as_mut().unwrap().stage = ResidentEtsStage::RawKeys {
             cursor: table.begin_raw_keys(false).unwrap(),
