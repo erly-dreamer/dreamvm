@@ -6033,6 +6033,8 @@ enum SelectedCallTracePurpose {
 struct SelectedCallTraceEvaluationOwner(Vec<SelectedCallTraceEvaluationHolder>);
 
 impl SelectedCallTraceEvaluationOwner {
+    // Admission retains the interpreter's existing same-IP retry protocol.
+    #[allow(clippy::result_large_err)]
     fn reserve(resume_ip: usize) -> Result<Vec<SelectedCallTraceEvaluationHolder>, InterpError> {
         let mut slot = Vec::new();
         slot.try_reserve_exact(1)
@@ -37169,6 +37171,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .selected_call_trace
             .as_mut()
             .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        let holder: &mut SelectedCallTraceEvaluationHolder = holder;
         if request.primitive_result {
             Ok(&mut holder
                 .primitive
@@ -37217,6 +37220,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .selected_call_trace
             .as_mut()
             .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        let holder: &mut SelectedCallTraceEvaluationHolder = holder;
         if holder.primitive.is_some() {
             return Ok(true);
         }
@@ -37650,6 +37654,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     && self.ip == resume_ip
             })
             .ok_or(dreamvm_error::YieldingResumeFailure::BackendInvariant)?;
+        let holder: &mut SelectedCallTraceEvaluationHolder = holder;
         holder
             .exact_inputs
             .as_mut()
@@ -37681,6 +37686,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     && self.ip == resume_ip
             })
             .ok_or(dreamvm_error::YieldingResumeFailure::BackendInvariant)?;
+        let holder: &mut SelectedCallTraceEvaluationHolder = holder;
         let primitive = holder
             .primitive
             .as_mut()
@@ -37727,6 +37733,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .selected_call_trace
             .as_mut()
             .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        let holder: &mut SelectedCallTraceEvaluationHolder = holder;
         if !holder
             .primitive
             .as_ref()
@@ -38092,6 +38099,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .selected_call_trace
             .as_mut()
             .expect("validated call source holder");
+        let holder: &mut SelectedCallTraceEvaluationHolder = holder;
         if request.primitive_result {
             let primitive = holder
                 .primitive
@@ -38292,6 +38300,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .selected_call_trace
             .as_mut()
             .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        let holder: &mut SelectedCallTraceEvaluationHolder = holder;
         if request.meta_probe
             || holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
@@ -38346,6 +38355,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .selected_call_trace
             .as_mut()
             .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        let holder: &mut SelectedCallTraceEvaluationHolder = holder;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
             || holder.pending_emission.is_some()
@@ -47348,6 +47358,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             && self.ip == resume_ip
                     })
                     .expect("prepared trace result retains its exact call owner");
+                let holder: &mut SelectedCallTraceEvaluationHolder = holder;
                 let Some(SelectedCallTraceSource::Building(root)) = holder
                     .primitive
                     .as_mut()
@@ -47790,6 +47801,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
 
                 if let Some(holder) = self.selected_call_trace.as_mut() {
+                    let holder: &mut SelectedCallTraceEvaluationHolder = holder;
                     if let Some(source) = holder.arguments_source.as_mut() {
                         match source {
                             SelectedCallTraceSource::Building(root)
@@ -54514,6 +54526,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .selected_call_trace
                 .as_mut()
                 .expect("pending return owns its source and exact frame marks");
+            let holder: &mut SelectedCallTraceEvaluationHolder = holder;
             if holder.pending_emission.is_some() {
                 return Err(InterpError::SelectedCallTraceEmissionRequested {
                     request: SelectedCallTraceEmissionRequest::prepare(holder)?,
@@ -55244,6 +55257,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .selected_call_trace
                 .as_mut()
                 .expect("retained exact call request");
+            let holder: &mut SelectedCallTraceEvaluationHolder = holder;
             let budget = usize::try_from(self.process.fcalls.max(1))
                 .unwrap_or(1)
                 .min(64);
@@ -55418,6 +55432,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .selected_call_trace
                         .as_mut()
                         .expect("retained exact call request");
+                    let holder: &mut SelectedCallTraceEvaluationHolder = holder;
                     let Some(SelectedCallTraceSource::Ready(source)) =
                         holder.arguments_source.as_ref()
                     else {
@@ -55775,9 +55790,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if let Some(mark) = holder.armed_return_trace.as_mut() {
                     mark.profile_returns = profiles;
                 }
-                return Ok(holder
-                    .armed_return_trace
-                    .filter(|mark| !mark.routes.is_empty() || !mark.profile_returns.is_empty()));
+                let mark = holder.armed_return_trace.take();
+                let retirement =
+                    SelectedCallTraceRetirement::prepare(holder, self.process.nil_word);
+                self.process.retain_resident_code_mutation_retirement(
+                    ResidentCodeMutationRetirement::CallTraceHolder(retirement),
+                );
+                return Ok(
+                    mark.filter(|mark| !mark.routes.is_empty() || !mark.profile_returns.is_empty())
+                );
             }
 
             let route = holder.routes[holder.next_route].clone();
@@ -55789,6 +55810,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .selected_call_trace
                     .as_mut()
                     .expect("meta probe retains the exact call holder");
+                let holder: &mut SelectedCallTraceEvaluationHolder = holder;
                 holder.pending_emission = Some(SelectedCallTracePendingEmission {
                     meta_probe: true,
                     flags: route.flags,
@@ -55855,6 +55877,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .selected_call_trace
                 .as_mut()
                 .expect("an evaluated call route retains its holder");
+            let holder: &mut SelectedCallTraceEvaluationHolder = holder;
             let return_to = emit
                 && !silent
                 && supports_exception_trace
@@ -64307,6 +64330,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 ResidentEtsFailure::StaleRequest,
                             )));
                         }
+                    };
+                    let Some(terms) = self
+                        .proc_ctx
+                        .as_deref()
+                        .and_then(|context| context.term_context)
+                    else {
+                        return Some(Err(InterpError::EtsSettlementFailed(
+                            ResidentEtsFailure::StaleRequest,
+                        )));
                     };
                     let parsed = match parse_resident_ets_set_option(terms, &holder.registry, word)
                     {
