@@ -4204,6 +4204,10 @@ fn retire_resident_ets_source_stage(stage: ResidentEtsStage) -> std::thread::Res
     incident.map_or(Ok(()), Err)
 }
 
+// Preserve the admitted cursor and bounded result session together through
+// refusal and postlease retirement. Boxing a phase transition would add a new
+// allocation failure after scan progress; physical stage size remains measured.
+#[allow(clippy::large_enum_variant)]
 enum ResidentEtsStage {
     DeleteObjectValidate {
         table: Arc<ResidentEtsTable>,
@@ -64244,13 +64248,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         });
                         let limit =
                             with_selected_resident_term(terms, self.process.x_regs[2], |term| {
-                                term.as_small()
-                                    .map(|value| {
-                                        value
-                                            .filter(|value| *value > 0)
-                                            .and_then(|value| usize::try_from(value).ok())
-                                    })
-                                    .map_err(|_| ())
+                                Ok(term
+                                    .as_small()
+                                    .filter(|value| *value > 0)
+                                    .and_then(|value| usize::try_from(value).ok()))
                             });
                         let limit = match limit {
                             Ok(Some(limit)) if table.ordered().is_some() => limit,
