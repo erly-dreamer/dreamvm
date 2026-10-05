@@ -30598,6 +30598,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .resident_stateless_bif
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        let holder = &mut **holder;
         let call = holder
             .config_fd
             .as_mut()
@@ -37884,6 +37885,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .resident_stateless_bif
                 .as_mut()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+            let stateless = &mut **stateless;
             let call = stateless
                 .config_fd
                 .as_mut()
@@ -42606,6 +42608,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .resident_stateless_bif
             .as_mut()
             .expect("validated request");
+        let holder = &mut **holder;
         let call = holder
             .init_notification
             .as_mut()
@@ -43941,6 +43944,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .resident_stateless_bif
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        let holder = &mut **holder;
         let answer = holder
             .binary_match
             .as_ref()
@@ -50567,6 +50571,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
 
                 if let Some(holder) = self.resident_stateless_bif.as_mut() {
+                    let holder = &mut **holder;
                     if let Some(detach) = holder
                         .init_notification
                         .as_mut()

@@ -52,14 +52,14 @@ impl ResidentStatelessBifOwner {
             system_logger_next: holder.system_logger_next.take(),
             net_kernel_result: holder.net_kernel_result.take(),
             compatibility_build: holder.compatibility_build.take(),
-            init_notification: init_notification,
+            init_notification,
             runtime_debugger_notify: holder.runtime_debugger_notify.take(),
             make_fun3: holder.make_fun3.take(),
             binary_match: holder.binary_match.take(),
             erl_debugger_breakpoint: holder.erl_debugger_breakpoint.take(),
             once_terminal: holder.once_terminal.take(),
-            future: future,
-            yielding: yielding,
+            future,
+            yielding,
         });
         // Arguments, result and exception seats disappear only with this lexical
         // holder. No execution coordinate enters StatelessSources.
@@ -128,7 +128,7 @@ impl StatelessRetirement {
                         keep!(result);
                     }
                     Err(incident) => {
-                        keep!(Err(incident));
+                        keep!(Err::<(), _>(incident));
                     }
                 }
             }
@@ -138,7 +138,7 @@ impl StatelessRetirement {
                         keep!(result);
                     }
                     Err(incident) => {
-                        keep!(Err(incident));
+                        keep!(Err::<(), _>(incident));
                     }
                 }
             }
@@ -152,7 +152,7 @@ impl StatelessRetirement {
                         keep!(result);
                     }
                     Err(incident) => {
-                        keep!(Err(incident));
+                        keep!(Err::<(), _>(incident));
                     }
                 }
             }
@@ -168,12 +168,12 @@ impl StatelessRetirement {
     }
 }
 impl<P: SchedulingPolicy> ProcessImpl<P> {
-    fn retire_stateless_owner(&mut self, owner: ResidentStatelessBifOwner) {
+    pub(super) fn retire_stateless_owner(&mut self, owner: ResidentStatelessBifOwner) {
         self.retain_resident_code_mutation_retirement(ResidentCodeMutationRetirement::Stateless(
             owner.into_retirement(),
         ));
     }
-    fn clear_resident_stateless_bif(&mut self) {
+    pub(super) fn clear_resident_stateless_bif(&mut self) {
         if let Some(owner) = self.resident_stateless_bif.take() {
             self.retire_stateless_owner(owner);
         }
