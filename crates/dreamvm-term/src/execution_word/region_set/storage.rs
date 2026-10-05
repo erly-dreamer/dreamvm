@@ -85605,6 +85605,82 @@ mod tests {
             assert_eq!(Arc::strong_count(&fixture.payload), 1);
         }
 
+        // Sparse-live full collection preserves the admitted young/cold
+        // reserve; hibernate alone compacts those capacities to live lengths.
+        // Record actual B5 requested bytes, independently of shared payload.
+        let mut retained_bytes = [0; 2];
+        for (index, mode) in [B5CollectionMode::Full, B5CollectionMode::Hibernate]
+            .into_iter()
+            .enumerate()
+        {
+            reset_test_lifecycle();
+            let fixture = binary_graph_fixture(&domain);
+            let grown = fixture
+                .owner
+                .grow_stopped(
+                    fixture.roots,
+                    B5Growth {
+                        young_capacity: 256,
+                        old_capacity: 64,
+                        cold_capacity: 64,
+                    },
+                )
+                .ok()
+                .expect("the binary graph admits sparse storage before collection");
+            let before_bytes = grown.owner.requested_bytes().unwrap();
+            assert_eq!(Arc::strong_count(&fixture.payload), 3);
+            let collected = grown
+                .owner
+                .collect_stopped_for(&domain.lease, grown.roots, mode, None)
+                .ok()
+                .expect("sparse storage keeps the same binary graph");
+            let descriptor = LiveB5Source::open(&collected.owner).unwrap().descriptor;
+            assert_eq!(descriptor.young_len, 27);
+            assert_eq!(descriptor.old_capacity, 0);
+            assert_eq!(descriptor.cold_len, 4);
+            match mode {
+                B5CollectionMode::Full => {
+                    assert_eq!(descriptor.young_capacity, 256);
+                    assert_eq!(descriptor.cold_capacity, 64);
+                }
+                B5CollectionMode::Hibernate => {
+                    assert_eq!(descriptor.young_capacity, descriptor.young_len);
+                    assert_eq!(descriptor.cold_capacity, descriptor.cold_len);
+                }
+                _ => unreachable!(),
+            }
+            retained_bytes[index] = collected.owner.requested_bytes().unwrap();
+            assert!(
+                retained_bytes[index] < before_bytes,
+                "both modes retire the previous old-space capacity"
+            );
+            assert_eq!(
+                Arc::strong_count(&fixture.payload),
+                3,
+                "capacity compaction preserves both exact shared binary leases"
+            );
+            eprintln!(
+                "sparse {mode:?}: source B5 requested bytes={before_bytes}, retained B5 requested bytes={}; shared payload bytes={} excluded",
+                retained_bytes[index],
+                fixture.payload.len()
+            );
+            collected.owner.close();
+            assert_eq!(
+                Arc::strong_count(&fixture.payload),
+                1,
+                "owner death releases both shared leases exactly once"
+            );
+            let lifecycle = test_lifecycle();
+            assert_eq!(
+                lifecycle.allocations, lifecycle.deallocations,
+                "build, growth and collection leave no B5 allocation after owner death"
+            );
+        }
+        assert!(
+            retained_bytes[0] > retained_bytes[1],
+            "full collection's admitted reserve is a real retained-byte floor"
+        );
+
         for (mode, expected_generation) in [
             (B5CollectionMode::Minor, BinaryLeaseGeneration::Old),
             (B5CollectionMode::Full, BinaryLeaseGeneration::Young),

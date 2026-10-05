@@ -276,6 +276,12 @@ record. This leaves the chosen word and slot capacities unchanged. Native
 allocation and scheduler precharge include those bytes; logical BEAM heap and
 binary limits do not. Fresh and detached owners retain their exact layout,
 and hibernate keeps only its initialized records.
+Sparse-live full collection preserves admitted young and cold capacities
+while retiring old-space capacity. Hibernate compacts those capacities to
+live lengths, and fully dead full collection leaves only the owner header.
+Requested-byte accounting includes the retained reserve separately from
+shared binary backing. The collection-mode fixture proves these actual
+floors and balanced B5 allocations and shared leases after owner death.
 Resident single and batch imports preserve the unused record tail already
 allocated by their source, after consuming added records against it. They do
 not create backing for vacant directory slots or change detached layouts.
