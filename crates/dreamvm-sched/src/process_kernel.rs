@@ -6834,6 +6834,7 @@ enum PreparedResidentTerminalCleanupOwner {
 }
 
 struct PreparedResidentTerminalCleanup {
+    owner_exit: Option<dreamvm_process::PreparedSelectedOwnerExit>,
     live_panic_retirement: Option<LivePanicOwnerExitPayload>,
     #[cfg(feature = "beam")]
     nif_init_retirement: Option<dreamvm_interp::ResidentCodeMutationRetirement>,
@@ -6907,8 +6908,35 @@ impl std::ops::DerefMut for PreparedResidentTerminalCleanupOwner {
 }
 
 impl PreparedResidentTerminalCleanup {
+    fn owner_exit(&self) -> &dreamvm_process::PreparedSelectedOwnerExit {
+        self.owner_exit
+            .as_ref()
+            .expect("prepared close retains its admitted owner exit")
+    }
+
+    fn owner_exit_mut(&mut self) -> &mut dreamvm_process::PreparedSelectedOwnerExit {
+        self.owner_exit
+            .as_mut()
+            .expect("prepared close retains its admitted owner exit")
+    }
+
+    fn install_owner_exit(&mut self, owner: dreamvm_process::PreparedSelectedOwnerExit) {
+        assert!(
+            self.owner_exit.is_none(),
+            "owner exit enters its admitted cohort once"
+        );
+        self.owner_exit = Some(owner);
+    }
+
+    fn take_owner_exit(&mut self) -> dreamvm_process::PreparedSelectedOwnerExit {
+        self.owner_exit
+            .take()
+            .expect("prepared close consumes its admitted owner exit once")
+    }
+
     fn empty() -> Self {
         Self {
+            owner_exit: None,
             live_panic_retirement: None,
             #[cfg(feature = "beam")]
             nif_init_retirement: None,
@@ -9183,7 +9211,7 @@ impl RustHostSendLease<'_> {
                 lease.with_closing_rust_host_gc_scope(
                     key,
                     &prepared.closing,
-                    &prepared.owner_exit,
+                    prepared.prepared.cleanup.owner_exit(),
                     run,
                 )
             }
@@ -9256,7 +9284,8 @@ impl<'store> DeferredSelectedOwnerExitClaim<'store> {
             .prepared
             .take()
             .expect("an armed deferred override retains its prepared close");
-        let closing = lease.prepare_closing_disposition(&prepared.closing, &prepared.owner_exit);
+        let closing = lease
+            .prepare_closing_disposition(&prepared.closing, prepared.prepared.cleanup.owner_exit());
         let pid = prepared.pid().clone();
         lease.body_mut().pending_owner_exit =
             Some(PendingSelectedResidentTerminal::DeferredOverride {
@@ -9286,7 +9315,8 @@ impl Drop for DeferredSelectedOwnerExitClaim<'_> {
             .prepared
             .as_ref()
             .expect("an armed deferred claim retains its prepared close");
-        let closing = lease.prepare_closing_disposition(&prepared.closing, &prepared.owner_exit);
+        let closing = lease
+            .prepare_closing_disposition(&prepared.closing, prepared.prepared.cleanup.owner_exit());
         if let Some(prepared) = self.prepared.take() {
             lease.clear_pending_service();
             lease.body_mut().deferred_owner_exit = Some(prepared);
@@ -9328,7 +9358,8 @@ fn park_deferred_selected_owner_exit_on_lease(
         lease.body().deferred_owner_exit.is_none(),
         "one resident parks at most one deferred owner exit"
     );
-    let closing = lease.prepare_closing_disposition(&prepared.closing, &prepared.owner_exit);
+    let closing = lease
+        .prepare_closing_disposition(&prepared.closing, prepared.prepared.cleanup.owner_exit());
     lease.clear_pending_service();
     lease.body_mut().deferred_owner_exit = Some(prepared);
     lease.finish_parked_closing(closing);
@@ -9543,9 +9574,10 @@ fn assemble_selected_owner_exit_post_close(
     // Native-only shutdown has no application-controller policy.
     #[cfg(all(not(feature = "beam"), not(test)))]
     let _ = was_application_controller;
+    let mut prepared = prepared;
+    prepared.cleanup.install_owner_exit(owner_exit);
     *post_prepared = Some(PreparedSelectedResidentTerminal {
         prepared,
-        owner_exit,
         closing,
         #[cfg(any(feature = "beam", test))]
         was_application_controller,
@@ -9622,7 +9654,8 @@ impl PendingSelectedOwnerExitClaim<'_> {
             .lease
             .take()
             .expect("prepared work retains its withdrawn resident");
-        let closing = lease.prepare_closing_disposition(&prepared.closing, &prepared.owner_exit);
+        let closing = lease
+            .prepare_closing_disposition(&prepared.closing, prepared.prepared.cleanup.owner_exit());
         prepared.retain_retry(retry, prepared.retry_attempt());
         lease.finish_parked_closing(closing);
         prepared
@@ -9658,7 +9691,8 @@ impl PendingSelectedOwnerExitClaim<'_> {
             .lease
             .take()
             .expect("deferred work retains its withdrawn resident");
-        let closing = lease.prepare_closing_disposition(&prepared.closing, &prepared.owner_exit);
+        let closing = lease
+            .prepare_closing_disposition(&prepared.closing, prepared.prepared.cleanup.owner_exit());
         lease.clear_pending_service();
         lease.body_mut().deferred_owner_exit = Some(prepared);
         let _ = self
@@ -9720,7 +9754,8 @@ impl PendingSelectedOwnerExitClaim<'_> {
             payload,
             DeferredOwnerExitOverride::Owned { reason: None }
         ));
-        let closing = lease.prepare_closing_disposition(&prepared.closing, &prepared.owner_exit);
+        let closing = lease
+            .prepare_closing_disposition(&prepared.closing, prepared.prepared.cleanup.owner_exit());
         prepared.retain_retry(retry, attempt);
         lease.finish_parked_closing(closing);
         (prepared, attempt)
@@ -9753,7 +9788,8 @@ impl PendingSelectedOwnerExitClaim<'_> {
         else {
             unreachable!("only a deferred override reaches this containment")
         };
-        let closing = lease.prepare_closing_disposition(&prepared.closing, &prepared.owner_exit);
+        let closing = lease
+            .prepare_closing_disposition(&prepared.closing, prepared.prepared.cleanup.owner_exit());
         prepared.retain_retry(retry, attempt);
         lease.finish_parked_closing(closing);
         prepared
@@ -9792,9 +9828,10 @@ impl Drop for PendingSelectedOwnerExitClaim<'_> {
             // Native-only shutdown has no application-controller policy.
             #[cfg(all(not(feature = "beam"), not(test)))]
             let _ = was_application_controller;
+            let mut prepared = prepared;
+            prepared.cleanup.install_owner_exit(owner_exit);
             let mut prepared = PreparedSelectedResidentTerminal {
                 prepared,
-                owner_exit,
                 closing,
                 #[cfg(any(feature = "beam", test))]
                 was_application_controller,
@@ -9815,8 +9852,10 @@ impl Drop for PendingSelectedOwnerExitClaim<'_> {
                 schedule_close_handed_off: false,
             };
             prepared.mark_contained_after_claim();
-            let closing =
-                lease.prepare_closing_disposition(&prepared.closing, &prepared.owner_exit);
+            let closing = lease.prepare_closing_disposition(
+                &prepared.closing,
+                prepared.prepared.cleanup.owner_exit(),
+            );
             lease.body_mut().pending_owner_exit =
                 Some(PendingSelectedResidentTerminal::PreparedContainment {
                     prepared,
@@ -9835,8 +9874,10 @@ impl Drop for PendingSelectedOwnerExitClaim<'_> {
         }
         if let Some(mut prepared) = self.post_prepared.take() {
             prepared.mark_contained_after_claim();
-            let closing =
-                lease.prepare_closing_disposition(&prepared.closing, &prepared.owner_exit);
+            let closing = lease.prepare_closing_disposition(
+                &prepared.closing,
+                prepared.prepared.cleanup.owner_exit(),
+            );
             lease.body_mut().pending_owner_exit =
                 Some(PendingSelectedResidentTerminal::PreparedContainment {
                     prepared,
@@ -9854,14 +9895,18 @@ impl Drop for PendingSelectedOwnerExitClaim<'_> {
         let (restored, closing) = if let Some(work) = self.work.take() {
             let closing = match &work {
                 ClaimedSelectedOwnerExitWork::DeferredOverride { prepared, .. } => {
-                    Some(lease.prepare_closing_disposition(&prepared.closing, &prepared.owner_exit))
+                    Some(lease.prepare_closing_disposition(
+                        &prepared.closing,
+                        prepared.prepared.cleanup.owner_exit(),
+                    ))
                 }
                 ClaimedSelectedOwnerExitWork::PreparedContainment {
                     prepared: Some(prepared),
                     ..
-                } => {
-                    Some(lease.prepare_closing_disposition(&prepared.closing, &prepared.owner_exit))
-                }
+                } => Some(lease.prepare_closing_disposition(
+                    &prepared.closing,
+                    prepared.prepared.cleanup.owner_exit(),
+                )),
                 ClaimedSelectedOwnerExitWork::Prepare { .. }
                 | ClaimedSelectedOwnerExitWork::LivePanic { .. }
                 | ClaimedSelectedOwnerExitWork::PreparedContainment { prepared: None, .. } => None,
@@ -9940,7 +9985,10 @@ impl Drop for PendingSelectedOwnerExitClaim<'_> {
             let pending = self.pending.take();
             let closing = pending.as_ref().and_then(|pending| {
                 pending.prepared_closing().map(|prepared| {
-                    lease.prepare_closing_disposition(&prepared.closing, &prepared.owner_exit)
+                    lease.prepare_closing_disposition(
+                        &prepared.closing,
+                        prepared.prepared.cleanup.owner_exit(),
+                    )
                 })
             });
             (pending, closing)
@@ -10570,7 +10618,8 @@ fn advance_claimed_selected_owner_exit(
         let prepared = prepared
             .as_mut()
             .expect("prepared containment retains its process close");
-        let closing = lease.prepare_closing_disposition(&prepared.closing, &prepared.owner_exit);
+        let closing = lease
+            .prepare_closing_disposition(&prepared.closing, prepared.prepared.cleanup.owner_exit());
         let source_retirement = lease.with_prepared_closing_resident(&closing, |resident, _| {
             let mut context = ResidentCallbackContext {
                 state,
@@ -10579,7 +10628,7 @@ fn advance_claimed_selected_owner_exit(
             };
             dreamvm_process::commit_prepared_selected_owner_exit_lifecycle(
                 &mut context,
-                &mut prepared.owner_exit,
+                prepared.prepared.cleanup.owner_exit_mut(),
             )
         });
         prepared.retain_preclose_panic(source_retirement);
@@ -10822,7 +10871,11 @@ fn advance_deferred_owner_exit_override(
         let replacement = reason
             .take()
             .expect("an uncommitted replacement retains its owned reason");
-        prepared.owner_exit.replace_deferred_reason(replacement)
+        prepared
+            .prepared
+            .cleanup
+            .owner_exit_mut()
+            .replace_deferred_reason(replacement)
     };
     if let Err(failure) = replacement {
         let retryable = failure.is_retryable_storage();
@@ -10869,7 +10922,6 @@ enum SelectedScheduledExitTrace {
 /// Selected owner-exit carriers prepared before external cleanup.
 pub(crate) struct PreparedSelectedResidentTerminal {
     prepared: PreparedResidentTerminal,
-    owner_exit: dreamvm_process::PreparedSelectedOwnerExit,
     closing: PreparedClosingResident,
     #[cfg(any(feature = "beam", test))]
     was_application_controller: bool,
@@ -10917,7 +10969,7 @@ impl PreparedSelectedResidentTerminal {
     }
 
     pub(crate) fn closing_owner_exit(&self) -> &dreamvm_process::PreparedSelectedOwnerExit {
-        &self.owner_exit
+        self.prepared.cleanup.owner_exit()
     }
 
     pub(crate) fn pid(&self) -> &DreamPid {
@@ -10926,17 +10978,20 @@ impl PreparedSelectedResidentTerminal {
 
     #[cfg(any(feature = "beam", test))]
     pub(crate) fn reason(&self) -> &OwnedTerm {
-        self.owner_exit.external_reason()
+        self.prepared.cleanup.owner_exit().external_reason()
     }
 
     #[cfg(any(feature = "beam", test))]
     pub(crate) fn take_reason(&mut self) -> OwnedTerm {
-        self.owner_exit.take_external_reason()
+        self.prepared
+            .cleanup
+            .owner_exit_mut()
+            .take_external_reason()
     }
 
     #[cfg(any(feature = "beam", test))]
     fn take_exit_traces(&mut self) -> Vec<dreamvm_process::SelectedPreparedExitTrace> {
-        self.owner_exit.take_exit_traces()
+        self.prepared.cleanup.owner_exit_mut().take_exit_traces()
     }
 
     #[cfg(feature = "beam")]
@@ -10957,7 +11012,7 @@ impl PreparedSelectedResidentTerminal {
 
     #[cfg(any(feature = "beam", test))]
     pub(crate) fn port_monitors_out(&self) -> &[(DreamRef, dreamvm_process::PortMonitorOut)] {
-        self.owner_exit.port_monitors_out()
+        self.prepared.cleanup.owner_exit().port_monitors_out()
     }
 
     #[cfg(any(feature = "beam", test))]
@@ -11039,8 +11094,19 @@ impl PreparedSelectedResidentTerminal {
         hosts: &mut HostAttachmentStore,
     ) -> Result<ResidentTerminalSelection, ResidentTerminalPrepareError> {
         if self.prepared.startup_selected {
-            debug_assert!(self.owner_exit.take_startup_close_reason().is_none());
-        } else if let Some(reason) = self.owner_exit.take_startup_close_reason() {
+            debug_assert!(
+                self.prepared
+                    .cleanup
+                    .owner_exit_mut()
+                    .take_startup_close_reason()
+                    .is_none()
+            );
+        } else if let Some(reason) = self
+            .prepared
+            .cleanup
+            .owner_exit_mut()
+            .take_startup_close_reason()
+        {
             let (selected, incident) = lease.select_owned_startup_fanout_terminal(reason);
             if let Some(incident) = incident {
                 retain_first_panic(Err(incident), &mut self.prepared.holder_drop_panic);
@@ -11066,7 +11132,9 @@ impl PreparedSelectedResidentTerminal {
         }
         if hosts.callback_exit_waiting(host) {
             let attachment_reason = self
-                .owner_exit
+                .prepared
+                .cleanup
+                .owner_exit_mut()
                 .take_rust_host_attachment_reason()
                 .ok_or(ResidentTerminalPrepareError::HostTerminalChanged)?;
             hosts
@@ -11081,11 +11149,15 @@ impl PreparedSelectedResidentTerminal {
             });
         }
         let callback_reason = self
-            .owner_exit
+            .prepared
+            .cleanup
+            .owner_exit_mut()
             .take_rust_host_callback_reason()
             .ok_or(ResidentTerminalPrepareError::HostTerminalChanged)?;
         let attachment_reason = self
-            .owner_exit
+            .prepared
+            .cleanup
+            .owner_exit_mut()
             .take_rust_host_attachment_reason()
             .ok_or(ResidentTerminalPrepareError::HostTerminalChanged)?;
         hosts
@@ -21959,12 +22031,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     claim.prepared.as_mut().expect("callback retains its close");
                                 if prepared.prepared.directory != generation
                                     || !prepared
-                                        .owner_exit
+                                        .prepared
+                                        .cleanup
+                                        .owner_exit()
                                         .matches_resident_close(&directory, sender, generation)
                                 {
                                     return None;
                                 }
-                                prepared.owner_exit.take_closed_caller_alias(&alias)
+                                prepared
+                                    .prepared
+                                    .cleanup
+                                    .owner_exit_mut()
+                                    .take_closed_caller_alias(&alias)
                             })
                     }
                     ResidentAccess::Current(_) => None,
@@ -57280,7 +57358,8 @@ impl ProcessKernel {
         }
         let (lease, mut prepared) = claim.into_parts();
         let attempt = prepared.retry_attempt();
-        let closing = lease.prepare_closing_disposition(&prepared.closing, &prepared.owner_exit);
+        let closing = lease
+            .prepare_closing_disposition(&prepared.closing, prepared.prepared.cleanup.owner_exit());
         prepared.retain_retry(retry, attempt);
         lease.finish_parked_closing(closing);
         Ok(ResidentTerminalStart::Prepared(prepared))
@@ -58079,9 +58158,9 @@ impl ProcessKernel {
                     &mut owner_exit,
                 )
             });
+        selected.prepared.cleanup.install_owner_exit(owner_exit);
         let mut terminal = PreparedSelectedResidentTerminal {
             prepared: selected.prepared,
-            owner_exit,
             closing,
             #[cfg(any(feature = "beam", test))]
             was_application_controller,
@@ -58128,7 +58207,8 @@ impl ProcessKernel {
         {
             terminal.mark_contained_after_claim();
         }
-        let closing = lease.prepare_closing_disposition(&terminal.closing, &terminal.owner_exit);
+        let closing = lease
+            .prepare_closing_disposition(&terminal.closing, terminal.prepared.cleanup.owner_exit());
         lease.finish_parked_closing(closing);
         Ok(Some(terminal))
     }
@@ -58172,7 +58252,7 @@ impl ProcessKernel {
             .expect("a prepared owner-exit retry parks on its Store home");
         let mut lease = self
             .residents
-            .lease_selected_closing(&prepared.closing, &prepared.owner_exit);
+            .lease_selected_closing(&prepared.closing, prepared.prepared.cleanup.owner_exit());
         assert!(
             lease.body().pending_owner_exit.is_none(),
             "one resident parks at most one prepared owner-exit retry"
@@ -58181,7 +58261,8 @@ impl ProcessKernel {
             !lease.body().process.has_pending_owner_exit_reason(),
             "a prepared owner-exit retry retains no process-rooted reason"
         );
-        let closing = lease.prepare_closing_disposition(&prepared.closing, &prepared.owner_exit);
+        let closing = lease
+            .prepare_closing_disposition(&prepared.closing, prepared.prepared.cleanup.owner_exit());
         lease.body_mut().pending_owner_exit =
             Some(PendingSelectedResidentTerminal::PreparedContainment {
                 prepared,
@@ -59419,7 +59500,7 @@ impl ProcessKernel {
         if selected.exit_routes.is_none() {
             let mut routes = Vec::new();
             if routes
-                .try_reserve_exact(selected.owner_exit.exit_trace_count())
+                .try_reserve_exact(selected.prepared.cleanup.owner_exit().exit_trace_count())
                 .is_err()
             {
                 return (false, None);
@@ -59676,7 +59757,6 @@ impl ProcessKernel {
     ) {
         let PreparedSelectedResidentTerminal {
             mut prepared,
-            owner_exit,
             closing,
             #[cfg(any(feature = "beam", test))]
                 was_application_controller: _,
@@ -59685,6 +59765,7 @@ impl ProcessKernel {
             retry_attempt: _,
             ..
         } = selected;
+        let owner_exit = prepared.cleanup.take_owner_exit();
         let _ = retry;
         let pid = prepared.pid.clone();
         #[cfg(feature = "beam")]
@@ -59769,7 +59850,6 @@ impl ProcessKernel {
         }
         let PreparedSelectedResidentTerminal {
             mut prepared,
-            owner_exit,
             closing,
             #[cfg(any(feature = "beam", test))]
                 was_application_controller: _,
@@ -59778,6 +59858,7 @@ impl ProcessKernel {
             retry_attempt: _,
             ..
         } = selected;
+        let owner_exit = prepared.cleanup.take_owner_exit();
         let _ = retry;
         let pid = prepared.pid.clone();
         #[cfg(feature = "beam")]
@@ -61993,12 +62074,18 @@ impl ProcessKernel {
                     let prepared = claim.prepared.as_mut().expect("callback retains its close");
                     if prepared.prepared.directory != generation
                         || !prepared
-                            .owner_exit
+                            .prepared
+                            .cleanup
+                            .owner_exit()
                             .matches_resident_close(&directory, &from, generation)
                     {
                         return None;
                     }
-                    prepared.owner_exit.take_closed_caller_alias(alias_ref)
+                    prepared
+                        .prepared
+                        .cleanup
+                        .owner_exit_mut()
+                        .take_closed_caller_alias(alias_ref)
                 });
             if let Some(completion) = completion {
                 if let Err(incident) =
@@ -63949,7 +64036,9 @@ impl ProcessKernel {
                     .and_then(|claim| {
                         let prepared = claim.prepared.as_ref().expect("callback retains its close");
                         prepared
-                            .owner_exit
+                            .prepared
+                            .cleanup
+                            .owner_exit()
                             .has_closed_caller_alias(alias)
                             .then(|| (alias.clone(), prepared.prepared.directory))
                     })

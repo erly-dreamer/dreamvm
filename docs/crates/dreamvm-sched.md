@@ -9,7 +9,11 @@ Ordinary owner exit admits its cold cleanup cohort before withdrawing terminal
 sources or invoking callbacks. A refused admission keeps the original resident
 reason or detached active completion in the existing owner-exit holder and FIFO.
 The resident seating transaction already reserves discovery capacity for each
-live owner. Retries move the same admitted cohort through preparation and close;
+live owner. The prepared relationship publication owner occupies that same cold
+cohort, so idle pending and deferred terminal slots contain no inline fanout
+payload. Final close takes the owner from the cohort for the existing commit or
+contain protocol; its returned retirement still runs after physical close.
+Retries move the same admitted cohort through preparation and close;
 no second cleanup queue or source owner exists. VM halt uses an allocation-free
 terminal purpose, withdrawing cancellation receipts into lexical cleanup and
 retiring them after physical resident close. The first incident remains retained
