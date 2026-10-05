@@ -33457,11 +33457,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 };
                 if pending {
                     let services = self.context.state.process_services();
+                    let init_owner = self.process().pid.clone();
                     let mut withdrawal_failure = None;
                     let admitted =
-                        services.publish_from_registered_init(&self.process().pid, || {
+                        services.publish_from_registered_init(&init_owner, || {
                             match task.interp.take_completed_init_stop_action(&request) {
-                                Ok(Some(action)) => environment.request_global_stop_action(action),
+                                Ok(Some(publication)) => environment.request_global_stop_action(init_owner.clone(), publication),
                                 Ok(None) => {
                                     withdrawal_failure =
                                         Some(ResidentStatelessBifFailure::StaleRequest);

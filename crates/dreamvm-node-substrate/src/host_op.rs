@@ -623,6 +623,17 @@ impl SelectedHostSendSource {
         })
     }
 
+    /// Move one already admitted immutable ETF recipe into system ingress.
+    ///
+    /// This transfer allocates no storage and preserves the recipe's original
+    /// identity qualification. Destination admission still occurs at enqueue.
+    #[doc(hidden)]
+    pub fn from_prepared_etf(recipe: dreamvm_etf::SelectedEtfTermBuildRecipe) -> Self {
+        Self {
+            source: SelectedHostSendSourceKind::Etf(recipe),
+        }
+    }
+
     /// Retain one typed semantic value for scheduler-local construction.
     #[doc(hidden)]
     pub fn from_typed<T: dreamvm_messaging::runtime::Encode + Send + 'static>(source: T) -> Self {
@@ -1165,6 +1176,8 @@ impl HostOpSender {
     /// The recipient is qualified by this VM's canonical PID directory.
     /// PIDs are not reused; a recipient that exits after enqueue is discarded
     /// by destination route validation. This lane does not emit sender traces.
+    /// Runtime-authored effects remain admitted during cooperative shutdown;
+    /// physical owner teardown disconnects the receiving lane.
     ///
     /// # Errors
     /// Returns the unchanged source when the recipient is absent or ingress
@@ -1181,17 +1194,25 @@ impl HostOpSender {
         if directory.directory_generation(&recipient).is_none() {
             return Err(source);
         }
-        self.send_recover(HostOp::OffVmSendSource {
-            from: recipient.clone(),
-            dest: SendDest::LocalPid(recipient),
-            source,
-        })
-        .map_err(|rejected| {
-            let HostOp::OffVmSendSource { source, .. } = rejected.into_op() else {
-                unreachable!("a rejected system publication retains its exact source");
-            };
-            source
-        })
+        // Runtime-authored effects belong to already accepted work. They
+        // remain admitted while cooperative shutdown fences new off-VM work.
+        // Physical teardown still disconnects this exact owner's receiver.
+        self.tx
+            .send(HostOp::OffVmSendSource {
+                from: recipient.clone(),
+                dest: SendDest::LocalPid(recipient),
+                source,
+            })
+            .map_err(|rejected| {
+                let HostOp::OffVmSendSource { source, .. } = rejected.0 else {
+                    unreachable!("a rejected system publication retains its exact source");
+                };
+                source
+            })?;
+        if let Some(notify) = &self.notify {
+            notify.notify_one();
+        }
+        Ok(())
     }
 
     /// Queue one move-only semantic send for a registered native Rust host's

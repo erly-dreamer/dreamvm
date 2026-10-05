@@ -441,3 +441,65 @@ fn otp_profile_shutdown_runs_the_hook_once_before_ordered_callbacks_and_is_bound
         "the same deadline bounds controller-owned application shutdown"
     );
 }
+
+#[test]
+fn otp_profile_init_stop_runs_ordered_callbacks_without_a_host_stop_request() {
+    let Some(otp) = otp_root() else {
+        eprintln!("SKIP: embedded OTP init-stop acceptance needs OTP");
+        return;
+    };
+    let log = tempfile::NamedTempFile::new().expect("autonomous shutdown log is created");
+    let path = log.path().to_string_lossy().into_owned();
+    let vm = Vm::start_blocking(VmConfig::new().runtime_bundle(embedded_otp_profile(&otp)))
+        .expect("DREAM boots the application controller from embedded OTP bytes");
+    vm.node()
+        .compile_and_load_blocking(SHUTDOWN_ORDER_PROBE, EMBEDDED_COMPILE_TIMEOUT)
+        .expect("shutdown-order application callback compiles");
+    let _: OwnedTerm = vm
+        .node()
+        .eval_selected_sources_blocking(
+            "dreamvm_shutdown_order_probe",
+            "setup",
+            vec![dreamvm_nif::SelectedEncodeSource::from_owned(path)],
+            Duration::from_secs(10),
+        )
+        .expect("both probe applications start");
+
+    // The stop transaction can close the eval endpoint before its reply arrives.
+    // Only the complete callback log below proves that the actual stop ran.
+    let requested =
+        vm.node()
+            .eval_blocking::<OwnedTerm, _>("init", "stop", &[3_i64], Duration::from_secs(10));
+    assert!(
+        matches!(
+            &requested,
+            Ok(_) | Err(dreamvm_host_runtime::EvalError::VmStopped)
+        ),
+        "init:stop(3) must run or close its already-dispatched eval: {requested:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let observed = std::fs::read_to_string(log.path())
+            .expect("the shutdown callback log remains readable");
+        if observed == "hook\nsecond\nfirst\n" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "autonomous init-stop must complete ordered callbacks before any host stop request: {observed:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Join only after the autonomous transaction has produced its full verdict.
+    // The worker may already have exited, or may still be finishing that drain.
+    assert!(matches!(
+        vm.stop_blocking(),
+        ShutdownOutcome::Drained | ShutdownOutcome::SchedulerStopped
+    ));
+    assert_eq!(
+        std::fs::read_to_string(log.path()).expect("the final shutdown log is readable"),
+        "hook\nsecond\nfirst\n",
+        "cleanup must not run the hook or callbacks a second time"
+    );
+}

@@ -15385,6 +15385,34 @@ fn selected_init_stop_action(
     Ok(HaltAction::SloganExit(slogan))
 }
 
+/// Root-free retained publication prepared by the exact init receiver.
+#[doc(hidden)]
+pub struct SelectedInitStopPublication {
+    /// Original validated final halt action.
+    pub action: dreamvm_bif_erlang::HaltAction,
+    /// Fixed heart EXIT source admitted before any stop effect.
+    pub heart_source: dreamvm_etf::SelectedEtfTermBuildRecipe,
+    /// Exact kernel heart identity recorded by the real boot driver.
+    pub heart: Option<dreamvm_term::Pid>,
+}
+
+fn selected_init_stop_heart_source(
+    init: &dreamvm_term::Pid,
+    domain: &dreamvm_term::VmIdentityDomain,
+) -> Result<dreamvm_etf::SelectedEtfTermBuildRecipe, SelectedInitStopDecodeFailure> {
+    if init.local_parts(domain).is_none() {
+        return Err(SelectedInitStopDecodeFailure::Projection);
+    }
+    dreamvm_etf::SelectedEtfTermBuildRecipe::for_shutdown_exit(init).map_err(
+        |failure| match failure {
+            dreamvm_etf::SelectedEtfTermBuildRecipeFailure::Allocation => {
+                SelectedInitStopDecodeFailure::Allocation
+            }
+            _ => SelectedInitStopDecodeFailure::Projection,
+        },
+    )
+}
+
 /// Root-free answer for an interpreter compatibility route which needs one
 /// ordinary resident result build.
 ///
@@ -15393,7 +15421,7 @@ fn selected_init_stop_action(
 /// builds, and publishes the selected term without admitting an owning Term or
 /// a process word into this DTO.
 enum ResidentCompatibilityBuildAnswer {
-    InitStop(Option<dreamvm_bif_erlang::HaltAction>),
+    InitStop(Option<SelectedInitStopPublication>),
     Atom(erly_symbols::Atom),
     SystemLogger(dreamvm_bif_erlang::vm_registries::SystemLoggerDestination),
     Charlist(String),
@@ -30274,7 +30302,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub fn take_completed_init_stop_action(
         &mut self,
         request: &ResidentStatelessBifRequest,
-    ) -> Result<Option<dreamvm_bif_erlang::HaltAction>, ResidentStatelessBifFailure> {
+    ) -> Result<Option<SelectedInitStopPublication>, ResidentStatelessBifFailure> {
         let holder = self
             .resident_stateless_bif
             .as_mut()
@@ -62637,7 +62665,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         site: DispatchSite,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        if module_name != "dreamvm_user_io" || func_name != "request_stop" || arity != 1 {
+        if module_name != "dreamvm_user_io" || func_name != "request_stop" || arity != 2 {
             return None;
         }
         let tail = site.is_tail();
@@ -62665,7 +62693,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if !site.is_direct() || !qualified {
             return Some(Err(self
                 .process
-                .request_bif_badarg_materialization("dreamvm_user_io", "request_stop", 1)
+                .request_bif_badarg_materialization("dreamvm_user_io", "request_stop", 2)
                 .unwrap_or_else(
                     InterpError::ResidentExceptionMaterializationFailed,
                 )));
@@ -62679,7 +62707,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Ok(Err(SelectedInitStopDecodeFailure::BadStatus)) => {
                 return Some(Err(self
                     .process
-                    .request_bif_badarg_materialization("dreamvm_user_io", "request_stop", 1)
+                    .request_bif_badarg_materialization("dreamvm_user_io", "request_stop", 2)
                     .unwrap_or_else(
                         InterpError::ResidentExceptionMaterializationFailed,
                     )));
@@ -62695,11 +62723,55 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Some(Err(ResidentStatelessBifFailure::Dispatch.into()));
             }
         };
+        let heart = with_selected_resident_term(terms, self.process.x_regs[1], |value| {
+            if value.atom_name_is("undefined").map_err(|_| ())? {
+                return Ok(Some(None));
+            }
+            let pid = value.with_pid(Clone::clone).map_err(|_| ())?;
+            Ok(pid
+                .filter(|pid| {
+                    pid.local_parts(context.services.identity_domain())
+                        .is_some()
+                })
+                .map(Some))
+        });
+        let heart = match heart {
+            Ok(Some(heart)) => heart,
+            _ => {
+                return Some(Err(self
+                    .process
+                    .request_bif_badarg_materialization("dreamvm_user_io", "request_stop", 2)
+                    .unwrap_or_else(
+                        InterpError::ResidentExceptionMaterializationFailed,
+                    )));
+            }
+        };
+        // Admit the fixed heart EXIT source before the stop announcement.
+        // No destination is frozen here; the runtime qualifies its target only
+        // when application cleanup has completed.
+        let heart_source = match selected_init_stop_heart_source(
+            current.pid,
+            context.services.identity_domain(),
+        ) {
+            Ok(source) => source,
+            Err(SelectedInitStopDecodeFailure::Allocation) => {
+                self.save_dispatch_module();
+                self.process.fcalls = 0;
+                return Some(Err(InterpError::Yielded {
+                    resume_ip: self.process.ip,
+                }));
+            }
+            Err(_) => return Some(Err(ResidentStatelessBifFailure::Dispatch.into())),
+        };
         let prepared = self.process.prepare_selected_compatibility_build(
             resident_site,
             tail,
             owner,
-            ResidentCompatibilityBuildAnswer::InitStop(Some(action)),
+            ResidentCompatibilityBuildAnswer::InitStop(Some(SelectedInitStopPublication {
+                action,
+                heart_source,
+                heart,
+            })),
         );
         if matches!(
             prepared,

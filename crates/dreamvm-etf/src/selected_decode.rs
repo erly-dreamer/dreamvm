@@ -1719,6 +1719,44 @@ fn retain_atom(
 }
 
 impl SelectedEtfTermBuildRecipe {
+    /// Admit the fixed `{'EXIT', Init, shutdown}` source without a wire roundtrip.
+    ///
+    /// The caller already holds the original qualified init identity. Its
+    /// canonical provenance remains in the existing PID build instruction,
+    /// including a VM-local identity whose node spelling later changes.
+    /// This recipe has a fixed graph and owns no callback or native resource.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Allocation` when immutable recipe storage cannot be reserved,
+    /// or `Capacity` if scalar accounting cannot be represented.
+    #[doc(hidden)]
+    pub fn for_shutdown_exit(
+        init: &dreamvm_term::Pid,
+    ) -> Result<Self, SelectedEtfTermBuildRecipeFailure> {
+        let exit = Atom::known("EXIT");
+        let shutdown = Atom::known("shutdown");
+        let node = init.node_atom();
+        let mut atoms = Vec::new();
+        let mut scalar_bytes = 0;
+        retain_atom(&mut atoms, &mut scalar_bytes, usize::MAX, &exit)?;
+        retain_atom(&mut atoms, &mut scalar_bytes, usize::MAX, &node)?;
+        retain_atom(&mut atoms, &mut scalar_bytes, usize::MAX, &shutdown)?;
+        let mut ops = Vec::new();
+        ops.try_reserve_exact(4)
+            .map_err(|_| SelectedEtfTermBuildRecipeFailure::Allocation)?;
+        ops.push(BuildOp::Atom(exit));
+        ops.push(BuildOp::Pid(init.clone()));
+        ops.push(BuildOp::Atom(shutdown));
+        ops.push(BuildOp::Tuple(3));
+        Ok(Self {
+            ops: ops.into_boxed_slice(),
+            atoms: atoms.into_boxed_slice(),
+            semantic_work: 4,
+            scalar_bytes,
+        })
+    }
+
     /// Observe the source compilation work retained by this recipe.
     ///
     /// One unit represents a visited ETF value or a retained scalar byte.

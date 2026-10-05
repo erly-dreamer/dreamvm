@@ -60,7 +60,7 @@
 run(Script) ->
     process_flag(trap_exit, true),
     init_static_nifs(),
-    eval_script(Script).
+    eval_script(Script, whereis(init)).
 
 %% Evaluate one `erl -eval` expression with OTP init's exception semantics.
 %% `erl_eval:eval_str/1` catches evaluation failures and returns `{error,
@@ -126,17 +126,17 @@ init_static_nif(Mod) ->
             ok
     end.
 
-eval_script([]) ->
+eval_script([], _Init) ->
     ok;
-eval_script([{prim_load, Modules} | Rest]) ->
+eval_script([{prim_load, Modules} | Rest], Init) ->
     load_modules(Modules),
-    eval_script(Rest);
-eval_script([{kernel_process, Server, {Mod, Fun, Args}} | Rest]) ->
-    handle_kernel_process(Server, Mod, Fun, Args),
-    eval_script(Rest);
-eval_script([{apply, {Mod, Fun, Args}} | Rest]) ->
+    eval_script(Rest, Init);
+eval_script([{kernel_process, Server, {Mod, Fun, Args}} | Rest], Init) ->
+    handle_kernel_process(Server, Mod, Fun, Args, Init),
+    eval_script(Rest, Init);
+eval_script([{apply, {Mod, Fun, Args}} | Rest], Init) ->
     handle_apply(Mod, Fun, Args),
-    eval_script(Rest).
+    eval_script(Rest, Init).
 
 load_modules([]) ->
     ok;
@@ -148,7 +148,7 @@ load_modules([M | Rest]) ->
             exit({boot_failed, {prim_load, M, Reason}})
     end.
 
-handle_kernel_process(Server, Mod, Fun, Args) ->
+handle_kernel_process(Server, Mod, Fun, Args, Init) ->
     Arity = length(Args),
     Res =
         try
@@ -186,15 +186,30 @@ handle_kernel_process(Server, Mod, Fun, Args) ->
     %% Result: logger_server stops mid-boot and tears down its named ETS
     %% table, cascading every later `logger_config:get/2` call into badarg.
     case Res of
-        {ok, P} when is_pid(P) -> unlink(P), ok;
-        {ok, P, _Info} when is_pid(P) -> unlink(P), ok;
-        P when is_pid(P) -> unlink(P), ok;
+        {ok, P} when is_pid(P) -> unlink(P), record_kernel_heart(Server, P, Init);
+        {ok, P, _Info} when is_pid(P) -> unlink(P), record_kernel_heart(Server, P, Init);
+        P when is_pid(P) -> unlink(P), record_kernel_heart(Server, P, Init);
         ignore -> ok;
         Other ->
             exit({boot_failed,
                   {kernel_process, Server, Mod, Fun, Arity,
                    {bad_return, Other}}})
     end.
+
+%% OTP init retains the exact kernel heart PID, independent of its name.
+%% Acknowledge its installation in the original relay before boot continues.
+record_kernel_heart(heart, Heart, Init) when is_pid(Init) ->
+    Monitor = monitor(process, Init),
+    Init ! {dreamvm_kernel_heart, self(), Heart},
+    receive
+        {dreamvm_kernel_heart_recorded, Init} ->
+            demonitor(Monitor, [flush]),
+            ok;
+        {'DOWN', Monitor, process, Init, Reason} ->
+            exit({boot_failed, {init_relay, Reason}})
+    end;
+record_kernel_heart(_Server, _Pid, _Init) ->
+    ok.
 
 handle_apply(Mod, Fun, Args) ->
     Arity = length(Args),

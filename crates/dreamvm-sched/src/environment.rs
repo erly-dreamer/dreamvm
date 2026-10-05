@@ -96,10 +96,32 @@ pub enum HaltKind {
     /// `init:stop/{0,1}` and `init:reboot/0`.
     ///
     /// Processes keep running until the run queue quiesces. OTP's `init:stop`
-    /// is asynchronous: its caller returns `ok`, and the halt sits behind
-    /// init's orderly shutdown walk, which is ordinary Erlang. The drain is
-    /// DREAM's approximation of that walk.
+    /// is asynchronous: its caller returns `ok`. The selected init receiver
+    /// retains the final action while runtime owners complete application
+    /// shutdown and the exact kernel heart notification.
     Drain,
+}
+
+/// Progress of the selected stop's post-application heart shutdown.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitStopCompletion {
+    /// Ingress pressure or the admitted heart still requires ordinary driving.
+    Waiting,
+    /// The original stop, or a superseding immediate halt, is now final.
+    Complete(i32),
+}
+
+pub(crate) struct PendingInitStop {
+    /// The originally admitted init owner, independent of later name changes.
+    pub(crate) init: dreamvm_term::Pid,
+    /// The exact validated final halt action, consumed only after cleanup.
+    pub(crate) action: dreamvm_bif_erlang::lifecycle::HaltAction,
+    /// Preadmitted fixed EXIT payload, consumed only after destination admission.
+    pub(crate) heart_source: Option<dreamvm_node_substrate::SelectedHostSendSource>,
+    /// Once-published destination, retained through the acknowledgement wait.
+    pub(crate) heart: Option<dreamvm_term::Pid>,
+    pub(crate) heart_sent: bool,
 }
 
 /// VM-global halt trigger shared across every scheduler thread.
@@ -123,7 +145,11 @@ pub enum HaltKind {
 /// zero-extended in the low 32 bits, and carry the kind in bit 32 -- the high
 /// half is otherwise unused, and no encoded value can reach `i64::MIN`.
 /// Load/store/CAS are `Relaxed` for this latch itself. The environment's halt
-/// publisher invokes the VM shutdown authority before publishing here. Under
+/// publisher reserves an accepted actual halt before invoking the shutdown
+/// authority without the cell mutex, then exposes the completed halt. A
+/// selected init stop initially announces Drain without sealing and retains
+/// its final action through cooperative cleanup. An Immediate halt can
+/// supersede that announcement before the stop reaches its final halt. Under
 /// the term-kernel migration, that call completes the term-domain close
 /// transition under the domain mutex. A caller that needs the phase
 /// synchronizes through that mutex; this atomic transports only the halt pair
@@ -141,7 +167,7 @@ pub struct SharedHaltCell {
     published: AtomicI64,
     // The same first-writer transaction retains a validated stop slogan until
     // the runtime owner completes graceful shutdown. Polling remains scalar.
-    action: Mutex<Option<dreamvm_bif_erlang::lifecycle::HaltAction>>,
+    action: Mutex<Option<PendingInitStop>>,
 }
 
 impl SharedHaltCell {
@@ -151,6 +177,13 @@ impl SharedHaltCell {
 
     /// Bit 32 marks [`HaltKind::Immediate`]. The code occupies bits 0..32.
     const IMMEDIATE_BIT: i64 = 1 << 32;
+
+    // Cooperative shutdown temporarily suppresses the initial stop notice.
+    // The first-winner transaction and its original action remain reserved.
+    const STOP_PAUSED_BIT: i64 = 1 << 33;
+
+    // First actual halt is reserved while guard-free close completes.
+    const SEALING_BIT: i64 = 1 << 34;
 
     /// A cell with no halt requested.
     pub fn new() -> Self {
@@ -177,27 +210,51 @@ impl SharedHaltCell {
     /// call set the cell (it was previously unset), `false` if a halt was
     /// already pending (the earlier request stands in full, code and kind --
     /// OTP's first-`init:stop`-wins).
+    #[cfg(test)]
     fn request(&self, code: i32, kind: HaltKind) -> bool {
-        let _action = self
+        self.request_with_seal(code, kind, || {})
+    }
+
+    fn request_with_seal(&self, code: i32, kind: HaltKind, seal: impl FnOnce()) -> bool {
+        let mut retained = self
             .action
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pending = self.published.load(Ordering::Relaxed);
+        let supersedes_stop = kind == HaltKind::Immediate && retained.is_some();
+        if pending != Self::UNSET && !supersedes_stop {
+            return false;
+        }
+        // Reserve the actual halt before releasing the mutex. Closing code
+        // reservations may retire user sources, so no halt guard may span it.
+        let displaced = retained.take();
+        self.published.store(
+            Self::encode(code, kind) | Self::SEALING_BIT,
+            Ordering::Relaxed,
+        );
+        drop(retained);
+        drop(displaced);
+        let sealed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(seal));
         self.published
-            .compare_exchange(
-                Self::UNSET,
-                Self::encode(code, kind),
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            )
-            .is_ok()
+            .store(Self::encode(code, kind), Ordering::Relaxed);
+        if let Err(incident) = sealed {
+            std::panic::resume_unwind(incident);
+        }
+        true
     }
 
     fn request_action(
         &self,
-        action: dreamvm_bif_erlang::lifecycle::HaltAction,
+        init: dreamvm_term::Pid,
+        publication: dreamvm_interp::SelectedInitStopPublication,
         kind: HaltKind,
     ) -> bool {
         use dreamvm_bif_erlang::lifecycle::HaltAction;
+        let dreamvm_interp::SelectedInitStopPublication {
+            action,
+            heart_source,
+            heart,
+        } = publication;
         let code = match &action {
             HaltAction::ExitCode(code) => *code,
             HaltAction::Abort | HaltAction::SloganExit(_) => 1,
@@ -210,7 +267,15 @@ impl SharedHaltCell {
             drop(retained);
             return false;
         }
-        *retained = Some(action);
+        *retained = Some(PendingInitStop {
+            init,
+            action,
+            heart_source: Some(
+                dreamvm_node_substrate::SelectedHostSendSource::from_prepared_etf(heart_source),
+            ),
+            heart,
+            heart_sent: false,
+        });
         self.published
             .store(Self::encode(code, kind), Ordering::Relaxed);
         true
@@ -224,17 +289,94 @@ impl SharedHaltCell {
             .is_some()
     }
 
-    fn take_action(&self) -> Option<dreamvm_bif_erlang::lifecycle::HaltAction> {
-        self.action
+    /// Suspend only a retained init stop notice during cooperative cleanup.
+    ///
+    /// The action mutex serializes this transition with first publication and
+    /// final withdrawal. The scalar latch remains set, so another halt cannot
+    /// replace the first accepted control while callbacks run.
+    pub(crate) fn pause_stop_action(&self) -> bool {
+        let retained = self
+            .action
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if retained.is_none() {
+            return false;
+        }
+        self.published
+            .fetch_or(Self::STOP_PAUSED_BIT, Ordering::Relaxed);
+        true
     }
 
-    /// Read the pending halt code and kind, or `None` if no halt is pending.
+    fn advance_stop_completion(
+        &self,
+        sender: Option<&dreamvm_node_substrate::HostOpSender>,
+        heart_alive: impl Fn(&dreamvm_term::Pid) -> bool,
+        seal: impl FnOnce(),
+    ) -> InitStopCompletion {
+        let mut retained = self
+            .action
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(stop) = retained.as_mut() else {
+            return self.get().map_or(InitStopCompletion::Waiting, |(code, _)| {
+                InitStopCompletion::Complete(code)
+            });
+        };
+        if !stop.heart_sent {
+            if let Some(heart) = stop.heart.as_ref().filter(|pid| heart_alive(pid)) {
+                let Some(sender) = sender else {
+                    return InitStopCompletion::Waiting;
+                };
+                let source = stop
+                    .heart_source
+                    .take()
+                    .expect("accepted stop retains its preadmitted heart source");
+                match sender.send_selected_system_source(heart.clone(), source) {
+                    Ok(()) => stop.heart_sent = true,
+                    Err(source) => {
+                        stop.heart_source = Some(source);
+                        return InitStopCompletion::Waiting;
+                    }
+                }
+            } else {
+                stop.heart_sent = true;
+            }
+        }
+        if stop.heart.as_ref().is_some_and(&heart_alive) {
+            return InitStopCompletion::Waiting;
+        }
+        let stop = retained.take().expect("qualified pending stop");
+        let code = match &stop.action {
+            dreamvm_bif_erlang::HaltAction::ExitCode(code) => *code,
+            dreamvm_bif_erlang::HaltAction::Abort
+            | dreamvm_bif_erlang::HaltAction::SloganExit(_) => 1,
+        };
+        self.published.store(
+            Self::encode(code, HaltKind::Immediate) | Self::SEALING_BIT,
+            Ordering::Relaxed,
+        );
+        drop(retained);
+        let sealed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(seal));
+        self.published
+            .store(Self::encode(code, HaltKind::Immediate), Ordering::Relaxed);
+        if let dreamvm_bif_erlang::HaltAction::SloganExit(slogan) = &stop.action {
+            tracing::warn!(slogan = %slogan, init = ?stop.init,
+                "erlang:halt/2 requested a crash dump slogan; DREAM exits without a dump");
+        }
+        // Fixed recipe roles contain only atoms and the original canonical PID.
+        // Retire even the unused no-heart source after the action guard ends.
+        drop(stop);
+        if let Err(incident) = sealed {
+            std::panic::resume_unwind(incident);
+        }
+        InitStopCompletion::Complete(code)
+    }
+
+    /// Read an observable halt notice, or `None` while absent or paused.
     pub fn get(&self) -> Option<(i32, HaltKind)> {
         match self.published.load(Ordering::Relaxed) {
             Self::UNSET => None,
+            bits if bits & (Self::STOP_PAUSED_BIT | Self::SEALING_BIT) != 0 => None,
             bits => {
                 let kind = if bits & Self::IMMEDIATE_BIT != 0 {
                     HaltKind::Immediate
@@ -918,22 +1060,36 @@ impl Environment {
     /// `SharedHaltCell::request` is private to this module so every halt writer
     /// must pass this seal before making the halt visible to sibling workers.
     pub(crate) fn request_global_halt(&self, code: i32, kind: HaltKind) -> bool {
-        self.begin_vm_shutdown();
-        self.halt_cell.request(code, kind)
+        self.halt_cell
+            .request_with_seal(code, kind, || self.begin_vm_shutdown())
     }
 
     /// Retain the selected init owner's validated action in the existing halt transaction.
     pub(crate) fn request_global_stop_action(
         &self,
-        action: dreamvm_bif_erlang::lifecycle::HaltAction,
+        init: dreamvm_term::Pid,
+        publication: dreamvm_interp::SelectedInitStopPublication,
     ) -> bool {
-        self.halt_cell.request_action(action, HaltKind::Drain)
+        self.halt_cell
+            .request_action(init, publication, HaltKind::Drain)
     }
 
-    pub(crate) fn take_completed_stop_action(
+    pub(crate) fn pending_init_stop_heart(&self) -> Option<dreamvm_term::Pid> {
+        self.halt_cell
+            .action
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|stop| stop.heart.clone())
+    }
+
+    pub(crate) fn advance_init_stop_completion(
         &self,
-    ) -> Option<dreamvm_bif_erlang::lifecycle::HaltAction> {
-        self.halt_cell.take_action()
+        sender: Option<&dreamvm_node_substrate::HostOpSender>,
+        heart_alive: impl Fn(&dreamvm_term::Pid) -> bool,
+    ) -> InitStopCompletion {
+        self.halt_cell
+            .advance_stop_completion(sender, heart_alive, || self.begin_vm_shutdown())
     }
 
     /// Admit one freshly constructed scheduler into this VM's term domain.
@@ -1184,6 +1340,38 @@ mod tests {
             "the first code AND kind stand together; a later request must not \
              upgrade the kind under the earlier code"
         );
+    }
+
+    #[test]
+    fn halt_seal_releases_the_action_guard_and_reserves_the_winner() {
+        let cell = SharedHaltCell::new();
+        assert!(cell.request_with_seal(23, HaltKind::Immediate, || {
+            assert!(
+                cell.action.try_lock().is_ok(),
+                "close holds no action guard"
+            );
+            assert!(cell.is_pending());
+            assert_eq!(cell.get(), None, "close has not published its final notice");
+            assert!(!cell.request(7, HaltKind::Immediate));
+        }));
+        assert_eq!(cell.get(), Some((23, HaltKind::Immediate)));
+    }
+
+    #[test]
+    fn halt_seal_panic_preserves_the_winner_and_original_incident() {
+        let cell = SharedHaltCell::new();
+        let incident = std::panic::catch_unwind(|| {
+            cell.request_with_seal(23, HaltKind::Immediate, || {
+                std::panic::panic_any("original close incident");
+            });
+        })
+        .expect_err("close incident remains observable");
+        assert_eq!(
+            incident.downcast_ref::<&str>(),
+            Some(&"original close incident")
+        );
+        assert_eq!(cell.get(), Some((23, HaltKind::Immediate)));
+        assert!(!cell.request(7, HaltKind::Immediate));
     }
 
     #[test]

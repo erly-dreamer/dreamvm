@@ -41,7 +41,7 @@ pub use dreamvm_node_substrate::{
     BreakInfoKind, ProcessKillEntry, SubstrateQuery, query_break_info, query_kill_process,
     query_process_killer_list,
 };
-pub use environment::{BifDispatch, Environment, HaltKind};
+pub use environment::{BifDispatch, Environment, HaltKind, InitStopCompletion};
 pub use io::SchedulerIo;
 // The native callback handle is implemented in `dreamvm-node-substrate` so
 // lower-layer consumers can use it without depending on the scheduler crate.
@@ -2982,7 +2982,38 @@ impl Scheduler {
     /// Stop external admission while cooperative shutdown runs resident work.
     #[doc(hidden)]
     pub fn begin_cooperative_shutdown(&mut self) {
+        if self.env.halt_cell.pause_stop_action() {
+            // The original announcement must not consume callback drive slots.
+            self.io.halt_drain = None;
+        }
         self.kernel.begin_cooperative_shutdown();
+    }
+
+    /// Whether a selected init stop awaits post-application completion.
+    #[doc(hidden)]
+    pub fn has_pending_init_stop(&self) -> bool {
+        self.env.halt_cell.has_stop_action()
+    }
+
+    /// Advance the accepted init stop after application shutdown completes.
+    ///
+    /// The fixed EXIT payload was admitted by the original init receiver.
+    /// Publication retries retain it; successful publication is never replayed.
+    /// Keep sibling workers driving until this returns `Complete`, so heart can
+    /// acknowledge its port shutdown on its actual resident owner.
+    #[doc(hidden)]
+    pub fn advance_init_stop_completion(&mut self) -> InitStopCompletion {
+        let heart = self.env.pending_init_stop_heart();
+        let sender = heart
+            .as_ref()
+            .and_then(|pid| self.kernel.host_op_sender_for_resident(pid));
+        let watch = self
+            .kernel
+            .with_resident_ops(|residents| residents.resident_exit_watch());
+        self.env
+            .advance_init_stop_completion(sender.as_ref(), |pid| {
+                !watch.all_absent(core::slice::from_ref(pid))
+            })
     }
 
     /// Enter the one-way VM-wide shutdown phase.
@@ -7942,9 +7973,165 @@ mod tests {
                 }
 
                 let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+                sched
+                    .kernel
+                    .claim_resident_home()
+                    .expect("the direct cleanup fixture claims its canonical Store home");
+                let repr =
+                    dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("arith"))
+                        .expect("parse real arithmetic fixture");
+                let module =
+                    dreamvm_ir::lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+                        .expect("lower real arithmetic fixture");
+                let module = sched
+                    .activate_portable_module(Arc::new(module))
+                    .expect("activate exact arithmetic owner");
+                let function = sched.atom_table().intern("add").expect("add entry");
+                let entry = sched
+                    .prepare_selected_direct_entry(
+                        function,
+                        &[
+                            erly_etf::Term::SmallInteger(1),
+                            erly_etf::Term::SmallInteger(2),
+                        ],
+                    )
+                    .expect("prepare genuine add/2 arguments");
+                let pid = sched.spawn_activated_module(module, entry, SpawnOpts::default());
+
+                let environment = sched.arc_environment();
+                let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let resource = dreamvm_term::ResourceRef::from_erased(
+                    Arc::new(HaltOnDrop {
+                        environment: Arc::clone(&environment),
+                        drops: Arc::clone(&drops),
+                    }),
+                    "cleanup_halt_resource",
+                );
+                let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, _| {
+                    let resource = builder.resource(resource)?;
+                    builder.select_result(resource)
+                })
+                .expect("prepare the same owned resource recipe used by cancellation tests");
+                let (source, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                    sched.kernel.state().term_domain_lease(),
+                    plan,
+                    |_| -> Result<dreamvm_term::AtomIndex, std::convert::Infallible> {
+                        unreachable!()
+                    },
+                )
+                .expect("build immutable resource source");
+                assert!(!incident);
+                let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                    let nil = builder.nil()?;
+                    builder.select_result(nil)
+                })
+                .expect("prepare the source-free output recipe");
+                let original = sched
+                    .kernel
+                    .with_beam_task_mut(&pid, |task| {
+                        let original = (task.interp.ip, first_x(&mut task.interp));
+                        task.interp.retain_resident_code_mutation_retirement(
+                            dreamvm_interp::ResidentCodeMutationRetirement::OwnedBuildRecipe(
+                                vec![source],
+                                plan,
+                            ),
+                        );
+                        original
+                    })
+                    .expect("the real BEAM task retains its canonical source receipt");
+                let switches = environment.vm_registries.runtime_metrics.context_switches();
+                let mut halted = false;
+                for _ in 0..400 {
+                    match sched.run_one() {
+                        RunResult::HaltRequested(23) => {
+                            halted = true;
+                            break;
+                        }
+                        RunResult::Yielded(ref owner) if owner == &pid => {}
+                        RunResult::ProfileDeliveryWait => {}
+                        other => panic!("cleanup halt must not execute add/2: {other:?}"),
+                    }
+                }
+                assert!(halted);
+                assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+                assert_eq!(
+                    sched.kernel.with_beam_task_mut(&pid, |task| (
+                        task.interp.ip,
+                        first_x(&mut task.interp)
+                    )),
+                    Some(original)
+                );
+                assert_eq!(
+                    environment.vm_registries.runtime_metrics.context_switches() - switches,
+                    1
+                );
+                // Immediate halt seals term publication during cleanup. This
+                // case proves the invoking slot without publishing after that seal.
+                assert_eq!(
+                    sched.test_with_resident(&pid, |process| process.reductions),
+                    Some(0)
+                );
+            })
+            .expect("spawn canonical BEAM stack")
+            .join()
+            .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+    }
+
+    #[test]
+    fn cleanup_source_panic_delivers_the_invoking_slot_edges_before_close() {
+        std::thread::Builder::new()
+            .name("cleanup-source-panic".into())
+            .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+            .spawn(|| {
+                fn first_x(
+                    interp: &mut dreamvm_interp::ProcessImpl<LatencyPolicy>,
+                ) -> dreamvm_term::ExecutionWord {
+                    let mut first = None;
+                    interp.visit_execution_roots_mut(
+                        dreamvm_interp::InterpreterExecutionRootLifecycle::Running {
+                            x_extent: 1,
+                            y_extent: 0,
+                        },
+                        |role, word| {
+                            if role == dreamvm_interp::InterpreterExecutionRootRole::XRegister {
+                                first = Some(*word);
+                            }
+                        },
+                        |_, _, _, _| {},
+                        |_, _, _, _| {},
+                        |_, _, _, _| {},
+                        |_, _, _, _, _| {},
+                        |_, _, _, _, _, _| {},
+                    );
+                    first.expect("the real entry's first argument is inventoried")
+                }
+                struct PanicOnDrop {
+                    drops: Arc<std::sync::atomic::AtomicUsize>,
+                }
+                impl Drop for PanicOnDrop {
+                    fn drop(&mut self) {
+                        self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        panic!("selected cleanup source incident");
+                    }
+                }
+                impl dreamvm_bif_traits::SelectedMetaTraceCallbackOwner for PanicOnDrop {
+                    fn emit_trace(
+                        &mut self,
+                        _environment: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
+                        _arguments: &[Arc<dreamvm_bif_traits::NifCallTermDocument>; 5],
+                    ) -> dreamvm_bif_traits::SelectedTracerCallbackResult {
+                        unreachable!("a withdrawn cleanup owner cannot emit another trace")
+                    }
+
+                    fn retire(self: Box<Self>) -> std::thread::Result<()> {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
+                    }
+                }
+
+                let mut sched = make_scheduler_with_atom_table(AtomTable::default());
                 // Seat and park a genuine BEAM receive owner before the
-                // arithmetic producer exists. The post-halt observation may
-                // build arrivals, but must never execute this receiver again.
+                // arithmetic producer exists. Complete its trace arrivals
+                // without executing the receiver during containment.
                 let tracer_repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
                     "waiting_suspend",
                 ))
@@ -8012,7 +8199,8 @@ mod tests {
                             &reservation,
                             pid.clone(),
                             dreamvm_trace::registry::SelectedTraceePublication::Set {
-                                flags: dreamvm_trace::flags::TRACE_SCHED,
+                                flags: dreamvm_trace::flags::TRACE_SCHED
+                                    | dreamvm_trace::flags::TRACE_SCHED_EXIT,
                                 association:
                                     dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
                                         dreamvm_trace::registry::SelectedTraceDestination::Process(
@@ -8028,87 +8216,66 @@ mod tests {
                 }
                 sched
                     .test_with_resident_mut_preserving_membership(&pid, |process| {
-                        process.flags.trace_flags = dreamvm_trace::flags::TRACE_SCHED;
+                        process.flags.trace_flags = dreamvm_trace::flags::TRACE_SCHED
+                            | dreamvm_trace::flags::TRACE_SCHED_EXIT;
                     })
                     .expect("retain the producer's running trace gate");
 
                 let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let resource = dreamvm_term::ResourceRef::from_erased(
-                    Arc::new(HaltOnDrop {
-                        environment: Arc::clone(&environment),
-                        drops: Arc::clone(&drops),
-                    }),
-                    "cleanup_halt_resource",
-                );
-                let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, _| {
-                    let resource = builder.resource(resource)?;
-                    builder.select_result(resource)
-                })
-                .expect("prepare the same owned resource recipe used by cancellation tests");
-                let (source, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
-                    sched.kernel.state().term_domain_lease(),
-                    plan,
-                    |_| -> Result<dreamvm_term::AtomIndex, std::convert::Infallible> {
-                        unreachable!()
-                    },
-                )
-                .expect("build immutable resource source");
-                assert!(!incident);
-                let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
-                    let nil = builder.nil()?;
-                    builder.select_result(nil)
-                })
-                .expect("prepare the source-free output recipe");
+                // An actual callback-owner cleanup incident propagates through
+                // this receipt. Fragment resource destructors instead contain
+                // their panic internally and do not select process containment.
+                let callback = Box::new(PanicOnDrop {
+                    drops: Arc::clone(&drops),
+                });
                 let original = sched
                     .kernel
                     .with_beam_task_mut(&pid, |task| {
                         let original = (task.interp.ip, first_x(&mut task.interp));
                         task.interp.retain_resident_code_mutation_retirement(
-                            dreamvm_interp::ResidentCodeMutationRetirement::OwnedBuildRecipe(
-                                vec![source],
-                                plan,
-                            ),
+                            dreamvm_interp::ResidentCodeMutationRetirement::MetaCallback(callback),
                         );
                         original
                     })
                     .expect("the real BEAM task retains its canonical source receipt");
                 let switches = environment.vm_registries.runtime_metrics.context_switches();
-                let mut halted = false;
-                for _ in 0..400 {
+                let mut closed = false;
+                for _ in 0..64 {
+                    if let Some(current) = sched.kernel.with_beam_task_mut(&pid, |task| {
+                        (task.interp.ip, first_x(&mut task.interp))
+                    }) {
+                        assert_eq!(current, original, "cleanup never advances add/2");
+                    }
                     match sched.run_one() {
-                        RunResult::HaltRequested(23) => halted = true,
-                        RunResult::Yielded(ref owner) if owner == &pid => {}
+                        RunResult::Yielded(ref owner) | RunResult::Waiting(ref owner)
+                            if owner == &pid => {}
                         RunResult::ProfileDeliveryWait => {}
-                        other => panic!("cleanup halt must not execute add/2: {other:?}"),
+                        other => panic!("cleanup incident must not execute add/2: {other:?}"),
+                    }
+                    if sched.kernel.residents.observe(&pid).unwrap().is_none() {
+                        closed = true;
+                        break;
                     }
                 }
-                assert!(halted);
+                assert!(
+                    closed,
+                    "the invoking resident closes within the bounded completion drive"
+                );
                 assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
                 assert_eq!(
-                    sched.kernel.with_beam_task_mut(&pid, |task| (
-                        task.interp.ip,
-                        first_x(&mut task.interp)
-                    )),
-                    Some(original)
-                );
-                assert_eq!(
                     environment.vm_registries.runtime_metrics.context_switches() - switches,
-                    1
-                );
-                // VM totals also include legitimate source-free trace work.
-                // The resident has consumed no opcode reductions at this stop.
-                assert_eq!(
-                    sched.test_with_resident(&pid, |process| process.reductions),
-                    Some(0)
+                    1,
                 );
                 assert!(
-                    sched.kernel.with_beam_task(&tracer, |_| ()).is_some(),
-                    "halt preserves the already parked receive owner before observation"
+                    sched
+                        .kernel
+                        .residents
+                        .with_beam_task(&tracer, |_| ())
+                        .unwrap()
+                        .is_some()
                 );
-                // Immediate halt withholds ordinary target service. The
-                // accepted schedule recipes still belong to this parked
-                // BEAM tracer's arrival stream; mailbox take does not build them.
-                // Complete that exact canonical stream without running BEAM.
+                // The VM stays open after source cleanup containment. Finish
+                // the exact parked receiver's arrivals without executing it.
                 for _ in 0..64 {
                     sched.kernel.drain_selected_process_signals_with_ports(
                         &tracer,
@@ -8166,7 +8333,7 @@ mod tests {
                     operations,
                     vec![
                         erly_etf::Term::Atom(erly_symbols::Atom::known("in")),
-                        erly_etf::Term::Atom(erly_symbols::Atom::known("out")),
+                        erly_etf::Term::Atom(erly_symbols::Atom::known("out_exiting")),
                     ]
                 );
             })

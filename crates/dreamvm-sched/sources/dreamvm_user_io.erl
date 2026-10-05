@@ -58,7 +58,7 @@
          start_user_drv/0,
          ensure_init_relay/0,
          start_init_sink/0,
-         loop/2, user_drv_loop/1, init_sink_loop/0,
+         loop/2, user_drv_loop/1, init_sink_loop/0, request_stop/2,
          host_write/2]).
 
 %% Default io_server opts that mirror group.erl::getopts/1 for a fresh noshell
@@ -369,7 +369,10 @@ start_init_sink() ->
 %% `trap_exit`, and we never link from this process, so none will arrive).
 -spec init_sink_loop() -> no_return().
 init_sink_loop() ->
-    receive
+    init_sink_loop(undefined).
+
+init_sink_loop(Heart) ->
+    NextHeart = receive
         {io_request, _From, _ReplyAs, _Req} = IoReq ->
             %% `whereis(user)` is re-read per request: `user` may not be
             %% registered yet when an early boot io_request arrives, and real
@@ -377,13 +380,31 @@ init_sink_loop() ->
             case whereis(user) of
                 undefined -> ok;
                 User -> User ! IoReq
-            end;
+            end,
+            Heart;
         {dreamvm_init_started, Targets} ->
-            notify_started_targets(Targets);
+            notify_started_targets(Targets),
+            Heart;
+        {dreamvm_kernel_heart, Driver, Pid} when is_pid(Driver), is_pid(Pid) ->
+            Driver ! {dreamvm_kernel_heart_recorded, self()},
+            Pid;
+        {stop, stop} ->
+            stop_sink(0, Heart);
+        {stop, {stop, Status}} ->
+            stop_sink(Status, Heart);
         _Any ->
-            ok
+            Heart
     end,
-    init_sink_loop().
+    init_sink_loop(NextHeart).
+
+%% The selected receiver publishes one retained action. The runtime owns
+%% application cleanup, then heart notification and the final halt transition.
+request_stop(_Status, _Heart) ->
+    erlang:nif_error(undef).
+
+stop_sink(Status, Heart) ->
+    ok = ?MODULE:request_stop(Status, Heart),
+    receive after infinity -> ok end.
 
 %% The scheduler supplies subscription order reversed, as OTP init does.
 %% Keep ordinary send validation, name lookup and tracing in this init owner.
