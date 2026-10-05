@@ -91609,6 +91609,104 @@ mod tests {
     }
 
     #[test]
+    fn partial_hybrid_detach_cancellation_retains_resource_until_retirement() {
+        let domain = Domain::new();
+        let (resource_ref, _close_calls, drops) = resource_fixture(None);
+        let base = Arc::new(PersistentMapStore::new_hamt_dynamic(domain.vm.clone()));
+        let overlay_hash = base.map_update_hash_for_test(&persistent_small(1)).unwrap();
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![
+                    Some(resource(resource_ref)),
+                    Some(ResidentDescriptorInput::MapOrigin(
+                        ResidentMapOriginDescriptor::new(
+                            vec![ExecutionWord::small(1).unwrap(), external_word(1)]
+                                .into_boxed_slice(),
+                        )
+                        .unwrap(),
+                    )),
+                ]
+                .into_boxed_slice(),
+                hamt_descriptors: vec![hybrid_hamt_descriptor_for_store_origin_hash(
+                    base,
+                    2,
+                    2,
+                    overlay_hash,
+                )]
+                .into_boxed_slice(),
+                descriptor_capacity: 3,
+            },
+        )
+        .unwrap();
+        let mut session = owner
+            .start_fragment_root_batch_detach(&domain.lease, &[external_word(3)])
+            .unwrap();
+        let mut partial_value = false;
+        for _ in 0..16_384 {
+            if session
+                .hybrid
+                .current
+                .as_ref()
+                .and_then(|current| current.entry.as_ref())
+                .is_some_and(|entry| entry.value.is_some())
+            {
+                partial_value = true;
+                break;
+            }
+            match owner
+                .advance_fragment_root_batch_detach(&domain.lease, &mut session)
+                .unwrap()
+            {
+                RegionSetFragmentDetachProgress::Pending {
+                    work_charged: 0 | 1,
+                } => {}
+                RegionSetFragmentDetachProgress::NeedCapacity {
+                    work_charged: 0,
+                    need,
+                } => owner
+                    .try_reserve_fragment_root_batch_detach_capacity(&mut session, need)
+                    .unwrap(),
+                RegionSetFragmentDetachProgress::NeedResidentSemanticRoot {
+                    work_charged: 0,
+                    need,
+                    placeholder_prepared: false,
+                } => owner
+                    .prepare_fragment_root_batch_detach_semantic_root(&mut session, &need)
+                    .unwrap(),
+                RegionSetFragmentDetachProgress::NeedResidentSemanticRoot {
+                    work_charged: 0,
+                    need,
+                    placeholder_prepared: true,
+                } => owner
+                    .fulfill_fragment_root_batch_detach_semantic_root(
+                        &domain.lease,
+                        &mut session,
+                        &need,
+                    )
+                    .unwrap(),
+                _ => panic!("partial resource detach returned unexpected progress"),
+            }
+        }
+        assert!(
+            partial_value,
+            "the bounded detach reaches an owned value before map publication"
+        );
+        assert_eq!(session.hybrid.current.as_ref().unwrap().position, 0);
+        let cancellation = session.into_cancellation();
+        owner.close();
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "only immutable cancellation sources retain the resource after owner close"
+        );
+        cancellation.retire().unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn bounded_fragment_detach_rejects_an_active_hybrid_cycle_without_mutation() {
         let domain = Domain::new();
         let base = Arc::new(PersistentMapStore::new_hamt_dynamic(domain.vm.clone()));
