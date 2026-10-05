@@ -3823,6 +3823,11 @@ process through BEAM semantics. A user-controlled input must not panic the VM.
 The boot executor preserves the same distinction. A recognized `primLoad`,
 `kernelProcess`, or `apply` failure carries its detached BEAM reason in
 `BootExecError`; node termination retains the controller's term as well.
+Protocol decoding inspects only the tuple root, its fixed tag and scalar
+metadata roles through bounded canonical projections. The reason role keeps
+its exact immutable backing, including native resources and magic references;
+it is not serialized to classify a directive failure. Diagnostic formatting
+is separate from this protocol recognition.
 Missing driver wiring, interpreter crashes, drained-run-queue wedges, slot
 budgets, and spawn-loop watchdogs use separate diagnostic variants. Callers
 must not infer a failure class by parsing `Display` output.

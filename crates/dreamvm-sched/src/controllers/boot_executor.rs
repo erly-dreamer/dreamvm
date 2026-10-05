@@ -1254,6 +1254,7 @@ fn boot_failed_to_error(reason: &OwnedTerm) -> BootExecError {
     }
 }
 
+#[cfg(test)]
 fn owned_tuple(source: &OwnedTerm) -> Option<Vec<erly_etf::Term>> {
     match &dreamvm_etf::owned_to_etf(source.clone()).ok()? {
         erly_etf::Term::Tuple(fields) => Some(fields.clone()),
@@ -1272,6 +1273,7 @@ fn owned_tuple_role(source: &OwnedTerm, index: usize) -> Option<OwnedTerm> {
     selected.into_roles().pop()
 }
 
+#[cfg(test)]
 fn etf_atom_str(term: &erly_etf::Term) -> Option<&str> {
     match term {
         erly_etf::Term::Atom(atom) => Some(atom.as_str()),
@@ -1279,56 +1281,78 @@ fn etf_atom_str(term: &erly_etf::Term) -> Option<&str> {
     }
 }
 
-fn etf_small_int(term: &erly_etf::Term) -> Option<i64> {
-    match term {
-        erly_etf::Term::SmallInteger(value) => Some(i64::from(*value)),
-        erly_etf::Term::Integer(value) => Some(i64::from(*value)),
+fn owned_protocol_event(source: &OwnedTerm) -> Option<dreamvm_term::OwnedTermBoundedVisitEvent> {
+    struct FirstEvent(Option<dreamvm_term::OwnedTermBoundedVisitEvent>);
+    impl dreamvm_term::OwnedTermBoundedVisitor for FirstEvent {
+        type Error = ();
+        fn visit(&mut self, event: dreamvm_term::OwnedTermBoundedVisitEvent) -> Result<(), ()> {
+            self.0 = Some(event);
+            Err(())
+        }
+    }
+    let mut cursor = dreamvm_term::OwnedTermVisitCursor::new_with_deferred_magic(source.clone());
+    cursor.reserve_work_capacity(8).ok()?;
+    let mut first = FirstEvent(None);
+    let _ = cursor.resume(&mut first, 1);
+    first.0
+}
+
+fn owned_protocol_tuple(source: &OwnedTerm, arity: usize) -> bool {
+    matches!(owned_protocol_event(source), Some(dreamvm_term::OwnedTermBoundedVisitEvent::BeginTuple { arity: actual }) if actual == arity)
+}
+
+fn owned_protocol_atom(source: &OwnedTerm, index: usize) -> Option<Atom> {
+    match owned_protocol_event(&owned_tuple_role(source, index)?)? {
+        dreamvm_term::OwnedTermBoundedVisitEvent::Atom(atom) => Some(atom),
+        _ => None,
+    }
+}
+
+fn owned_protocol_arity(source: &OwnedTerm, index: usize) -> Option<usize> {
+    match owned_protocol_event(&owned_tuple_role(source, index)?)? {
+        dreamvm_term::OwnedTermBoundedVisitEvent::Small(value) => usize::try_from(value).ok(),
         _ => None,
     }
 }
 
 fn unpack_owned_boot_failed(reason: &OwnedTerm) -> Option<OwnedTerm> {
-    let fields = owned_tuple(reason)?;
-    if fields.len() != 2 || etf_atom_str(&fields[0])? != "boot_failed" {
+    if !owned_protocol_tuple(reason, 2) || owned_protocol_atom(reason, 0)?.as_str() != "boot_failed" {
         return None;
     }
     owned_tuple_role(reason, 1)
 }
 
 fn decode_owned_prim_load(inner: &OwnedTerm) -> Option<BootExecError> {
-    let fields = owned_tuple(inner)?;
-    if fields.len() != 3 || etf_atom_str(&fields[0])? != "prim_load" {
+    if !owned_protocol_tuple(inner, 3) || owned_protocol_atom(inner, 0)?.as_str() != "prim_load" {
         return None;
     }
     Some(BootExecError::PrimLoad {
-        module: etf_atom_str(&fields[1])?.to_string(),
+        module: owned_protocol_atom(inner, 1)?.as_str().to_string(),
         reason: owned_tuple_role(inner, 2)?,
     })
 }
 
 fn decode_owned_kernel_process(inner: &OwnedTerm) -> Option<BootExecError> {
-    let fields = owned_tuple(inner)?;
-    if fields.len() != 6 || etf_atom_str(&fields[0])? != "kernel_process" {
+    if !owned_protocol_tuple(inner, 6) || owned_protocol_atom(inner, 0)?.as_str() != "kernel_process" {
         return None;
     }
     Some(BootExecError::KernelProcess {
-        server: etf_atom_str(&fields[1])?.to_string(),
-        module: etf_atom_str(&fields[2])?.to_string(),
-        function: etf_atom_str(&fields[3])?.to_string(),
-        arity: usize::try_from(etf_small_int(&fields[4])?).ok()?,
+        server: owned_protocol_atom(inner, 1)?.as_str().to_string(),
+        module: owned_protocol_atom(inner, 2)?.as_str().to_string(),
+        function: owned_protocol_atom(inner, 3)?.as_str().to_string(),
+        arity: owned_protocol_arity(inner, 4)?,
         reason: owned_tuple_role(inner, 5)?,
     })
 }
 
 fn decode_owned_apply(inner: &OwnedTerm) -> Option<BootExecError> {
-    let fields = owned_tuple(inner)?;
-    if fields.len() != 5 || etf_atom_str(&fields[0])? != "apply" {
+    if !owned_protocol_tuple(inner, 5) || owned_protocol_atom(inner, 0)?.as_str() != "apply" {
         return None;
     }
     Some(BootExecError::ApplyFailed {
-        module: etf_atom_str(&fields[1])?.to_string(),
-        function: etf_atom_str(&fields[2])?.to_string(),
-        arity: usize::try_from(etf_small_int(&fields[3])?).ok()?,
+        module: owned_protocol_atom(inner, 1)?.as_str().to_string(),
+        function: owned_protocol_atom(inner, 2)?.as_str().to_string(),
+        arity: owned_protocol_arity(inner, 3)?,
         reason: owned_tuple_role(inner, 4)?,
     })
 }
