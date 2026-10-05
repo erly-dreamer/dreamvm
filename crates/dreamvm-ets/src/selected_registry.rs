@@ -1178,6 +1178,7 @@ pub struct ResidentEtsFixationTime {
 
 #[derive(Default)]
 struct ResidentEtsFixation {
+    revision: u64,
     processes: Vec<(Pid, u64)>,
     total: u64,
     time: Option<ResidentEtsFixationTime>,
@@ -1282,8 +1283,56 @@ impl ResidentEtsSetOptions {
 pub struct ResidentEtsPreparedFixation {
     table: Arc<ResidentEtsTable>,
     caller: Pid,
+    super_user: bool,
     fix: bool,
     time: ResidentEtsFixationTime,
+    prepared: Option<ResidentEtsFixationPreparation>,
+    retired_processes: Vec<(Pid, u64)>,
+}
+
+struct ResidentEtsFixationPreparation {
+    revision: u64,
+    length: usize,
+    next: usize,
+    processes: Vec<(Pid, u64)>,
+    total: u64,
+    caller_seen: bool,
+    changed: bool,
+    ready: bool,
+    transition: Option<crate::selected_store::ResidentEtsHashVersionTransition>,
+}
+
+fn fixation_store_rejection(
+    reason: dreamvm_term::ResidentEtsSetStoreRejection,
+) -> ResidentEtsFixationRejection {
+    match reason {
+        dreamvm_term::ResidentEtsSetStoreRejection::Allocation => {
+            ResidentEtsFixationRejection::Allocation
+        }
+        dreamvm_term::ResidentEtsSetStoreRejection::SystemLimit => {
+            ResidentEtsFixationRejection::SystemLimit
+        }
+        dreamvm_term::ResidentEtsSetStoreRejection::ForeignVm
+        | dreamvm_term::ResidentEtsSetStoreRejection::Invariant => {
+            ResidentEtsFixationRejection::Invariant
+        }
+    }
+}
+
+/// Refusal before canonical fixation metadata or storage publication changes.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentEtsFixationRejection {
+    /// Scratch storage was refused; the request remains retained.
+    Allocation,
+    /// Metadata or object publication changed; prepare a fresh receipt.
+    Stale,
+    /// The exact table is missing or read access has changed.
+    Badarg,
+    /// Checked nesting or revision bounds were exhausted.
+    SystemLimit,
+    /// Private table storage is inconsistent.
+    Invariant,
 }
 
 impl ResidentEtsPreparedFixation {
@@ -2596,15 +2645,248 @@ impl ResidentEtsRegistry {
         &self,
         table: Arc<ResidentEtsTable>,
         caller: Pid,
+        super_user: bool,
         fix: bool,
         time: ResidentEtsFixationTime,
     ) -> ResidentEtsPreparedFixation {
         ResidentEtsPreparedFixation {
             table,
             caller,
+            super_user,
             fix,
             time,
+            prepared: None,
+            retired_processes: Vec::new(),
         }
+    }
+
+    /// Prepare per-process nested counts and any final-purge version in bounded
+    /// slices. The receipt retains all source versions on refusal.
+    ///
+    /// # Errors
+    /// Returns scratch, stale, access or checked-bound refusal before effects.
+    ///
+    /// # Panics
+    /// Panics if an admitted preparation disappears within the same call.
+    pub fn advance_fixation(
+        &self,
+        receipt: &mut ResidentEtsPreparedFixation,
+        budget: usize,
+    ) -> Result<bool, ResidentEtsFixationRejection> {
+        if budget == 0 {
+            return Ok(false);
+        }
+        if receipt.prepared.is_none() {
+            let (revision, length, total) = {
+                let metadata = receipt
+                    .table
+                    .metadata
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (
+                    metadata.fixation.revision,
+                    metadata.fixation.processes.len(),
+                    metadata.fixation.total,
+                )
+            };
+            let capacity = length
+                .checked_add(usize::from(receipt.fix))
+                .ok_or(ResidentEtsFixationRejection::SystemLimit)?;
+            let mut processes = Vec::new();
+            processes
+                .try_reserve_exact(capacity)
+                .map_err(|_| ResidentEtsFixationRejection::Allocation)?;
+            receipt.prepared = Some(ResidentEtsFixationPreparation {
+                revision,
+                length,
+                next: 0,
+                processes,
+                total,
+                caller_seen: false,
+                changed: false,
+                ready: false,
+                transition: None,
+            });
+            return Ok(false);
+        }
+        let prepared = receipt
+            .prepared
+            .as_mut()
+            .expect("fixation preparation was admitted");
+        if prepared.ready {
+            return Ok(true);
+        }
+        if prepared.next < prepared.length {
+            let metadata = receipt
+                .table
+                .metadata
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if metadata.fixation.revision != prepared.revision {
+                return Err(ResidentEtsFixationRejection::Stale);
+            }
+            for _ in 0..budget {
+                let Some((pid, count)) = metadata.fixation.processes.get(prepared.next) else {
+                    break;
+                };
+                let mut count = *count;
+                if pid == &receipt.caller {
+                    prepared.caller_seen = true;
+                    prepared.changed = true;
+                    if receipt.fix {
+                        count = count
+                            .checked_add(1)
+                            .ok_or(ResidentEtsFixationRejection::SystemLimit)?;
+                        prepared.total = prepared
+                            .total
+                            .checked_add(1)
+                            .ok_or(ResidentEtsFixationRejection::SystemLimit)?;
+                    } else {
+                        count = count
+                            .checked_sub(1)
+                            .ok_or(ResidentEtsFixationRejection::Invariant)?;
+                        prepared.total = prepared
+                            .total
+                            .checked_sub(1)
+                            .ok_or(ResidentEtsFixationRejection::Invariant)?;
+                    }
+                }
+                if count != 0 {
+                    prepared.processes.push((pid.clone(), count));
+                }
+                prepared.next += 1;
+                if prepared.next == prepared.length {
+                    break;
+                }
+            }
+            return Ok(false);
+        }
+        if receipt.fix && !prepared.caller_seen {
+            prepared.total = prepared
+                .total
+                .checked_add(1)
+                .ok_or(ResidentEtsFixationRejection::SystemLimit)?;
+            prepared.processes.push((receipt.caller.clone(), 1));
+            prepared.caller_seen = true;
+            prepared.changed = true;
+        }
+        if prepared.transition.is_none() && prepared.changed {
+            let metadata = receipt
+                .table
+                .metadata
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if metadata.fixation.revision != prepared.revision {
+                return Err(ResidentEtsFixationRejection::Stale);
+            }
+            let changes_mode = (metadata.fixation.total == 0) != (prepared.total == 0);
+            if changes_mode && let ResidentEtsTableStorage::Hash(storage) = &receipt.table.storage {
+                prepared.transition = Some(
+                    storage
+                        .snapshot()
+                        .fixation_replacement(prepared.total != 0)
+                        .map_err(fixation_store_rejection)?,
+                );
+                return Ok(false);
+            }
+        }
+        if let Some(transition) = prepared.transition.as_mut()
+            && !transition
+                .advance(budget)
+                .map_err(fixation_store_rejection)?
+        {
+            return Ok(false);
+        }
+        prepared.ready = true;
+        Ok(true)
+    }
+
+    /// Atomically publish prepared counts and a first/final hash mode transition.
+    /// `time` is sampled by the caller at this actual commit attempt; nested
+    /// fixers retain the existing first-fix clock. Displaced storage is returned
+    /// for postlease retirement, while the receipt retains preparation sources.
+    ///
+    /// # Errors
+    /// Returns access, stale, exhausted or structural refusal without effects.
+    pub fn commit_fixation(
+        &self,
+        receipt: &mut ResidentEtsPreparedFixation,
+        time: ResidentEtsFixationTime,
+    ) -> Result<Option<ResidentEtsClearRetirement>, ResidentEtsFixationRejection> {
+        if receipt.caller.local_parts(&self.vm).is_none() {
+            return Err(ResidentEtsFixationRejection::Badarg);
+        }
+        let tables = self.tables();
+        if !tables
+            .get(&receipt.table.id())
+            .is_some_and(|current| Arc::ptr_eq(current, &receipt.table))
+        {
+            return Err(ResidentEtsFixationRejection::Badarg);
+        }
+        let mut metadata = receipt
+            .table
+            .metadata
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !receipt.super_user
+            && metadata.access == AccessMode::Private
+            && metadata.owner != receipt.caller
+        {
+            return Err(ResidentEtsFixationRejection::Badarg);
+        }
+        let prepared = receipt
+            .prepared
+            .as_mut()
+            .ok_or(ResidentEtsFixationRejection::Invariant)?;
+        if !prepared.ready || !receipt.retired_processes.is_empty() {
+            return Err(ResidentEtsFixationRejection::Invariant);
+        }
+        if metadata.fixation.revision != prepared.revision {
+            return Err(ResidentEtsFixationRejection::Stale);
+        }
+        if !prepared.changed {
+            return Ok(None);
+        }
+        let revision = metadata
+            .fixation
+            .revision
+            .checked_add(1)
+            .ok_or(ResidentEtsFixationRejection::SystemLimit)?;
+        let displaced = if let Some(transition) = prepared.transition.as_mut() {
+            let ResidentEtsTableStorage::Hash(storage) = &receipt.table.storage else {
+                return Err(ResidentEtsFixationRejection::Invariant);
+            };
+            Some(ResidentEtsClearRetirement::Hash(
+                storage
+                    .commit_fixation_version(transition)
+                    .map_err(|reason| match reason {
+                        crate::ResidentEtsSetCommitRejection::StalePublication => {
+                            ResidentEtsFixationRejection::Stale
+                        }
+                        crate::ResidentEtsSetCommitRejection::SystemLimit => {
+                            ResidentEtsFixationRejection::SystemLimit
+                        }
+                        crate::ResidentEtsSetCommitRejection::Invariant => {
+                            ResidentEtsFixationRejection::Invariant
+                        }
+                    })?,
+            ))
+        } else {
+            None
+        };
+        let was_unfixed = metadata.fixation.total == 0;
+        receipt.retired_processes = core::mem::replace(
+            &mut metadata.fixation.processes,
+            core::mem::take(&mut prepared.processes),
+        );
+        metadata.fixation.total = prepared.total;
+        metadata.fixation.revision = revision;
+        if prepared.total == 0 {
+            metadata.fixation.time = None;
+        } else if was_unfixed {
+            metadata.fixation.time = Some(time);
+        }
+        Ok(displaced)
     }
 
     /// Retain a decoded rename request without changing the directory.

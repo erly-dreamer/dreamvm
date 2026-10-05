@@ -366,6 +366,38 @@ struct ResidentEtsHashPublication {
     version: ResidentEtsHashStoreVersion,
 }
 
+pub(crate) struct ResidentEtsHashVersionTransition {
+    snapshot: ResidentEtsHashTableSnapshot,
+    transform: Option<dreamvm_term::ResidentEtsHashAnchorTransform>,
+    replacement: Option<ResidentEtsHashStoreVersion>,
+    source: Option<ResidentEtsHashStoreVersion>,
+}
+
+impl ResidentEtsHashVersionTransition {
+    pub(crate) fn advance(
+        &mut self,
+        budget: usize,
+    ) -> Result<bool, dreamvm_term::ResidentEtsSetStoreRejection> {
+        let Some(transform) = self.transform.as_mut() else {
+            return Ok(true);
+        };
+        if !transform.resume(budget)? {
+            return Ok(false);
+        }
+        let transform = self
+            .transform
+            .take()
+            .expect("completed transform retains its owner");
+        let (replacement, source) = match transform.into_versions() {
+            Ok(versions) => versions,
+            Err(_) => unreachable!("completed transform returns its versions"),
+        };
+        self.replacement = Some(replacement);
+        self.source = Some(source);
+        Ok(true)
+    }
+}
+
 /// One callback-free immutable snapshot of a selected hash-backed table.
 #[must_use = "an ETS hash snapshot retains its exact publication"]
 pub struct ResidentEtsHashTableSnapshot {
@@ -375,6 +407,32 @@ pub struct ResidentEtsHashTableSnapshot {
 }
 
 impl ResidentEtsHashTableSnapshot {
+    pub(crate) fn fixation_replacement(
+        &self,
+        fixed: bool,
+    ) -> Result<ResidentEtsHashVersionTransition, dreamvm_term::ResidentEtsSetStoreRejection> {
+        let (transform, replacement) = if fixed {
+            (None, Some(self.version.prepare_fixed_version()))
+        } else {
+            let transform = self
+                .version
+                .clone()
+                .prepare_anchor_transform(false)
+                .map_err(|(_, reason)| reason)?;
+            (Some(transform), None)
+        };
+        Ok(ResidentEtsHashVersionTransition {
+            snapshot: Self {
+                table: self.table,
+                generation: self.generation,
+                version: self.version.clone(),
+            },
+            transform,
+            replacement,
+            source: None,
+        })
+    }
+
     /// Retain an unpublished successor from this exact table generation.
     /// Successive preparations preserve the original generation for one atomic
     /// list publication; no intermediate version becomes visible.
@@ -792,6 +850,16 @@ impl ResidentEtsHashTable {
         current.generation = generation;
         drop(current);
         Ok(retired)
+    }
+
+    pub(crate) fn commit_fixation_version(
+        &self,
+        prepared: &mut ResidentEtsHashVersionTransition,
+    ) -> Result<ResidentEtsHashStoreVersion, ResidentEtsSetCommitRejection> {
+        if prepared.transform.is_some() {
+            return Err(ResidentEtsSetCommitRejection::Invariant);
+        }
+        self.commit_clear(&prepared.snapshot, &mut prepared.replacement)
     }
 
     /// Create one empty hash-backed table for an exact VM.

@@ -237,7 +237,18 @@ become visible rows or a second snapshot owner.
 The hash prerequisite propagates the derived anchor mode through immutable
 versions, exact collision routes, prepared mutations and source-preserving
 refusals. A fixed point deletion publishes an empty bucket in the original key
-seat. Object snapshots skip that bucket and logical counts exclude it. Mode
-publication, bounded bulk clear and final-release purge, raw deleted-anchor
-qualification, and metadata/exit consumer joins remain inactive prerequisites;
-ordinary unfixed mutations retain their existing behavior.
+seat. Object snapshots skip that bucket and logical counts exclude it.
+The bounded clear/purge transform retains both the original version and its
+unpublished successor. A refused selected mutation resumes the same route;
+cursor advancement follows successful private mutation in a separate phase.
+Live-key counts remain scalar even while deleted seats are retained.
+
+Fixation preparation copies per-process counts in bounded slices under one
+checked metadata revision. First/final transitions prepare a generation-bound
+hash replacement; commit takes directory, metadata, then storage guards and
+publishes without allocation. The actual first successful commit supplies the
+clock sample. The receipt retains its source snapshots and displaced PID
+vector for postlease retirement. Active bulk-clear preparation, raw deleted
+anchor qualification, non-owner exit release and the interpreter producer are
+still unjoined; `safe_fixtable/2` remains inactive. Ordinary unfixed mutations
+retain their existing behavior.
