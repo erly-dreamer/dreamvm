@@ -13106,10 +13106,22 @@ mod tests {
             let _ = sched.run_one();
         }
 
-        let events: Vec<_> =
-            std::iter::from_fn(|| sched.test_take_mailbox_message(&tracer).unwrap())
-                .map(|event| dreamvm_etf::owned_to_etf(event).unwrap())
-                .collect();
+        let events: Vec<_> = std::iter::from_fn(|| {
+            // Native mailbox detachment retains its candidate on the
+            // first turn. Resume that exact observation before export.
+            for _ in 0..64 {
+                match sched.test_take_mailbox_message(&tracer) {
+                    Ok(message) => return message,
+                    Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
+                        dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                    )) => {}
+                    Err(failure) => panic!("trace mailbox observation refused: {failure:?}"),
+                }
+            }
+            panic!("trace mailbox observation did not finish in 64 turns")
+        })
+        .map(|event| dreamvm_etf::owned_to_etf(event).unwrap())
+        .collect();
         assert_eq!(events.len(), 1, "the native effect emits exactly once");
         assert!(
             events.iter().any(|event| {
@@ -13192,10 +13204,22 @@ mod tests {
             let _ = sched.run_one();
         }
 
-        let events: Vec<_> =
-            std::iter::from_fn(|| sched.test_take_mailbox_message(&tracer).unwrap())
-                .map(|event| dreamvm_etf::owned_to_etf(event).unwrap())
-                .collect();
+        let events: Vec<_> = std::iter::from_fn(|| {
+            // Native mailbox detachment retains its candidate on the
+            // first turn. Resume that exact observation before export.
+            for _ in 0..64 {
+                match sched.test_take_mailbox_message(&tracer) {
+                    Ok(message) => return message,
+                    Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
+                        dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                    )) => {}
+                    Err(failure) => panic!("trace mailbox observation refused: {failure:?}"),
+                }
+            }
+            panic!("trace mailbox observation did not finish in 64 turns")
+        })
+        .map(|event| dreamvm_etf::owned_to_etf(event).unwrap())
+        .collect();
         assert_eq!(events.len(), 1, "the native effect emits exactly once");
         assert!(
             events.iter().any(|event| {
