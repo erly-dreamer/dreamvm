@@ -200,6 +200,11 @@ impl SharedHaltCell {
         true
     }
 
+    /// Whether the first accepted control retains an init stop action.
+    pub(crate) fn has_stop_action(&self) -> bool {
+        self.action.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
+    }
+
     fn take_action(&self) -> Option<dreamvm_bif_erlang::lifecycle::HaltAction> {
         self.action.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
     }
@@ -897,7 +902,6 @@ impl Environment {
 
     /// Retain the selected init owner's validated action in the existing halt transaction.
     pub(crate) fn request_global_stop_action(&self, action: dreamvm_bif_erlang::lifecycle::HaltAction) -> bool {
-        self.begin_vm_shutdown();
         self.halt_cell.request_action(action, HaltKind::Drain)
     }
 

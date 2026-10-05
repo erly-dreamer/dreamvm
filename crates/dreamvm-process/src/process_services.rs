@@ -97,6 +97,25 @@ impl ProcessServices {
         whereis_name(&self.name_registry, name)
     }
 
+    /// Run a control publication only while the exact process owns this name.
+    ///
+    /// The shared read guard prevents unregister or replacement between
+    /// qualification and publication. The callback must not mutate names or
+    /// retire user-owned sources under this guard.
+    #[doc(hidden)]
+    pub fn publish_from_registered_init(
+        &self,
+        pid: &Pid,
+        publish: impl FnOnce() -> bool,
+    ) -> Option<bool> {
+        let name = AtomIndex::pack(erly_symbols::Atom::known("init"), 0, 0);
+        let registry = self.name_registry.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match registry.whereis(&name) {
+            Some(RegisteredId::Pid(registered)) if registered == *pid => Some(publish()),
+            _ => None,
+        }
+    }
+
     /// Look up the name registered by `pid`.
     #[must_use]
     pub fn name_of_pid(&self, pid: &Pid) -> Option<AtomIndex> {

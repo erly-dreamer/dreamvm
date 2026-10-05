@@ -31889,6 +31889,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        environment: &crate::Environment,
         table: &dreamvm_bif_erlang::BifTable,
         request: dreamvm_interp::ResidentStatelessBifRequest,
     ) -> RunningResidentMaterialization<
@@ -33449,7 +33450,36 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         })();
 
         match transaction {
-            Ok(()) => RunningResidentMaterialization::Installed,
+            Ok(()) => {
+                let pending = match task.interp.completed_init_stop_pending(&request) {
+                    Ok(pending) => pending,
+                    Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+                };
+                if pending {
+                    let services = self.context.state.process_services();
+                    let mut withdrawal_failure = None;
+                    let admitted = services.publish_from_registered_init(&self.process().pid, || {
+                        match task.interp.take_completed_init_stop_action(&request) {
+                            Ok(Some(action)) => environment.request_global_stop_action(action),
+                            Ok(None) => {
+                                withdrawal_failure = Some(ResidentStatelessBifFailure::StaleRequest);
+                                false
+                            }
+                            Err(failure) => {
+                                withdrawal_failure = Some(failure);
+                                false
+                            }
+                        }
+                    });
+                    if let Some(failure) = withdrawal_failure {
+                        return RunningResidentMaterialization::Fatal(failure);
+                    }
+                    if admitted.is_none() {
+                        return RunningResidentMaterialization::Fatal(ResidentStatelessBifFailure::Dispatch);
+                    }
+                }
+                RunningResidentMaterialization::Installed
+            },
             Err(failure)
                 if (once_terminal_retry
                     && matches!(&failure, ResidentStatelessBifFailure::RootInventory))

@@ -15362,6 +15362,63 @@ enum NetKernelResultAnswer {
     Error(erly_symbols::Atom),
 }
 
+#[derive(Clone, Copy)]
+enum SelectedInitStopDecodeFailure {
+    BadStatus,
+    Allocation,
+    Projection,
+}
+
+fn selected_init_stop_action(
+    status: dreamvm_term::RegionSetTermRef<'_>,
+) -> Result<dreamvm_bif_erlang::HaltAction, SelectedInitStopDecodeFailure> {
+    use SelectedInitStopDecodeFailure as Failure;
+    use dreamvm_bif_erlang::HaltAction;
+    match status.as_number().map_err(|failure| match failure {
+        dreamvm_term::RegionSetTermProjectionRejection::Allocation => Failure::Allocation,
+        _ => Failure::Projection,
+    })? {
+        Some(dreamvm_term::RegionSetNumber::Small(value)) if value >= 0 => {
+            return Ok(HaltAction::ExitCode((value & i64::from(i32::MAX)) as i32));
+        }
+        Some(dreamvm_term::RegionSetNumber::BigInt(value))
+            if value.sign() != num_bigint::Sign::Minus => {
+            let low = value.iter_u32_digits().next().unwrap_or(0);
+            return Ok(HaltAction::ExitCode((low & i32::MAX as u32) as i32));
+        }
+        Some(_) => return Err(Failure::BadStatus),
+        None => {}
+    }
+    // init:stop/1 validates the entire proper byte list before sending it.
+    // This receiver stage mirrors halt_2: its independent capacity is four
+    // UTF-8 bytes per accepted codepoint, with at most 1023 codepoints.
+    let mut slogan = String::new();
+    slogan.try_reserve_exact(4 * 1023).map_err(|_| Failure::Allocation)?;
+    let mut invalid = false;
+    let visit = status.visit_list(1023, |item| {
+        let dreamvm_term::RegionSetListItem::Element(value) = item else {
+            invalid = true;
+            return false;
+        };
+        let Some(character) = value.as_small().and_then(|value| u32::try_from(value).ok()).and_then(char::from_u32) else {
+            invalid = true;
+            return false;
+        };
+        let mut bytes = [0_u8; 4];
+        let encoded = character.encode_utf8(&mut bytes);
+        slogan.push_str(encoded);
+        true
+    }).map_err(|failure| match failure {
+        dreamvm_term::RegionSetTermProjectionRejection::Allocation => Failure::Allocation,
+        _ => Failure::Projection,
+    })?;
+    if invalid || !matches!(visit,
+        dreamvm_term::RegionSetListVisit::Proper { .. } | dreamvm_term::RegionSetListVisit::Limit { .. }) {
+        return Err(Failure::BadStatus);
+    }
+    Ok(HaltAction::SloganExit(slogan))
+}
+
 /// Root-free answer for an interpreter compatibility route which needs one
 /// ordinary resident result build.
 ///
@@ -15369,8 +15426,8 @@ enum NetKernelResultAnswer {
 /// host-owned values. The existing stateless-BIF transaction then reserves,
 /// builds, and publishes the selected term without admitting an owning Term or
 /// a process word into this DTO.
-#[derive(Clone)]
 enum ResidentCompatibilityBuildAnswer {
+    InitStop(Option<dreamvm_bif_erlang::HaltAction>),
     Atom(erly_symbols::Atom),
     SystemLogger(dreamvm_bif_erlang::vm_registries::SystemLoggerDestination),
     Charlist(String),
@@ -15658,6 +15715,7 @@ impl ResidentCompatibilityBuildAnswer {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
             let answer = match self {
+                Self::InitStop(_) => builder.atom(erly_symbols::Atom::known("ok"))?,
                 Self::Atom(atom) => builder.atom(atom.clone())?,
                 Self::SystemLogger(destination) => match destination {
                     dreamvm_bif_erlang::vm_registries::SystemLoggerDestination::Registered => {
@@ -30207,6 +30265,59 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 && holder.compatibility_build.is_some()
                 && holder.terminal.is_some()
         })
+    }
+
+    /// Whether this exact completed return retains an unpublished stop action.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StaleRequest` if the retained request changed.
+    #[doc(hidden)]
+    pub fn completed_init_stop_pending(
+        &self,
+        request: &ResidentStatelessBifRequest,
+    ) -> Result<bool, ResidentStatelessBifFailure> {
+        if request.target() != ResidentBifTarget::CompatibilityBuild {
+            return Ok(false);
+        }
+        let Some(holder) = self.resident_stateless_bif.as_ref() else {
+            return Ok(false);
+        };
+        if !matches!(holder.compatibility_build,
+            Some(ResidentCompatibilityBuildAnswer::InitStop(Some(_)))) {
+            return Ok(false);
+        }
+        if holder.generation != request.generation || holder.resume_ip != request.resume_ip
+            || holder.resume_ip != self.ip
+            || !matches!(holder.terminal, Some(ResidentStatelessBifTerminal::Return)) {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        Ok(true)
+    }
+
+    /// Withdraw the root-free stop action only after its exact return is installed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StaleRequest` if the request or installed terminal changed.
+    #[doc(hidden)]
+    pub fn take_completed_init_stop_action(
+        &mut self,
+        request: &ResidentStatelessBifRequest,
+    ) -> Result<Option<dreamvm_bif_erlang::HaltAction>, ResidentStatelessBifFailure> {
+        let holder = self.resident_stateless_bif.as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.generation != request.generation || holder.resume_ip != request.resume_ip
+            || holder.resume_ip != self.ip {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let Some(ResidentCompatibilityBuildAnswer::InitStop(action)) = holder.compatibility_build.as_mut() else {
+            return Ok(None);
+        };
+        if !matches!(holder.terminal, Some(ResidentStatelessBifTerminal::Return)) {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        Ok(action.take())
     }
 
     fn prepare_selected_compatibility_build(
@@ -62543,6 +62654,60 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `#[bif]` surface cannot reach. `None` falls through to the pure
     /// `BifTable` so the bread-and-butter `erlang:*` BIFs registered via
     /// `#[bif]` continue to dispatch the same way.
+    fn try_intercept_init_stop(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        site: DispatchSite,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "dreamvm_user_io" || func_name != "request_stop" || arity != 1 {
+            return None;
+        }
+        let tail = site.is_tail();
+        let resident_site = if tail {
+            ResidentStatelessBifSite::CallExtOnly
+        } else {
+            ResidentStatelessBifSite::CallExt
+        };
+        let owner = self.cur_module.owner().dispatch_borrow();
+        if self.process.selected_compatibility_build_replay_ready(resident_site, tail, &owner) {
+            return Some(self.process.replay_selected_compatibility_build(resident_site, tail, owner)
+                .and_then(|()| self.finish_resident_stateless_bif_replay()));
+        }
+        let context = self.proc_ctx.as_deref()?;
+        let current = context.current_process.as_ref()?;
+        let init = AtomIndex::pack(erly_symbols::Atom::known("init"), 0, 0);
+        let qualified = matches!(context.services.whereis_name(&init),
+            Some(dreamvm_process::RegName::Pid(ref pid)) if pid == current.pid);
+        if !site.is_direct() || !qualified {
+            return Some(Err(self.process.request_bif_badarg_materialization(
+                "dreamvm_user_io", "request_stop", 1)
+                .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)));
+        }
+        let terms = context.term_context?;
+        let action = with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+            Ok(selected_init_stop_action(value))
+        });
+        let action = match action {
+            Ok(Ok(action)) => action,
+            Ok(Err(SelectedInitStopDecodeFailure::BadStatus)) => {
+                return Some(Err(self.process.request_bif_badarg_materialization(
+                    "dreamvm_user_io", "request_stop", 1)
+                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)));
+            }
+            Ok(Err(SelectedInitStopDecodeFailure::Allocation)) => {
+                return Some(Err(ResidentStatelessBifFailure::HolderAllocation.into()));
+            }
+            Ok(Err(SelectedInitStopDecodeFailure::Projection)) | Err(()) => {
+                return Some(Err(ResidentStatelessBifFailure::Dispatch.into()));
+            }
+        };
+        Some(self.process.prepare_selected_compatibility_build(resident_site, tail, owner,
+            ResidentCompatibilityBuildAnswer::InitStop(Some(action)))
+            .and_then(|()| self.finish_resident_stateless_bif_replay()))
+    }
+
     fn try_intercept_runtime_bif(
         &mut self,
         module_name: &str,
@@ -68863,6 +69028,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 | "erts_internal"
                 | "dreamvm"
                 | "dreamvm_on_load_coordinator"
+                | "dreamvm_user_io"
                 // code loading and purging.
                 | "code"
                 | "code_server"
@@ -68917,6 +69083,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         use MfaDispatchOutcome::Handled;
         let is_tail = site.is_tail();
 
+        if let Some(result) = self.try_intercept_init_stop(module_name, func_name, arity, site) {
+            return Some(Handled(result));
+        }
         // --- Ordered intercept chain (shared with the direct CallExt path) ---
         // erlang:hibernate/{0,3}: /0 parks + resumes, /3 discards the stack and
         // re-enters via apply(M,F,A). Shared between tail/non-tail (the stack

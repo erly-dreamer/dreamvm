@@ -1148,6 +1148,7 @@ fn settle_running_pending_stateless_bif<'scope>(
         active_kernel.install_running_resident_stateless_bif(
             task,
             heap_scope,
+            slot.env.as_ref(),
             &slot.env.bifs.bif_table,
             request,
         )
@@ -3622,10 +3623,10 @@ impl Scheduler {
     ///   `Waiting` process is woken by re-enqueueing it on the run queue.
     pub fn run_one(&mut self) -> RunResult {
         let result = self.run_one_slot(false);
-        if matches!(
-            &result,
-            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_)
-        ) {
+        if matches!(&result, RunResult::NodeTerminated(_))
+            || matches!(&result, RunResult::HaltRequested(_))
+                && !self.env.halt_cell.has_stop_action()
+        {
             self.begin_vm_shutdown();
         }
         result
@@ -6468,6 +6469,7 @@ impl Scheduler {
                                     active_kernel.install_running_resident_stateless_bif(
                                         task,
                                         &mut heap_scope,
+                                        slot.env.as_ref(),
                                         &slot.env.bifs.bif_table,
                                         request,
                                     )
@@ -7024,6 +7026,7 @@ impl Scheduler {
                             active_kernel.install_running_resident_stateless_bif(
                                 task,
                                 &mut heap_scope,
+                                slot.env.as_ref(),
                                 &slot.env.bifs.bif_table,
                                 request,
                             )
