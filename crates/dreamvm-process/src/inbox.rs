@@ -8551,8 +8551,19 @@ pub struct RoutedArrivalOwnerClaim {
 /// Empty storage admitted before any accepted source changes its owner.
 pub(crate) struct PreparedArrivalOwnerClaimStorage(Box<[Option<ArrivalOwnerClaimKind>; 1]>);
 
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_NEXT_ARRIVAL_OWNER_CLAIM_RESERVATION: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
+}
+
 impl PreparedArrivalOwnerClaimStorage {
     pub(crate) fn try_new() -> Result<Self, ()> {
+        #[cfg(test)]
+        if FAIL_NEXT_ARRIVAL_OWNER_CLAIM_RESERVATION.with(|failure| failure.replace(false)) {
+            return Err(());
+        }
         let mut storage = Vec::new();
         storage.try_reserve_exact(1).map_err(|_| ())?;
         if storage.capacity() != 1 {
@@ -14903,11 +14914,18 @@ mod migration_tests {
         let first = domain.mint_pid(63, 0).expect("first source fixture pid");
         let second = domain.mint_pid(64, 0).expect("second source fixture pid");
 
-        let mut owner = ArrivalOwnerClaim::new_owner_local(
-            target.clone(),
-            owner_local_identity_batch(first.clone()),
-        )
-        .unwrap_or_else(|_| panic!("the fixture admits its owner-local state"));
+        let first_batch = owner_local_identity_batch(first.clone());
+        FAIL_NEXT_ARRIVAL_OWNER_CLAIM_RESERVATION.with(|failure| failure.set(true));
+        let first_batch = match ArrivalOwnerClaim::new_owner_local(target.clone(), first_batch) {
+            Err(batch) => batch,
+            Ok(_) => panic!("claim storage refusal must return the original unaccepted batch"),
+        };
+        assert!(
+            !FAIL_NEXT_ARRIVAL_OWNER_CLAIM_RESERVATION.with(std::cell::Cell::get),
+            "the single reservation refusal was consumed"
+        );
+        let mut owner = ArrivalOwnerClaim::new_owner_local(target.clone(), first_batch)
+            .unwrap_or_else(|_| panic!("retry admits the same original owner-local batch"));
         assert_eq!(
             (owner.pending_message_len(), owner.pending_signal_len()),
             (0, 1)
