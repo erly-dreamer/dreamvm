@@ -42,9 +42,12 @@ fn private_append_retires_vm_and_detached_result_allocations() {
     // so one-time atom and runtime initialization precede the measurement.
     {
         let warm = WritableBinary::new();
-        for count in [0, 1, 8, OUTPUT_SIZE] {
+        for count in [0, 1, 8] {
             drop(portable(warm.run(count)));
         }
+        let warm_output = warm.run(OUTPUT_SIZE);
+        drop(warm);
+        drop(portable(warm_output));
     }
 
     let region = Region::new(GLOBAL);
