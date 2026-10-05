@@ -4300,7 +4300,13 @@ heap loan survives it.
 A successful cleanup reacquires that exact queued owner without selecting a
 sibling. The slot budget, context-switch count and schedule-in edge are not
 reset. Current signals are checked again before another instruction, while
-retained continuation state prevents producer replay. A terminal, changed
-address or parked membership stops reacquisition. Final schedule-out and
-reduction accounting run once at the actual slot end. Destructor incidents
-use the existing selected containment and close path.
+retained continuation state prevents producer replay. Supported host routes
+publish controls for owner-thread intake; they do not directly replace the
+current arena seat, claim its terminal or change its queue membership.
+Reacquisition failure is therefore a framework ownership invariant violation,
+not an ordinary yield. New suspend and fatal controls use the existing active
+slot admission and finish paths. An immediate global halt published during
+cleanup finishes the existing slot edges and reductions without executing
+another instruction. Final schedule-out and reduction accounting run once at
+the actual slot end. Destructor incidents use the existing selected
+containment and close path.

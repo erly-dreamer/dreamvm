@@ -4337,7 +4337,7 @@ impl Scheduler {
                 Some((_, crate::environment::HaltKind::Immediate))
             );
 
-            if dispatch_halted {
+            if dispatch_halted && same_slot.is_none() {
                 if let Some(result) = self.finish_empty_run_queue(false) {
                     return result;
                 }
@@ -4487,6 +4487,13 @@ impl Scheduler {
                                 PendingPostDispatchGcState::BeforeCollection { trace: Some(_), .. })));
                         return (result, post_effect);
                     }};
+                }
+
+                // A close callback can publish global halt while the lease is
+                // released. Finish the existing slot edges and reductions, but
+                // do not execute another instruction after that publication.
+                if dispatch_halted && resuming_slot.is_some() {
+                    finish_slot!(RunResult::Yielded(erl_pid));
                 }
 
                 // The process selected for this slot is held by this scheduler's
@@ -9383,9 +9390,8 @@ impl Scheduler {
             let driven = match driven {
                 Ok(Some(result)) => result,
                 Ok(None) => {
-                    if let Some(state) = resuming_slot {
-                        return RunResult::Yielded(state.0);
-                    }
+                    assert!(resuming_slot.is_none(),
+                        "cleanup retirement cannot change this owner-private resident's exact address or queued origin");
                     if let Some(result) = self.finish_empty_run_queue(true) {
                         return result;
                     }
