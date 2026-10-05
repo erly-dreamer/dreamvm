@@ -137,7 +137,12 @@ pub enum HaltKind {
 /// before the poll runs again -- so the poll is a strict no-op and N=1
 /// behaviour comes from the local path. Sibling schedulers have no local
 /// `pending_halt` and learn of the halt through this poll.
-pub struct SharedHaltCell(AtomicI64);
+pub struct SharedHaltCell {
+    published: AtomicI64,
+    // The same first-writer transaction retains a validated stop slogan until
+    // the runtime owner completes graceful shutdown. Polling remains scalar.
+    action: Mutex<Option<dreamvm_bif_erlang::lifecycle::HaltAction>>,
+}
 
 impl SharedHaltCell {
     /// The "no halt requested" sentinel. `i64::MIN` is outside the range any
@@ -149,7 +154,10 @@ impl SharedHaltCell {
 
     /// A cell with no halt requested.
     pub fn new() -> Self {
-        Self(AtomicI64::new(Self::UNSET))
+        Self {
+            published: AtomicI64::new(Self::UNSET),
+            action: Mutex::new(None),
+        }
     }
 
     /// Pack a code and kind into the cell's `i64` representation.
@@ -170,19 +178,35 @@ impl SharedHaltCell {
     /// already pending (the earlier request stands in full, code and kind --
     /// OTP's first-`init:stop`-wins).
     fn request(&self, code: i32, kind: HaltKind) -> bool {
-        self.0
-            .compare_exchange(
-                Self::UNSET,
-                Self::encode(code, kind),
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            )
+        let _action = self.action.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.published
+            .compare_exchange(Self::UNSET, Self::encode(code, kind), Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
+    }
+
+    fn request_action(&self, action: dreamvm_bif_erlang::lifecycle::HaltAction, kind: HaltKind) -> bool {
+        use dreamvm_bif_erlang::lifecycle::HaltAction;
+        let code = match &action {
+            HaltAction::ExitCode(code) => *code,
+            HaltAction::Abort | HaltAction::SloganExit(_) => 1,
+        };
+        let mut retained = self.action.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.published.load(Ordering::Relaxed) != Self::UNSET {
+            drop(retained);
+            return false;
+        }
+        *retained = Some(action);
+        self.published.store(Self::encode(code, kind), Ordering::Relaxed);
+        true
+    }
+
+    fn take_action(&self) -> Option<dreamvm_bif_erlang::lifecycle::HaltAction> {
+        self.action.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
     }
 
     /// Read the pending halt code and kind, or `None` if no halt is pending.
     pub fn get(&self) -> Option<(i32, HaltKind)> {
-        match self.0.load(Ordering::Relaxed) {
+        match self.published.load(Ordering::Relaxed) {
             Self::UNSET => None,
             bits => {
                 let kind = if bits & Self::IMMEDIATE_BIT != 0 {
@@ -197,7 +221,7 @@ impl SharedHaltCell {
 
     /// Whether any halt is pending, without decoding it.
     pub fn is_pending(&self) -> bool {
-        self.0.load(Ordering::Relaxed) != Self::UNSET
+        self.published.load(Ordering::Relaxed) != Self::UNSET
     }
 }
 
@@ -869,6 +893,16 @@ impl Environment {
     pub(crate) fn request_global_halt(&self, code: i32, kind: HaltKind) -> bool {
         self.begin_vm_shutdown();
         self.halt_cell.request(code, kind)
+    }
+
+    /// Retain the selected init owner's validated action in the existing halt transaction.
+    pub(crate) fn request_global_stop_action(&self, action: dreamvm_bif_erlang::lifecycle::HaltAction) -> bool {
+        self.begin_vm_shutdown();
+        self.halt_cell.request_action(action, HaltKind::Drain)
+    }
+
+    pub(crate) fn take_completed_stop_action(&self) -> Option<dreamvm_bif_erlang::lifecycle::HaltAction> {
+        self.halt_cell.take_action()
     }
 
     /// Admit one freshly constructed scheduler into this VM's term domain.
