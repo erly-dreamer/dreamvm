@@ -4823,6 +4823,7 @@ struct ResidentEtsEndpointCompare {
     path: Vec<ResidentEtsEndpointFrame>,
     projected: usize,
     leaf_ready: bool,
+    leaf_numeric_tags_differ: bool,
     equal_pending: bool,
     mode: ResidentEtsEndpointMode,
 }
@@ -24808,6 +24809,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         cons,
                         right_wildcard,
                         left.same_tagged_word(&right).map_err(|_| ())?,
+                        matches!(
+                            (
+                                left.class().map_err(|_| ())?,
+                                right.class().map_err(|_| ())?
+                            ),
+                            (LexicalTermClass::Integer, LexicalTermClass::Float)
+                                | (LexicalTermClass::Float, LexicalTermClass::Integer)
+                        ),
                     ))
                 })());
             })
@@ -24875,6 +24884,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Ok(ResidentEtsEndpointStep::Pending);
         }
         compare.leaf_ready = true;
+        // OTP extrema stop at different numeric tags even when CMP is equal.
+        // The row endpoint comparator follows its separate wildcard law.
+        compare.leaf_numeric_tags_differ = directional && shape.6;
         Ok(ResidentEtsEndpointStep::Leaf)
     }
 
@@ -66765,12 +66777,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 ResidentEtsFailure::Projection,
                             )));
                         };
-                        let mode = holder
+                        let compare = holder
                             .pagination
                             .as_ref()
                             .and_then(|page| page.endpoint_compare.as_ref())
-                            .expect("admitted bounds comparison")
-                            .mode;
+                            .expect("admitted bounds comparison");
+                        let mode = compare.mode;
+                        let numeric_tags_differ = compare.leaf_numeric_tags_differ;
                         let mut fcalls = self.process.fcalls;
                         let comparison = self.selected_semantic_pair_with_resident_operands(
                             &Operand::Register(Register::X(0)),
@@ -66794,18 +66807,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         match mode {
                             ResidentEtsEndpointMode::Lesser => (
                                 ordering == core::cmp::Ordering::Less,
-                                ordering != core::cmp::Ordering::Equal,
+                                numeric_tags_differ || ordering != core::cmp::Ordering::Equal,
                             ),
                             ResidentEtsEndpointMode::Greater => (
                                 ordering == core::cmp::Ordering::Greater,
-                                ordering != core::cmp::Ordering::Equal,
+                                numeric_tags_differ || ordering != core::cmp::Ordering::Equal,
                             ),
                             ResidentEtsEndpointMode::BoundEqual => {
                                 match self.process.finish_ets_endpoint_leaf(ordering) {
                                     Ok(None) => continue,
                                     Ok(Some(_)) => (false, true),
                                     Err(failure) => {
-                                        return Some(Err(InterpError::EtsSettlementFailed(failure)));
+                                        return Some(Err(InterpError::EtsSettlementFailed(
+                                            failure,
+                                        )));
                                     }
                                 }
                             }

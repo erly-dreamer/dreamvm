@@ -374,8 +374,16 @@ continuations() ->
               {{{c, '$1'}, '$2'}, [], ['$_']}],
         Forward = ets:select(T, MS, 1),
         Reverse = ets:select_reverse(T, MS, 1),
+        ets:insert(T, [{{1, b, 1}, integer}, {{1.0, a, 1}, float}]),
+        NumericMS = [{{{1, b, '$1'}, '$2'}, [], ['$_']},
+                     {{{1.0, a, '$1'}, '$2'}, [], ['$_']}],
+        NumericForward = ets:select(T, NumericMS, 1),
+        NumericReverse = ets:select_reverse(T, NumericMS, 1),
         {element(3, element(2, Forward)), element(3, element(2, Reverse)),
-         drain(Forward), drain(Reverse)}
+         drain(Forward), drain(Reverse),
+         element(3, element(2, NumericForward)),
+         element(3, element(2, NumericReverse)),
+         drain(NumericForward), drain(NumericReverse)}
     end),
     p("sel3_resume_end_boundary", fun() ->
         T = ets:new(t, [ordered_set]),

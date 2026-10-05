@@ -2289,7 +2289,9 @@ original public MFA, program, endpoint, and accumulated results stay owned.
 Multi-clause extrema use OTP's directional improvement and completion rules:
 identical original loci permit the next enclosing field, wildcard decisions
 finish comparison, and a non-improving tuple-arity difference permits the
-next enclosing field. Scalar leaves use the same arithmetic-order service.
+next enclosing field. Integer and float leaves with different numeric tags
+finish the extrema comparison even when arithmetic ordering is equal.
+Scalar leaves use the same arithmetic-order service.
 Replaced extrema and exhausted clause roles retire through the admitted
 postlease source receipt before analysis advances.
 
