@@ -85050,7 +85050,7 @@ mod tests {
     fn b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners() {
         let domain = Domain::new();
         let CollectionFixture {
-            owner,
+            mut owner,
             roots,
             unreachable_store,
         } = collection_fixture(&domain);
@@ -85062,17 +85062,44 @@ mod tests {
         assert_eq!(Arc::strong_count(&unreachable_store), 4);
         reset_test_lifecycle();
 
-        let B5CollectionSuccess {
-            owner,
+        let prepared = owner
+            .prepare_stopped_collection(
+                None,
+                &roots,
+                B5CollectionMode::Preserve,
+                None,
+                &RelocationFaultSelector::default(),
+            )
+            .expect("the complete reachable graph prepares");
+        let original_bytes = owner.requested_bytes().unwrap();
+        let replacement_bytes = prepared.candidate.requested_bytes().unwrap();
+        // Both B5 allocations are live at this preparation boundary. Their
+        // requested-byte peak excludes collector scratch and shared backing.
+        let overlap_bytes = original_bytes.checked_add(replacement_bytes).unwrap();
+        assert_eq!(original_bytes, before.requested_bytes);
+        assert!(original_bytes > 0);
+        assert!(replacement_bytes > 0);
+        assert_eq!(owner_projection_state(&owner), before);
+        let overlap = test_lifecycle();
+        assert_eq!(overlap.allocations, 1);
+        assert_eq!(overlap.deallocations, 0);
+        assert_eq!(overlap.initialized_records_dropped, 0);
+
+        let PreparedB5Collection {
+            mut candidate,
             roots,
             report,
-            retirement_incident,
-        } = owner
-            .collect_stopped(roots)
-            .ok()
-            .expect("the complete reachable graph collects");
+            retirement,
+        } = prepared;
+        let retirement_incident = owner.commit_stopped_replacement(
+            &mut candidate,
+            retirement,
+            "a validated collection candidate publishes one handle",
+        );
         assert_eq!(retirement_incident, None);
         let after = owner_projection_state(&owner);
+        assert_eq!(after.requested_bytes, replacement_bytes);
+        assert_eq!(overlap_bytes - original_bytes, after.requested_bytes);
         assert_ne!(after.base_address, before.base_address);
         assert_ne!(roots.as_ptr().addr(), original_roots_address);
         assert_eq!(after.identity.0, before.identity.0);
@@ -85150,10 +85177,11 @@ mod tests {
         assert_eq!(snapshot.allocations, 1);
         assert_eq!(snapshot.deallocations, 1);
         assert_eq!(snapshot.initialized_records_dropped, 4);
-        assert_eq!(snapshot.relocation_attempts, 1);
-        assert_eq!(snapshot.relocation_commits, 1);
         owner.close();
-        assert_eq!(test_lifecycle().initialized_records_dropped, 6);
+        let closed = test_lifecycle();
+        assert_eq!(closed.allocations, 1);
+        assert_eq!(closed.deallocations, 2);
+        assert_eq!(closed.initialized_records_dropped, 6);
     }
 
     #[test]

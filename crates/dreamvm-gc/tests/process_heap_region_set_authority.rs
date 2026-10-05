@@ -268,6 +268,10 @@ fn process_heap_region_set_is_joined_to_its_scheduler_term_domain() {
 }
 
 #[test]
+#[allow(
+    clippy::result_large_err,
+    reason = "the refusal oracle returns the original move-only plan after scope release without adding allocation"
+)]
 fn scalar_atom_resolution_closing_the_domain_retains_the_unpublished_plan() {
     use core::convert::Infallible;
     use dreamvm_gc::{ProcessRegionTermBuildPreparationFailure, ProcessRegionTermTailBuildFailure};
