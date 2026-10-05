@@ -44,6 +44,12 @@ mod selected_value;
 /// Boot a fresh VM with the conversion-BIF oracle fixture loaded.
 fn build_vm() -> Vm {
     let mut vm = Vm::new();
+    // Oversized identity inputs use the genuine OTP lists:duplicate/2 wrapper.
+    let otp =
+        dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP must be installed");
+    vm.configure_code_path(dreamvm_code_server::CodePath::from_dirs(vec![
+        otp.app_ebin("stdlib").expect("pinned OTP stdlib code path"),
+    ]));
     vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("conv_bif_oracle"))
         .expect("conv_bif_oracle.beam must load");
     vm

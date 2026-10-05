@@ -115,6 +115,14 @@ fn eunit_framework_driver_matches_otp_oracle() {
             .name("eunit-framework-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
+                // Match the host runtime context used by production scheduler
+                // threads. Keep it entered through boot, I/O traps, and teardown.
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .expect("build eunit host runtime");
+                let _runtime_context = runtime.enter();
                 let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
                 for ebin in &otp_ebins {
                     sched.code_path_mut().add_pathz(ebin.clone());
