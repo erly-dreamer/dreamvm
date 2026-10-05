@@ -4449,11 +4449,18 @@ mod tests {
         )));
         assert!(link_plan.contains(&format!("retain\t{}", registration.catalog_linker_name())));
         let catalog = std::str::from_utf8(first.get("catalog.rs").unwrap()).unwrap();
-        assert!(catalog.contains(&registration.catalog_linker_name()));
-        assert!(catalog.contains(&format!(
-            "/.dreamvm/aot/manifests/{}.manifest",
-            registration.artifact()
-        )));
+        // Inspection registrations cannot grant executable catalog carriage.
+        // The catalog contains the same runtime identity as an empty assembly.
+        let runtime = static_artifact_runtime_identity(
+            ManifestRuntimeProfile::Minimal,
+            &MaterializedRuntimeArchives::default(),
+            &crate::build_bif_table(),
+        )
+        .unwrap();
+        assert_eq!(
+            catalog,
+            generate_static_artifact_catalog(&[], &runtime).unwrap()
+        );
         for entry in registration.entries() {
             assert!(
                 provenance
@@ -4461,11 +4468,10 @@ mod tests {
                     .any(|window| window == entry.symbol().linker_name().as_bytes())
             );
             assert!(link_plan.contains(&format!("retain\t{}", entry.symbol().linker_name())));
-            assert!(catalog.contains(&entry.symbol().linker_name()));
         }
         assert!(
             !registration.materials().is_empty(),
-            "fixture must prove linked material generation"
+            "fixture must prove inspection material generation"
         );
         for material in registration.materials() {
             let symbol = material.linker_name(registration.artifact());
@@ -4474,11 +4480,6 @@ mod tests {
                     .windows(symbol.len())
                     .any(|window| window == symbol.as_bytes())
             );
-            assert!(catalog.contains(&symbol));
-            assert!(catalog.contains(&format!(
-                "ArtifactMaterialOrdinal::new({})",
-                material.ordinal().get()
-            )));
         }
 
         let catalog_path = artifact_root.join("catalog.rs");
