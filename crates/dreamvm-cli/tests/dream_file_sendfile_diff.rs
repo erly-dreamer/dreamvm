@@ -25,6 +25,7 @@ main(_) ->
     run_case(Path, Content, bad_option),
     run_case(Path ++ ".missing", Content, missing),
     run_closed_before_case(Path),
+    run_nonstream_case(Path),
     run_close_case(Path),
     ok = file:delete(Path),
     halt(0).
@@ -113,6 +114,27 @@ run_closed_before_case(Path) ->
     ok = gen_tcp:close(Listener),
     io:format("file_sendfile_closed_before|~0p~n", [Result]).
 
+%% Standard classic handles retain their driver-specific refusal shape.
+%% All calls use one valid caller-owned raw file and identical valid options.
+run_nonstream_case(Path) ->
+    {ok, Fd} = file:open(Path, [read, raw, binary]),
+    {ok, Listener} = gen_tcp:listen(
+                       0, [binary, {active, false}, {ip, {127,0,0,1}}]),
+    ListenerLive = file:sendfile(Fd, Listener, 0, 1, [{chunk_size, 4}]),
+    ListenerInvalidRange = file:sendfile(Fd, Listener, -1, 1, [{chunk_size, 4}]),
+    ok = gen_tcp:close(Listener),
+    ListenerClosed = file:sendfile(Fd, Listener, 0, 1, [{chunk_size, 4}]),
+    {ok, Udp} = gen_udp:open(
+                  0, [binary, {active, false}, {ip, {127,0,0,1}}]),
+    UdpLive = file:sendfile(Fd, Udp, 0, 1, [{chunk_size, 4}]),
+    UdpInvalidRange = file:sendfile(Fd, Udp, -1, 1, [{chunk_size, 4}]),
+    ok = gen_udp:close(Udp),
+    UdpClosed = file:sendfile(Fd, Udp, 0, 1, [{chunk_size, 4}]),
+    ok = file:close(Fd),
+    io:format("file_sendfile_nonstream|~0p~n",
+              [{ListenerLive, ListenerClosed, UdpLive, UdpClosed,
+                ListenerInvalidRange, UdpInvalidRange}]).
+
 %% The writer opens both handles itself, preserving raw-file and socket
 %% controller identity. Tiny buffers and a peer which stops after one prefix
 %% keep the native transfer incomplete until a separate local process closes it.
@@ -196,6 +218,7 @@ fn classic_file_sendfile_wrappers_match_otp() {
             "file_sendfile_bad_option|{error,badarg}|{true,0}",
             "file_sendfile_missing|{error,enoent}|{true,0}",
             "file_sendfile_closed_before|{error,einval}",
+            "file_sendfile_nonstream|{{error,enotconn},{error,einval},{error,exbadport},{error,einval},{error,einval},{error,einval}}",
             "file_sendfile_local_close|{{error,closed},ok,normal}",
         ],
         "sanity: pinned OTP classic file sendfile baseline changed:\n{otp:#?}"

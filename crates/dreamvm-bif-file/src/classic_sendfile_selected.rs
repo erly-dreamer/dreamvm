@@ -286,6 +286,9 @@ impl YieldingBifContinuation for Continuation {
         let (Some(offset), Some(count)) = (range(offset), range(count)) else {
             return reply(context, FileReply::error_named("einval"));
         };
+        if let Err(reason) = socket.check_transport() {
+            return reply(context, FileReply::error(reason));
+        }
         if tokio::runtime::Handle::try_current().is_err() {
             context.raise_error(&[], |builder, _| {
                 let reason = builder.atom(Atom::known("no_runtime"))?;

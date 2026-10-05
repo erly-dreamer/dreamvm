@@ -277,21 +277,41 @@ pub(crate) fn is_closed_handle_pub(rref: &dreamvm_term::ResourceRef) -> bool {
 /// Closed typed allocations retain only the closed classification, so argument
 /// and file-controller validation precede the socket's `einval` reply.
 #[doc(hidden)]
-pub struct SelectedClassicSendfileSocket(Option<Resource<SocketState>>);
+pub struct SelectedClassicSendfileSocket(SelectedClassicSendfileHandle);
 
-/// Qualify a classic socket in the current VM's canonical TCP registry.
+enum SelectedClassicSendfileHandle {
+    Connected(Resource<SocketState>),
+    Listener(Resource<ListenerState>),
+    Datagram(Resource<crate::udp::UdpSocketState>),
+    Closed,
+}
+
+/// Qualify a classic inet handle in the current VM's canonical registries.
 #[doc(hidden)]
 #[must_use]
 pub fn select_classic_sendfile_socket(
     reference: &dreamvm_term::ResourceRef,
 ) -> Option<SelectedClassicSendfileSocket> {
     if let Some(socket) = lookup_socket(reference) {
-        return Some(SelectedClassicSendfileSocket(Some(socket)));
+        return Some(SelectedClassicSendfileSocket(
+            SelectedClassicSendfileHandle::Connected(socket),
+        ));
+    }
+    if let Some(listener) = lookup_listener(reference) {
+        return Some(SelectedClassicSendfileSocket(
+            SelectedClassicSendfileHandle::Listener(listener),
+        ));
+    }
+    if let Some(socket) = crate::udp::lookup_udp(reference) {
+        return Some(SelectedClassicSendfileSocket(
+            SelectedClassicSendfileHandle::Datagram(socket),
+        ));
     }
     // A closed allocation retains its own typed provenance. Do not downcast
     // an unregistered live allocation, which could belong to another VM.
-    (reference.is_closed() && Resource::<SocketState>::from_resource_ref(reference).is_ok())
-        .then_some(SelectedClassicSendfileSocket(None))
+    is_closed_handle(reference).then_some(SelectedClassicSendfileSocket(
+        SelectedClassicSendfileHandle::Closed,
+    ))
 }
 
 impl SelectedClassicSendfileSocket {
@@ -300,15 +320,41 @@ impl SelectedClassicSendfileSocket {
     /// # Errors
     /// Returns the canonical socket error without changing its owner.
     pub fn check_owner(&self, caller: &dreamvm_term::Pid) -> Result<(), erly_symbols::Atom> {
-        let socket = self
-            .0
-            .as_ref()
-            .ok_or_else(|| erly_symbols::Atom::known("einval"))?;
-        socket
-            .with_value(|socket| socket.owner().as_ref() == Some(caller))
-            .map_err(|_| atom_closed())?
-            .then_some(())
-            .ok_or_else(|| erly_symbols::Atom::known("not_owner"))
+        let owned = match &self.0 {
+            SelectedClassicSendfileHandle::Connected(socket) => {
+                socket.with_value(|socket| socket.owner().as_ref() == Some(caller))
+            }
+            SelectedClassicSendfileHandle::Listener(listener) => {
+                listener.with_value(|listener| listener.owner().as_ref() == Some(caller))
+            }
+            SelectedClassicSendfileHandle::Datagram(socket) => {
+                socket.with_value(|socket| socket.owner().as_ref() == Some(caller))
+            }
+            SelectedClassicSendfileHandle::Closed => {
+                return Err(erly_symbols::Atom::known("einval"));
+            }
+        };
+        if !owned.map_err(|_| atom_closed())? {
+            return Err(erly_symbols::Atom::known("not_owner"));
+        }
+        Ok(())
+    }
+
+    /// Validate transport kind after owner and offset/count validation.
+    ///
+    /// # Errors
+    /// Returns the classic handle's native sendfile transport refusal.
+    pub fn check_transport(&self) -> Result<(), erly_symbols::Atom> {
+        match &self.0 {
+            SelectedClassicSendfileHandle::Connected(_) => Ok(()),
+            SelectedClassicSendfileHandle::Listener(_) => {
+                Err(erly_symbols::Atom::known("enotconn"))
+            }
+            SelectedClassicSendfileHandle::Datagram(_) => {
+                Err(erly_symbols::Atom::known("exbadport"))
+            }
+            SelectedClassicSendfileHandle::Closed => Err(erly_symbols::Atom::known("einval")),
+        }
     }
 
     /// Transfer an admitted raw-file source without changing its file offset.
@@ -335,7 +381,13 @@ impl SelectedClassicSendfileSocket {
         F: FnOnce() -> Result<std::os::fd::OwnedFd, std::io::Error> + Send + 'static,
     {
         self.check_owner(&caller)?;
-        let socket = self.0.ok_or_else(|| erly_symbols::Atom::known("einval"))?;
+        if offset > i64::MAX as u64 || count > i64::MAX as u64 {
+            return Err(erly_symbols::Atom::known("einval"));
+        }
+        self.check_transport()?;
+        let SelectedClassicSendfileHandle::Connected(socket) = self.0 else {
+            return Err(erly_symbols::Atom::known("einval"));
+        };
         let (inner, timeout, close) = socket
             .with_value(|state| {
                 (

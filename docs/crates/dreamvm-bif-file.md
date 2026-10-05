@@ -596,12 +596,16 @@ remains a successful recommendation when no native advice primitive exists.
 
 ## Classic socket sendfile
 
-The selected `file:sendfile/5` bridge applies only to a VM-qualified classic
-TCP resource and a raw `prim_file` descriptor. Other socket and descriptor
-shapes return `NotHandled` before argument mutation, preserving OTP's wrapper.
+The selected `file:sendfile/5` bridge recognizes VM-qualified classic inet
+resources and a raw `prim_file` descriptor. A connected TCP resource supplies
+the writer. Listener and UDP handles retain their driver-specific refusals,
+and closed typed allocations return `einval` after file-controller validation.
+Other socket and descriptor shapes return `NotHandled` before argument mutation,
+preserving OTP's wrapper.
 The public filename `/2` continues through OTP's open, `/5`, and close sequence.
-The rooted continuation performs the first-match `chunk_size` option lookup
-before validating the offset and count, file controller, and socket owner.
+The rooted continuation performs the first-match `chunk_size` option lookup,
+then validates numeric shape, the file controller, socket owner, numeric range,
+and transport in that order. Range refusal precedes listener and UDP refusal.
 The native path ignores the validated chunk option as OTP's native path does.
 
 One buffer and one existing blocking-worker credit are admitted before transfer.
