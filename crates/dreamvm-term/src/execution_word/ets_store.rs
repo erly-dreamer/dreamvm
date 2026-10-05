@@ -566,6 +566,8 @@ pub struct ResidentEtsHashSlotFailure {
 impl ResidentEtsHashSlotCursor {
     /// Examine at most `budget` seat, skip, advance or object steps.
     /// Empty fixed anchors are visited but never returned as objects.
+    /// Within each key, objects advance in reverse lookup insertion order,
+    /// matching the prepended physical bag chain used by OTP select.
     ///
     /// # Errors
     /// Returns typed source/cursor refusal and its attempted work. Object
@@ -609,7 +611,17 @@ impl ResidentEtsHashSlotCursor {
                     work,
                 });
             }
-            let Some(root) = entry.value().objects().get(self.object) else {
+            // The canonical bucket retains lookup insertion order. OTP's
+            // erl_db_hash.c Lnew prepends bag rows to its physical chain, so
+            // select visits that same bucket from newest to oldest before
+            // constructing its reversed match list and surplus buffer.
+            let objects = entry.value().objects();
+            let Some(root) = objects
+                .len()
+                .checked_sub(self.object)
+                .and_then(|remaining| remaining.checked_sub(1))
+                .and_then(|index| objects.get(index))
+            else {
                 self.advance_key = true;
                 continue;
             };
