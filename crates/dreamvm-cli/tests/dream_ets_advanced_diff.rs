@@ -295,6 +295,19 @@ select_replace() ->
         N = ets:select_replace(T, [{{'$1', '$2'}, [{'==', '$1', 2}], [{{'$1', replaced}}]}]),
         {N, ets:tab2list(T)}
     end),
+    p("sr_duplicate_windows_identity", fun() ->
+        T = ets:new(t, [duplicate_bag]),
+        A = binary:part(binary:copy(<<1>>, 1024), {100, 80}),
+        B = binary:part(binary:copy(<<1>>, 256), {0, 80}),
+        true = ets:insert(T, [{k, A}, {k, B}]),
+        Sizes = fun() ->
+            lists:sort([binary:referenced_byte_size(V) || {_, V} <- ets:lookup(T, k)])
+        end,
+        Before = Sizes(),
+        Result = try ets:select_replace(T, [{{'$1', '$2'}, [], ['$_']}])
+                 catch Class:Reason -> {Class, Reason} end,
+        {Before, Result, Sizes()}
+    end),
     p("sr_bag_badarg", fun() ->
         T = ets:new(t, [bag]), ets:insert(T, [{a, 1}, {a, 2}]),
         ets:select_replace(T, [{{'$1', '$2'}, [], [{{'$1', {'+', '$2', 1}}}]}])
