@@ -4239,6 +4239,22 @@ impl DoubleEndedIterator for OwnedTermCohortIter {
 impl std::iter::FusedIterator for OwnedTermCohortIter {}
 
 impl OwnedTerm {
+    /// Observe whether two compound owners retain the exact same source root.
+    ///
+    /// This compares immutable backing and root coordinates, not BEAM value
+    /// equality, and grants no access or publication authority. Portable
+    /// immediates have no retained compound source root.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_same_retained_root(&self, other: &Self) -> bool {
+        match (&self.storage, &other.storage) {
+            (OwnedTermStorage::FragmentRoot(left), OwnedTermStorage::FragmentRoot(right)) => {
+                left.same_storage(right)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether this owner can enter a process heap in the given VM.
     ///
     /// Portable immediates have no source VM. Compound owners retain their

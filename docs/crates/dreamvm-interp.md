@@ -2204,8 +2204,10 @@ before compiling its source. Set, ordered-set, and duplicate-bag tables use
 the same qualified path; each duplicate-bag scan row replaces one occurrence. The bounded compiler follows OTP's syntactic
 key-preservation proof, including the original object and key-element forms.
 The same immutable scan and table evaluator retain original and replacement
-rows together. Each current row is compared with its scanned original before
-preparing a replacement; changed or deleted rows advance without replacement.
+rows together. Replacement qualifies the exact retained source root before
+comparing the current row with its scanned original. Equal duplicate rows
+therefore preserve their distinct binary carriers. Changed or deleted rows
+advance without replacement.
 A version refusal retries only that uncommitted row. The numeric answer is
 built before each qualified point commit, and successful commits advance once.
 Consumed routes, displaced versions, and final scan/program owners retire

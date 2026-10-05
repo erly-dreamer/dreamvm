@@ -321,6 +321,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         Objects::Ordered(cursor) => cursor.next(),
                     }
                     .ok_or(ResidentEtsFailure::Table)?;
+                    // Persistent bucket cursors retain the original row root.
+                    // Equal values can have distinct binary carriers; replacing
+                    // another occurrence would lose that observable backing.
+                    if publication.replacing
+                        && !object.has_same_retained_root(&publication.matched[publication.next])
+                    {
+                        bucket.survivors.push(object);
+                        bucket.remaining -= 1;
+                        self.fcalls = self.fcalls.saturating_sub(1);
+                        return Ok(());
+                    }
                     bucket.pair = Some(OwnedTermExactCompareWorkspace::new(
                         object.clone(),
                         publication.matched[publication.next].clone(),
@@ -710,7 +721,7 @@ impl Publication {
                 }
             },
             Route::Ordered(selected) if self.replacing => {
-                match selected.prepare_replace(
+                match selected.prepare_put(
                     self.key
                         .as_ref()
                         .ok_or(ResidentEtsFailure::Projection)?

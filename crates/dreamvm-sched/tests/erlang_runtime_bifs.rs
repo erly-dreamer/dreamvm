@@ -1995,7 +1995,8 @@ fn system_flag_min_heap_size_round_trips_and_system_info_reflects_it() {
     };
     assert_eq!(
         // OTP 29.0.5 rounds 512 through erts_next_heap_size to 610.
-        new_mhs, 610,
+        new_mhs,
+        610,
         "system_info(min_heap_size) must reflect OTP's rounded size, got {new_mhs}"
     );
 
