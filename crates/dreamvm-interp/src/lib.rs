@@ -64577,7 +64577,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // OTP's shared continuation consumer accepts the terminal atom without
         // table lookup or match-program validation (erl_db.c:ets_select1).
         // Returning the original qualified operand requires no graph owner.
+        // An admitted call must consume its exact terminal first: X0 may
+        // already hold its published end marker during same-IP replay.
         if static_module == "ets"
+            && self.process.resident_ets.is_none()
             && arity == 1
             && matches!(
                 func_name,
