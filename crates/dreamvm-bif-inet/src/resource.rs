@@ -5411,6 +5411,15 @@ mod tests {
         let payload = vec![0x5a; 2048];
         let expected = payload.len() as u64;
 
+        // A refused host trap drops this future without polling it. Neither
+        // construction nor that cancellation may publish driver accounting.
+        let refused = socket_send(&client, payload.clone());
+        assert_eq!(client.stats.snapshot(), [0; 10]);
+        assert_eq!(accounting.totals(), (0, 0));
+        drop(refused);
+        assert_eq!(client.stats.snapshot(), [0; 10]);
+        assert_eq!(accounting.totals(), (0, 0));
+
         tokio::spawn(async move {
             socket_send(&client, payload.clone())
                 .await
