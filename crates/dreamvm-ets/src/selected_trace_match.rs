@@ -602,6 +602,120 @@ impl SelectedTraceMatchProgram {
         self.ordered_next_child(&mut fields)
     }
 
+    /// Begin a bounded clause walk using this program's original source.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn ordered_clause_source(&self) -> Option<SelectedTraceOrderedClauseSource> {
+        let list = self.ordered_clause_root()?;
+        matches!(
+            self.program_node_shape(list)?,
+            SelectedTraceProgramNodeShape::Cons
+        )
+        .then(|| SelectedTraceOrderedClauseSource {
+            program: self.identity,
+            list,
+            source: self.source.clone(),
+        })
+    }
+
+    /// Observe the current clause head through fixed qualified syntax edges.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn ordered_source_head(
+        &self,
+        source: &SelectedTraceOrderedClauseSource,
+    ) -> Option<SelectedTraceProgramNode> {
+        if source.program != self.identity || !self.ets_ordered_bounds {
+            return None;
+        }
+        let mut list = self.ordered_children(source.list)?;
+        let clause = self.ordered_next_child(&mut list)?;
+        self.ordered_next_child(&mut self.ordered_children(clause)?)
+    }
+
+    /// Select the current head's key without traversing its descendants.
+    #[doc(hidden)]
+    pub fn ordered_source_key(
+        &self,
+        source: &SelectedTraceOrderedClauseSource,
+        key: SelectedTraceProgramNode,
+    ) -> Result<OwnedTerm, SelectedTraceMatchCompileRejection> {
+        let head = self
+            .ordered_source_head(source)
+            .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?;
+        let (parent, ordinal) = self
+            .program_node_parent_step(key)
+            .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?;
+        if parent != head {
+            return Err(SelectedTraceMatchCompileRejection::SourceProjection);
+        }
+        let path = dreamvm_term::OwnedTermRolePath::root()
+            .cons_head()
+            .and_then(|path| path.tuple_field(0))
+            .and_then(|path| path.tuple_field(ordinal as usize))
+            .map_err(|_| SelectedTraceMatchCompileRejection::Storage)?;
+        Self::ordered_source_role(&source.source, path)
+    }
+
+    /// Prepare the next qualified source cell while preserving the current one.
+    #[doc(hidden)]
+    pub fn ordered_next_source(
+        &self,
+        source: &SelectedTraceOrderedClauseSource,
+    ) -> Result<Option<SelectedTraceOrderedClauseSource>, SelectedTraceMatchCompileRejection> {
+        if self.ordered_source_head(source).is_none() {
+            return Err(SelectedTraceMatchCompileRejection::SourceProjection);
+        }
+        let mut children = self
+            .ordered_children(source.list)
+            .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?;
+        self.ordered_next_child(&mut children)
+            .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?;
+        let list = self
+            .ordered_next_child(&mut children)
+            .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?;
+        match self.program_node_shape(list) {
+            Some(SelectedTraceProgramNodeShape::Nil) => Ok(None),
+            Some(SelectedTraceProgramNodeShape::Cons) => {
+                let path = dreamvm_term::OwnedTermRolePath::root()
+                    .cons_tail()
+                    .map_err(|_| SelectedTraceMatchCompileRejection::Storage)?;
+                Ok(Some(SelectedTraceOrderedClauseSource {
+                    program: self.identity,
+                    list,
+                    source: Self::ordered_source_role(&source.source, path)?,
+                }))
+            }
+            _ => Err(SelectedTraceMatchCompileRejection::SourceProjection),
+        }
+    }
+
+    fn ordered_source_role(
+        source: &OwnedTerm,
+        path: dreamvm_term::OwnedTermRolePath,
+    ) -> Result<OwnedTerm, SelectedTraceMatchCompileRejection> {
+        let mut paths = Vec::new();
+        paths
+            .try_reserve_exact(1)
+            .map_err(|_| SelectedTraceMatchCompileRejection::Storage)?;
+        if paths.capacity() != 1 {
+            return Err(SelectedTraceMatchCompileRejection::Storage);
+        }
+        paths.push(path);
+        source
+            .clone()
+            .select_same_backing_roles(paths.into_boxed_slice())
+            .map_err(|failure| match failure.rejection {
+                dreamvm_term::OwnedTermRoleSelectionRejection::Storage => {
+                    SelectedTraceMatchCompileRejection::Storage
+                }
+                _ => SelectedTraceMatchCompileRejection::SourceProjection,
+            })?
+            .into_roles()
+            .pop()
+            .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)
+    }
+
     /// Retain a sole clause's qualified key from its original immutable source.
     /// Only the clause-list head and two tuple fields are projected. Descendants
     /// remain in the same backing, including match variables and opaque owners.
@@ -752,6 +866,22 @@ pub struct SelectedTraceProgramNode {
 pub struct SelectedTraceOrderedChildren {
     program: u64,
     next: Option<u32>,
+}
+
+/// A program-qualified cursor over its original immutable clause-list source.
+/// It carries no table version, resident word, or continuation authority.
+#[doc(hidden)]
+pub struct SelectedTraceOrderedClauseSource {
+    program: u64,
+    list: SelectedTraceProgramNode,
+    source: OwnedTerm,
+}
+
+impl SelectedTraceOrderedClauseSource {
+    /// Withdraw the original source role for retirement after the resident lease.
+    pub fn into_source(self) -> OwnedTerm {
+        self.source
+    }
 }
 
 /// Opaque evaluator-owned input path identifier.
