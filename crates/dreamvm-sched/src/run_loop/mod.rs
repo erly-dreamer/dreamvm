@@ -2680,19 +2680,6 @@ impl Scheduler {
             .unwrap_or_else(|error| panic!("direct BEAM spawn failed: {error}"))
     }
 
-    /// Publish the boot driver from an exact code-server activation owner.
-    ///
-    /// The activated generation is retained unchanged by the new Task; no
-    /// portable module is reconstructed or activated a second time.
-    pub(crate) fn spawn_activated_boot_driver(
-        &mut self,
-        module: Arc<ActivatedExecutionModule>,
-        entry: EntryPoint,
-    ) -> DreamPid {
-        self.try_spawn_activated_boot_driver(module, entry)
-            .unwrap_or_else(|error| panic!("direct BEAM spawn failed: {error}"))
-    }
-
     /// Admit one startup entry with its registered boot group leader.
     ///
     /// The group leader and initial-call metadata are installed while the

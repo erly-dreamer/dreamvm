@@ -1956,7 +1956,9 @@ The embedded boot driver follows that same direct-admission transaction.
 Its fallible admission seam also serves the CLI's bounded function entry after
 canonical kernel I/O bootstrap. It snapshots the registered group leader and
 prepares the private candidate before publication; refusal returns the existing
-`DirectSpawnError` without publishing an entry. The
+`DirectSpawnError` without publishing an entry. `BootExecutor` propagates that
+refusal as `BootExecError::DriverAdmission`, so bootstrap storage refusal does
+not panic before the caller can report its typed startup failure. The
 scheduler first ensures the VM-local `erl_prim_loader` persistent config through
 one cfg-specific construction authority. Its table update is atomic and
 idempotent, so an eager host or CLI seed followed by `BootExecutor` does not

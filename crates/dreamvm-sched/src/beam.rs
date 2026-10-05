@@ -8925,19 +8925,16 @@ mod tests {
         scheduler.set_max_processes(baseline_admission + 1);
 
         arm_direct_admission_failpoint(DirectAdmissionFailpoint::BeforePublication);
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            scheduler.spawn_activated_boot_driver(
+        let error = scheduler
+            .try_spawn_activated_boot_driver(
                 module.clone(),
                 EntryPoint {
                     function: function.clone(),
                     args: vec![],
                 },
-            );
-        }));
-        assert!(
-            panicked.is_err(),
-            "the infallible bridge must surface failure"
-        );
+            )
+            .expect_err("the private boot candidate is refused before publication");
+        assert_eq!(error, DirectSpawnError::SystemLimit);
         let abandoned = take_abandoned_direct_pid().expect("reserved pid was captured");
 
         assert_eq!(scheduler.test_resident_pids(), baseline_live);

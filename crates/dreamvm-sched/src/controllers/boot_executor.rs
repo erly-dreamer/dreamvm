@@ -155,6 +155,10 @@ pub enum BootExecError {
     #[error("boot script: ETF arg conversion: {0}")]
     ArgConversion(String),
 
+    /// The private boot-driver candidate could not be admitted.
+    #[error("boot script: driver admission failed: {0}")]
+    DriverAdmission(crate::DirectSpawnError),
+
     /// The embedded boot-driver module was absent from the scheduler.
     #[error("boot script: embedded driver {module} is unavailable: {reason}")]
     DriverUnavailable {
@@ -525,7 +529,9 @@ fn start_boot_driver(
     let entry = scheduler
         .prepare_selected_direct_entry(function_idx, &[script_term])
         .map_err(|error| BootExecError::ArgConversion(error.to_string()))?;
-    let driver_pid = scheduler.spawn_activated_boot_driver(driver_module, entry);
+    let driver_pid = scheduler
+        .try_spawn_activated_boot_driver(driver_module, entry)
+        .map_err(BootExecError::DriverAdmission)?;
     driver_pid
         .local_parts(scheduler.vm_identity_domain())
         .expect("boot driver must belong to this VM");
