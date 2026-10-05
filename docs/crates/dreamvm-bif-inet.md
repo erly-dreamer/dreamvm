@@ -17,6 +17,15 @@ effect declaration and current caller identity. The process crate does not
 depend on this provider; the scheduler joins its admitted request to the file
 provider and existing blocking workers.
 
+Selected classic `inet:getstat/1,2` validates the complete requested name list
+before observing current TCP, listener or UDP resource state. It preserves
+request order and duplicates, then builds the result in bounded destination
+steps. Octet counters use the driver 64-bit representation; other replies use
+the driver 32-bit width. The existing receive producers and output admission
+retain OTP's floating average and receive-deviation recurrences. Ordinary TCP send admission
+tracks the exact buffer remainder through FIFO writes and cancellation; native
+sendfile does not enter that ordinary output backlog or packet accounting.
+
 ## Responsibilities
 
 - Create, bind, connect, listen, accept, read, write, configure, and close TCP

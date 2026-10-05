@@ -2468,24 +2468,23 @@ pub fn bif_send_2_selected<'call>(
     } else {
         data
     };
+    let sending = socket_send(&inner, data);
     match trap_io_build(
         async move {
             let result = match send_timeout_ms {
-                Some(ms) => match tokio::time::timeout(
-                    std::time::Duration::from_millis(ms),
-                    socket_send(&inner, data),
-                )
-                .await
-                {
-                    Ok(result) => result,
-                    Err(_) => {
-                        if send_timeout_close {
-                            socket_close(&inner);
+                Some(ms) => {
+                    match tokio::time::timeout(std::time::Duration::from_millis(ms), sending).await
+                    {
+                        Ok(result) => result,
+                        Err(_) => {
+                            if send_timeout_close {
+                                socket_close(&inner);
+                            }
+                            return TcpTrapReply::Error(atom_timeout());
                         }
-                        return TcpTrapReply::Error(atom_timeout());
                     }
-                },
-                None => socket_send(&inner, data).await,
+                }
+                None => sending.await,
             };
             match result {
                 Ok(()) => TcpTrapReply::Atom(atom_ok()),

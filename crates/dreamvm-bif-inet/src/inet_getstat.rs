@@ -1,0 +1,252 @@
+//! Selected classic inet statistics over the existing resource owners.
+use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
+use dreamvm_error::{
+    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
+    YieldingMapSnapshotId, YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
+    YieldingRootSeed,
+};
+use dreamvm_term::RegionSetTermBuildRejection;
+use erly_symbols::Atom;
+
+const KEYS: [&str; 10] = [
+    "recv_oct",
+    "recv_cnt",
+    "recv_max",
+    "recv_avg",
+    "recv_dvi",
+    "send_oct",
+    "send_cnt",
+    "send_max",
+    "send_avg",
+    "send_pend",
+];
+
+fn start<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    default: bool,
+) -> NativeOutcome<'call> {
+    let supported = args.with_term_ref(0, |value| {
+        value.retain_resource().map(|reference| {
+            reference.is_some_and(|reference| {
+                crate::tcp::lookup_socket(&reference).is_some()
+                    || crate::tcp::lookup_listener(&reference).is_some()
+                    || crate::udp::lookup_udp(&reference).is_some()
+                    || crate::tcp::is_closed_handle_pub(&reference)
+            })
+        })
+    });
+    match supported {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => return NativeOutcome::NotHandled,
+        _ => {
+            return call
+                .raise(dreamvm_bif_traits::ExceptionSpec::RustPanic)
+                .expect("statistics projection leaves the terminal available");
+        }
+    }
+    if !default {
+        match args.with_term_ref(1, |value| value.class()) {
+            Ok(Ok(
+                dreamvm_term::LexicalTermClass::Nil | dreamvm_term::LexicalTermClass::ListCell,
+            )) => {}
+            Ok(Ok(_)) => return NativeOutcome::NotHandled,
+            _ => {
+                return call
+                    .raise(dreamvm_bif_traits::ExceptionSpec::RustPanic)
+                    .expect("statistics shape projection leaves the terminal available");
+            }
+        }
+    }
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(Seed { default }))
+}
+
+/// Read the canonical classic driver statistics in OTP default order.
+#[dreamvm_bif_macro::bif(module = "inet", name = "getstat", arity = 1, cost = 2)]
+pub fn getstat_1<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    start(call, args, true)
+}
+/// Validate all requested names before reading one socket statistics cohort.
+#[dreamvm_bif_macro::bif(module = "inet", name = "getstat", arity = 2, cost = 2)]
+pub fn getstat_2<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    start(call, args, false)
+}
+
+struct Seed {
+    default: bool,
+}
+impl YieldingBifSeed for Seed {
+    fn root_seed_count(&self) -> usize {
+        3
+    }
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        match index {
+            0 => Some(YieldingRootSeed::Argument(0)),
+            1 => Some(if self.default {
+                YieldingRootSeed::Nil
+            } else {
+                YieldingRootSeed::Argument(1)
+            }),
+            2 => Some(YieldingRootSeed::Nil),
+            _ => None,
+        }
+    }
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        maps: &[YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [socket, cursor, output] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !maps.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        let mut keys = Vec::new();
+        if self.default {
+            keys.try_reserve_exact(KEYS.len())
+                .map_err(|_| YieldingResumeFailure::Build)?;
+            keys.extend(0..KEYS.len());
+        }
+        Ok(Box::new(Query {
+            socket: *socket,
+            cursor: *cursor,
+            output: *output,
+            pending: None,
+            keys,
+            values: None,
+            next: None,
+            validated: self.default,
+        }))
+    }
+}
+struct Query {
+    socket: YieldingRootId,
+    cursor: YieldingRootId,
+    output: YieldingRootId,
+    pending: Option<YieldingRootId>,
+    keys: Vec<usize>,
+    values: Option<[u64; 10]>,
+    next: Option<usize>,
+    validated: bool,
+}
+impl Query {
+    fn error(
+        &self,
+        context: &mut YieldingResumeContext<'_>,
+        reason: &'static str,
+        work: u32,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        context.return_term(&[], |builder, _| {
+            let error = builder.atom(Atom::known("error"))?;
+            let reason = builder.atom(Atom::known(reason))?;
+            let result = builder.tuple(&[error, reason])?;
+            builder.select_result(result)
+        })?;
+        Ok(YieldingBifStep::Complete { reductions: work })
+    }
+}
+impl YieldingBifContinuation for Query {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let mut work = 0u32;
+        while work < 256 {
+            if !self.validated {
+                if let Some(head) = self.pending {
+                    let atom = context.atom_identity(head)?;
+                    let Some(index) = atom
+                        .as_ref()
+                        .and_then(|atom| KEYS.iter().position(|key| *key == atom.as_str()))
+                    else {
+                        return self.error(context, "einval", work);
+                    };
+                    self.keys
+                        .try_reserve(1)
+                        .map_err(|_| YieldingResumeFailure::Build)?;
+                    self.keys.push(index);
+                    context.release_root(head)?;
+                    self.pending = None;
+                    work += 1;
+                    continue;
+                }
+                match context.pop_list_root(self.cursor)? {
+                    YieldingListCell::Cons { head } => self.pending = Some(head),
+                    YieldingListCell::Nil => self.validated = true,
+                    YieldingListCell::Improper => {
+                        // OTP enc_stats/1 has no improper-tail clause.
+                        context.raise_error(&[], |builder, _| {
+                            let reason = builder.atom(Atom::known("function_clause"))?;
+                            builder.select_result(reason)
+                        })?;
+                        return Ok(YieldingBifStep::Complete { reductions: work });
+                    }
+                }
+                work += 1;
+                continue;
+            }
+            if self.values.is_none() {
+                let resource = context
+                    .resource_ref(self.socket)?
+                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                let values = if let Some(socket) = crate::tcp::lookup_socket(&resource) {
+                    socket
+                        .with_value(|socket| {
+                            let inner = socket.clone_inner();
+                            inner.stats.snapshot()
+                        })
+                        .map_err(|_| YieldingResumeFailure::BackendInvariant)?
+                } else if crate::tcp::lookup_listener(&resource).is_some() {
+                    [0; 10]
+                } else if let Some(socket) = crate::udp::lookup_udp(&resource) {
+                    // packet_inet_output never enqueues into the driver output queue.
+                    socket
+                        .with_value(|socket| socket.clone_inner().stats.snapshot())
+                        .map_err(|_| YieldingResumeFailure::BackendInvariant)?
+                } else {
+                    return self.error(context, "einval", work);
+                };
+                self.values = Some(values);
+                self.next = Some(self.keys.len());
+            }
+            let next = self.next.ok_or(YieldingResumeFailure::BackendInvariant)?;
+            if next == 0 {
+                context.return_term(&[self.output], |builder, roots| {
+                    let ok = builder.atom(Atom::known("ok"))?;
+                    let list = builder.existing(
+                        roots
+                            .get(0)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let result = builder.tuple(&[ok, list])?;
+                    builder.select_result(result)
+                })?;
+                return Ok(YieldingBifStep::Complete { reductions: work });
+            }
+            let index = self.keys[next - 1];
+            let value = self.values.ok_or(YieldingResumeFailure::BackendInvariant)?[index];
+            context.replace_root(self.output, &[self.output], |builder, roots| {
+                let tail = builder.existing(
+                    roots
+                        .get(0)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let name = builder.atom(Atom::known(KEYS[index]))?;
+                let value = builder.unsigned_integer(value)?;
+                let pair = builder.tuple(&[name, value])?;
+                let list = builder.cons(pair, tail)?;
+                builder.select_result(list)
+            })?;
+            self.next = Some(next - 1);
+            work += 1;
+        }
+        Ok(YieldingBifStep::Yielded { reductions: work })
+    }
+}

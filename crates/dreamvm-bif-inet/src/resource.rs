@@ -1194,16 +1194,22 @@ pub(crate) struct SocketInner {
     pub(crate) rearm: Arc<tokio::sync::Notify>,
 }
 
-/// Per-socket byte / packet counters backing `inet:getstat/1,2`.
-///
-/// All fields are monotonic since the socket was opened. `*_oct` is the total
-/// byte count, `*_cnt` the call count, `*_max` the largest single transfer.
-/// Updated under `Relaxed` ordering: the counters are advisory statistics, not
-/// a synchronisation point, so the cheapest atomic ordering is correct (a read
-/// racing a concurrent transfer may observe either the pre- or post-increment
-/// value, exactly as OTP's lock-free `getstat` snapshot does).
+// OTP inet_drv retains incremental floating histories. This scalar lock
+// contains no term owners or callbacks and serializes counter publication.
+#[derive(Debug, Default)]
+struct SocketStatsHistory {
+    recv_avg: f64,
+    recv_dvi: f64,
+    send_avg: f64,
+}
+
+/// Per-socket driver counters and the exact accepted ordinary send remainder.
+/// The scalar history lock serializes each producer and query cohort; relaxed
+/// atomics remain the compatibility projections used by existing observers.
 #[derive(Debug)]
 pub(crate) struct SocketStats {
+    history: std::sync::Mutex<SocketStatsHistory>,
+    pending_send: std::sync::atomic::AtomicU64,
     io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     pub(crate) recv_oct: std::sync::atomic::AtomicU64,
     pub(crate) recv_cnt: std::sync::atomic::AtomicU64,
@@ -1216,6 +1222,8 @@ pub(crate) struct SocketStats {
 impl SocketStats {
     pub(crate) fn new(io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>) -> Self {
         Self {
+            history: std::sync::Mutex::new(SocketStatsHistory::default()),
+            pending_send: std::sync::atomic::AtomicU64::new(0),
             io_accounting,
             recv_oct: std::sync::atomic::AtomicU64::new(0),
             recv_cnt: std::sync::atomic::AtomicU64::new(0),
@@ -1227,13 +1235,9 @@ impl SocketStats {
     }
 
     /// Record one completed receive of `n` bytes: bump `recv_oct` by `n`,
-    /// `recv_cnt` by one, and raise `recv_max` to `n` if larger. A zero-byte
-    /// transfer (EOF) is not counted, matching OTP's `recv_cnt` (incremented
-    /// only on a non-empty delivery).
+    /// `recv_cnt` by one, and raise `recv_max` to `n` if larger. An accepted
+    /// zero-length datagram counts. TCP EOF paths do not call this producer.
     pub(crate) fn record_recv(&self, n: usize) {
-        if n == 0 {
-            return;
-        }
         // Node-wide `statistics(io)` input aggregate. In C BEAM a `gen_tcp` /
         // `gen_udp` socket is an `inet_drv` port, so the driver bumps the global
         // `bytes_in` at the same read-accounting point it bumps this per-socket
@@ -1243,25 +1247,66 @@ impl SocketStats {
         // reachable off the scheduler slot (async trap futures poll off-slot).
         self.io_accounting.record_input(n);
         use std::sync::atomic::Ordering::Relaxed;
-        let n = n as u64;
-        self.recv_oct.fetch_add(n, Relaxed);
-        self.recv_cnt.fetch_add(1, Relaxed);
-        self.recv_max.fetch_max(n, Relaxed);
+        let mut history = self
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bytes = n as u64;
+        let count = (self.recv_cnt.load(Relaxed) as usize)
+            .wrapping_add(1)
+            .max(1) as u64;
+        self.recv_oct.fetch_add(bytes, Relaxed);
+        self.recv_cnt.store(count, Relaxed);
+        self.recv_max.fetch_max(bytes, Relaxed);
+        let avg = history.recv_avg + (bytes as f64 - history.recv_avg) / count as f64;
+        let dvi = history.recv_dvi + ((bytes as f64 - avg) - history.recv_dvi) / count as f64;
+        history.recv_avg = avg;
+        history.recv_dvi = dvi;
     }
 
-    /// Record one completed send of `n` bytes. Symmetric to [`Self::record_recv`].
+    /// Record one accepted output of `n` bytes, including zero-length output.
     pub(crate) fn record_send(&self, n: usize) {
-        if n == 0 {
-            return;
-        }
-        // Node-wide `statistics(io)` output aggregate -- sibling to `send_oct`,
-        // bumped at the same point C BEAM's `inet_drv` bumps global `bytes_out`.
-        self.io_accounting.record_output(n);
+        let mut history = self
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.record_send_locked(&mut history, n);
+    }
+
+    fn record_send_locked(&self, history: &mut SocketStatsHistory, n: usize) {
         use std::sync::atomic::Ordering::Relaxed;
-        let n = n as u64;
-        self.send_oct.fetch_add(n, Relaxed);
-        self.send_cnt.fetch_add(1, Relaxed);
-        self.send_max.fetch_max(n, Relaxed);
+        self.io_accounting.record_output(n);
+        let bytes = n as u64;
+        let count = (self.send_cnt.load(Relaxed) as usize)
+            .wrapping_add(1)
+            .max(1) as u64;
+        self.send_oct.fetch_add(bytes, Relaxed);
+        self.send_cnt.store(count, Relaxed);
+        self.send_max.fetch_max(bytes, Relaxed);
+        let avg = history.send_avg + (bytes as f64 - history.send_avg) / count as f64;
+        history.send_avg = avg;
+    }
+
+    /// Snapshot one scalar driver cohort using inet_drv reply widths.
+    pub(crate) fn snapshot(&self) -> [u64; 10] {
+        use std::sync::atomic::Ordering::Relaxed;
+        let history = self
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let word = |value: u64| u64::from(value as u32);
+        [
+            self.recv_oct.load(Relaxed),
+            word(self.recv_cnt.load(Relaxed)),
+            word(self.recv_max.load(Relaxed)),
+            word(history.recv_avg as u64),
+            word(history.recv_dvi.abs() as u64),
+            self.send_oct.load(Relaxed),
+            word(self.send_cnt.load(Relaxed)),
+            word(self.send_max.load(Relaxed)),
+            word(history.send_avg as u64),
+            word(self.pending_send.load(Relaxed)),
+        ]
     }
 }
 
@@ -2793,25 +2838,123 @@ pub fn socket_local_addr(inner: &SocketInner) -> Option<Endpoint> {
 /// read half) is not blocked.
 ///
 /// OTP: `gen_tcp:send/2`.
-pub async fn socket_send(inner: &SocketInner, data: Vec<u8>) -> Result<(), std::io::Error> {
-    use tokio::io::AsyncWriteExt;
-    let mut wh = inner.write_half.lock().await;
-    inner.preflight_io(IoDirection::Write)?;
-    match &mut *wh {
-        Some(s) => {
-            let n = data.len();
-            if let Err(error) = s.write_all(&data).await {
-                return Err(inner
-                    .finish_io_error(IoDirection::Write, error, IoErrorDelivery::PassiveCurrent)
-                    .0);
+// Exact ordinary writer admission. This owns only scalar accounting and
+// shares the already canonical SocketStats; it adds no output queue.
+struct PendingSocketSend {
+    stats: Arc<SocketStats>,
+    remaining: u64,
+}
+impl PendingSocketSend {
+    fn admit(stats: Arc<SocketStats>, bytes: usize) -> Result<Self, std::io::Error> {
+        let bytes =
+            u64::try_from(bytes).map_err(|_| std::io::Error::other("send backlog overflow"))?;
+        let mut history = stats
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        stats
+            .pending_send
+            .fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |pending| pending.checked_add(bytes),
+            )
+            .map_err(|_| std::io::Error::other("send backlog overflow"))?;
+        // inet_output_count precedes the queue/write attempt, including framed
+        // header bytes and accepted zero-length output.
+        stats.record_send_locked(&mut history, bytes as usize);
+        drop(history);
+        Ok(Self {
+            stats,
+            remaining: bytes,
+        })
+    }
+    fn written(&mut self, bytes: usize) {
+        let bytes = bytes as u64;
+        assert!(
+            bytes <= self.remaining,
+            "one write drains only its admitted buffer"
+        );
+        let _history = self
+            .stats
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.remaining -= bytes;
+        self.stats
+            .pending_send
+            .fetch_sub(bytes, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+impl Drop for PendingSocketSend {
+    fn drop(&mut self) {
+        let _history = self
+            .stats
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.stats
+            .pending_send
+            .fetch_sub(self.remaining, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Construct the same FIFO write operation with its scalar backlog admitted
+/// before its future is published. Cancellation retires only its remaining
+/// bytes, while each successful host write drains them once.
+pub fn socket_send(
+    inner: &SocketInner,
+    data: Vec<u8>,
+) -> impl std::future::Future<Output = Result<(), std::io::Error>> + Send + 'static + use<> {
+    let inner = inner.clone();
+    let admitted = inner
+        .preflight_io(IoDirection::Write)
+        .and_then(|()| PendingSocketSend::admit(Arc::clone(&inner.stats), data.len()));
+    async move {
+        use tokio::io::AsyncWriteExt;
+        let mut pending = admitted?;
+        let mut wh = inner.write_half.lock().await;
+        inner.preflight_io(IoDirection::Write)?;
+        match &mut *wh {
+            Some(s) => {
+                let n = data.len();
+                let mut written = 0;
+                while written < n {
+                    match s.write(&data[written..]).await {
+                        Ok(0) => {
+                            return Err(inner
+                                .finish_io_error(
+                                    IoDirection::Write,
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::WriteZero,
+                                        "socket write returned zero",
+                                    ),
+                                    IoErrorDelivery::PassiveCurrent,
+                                )
+                                .0);
+                        }
+                        Ok(bytes) => {
+                            written += bytes;
+                            pending.written(bytes);
+                        }
+                        Err(error) => {
+                            return Err(inner
+                                .finish_io_error(
+                                    IoDirection::Write,
+                                    error,
+                                    IoErrorDelivery::PassiveCurrent,
+                                )
+                                .0);
+                        }
+                    }
+                }
+                Ok(())
             }
-            inner.stats.record_send(n);
-            Ok(())
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "socket is closed",
+            )),
         }
-        None => Err(std::io::Error::new(
-            std::io::ErrorKind::NotConnected,
-            "socket is closed",
-        )),
     }
 }
 
@@ -5215,6 +5358,37 @@ mod tests {
             .await
             .expect("reader must fire the delivery waker within 500 ms of a buffered read")
             .expect("waiter task must not panic");
+    }
+
+    #[test]
+    fn socket_statistics_history_and_pending_guard_preserve_driver_quantities() {
+        let stats = Arc::new(SocketStats::new(Arc::new(
+            dreamvm_resources::io_accounting::IoAccounting::new(),
+        )));
+        stats.record_recv(10);
+        stats.record_recv(30);
+        stats.record_recv(20);
+        stats.record_send(10);
+        stats.record_send(30);
+        assert_eq!(stats.snapshot(), [60, 3, 30, 20, 3, 40, 2, 30, 20, 0]);
+        stats.record_recv(0);
+        stats.record_send(0);
+        assert_eq!(stats.snapshot()[1], 4);
+        assert_eq!(stats.snapshot()[6], 3);
+        let mut first = PendingSocketSend::admit(Arc::clone(&stats), 100).expect("first buffer");
+        let second = PendingSocketSend::admit(Arc::clone(&stats), 200).expect("queued buffer");
+        assert_eq!(stats.snapshot()[9], 300);
+        first.written(40);
+        drop(first);
+        assert_eq!(
+            stats.pending_send.load(std::sync::atomic::Ordering::SeqCst),
+            200
+        );
+        drop(second);
+        assert_eq!(
+            stats.pending_send.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
