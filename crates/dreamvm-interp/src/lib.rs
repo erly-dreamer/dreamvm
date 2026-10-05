@@ -4200,8 +4200,28 @@ impl ResidentEtsSetOptionsSource {
 
 fn retire_resident_ets_source_stage(stage: ResidentEtsStage) -> std::thread::Result<()> {
     let results = match stage {
-        ResidentEtsStage::SetOptions { source, .. } => source.retire(),
-        ResidentEtsStage::SetOptionsBuild { receipt, .. } => receipt.retire(),
+        ResidentEtsStage::SetOptions { source, .. } => {
+            let [gift, table] = source.retire();
+            [gift, table, Ok(())]
+        }
+        ResidentEtsStage::SetOptionsBuild { receipt, .. } => {
+            let [gift, table] = receipt.retire();
+            [gift, table, Ok(())]
+        }
+        ResidentEtsStage::CandidateImport {
+            continuation: Some(ResidentEtsCandidateContinuation::RawKeys { cursor, .. }),
+            owned,
+            plan,
+        } => [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(cursor))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(owned))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(plan))),
+        ],
+        ResidentEtsStage::ResultImport { owned, plan } => [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(owned))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(plan))),
+            Ok(()),
+        ],
         other => return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(other))),
     };
     let mut incident = None;
@@ -20266,6 +20286,65 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let Some(holder) = self.resident_ets.as_mut() else {
             return;
         };
+        if matches!(
+            holder.operation,
+            ResidentEtsOperation::RawFirst
+                | ResidentEtsOperation::RawLast
+                | ResidentEtsOperation::RawNext
+                | ResidentEtsOperation::RawPrevious
+        ) && matches!(
+            &holder.stage,
+            ResidentEtsStage::RawStart { .. }
+                | ResidentEtsStage::RawKeys { .. }
+                | ResidentEtsStage::CandidateImport { .. }
+                | ResidentEtsStage::ResultImport { .. }
+        ) {
+            let stage = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+            let retirement = self.pending_ets_clear_retirement.get_or_insert_with(|| {
+                ResidentEtsClearRetirementOwner::fill(
+                    &mut holder.retirement_token,
+                    ResidentEtsClearRetirementState {
+                        pagination: None,
+                        receipt: None,
+                        displaced: None,
+                        point: None,
+                        counter_source: None,
+                        select_step: None,
+                        select_publication: None,
+                    },
+                )
+            });
+            let source = retirement.counter_source.get_or_insert_with(|| {
+                ResidentEtsCounterSourceRetirement {
+                    match_compile: None,
+                    match_program: None,
+                    match_candidate: None,
+                    match_retirement: None,
+                    element_plan: None,
+                    stage: None,
+                    input: None,
+                    recipe: None,
+                    plan: None,
+                    prepared_plan: None,
+                    decoded_values: None,
+                    original_integers: None,
+                }
+            });
+            if source.stage.is_some() {
+                // A first-key cursor may already await postlease retirement.
+                // Its one-key import can be cancelled before that receipt drains.
+                let ResidentEtsStage::ResultImport { mut owned, plan } = stage else {
+                    unreachable!("only a first-key import can follow a retired raw cursor")
+                };
+                assert!(source.match_retirement.is_none() && source.prepared_plan.is_none());
+                source.match_retirement = owned.as_mut().and_then(Vec::pop);
+                assert!(owned.as_ref().is_none_or(Vec::is_empty));
+                source.prepared_plan = plan;
+            } else {
+                source.stage = Some(stage);
+            }
+            return;
+        }
         if let Some(pagination) = holder.pagination.take() {
             let source = ResidentEtsCounterSourceRetirement {
                 match_compile: holder.match_compile.take(),
@@ -20765,7 +20844,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Ok(false);
         }
         let budget = usize::try_from(self.fcalls).unwrap_or(usize::MAX).min(64);
-        self.fcalls = self.fcalls.saturating_sub(budget as i64);
+        self.fcalls = self.fcalls.saturating_sub(budget as i32);
         holder
             .registry
             .advance_clear(receipt, budget)
@@ -23088,7 +23167,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             ResidentEtsOperation::FoldRight | ResidentEtsOperation::SelectReverse
                         )
                     },
-                    |page| page.reverse != !page.chunked,
+                    |page| page.reverse == page.chunked,
                 );
                 if let Some(ordered) = table.ordered() {
                     let snapshot = ordered.snapshot();
@@ -24121,7 +24200,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .pagination
             .as_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
-        let wanted = if page.reverse != !page.chunked {
+        let wanted = if page.reverse == page.chunked {
             core::cmp::Ordering::Less
         } else {
             core::cmp::Ordering::Greater
@@ -26702,6 +26781,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     fn finish_ets_result_validated(&mut self, result: ProcessWord) {
+        if self.resident_ets.as_ref().is_some_and(|holder| {
+            matches!(
+                holder.operation,
+                ResidentEtsOperation::RawFirst
+                    | ResidentEtsOperation::RawLast
+                    | ResidentEtsOperation::RawNext
+                    | ResidentEtsOperation::RawPrevious
+            )
+        }) {
+            self.withdraw_ets_clear_receipt();
+        }
         let destination = self
             .resident_ets
             .as_ref()
