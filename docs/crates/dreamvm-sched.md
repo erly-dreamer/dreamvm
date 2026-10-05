@@ -4287,3 +4287,20 @@ interpreter slot and yields after committing its result; the scheduler retires
 that slot after the running lease, before another instruction can replace it.
 Selected call-time and
 meta option producers remain separate unfinished boundaries.
+
+## Cleanup inside an invoking slot
+
+Immutable source retirement has a distinct interpreter stop from reduction
+yield. The kernel consumes the running lease by restoring its original FIFO
+membership before source destructors execute. Only immutable PID and exact
+resident-address qualification, remaining reductions, schedule-edge state and
+scalar elapsed time cross this boundary. No execution word, Task borrow or
+heap loan survives it.
+
+A successful cleanup reacquires that exact queued owner without selecting a
+sibling. The slot budget, context-switch count and schedule-in edge are not
+reset. Current signals are checked again before another instruction, while
+retained continuation state prevents producer replay. A terminal, changed
+address or parked membership stops reacquisition. Final schedule-out and
+reduction accounting run once at the actual slot end. Destructor incidents
+use the existing selected containment and close path.

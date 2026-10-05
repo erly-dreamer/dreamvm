@@ -4021,8 +4021,13 @@ impl Scheduler {
         // PID across inner stale-lane retries; the process owns the exact
         // future and the pending index owns its publication.
         let mut selected_trap_retry_exclusions = Vec::new();
+        // No resident word, Task borrow or resource owner crosses retirement.
+        // This records only the original slot's exact identity and accounting.
+        let mut same_slot: Option<(dreamvm_term::Pid,
+            crate::resident_store::ResidentAddress, i32, bool, std::time::Duration)> = None;
 
         loop {
+            if same_slot.is_none() {
             if !self.drain_selected_profile_events() {
                 return RunResult::ProfileDeliveryWait;
             }
@@ -4309,6 +4314,8 @@ impl Scheduler {
                 }
             }
 
+            }
+
             // `erlang:halt` withholds process slots from here on. OTP's
             // `erts_halt` flags every run queue ERTS_RUNQ_FLG_HALTING and from
             // that point "no processes will be scheduled, only ports"
@@ -4364,7 +4371,10 @@ impl Scheduler {
             let selected_schedule_out_retained = std::cell::Cell::new(false);
             let selected_gc_start_trace = std::cell::Cell::new(false);
             let query_environment = slot.env;
-            let driven = kernel.drive_next_beam(&query_environment.dist_buf_busy_limit, |scope| {
+            let resuming_slot = same_slot.take();
+            let restore_origin = std::cell::Cell::new(false);
+            let next_same_slot = std::cell::RefCell::new(None);
+            let run_slice = |scope: crate::process_kernel::ActiveBeamKernelScope<'_>| {
 
                 let (task, mut heap_scope, mut active_kernel) = scope.into_parts();
 
@@ -4379,16 +4389,22 @@ impl Scheduler {
                 let _call_time_slot = dreamvm_bif_erlang::trace::SelectedCallTimeSlot::enter(
                     std::sync::Arc::clone(&slot.env.vm_registries), erl_pid.clone(),
                 );
-                slot.apply_autoload_completion(&active_kernel, task, &erl_pid);
+                if resuming_slot.is_none() {
+                    slot.apply_autoload_completion(&active_kernel, task, &erl_pid);
+                }
                 let mut post_effect = PostBeamSlotEffect::None;
                 let mut on_load_returned = false;
-                let mut schedule_trace_armed = false;
+                let mut schedule_trace_armed = resuming_slot.as_ref().is_some_and(|state| state.3);
                 let mut gc_retry_seat: Option<GcRetrySeat> = None;
                 // `finish_slot!` is also used by selected service boundaries
                 // that return before the ordinary schedule-out epilogue. Arm
                 // accounting only after the true slot budget is installed, and
                 // consume it through one shared fold so every exit charges once.
                 let mut reduction_accounting = SlotReductionAccounting::default();
+                if let Some(state) = &resuming_slot {
+                    task.interp.fcalls = state.2;
+                    reduction_accounting.open();
+                }
                 macro_rules! fold_slot_reductions {
                     () => {{
                         if let Some(spent) =
@@ -4791,6 +4807,7 @@ impl Scheduler {
             // exact resident borrow above, next to the Running transition and
             // signal-cap check.
 
+            if resuming_slot.is_none() {
             // Reset reduction budget for this slot.
             task.interp.fcalls = LatencyPolicy::SLOT_BUDGET;
             reduction_accounting.open();
@@ -4922,6 +4939,7 @@ impl Scheduler {
                 *slot.sched_profile_active = true;
             }
 
+            }
             // Install the running process's young cons Region as this scheduler
             // thread's current arena. Every Term::cons built during the slot then
             // belongs to that process. The unbound guard is an explicitly unsafe
@@ -7530,6 +7548,32 @@ impl Scheduler {
                 }
                 result => result,
             };
+            if let Err(InterpError::ResidentSourceRetirementRequired { resume_ip }) = &result {
+                assert!(!active_kernel.has_selected_terminal(),
+                    "a cleanup stop cannot bypass a selected terminal");
+                assert!(!resuming_gc, "GC retains its own result transaction");
+                assert!(matches!(&post_effect, PostBeamSlotEffect::None),
+                    "cleanup continuation carries no terminal source owner");
+                task.interp.ip = *resume_ip;
+                slot.restore_default_message_wakes(wakeups);
+                slot.restore_default_signal_wakes(signal_wakeups);
+                *slot.deleted_modules_scratch = deleted_modules;
+                let retirement = task.interp.take_resident_code_mutation_retirement()
+                    .expect("the cleanup stop retains its exact immutable cohort");
+                assert!(selected_nif_init_retirement.borrow().is_none());
+                selected_nif_init_retirement.replace(Some((erl_pid.clone(), retirement)));
+                if let Some(seat) = gc_retry_seat.take() {
+                    slot.pending_profile_events.restore_gc_retry_seat(seat);
+                }
+                let prior_elapsed = resuming_slot.as_ref().map_or(std::time::Duration::ZERO, |state| state.4);
+                next_same_slot.replace(Some((erl_pid.clone(), active_kernel.schedule_resident_address(),
+                    task.interp.fcalls, schedule_trace_armed,
+                    prior_elapsed + slot_elapsed.unwrap_or_default())));
+                restore_origin.set(true);
+                return (RunResult::Yielded(erl_pid), post_effect);
+            }
+            let slot_elapsed = slot_elapsed.map(|elapsed| elapsed
+                + resuming_slot.as_ref().map_or(std::time::Duration::ZERO, |state| state.4));
             #[cfg(feature = "test-observability")]
             {
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
@@ -9314,10 +9358,34 @@ impl Scheduler {
                             .is_some_and(|state| matches!(state,
                                 PendingPostDispatchGcState::BeforeCollection { trace: Some(_), .. })));
                 (slot_result, post_effect)
-            });
+            };
+            let driven = match &resuming_slot {
+                Some(state) => kernel.drive_same_beam_slot(&state.0, state.1, &restore_origin,
+                    &query_environment.dist_buf_busy_limit, run_slice),
+                None => kernel.drive_next_beam_slot(&restore_origin,
+                    &query_environment.dist_buf_busy_limit, run_slice),
+            };
+            if let Some(continuation) = next_same_slot.borrow_mut().take() {
+                assert!(matches!(&driven, Ok(Some(_))),
+                    "the exact selected lease restores before source retirement");
+                let (_, retirement) = selected_nif_init_retirement.borrow_mut().take()
+                    .expect("a restored cleanup stop retains one source receipt");
+                // drive_selected_beam consumed restore_origin. No Store lease,
+                // resident loan, heap projection or code guard remains here.
+                if let Err(incident) = retirement.retire() {
+                    self.terminate_process_immediately_with_incident(
+                        &continuation.0, ExitReason::SystemLimit, incident);
+                    return RunResult::Waiting(continuation.0);
+                }
+                same_slot = Some(continuation);
+                continue;
+            }
             let driven = match driven {
                 Ok(Some(result)) => result,
                 Ok(None) => {
+                    if let Some(state) = resuming_slot {
+                        return RunResult::Yielded(state.0);
+                    }
                     if let Some(result) = self.finish_empty_run_queue(true) {
                         return result;
                     }

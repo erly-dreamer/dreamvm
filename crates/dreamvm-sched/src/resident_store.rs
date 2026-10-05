@@ -7329,7 +7329,7 @@ impl ActiveBeamResidentScope<'_> {
         self.address.directory
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "beam"))]
     pub(crate) fn address(&self) -> ResidentAddress {
         self.address
     }

@@ -13744,6 +13744,13 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
 
 #[cfg(feature = "beam")]
 impl<'scope> ActiveBeamKernelResidentScope<'scope> {
+    pub(crate) fn schedule_resident_address(&self) -> crate::resident_store::ResidentAddress {
+        match &self.context.residents {
+            ResidentAccess::Current(resident) => resident.address(),
+            ResidentAccess::Unleased(_) => unreachable!("a slot continuation owns its exact lease"),
+        }
+    }
+
     pub(crate) fn schedule_directory_generation(&self) -> dreamvm_process::DirectoryGeneration {
         match &self.context.residents {
             ResidentAccess::Current(resident) => resident.directory_generation(),
@@ -48659,6 +48666,47 @@ impl ProcessKernel {
         dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
+        self.drive_selected_beam(None, &Cell::new(false), dist_buf_busy_limit, run)
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn drive_next_beam_slot<R>(
+        &mut self,
+        restore_origin: &Cell<bool>,
+        dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
+        run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
+    ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
+        self.drive_selected_beam(None, restore_origin, dist_buf_busy_limit, run)
+    }
+
+    /// Continue a cleanup-only interruption of this exact selected owner.
+    /// The caller retains scalar slot accounting only; the prior RunLease has
+    /// been restored before arbitrary source retirement runs.
+    #[cfg(feature = "beam")]
+    pub(crate) fn drive_same_beam_slot<R>(
+        &mut self,
+        pid: &DreamPid,
+        address: crate::resident_store::ResidentAddress,
+        restore_origin: &Cell<bool>,
+        dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
+        run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
+    ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
+        self.drive_selected_beam(
+            Some((pid, address)),
+            restore_origin,
+            dist_buf_busy_limit,
+            run,
+        )
+    }
+
+    #[cfg(feature = "beam")]
+    fn drive_selected_beam<R>(
+        &mut self,
+        exact: Option<(&DreamPid, crate::resident_store::ResidentAddress)>,
+        restore_origin: &Cell<bool>,
+        dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
+        run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
+    ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
         let Self {
             state,
             residents,
@@ -48717,9 +48765,30 @@ impl ProcessKernel {
             selected_ingress_gate: _,
         } = self;
         residents.claim_current_thread()?;
-        let Some(mut lease) = residents.dequeue()? else {
+        let selected = match exact {
+            Some((pid, address)) => {
+                if residents.observe(pid)? != Some(address)
+                    || residents.resident_has_pending_owner_exit(pid)?
+                {
+                    return Ok(None);
+                }
+                residents.lease_pid(pid)?
+            }
+            None => residents.dequeue()?,
+        };
+        let Some(mut lease) = selected else {
             return Ok(None);
         };
+        if exact.is_some()
+            && (!lease.origin_is_queued()
+                || !matches!(
+                    lease.process().status,
+                    ProcessStatus::Running | ProcessStatus::Runnable
+                ))
+        {
+            lease.restore_origin()?;
+            return Ok(None);
+        }
         let mut terminal = None;
         let driven = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             lease.with_active_beam(|scope| {
@@ -48789,6 +48858,18 @@ impl ProcessKernel {
             }
         };
 
+        if restore_origin.get() {
+            assert!(
+                terminal.is_none(),
+                "cleanup cannot bypass a selected terminal"
+            );
+            lease.restore_origin()?;
+            return Ok(Some(DrivenBeam {
+                value,
+                prepared_terminal: None,
+                owner_exit_retry_delay_ms: None,
+            }));
+        }
         let terminal = match terminal {
             Some(PreparedBeamTerminal::Halt(halt)) => {
                 lease.finish_parked();

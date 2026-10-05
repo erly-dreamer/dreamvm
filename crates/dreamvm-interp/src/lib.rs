@@ -2269,6 +2269,17 @@ pub enum InterpError {
         resume_ip: usize,
     },
 
+    /// Immutable sources need guard-free retirement before another instruction.
+    /// This preserves the current reduction budget and does not surrender the
+    /// invoking scheduler slot. The scheduler must end its resident lease,
+    /// retire the detached cohort, and qualify the same owner before resuming.
+    #[doc(hidden)]
+    #[error("resident sources require retirement (resume ip: {resume_ip})")]
+    ResidentSourceRetirementRequired {
+        /// The unchanged next instruction in the retained dispatch owner.
+        resume_ip: usize,
+    },
+
     /// A selected yielding BIF owns its continuation and is ready to execute
     /// in the current withdrawn scheduler slot. This handoff is not a yield;
     /// only the continuation can decide to surrender the slot.
@@ -52232,7 +52243,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn run_slot(&mut self) -> Result<ProcessWord, InterpError> {
         if self.process.resident_code_mutation_retirement.is_some() {
             self.save_dispatch_module();
-            return Err(InterpError::Yielded {
+            return Err(InterpError::ResidentSourceRetirementRequired {
                 resume_ip: self.process.ip,
             });
         }
@@ -52577,7 +52588,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.ip = ip;
                 self.process.fcalls = fcalls;
                 self.save_dispatch_module();
-                return Err(InterpError::Yielded { resume_ip: ip });
+                return Err(InterpError::ResidentSourceRetirementRequired { resume_ip: ip });
             }
             if self.selected_native_trace_completion_ready(ip) {
                 self.process.ip = ip;
