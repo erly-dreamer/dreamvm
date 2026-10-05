@@ -48660,7 +48660,7 @@ impl ProcessKernel {
     /// callback scope joins its withdrawn task with the same current process,
     /// resident peers, and ProcessState. The caller returns only an owned
     /// disposition, after which this method consumes the lease exactly once.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", test))]
     pub(crate) fn drive_next_beam<R>(
         &mut self,
         dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
@@ -48765,7 +48765,7 @@ impl ProcessKernel {
             selected_ingress_gate: _,
         } = self;
         residents.claim_current_thread()?;
-        let selected = match exact {
+        let Some(mut lease) = (match exact {
             Some((pid, address)) => {
                 if residents.observe(pid)? != Some(address)
                     || residents.resident_has_pending_owner_exit(pid)?
@@ -48775,8 +48775,7 @@ impl ProcessKernel {
                 residents.lease_pid(pid)?
             }
             None => residents.dequeue()?,
-        };
-        let Some(mut lease) = selected else {
+        }) else {
             return Ok(None);
         };
         if exact.is_some()
