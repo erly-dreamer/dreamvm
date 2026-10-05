@@ -2424,6 +2424,7 @@ impl TestStartupCompletionObservation {
 /// `selected` records a close chosen by the resident owner before the receipt
 /// bound its slot, so the binding side can honour it without a second owner.
 struct StartupRuntimeBinding {
+    drive_gate: Option<ChildDriveGate>,
     slot: Option<std::sync::Weak<ResidentRuntimeSlot>>,
 
     terminal: SelectedStartupBindingTerminal,
@@ -2451,6 +2452,7 @@ impl StartupCloseTicket {
             changed: tokio::sync::Notify::new(),
             blocked: std::sync::Condvar::new(),
             runtime_binding: std::sync::Mutex::new(StartupRuntimeBinding {
+                drive_gate: None,
                 slot: None,
 
                 terminal: SelectedStartupBindingTerminal::Armed,
@@ -2812,6 +2814,57 @@ impl ExactChildCleanup {
             ticket: Arc::new(StartupCloseTicket::new()),
             runtime: None,
         }
+    }
+
+    /// Install the already admitted gate before seating publishes the resident.
+    pub(crate) fn bind_drive_gate(&self, gate: ChildDriveGate) {
+        let mut binding = self
+            .ticket
+            .runtime_binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            binding.drive_gate.replace(gate).is_none(),
+            "one startup ticket retains one drive gate"
+        );
+    }
+
+    pub(crate) fn drive_allowed(&self) -> bool {
+        self.ticket
+            .runtime_binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drive_gate
+            .as_ref()
+            .is_none_or(ChildDriveGate::is_released)
+    }
+
+    pub(crate) fn drive_gate_matches(&self, gate: &ChildDriveGate) -> bool {
+        self.ticket
+            .runtime_binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drive_gate
+            .as_ref()
+            .is_some_and(|current| current.same_gate(gate))
+    }
+
+    pub(crate) fn release_drive_gate(&self, gate: &ChildDriveGate) -> bool {
+        let mut binding = self
+            .ticket
+            .runtime_binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !gate.is_released()
+            || binding
+                .drive_gate
+                .as_ref()
+                .is_none_or(|current| !current.same_gate(gate))
+        {
+            return false;
+        }
+        binding.drive_gate.take();
+        true
     }
 
     pub(crate) fn matches(

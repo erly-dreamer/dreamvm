@@ -83,6 +83,13 @@ writer. It pairs only with an owned trap future. The process layer does not
 duplicate the descriptor or own the socket reservation; the scheduler uses
 the existing bounded worker path and the provider retains reservation cleanup.
 
+Selected arrival publication reserves its sole cold owner backing before any
+source becomes accepted. The prepared route, notice, routed claim, and resident
+move that same backing through route restamping and FIFO drains without further
+allocation. Routes-disabled local admission reserves before accepting its batch;
+storage refusal returns that unchanged batch. The boxed conversion requires an
+exact one-element capacity, so publication cannot trigger a shrink allocation.
+
 ## Ownership model
 
 Production schedulers do not own `ProcessTable`. Each `ProcessKernel` owns one

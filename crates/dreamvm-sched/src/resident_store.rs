@@ -837,7 +837,6 @@ pub(crate) struct ResidentBody {
     execution: ResidentExecution,
     /// Exact startup terminal after PendingSpawn activation and before ready.
     pub(crate) startup_cleanup: Option<ExactChildCleanup>,
-    pub(crate) startup_drive_gate: Option<ChildDriveGate>,
     pending_self_gc: bool,
     pending_self_system_task: bool,
     pending_self_signal_drain: bool,
@@ -1028,7 +1027,6 @@ impl ResidentBody {
             drop_probe,
             execution,
             startup_cleanup,
-            startup_drive_gate,
             pending_self_gc,
             pending_self_system_task,
             pending_self_signal_drain,
@@ -1050,7 +1048,6 @@ impl ResidentBody {
         let _: &Option<ResidentDropProbe> = drop_probe;
         let _: &ResidentExecution = execution;
         let _: &Option<ExactChildCleanup> = startup_cleanup;
-        let _: &Option<ChildDriveGate> = startup_drive_gate;
         let _: &bool = pending_self_gc;
         let _: &bool = pending_self_system_task;
         let _: &bool = pending_self_signal_drain;
@@ -1110,6 +1107,12 @@ impl ResidentBody {
         if startup_cleanup.is_some() {
             debug_assert_eq!(process.status, ProcessStatus::Created);
         }
+        if let Some(gate) = startup_drive_gate {
+            startup_cleanup
+                .as_ref()
+                .expect("a pending startup gate retains its exact cleanup ticket")
+                .bind_drive_gate(gate);
+        }
         Box::new(Self {
             #[cfg(test)]
             terminal_status_drop_probe: None,
@@ -1117,7 +1120,6 @@ impl ResidentBody {
             drop_probe: None,
             execution,
             startup_cleanup,
-            startup_drive_gate,
             pending_self_gc: false,
             pending_self_system_task: false,
             pending_self_signal_drain: false,
@@ -2885,9 +2887,9 @@ impl ResidentStore {
         };
         Ok(Some(
             self.resident_body(address)
-                .startup_drive_gate
+                .startup_cleanup
                 .as_ref()
-                .is_none_or(ChildDriveGate::is_released),
+                .is_none_or(ExactChildCleanup::drive_allowed),
         ))
     }
 
@@ -5622,7 +5624,6 @@ impl<'store> RunLease<'store> {
             drop_probe,
             execution: _,
             startup_cleanup,
-            startup_drive_gate,
             pending_self_gc,
             pending_self_system_task,
             pending_self_signal_drain,
@@ -5643,7 +5644,6 @@ impl<'store> RunLease<'store> {
         #[cfg(test)]
         let _: &Option<ResidentDropProbe> = drop_probe;
         let _: &Option<ExactChildCleanup> = startup_cleanup;
-        let _: &Option<ChildDriveGate> = startup_drive_gate;
         let _: &bool = pending_self_gc;
         let _: &bool = pending_self_system_task;
         let _: &bool = pending_self_signal_drain;
@@ -5699,7 +5699,6 @@ impl<'store> RunLease<'store> {
                 drop_probe: _,
             execution,
             startup_cleanup,
-            startup_drive_gate: _,
             pending_self_gc,
             pending_self_system_task,
             pending_self_signal_drain,
@@ -6109,7 +6108,6 @@ impl<'store> RunLease<'store> {
             startup_cleanup,
             #[cfg(not(feature = "beam"))]
                 startup_cleanup: _,
-            startup_drive_gate: _,
             pending_self_gc,
             pending_self_system_task,
             pending_self_signal_drain,
@@ -6284,9 +6282,9 @@ impl<'store> RunLease<'store> {
     /// inert until claim consumption publishes it.
     pub(crate) fn startup_drive_allowed(&self) -> bool {
         self.body()
-            .startup_drive_gate
+            .startup_cleanup
             .as_ref()
-            .is_none_or(ChildDriveGate::is_released)
+            .is_none_or(ExactChildCleanup::drive_allowed)
     }
 
     /// Activate one exact native child without releasing its startup terminal.
@@ -6317,9 +6315,9 @@ impl<'store> RunLease<'store> {
                     && self.body().startup_cleanup.is_some()
                     && self
                         .body()
-                        .startup_drive_gate
+                        .startup_cleanup
                         .as_ref()
-                        .is_some_and(|current| current.same_gate(gate))
+                        .is_some_and(|cleanup| cleanup.drive_gate_matches(gate))
             }
             #[cfg(feature = "beam")]
             (
@@ -6330,9 +6328,9 @@ impl<'store> RunLease<'store> {
                     && self.body().startup_cleanup.is_some()
                     && self
                         .body()
-                        .startup_drive_gate
+                        .startup_cleanup
                         .as_ref()
-                        .is_some_and(|current| current.same_gate(gate))
+                        .is_some_and(|cleanup| cleanup.drive_gate_matches(gate))
             }
             #[cfg(not(feature = "beam"))]
             (
@@ -6343,9 +6341,9 @@ impl<'store> RunLease<'store> {
                     && self.body().startup_cleanup.is_some()
                     && self
                         .body()
-                        .startup_drive_gate
+                        .startup_cleanup
                         .as_ref()
-                        .is_some_and(|current| current.same_gate(gate))
+                        .is_some_and(|cleanup| cleanup.drive_gate_matches(gate))
             }
             _ => false,
         };
@@ -6393,9 +6391,9 @@ impl<'store> RunLease<'store> {
             || self.process().status != ProcessStatus::Created
             || self
                 .body()
-                .startup_drive_gate
+                .startup_cleanup
                 .as_ref()
-                .is_none_or(|current| !current.same_gate(expected_gate))
+                .is_none_or(|cleanup| !cleanup.drive_gate_matches(expected_gate))
         {
             return Err(ResidentSeatError::StaleDirectory);
         }
@@ -6428,9 +6426,9 @@ impl<'store> RunLease<'store> {
             || self.process().status != ProcessStatus::Created
             || self
                 .body()
-                .startup_drive_gate
+                .startup_cleanup
                 .as_ref()
-                .is_none_or(|current| !current.same_gate(expected_gate))
+                .is_none_or(|cleanup| !cleanup.drive_gate_matches(expected_gate))
         {
             return Err(ResidentSeatError::StaleDirectory);
         }
@@ -6473,9 +6471,9 @@ impl<'store> RunLease<'store> {
             || self.body().startup_cleanup.is_none()
             || self
                 .body()
-                .startup_drive_gate
+                .startup_cleanup
                 .as_ref()
-                .is_none_or(|current| !current.same_gate(gate))
+                .is_none_or(|cleanup| !cleanup.drive_gate_matches(gate))
         {
             return false;
         }
@@ -6501,9 +6499,9 @@ impl<'store> RunLease<'store> {
         }
         let gate_matches = self
             .body()
-            .startup_drive_gate
+            .startup_cleanup
             .as_ref()
-            .is_some_and(|current| current.same_gate(gate));
+            .is_some_and(|cleanup| cleanup.drive_gate_matches(gate));
         gate_matches
             && match (&self.body().execution, kind) {
                 (
@@ -6534,8 +6532,10 @@ impl<'store> RunLease<'store> {
         if !gate.is_released() || !self.pending_child_gate_matches(pid, generation, kind, gate) {
             return false;
         }
-        self.body_mut().startup_drive_gate.take();
-        true
+        self.body()
+            .startup_cleanup
+            .as_ref()
+            .is_some_and(|cleanup| cleanup.release_drive_gate(gate))
     }
 
     #[cfg(feature = "beam")]
@@ -8715,7 +8715,6 @@ fn drop_terminal_resident_body(body: Box<ResidentBody>) -> std::thread::Result<(
         drop_probe,
         execution,
         startup_cleanup,
-        startup_drive_gate,
         pending_self_gc: _,
         pending_self_system_task: _,
         pending_self_signal_drain: _,
@@ -8750,7 +8749,6 @@ fn drop_terminal_resident_body(body: Box<ResidentBody>) -> std::thread::Result<(
     catch_terminal_drop(drop_probe, &mut first);
     catch_terminal_drop(execution, &mut first);
     catch_terminal_drop(startup_cleanup, &mut first);
-    catch_terminal_drop(startup_drive_gate, &mut first);
 
     catch_terminal_drop(pending_owner_exit, &mut first);
 
@@ -9608,18 +9606,15 @@ mod tests {
         );
     }
 
-    /// The recorded per-resident store cost for the selected collector arm.
+    /// Maximum structural cost of the sole safe resident authority.
     ///
-    /// The C3 switch does not change source layout. The pre-cut terminal
-    /// preparation tree already measured 1,240 bytes in the safe arm, so its
-    /// 1,232-byte guard was stale. The unsafe arm is 1,248 bytes because its
-    /// `Process` is eight bytes larger and that delta is not absorbed by
-    /// `ResidentBody` padding. `Process` retains its independent exact
-    /// 808/816-byte guards.
+    /// The guard covers one directory slot and its boxed body, including the
+    /// process and heap headers. Lifecycle storage is admitted only when its
+    /// producer needs it; retained allocation and population density remain
+    /// separate resource obligations.
     const RECORDED_LIVE_RESIDENT_BYTES: usize = 1240;
 
-    /// D1's density reading, taken with the switch fresh rather than only at
-    /// the density slice.
+    /// Structural density of one current resident.
     ///
     /// A live resident is one arena slot plus one boxed body; a vacant slot
     /// costs only the slot, which is what makes geometric growth headroom

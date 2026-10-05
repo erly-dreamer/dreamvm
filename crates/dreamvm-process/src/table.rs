@@ -4284,11 +4284,13 @@ enum SelectedOwnerExitWake {
     Local {
         route: ResolvedPidRoute,
         action: crate::PreparedArrivalOwnerAction,
+        storage: crate::inbox::PreparedArrivalOwnerClaimStorage,
     },
     Routed {
         home: usize,
         route: ResolvedPidRoute,
         action: crate::PreparedArrivalOwnerAction,
+        storage: crate::inbox::PreparedArrivalOwnerClaimStorage,
         batch: PreparedOwnedBatch<crate::ArrivalWakeNotice>,
     },
 }
@@ -7092,13 +7094,19 @@ impl ProcessState {
             }
             Err(_) => return Err(SelectedOwnerExitRoutePrepareError::Unavailable),
         };
+        let storage = crate::inbox::PreparedArrivalOwnerClaimStorage::try_new()
+            .map_err(|_| SelectedOwnerExitRoutePrepareError::Storage)?;
         let action = crate::PreparedArrivalOwnerAction::new(route.clone());
         let wake = if let Some(outbox) = self.cross_sched.as_ref() {
             let Some(home) = outbox.prepared_signal_home(&route) else {
                 return Err(SelectedOwnerExitRoutePrepareError::Unavailable);
             };
             if home == outbox.home && !transferable {
-                SelectedOwnerExitWake::Local { route, action }
+                SelectedOwnerExitWake::Local {
+                    route,
+                    action,
+                    storage,
+                }
             } else {
                 if outbox
                     .arrival_senders
@@ -7114,11 +7122,16 @@ impl ProcessState {
                     home,
                     route,
                     action,
+                    storage,
                     batch,
                 }
             }
         } else {
-            SelectedOwnerExitWake::Local { route, action }
+            SelectedOwnerExitWake::Local {
+                route,
+                action,
+                storage,
+            }
         };
         let ingress_route = match &wake {
             SelectedOwnerExitWake::Local { route, .. }
@@ -7275,24 +7288,29 @@ fn commit_selected_resident_message(
 ) -> std::thread::Result<bool> {
     let SelectedOwnerExitPublicationRoute { producer, wake } = route;
     match wake {
-        SelectedOwnerExitWake::Local { route, action } => {
+        SelectedOwnerExitWake::Local {
+            route,
+            action,
+            storage,
+        } => {
             let Some(message_commit) = producer.begin_prepared_resident_message_commit(message)
             else {
                 return Ok(false);
             };
-            qualify_selected_local_arrival(owner, route, action, message_commit.commit())?;
+            qualify_selected_local_arrival(owner, route, action, storage, message_commit.commit())?;
             Ok(true)
         }
         SelectedOwnerExitWake::Routed {
             home,
             route,
             action,
+            storage,
             batch,
         } => commit_selected_routed_publication(
             owner,
             home,
             route,
-            action,
+            (action, storage),
             batch,
             || producer.begin_prepared_resident_message_commit(message),
             |commit| commit.commit(),
@@ -7307,9 +7325,10 @@ fn qualify_selected_local_arrival(
     owner: &mut impl ResidentOwner,
     route: ResolvedPidRoute,
     action: crate::PreparedArrivalOwnerAction,
+    storage: crate::inbox::PreparedArrivalOwnerClaimStorage,
     wake: Option<crate::ArrivalWakeClaim>,
 ) -> std::thread::Result<()> {
-    let Some(notice) = wake.and_then(|claim| claim.into_notice(route, action)) else {
+    let Some(notice) = wake.and_then(|claim| claim.into_notice(route, action, storage)) else {
         return Ok(());
     };
     let notice = match owner.state().re_resolve_pid_route(notice.route()) {
@@ -7343,6 +7362,7 @@ fn commit_selected_local_publication<O, C>(
     owner: &mut O,
     route: ResolvedPidRoute,
     action: crate::PreparedArrivalOwnerAction,
+    storage: crate::inbox::PreparedArrivalOwnerClaimStorage,
     begin: impl FnOnce() -> Option<C>,
     publish: impl FnOnce(C) -> Option<crate::ArrivalWakeClaim>,
 ) -> std::thread::Result<bool>
@@ -7352,7 +7372,7 @@ where
     let Some(commit) = begin() else {
         return Ok(false);
     };
-    qualify_selected_local_arrival(owner, route, action, publish(commit))?;
+    qualify_selected_local_arrival(owner, route, action, storage, publish(commit))?;
     Ok(true)
 }
 
@@ -7360,7 +7380,10 @@ fn commit_selected_routed_publication<O, C>(
     owner: &mut O,
     home: usize,
     route: ResolvedPidRoute,
-    action: crate::PreparedArrivalOwnerAction,
+    owner_admission: (
+        crate::PreparedArrivalOwnerAction,
+        crate::inbox::PreparedArrivalOwnerClaimStorage,
+    ),
     batch: PreparedOwnedBatch<crate::ArrivalWakeNotice>,
     begin: impl FnOnce() -> Option<C>,
     publish: impl FnOnce(C) -> Option<crate::ArrivalWakeClaim>,
@@ -7368,6 +7391,7 @@ fn commit_selected_routed_publication<O, C>(
 where
     O: ResidentOwner,
 {
+    let (action, storage) = owner_admission;
     let Some(sender) = owner
         .state()
         .cross_sched
@@ -7396,7 +7420,7 @@ where
         }
         return Ok(true);
     };
-    let Some(notice) = claim.into_notice(route, action) else {
+    let Some(notice) = claim.into_notice(route, action, storage) else {
         drop(notice_commit);
         if let Some(outbox) = owner.state().cross_sched.as_ref() {
             outbox.record_activity();
@@ -7454,7 +7478,11 @@ fn commit_selected_owner_exit_publication(
         return first.map_or(Ok(false), Err);
     };
     match wake {
-        SelectedOwnerExitWake::Local { route, action } => {
+        SelectedOwnerExitWake::Local {
+            route,
+            action,
+            storage,
+        } => {
             let signal_commit = match producer.begin_prepared_resident_signal_commit(signal) {
                 Ok(commit) => commit,
                 Err(signal) => {
@@ -7465,13 +7493,14 @@ fn commit_selected_owner_exit_publication(
                     return first.map_or(Ok(false), Err);
                 }
             };
-            qualify_selected_local_arrival(owner, route, action, signal_commit.commit())?;
+            qualify_selected_local_arrival(owner, route, action, storage, signal_commit.commit())?;
             Ok(true)
         }
         SelectedOwnerExitWake::Routed {
             home,
             route,
             action,
+            storage,
             batch,
         } => {
             let sender = owner
@@ -7505,7 +7534,7 @@ fn commit_selected_owner_exit_publication(
                                 }
                                 None
                             }
-                            Some(claim) => match claim.into_notice(route, action) {
+                            Some(claim) => match claim.into_notice(route, action, storage) {
                                 None => {
                                     drop(notice_commit);
                                     if let Some(outbox) = owner.state().cross_sched.as_ref() {
@@ -7621,10 +7650,12 @@ fn commit_selected_system_task_reply(
         SelectedOwnerExitWake::Local {
             route: request,
             action,
+            storage,
         } => commit_selected_local_publication(
             owner,
             request,
             action,
+            storage,
             || producer.begin_prepared_system_task_reply_commit(reply),
             |commit| commit.commit(),
         ),
@@ -7632,12 +7663,13 @@ fn commit_selected_system_task_reply(
             home,
             route,
             action,
+            storage,
             batch,
         } => commit_selected_routed_publication(
             owner,
             home,
             route,
-            action,
+            (action, storage),
             batch,
             || producer.begin_prepared_system_task_reply_commit(reply),
             |commit| commit.commit(),
@@ -7655,10 +7687,12 @@ fn commit_selected_exit_trace(
         SelectedOwnerExitWake::Local {
             route: request,
             action,
+            storage,
         } => commit_selected_local_publication(
             owner,
             request,
             action,
+            storage,
             || producer.begin_prepared_exit_trace_commit(trace),
             |commit| commit.commit(),
         ),
@@ -7666,12 +7700,13 @@ fn commit_selected_exit_trace(
             home,
             route,
             action,
+            storage,
             batch,
         } => commit_selected_routed_publication(
             owner,
             home,
             route,
-            action,
+            (action, storage),
             batch,
             || producer.begin_prepared_exit_trace_commit(trace),
             |commit| commit.commit(),
@@ -7689,10 +7724,12 @@ fn commit_selected_call_trace(
         SelectedOwnerExitWake::Local {
             route: request,
             action,
+            storage,
         } => commit_selected_local_publication(
             owner,
             request,
             action,
+            storage,
             || producer.begin_prepared_call_trace_commit(trace),
             |commit| commit.commit(),
         ),
@@ -7700,12 +7737,13 @@ fn commit_selected_call_trace(
             home,
             route,
             action,
+            storage,
             batch,
         } => commit_selected_routed_publication(
             owner,
             home,
             route,
-            action,
+            (action, storage),
             batch,
             || producer.begin_prepared_call_trace_commit(trace),
             |commit| commit.commit(),
@@ -7723,10 +7761,12 @@ fn commit_selected_send_trace(
         SelectedOwnerExitWake::Local {
             route: request,
             action,
+            storage,
         } => commit_selected_local_publication(
             owner,
             request,
             action,
+            storage,
             || producer.begin_prepared_send_trace_commit(trace),
             |commit| commit.commit(),
         ),
@@ -7734,12 +7774,13 @@ fn commit_selected_send_trace(
             home,
             route,
             action,
+            storage,
             batch,
         } => commit_selected_routed_publication(
             owner,
             home,
             route,
-            action,
+            (action, storage),
             batch,
             || producer.begin_prepared_send_trace_commit(trace),
             |commit| commit.commit(),
@@ -7757,10 +7798,12 @@ fn commit_selected_seq_trace_send(
         SelectedOwnerExitWake::Local {
             route: request,
             action,
+            storage,
         } => commit_selected_local_publication(
             owner,
             request,
             action,
+            storage,
             || producer.begin_prepared_seq_trace_send_commit(trace),
             |commit| commit.commit(),
         ),
@@ -7768,12 +7811,13 @@ fn commit_selected_seq_trace_send(
             home,
             route,
             action,
+            storage,
             batch,
         } => commit_selected_routed_publication(
             owner,
             home,
             route,
-            action,
+            (action, storage),
             batch,
             || producer.begin_prepared_seq_trace_send_commit(trace),
             |commit| commit.commit(),
@@ -7791,10 +7835,12 @@ fn commit_selected_seq_trace_receive(
         SelectedOwnerExitWake::Local {
             route: request,
             action,
+            storage,
         } => commit_selected_local_publication(
             owner,
             request,
             action,
+            storage,
             || producer.begin_prepared_seq_trace_receive_commit(trace),
             |commit| commit.commit(),
         ),
@@ -7802,12 +7848,13 @@ fn commit_selected_seq_trace_receive(
             home,
             route,
             action,
+            storage,
             batch,
         } => commit_selected_routed_publication(
             owner,
             home,
             route,
-            action,
+            (action, storage),
             batch,
             || producer.begin_prepared_seq_trace_receive_commit(trace),
             |commit| commit.commit(),
@@ -12158,6 +12205,7 @@ impl ProcessState {
             crate::inbox::PreparedResidentSignalBatch::try_identity(Signal::link(child.clone()))
                 .ok()?;
         let batch = PreparedOwnedBatch::try_with_capacity(1).ok()?;
+        let storage = crate::inbox::PreparedArrivalOwnerClaimStorage::try_new().ok()?;
         let action = crate::PreparedArrivalOwnerAction::new(current_parent.clone());
         let mut notice_commit = outbox
             .begin_prepared_arrival_notice_commit(wake_home, batch)
@@ -12166,7 +12214,7 @@ impl ProcessState {
         let signal_commit = ingress.begin_prepared_resident_signal_commit(signal).ok()?;
         let claim = signal_commit.commit();
         if let Some(claim) = claim {
-            let Some(notice) = claim.into_notice(current_parent, action) else {
+            let Some(notice) = claim.into_notice(current_parent, action, storage) else {
                 drop(notice_commit);
                 return None;
             };

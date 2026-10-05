@@ -8535,11 +8535,42 @@ pub struct ArrivalWakeClaim {
 /// Move-only owner authority carried by the resident from notice admission
 /// through the exact `RunLease` which drains the corresponding FIFO batch.
 #[doc(hidden)]
-pub struct RoutedArrivalOwnerClaim {
+struct RoutedArrivalOwnerState {
     ingress: Arc<ArrivalIngress>,
     generation: u64,
     route: crate::ResolvedPidRoute,
     action: PreparedArrivalOwnerAction,
+}
+
+/// Move-only routed owner whose storage was admitted before publication.
+#[doc(hidden)]
+pub struct RoutedArrivalOwnerClaim {
+    owner: ArrivalOwnerClaim,
+}
+
+/// Empty storage admitted before any accepted source changes its owner.
+pub(crate) struct PreparedArrivalOwnerClaimStorage(Box<[Option<ArrivalOwnerClaimKind>; 1]>);
+
+impl PreparedArrivalOwnerClaimStorage {
+    pub(crate) fn try_new() -> Result<Self, ()> {
+        let mut storage = Vec::new();
+        storage.try_reserve_exact(1).map_err(|_| ())?;
+        if storage.capacity() != 1 {
+            return Err(());
+        }
+        storage.push(None);
+        let storage = storage
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("one admitted arrival claim retains one slot"));
+        Ok(Self(storage))
+    }
+
+    fn install(mut self, kind: ArrivalOwnerClaimKind) -> ArrivalOwnerClaim {
+        assert!(self.0[0].is_none());
+        self.0[0] = Some(kind);
+        ArrivalOwnerClaim { storage: self }
+    }
 }
 
 /// Sole cold storage for an owner-local arrival frontier.
@@ -8585,7 +8616,7 @@ impl std::ops::DerefMut for OwnerLocalArrivalState {
 /// neither a shared route nor an `Arc<Mutex<_>>` producer.
 #[doc(hidden)]
 enum ArrivalOwnerClaimKind {
-    Routed(RoutedArrivalOwnerClaim),
+    Routed(RoutedArrivalOwnerState),
     OwnerLocal {
         target: dreamvm_term::Pid,
         state: OwnerLocalArrivalState,
@@ -8594,7 +8625,7 @@ enum ArrivalOwnerClaimKind {
 
 #[doc(hidden)]
 pub struct ArrivalOwnerClaim {
-    inner: ArrivalOwnerClaimKind,
+    storage: PreparedArrivalOwnerClaimStorage,
 }
 
 /// Exact-route proof that one live resident owns an `Action` seat.
@@ -8658,7 +8689,10 @@ impl ArrivalOwnerClaim {
     }
 
     fn inspect_state<R>(&self, inspect: impl FnOnce(&ArrivalIngressState) -> R) -> R {
-        match &self.inner {
+        match self.storage.0[0]
+            .as_ref()
+            .expect("an owner claim retains its admitted purpose")
+        {
             ArrivalOwnerClaimKind::Routed(claim) => {
                 let state = claim
                     .ingress
@@ -8672,7 +8706,10 @@ impl ArrivalOwnerClaim {
     }
 
     fn with_state<R>(&mut self, update: impl FnOnce(&mut ArrivalIngressState) -> R) -> R {
-        match &mut self.inner {
+        match self.storage.0[0]
+            .as_mut()
+            .expect("an owner claim retains its admitted purpose")
+        {
             ArrivalOwnerClaimKind::Routed(claim) => {
                 let mut state = claim
                     .ingress
@@ -8686,14 +8723,20 @@ impl ArrivalOwnerClaim {
     }
 
     fn generation(&self) -> u64 {
-        match &self.inner {
+        match self.storage.0[0]
+            .as_ref()
+            .expect("an owner claim retains its admitted purpose")
+        {
             ArrivalOwnerClaimKind::Routed(claim) => claim.generation,
             ArrivalOwnerClaimKind::OwnerLocal { state, .. } => state.wake.generation(),
         }
     }
 
     fn notify_quiesced(&self) {
-        if let ArrivalOwnerClaimKind::Routed(claim) = &self.inner {
+        if let ArrivalOwnerClaimKind::Routed(claim) = self.storage.0[0]
+            .as_ref()
+            .expect("an owner claim retains its admitted purpose")
+        {
             claim.ingress.quiesced.notify_all();
         }
     }
@@ -8702,15 +8745,17 @@ impl ArrivalOwnerClaim {
         target: dreamvm_term::Pid,
         batch: PreparedOwnerLocalArrivalBatch,
     ) -> Result<Self, PreparedOwnerLocalArrivalBatch> {
+        let storage = match PreparedArrivalOwnerClaimStorage::try_new() {
+            Ok(storage) => storage,
+            Err(()) => return Err(batch),
+        };
         let mut state = match OwnerLocalArrivalState::try_new() {
             Ok(state) => state,
             Err(()) => return Err(batch),
         };
         let exact_target = target.clone();
         state.wake = ArrivalWakeState::OwnerClaimed(1);
-        let mut owner = Self {
-            inner: ArrivalOwnerClaimKind::OwnerLocal { target, state },
-        };
+        let mut owner = storage.install(ArrivalOwnerClaimKind::OwnerLocal { target, state });
         owner
             .append_owner_local(&exact_target, batch)
             .unwrap_or_else(|_| panic!("a fresh local arrival owner accepts its first batch"));
@@ -8725,7 +8770,9 @@ impl ArrivalOwnerClaim {
         let ArrivalOwnerClaimKind::OwnerLocal {
             target: owner_target,
             state,
-        } = &mut self.inner
+        } = self.storage.0[0]
+            .as_mut()
+            .expect("an owner claim retains its admitted purpose")
         else {
             return Err(batch);
         };
@@ -8768,22 +8815,30 @@ impl ArrivalOwnerClaim {
 }
 
 impl RoutedArrivalOwnerClaim {
+    fn state(&self) -> &RoutedArrivalOwnerState {
+        let ArrivalOwnerClaimKind::Routed(state) = self.owner.storage.0[0]
+            .as_ref()
+            .expect("a routed claim retains its admitted purpose")
+        else {
+            unreachable!("a routed claim retains a routed purpose")
+        };
+        state
+    }
+
     #[must_use]
     pub fn route(&self) -> &crate::ResolvedPidRoute {
-        &self.route
+        &self.state().route
     }
 
     #[must_use]
     pub fn action(&self) -> &PreparedArrivalOwnerAction {
-        &self.action
+        &self.state().action
     }
 }
 
 impl From<RoutedArrivalOwnerClaim> for ArrivalOwnerClaim {
     fn from(claim: RoutedArrivalOwnerClaim) -> Self {
-        Self {
-            inner: ArrivalOwnerClaimKind::Routed(claim),
-        }
+        claim.owner
     }
 }
 
@@ -8793,6 +8848,7 @@ pub struct ArrivalWakeNotice {
     route: crate::ResolvedPidRoute,
     claim: Option<ArrivalWakeClaim>,
     action: Option<PreparedArrivalOwnerAction>,
+    storage: Option<PreparedArrivalOwnerClaimStorage>,
 }
 
 impl ArrivalWakeClaim {
@@ -8829,6 +8885,7 @@ impl ArrivalWakeClaim {
         self,
         route: crate::ResolvedPidRoute,
         action: PreparedArrivalOwnerAction,
+        storage: PreparedArrivalOwnerClaimStorage,
     ) -> Option<ArrivalWakeNotice> {
         if action.route != route {
             drop(self.retire_claimed());
@@ -8857,6 +8914,7 @@ impl ArrivalWakeClaim {
             route,
             claim: Some(self),
             action: Some(action),
+            storage: Some(storage),
         })
     }
 }
@@ -8916,7 +8974,10 @@ impl ArrivalWakeNotice {
             return Err(self);
         }
         self.route = route;
-        self.action = Some(PreparedArrivalOwnerAction::new(self.route.clone()));
+        self.action
+            .as_mut()
+            .expect("a posted notice retains its Action proof")
+            .route = self.route.clone();
         Ok(self)
     }
 
@@ -8959,11 +9020,17 @@ impl ArrivalWakeNotice {
             .action
             .take()
             .expect("a validated notice retains its Action proof");
+        let storage = self
+            .storage
+            .take()
+            .expect("a posted notice retains admitted owner storage");
         Some(RoutedArrivalOwnerClaim {
-            ingress,
-            generation,
-            route: self.route.clone(),
-            action,
+            owner: storage.install(ArrivalOwnerClaimKind::Routed(RoutedArrivalOwnerState {
+                ingress,
+                generation,
+                route: self.route.clone(),
+                action,
+            })),
         })
     }
 
@@ -14921,6 +14988,7 @@ mod migration_tests {
             .into_notice(
                 route.clone(),
                 PreparedArrivalOwnerAction::new(route.clone()),
+                PreparedArrivalOwnerClaimStorage::try_new().expect("admit owner claim"),
             )
             .expect("the exact route accepts its sole wake notice");
         let owner = notice
@@ -14975,6 +15043,7 @@ mod migration_tests {
             .into_notice(
                 route.clone(),
                 PreparedArrivalOwnerAction::new(route.clone()),
+                PreparedArrivalOwnerClaimStorage::try_new().expect("admit owner claim"),
             )
             .and_then(ArrivalWakeNotice::into_owner_claim)
             .expect("the local route claims the ingress");
@@ -15038,7 +15107,11 @@ mod migration_tests {
             .commit()
             .expect("the quiet ingress mints one wake claim");
         let notice = wake
-            .into_notice(route.clone(), PreparedArrivalOwnerAction::new(route))
+            .into_notice(
+                route.clone(),
+                PreparedArrivalOwnerAction::new(route),
+                PreparedArrivalOwnerClaimStorage::try_new().expect("admit owner claim"),
+            )
             .expect("the exact route accepts its notice");
         drop(notice);
 
@@ -15080,7 +15153,11 @@ mod migration_tests {
         }
         let owner = wake
             .expect("the first admission mints one wake claim")
-            .into_notice(route.clone(), PreparedArrivalOwnerAction::new(route))
+            .into_notice(
+                route.clone(),
+                PreparedArrivalOwnerAction::new(route),
+                PreparedArrivalOwnerClaimStorage::try_new().expect("admit owner claim"),
+            )
             .and_then(ArrivalWakeNotice::into_owner_claim)
             .expect("the exact local route claims the batch");
         let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
@@ -15138,7 +15215,11 @@ mod migration_tests {
         assert!(trace.commit().is_none());
 
         let owner = wake
-            .into_notice(route.clone(), PreparedArrivalOwnerAction::new(route))
+            .into_notice(
+                route.clone(),
+                PreparedArrivalOwnerAction::new(route),
+                PreparedArrivalOwnerClaimStorage::try_new().expect("admit owner claim"),
+            )
             .and_then(ArrivalWakeNotice::into_owner_claim)
             .expect("the exact local route claims the carrier batch");
         let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
