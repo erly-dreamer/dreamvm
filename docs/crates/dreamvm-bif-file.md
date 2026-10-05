@@ -335,15 +335,12 @@ the native provider.
 loader's bare `error` atom. Other operations return their documented
 `{ok, Value}`, `ok`, `eof`, or `{error, Reason}` shapes.
 
-Public `file:sendfile/2,5` calls over classic TCP sockets cross a narrow
-interpreter seam before OTP's `file.erl` socket-shape case. DREAM's classic
-socket is a resource rather than a port or `{'$inet', Module, Handle}` tuple,
-but the existing native `prim_file:sendfile/8` backend can consume it. The seam
-handles only that classic resource representation: modern `socket` handles and
-functional fallbacks continue through `file.erl`. The filename form opens,
-transfers, and closes the source on one dirty-I/O worker; the raw-handle form
-preserves `file:sendfile/5`'s `{chunk_size, Integer}` proplist validation before
-using the same blocking transfer. Both return the exact `{ok, Bytes}` or
+Public `file:sendfile/2,5` calls over classic TCP sockets use the canonical
+lexical `file:sendfile/5` bridge described below. DREAM's classic socket is a
+resource rather than a port or `{'$inet', Module, Handle}` tuple. The bridge
+handles that representation; modern socket handles and functional fallbacks
+continue through OTP's `file.erl`. The filename form retains OTP's open,
+transfer, and close sequence. Both forms return the exact `{ok, Bytes}` or
 `{error, Reason}` wrapper shapes.
 
 File positions and bulk-transfer byte counts stay in the host's unsigned
