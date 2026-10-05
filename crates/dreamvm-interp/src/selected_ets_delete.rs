@@ -576,6 +576,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             || !matches!(
                 (function, ets.operation, arity),
                 ("select", ResidentEtsOperation::Select, 2)
+                    | ("select_reverse", ResidentEtsOperation::SelectReverse, 2)
                     | ("select_count", ResidentEtsOperation::SelectCount, 2)
                     | (
                         "internal_select_delete",
@@ -610,6 +611,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if !matches!(
             ets.operation,
             ResidentEtsOperation::Select
+                | ResidentEtsOperation::SelectReverse
                 | ResidentEtsOperation::SelectDelete
                 | ResidentEtsOperation::SelectCount
                 | ResidentEtsOperation::RunMatchSpec
@@ -671,6 +673,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 module: Atom::known("ets"),
                 function: Atom::known(match ets.operation {
                     ResidentEtsOperation::Select => "select",
+                    ResidentEtsOperation::SelectReverse => "select_reverse",
                     ResidentEtsOperation::RunMatchSpec => "match_spec_run_r",
                     _ => "internal_select_delete",
                 }),
@@ -691,7 +694,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 workspace: Some(
                     if matches!(
                         ets.operation,
-                        ResidentEtsOperation::Select | ResidentEtsOperation::RunMatchSpec
+                        ResidentEtsOperation::Select
+                            | ResidentEtsOperation::SelectReverse
+                            | ResidentEtsOperation::RunMatchSpec
                     ) {
                         SelectedTraceMatchEvaluationWorkspace::new_ets_select(program)
                     } else {
@@ -731,7 +736,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let selecting = self.process.resident_ets.as_ref().is_some_and(|ets| {
             matches!(
                 ets.operation,
-                ResidentEtsOperation::Select | ResidentEtsOperation::RunMatchSpec
+                ResidentEtsOperation::Select
+                    | ResidentEtsOperation::SelectReverse
+                    | ResidentEtsOperation::RunMatchSpec
             )
         });
         if selecting {

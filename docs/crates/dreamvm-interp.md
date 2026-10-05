@@ -2191,3 +2191,10 @@ Each completed row enters the existing postlease retirement barrier before
 the next row. The exhausted cursor and compiled program remain owned through
 count construction and retire through the same terminal cleanup receipt.
 No table publication or select-delete mutation participates in counting.
+
+Selected `ets:select_reverse/2` shares the selected table match-specification
+compiler, immutable scan, arbitrary body-result import and postlease row
+retirement of `select/2`. Ordered tables freeze a backward object cursor;
+hash tables retain the normal traversal, as OTP's hash selector ignores its
+reverse argument. The operation admits read access before source compilation
+and retains the same issued owner, snapshot and result across retries.

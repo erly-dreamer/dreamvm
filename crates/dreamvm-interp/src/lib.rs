@@ -3830,6 +3830,7 @@ pub enum ResidentEtsOperation {
     MatchObject,
     Match,
     Select,
+    SelectReverse,
     SelectDelete,
     SelectCount,
     CompileMatchSpec,
@@ -19519,6 +19520,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         | ResidentEtsOperation::MatchObject
                         | ResidentEtsOperation::Match
                         | ResidentEtsOperation::Select
+                        | ResidentEtsOperation::SelectReverse
                         | ResidentEtsOperation::SelectDelete
                         | ResidentEtsOperation::SelectCount
                         | ResidentEtsOperation::RawNext
@@ -21963,7 +21965,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let holder = self.resident_ets.as_mut().expect("validated holder");
         let cursor = match &holder.stage {
             ResidentEtsStage::FoldStart { table } => {
-                let reverse = request.operation == ResidentEtsOperation::FoldRight;
+                let reverse = matches!(
+                    request.operation,
+                    ResidentEtsOperation::FoldRight | ResidentEtsOperation::SelectReverse
+                );
                 if let Some(ordered) = table.ordered() {
                     let snapshot = ordered.snapshot();
                     let remaining = snapshot.object_count();
@@ -21985,15 +21990,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     let remaining = snapshot.object_count();
                     ResidentEtsFoldCursor {
                         source: ResidentEtsFoldSource::Hash(
-                            snapshot.begin_objects(reverse).map_err(|rejection| {
-                                if rejection
-                                    == dreamvm_term::ResidentEtsSetStoreRejection::Allocation
-                                {
-                                    ResidentEtsFailure::Allocation
-                                } else {
-                                    ResidentEtsFailure::Table
-                                }
-                            })?,
+                            snapshot
+                                .begin_objects(request.operation == ResidentEtsOperation::FoldRight)
+                                .map_err(|rejection| {
+                                    if rejection
+                                        == dreamvm_term::ResidentEtsSetStoreRejection::Allocation
+                                    {
+                                        ResidentEtsFailure::Allocation
+                                    } else {
+                                        ResidentEtsFailure::Table
+                                    }
+                                })?,
                         ),
                         remaining,
                     }
@@ -22006,6 +22013,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsOperation::MatchObject
                 | ResidentEtsOperation::Match
                 | ResidentEtsOperation::Select
+                | ResidentEtsOperation::SelectReverse
         ) && holder.match_program.is_none()
         {
             return Err(ResidentEtsFailure::StaleRequest);
@@ -22197,6 +22205,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             if matches!(
                 holder.operation,
                 ResidentEtsOperation::Select
+                    | ResidentEtsOperation::SelectReverse
                     | ResidentEtsOperation::SelectDelete
                     | ResidentEtsOperation::SelectCount
                     | ResidentEtsOperation::CompileMatchSpec
@@ -22687,7 +22696,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             if self.resident_ets.as_ref().is_some_and(|holder| {
                 matches!(
                     holder.operation,
-                    ResidentEtsOperation::MatchObject | ResidentEtsOperation::Select
+                    ResidentEtsOperation::MatchObject
+                        | ResidentEtsOperation::Select
+                        | ResidentEtsOperation::SelectReverse
                 )
             }) {
                 let holder = self.resident_ets.as_mut().expect("validated holder");
@@ -22722,6 +22733,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 ResidentEtsOperation::MatchObject
                     | ResidentEtsOperation::Match
                     | ResidentEtsOperation::Select
+                    | ResidentEtsOperation::SelectReverse
                     | ResidentEtsOperation::SelectDelete
                     | ResidentEtsOperation::SelectCount
             )
@@ -24313,6 +24325,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsOperation::MatchObject
                 | ResidentEtsOperation::Match
                 | ResidentEtsOperation::Select
+                | ResidentEtsOperation::SelectReverse
                 | ResidentEtsOperation::SelectDelete
                 | ResidentEtsOperation::SelectCount
                 | ResidentEtsOperation::RunMatchSpec
@@ -36383,6 +36396,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 || !matches!(
                     ets.operation,
                     ResidentEtsOperation::Select
+                        | ResidentEtsOperation::SelectReverse
                         | ResidentEtsOperation::SelectDelete
                         | ResidentEtsOperation::SelectCount
                         | ResidentEtsOperation::RunMatchSpec
@@ -62112,6 +62126,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("match_object", 2) => (ResidentEtsOperation::MatchObject, "match_object"),
                 ("match", 2) => (ResidentEtsOperation::Match, "match"),
                 ("select", 2) => (ResidentEtsOperation::Select, "select"),
+                ("select_reverse", 2) => (ResidentEtsOperation::SelectReverse, "select_reverse"),
                 ("match_spec_compile", 1) => {
                     (ResidentEtsOperation::CompileMatchSpec, "match_spec_compile")
                 }
@@ -62511,6 +62526,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 | ResidentEtsOperation::MatchObject
                                 | ResidentEtsOperation::Match
                                 | ResidentEtsOperation::Select
+                                | ResidentEtsOperation::SelectReverse
                                 | ResidentEtsOperation::SelectCount
                                 | ResidentEtsOperation::RawFirst
                                 | ResidentEtsOperation::RawLast
@@ -62776,6 +62792,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         ResidentEtsOperation::MatchObject
                             | ResidentEtsOperation::Match
                             | ResidentEtsOperation::Select
+                            | ResidentEtsOperation::SelectReverse
                             | ResidentEtsOperation::SelectDelete
                             | ResidentEtsOperation::SelectCount
                     ) {
@@ -63016,6 +63033,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     if matches!(
                         operation,
                         ResidentEtsOperation::Select
+                            | ResidentEtsOperation::SelectReverse
                             | ResidentEtsOperation::SelectDelete
                             | ResidentEtsOperation::SelectCount
                             | ResidentEtsOperation::RunMatchSpec
