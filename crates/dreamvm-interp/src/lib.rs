@@ -23106,7 +23106,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 scope,
                 field,
                 &mut counter.field_copy_remaining,
-                budget.max(1).min(64),
+                budget.clamp(1, 64),
             )?;
             let Some(integer) = integer else {
                 return Ok((false, work));
@@ -23179,7 +23179,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) -> Result<bool, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
-        let budget = self.fcalls.max(1).min(64) as usize;
+        let budget = self.fcalls.clamp(1, 64) as usize;
         let holder = self.resident_ets.as_mut().expect("validated holder");
         let counter = holder
             .counter
@@ -23366,7 +23366,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .and_then(|holder| holder.counter.as_ref())
             .ok_or(ResidentEtsFailure::StaleRequest)?
             .phase;
-        let budget = budget.max(1).min(64);
+        let budget = budget.clamp(1, 64);
         match phase {
             ResidentEtsCounterPhase::Project => {
                 let (ready, work) = self.project_ets_counter_fields(request, scope, budget)?;
