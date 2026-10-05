@@ -653,3 +653,137 @@ impl ConfigFdPublicationCredit<'_> {
         displaced
     }
 }
+
+/// Immutable cancellation ownership, with no process coordinate or resume API.
+/// The originating call drops its scalar seats before this value leaves the lease.
+pub(super) struct ConfigFdCancellation {
+    init: Arc<super::InitArgs>,
+    snapshot: Option<ConfigFdSnapshot>,
+    detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
+    sources: Option<ConfigFdSources>,
+    import: Option<ConfigFdImport>,
+    map: Option<OwnedTerm>,
+    lookup: Option<dreamvm_term::OwnedTermExactCompareWorkspace>,
+    result: Option<OwnedTerm>,
+    map_install: Option<(Vec<OwnedTerm>, dreamvm_term::PreparedTermBuildPlan)>,
+}
+
+impl ConfigFdCallOwner {
+    pub(super) fn into_cancellation(self) -> ConfigFdCancellation {
+        let [call] = *self.0;
+        let ConfigFdCall {
+            init,
+            domain: _,
+            set: _,
+            snapshot,
+            detach,
+            sources,
+            import,
+            map,
+            lookup,
+            result,
+            map_ready: _,
+            map_install,
+            system_limit: _,
+        } = call;
+        ConfigFdCancellation {
+            init,
+            snapshot,
+            detach: detach.map(dreamvm_gc::ProcessOwnedTermCohortDetachSession::into_cancellation),
+            sources,
+            import,
+            map,
+            lookup,
+            result,
+            map_install,
+        }
+    }
+}
+
+impl ConfigFdCancellation {
+    pub(super) fn retire(self) -> std::thread::Result<()> {
+        let mut first = None;
+        macro_rules! retire {
+            ($value:expr) => {
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop($value)))
+                {
+                    if first.is_none() {
+                        first = Some(incident);
+                    } else {
+                        super::contain_inline_owned_drop(incident);
+                    }
+                }
+            };
+        }
+        // Each detached role retires even when an earlier owner reports an incident.
+        if let Some(detach) = self.detach {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| detach.retire())) {
+                Ok(Ok(())) => {}
+                Ok(Err(incident)) | Err(incident) => {
+                    if first.is_none() {
+                        first = Some(incident);
+                    } else {
+                        super::contain_inline_owned_drop(incident);
+                    }
+                }
+            }
+        }
+        if let Some(sources) = self.sources {
+            retire!(sources.key);
+            retire!(sources.value);
+        }
+        if let Some(import) = self.import {
+            match import {
+                ConfigFdImport::Artifacts {
+                    next: _,
+                    recipe,
+                    session,
+                    values,
+                } => {
+                    retire!(recipe);
+                    retire!(session);
+                    for value in values {
+                        retire!(value);
+                    }
+                }
+                ConfigFdImport::Map {
+                    next: _,
+                    session,
+                    values,
+                } => {
+                    retire!(session);
+                    for value in values {
+                        retire!(value);
+                    }
+                }
+                ConfigFdImport::PreparedMap { plan, values } => {
+                    retire!(plan);
+                    for value in values {
+                        retire!(value);
+                    }
+                }
+            }
+        }
+        if let Some((values, plan)) = self.map_install {
+            for value in values {
+                retire!(value);
+            }
+            retire!(plan);
+        }
+        retire!(self.map);
+        retire!(self.lookup);
+        retire!(self.result);
+        // A snapshot may hold the last canonical map owner after cache replacement.
+        match self.snapshot {
+            Some(ConfigFdSnapshot::Canonical { version: _, map }) => {
+                retire!(map);
+            }
+            other => {
+                retire!(other);
+            }
+        }
+        retire!(self.init);
+        first.map_or(Ok(()), Err)
+    }
+}

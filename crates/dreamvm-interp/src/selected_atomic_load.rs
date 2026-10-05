@@ -522,3 +522,93 @@ impl AtomicLoadCall {
         )))
     }
 }
+
+/// Immutable authored inputs and partial outputs withdrawn from a cancelled call.
+/// No cursor, head, frame coordinate or resumable detach session leaves its owner.
+pub(super) struct AtomicLoadCancellation {
+    code: std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    service: CodeServiceHandle,
+    inputs: AtomicLoadInputs,
+    pending_part: Option<AtomicLoadPart>,
+    detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
+    source: Option<OwnedTerm>,
+    error_build: Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)>,
+}
+
+impl AtomicLoadCallOwner {
+    pub(super) fn into_cancellation(self) -> AtomicLoadCancellation {
+        let [call] = *self.0;
+        let AtomicLoadCall {
+            code,
+            frame_ip: _,
+            service,
+            caller: _,
+            inputs,
+            cursor: _,
+            head: _,
+            tail_path: _,
+            depth: _,
+            head_pending: _,
+            pending_part,
+            scan_done: _,
+            detach,
+            source,
+            error_build,
+        } = call;
+        AtomicLoadCancellation {
+            code,
+            service,
+            inputs,
+            pending_part,
+            detach: detach.map(dreamvm_gc::ProcessOwnedTermCohortDetachSession::into_cancellation),
+            source,
+            error_build,
+        }
+    }
+}
+
+impl AtomicLoadCancellation {
+    pub(super) fn retire(self) -> std::thread::Result<()> {
+        let mut first = None;
+        macro_rules! retire {
+            ($value:expr) => {
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop($value)))
+                {
+                    if first.is_none() {
+                        first = Some(incident);
+                    } else {
+                        super::contain_inline_owned_drop(incident);
+                    }
+                }
+            };
+        }
+        if let Some(detach) = self.detach {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| detach.retire())) {
+                Ok(Ok(())) => {}
+                Ok(Err(incident)) | Err(incident) => {
+                    if first.is_none() {
+                        first = Some(incident);
+                    } else {
+                        super::contain_inline_owned_drop(incident);
+                    }
+                }
+            }
+        }
+        retire!(self.source);
+        if let Some((values, plan)) = self.error_build {
+            for value in values {
+                retire!(value);
+            }
+            retire!(plan);
+        }
+        retire!(self.pending_part);
+        for part in self.inputs.parts {
+            retire!(part);
+        }
+        retire!(self.inputs.invalid);
+        retire!(self.service);
+        retire!(self.code);
+        first.map_or(Ok(()), Err)
+    }
+}
