@@ -214,6 +214,7 @@ mod selected_ets_fix_operation;
 
 mod selected_ets_fixation;
 mod selected_ets_insert;
+mod selected_ets_page_bounds;
 
 mod selected_init_loaded;
 
@@ -4040,6 +4041,10 @@ impl ResidentEtsClearRetirementOwner {
                         .and_then(|page| page.program_reference.take()),
                 )
             })),
+            pagination
+                .as_mut()
+                .and_then(|page| page.ordered_bounds.take())
+                .map_or(Ok(()), selected_ets_page_bounds::OrderedBounds::retire),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pagination.take()))),
             self.select_step
                 .take()
@@ -4391,6 +4396,9 @@ enum ResidentEtsStage {
     MatchPatternCompile {
         table: Option<Arc<ResidentEtsTable>>,
     },
+    PageBoundsCompare {
+        table: Arc<ResidentEtsTable>,
+    },
     CompiledMatchSpecResult,
     PageResumeProject {
         table: Arc<ResidentEtsTable>,
@@ -4550,6 +4558,9 @@ enum ResidentEtsTerminal {
 }
 
 enum ResidentEtsCandidateContinuation {
+    PageBoundsCompare {
+        table: Arc<ResidentEtsTable>,
+    },
     PageRestart,
     PageBoundaryEndpoint {
         cursor: ResidentEtsFoldCursor,
@@ -4801,12 +4812,6 @@ struct ResidentEtsPaginationRequest {
     pattern: ResidentEtsPagePattern,
 }
 
-struct ResidentEtsOrderedKeyScan {
-    children: dreamvm_ets::SelectedTraceOrderedChildren,
-    remaining: usize,
-    selected: Option<dreamvm_ets::SelectedTraceProgramNode>,
-}
-
 struct ResidentEtsEndpointFrame {
     cons: bool,
     arity: usize,
@@ -4819,12 +4824,23 @@ struct ResidentEtsEndpointCompare {
     projected: usize,
     leaf_ready: bool,
     equal_pending: bool,
+    mode: ResidentEtsEndpointMode,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ResidentEtsEndpointMode {
+    #[default]
+    Row,
+    Lesser,
+    Greater,
+    BoundEqual,
 }
 
 enum ResidentEtsEndpointStep {
     Pending,
     Leaf,
     Ready(core::cmp::Ordering),
+    Extrema { improves: bool, done: bool },
 }
 
 struct ResidentEtsPagination {
@@ -4841,7 +4857,7 @@ struct ResidentEtsPagination {
     resumed: bool,
     seek_complete: bool,
     pattern_synthesized: bool,
-    ordered_key_scan: Option<ResidentEtsOrderedKeyScan>,
+    ordered_bounds: Option<selected_ets_page_bounds::OrderedBounds>,
     endpoint_root_ready: bool,
     endpoint_checked: bool,
     endpoint_compare: Option<ResidentEtsEndpointCompare>,
@@ -22601,7 +22617,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 Ok(ResidentEtsAction::AdvanceMatchPatternCompile)
             }
             ResidentEtsStage::PageResumeProject { .. } => Ok(ResidentEtsAction::ProjectPageResume),
-            ResidentEtsStage::PageCompare { .. } => Err(ResidentEtsFailure::StaleRequest),
+            ResidentEtsStage::PageCompare { .. } | ResidentEtsStage::PageBoundsCompare { .. } => {
+                Err(ResidentEtsFailure::StaleRequest)
+            }
             ResidentEtsStage::PageResult { .. }
                 if holder
                     .pagination
@@ -24008,58 +24026,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if !matches!(&holder.stage, ResidentEtsStage::MatchPatternCompile { .. }) {
             return Err(ResidentEtsFailure::StaleRequest);
         }
-        if let Some(page) = holder.pagination.as_mut()
-            && let Some(scan) = page.ordered_key_scan.as_mut()
+        if holder
+            .pagination
+            .as_ref()
+            .is_some_and(|page| page.ordered_bounds.is_some())
         {
-            let program = holder
-                .match_program
-                .as_ref()
-                .ok_or(ResidentEtsFailure::StaleRequest)?;
-            if scan.selected.is_none() {
-                let node = program
-                    .ordered_next_child(&mut scan.children)
-                    .ok_or(ResidentEtsFailure::Projection)?;
-                scan.remaining = scan
-                    .remaining
-                    .checked_sub(1)
-                    .ok_or(ResidentEtsFailure::Projection)?;
-                self.fcalls = self.fcalls.saturating_sub(1);
-                if scan.remaining == 0 {
-                    scan.selected = Some(node);
-                }
-            }
-            if scan.remaining == 0 {
-                let node = scan.selected.ok_or(ResidentEtsFailure::Projection)?;
-                let (has_variable, has_map) = program
-                    .ordered_key_properties(node)
-                    .ok_or(ResidentEtsFailure::Projection)?;
-                // Ground map heads still match supersets, so they cannot
-                // qualify OTP's exact ordered-key lookup branch.
-                page.single_bound_key = !has_variable && !has_map;
-                if has_variable
-                    && !has_map
-                    && !matches!(
-                        program.program_node_shape(node),
-                        Some(SelectedTraceProgramNodeShape::Atom(_))
-                    )
-                {
-                    page.end_condition = Some(program.ordered_single_key_source(node).map_err(
-                        |rejection| match rejection {
-                            dreamvm_ets::SelectedTraceMatchCompileRejection::Storage => {
-                                ResidentEtsFailure::Allocation
-                            }
-                            _ => ResidentEtsFailure::Projection,
-                        },
-                    )?);
-                }
-                page.ordered_key_scan = None;
-                let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
-                let ResidentEtsStage::MatchPatternCompile { table: Some(table) } = old else {
-                    return Err(ResidentEtsFailure::StaleRequest);
-                };
-                holder.stage = ResidentEtsStage::FoldStart { table };
-            }
-            return Ok(());
+            return self.advance_ets_ordered_bounds();
         }
         let workspace = holder
             .match_compile
@@ -24099,30 +24071,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     return Err(ResidentEtsFailure::StaleRequest);
                 };
                 holder.match_compile = None;
-                // The sole-clause probe observes a fixed number of syntax
-                // edges. A nondefault key position advances separately below.
-                if holder
-                    .pagination
-                    .as_ref()
-                    .is_some_and(|page| !page.hash && !page.resumed)
-                {
-                    self.fcalls = self.fcalls.saturating_sub(8);
-                }
                 if let Some(page) = holder.pagination.as_mut()
                     && !page.hash
                     && !page.resumed
-                    && let Some(head) = program.ordered_single_clause_head()
-                    && let Some(SelectedTraceProgramNodeShape::Tuple { arity }) =
-                        program.program_node_shape(head)
-                    && arity >= page.table.keypos()
                 {
-                    page.ordered_key_scan = Some(ResidentEtsOrderedKeyScan {
-                        children: program
-                            .ordered_children(head)
-                            .ok_or(ResidentEtsFailure::Projection)?,
-                        remaining: page.table.keypos(),
-                        selected: None,
-                    });
+                    page.ordered_bounds =
+                        Some(selected_ets_page_bounds::OrderedBounds::new(&program));
                     holder.match_program = Some(program);
                     holder.stage = ResidentEtsStage::MatchPatternCompile { table };
                     return Ok(());
@@ -24705,18 +24659,49 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
                 return Ok(ResidentEtsEndpointStep::Pending);
             }
-            return Ok(ResidentEtsEndpointStep::Ready(core::cmp::Ordering::Equal));
+            return Ok(
+                if matches!(
+                    compare.mode,
+                    ResidentEtsEndpointMode::Lesser | ResidentEtsEndpointMode::Greater
+                ) {
+                    ResidentEtsEndpointStep::Extrema {
+                        improves: false,
+                        done: false,
+                    }
+                } else {
+                    ResidentEtsEndpointStep::Ready(core::cmp::Ordering::Equal)
+                },
+            );
         }
         if compare.leaf_ready {
             return Ok(ResidentEtsEndpointStep::Leaf);
         }
         if holder.fold_fun_root.is_none() {
-            holder.fold_fun_root = Some(holder.key_root.ok_or(ResidentEtsFailure::Projection)?);
-            holder.fold_acc_root = Some(
-                holder
+            if compare.mode == ResidentEtsEndpointMode::Row {
+                holder.fold_fun_root = Some(holder.key_root.ok_or(ResidentEtsFailure::Projection)?);
+                holder.fold_acc_root = Some(
+                    holder
+                        .candidate_root
+                        .ok_or(ResidentEtsFailure::Projection)?,
+                );
+            } else {
+                let pair = holder
                     .candidate_root
-                    .ok_or(ResidentEtsFailure::Projection)?,
-            );
+                    .ok_or(ResidentEtsFailure::Projection)?;
+                let mut left = pair;
+                let mut right = pair;
+                if !terms
+                    .project_tuple_element_into(pair, 0, &mut left)
+                    .map_err(|_| ResidentEtsFailure::Projection)?
+                    || !terms
+                        .project_tuple_element_into(pair, 1, &mut right)
+                        .map_err(|_| ResidentEtsFailure::Projection)?
+                {
+                    return Err(ResidentEtsFailure::Projection);
+                }
+                holder.fold_fun_root = Some(left);
+                holder.fold_acc_root = Some(right);
+            }
         }
         if let Some(frame) = compare.path.get(compare.projected) {
             for word in [&mut holder.fold_fun_root, &mut holder.fold_acc_root] {
@@ -24758,26 +24743,62 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     let wildcard = left.as_atom().map_err(|_| ())?.is_some_and(|atom| {
                         program.ordered_endpoint_atom_is_variable(atom.as_str())
                     });
-                    if wildcard {
-                        return Ok::<_, ()>((true, None, None, false));
-                    }
+                    let right_wildcard = right.as_atom().map_err(|_| ())?.is_some_and(|atom| {
+                        program.ordered_endpoint_atom_is_variable(atom.as_str())
+                    });
                     let left_tuple = left.tuple_arity().map_err(|_| ())?;
                     let right_tuple = right.tuple_arity().map_err(|_| ())?;
                     let cons = left.with_cons(|_, _| ()).map_err(|_| ())?.is_some()
                         && right.with_cons(|_, _| ()).map_err(|_| ())?.is_some();
-                    Ok((false, left_tuple, right_tuple, cons))
+                    Ok::<_, ()>((
+                        wildcard,
+                        left_tuple,
+                        right_tuple,
+                        cons,
+                        right_wildcard,
+                        left.same_tagged_word(&right).map_err(|_| ())?,
+                    ))
                 })());
             })
             .map_err(|_| ResidentEtsFailure::Projection)?;
         let shape = shape
             .ok_or(ResidentEtsFailure::Projection)?
             .map_err(|_| ResidentEtsFailure::Projection)?;
-        if shape.0 {
+        let directional = matches!(
+            compare.mode,
+            ResidentEtsEndpointMode::Lesser | ResidentEtsEndpointMode::Greater
+        );
+        if directional && (shape.0 || shape.4) {
+            return Ok(ResidentEtsEndpointStep::Extrema {
+                improves: shape.0 && !shape.4,
+                done: true,
+            });
+        }
+        if compare.mode == ResidentEtsEndpointMode::Row && shape.0 {
             return Ok(ResidentEtsEndpointStep::Ready(core::cmp::Ordering::Equal));
+        }
+        // OTP checks the exact original locus before descending a compound.
+        // Equal shared subterms do not finish an enclosing extrema comparison.
+        if directional && shape.5 {
+            return Ok(ResidentEtsEndpointStep::Extrema {
+                improves: false,
+                done: false,
+            });
         }
         let compound = match (shape.1, shape.2) {
             (Some(left), Some(right)) if left != right => {
-                return Ok(ResidentEtsEndpointStep::Ready(left.cmp(&right)));
+                return Ok(if directional {
+                    ResidentEtsEndpointStep::Extrema {
+                        improves: if compare.mode == ResidentEtsEndpointMode::Lesser {
+                            left < right
+                        } else {
+                            left > right
+                        },
+                        done: false,
+                    }
+                } else {
+                    ResidentEtsEndpointStep::Ready(left.cmp(&right))
+                });
             }
             (Some(arity), Some(_)) => Some((false, arity)),
             _ if shape.3 => Some((true, 2)),
@@ -26711,6 +26732,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
             ResidentEtsCandidateContinuation::PageCompare { cursor } => {
                 ResidentEtsStage::PageCompare { cursor }
+            }
+            ResidentEtsCandidateContinuation::PageBoundsCompare { table } => {
+                ResidentEtsStage::PageBoundsCompare { table }
             }
             ResidentEtsCandidateContinuation::PagePattern { table } => {
                 holder.key_root = Some(candidate);
@@ -65629,7 +65653,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             resumed: true,
                             seek_complete: false,
                             pattern_synthesized: true,
-                            ordered_key_scan: None,
+                            ordered_bounds: None,
                             endpoint_root_ready: false,
                             endpoint_checked: false,
                             endpoint_compare: None,
@@ -66107,7 +66131,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             resumed: false,
                             seek_complete: true,
                             pattern_synthesized: false,
-                            ordered_key_scan: None,
+                            ordered_bounds: None,
                             endpoint_root_ready: false,
                             endpoint_checked: false,
                             endpoint_compare: None,
@@ -66643,6 +66667,112 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                     };
                 }
+                Some(ResidentEtsStage::PageBoundsCompare { .. }) => {
+                    if self.process.fcalls <= 0 {
+                        return Some(Err(InterpError::Yielded {
+                            resume_ip: self.process.ip,
+                        }));
+                    }
+                    let Some(terms) = self.proc_ctx.as_deref().and_then(|ctx| ctx.term_context)
+                    else {
+                        return Some(Err(InterpError::MissingLexicalTermLender));
+                    };
+                    let step = match self.process.advance_ets_endpoint_comparison(terms) {
+                        Ok(step) => step,
+                        Err(ResidentEtsFailure::Allocation) => {
+                            self.process.fcalls = 0;
+                            return Some(Err(InterpError::Yielded {
+                                resume_ip: self.process.ip,
+                            }));
+                        }
+                        Err(failure) => {
+                            return Some(Err(InterpError::EtsSettlementFailed(failure)));
+                        }
+                    };
+                    let decision = match step {
+                        ResidentEtsEndpointStep::Pending => continue,
+                        ResidentEtsEndpointStep::Extrema { improves, done } => {
+                            Some((improves, done))
+                        }
+                        ResidentEtsEndpointStep::Ready(ordering) => {
+                            Some((ordering == core::cmp::Ordering::Equal, true))
+                        }
+                        ResidentEtsEndpointStep::Leaf => None,
+                    };
+                    let decision = if let Some(decision) = decision {
+                        decision
+                    } else {
+                        let holder = self
+                            .process
+                            .resident_ets
+                            .as_ref()
+                            .expect("admitted bounds holder");
+                        let (Some(left), Some(right)) =
+                            (holder.fold_fun_root, holder.fold_acc_root)
+                        else {
+                            return Some(Err(InterpError::EtsSettlementFailed(
+                                ResidentEtsFailure::Projection,
+                            )));
+                        };
+                        let mode = holder
+                            .pagination
+                            .as_ref()
+                            .and_then(|page| page.endpoint_compare.as_ref())
+                            .expect("admitted bounds comparison")
+                            .mode;
+                        let mut fcalls = self.process.fcalls;
+                        let comparison = self.selected_semantic_pair_with_resident_operands(
+                            &Operand::Register(Register::X(0)),
+                            Some(left),
+                            &Operand::Register(Register::X(0)),
+                            Some(right),
+                            self.process.ip,
+                            &mut fcalls,
+                            PreparedLexicalSemanticPurpose::ArithmeticOrder,
+                        );
+                        self.process.fcalls = fcalls;
+                        let ordering = match comparison {
+                            Ok(PreparedLexicalSemanticResult::Ordering(ordering)) => ordering,
+                            Ok(_) => {
+                                return Some(Err(InterpError::EtsSettlementFailed(
+                                    ResidentEtsFailure::Projection,
+                                )));
+                            }
+                            Err(error) => return Some(Err(error)),
+                        };
+                        match mode {
+                            ResidentEtsEndpointMode::Lesser => (
+                                ordering == core::cmp::Ordering::Less,
+                                ordering != core::cmp::Ordering::Equal,
+                            ),
+                            ResidentEtsEndpointMode::Greater => (
+                                ordering == core::cmp::Ordering::Greater,
+                                ordering != core::cmp::Ordering::Equal,
+                            ),
+                            ResidentEtsEndpointMode::BoundEqual => {
+                                match self.process.finish_ets_endpoint_leaf(ordering) {
+                                    Ok(None) => continue,
+                                    Ok(Some(_)) => (false, true),
+                                    Err(failure) => {
+                                        return Some(Err(InterpError::EtsSettlementFailed(failure)));
+                                    }
+                                }
+                            }
+                            ResidentEtsEndpointMode::Row => {
+                                return Some(Err(InterpError::EtsSettlementFailed(
+                                    ResidentEtsFailure::Projection,
+                                )));
+                            }
+                        }
+                    };
+                    if let Err(failure) = self
+                        .process
+                        .finish_ets_bounds_decision(decision.0, decision.1)
+                    {
+                        return Some(Err(InterpError::EtsSettlementFailed(failure)));
+                    }
+                    continue;
+                }
                 Some(ResidentEtsStage::PageCompare { .. }) => {
                     let endpoint = self
                         .process
@@ -66669,6 +66799,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     return Some(Err(InterpError::EtsSettlementFailed(failure)));
                                 }
                                 continue;
+                            }
+                            Ok(ResidentEtsEndpointStep::Extrema { .. }) => {
+                                return Some(Err(InterpError::EtsSettlementFailed(
+                                    ResidentEtsFailure::Projection,
+                                )));
                             }
                             Ok(ResidentEtsEndpointStep::Leaf) => {}
                             Err(ResidentEtsFailure::Allocation) => {

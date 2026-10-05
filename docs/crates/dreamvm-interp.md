@@ -2262,10 +2262,12 @@ the canonical physical head-slot cursor and completes each slot before
 splitting surplus results into the visible tuple6. Resume qualifies a fresh
 version at that same head slot; no dense object ordinal or saved version is
 published. Each cursor outcome, including refusal, debits its reported work.
-The initial ordered sole-clause key analysis advances one syntax child per
-charged step. A fully bound key returns the terminal marker with its page,
-including when that page fills the limit. A sole partially bound key retains
-its exact original source role as the visible end condition. Initial traversal
+The initial ordered clause analysis advances one syntax child per charged
+step and retains original clause-source roles for its least and most keys.
+When possible clauses share one fully bound key, its page carries the
+terminal marker, including when that page fills the limit. A partially
+bound range retains its original most or least source key as the visible
+end condition. Initial traversal
 compares this endpoint through bounded tuple/cons navigation, stopping at the
 first match variable and using the existing arithmetic-order service for
 other leaves. Navigation retains only child ordinals; projected operands use
@@ -2279,7 +2281,12 @@ fresh version; the retained last key becomes the inventoried seek anchor.
 Initial traversal uses the same refresh boundary and changes to internal
 continuation behavior only after accepting the retained seek anchor. The
 original public MFA, program, endpoint, and accumulated results stay owned.
-Multi-clause least/most selection remains an open pagination parity boundary.
+Multi-clause extrema use OTP's directional improvement and completion rules:
+identical original loci permit the next enclosing field, wildcard decisions
+finish comparison, and a non-improving tuple-arity difference permits the
+next enclosing field. Scalar leaves use the same arithmetic-order service.
+Replaced extrema and exhausted clause roles retire through the admitted
+postlease source receipt before analysis advances.
 
 Selected `ets:select_replace/2` admits write access and rejects bag tables
 before compiling its source. Set, ordered-set, and duplicate-bag tables use

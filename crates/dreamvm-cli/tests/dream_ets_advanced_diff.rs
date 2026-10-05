@@ -366,6 +366,17 @@ continuations() ->
         {element(3, element(2, Forward)), element(3, element(2, Reverse)),
          drain(Forward), drain(Reverse)}
     end),
+    p("sel3_multi_key_end", fun() ->
+        T = ets:new(t, [ordered_set]),
+        ets:insert(T, [{{a, 1}, first}, {{a, 2}, second},
+                       {{c, 1}, third}, {{c, 2}, fourth}, {{z, 1}, outside}]),
+        MS = [{{{a, '$1'}, '$2'}, [], ['$_']},
+              {{{c, '$1'}, '$2'}, [], ['$_']}],
+        Forward = ets:select(T, MS, 1),
+        Reverse = ets:select_reverse(T, MS, 1),
+        {element(3, element(2, Forward)), element(3, element(2, Reverse)),
+         drain(Forward), drain(Reverse)}
+    end),
     p("sel3_resume_end_boundary", fun() ->
         T = ets:new(t, [ordered_set]),
         ets:insert(T, [{N, row} || N <- lists:seq(1, 1002)]),

@@ -578,30 +578,6 @@ impl SelectedTraceMatchProgram {
         })
     }
 
-    /// Observe a sole validated clause's head with constant syntax work.
-    /// Multiple clauses require the bounded extrema consumer instead.
-    #[must_use]
-    pub fn ordered_single_clause_head(&self) -> Option<SelectedTraceProgramNode> {
-        let root = self.ordered_clause_root()?;
-        if !matches!(
-            self.program_node_shape(root)?,
-            SelectedTraceProgramNodeShape::Cons
-        ) {
-            return None;
-        }
-        let mut list = self.ordered_children(root)?;
-        let clause = self.ordered_next_child(&mut list)?;
-        let tail = self.ordered_next_child(&mut list)?;
-        if !matches!(
-            self.program_node_shape(tail)?,
-            SelectedTraceProgramNodeShape::Nil
-        ) {
-            return None;
-        }
-        let mut fields = self.ordered_children(clause)?;
-        self.ordered_next_child(&mut fields)
-    }
-
     /// Begin a bounded clause walk using this program's original source.
     #[doc(hidden)]
     #[must_use]
@@ -703,50 +679,6 @@ impl SelectedTraceMatchProgram {
         }
         paths.push(path);
         source
-            .clone()
-            .select_same_backing_roles(paths.into_boxed_slice())
-            .map_err(|failure| match failure.rejection {
-                dreamvm_term::OwnedTermRoleSelectionRejection::Storage => {
-                    SelectedTraceMatchCompileRejection::Storage
-                }
-                _ => SelectedTraceMatchCompileRejection::SourceProjection,
-            })?
-            .into_roles()
-            .pop()
-            .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)
-    }
-
-    /// Retain a sole clause's qualified key from its original immutable source.
-    /// Only the clause-list head and two tuple fields are projected. Descendants
-    /// remain in the same backing, including match variables and opaque owners.
-    #[doc(hidden)]
-    pub fn ordered_single_key_source(
-        &self,
-        node: SelectedTraceProgramNode,
-    ) -> Result<OwnedTerm, SelectedTraceMatchCompileRejection> {
-        let head = self
-            .ordered_single_clause_head()
-            .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?;
-        let (parent, ordinal) = self
-            .program_node_parent_step(node)
-            .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?;
-        if parent != head {
-            return Err(SelectedTraceMatchCompileRejection::SourceProjection);
-        }
-        let path = dreamvm_term::OwnedTermRolePath::root()
-            .cons_head()
-            .and_then(|path| path.tuple_field(0))
-            .and_then(|path| path.tuple_field(ordinal as usize))
-            .map_err(|_| SelectedTraceMatchCompileRejection::Storage)?;
-        let mut paths = Vec::new();
-        paths
-            .try_reserve_exact(1)
-            .map_err(|_| SelectedTraceMatchCompileRejection::Storage)?;
-        if paths.capacity() != 1 {
-            return Err(SelectedTraceMatchCompileRejection::Storage);
-        }
-        paths.push(path);
-        self.source
             .clone()
             .select_same_backing_roles(paths.into_boxed_slice())
             .map_err(|failure| match failure.rejection {
