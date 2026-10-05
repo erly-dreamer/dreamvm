@@ -2292,6 +2292,10 @@ finish comparison, and a non-improving tuple-arity difference permits the
 next enclosing field. Integer and float leaves with different numeric tags
 finish the extrema comparison even when arithmetic ordering is equal.
 Scalar leaves use the same arithmetic-order service.
+Initial traversal inclusively seeks the opposite original bound before
+matching rows. The start role retires through the same postlease receipt
+before its inventoried key seat is repurposed for the end condition. Resumed
+continuations continue to seek strictly beyond their retained last key.
 Replaced extrema and exhausted clause roles retire through the admitted
 postlease source receipt before analysis advances.
 

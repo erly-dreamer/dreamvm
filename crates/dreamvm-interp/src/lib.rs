@@ -4857,6 +4857,7 @@ struct ResidentEtsPagination {
     candidate_prepared: bool,
     resumed: bool,
     seek_complete: bool,
+    initial_seek: bool,
     pattern_synthesized: bool,
     ordered_bounds: Option<selected_ets_page_bounds::OrderedBounds>,
     endpoint_root_ready: bool,
@@ -24454,9 +24455,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if page.hash {
             return Ok(false);
         }
+        // Retire the original start role before importing the end into key_root.
+        if holder.match_retirement.is_some() {
+            return Ok(true);
+        }
         if !page.resumed
             && !page.endpoint_root_ready
-            && let Some(endpoint) = page.end_condition.as_ref()
+            && let Some(endpoint) = (if page.initial_seek {
+                page.resume_key.as_ref()
+            } else {
+                page.end_condition.as_ref()
+            })
         {
             let plan = Self::ets_existing_plan()?;
             let mut owned = Vec::new();
@@ -24477,7 +24486,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Ok(true);
         }
         if page.candidate_prepared {
-            let endpoint = !page.resumed && page.end_condition.is_some() && !page.endpoint_checked;
+            let endpoint = !page.resumed
+                && (page.initial_seek || (page.end_condition.is_some() && !page.endpoint_checked));
             if page.seek_complete && !endpoint {
                 return Ok(false);
             }
@@ -24939,6 +24949,33 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             holder.candidate_root = None;
             holder.fold_fun_root = None;
             holder.fold_acc_root = None;
+            if page.initial_seek {
+                let before_start = if page.reverse {
+                    ordering == core::cmp::Ordering::Less
+                } else {
+                    ordering == core::cmp::Ordering::Greater
+                };
+                page.endpoint_checked = false;
+                if before_start {
+                    if holder.match_retirement.is_some() {
+                        return Err(ResidentEtsFailure::StaleRequest);
+                    }
+                    holder.match_retirement = holder.match_candidate.take();
+                    holder.stage = ResidentEtsStage::FoldCursor { cursor };
+                } else {
+                    if holder.match_retirement.is_some() {
+                        return Err(ResidentEtsFailure::StaleRequest);
+                    }
+                    holder.match_retirement = page.resume_key.take();
+                    page.initial_seek = false;
+                    page.seek_complete = true;
+                    page.endpoint_root_ready = false;
+                    page.visited = true;
+                    holder.key_root = None;
+                    holder.stage = ResidentEtsStage::FoldCallback { cursor };
+                }
+                return Ok(());
+            }
             if page.endpoint_boundary {
                 page.endpoint_boundary = false;
                 if beyond {
@@ -65715,6 +65752,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             candidate_prepared: false,
                             resumed: true,
                             seek_complete: false,
+                            initial_seek: false,
                             pattern_synthesized: true,
                             ordered_bounds: None,
                             endpoint_root_ready: false,
@@ -66193,6 +66231,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             candidate_prepared: false,
                             resumed: false,
                             seek_complete: true,
+                            initial_seek: false,
                             pattern_synthesized: false,
                             ordered_bounds: None,
                             endpoint_root_ready: false,

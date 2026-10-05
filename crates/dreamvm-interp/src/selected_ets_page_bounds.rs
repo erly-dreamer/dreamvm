@@ -279,6 +279,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     } else {
                         bounds.most.take()
                     };
+                    // OTP begins beyond the predecessor of least (forward),
+                    // or before the successor of most (reverse). The initial
+                    // inclusive seek consumes this exact original source role.
+                    page.resume_key = if page.reverse {
+                        bounds.most.take()
+                    } else {
+                        bounds.least.take()
+                    };
+                    page.initial_seek = page.resume_key.is_some();
+                    page.seek_complete = !page.initial_seek;
                 }
                 if let Some(least) = bounds.least.take() {
                     holder.match_retirement = Some(least);
