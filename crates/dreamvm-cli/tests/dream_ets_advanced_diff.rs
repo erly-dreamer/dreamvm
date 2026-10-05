@@ -372,7 +372,10 @@ continuations() ->
         MS = [{{'$1', '$2'}, [{'orelse', {'=:=', '$1', 1},
                                       {'=:=', '$1', 1002}}], ['$_']}],
         {[{1, row}], C} = ets:select(T, MS, 1),
-        ets:select(setelement(3, C, 0))
+        Stopped = ets:select(setelement(3, C, 0)),
+        Resumed = drain(ets:select(C)),
+        true = ets:delete(T, 1),
+        {Stopped, Resumed, drain(ets:select(T, MS, 1))}
     end),
     p("sel3_bag_surplus", fun() ->
         T = ets:new(t, [bag]),
