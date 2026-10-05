@@ -2189,10 +2189,10 @@ pub(crate) struct SchedulerDriveContext<'drive> {
 impl SchedulerDriveContext<'_> {
     pub(crate) fn run_one(&mut self) -> RunResult {
         let result = self.scheduler.run_one_slot(true);
-        if matches!(
-            &result,
-            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_)
-        ) {
+        if matches!(&result, RunResult::NodeTerminated(_))
+            || matches!(&result, RunResult::HaltRequested(_))
+                && !self.scheduler.env.halt_cell.has_stop_action()
+        {
             self.scheduler.begin_vm_shutdown();
         }
         result
@@ -10481,7 +10481,9 @@ impl Scheduler {
                 // init:stop/reboot intercept: propagate immediately; the
                 // calling code (daemon run loop) handles teardown.
                 RunResult::HaltRequested(code) => {
-                    self.begin_vm_shutdown();
+                    if !self.env.halt_cell.has_stop_action() {
+                        self.begin_vm_shutdown();
+                    }
                     return RunResult::HaltRequested(code);
                 }
             }
@@ -10664,7 +10666,9 @@ impl Scheduler {
                 }
                 // init:stop/reboot intercept: propagate immediately.
                 RunResult::HaltRequested(code) => {
-                    self.begin_vm_shutdown();
+                    if !self.env.halt_cell.has_stop_action() {
+                        self.begin_vm_shutdown();
+                    }
 
                     return Err(InterpError::OwnedExit {
                         reason: OwnedTerm::portable_small(i64::from(code))

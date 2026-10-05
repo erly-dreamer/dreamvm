@@ -743,7 +743,9 @@ sibling has reserved an immediate winner and is still sealing admission, the
 CLI waits without driving ordinary process slots; it never returns the
 superseded Drain status. `halt/0`,
 `init:reboot/0`, a killed VM, and a wedged VM reach the reboot path. The
-watchdog is Unix-only: it reboots by `kill(2)` and `/bin/sh -c`, so elsewhere
+reboot control is consumed by the same registered relay and application
+shutdown path, but sends no Heart `SHUT_DOWN`, preserving watchdog restart.
+The watchdog is Unix-only: it reboots by `kill(2)` and `/bin/sh -c`, so elsewhere
 `-heart` is withheld with a warning and OTP takes its unconfigured path.
 
 `erl -master MASTER` implements OTP's boot-time file and user relays. It

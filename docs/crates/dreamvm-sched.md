@@ -3502,9 +3502,14 @@ application shutdown. Cooperative shutdown pauses that notice without
 sealing the term and code admission needed by callbacks. Siblings keep
 servicing accepted work. After AC finishes, the runtime sends the prepared
 shutdown EXIT to Heart and waits for that exact process before sealing and
-publishing the final action. An actual immediate halt can supersede this
-pending stop; another stop cannot replay the accepted control. Reboot keeps
-its existing bounded runnable drain.
+publishing the final action. Controller drive scopes and public run loops
+retain the same pending-stop admission until their runtime owner completes
+cleanup; observing the initial notice does not seal the VM. An actual
+immediate halt can supersede this
+pending stop; another control cannot replay the accepted transaction. The
+same relay consumes `{stop,reboot}` through its qualified private receiver.
+Reboot uses the existing negative sentinel and application drain, but has no
+Heart target, so the watchdog observes VM exit rather than `SHUT_DOWN`.
 
 `erlang:halt/0,1,2` is `HaltKind::Immediate`. No further process slots run on
 any scheduler. OTP's `erts_halt` flags every run queue `ERTS_RUNQ_FLG_HALTING`

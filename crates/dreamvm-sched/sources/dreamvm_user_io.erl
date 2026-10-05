@@ -58,7 +58,7 @@
          start_user_drv/0,
          ensure_init_relay/0,
          start_init_sink/0,
-         loop/2, user_drv_loop/1, init_sink_loop/0, request_stop/2,
+         loop/2, user_drv_loop/1, init_sink_loop/0, request_stop/2, request_reboot/0,
          host_write/2]).
 
 %% Default io_server opts that mirror group.erl::getopts/1 for a fresh noshell
@@ -388,6 +388,8 @@ init_sink_loop(Heart) ->
         {dreamvm_kernel_heart, Driver, Pid} when is_pid(Driver), is_pid(Pid) ->
             Driver ! {dreamvm_kernel_heart_recorded, self()},
             Pid;
+        {stop, reboot} ->
+            reboot_sink();
         {stop, stop} ->
             stop_sink(0, Heart);
         {stop, {stop, Status}} ->
@@ -404,6 +406,14 @@ request_stop(_Status, _Heart) ->
 
 stop_sink(Status, Heart) ->
     ok = ?MODULE:request_stop(Status, Heart),
+    receive after infinity -> ok end.
+
+%% OTP do_stop(reboot, _) skips stop_heart, leaving the watchdog to restart.
+request_reboot() ->
+    erlang:nif_error(undef).
+
+reboot_sink() ->
+    ok = ?MODULE:request_reboot(),
     receive after infinity -> ok end.
 
 %% The scheduler supplies subscription order reversed, as OTP init does.

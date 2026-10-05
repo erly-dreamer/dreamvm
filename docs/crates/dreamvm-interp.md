@@ -1718,8 +1718,11 @@ reinstalling literals or invoking the callback. The fixed `ok` result for
 installs that terminal proof before the validated atomic mutation, after which
 the scheduler copies the prevalidated word without fallible construction.
 
-The private `dreamvm_user_io:request_stop/2` receiver qualifies the current
-registered init owner before accepting the real OTP stop control. Its Status
+The private `dreamvm_user_io:request_stop/2` and `request_reboot/0` receivers
+qualify the current registered init owner before accepting real OTP controls.
+Reboot uses the same retained action and installed-Return publication path
+with the existing negative reboot sentinel and no Heart target, matching
+`init:do_stop(reboot, _)` which does not call `stop_heart`. Stop's Status
 and retained kernel Heart PID remain in the complete X-root inventory while
 the selected decoder prepares one consumable root-free action and fixed EXIT
 recipe. Allocation refusal preserves the arguments for same-IP retry. Only an

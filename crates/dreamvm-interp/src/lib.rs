@@ -62665,9 +62665,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         site: DispatchSite,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        if module_name != "dreamvm_user_io" || func_name != "request_stop" || arity != 2 {
+        if module_name != "dreamvm_user_io" {
             return None;
         }
+        let (func_name, arity, reboot) = match (func_name, arity) {
+            ("request_stop", 2) => ("request_stop", 2, false),
+            ("request_reboot", 0) => ("request_reboot", 0, true),
+            _ => return None,
+        };
         let tail = site.is_tail();
         let resident_site = if tail {
             ResidentStatelessBifSite::CallExtOnly
@@ -62693,62 +62698,72 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if !site.is_direct() || !qualified {
             return Some(Err(self
                 .process
-                .request_bif_badarg_materialization("dreamvm_user_io", "request_stop", 2)
+                .request_bif_badarg_materialization("dreamvm_user_io", func_name, arity)
                 .unwrap_or_else(
                     InterpError::ResidentExceptionMaterializationFailed,
                 )));
         }
         let terms = context.term_context?;
-        let action = with_selected_resident_term(terms, self.process.x_regs[0], |value| {
-            Ok(selected_init_stop_action(value))
-        });
-        let action = match action {
-            Ok(Ok(action)) => action,
-            Ok(Err(SelectedInitStopDecodeFailure::BadStatus)) => {
-                return Some(Err(self
-                    .process
-                    .request_bif_badarg_materialization("dreamvm_user_io", "request_stop", 2)
-                    .unwrap_or_else(
-                        InterpError::ResidentExceptionMaterializationFailed,
-                    )));
-            }
-            Ok(Err(SelectedInitStopDecodeFailure::Allocation)) => {
-                self.save_dispatch_module();
-                self.process.fcalls = 0;
-                return Some(Err(InterpError::Yielded {
-                    resume_ip: self.process.ip,
-                }));
-            }
-            Ok(Err(SelectedInitStopDecodeFailure::Projection)) | Err(()) => {
-                return Some(Err(ResidentStatelessBifFailure::Dispatch.into()));
-            }
-        };
-        let heart = with_selected_resident_term(terms, self.process.x_regs[1], |value| {
-            if value.atom_name_is("undefined").map_err(|_| ())? {
-                return Ok(Some(None));
-            }
-            let pid = value.with_pid(Clone::clone).map_err(|_| ())?;
-            Ok(pid
-                .filter(|pid| {
-                    pid.local_parts(context.services.identity_domain())
-                        .is_some()
-                })
-                .map(Some))
-        });
-        let heart = match heart {
-            Ok(Some(heart)) => heart,
-            _ => {
-                return Some(Err(self
-                    .process
-                    .request_bif_badarg_materialization("dreamvm_user_io", "request_stop", 2)
-                    .unwrap_or_else(
-                        InterpError::ResidentExceptionMaterializationFailed,
-                    )));
+        let action = if reboot {
+            // OTP init:do_stop(reboot, _) calls halt without stop_heart.
+            // The existing runtime reboot sentinel preserves watchdog restart.
+            dreamvm_bif_erlang::HaltAction::ExitCode(-1)
+        } else {
+            let action = with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                Ok(selected_init_stop_action(value))
+            });
+            match action {
+                Ok(Ok(action)) => action,
+                Ok(Err(SelectedInitStopDecodeFailure::BadStatus)) => {
+                    return Some(Err(self
+                        .process
+                        .request_bif_badarg_materialization("dreamvm_user_io", func_name, arity)
+                        .unwrap_or_else(
+                            InterpError::ResidentExceptionMaterializationFailed,
+                        )));
+                }
+                Ok(Err(SelectedInitStopDecodeFailure::Allocation)) => {
+                    self.save_dispatch_module();
+                    self.process.fcalls = 0;
+                    return Some(Err(InterpError::Yielded {
+                        resume_ip: self.process.ip,
+                    }));
+                }
+                Ok(Err(SelectedInitStopDecodeFailure::Projection)) | Err(()) => {
+                    return Some(Err(ResidentStatelessBifFailure::Dispatch.into()));
+                }
             }
         };
-        // Admit the fixed heart EXIT source before the stop announcement.
-        // No destination is frozen here; the runtime qualifies its target only
-        // when application cleanup has completed.
+        let heart = if reboot {
+            None
+        } else {
+            let heart = with_selected_resident_term(terms, self.process.x_regs[1], |value| {
+                if value.atom_name_is("undefined").map_err(|_| ())? {
+                    return Ok(Some(None));
+                }
+                let pid = value.with_pid(Clone::clone).map_err(|_| ())?;
+                Ok(pid
+                    .filter(|pid| {
+                        pid.local_parts(context.services.identity_domain())
+                            .is_some()
+                    })
+                    .map(Some))
+            });
+            match heart {
+                Ok(Some(heart)) => heart,
+                _ => {
+                    return Some(Err(self
+                        .process
+                        .request_bif_badarg_materialization("dreamvm_user_io", func_name, arity)
+                        .unwrap_or_else(
+                            InterpError::ResidentExceptionMaterializationFailed,
+                        )));
+                }
+            }
+        };
+        // Both controls use the same preadmitted fixed source and action seat.
+        // Reboot has no Heart target, so completion retires that unused source
+        // outside the action guard without sending SHUT_DOWN.
         let heart_source = match selected_init_stop_heart_source(
             current.pid,
             context.services.identity_domain(),
