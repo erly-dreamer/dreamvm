@@ -62855,6 +62855,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             "ets" => "ets",
             _ => return None,
         };
+        // OTP's shared continuation consumer accepts the terminal atom without
+        // table lookup or match-program validation (erl_db.c:ets_select1).
+        // Returning the original qualified operand requires no graph owner.
+        if static_module == "ets"
+            && arity == 1
+            && matches!(
+                func_name,
+                "select" | "select_reverse" | "match" | "match_object"
+            )
+        {
+            let terms = self
+                .proc_ctx
+                .as_deref()
+                .and_then(|context| context.term_context)?;
+            let terminal = with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                value
+                    .as_atom()
+                    .map(|atom| atom.is_some_and(|atom| atom.as_str() == "$end_of_table"))
+                    .map_err(|_| ())
+            });
+            if matches!(terminal, Ok(true)) {
+                return Some(self.advance_after_intercept(is_tail));
+            }
+        }
         let (operation, static_function) = if static_module == "erts_internal" {
             dispatch::runtime_erts_internal::selected_ets_operation(func_name, arity)?
         } else {
