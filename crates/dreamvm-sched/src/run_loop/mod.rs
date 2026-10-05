@@ -10433,6 +10433,85 @@ mod vm_global_tests {
     }
 }
 
+#[cfg(all(test, feature = "beam"))]
+mod terminal_preadmission_tests {
+    use super::*;
+
+    #[test]
+    fn active_terminal_allocation_refusal_preserves_real_beam_entry() {
+        let outcome = std::thread::Builder::new()
+            .name("terminal-preadmission".into())
+            .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+            .spawn(|| {
+                let mut bifs = dreamvm_bif_erlang::BifTable::new();
+                bifs.extend_process_bif_resolver();
+                let mut scheduler = Scheduler::new(dreamvm_atom_table::AtomTable::default(), bifs);
+                let beam =
+                    dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("arith"))
+                        .expect("parse committed arithmetic fixture");
+                let module =
+                    dreamvm_ir::lower(&beam, scheduler.arc_environment().bifs.bif_table.as_ref())
+                        .expect("lower arithmetic fixture");
+                let module = scheduler
+                    .activate_portable_module(Arc::new(module))
+                    .expect("activate arithmetic fixture");
+                let function = scheduler.atom_table().intern("add").unwrap();
+                let entry = scheduler
+                    .prepare_selected_direct_entry(
+                        function,
+                        &[
+                            erly_etf::Term::SmallInteger(1),
+                            erly_etf::Term::SmallInteger(2),
+                        ],
+                    )
+                    .expect("prepare selected arithmetic arguments");
+                let pid = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
+                let ip = scheduler
+                    .kernel
+                    .with_beam_task(&pid, |task| task.interp.ip)
+                    .expect("entry retains its real Task");
+                crate::process_kernel::reject_next_terminal_cleanup_allocation_for_test();
+                assert!(
+                    matches!(scheduler.run_one(), RunResult::Yielded(ref target) if target == &pid)
+                );
+                assert_eq!(
+                    scheduler.kernel.with_beam_task(&pid, |task| task.interp.ip),
+                    Some(ip)
+                );
+                assert_eq!(scheduler.kernel.pending_owner_exit_retry_len(), 0);
+                assert!(scheduler.kernel.resident_pid(&pid).is_some());
+                let mut result = None;
+                for _ in 0..400 {
+                    match scheduler.run_one() {
+                        RunResult::Exited(target, _, value) if target == pid => {
+                            result = Some(
+                                dreamvm_etf::owned_to_etf(value).expect("export arithmetic result"),
+                            );
+                            break;
+                        }
+                        RunResult::Exception(target, error) if target == pid => {
+                            panic!("arithmetic failed: {error:?}")
+                        }
+                        RunResult::Drained => scheduler.park_for_io_public(1),
+                        _ => {}
+                    }
+                }
+                assert_eq!(
+                    result.and_then(|value| erly_etf::term_to_i64(&value)),
+                    Some(3)
+                );
+                assert!(scheduler.kernel.resident_pid(&pid).is_none());
+                assert_eq!(scheduler.kernel.pending_owner_exit_retry_len(), 0);
+                assert!(matches!(scheduler.run_one(), RunResult::Drained));
+            })
+            .expect("spawn canonical interpreter stack")
+            .join();
+        if let Err(incident) = outcome {
+            std::panic::resume_unwind(incident);
+        }
+    }
+}
+
 #[cfg(test)]
 mod suspended_signal_service_tests {
     //! Owner-local signal service for a process held `Suspended` while parked

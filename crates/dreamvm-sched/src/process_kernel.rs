@@ -6859,6 +6859,11 @@ std::thread_local! {
     static REJECT_NEXT_TERMINAL_CLEANUP_ALLOCATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(all(test, feature = "beam"))]
+pub(crate) fn reject_next_terminal_cleanup_allocation_for_test() {
+    REJECT_NEXT_TERMINAL_CLEANUP_ALLOCATION.with(|reject| reject.set(true));
+}
+
 impl PreparedResidentTerminalCleanupOwner {
     /// Halt does not enter ordinary fanout and must not allocate after commit.
     fn empty_for_halt() -> Self {
