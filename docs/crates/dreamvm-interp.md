@@ -2183,3 +2183,11 @@ complete root inventory. A proper list is fully validated before a bounded
 tuple and true answer build, then one generation-qualified atomic publication.
 Repeated positions apply in list order. Stale publication restarts against the
 same table owner; successful publication cannot replay on result retry.
+
+Selected `ets:select_count/2` resolves read access before table-dialect match
+compilation and retains one frozen hash or ordered cursor across evaluator
+yields. Only an exact true body result increments its checked scalar count.
+Each completed row enters the existing postlease retirement barrier before
+the next row. The exhausted cursor and compiled program remain owned through
+count construction and retire through the same terminal cleanup receipt.
+No table publication or select-delete mutation participates in counting.

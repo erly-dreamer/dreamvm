@@ -3831,6 +3831,7 @@ pub enum ResidentEtsOperation {
     Match,
     Select,
     SelectDelete,
+    SelectCount,
     CompileMatchSpec,
     IsCompiledMatchSpec,
     RunMatchSpec,
@@ -3864,6 +3865,10 @@ struct ResidentEtsPointRetirement {
 // The stage carries only immutable owners, cursors and root-index recipes.
 // Counter execution words stay in the separately inventoried holder seats.
 struct ResidentEtsCounterSourceRetirement {
+    match_compile: Option<SelectedTraceMatchCompileWorkspace>,
+    match_program: Option<Arc<SelectedTraceMatchProgram>>,
+    match_candidate: Option<dreamvm_term::OwnedTerm>,
+    match_retirement: Option<dreamvm_term::OwnedTerm>,
     element_plan: Option<selected_ets_counter::ElementResultPlan>,
     stage: Option<ResidentEtsStage>,
     input: Option<selected_ets_counter::CounterInput>,
@@ -3885,6 +3890,34 @@ impl ResidentEtsClearRetirementOwner {
         let mut point = self.point.take();
         let mut counter_source = self.counter_source.take();
         for result in [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(
+                    counter_source
+                        .as_mut()
+                        .and_then(|source| source.match_retirement.take()),
+                )
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(
+                    counter_source
+                        .as_mut()
+                        .and_then(|source| source.match_candidate.take()),
+                )
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(
+                    counter_source
+                        .as_mut()
+                        .and_then(|source| source.match_compile.take()),
+                )
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(
+                    counter_source
+                        .as_mut()
+                        .and_then(|source| source.match_program.take()),
+                )
+            })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(
                     counter_source
@@ -4106,6 +4139,9 @@ enum ResidentEtsStage {
     RunAttachBuild,
     SelectDeleteDrive,
     SelectDeleteCount,
+    SelectCountResult {
+        cursor: ResidentEtsFoldCursor,
+    },
 
     Hash {
         table: Arc<ResidentEtsTable>,
@@ -19484,6 +19520,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         | ResidentEtsOperation::Match
                         | ResidentEtsOperation::Select
                         | ResidentEtsOperation::SelectDelete
+                        | ResidentEtsOperation::SelectCount
                         | ResidentEtsOperation::RawNext
                         | ResidentEtsOperation::RawPrevious
                         | ResidentEtsOperation::LookupBinaryInfo
@@ -19614,6 +19651,46 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let Some(holder) = self.resident_ets.as_mut() else {
             return;
         };
+        if holder.operation == ResidentEtsOperation::SelectCount {
+            if matches!(
+                holder.stage,
+                ResidentEtsStage::Ready | ResidentEtsStage::Badarg | ResidentEtsStage::SystemLimit
+            ) && holder.match_compile.is_none()
+                && holder.match_program.is_none()
+                && holder.match_candidate.is_none()
+                && holder.match_retirement.is_none()
+            {
+                return;
+            }
+            let source = ResidentEtsCounterSourceRetirement {
+                match_compile: holder.match_compile.take(),
+                match_program: holder.match_program.take(),
+                match_candidate: holder.match_candidate.take(),
+                match_retirement: holder.match_retirement.take(),
+                stage: Some(std::mem::replace(
+                    &mut holder.stage,
+                    ResidentEtsStage::Badarg,
+                )),
+                element_plan: None,
+                input: None,
+                recipe: None,
+                plan: None,
+                prepared_plan: None,
+                decoded_values: None,
+                original_integers: None,
+            };
+            let retirement = self.pending_ets_clear_retirement.get_or_insert_with(|| {
+                ResidentEtsClearRetirementOwner {
+                    receipt: None,
+                    displaced: None,
+                    point: None,
+                    counter_source: None,
+                }
+            });
+            assert!(retirement.counter_source.is_none());
+            retirement.counter_source = Some(source);
+            return;
+        }
         if let Some(counter) = holder.counter.as_mut() {
             let stage = if matches!(
                 holder.stage,
@@ -19627,6 +19704,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 ))
             };
             let source = ResidentEtsCounterSourceRetirement {
+                match_compile: None,
+                match_program: None,
+                match_candidate: None,
+                match_retirement: None,
                 element_plan: counter.element_plan.take(),
                 stage,
                 input: counter.input.take(),
@@ -19939,6 +20020,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .map_err(|_| ResidentEtsFailure::Projection)?;
             return Self::ets_info_plan(&ResidentEtsInfoValue::Unsigned(count));
         }
+        if let ResidentEtsStage::SelectCountResult { cursor } = &holder.stage {
+            if cursor.remaining != 0 {
+                return Err(ResidentEtsFailure::StaleRequest);
+            }
+            return Self::ets_info_plan(&ResidentEtsInfoValue::Unsigned(
+                u64::try_from(holder.match_row_count)
+                    .map_err(|_| ResidentEtsFailure::Allocation)?,
+            ));
+        }
         if matches!(holder.stage, ResidentEtsStage::SelectDeleteCount) {
             if holder.operation == ResidentEtsOperation::DeleteObject {
                 return Self::ets_info_plan(&ResidentEtsInfoValue::Atom(
@@ -19967,6 +20057,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         result: ProcessWord,
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
+        if self.resident_ets.as_ref().is_some_and(|holder| {
+            matches!(holder.stage, ResidentEtsStage::SelectCountResult { .. })
+        }) {
+            self.withdraw_ets_clear_receipt();
+            self.finish_ets_result_validated(result);
+            return Ok(());
+        }
+
         if let Some(holder) = self.resident_ets.as_mut()
             && let ResidentEtsStage::ClearBuildCount { receipt } = &mut holder.stage
         {
@@ -21104,7 +21202,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 Ok(ResidentEtsAction::BuildInfo)
             }
             ResidentEtsStage::ClearCommit { .. } => Ok(ResidentEtsAction::CommitClearObjects),
-            ResidentEtsStage::SelectDeleteCount => Ok(ResidentEtsAction::BuildInfo),
+            ResidentEtsStage::SelectDeleteCount | ResidentEtsStage::SelectCountResult { .. } => {
+                Ok(ResidentEtsAction::BuildInfo)
+            }
             ResidentEtsStage::SelectDeleteDrive => Ok(ResidentEtsAction::AdvanceSelectDelete),
             ResidentEtsStage::InfoBinaryStart { .. } => Ok(ResidentEtsAction::BeginInfoBinary),
             ResidentEtsStage::InfoBinaryScan { .. } => Ok(ResidentEtsAction::AdvanceInfoBinary),
@@ -22098,6 +22198,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 holder.operation,
                 ResidentEtsOperation::Select
                     | ResidentEtsOperation::SelectDelete
+                    | ResidentEtsOperation::SelectCount
                     | ResidentEtsOperation::CompileMatchSpec
             ) {
                 if holder.operation == ResidentEtsOperation::SelectDelete {
@@ -22520,6 +22621,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &ResidentEtsRequest,
     ) -> Result<bool, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
+        if self.resident_ets.as_ref().is_some_and(|holder| {
+            holder.operation == ResidentEtsOperation::SelectCount
+                && holder.match_retirement.is_some()
+        }) {
+            return Ok(false);
+        }
         if self
             .resident_ets
             .as_ref()
@@ -22530,6 +22637,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .ok_or(ResidentEtsFailure::StaleRequest)?
             == 0
         {
+            if self
+                .resident_ets
+                .as_ref()
+                .is_some_and(|holder| holder.operation == ResidentEtsOperation::SelectCount)
+            {
+                let holder = self.resident_ets.as_mut().expect("validated holder");
+                let old = std::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+                let ResidentEtsStage::FoldCursor { cursor } = old else {
+                    unreachable!()
+                };
+                holder.stage = ResidentEtsStage::SelectCountResult { cursor };
+                return Ok(true);
+            }
             if self
                 .resident_ets
                 .as_ref()
@@ -22603,6 +22723,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     | ResidentEtsOperation::Match
                     | ResidentEtsOperation::Select
                     | ResidentEtsOperation::SelectDelete
+                    | ResidentEtsOperation::SelectCount
             )
         });
         let plan = if match_object {
@@ -24193,12 +24314,34 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 | ResidentEtsOperation::Match
                 | ResidentEtsOperation::Select
                 | ResidentEtsOperation::SelectDelete
+                | ResidentEtsOperation::SelectCount
                 | ResidentEtsOperation::RunMatchSpec
         ) {
             return Err(ResidentEtsFailure::StaleRequest);
         }
         if holder.match_candidate.is_none() {
             return Err(ResidentEtsFailure::StaleRequest);
+        }
+        if holder.operation == ResidentEtsOperation::SelectCount {
+            if holder.match_retirement.is_some() {
+                return Err(ResidentEtsFailure::StaleRequest);
+            }
+            let Some(count) = holder.match_row_count.checked_add(usize::from(matched)) else {
+                self.withdraw_ets_clear_receipt();
+                self.resident_ets.as_mut().expect("validated holder").stage =
+                    ResidentEtsStage::SystemLimit;
+                return Ok(());
+            };
+            let old = std::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+            let ResidentEtsStage::FoldCallback { cursor } = old else {
+                holder.stage = old;
+                return Err(ResidentEtsFailure::StaleRequest);
+            };
+            holder.match_retirement = holder.match_candidate.take();
+            holder.match_row_count = count;
+            holder.candidate_root = None;
+            holder.stage = ResidentEtsStage::FoldCursor { cursor };
+            return Ok(());
         }
         if matched
             && holder.operation != ResidentEtsOperation::Match
@@ -36241,6 +36384,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     ets.operation,
                     ResidentEtsOperation::Select
                         | ResidentEtsOperation::SelectDelete
+                        | ResidentEtsOperation::SelectCount
                         | ResidentEtsOperation::RunMatchSpec
                 )
                 || !ets.owner.same_dispatch_owner(owner)
@@ -61975,6 +62119,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("is_compiled_ms", 1) => {
                     (ResidentEtsOperation::IsCompiledMatchSpec, "is_compiled_ms")
                 }
+                ("select_count", 2) => (ResidentEtsOperation::SelectCount, "select_count"),
                 ("internal_select_delete", 2) => {
                     (ResidentEtsOperation::SelectDelete, "internal_select_delete")
                 }
@@ -62366,6 +62511,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 | ResidentEtsOperation::MatchObject
                                 | ResidentEtsOperation::Match
                                 | ResidentEtsOperation::Select
+                                | ResidentEtsOperation::SelectCount
                                 | ResidentEtsOperation::RawFirst
                                 | ResidentEtsOperation::RawLast
                                 | ResidentEtsOperation::RawNext
@@ -62631,6 +62777,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             | ResidentEtsOperation::Match
                             | ResidentEtsOperation::Select
                             | ResidentEtsOperation::SelectDelete
+                            | ResidentEtsOperation::SelectCount
                     ) {
                         self.process
                             .resident_ets
@@ -62870,6 +63017,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         operation,
                         ResidentEtsOperation::Select
                             | ResidentEtsOperation::SelectDelete
+                            | ResidentEtsOperation::SelectCount
                             | ResidentEtsOperation::RunMatchSpec
                     ) {
                         match self.advance_selected_ets_predicate() {
@@ -63278,6 +63426,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     | ResidentEtsStage::RunCandidateDetach
                     | ResidentEtsStage::SelectDeleteDrive
                     | ResidentEtsStage::SelectDeleteCount
+                    | ResidentEtsStage::SelectCountResult { .. }
                     | ResidentEtsStage::SelectedOrdered { .. }
                     | ResidentEtsStage::Missing { .. }
                     | ResidentEtsStage::InsertNoop

@@ -576,6 +576,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             || !matches!(
                 (function, ets.operation, arity),
                 ("select", ResidentEtsOperation::Select, 2)
+                    | ("select_count", ResidentEtsOperation::SelectCount, 2)
                     | (
                         "internal_select_delete",
                         ResidentEtsOperation::SelectDelete,
@@ -610,6 +611,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             ets.operation,
             ResidentEtsOperation::Select
                 | ResidentEtsOperation::SelectDelete
+                | ResidentEtsOperation::SelectCount
                 | ResidentEtsOperation::RunMatchSpec
         ) || !matches!(
             ets.stage,
@@ -626,12 +628,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if self.process.yielding_bif.is_some() {
                 return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
             }
-            ets.match_results.try_reserve(1).map_err(|_| {
-                InterpError::SelectedTraceSemanticService {
-                    resume_ip: ets.resume_ip,
-                    allocation_retry: true,
-                }
-            })?;
+            if ets.operation != ResidentEtsOperation::SelectCount {
+                ets.match_results.try_reserve(1).map_err(|_| {
+                    InterpError::SelectedTraceSemanticService {
+                        resume_ip: ets.resume_ip,
+                        allocation_retry: true,
+                    }
+                })?;
+            }
             let source = ets
                 .match_candidate
                 .as_ref()
@@ -794,7 +798,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )
             .map_err(InterpError::EtsSettlementFailed)?;
         self.process.clear_selected_call_trace();
-        if selecting {
+        if selecting
+            || self
+                .process
+                .resident_ets
+                .as_ref()
+                .is_some_and(|ets| ets.operation == ResidentEtsOperation::SelectCount)
+        {
             return Err(InterpError::SelectedTraceSemanticService {
                 resume_ip: self.process.ip,
                 allocation_retry: false,
