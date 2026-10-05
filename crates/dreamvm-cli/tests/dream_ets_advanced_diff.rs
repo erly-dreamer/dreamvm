@@ -357,6 +357,15 @@ continuations() ->
         {drain(ets:select(T, MS, 1)),
          drain(ets:select_reverse(T, MS, 1))}
     end),
+    p("sel3_partial_key_end", fun() ->
+        T = ets:new(t, [ordered_set]),
+        ets:insert(T, [{{a, 1}, first}, {{a, 2}, second}, {{b, 1}, outside}]),
+        MS = [{{{a, '$1'}, '$2'}, [], ['$_']}],
+        Forward = ets:select(T, MS, 1),
+        Reverse = ets:select_reverse(T, MS, 1),
+        {element(3, element(2, Forward)), element(3, element(2, Reverse)),
+         drain(Forward), drain(Reverse)}
+    end),
     p("sel3_bag_surplus", fun() ->
         T = ets:new(t, [bag]),
         ets:insert(T, [{k, N} || N <- lists:seq(1, 7)]),
