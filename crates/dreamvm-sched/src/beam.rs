@@ -1417,11 +1417,7 @@ impl Drop for Scheduler {
             result: std::thread::Result<()>,
             first: &mut Option<Box<dyn std::any::Any + Send>>,
         ) {
-            if let Err(payload) = result
-                && first.is_none()
-            {
-                *first = Some(payload);
-            }
+            crate::process_kernel::retain_first_panic(result, first);
         }
 
         let already_panicking = std::thread::panicking();
@@ -1471,6 +1467,34 @@ impl Drop for Scheduler {
                     })),
                     &mut first_panic,
                 ),
+            }
+        }
+
+        // Fixations live in the shared registry and may outlive this scheduler.
+        // End each arena borrow before table-source retirement or capacity wait.
+        self.kernel.settle_resident_recovery()
+            .expect("local fixation teardown restores resident recovery");
+        for seat in 0..self.kernel.shutdown_resident_seat_count() {
+            if let Some(pid) = self.kernel.shutdown_resident_pid_at_seat(seat)
+                .expect("local fixation teardown observes an exact resident seat") {
+                if matches!(self.env.halt_cell.get(), Some((_, crate::environment::HaltKind::Immediate))) {
+                    if let Some(incident) = self.env.resident_ets_registry.shutdown_owner_without_heir(&pid, drop) {
+                        retain_first_panic(Err(incident), &mut first_panic);
+                    }
+                } else {
+                    retain_first_panic(
+                        crate::process_kernel::release_selected_ets_fixations_for_teardown(
+                            &self.env.resident_ets_registry, &pid,
+                        ),
+                        &mut first_panic,
+                    );
+                    retain_first_panic(
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            self.cleanup_owned_ets_tables(&pid);
+                        })),
+                        &mut first_panic,
+                    );
+                }
             }
         }
 
@@ -12079,6 +12103,66 @@ mod tests {
             wire.node().as_str()
         );
         assert!(primary.is_alive(&existing_pid));
+    }
+
+    #[test]
+    fn local_scheduler_drop_releases_nested_nonowner_fixations() {
+        use dreamvm_ets::{
+            ResidentEtsCreateOptions, ResidentEtsCreateRequest,
+            ResidentEtsFixationTime, ResidentEtsTableLookup,
+        };
+
+        let mut primary = make_scheduler_with_atom_table(AtomTable::default());
+        let mut sibling = primary.new_sibling(SchedulerId(2));
+        let owner = primary.test_admit_resident(SpawnOpts::default());
+        let fixer = sibling.test_admit_resident(SpawnOpts::default());
+        let registry = Arc::clone(&primary.env.resident_ets_registry);
+        let name = erly_symbols::Atom::known("local_teardown_fixation");
+        let prepared = registry.prepare_create(ResidentEtsCreateRequest::new(
+            name.clone(), owner.clone(), ResidentEtsCreateOptions {
+                named_table: true,
+                access: dreamvm_ets::AccessMode::Public,
+                ..ResidentEtsCreateOptions::default()
+            },
+        )).unwrap_or_else(|_| panic!("the shared table creation is admitted"));
+        let table = registry.commit_create(prepared)
+            .unwrap_or_else(|_| panic!("the shared table creation commits"));
+        let time = ResidentEtsFixationTime { monotonic: 7, timestamp: [0, 0, 7] };
+        for _ in 0..2 {
+            let mut request = registry.prepare_fixation(
+                Arc::clone(&table), fixer.clone(), false, true, time,
+            );
+            for _ in 0..400 {
+                if registry.advance_fixation(&mut request, 64).unwrap() {
+                    break;
+                }
+            }
+            let displaced = registry.commit_fixation(&mut request, time).unwrap();
+            if let Some(displaced) = displaced {
+                drop(displaced);
+            }
+            request.retire().unwrap();
+        }
+        let mut before = table.prepare_fixation_observation().unwrap();
+        assert!(before.advance(64).unwrap());
+        assert_eq!(before.snapshot().unwrap().processes, vec![(fixer, 2)]);
+        assert_eq!(before.snapshot().unwrap().total, 2);
+        before.retire().unwrap();
+
+        drop(sibling);
+
+        assert!(primary.is_alive(&owner));
+        let ResidentEtsTableLookup::Live(current) = registry.resolve_name(&name) else {
+            panic!("the surviving owner's shared table remains registered")
+        };
+        assert!(Arc::ptr_eq(&current, &table));
+        let mut after = table.prepare_fixation_observation().unwrap();
+        assert!(after.advance(64).unwrap());
+        let observation = after.snapshot().unwrap();
+        assert_eq!(observation.total, 0);
+        assert!(observation.processes.is_empty());
+        assert_eq!(observation.time, None);
+        after.retire().unwrap();
     }
 
     #[test]

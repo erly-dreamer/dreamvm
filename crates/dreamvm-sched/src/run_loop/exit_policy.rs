@@ -241,7 +241,7 @@ impl Scheduler {
     /// `init/1` and later dies (e.g. max_restarts exceeded) leaves the table
     /// behind; the restarted supervisor's `:ets.new(Name, [named_table, ...])`
     /// then raises `:badarg` and the cascade repeats.
-    pub(super) fn cleanup_owned_ets_tables(&mut self, pid: &DreamPid) {
+    pub(crate) fn cleanup_owned_ets_tables(&mut self, pid: &DreamPid) {
         let settled = self
             .env
             .resident_ets_registry
@@ -568,6 +568,18 @@ impl Scheduler {
     ) -> std::thread::Result<()> {
         let pid = prepared.pid().clone();
         if !prepared.scheduler_cleanup_complete() {
+            let immediate_halt = matches!(self.env.halt_cell.get(), Some((_, crate::environment::HaltKind::Immediate)));
+            let mut attempt = 0;
+            if !immediate_halt { loop {
+                match prepared.advance_ets_fixation_exit(&self.env.resident_ets_registry, 64) {
+                    Ok(true) => break,
+                    Ok(false) => { attempt = 0; std::thread::yield_now(); }
+                    Err(dreamvm_ets::ResidentEtsFixationRejection::Allocation) => {
+                        crate::process_kernel::wait_selected_cleanup_admission(&mut attempt);
+                    }
+                    Err(failure) => panic!("withheld close fixation release violates its invariant: {failure:?}"),
+                }
+            } }
             let ports = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.close_owned_ports_with_reason(&pid, prepared.reason())
             }));
@@ -591,7 +603,13 @@ impl Scheduler {
                 Err(incident) => prepared.retain_preclose_panic(Err(incident)),
             }
             let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.cleanup_owned_ets_tables(&pid);
+                if immediate_halt {
+                    if let Some(incident) = self.env.resident_ets_registry.shutdown_owner_without_heir(&pid, drop) {
+                        std::panic::resume_unwind(incident);
+                    }
+                } else {
+                    self.cleanup_owned_ets_tables(&pid);
+                }
                 self.cleanup_owned_resources(&pid);
             }));
             prepared.retain_preclose_panic(cleanup);

@@ -4578,6 +4578,7 @@ enum ResidentEtsElementProjectionStep {
 #[allow(clippy::large_enum_variant)]
 enum ResidentEtsFoldSource {
     Hash(dreamvm_term::ResidentEtsHashSnapshot),
+    HashSlots(dreamvm_term::ResidentEtsHashSlotCursor),
     Ordered(dreamvm_ets::ResidentEtsOrderedSnapshotCursor),
 }
 
@@ -4767,6 +4768,9 @@ struct ResidentEtsPaginationRequest {
 struct ResidentEtsPagination {
     table: Arc<ResidentEtsTable>,
     limit: usize,
+    hash: bool,
+    slot: usize,
+    surplus: usize,
     chunk_size: i64,
     reverse_word: i64,
     reverse: bool,
@@ -16728,6 +16732,7 @@ struct ResidentEtsPageHeader {
     limit: i64,
     reverse: i64,
     overflow_count: i64,
+    slot: usize,
     program: Arc<SelectedTraceMatchProgram>,
     reference: dreamvm_term::Ref,
     payload: dreamvm_term::MagicPayload,
@@ -16737,29 +16742,49 @@ fn parse_resident_ets_page_header(
     context: &dreamvm_process::ProcessTermContext<'_>,
     registry: &ResidentEtsRegistry,
     word: ProcessWord,
+    hash: bool,
 ) -> Result<Option<ResidentEtsPageHeader>, ()> {
     with_selected_resident_term(context, word, |term| {
-        if term.tuple_arity().map_err(|_| ())? != Some(8) {
+        if term.tuple_arity().map_err(|_| ())? != Some(if hash { 6 } else { 8 }) {
             return Ok(None);
         }
         let limit = term
-            .with_tuple_element(3, |field| field.as_small())
+            .with_tuple_element(if hash { 2 } else { 3 }, |field| field.as_small())
             .map_err(|_| ())?
             .flatten();
-        let reverse = term
-            .with_tuple_element(6, |field| field.as_small())
-            .map_err(|_| ())?
-            .flatten();
+        let reverse = if hash {
+            Some(0)
+        } else {
+            term.with_tuple_element(6, |field| field.as_small())
+                .map_err(|_| ())?
+                .flatten()
+        };
         let overflow_count = term
-            .with_tuple_element(7, |field| field.as_small())
+            .with_tuple_element(if hash { 5 } else { 7 }, |field| field.as_small())
             .map_err(|_| ())?
             .flatten();
         let (Some(limit), Some(reverse), Some(overflow_count)) = (limit, reverse, overflow_count)
         else {
             return Ok(None);
         };
+        let slot = if hash {
+            if limit < 0 || overflow_count < 0 {
+                return Ok(None);
+            }
+            let slot = term
+                .with_tuple_element(1, |field| field.as_small())
+                .map_err(|_| ())?
+                .flatten();
+            match slot {
+                Some(-1) => 16,
+                Some(slot) if (0..=16).contains(&slot) => slot as usize,
+                _ => return Ok(None),
+            }
+        } else {
+            0
+        };
         let overflow = term
-            .with_tuple_element(5, |field| {
+            .with_tuple_element(if hash { 4 } else { 5 }, |field| {
                 Ok::<_, ()>(field.is_nil() || field.with_cons(|_, _| ()).map_err(|_| ())?.is_some())
             })
             .map_err(|_| ())?
@@ -16768,7 +16793,7 @@ fn parse_resident_ets_page_header(
             return Ok(None);
         }
         let program = term
-            .with_tuple_element(4, |field| {
+            .with_tuple_element(if hash { 3 } else { 4 }, |field| {
                 field
                     .with_magic_ref(|identity, payload| {
                         dreamvm_ets::SelectedEtsCompiledMatchSpec::from_reference(
@@ -16791,6 +16816,7 @@ fn parse_resident_ets_page_header(
             limit,
             reverse,
             overflow_count,
+            slot,
             program,
             reference,
             payload,
@@ -23264,22 +23290,41 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     }
                 } else {
                     let snapshot = table.hash().ok_or(ResidentEtsFailure::Table)?.snapshot();
-                    let remaining = snapshot.object_count();
-                    ResidentEtsFoldCursor {
-                        source: ResidentEtsFoldSource::Hash(
-                            snapshot
-                                .begin_objects(request.operation == ResidentEtsOperation::FoldRight)
-                                .map_err(|rejection| {
+                    if let Some(page) = holder.pagination.as_ref() {
+                        ResidentEtsFoldCursor {
+                            source: ResidentEtsFoldSource::HashSlots(
+                                snapshot.begin_slots(page.slot).map_err(|rejection| {
                                     if rejection
+                                        == dreamvm_term::ResidentEtsSetStoreRejection::Allocation
+                                    {
+                                        ResidentEtsFailure::Allocation
+                                    } else {
+                                        ResidentEtsFailure::Badarg
+                                    }
+                                })?,
+                            ),
+                            remaining: usize::MAX,
+                        }
+                    } else {
+                        let remaining = snapshot.object_count();
+                        ResidentEtsFoldCursor {
+                            source: ResidentEtsFoldSource::Hash(
+                                snapshot
+                                    .begin_objects(
+                                        request.operation == ResidentEtsOperation::FoldRight,
+                                    )
+                                    .map_err(|rejection| {
+                                        if rejection
                                         == dreamvm_term::ResidentEtsSetStoreRejection::Allocation
                                     {
                                         ResidentEtsFailure::Allocation
                                     } else {
                                         ResidentEtsFailure::Table
                                     }
-                                })?,
-                        ),
-                        remaining,
+                                    })?,
+                            ),
+                            remaining,
+                        }
                     }
                 }
             }
@@ -23477,17 +23522,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err((ResidentEtsFailure::StaleRequest, source));
         }
         if holder.pagination.as_ref().is_some_and(|page| page.resumed) {
+            let hash = holder.pagination.as_ref().expect("resume descriptor").hash;
             // Keep the exact continuation graph roles. These are immutable
             // aliases, not a second traversal or continuation authority.
             let paths = match (|| {
                 let mut paths = Vec::new();
+                let count = if hash { 1 } else { 3 };
                 paths
-                    .try_reserve_exact(3)
+                    .try_reserve_exact(count)
                     .map_err(|_| ResidentEtsFailure::Allocation)?;
-                if paths.capacity() != 3 {
+                if paths.capacity() != count {
                     return Err(ResidentEtsFailure::Allocation);
                 }
-                for index in [1, 2, 5] {
+                for &index in if hash { &[4][..] } else { &[1, 2, 5][..] } {
                     paths.push(
                         dreamvm_term::OwnedTermRolePath::root()
                             .tuple_field(index)
@@ -23516,6 +23563,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             };
             let mut roles = selection.into_roles();
             let overflow = roles.pop().expect("continuation accumulator role");
+            if hash {
+                let page = holder.pagination.as_mut().expect("hash continuation");
+                page.overflow = Some(overflow);
+                page.seek_complete = true;
+                let table = Arc::clone(&page.table);
+                holder.key_root = None;
+                holder.stage = ResidentEtsStage::FoldStart { table };
+                return Ok(());
+            }
             let end_condition = roles.pop().expect("continuation end role");
             let key = roles.pop().expect("continuation anchor role");
             let page = holder.pagination.as_mut().expect("validated continuation");
@@ -23593,7 +23649,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         source,
                         table.as_ref().expect("replacement table").keypos(),
                     )
-                } else if holder.pagination.is_some() {
+                } else if holder.pagination.as_ref().is_some_and(|page| !page.hash) {
                     SelectedTraceMatchCompileWorkspace::new_ets_ordered_match_spec(source)
                 } else {
                     SelectedTraceMatchCompileWorkspace::new_ets_match_spec(source)
@@ -24147,10 +24203,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .pagination
             .as_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
-        let exhausted = !page.chunked || page.overflow_count < page.chunk_size || !page.visited;
+        if page.hash && page.chunked {
+            page.surplus =
+                usize::try_from(page.overflow_count.saturating_sub(page.chunk_size).max(0))
+                    .map_err(|_| ResidentEtsFailure::Badarg)?;
+            if page.surplus > holder.match_results.len() {
+                return Err(ResidentEtsFailure::Badarg);
+            }
+        }
+        let exhausted = if page.hash {
+            !page.chunked || (page.slot == 16 && page.surplus == 0)
+        } else {
+            !page.chunked || page.overflow_count < page.chunk_size || !page.visited
+        };
         let extras = if !page.chunked {
             1
-        } else if exhausted {
+        } else if exhausted || page.hash {
             0
         } else {
             1 + usize::from(page.end_condition.is_some())
@@ -24160,7 +24228,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .try_reserve(extras)
             .map_err(|_| ResidentEtsFailure::Allocation)?;
         page.result_count = holder.match_results.len();
-        if !exhausted {
+        if !exhausted && !page.hash {
             let key = page
                 .last_key
                 .take()
@@ -24201,6 +24269,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let Some(page) = holder.pagination.as_mut() else {
             return Ok(false);
         };
+        if page.hash {
+            return Ok(false);
+        }
         if page.candidate_prepared {
             if page.seek_complete {
                 return Ok(false);
@@ -24387,6 +24458,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if self.advance_ets_page_buffer()? {
             return Ok(false);
         }
+        if let Some(page) = self
+            .resident_ets
+            .as_mut()
+            .and_then(|holder| holder.pagination.as_mut())
+            && page.hash
+            && page.resumed
+            && !page.visited
+            && page.chunked
+            && page.buffer_complete
+            && page.overflow_count >= page.chunk_size
+        {
+            page.stopped = true;
+        }
         if self.resident_ets.as_ref().is_some_and(|holder| {
             holder.pagination.as_ref().is_some_and(|page| page.stopped)
                 || (holder.pagination.is_some() && matches!(&holder.stage, ResidentEtsStage::FoldCursor { cursor } if cursor.remaining == 0))
@@ -24523,6 +24607,56 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
         let holder = self.resident_ets.as_mut().expect("validated holder");
         let next = match &mut holder.stage {
+            ResidentEtsStage::FoldCursor {
+                cursor:
+                    ResidentEtsFoldCursor {
+                        source: ResidentEtsFoldSource::HashSlots(cursor),
+                        remaining,
+                    },
+            } => {
+                let step =
+                    cursor.advance(usize::try_from(self.fcalls).unwrap_or(usize::MAX).min(64));
+                let work = match &step {
+                    Ok(
+                        dreamvm_term::ResidentEtsHashSlotStep::Pending { work }
+                        | dreamvm_term::ResidentEtsHashSlotStep::Object { work, .. }
+                        | dreamvm_term::ResidentEtsHashSlotStep::SlotEnd { work, .. }
+                        | dreamvm_term::ResidentEtsHashSlotStep::End { work },
+                    ) => *work,
+                    Err(failure) => failure.work,
+                };
+                self.fcalls = self
+                    .fcalls
+                    .saturating_sub(i32::try_from(work).unwrap_or(i32::MAX));
+                match step {
+                    Ok(dreamvm_term::ResidentEtsHashSlotStep::Object { object, .. }) => {
+                        Some(object)
+                    }
+                    Ok(dreamvm_term::ResidentEtsHashSlotStep::Pending { .. }) => return Ok(false),
+                    Ok(dreamvm_term::ResidentEtsHashSlotStep::SlotEnd { next_slot, .. }) => {
+                        let page = holder.pagination.as_mut().expect("slot page");
+                        page.slot = next_slot;
+                        page.stopped = page.chunked && page.overflow_count >= page.chunk_size;
+                        return Ok(false);
+                    }
+                    Ok(dreamvm_term::ResidentEtsHashSlotStep::End { .. }) => {
+                        *remaining = 0;
+                        holder.pagination.as_mut().expect("slot page").slot = 16;
+                        return Ok(false);
+                    }
+                    Err(failure) => {
+                        return Err(
+                            if failure.rejection
+                                == dreamvm_term::ResidentEtsSetStoreRejection::Allocation
+                            {
+                                ResidentEtsFailure::Allocation
+                            } else {
+                                ResidentEtsFailure::Table
+                            },
+                        );
+                    }
+                }
+            }
             ResidentEtsStage::FoldCursor {
                 cursor:
                     ResidentEtsFoldCursor {
@@ -26198,7 +26332,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .checked_add(1)
                     .ok_or(ResidentEtsFailure::StaleRequest)?;
             }
-            page.stopped = page.chunked && page.overflow_count == page.chunk_size;
+            if !page.hash {
+                page.stopped = page.chunked && page.overflow_count == page.chunk_size;
+            }
         }
         if matched && holder.operation != ResidentEtsOperation::Match {
             if holder.operation == ResidentEtsOperation::SelectReplace {
@@ -26451,6 +26587,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &ResidentEtsRequest,
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
+        if self
+            .resident_ets
+            .as_ref()
+            .and_then(|holder| holder.pagination.as_ref())
+            .is_some_and(|page| page.hash)
+        {
+            return self.advance_ets_hash_page_result(request);
+        }
         if self.fcalls <= 0 {
             return Ok(());
         }
@@ -26598,6 +26742,181 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 owned: Some(roots),
                 plan: Some(plan),
             };
+        }
+        Ok(())
+    }
+
+    // Hash pages stop only at canonical head-slot boundaries. Surplus results
+    // stay in the visible tuple6, never in a VM continuation directory.
+    fn advance_ets_hash_page_result(
+        &mut self,
+        request: &ResidentEtsRequest,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        if self.fcalls <= 0 {
+            return Ok(());
+        }
+        let budget = usize::try_from(self.fcalls).unwrap_or(usize::MAX).min(64);
+        let holder = self.resident_ets.as_mut().expect("hash page holder");
+        let page = holder
+            .pagination
+            .as_ref()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        let roots = holder.match_results.len();
+        let count = page.result_count;
+        let page_count = count
+            .checked_sub(page.surplus)
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        let scan_count = count
+            .checked_sub(page.buffered_count)
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        let source_index = |position: usize| {
+            if position < scan_count {
+                count - 1 - position
+            } else {
+                position - scan_count
+            }
+        };
+        let ResidentEtsStage::PageResult {
+            cursor,
+            session,
+            next,
+        } = &mut holder.stage
+        else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        if !page.hash || (cursor.remaining != 0 && !page.stopped) {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        let tid = page.table.continuation_tid();
+        let tid_payload = tid.payload();
+        let terminal = Atom::known("$end_of_table");
+        let progress = (|| {
+            if page.chunked && page.exhausted && count == 0 {
+                if *next == 0 {
+                    return Ok(
+                        match session.apply_bounded(
+                            dreamvm_term::SelectedTermBuildStep::Atom(&terminal),
+                            budget,
+                        )? {
+                            dreamvm_term::SelectedTermBuildProgress::Pending { work } => {
+                                (None, work)
+                            }
+                            dreamvm_term::SelectedTermBuildProgress::Complete { work } => {
+                                *next += 1;
+                                (None, work)
+                            }
+                        },
+                    );
+                }
+                return session.finish_bounded(budget);
+            }
+            if *next < page_count {
+                session.apply_existing_source_root(source_index(page.surplus + *next))?;
+                *next += 1;
+                return Ok((None, 1));
+            }
+            let offset = *next - page_count;
+            let step = if offset == 0 {
+                if !page.chunked {
+                    session.apply_existing_source_root(count)?;
+                    *next += 1;
+                    return Ok((None, 1));
+                }
+                Some(dreamvm_term::SelectedTermBuildStep::Nil)
+            } else if offset == 1 {
+                Some(dreamvm_term::SelectedTermBuildStep::List(page_count))
+            } else if !page.chunked {
+                None
+            } else if page.exhausted {
+                match offset {
+                    2 => Some(dreamvm_term::SelectedTermBuildStep::Atom(&terminal)),
+                    3 => Some(dreamvm_term::SelectedTermBuildStep::Tuple(2)),
+                    _ => None,
+                }
+            } else {
+                let (reference, payload) = page
+                    .program_reference
+                    .as_ref()
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                match offset {
+                    2 => Some(dreamvm_term::SelectedTermBuildStep::MagicReference {
+                        reference: tid.identity(),
+                        payload: &tid_payload,
+                    }),
+                    3 => Some(dreamvm_term::SelectedTermBuildStep::Small(
+                        if page.slot == 16 {
+                            -1
+                        } else {
+                            page.slot as i64
+                        },
+                    )),
+                    4 => Some(dreamvm_term::SelectedTermBuildStep::Small(page.chunk_size)),
+                    5 => Some(dreamvm_term::SelectedTermBuildStep::MagicReference {
+                        reference,
+                        payload,
+                    }),
+                    n if n < 6 + page.surplus => {
+                        let position = if page.resumed {
+                            page.surplus - 1 - (n - 6)
+                        } else {
+                            n - 6
+                        };
+                        session.apply_existing_source_root(source_index(position))?;
+                        *next += 1;
+                        return Ok((None, 1));
+                    }
+                    n if n == 6 + page.surplus => Some(dreamvm_term::SelectedTermBuildStep::Nil),
+                    n if n == 7 + page.surplus => {
+                        Some(dreamvm_term::SelectedTermBuildStep::List(page.surplus))
+                    }
+                    n if n == 8 + page.surplus => Some(dreamvm_term::SelectedTermBuildStep::Small(
+                        i64::try_from(page.surplus)
+                            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )),
+                    n if n == 9 + page.surplus => {
+                        Some(dreamvm_term::SelectedTermBuildStep::Tuple(6))
+                    }
+                    n if n == 10 + page.surplus => {
+                        Some(dreamvm_term::SelectedTermBuildStep::Tuple(2))
+                    }
+                    _ => None,
+                }
+            };
+            match step {
+                Some(step) => Ok(match session.apply_bounded(step, budget)? {
+                    dreamvm_term::SelectedTermBuildProgress::Pending { work } => (None, work),
+                    dreamvm_term::SelectedTermBuildProgress::Complete { work } => {
+                        *next += 1;
+                        (None, work)
+                    }
+                }),
+                None => session.finish_bounded(budget),
+            }
+        })();
+        let (plan, charged) = match progress {
+            Ok(progress) => progress,
+            Err(rejection) => {
+                *session = dreamvm_term::SelectedTermBuildSession::with_source_root_count(roots);
+                *next = 0;
+                return Err(if rejection == RegionSetTermBuildRejection::Allocation {
+                    ResidentEtsFailure::Allocation
+                } else {
+                    ResidentEtsFailure::Projection
+                });
+            }
+        };
+        self.fcalls = self
+            .fcalls
+            .saturating_sub(i32::try_from(charged).unwrap_or(i32::MAX));
+        if let Some(plan) = plan {
+            let roots = core::mem::take(&mut holder.match_results);
+            self.withdraw_ets_clear_receipt();
+            self.resident_ets.as_mut().expect("hash page holder").stage =
+                ResidentEtsStage::ResultImport {
+                    owned: Some(roots),
+                    plan: Some(plan),
+                };
         }
         Ok(())
     }
@@ -64167,6 +64486,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("whereis", 1) => (ResidentEtsOperation::Whereis, "whereis"),
                 ("rename", 2) => (ResidentEtsOperation::Rename, "rename"),
                 ("setopts", 2) => (ResidentEtsOperation::SetOptions, "setopts"),
+                ("safe_fixtable", 2) => (ResidentEtsOperation::Fixation, "safe_fixtable"),
                 ("first", 1) => (ResidentEtsOperation::RawFirst, "first"),
                 ("last", 1) => (ResidentEtsOperation::RawLast, "last"),
                 ("next", 2) => (ResidentEtsOperation::RawNext, "next"),
@@ -64700,6 +65020,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         holder.pagination = Some(ResidentEtsPagination {
                             table: Arc::clone(&table),
                             limit: 0,
+                            hash: table.ordered().is_none(),
+                            slot: 0,
+                            surplus: 0,
                             chunk_size: 0,
                             reverse_word: 0,
                             reverse: false,
@@ -64725,8 +65048,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             terms,
                             registry,
                             self.process.x_regs[0],
+                            table.ordered().is_none(),
                         ) {
-                            Ok(Some(header)) if table.ordered().is_some() => header,
+                            Ok(Some(header)) => header,
                             Ok(_) => {
                                 self.process.withdraw_ets_clear_receipt();
                                 self.process
@@ -64753,6 +65077,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         page.reverse_word = header.reverse;
                         page.reverse = header.reverse != 0;
                         page.overflow_count = header.overflow_count;
+                        page.slot = header.slot;
                         page.program_reference = Some((header.reference, header.payload));
                         holder.match_program = Some(header.program);
                         holder.stage = ResidentEtsStage::MatchPatternDetach { table: Some(table) };
@@ -65164,6 +65489,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         holder.pagination = Some(ResidentEtsPagination {
                             table: Arc::clone(&table),
                             limit: 0,
+                            hash: table.ordered().is_none(),
+                            slot: 0,
+                            surplus: 0,
                             chunk_size: 0,
                             reverse_word: i64::from(
                                 operation == ResidentEtsOperation::SelectReverse,
@@ -65195,7 +65523,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     .and_then(|value| usize::try_from(value).ok()))
                             });
                         let limit = match limit {
-                            Ok(Some(limit)) if table.ordered().is_some() => limit,
+                            Ok(Some(limit)) => limit,
                             Ok(_) => {
                                 self.process.withdraw_ets_clear_receipt();
                                 self.process
@@ -76242,6 +76570,156 @@ mod tests {
             }
         }
         activated_empty_test_module("test", instructions, label_offsets)
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn raw_cursor_cancellation_retires_deleted_table_resources_after_scope() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct CursorResource {
+            drops: Arc<AtomicUsize>,
+            in_scope: Arc<AtomicBool>,
+            dropped_in_scope: Arc<AtomicBool>,
+        }
+        impl Drop for CursorResource {
+            fn drop(&mut self) {
+                self.dropped_in_scope
+                    .store(self.in_scope.load(Ordering::SeqCst), Ordering::SeqCst);
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl dreamvm_term::ErasedResource for CursorResource {
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn force_close(&self) {}
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let atoms = Arc::new(make_atom_table());
+        let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+        let domain = activation
+            .server
+            .lock()
+            .unwrap()
+            .vm_identity_domain()
+            .clone();
+        let portable = lower_test_module(
+            dreamvm_test_fixtures::fixture_bytes("arith"),
+            &BifTable::new(),
+        );
+        let name = portable.module_name().clone();
+        let module = activation.publish(
+            Arc::new(portable),
+            dreamvm_loader::LoadedModuleInfo {
+                name,
+                md5: [0; 16],
+                on_load: None,
+            },
+            None,
+        );
+        let pid = domain.mint_pid(1, 0).unwrap();
+        let registry = Arc::new(ResidentEtsRegistry::new(domain));
+        let prepared = registry
+            .prepare_create(dreamvm_ets::ResidentEtsCreateRequest::new(
+                erly_symbols::Atom::known("raw_cursor_resource"),
+                pid.clone(),
+                dreamvm_ets::ResidentEtsCreateOptions::default(),
+            ))
+            .unwrap_or_else(|_| panic!("same-VM table admission"));
+        let table = registry
+            .commit_create(prepared)
+            .unwrap_or_else(|_| panic!("indexed table publication"));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let in_scope = Arc::new(AtomicBool::new(false));
+        let dropped_in_scope = Arc::new(AtomicBool::new(false));
+        let resource = dreamvm_term::ResourceRef::from_erased(
+            Arc::new(CursorResource {
+                drops: Arc::clone(&drops),
+                in_scope: Arc::clone(&in_scope),
+                dropped_in_scope: Arc::clone(&dropped_in_scope),
+            }),
+            "raw_cursor_resource",
+        );
+        let plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+            let key = builder.small(1)?;
+            let resource = builder.resource(resource)?;
+            let row = builder.tuple(&[key, resource])?;
+            builder.select_result(row)
+        })
+        .unwrap();
+        let (row, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            &activation.lease,
+            plan,
+            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+        )
+        .unwrap();
+        assert!(!incident);
+        let hash = table.hash().unwrap();
+        let mutation = hash
+            .snapshot()
+            .query(1)
+            .unwrap()
+            .prepare_missing_insert(
+                dreamvm_term::OwnedTerm::portable_small(1).unwrap(),
+                vec![row],
+                0,
+            )
+            .unwrap_or_else(|_| panic!("one complete resource row prepares"));
+        hash.commit(mutation)
+            .unwrap_or_else(|_| panic!("one resource row publishes"));
+
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&activation.lease).unwrap();
+        let mut process = heap.with_term_scope(|scope| Process::new_in_term_scope(pid, scope));
+        process
+            .begin_ets_settlement(
+                test_dispatch_borrow(&module),
+                ResidentEtsOperation::RawNext,
+                Arc::clone(&registry),
+            )
+            .unwrap();
+        process.resident_ets.as_mut().unwrap().stage = ResidentEtsStage::RawKeys {
+            cursor: table.begin_raw_keys(false).unwrap(),
+            ordered: false,
+            seen_anchor: false,
+            candidate_live: true,
+        };
+        let delete = registry
+            .prepare_delete(Arc::clone(&table))
+            .unwrap_or_else(|_| panic!("exact table deletion prepares"));
+        let removed = registry
+            .commit_delete(delete)
+            .unwrap_or_else(|_| panic!("exact table deletion commits"));
+        drop(removed);
+        drop(table);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "cursor retains the final resource row"
+        );
+        let request = process.ets_request().unwrap();
+        in_scope.store(true, Ordering::SeqCst);
+        let retirement = heap.with_term_scope(|_scope| {
+            process.abort_ets_settlement(request).unwrap();
+            let retirement = process
+                .take_ets_clear_retirement()
+                .expect("cancelled raw cursor enters existing receipt");
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                0,
+                "cancellation cannot retire sources under the term scope"
+            );
+            retirement
+        });
+        in_scope.store(false, Ordering::SeqCst);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        retirement.retire().unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(!dropped_in_scope.load(Ordering::SeqCst));
+        assert!(process.take_ets_clear_retirement().is_none());
     }
 
     // Constructed state tests retain only canonical immediates before admission.

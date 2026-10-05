@@ -2239,8 +2239,11 @@ ordered cursor; no continuation registry or retained table snapshot exists.
 Signed continuation scalars and exact end/accumulator graph roles remain
 retained across refusal. Buffered cells advance one at a time, and each prior
 cursor retires in the existing postlease seat. Result construction preserves
-OTP's equality stop and chunk-zero accumulator ordering. Hash pagination
-remains unjoined pending its current key-anchor consumer.
+OTP's equality stop and chunk-zero accumulator ordering. Hash pagination uses
+the canonical physical head-slot cursor and completes each slot before
+splitting surplus results into the visible tuple6. Resume qualifies a fresh
+version at that same head slot; no dense object ordinal or saved version is
+published. Each cursor outcome, including refusal, debits its reported work.
 
 Selected `ets:select_replace/2` admits write access and rejects bag tables
 before compiling its source. Set, ordered-set, and duplicate-bag tables use

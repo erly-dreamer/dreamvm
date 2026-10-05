@@ -3212,6 +3212,52 @@ impl ResidentStore {
             .expect("an idle resident callback observes a coherent store")
     }
 
+    /// The physical arena extent for an owner-local teardown walk.
+    ///
+    /// The caller captures this bound before closing residents. It carries no
+    /// borrowed process or staged PID collection across cleanup.
+    #[cfg(feature = "beam")]
+    pub(crate) fn shutdown_resident_seat_count(&self) -> usize {
+        self.arena.len()
+    }
+
+    /// Observe one canonical arena seat before owner-local teardown.
+    ///
+    /// Vacant seats return `None`. A live seat validates its current directory
+    /// and attachment identity, then returns an owned PID so every process
+    /// borrow ends before the caller advances cleanup or retires resources.
+    /// The caller must settle abandoned leases before starting this walk.
+    #[cfg(feature = "beam")]
+    pub(crate) fn shutdown_resident_pid_at_seat(
+        &self,
+        seat: usize,
+    ) -> Result<Option<Pid>, ResidentSeatError> {
+        let slot = self
+            .arena
+            .get(seat)
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if matches!(slot.membership, Membership::Vacant { .. }) {
+            return Ok(None);
+        }
+        let indexed = self
+            .index
+            .get(&slot.key)
+            .copied()
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if indexed.index() != seat {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        self.current_address(indexed)?;
+        Ok(Some(
+            slot.body
+                .as_ref()
+                .ok_or(ResidentSeatError::StaleDirectory)?
+                .process
+                .pid
+                .clone(),
+        ))
+    }
+
     /// The number of residents this owner holds.
     pub(crate) fn resident_count(&self) -> usize {
         self.index.len()

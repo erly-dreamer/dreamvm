@@ -344,6 +344,14 @@ continuations() ->
         {Page, element(2, Next), element(6, Next), element(8, Next),
          ets:select(setelement(4, B, 0))}
     end),
+    p("sel3_bag_surplus", fun() ->
+        T = ets:new(t, [bag]),
+        ets:insert(T, [{k, N} || N <- lists:seq(1, 7)]),
+        {Page, C} = ets:select(T, [{'_', [], ['$_']}], 2),
+        Rest = element(5, C),
+        {length(Page), lists:sort(drain({Page, C})),
+         Rest =:= element(5, C)}
+    end),
     p("sel3_eot", fun() ->
         T = ets:new(t, [set]), ets:insert(T, {a, 1}),
         drain(ets:select(T, [{'_', [], ['$_']}], 5))

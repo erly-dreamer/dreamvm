@@ -3243,8 +3243,6 @@ scratch refusal uses the existing finite backoff. Displaced global-table
 versions and stale requests retire outside resident leases before the next
 slice, so writer churn cannot accumulate a retirement backlog. Remaining
 scan and request sources retire through the existing postphysical cleanup.
-Scheduler teardown still requires its separate fixation cleanup join before
-the public fixation producer can be enabled.
 
 Rust-host send recipe normalization runs before the resident callback scope.
 A failed prepared send returns its original owner to the outer FIFO driver for
@@ -3538,6 +3536,15 @@ while its pending terminal still owns the unfinished startup cleanup. Halt
 moves that exact pending terminal and retires its source, rather than minting
 a fresh startup proof from the resulting taskless body. Fresh terminals still
 validate startup kind, generation, and installed attachment together.
+Ordinary scheduler-local teardown releases every local process's ETS
+fixations before irreversible cleanup, including fixations on tables owned
+by surviving siblings. Cleanup retains its exact scan and request across
+allocation refusal and waits synchronously using finite retry backoff.
+Sustained refusal can delay `Drop`; it never skips release or reports a
+successful teardown with retained fixations. This wait holds no resident
+borrow or registry guard. Committed whole-VM `Immediate` halt keeps its
+separate allocation-free owner-table deletion law and suppresses heir
+publication; init/drain shutdown preserves ordinary table ownership transfer.
 Each scheduler then releases one exact environment owner. Only
 the last release seals shared code and term admission before settling its
 terminal effects; dropping an individual sibling leaves the surviving VM open.

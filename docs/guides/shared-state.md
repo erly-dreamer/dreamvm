@@ -73,13 +73,29 @@ A caveat worth planning around: a table dies with its owning process. If BEAM
 code owns the table, a Rust reader must handle the table disappearing during a
 restart.
 
-For an `ordered_set`, BEAM code can read bounded pages with
+BEAM code can read bounded pages with
 `ets:select(Table, MatchSpec, Limit)`, then call `ets:select(Continuation)`
 until it returns `'$end_of_table'`. `match/3`, `match_object/3`, and
 `select_reverse/3` use the same continuation protocol. A continuation reads
 the current table on each call; it does not freeze the table. The table must
-remain accessible to the calling process. Hash-table pagination is not yet
-available.
+remain accessible to the calling process. A hash-table page can retain surplus
+matches from a bucket in its continuation; the next call consumes them.
+
+Keep a hash table fixed when deleting keys during `first/1` and `next/2`
+navigation:
+
+```erlang
+ets:safe_fixtable(Table, true),
+try walk_keys(Table, ets:first(Table))
+after ets:safe_fixtable(Table, false)
+end.
+```
+
+Fixation keeps deleted keys usable as `next/2` origins without exposing deleted
+rows. Each process has a nested fixation count; balance every successful fix
+with an unfix. Process exit releases that process's remaining fixes.
+`ets:info(Table, safe_fixed)` reports the current fixation state and holders.
+Fixation does not freeze the table's contents.
 
 ## `persistent_term` for read-mostly data
 

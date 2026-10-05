@@ -3992,8 +3992,7 @@ impl ResidentEtsRegistry {
         ResidentEtsOwnerExitBatch { transfers, retired }
     }
 
-    /// Retire every table owned by one process at the selected `HaltCalled`
-    /// terminal.
+    /// Retire every table owned by one process after committed immediate halt.
     ///
     /// OTP suppresses heir transfer once global halt has committed. This
     /// operation removes each matching table from the table, name, and
@@ -4001,9 +4000,10 @@ impl ResidentEtsRegistry {
     /// Each exact table owner is handed to `retire` after its indexes are gone;
     /// a retirement panic is retained while later tables continue closing.
     ///
-    /// The selected run loop may use this only after `HaltCalled` has committed
-    /// the whole-VM halt. It is not an authority for scheduler teardown or
-    /// init/drain shutdown. Ordinary process exit must use
+    /// Callers may use this only after the shared whole-VM `Immediate` halt
+    /// becomes authoritative, through `HaltCalled` or an explicit global halt
+    /// request. It is not an authority for ordinary scheduler-local teardown
+    /// or init/drain shutdown. Ordinary process exit must use
     /// [`Self::handle_owner_exit`] so a live heir still receives ownership.
     ///
     /// # Panics
@@ -4065,10 +4065,15 @@ impl ResidentEtsRegistry {
             let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 retire(table);
             }));
-            if let Err(incident) = retired
-                && first_incident.is_none()
-            {
-                first_incident = Some(incident);
+            if let Err(incident) = retired {
+                if first_incident.is_none() {
+                    first_incident = Some(incident);
+                } else if let Err(secondary) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                {
+                    // A later payload cannot interrupt the remaining owner scan.
+                    std::mem::forget(secondary);
+                }
             }
         }
         first_incident

@@ -10924,6 +10924,65 @@ struct PreparedEtsFixationExit {
 
 #[cfg(feature = "beam")]
 impl PreparedEtsFixationExit {
+    fn advance(
+        &mut self,
+        registry: &dreamvm_ets::ResidentEtsRegistry,
+        budget: usize,
+    ) -> Result<bool, dreamvm_ets::ResidentEtsFixationRejection> {
+        use dreamvm_ets::{
+            ResidentEtsFixationExitStep as Step, ResidentEtsFixationRejection as Failure,
+        };
+        let state = self;
+        if state.complete {
+            return Ok(true);
+        }
+        if state.request.is_none() {
+            match registry.advance_fixation_exit(&mut state.scan, budget)? {
+                Step::Pending => return Ok(false),
+                Step::Request(request) => state.request = Some(request),
+                Step::Complete => {
+                    state.complete = true;
+                    return Ok(true);
+                }
+            }
+        }
+        let request = state
+            .request
+            .as_mut()
+            .expect("the scan retains one exact release request");
+        match registry.advance_fixation(request, budget) {
+            Ok(false) => return Ok(false),
+            Ok(true) => {}
+            Err(Failure::Stale) => {
+                let retry = request.retry_request();
+                state.retirement = state.request.replace(retry);
+                return Ok(false);
+            }
+            Err(failure) => return Err(failure),
+        }
+        match registry.commit_fixation(
+            request,
+            dreamvm_ets::ResidentEtsFixationTime {
+                monotonic: 0,
+                timestamp: [0; 3],
+            },
+        ) {
+            Ok(displaced) => {
+                state.displaced = displaced;
+                state.retirement = state.request.take();
+            }
+            Err(Failure::Stale) => {
+                let retry = request.retry_request();
+                state.retirement = state.request.replace(retry);
+            }
+            Err(Failure::Badarg) => {
+                // The exact table can disappear while the admitted scan yields.
+                state.retirement = state.request.take();
+            }
+            Err(failure) => return Err(failure),
+        }
+        Ok(false)
+    }
     fn retire_step(&mut self) -> std::thread::Result<()> {
         let mut first = None;
         retain_first_panic(
@@ -10951,6 +11010,58 @@ impl PreparedEtsFixationExit {
         retain_first_panic(self.scan.retire(), &mut first);
         first.map_or(Ok(()), Err)
     }
+}
+
+/// Local teardown retains its exact scan until cleanup admission succeeds.
+/// No resident or registry guard is held while waiting for allocator capacity.
+#[cfg(feature = "beam")]
+pub(crate) fn release_selected_ets_fixations_for_teardown(
+    registry: &dreamvm_ets::ResidentEtsRegistry,
+    pid: &DreamPid,
+) -> std::thread::Result<()> {
+    use dreamvm_ets::ResidentEtsFixationRejection as Failure;
+    let mut attempt = 0;
+    let scan = loop {
+        match registry.begin_fixation_exit(pid.clone()) {
+            Ok(scan) => break scan,
+            Err(Failure::Allocation) => wait_selected_cleanup_admission(&mut attempt),
+            Err(failure) => {
+                panic!("local teardown fixation admission violates its invariant: {failure:?}")
+            }
+        }
+    };
+    let mut state = PreparedEtsFixationExit {
+        scan,
+        request: None,
+        retirement: None,
+        displaced: None,
+        complete: false,
+    };
+    let mut first = None;
+    loop {
+        retain_first_panic(state.retire_step(), &mut first);
+        match state.advance(registry, 64) {
+            Ok(true) => break,
+            Ok(false) => {
+                attempt = 0;
+                std::thread::yield_now();
+            }
+            Err(Failure::Allocation) => wait_selected_cleanup_admission(&mut attempt),
+            Err(failure) => {
+                panic!("local teardown fixation release violates its invariant: {failure:?}")
+            }
+        }
+    }
+    retain_first_panic(state.retire(), &mut first);
+    first.map_or(Ok(()), Err)
+}
+
+#[cfg(feature = "beam")]
+pub(crate) fn wait_selected_cleanup_admission(attempt: &mut u8) {
+    *attempt = attempt.saturating_add(1);
+    std::thread::sleep(std::time::Duration::from_millis(
+        selected_owner_exit_retry_delay_ms(*attempt),
+    ));
 }
 
 pub(crate) struct PreparedSelectedResidentCloseState {
@@ -11006,9 +11117,7 @@ impl PreparedSelectedResidentTerminal {
         registry: &dreamvm_ets::ResidentEtsRegistry,
         budget: usize,
     ) -> Result<bool, dreamvm_ets::ResidentEtsFixationRejection> {
-        use dreamvm_ets::{
-            ResidentEtsFixationExitStep as Step, ResidentEtsFixationRejection as Failure,
-        };
+        use dreamvm_ets::ResidentEtsFixationRejection as Failure;
         if self.prepared.cleanup.ets_fixation_exit.is_empty() {
             self.prepared
                 .cleanup
@@ -11029,56 +11138,7 @@ impl PreparedSelectedResidentTerminal {
         }
         let incident = self.prepared.cleanup.ets_fixation_exit[0].retire_step();
         self.retain_preclose_panic(incident);
-        let state = &mut self.prepared.cleanup.ets_fixation_exit[0];
-        if state.complete {
-            return Ok(true);
-        }
-        if state.request.is_none() {
-            match registry.advance_fixation_exit(&mut state.scan, budget)? {
-                Step::Pending => return Ok(false),
-                Step::Request(request) => state.request = Some(request),
-                Step::Complete => {
-                    state.complete = true;
-                    return Ok(true);
-                }
-            }
-        }
-        let request = state
-            .request
-            .as_mut()
-            .expect("the scan retains one exact release request");
-        match registry.advance_fixation(request, budget) {
-            Ok(false) => return Ok(false),
-            Ok(true) => {}
-            Err(Failure::Stale) => {
-                let retry = request.retry_request();
-                state.retirement = state.request.replace(retry);
-                return Ok(false);
-            }
-            Err(failure) => return Err(failure),
-        }
-        match registry.commit_fixation(
-            request,
-            dreamvm_ets::ResidentEtsFixationTime {
-                monotonic: 0,
-                timestamp: [0; 3],
-            },
-        ) {
-            Ok(displaced) => {
-                state.displaced = displaced;
-                state.retirement = state.request.take();
-            }
-            Err(Failure::Stale) => {
-                let retry = request.retry_request();
-                state.retirement = state.request.replace(retry);
-            }
-            Err(Failure::Badarg) => {
-                // The exact table can disappear while the admitted scan yields.
-                state.retirement = state.request.take();
-            }
-            Err(failure) => return Err(failure),
-        }
-        Ok(false)
+        self.prepared.cleanup.ets_fixation_exit[0].advance(registry, budget)
     }
 
     fn new(
@@ -12254,7 +12314,7 @@ fn finish_prepared_resident_terminal_with_test_claim(
     finish_prepared_resident_terminal_with_claim(lease, prepared, hosts, fibers, claim)
 }
 
-fn retain_first_panic(
+pub(crate) fn retain_first_panic(
     result: std::thread::Result<()>,
     first: &mut Option<Box<dyn std::any::Any + Send>>,
 ) {
@@ -72830,6 +72890,19 @@ impl ProcessKernel {
     // -----------------------------------------------------------------------
     // Resident enumeration
     // -----------------------------------------------------------------------
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn shutdown_resident_seat_count(&self) -> usize {
+        self.residents.shutdown_resident_seat_count()
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn shutdown_resident_pid_at_seat(
+        &self,
+        seat: usize,
+    ) -> Result<Option<DreamPid>, ResidentSeatError> {
+        self.residents.shutdown_resident_pid_at_seat(seat)
+    }
 
     /// Every resident PID this owner holds.
     pub(crate) fn resident_pids(&self) -> Vec<DreamPid> {

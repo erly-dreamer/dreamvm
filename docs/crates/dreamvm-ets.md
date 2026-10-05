@@ -230,15 +230,14 @@ Task destruction and retires them after resident and directory close. OTP
 returns a non-`undefined` continuation argument unchanged after table and write
 access checks; that branch performs no additional clear.
 
-## Fixation ownership prerequisite
+## Fixation ownership
 
 Canonical table metadata contains the per-process nested fixation counts and
 first-fixer clock values. A root-free prepared fixation receipt retains the
 exact table and caller until publication or postlease retirement. This
-prerequisite does not activate `safe_fixtable/2`: metadata publication must join
-the same-generation hash-version mode, deleted-key anchors, final-unfix purge,
-and non-owner process-exit release before the producer is enabled. Hash anchors
-will occupy the existing key seat with an empty object bucket; they must not
+transaction joins the same-generation hash-version mode, deleted-key anchors,
+final-unfix purge, and non-owner process-exit release. Hash anchors
+occupy the existing key seat with an empty object bucket; they do not
 become visible rows or a second snapshot owner.
 
 The hash prerequisite propagates the derived anchor mode through immutable
@@ -259,10 +258,11 @@ vector for postlease retirement. Fixed-table clear receipts advance the same bou
 replacement becomes committable; ordinary clears retain constant preparation.
 Canonical hash key cursors return the retained key and a live-bucket flag, so
 navigation can validate a deleted anchor without exposing it as a live row.
-The interpreter clear-progress and raw-live consumers, non-owner exit release
-and fixation info encoding are still unjoined; `safe_fixtable/2` remains
-inactive. Ordinary unfixed mutations
-retain their existing behavior.
+The interpreter advances fixed clear preparation before its result build and
+raw navigation skips empty anchors while accepting a deleted fixed key as a
+navigation origin. Bounded fixation-info builders encode the canonical
+snapshot through the existing inventoried result tail. Ordinary unfixed
+mutations retain their existing behavior.
 
 Exit fixation preparation admits the existing live directory handle snapshot
 before irreversible cleanup. Subsequent steps resolve nonreused internal
@@ -273,8 +273,9 @@ caller's current private-table read access. A stale request can be prepared
 again while its old sources remain explicitly owned for postlease retirement.
 The terminal consumer must settle and retire each receipt and displaced
 version before advancing the next identity, then run owner deletion or heir
-transfer. The scheduler exit consumer and fixation-info encoding remain
-unjoined, so fixation dispatch remains inactive.
+transfer. Ordinary local scheduler teardown uses the same release receipt
+before resident close, while committed whole-VM immediate halt deletes owned
+tables without heir publication.
 
 Fixation info preparation captures revision, list length, total and first-fix
 clock roles under the metadata guard, then admits its detached list storage
