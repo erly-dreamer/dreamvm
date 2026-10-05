@@ -296,10 +296,11 @@ impl Encode for SelectedEtsOwnerTransferEvent {
 
 /// Queue one already-committed selected ETS ownership transfer.
 ///
-/// The recipient is both the exact resident-generation subject and mailbox
-/// destination. A stale recipient or sealed ingress returns the unchanged
-/// semantic source for one contained retirement; destination capacity refusal
-/// instead retains it inside the ordinary host-send retry owner.
+/// The canonical directory qualifies the recipient before system publication.
+/// A missing recipient or sealed ingress returns the unchanged source for
+/// contained retirement. Destination refusal retains it at the existing FIFO
+/// cutoff. Immutable PID identity prevents delivery to a replacement process;
+/// this runtime notification emits no native sender trace.
 pub(crate) fn queue_selected_ets_owner_transfer(
     sender: &dreamvm_node_substrate::HostOpSender,
     transfer: dreamvm_ets::ResidentEtsOwnerTransfer,
@@ -311,11 +312,7 @@ pub(crate) fn queue_selected_ets_owner_transfer(
             previous_owner,
             data,
         });
-    match sender.send_selected_host_source(
-        recipient.clone(),
-        dreamvm_node_substrate::SendDest::LocalPid(recipient),
-        source,
-    ) {
+    match sender.send_selected_system_source(recipient, source) {
         Ok(()) => true,
         Err(source) => {
             if source.retire_with_incident().is_some() {

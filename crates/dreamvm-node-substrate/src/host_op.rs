@@ -1160,8 +1160,45 @@ impl HostOpSender {
         self.send_recover(op)
     }
 
-    /// Queue one move-only semantic send for the subject's exact current
-    /// resident generation, returning the source unchanged on rejection.
+    /// Queue a runtime-authored message to an existing resident recipient.
+    ///
+    /// The recipient is qualified by this VM's canonical PID directory.
+    /// PIDs are not reused; a recipient that exits after enqueue is discarded
+    /// by destination route validation. This lane does not emit sender traces.
+    ///
+    /// # Errors
+    /// Returns the unchanged source when the recipient is absent or ingress
+    /// refuses the operation.
+    #[doc(hidden)]
+    pub fn send_selected_system_source(
+        &self,
+        recipient: Pid,
+        source: SelectedHostSendSource,
+    ) -> Result<(), SelectedHostSendSource> {
+        let Some(directory) = self.pid_directory_handle() else {
+            return Err(source);
+        };
+        if directory.directory_generation(&recipient).is_none() {
+            return Err(source);
+        }
+        self.send_recover(HostOp::OffVmSendSource {
+            from: recipient.clone(),
+            dest: SendDest::LocalPid(recipient),
+            source,
+        })
+        .map_err(|rejected| {
+            let HostOp::OffVmSendSource { source, .. } = rejected.into_op() else {
+                unreachable!("a rejected system publication retains its exact source");
+            };
+            source
+        })
+    }
+
+    /// Queue one move-only semantic send for a registered native Rust host's
+    /// exact current resident generation, returning the source on rejection.
+    ///
+    /// The subject must have a native host attachment. Enqueue acceptance is
+    /// not delivery acknowledgement; the host may exit before consumption.
     ///
     /// # Errors
     ///
@@ -1382,8 +1419,11 @@ impl HostOpSender {
         })
     }
 
-    /// Queue one move-only semantic reply for the subject's exact current
-    /// resident generation, returning both target and source on rejection.
+    /// Queue one move-only semantic reply for a registered native Rust host's
+    /// exact current resident generation, returning its sources on rejection.
+    ///
+    /// The subject must have a native host attachment. Enqueue acceptance is
+    /// not delivery acknowledgement; the host may exit before consumption.
     ///
     /// # Errors
     ///

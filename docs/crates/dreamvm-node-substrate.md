@@ -33,6 +33,14 @@ migration selector or alternate owning-term effect lane remains.
 This crate does not own process state. It describes requests and translates
 erly's substrate operations into those requests.
 
+Selected host send and reply sources require a registered native host subject.
+Their enqueue receipt does not acknowledge destination delivery. Runtime-authored
+ETS ownership notifications instead use recipient-qualified system publication
+through the existing off-VM FIFO. The canonical PID directory rejects absent
+recipients before enqueue; immutable PID identities and destination route
+validation handle recipient exit afterward. System publication retains the
+original source through refusal and emits no native sender trace.
+
 Allocator observations use the normal scheduler query ingress. A request binds
 an exact VM domain and normal home to an allocation-complete canonical message
 delivery, then acknowledges only that home's publication attempt. A foreign

@@ -13053,7 +13053,21 @@ mod tests {
         use dreamvm_node_substrate::{SelectedHostSendSource, SendDest};
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
-        let sender = sched.test_admit_resident(SpawnOpts::default());
+        struct Sender;
+        impl dreamvm_rust_process::RustProcess for Sender {
+            fn handle_message_owned(
+                &mut self,
+                _message: dreamvm_term::OwnedTerm,
+            ) -> Vec<dreamvm_term::OwnedTerm> {
+                Vec::new()
+            }
+        }
+        let sender = sched
+            .admit_root_rust_host(
+                Sender,
+                crate::RootRustHostConfig::new(SpawnOpts::default(), "gen_server"),
+            )
+            .expect("the native sender is registered");
         let target = sched.test_admit_resident(SpawnOpts::default());
         let tracer = sched.test_admit_resident(SpawnOpts::default());
         sched
@@ -13071,12 +13085,17 @@ mod tests {
                 SelectedHostSendSource::from_typed(42_i64),
             )
             .unwrap_or_else(|_| panic!("the exact native sender generation accepts its send"));
-        let _ = sched.run_one();
+        // The exact host source retains preflight, construction, detach and
+        // publication stages. Observe completion through their ordinary owner.
+        for _ in 0..400 {
+            let _ = sched.run_one();
+        }
 
         let events: Vec<_> =
             std::iter::from_fn(|| sched.test_take_mailbox_message(&tracer).unwrap())
                 .map(|event| dreamvm_etf::owned_to_etf(event).unwrap())
                 .collect();
+        assert_eq!(events.len(), 1, "the native effect emits exactly once");
         assert!(
             events.iter().any(|event| {
                 matches!(event, erly_etf::Term::Tuple(fields)
@@ -13093,7 +13112,21 @@ mod tests {
     #[test]
     fn host_op_reply_emits_the_native_senders_trace_event() {
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
-        let sender = sched.test_admit_resident(SpawnOpts::default());
+        struct Sender;
+        impl dreamvm_rust_process::RustProcess for Sender {
+            fn handle_message_owned(
+                &mut self,
+                _message: dreamvm_term::OwnedTerm,
+            ) -> Vec<dreamvm_term::OwnedTerm> {
+                Vec::new()
+            }
+        }
+        let sender = sched
+            .admit_root_rust_host(
+                Sender,
+                crate::RootRustHostConfig::new(SpawnOpts::default(), "gen_server"),
+            )
+            .expect("the native sender is registered");
         let caller = sched.test_admit_resident(SpawnOpts::default());
         let tracer = sched.test_admit_resident(SpawnOpts::default());
         sched
@@ -13120,12 +13153,17 @@ mod tests {
             .host_op_sender()
             .send_selected_reply_source(sender.clone(), target, source)
             .unwrap_or_else(|_| panic!("the exact native sender generation accepts its reply"));
-        let _ = sched.run_one();
+        // The exact host source retains preflight, construction, detach and
+        // publication stages. Observe completion through their ordinary owner.
+        for _ in 0..400 {
+            let _ = sched.run_one();
+        }
 
         let events: Vec<_> =
             std::iter::from_fn(|| sched.test_take_mailbox_message(&tracer).unwrap())
                 .map(|event| dreamvm_etf::owned_to_etf(event).unwrap())
                 .collect();
+        assert_eq!(events.len(), 1, "the native effect emits exactly once");
         assert!(
             events.iter().any(|event| {
                 matches!(event, erly_etf::Term::Tuple(fields)
