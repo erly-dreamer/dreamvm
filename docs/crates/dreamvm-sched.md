@@ -3510,6 +3510,9 @@ admission until their runtime owner completes cleanup; observing the initial
 notice does not seal the VM. An actual immediate halt can supersede this
 pending stop; another control cannot replay the accepted transaction. The
 same relay consumes `{stop,reboot}` through its qualified private receiver.
+During cleanup the same init relay keeps forwarding I/O requests to the
+current user server, so callbacks with init as group leader receive their
+replies. Later stop controls are discarded without publishing another action.
 Reboot uses the existing negative sentinel and application drain, but has no
 Heart target, so the watchdog observes VM exit rather than `SHUT_DOWN`.
 

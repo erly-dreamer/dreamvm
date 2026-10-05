@@ -406,7 +406,7 @@ request_stop(_Status, _Heart) ->
 
 stop_sink(Status, Heart) ->
     ok = ?MODULE:request_stop(Status, Heart),
-    receive after infinity -> ok end.
+    shutdown_sink_loop().
 
 %% OTP do_stop(reboot, _) skips stop_heart, leaving the watchdog to restart.
 request_reboot() ->
@@ -414,7 +414,22 @@ request_reboot() ->
 
 reboot_sink() ->
     ok = ?MODULE:request_reboot(),
-    receive after infinity -> ok end.
+    shutdown_sink_loop().
+
+%% OTP init:shutdown_loop keeps handling init I/O while AC callbacks and
+%% Heart finish. The accepted control stays solely in the runtime action seat;
+%% later controls are ignored here rather than publishing another action.
+shutdown_sink_loop() ->
+    receive
+        {io_request, _From, _ReplyAs, _Req} = IoReq ->
+            case whereis(user) of
+                undefined -> ok;
+                User -> User ! IoReq
+            end;
+        _Any ->
+            ok
+    end,
+    shutdown_sink_loop().
 
 %% The scheduler supplies subscription order reversed, as OTP init does.
 %% Keep ordinary send validation, name lookup and tracing in this init owner.

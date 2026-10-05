@@ -1932,7 +1932,8 @@ mod tests {
 
     /// A boot-eval stop notice precedes runtime application cleanup. The
     /// controller drive context must preserve actual callback admission until
-    /// the runtime completes the retained stop transaction.
+    /// the runtime completes the retained stop transaction. A real I/O reply
+    /// through init is required before the callback returns its built tuple.
     #[test]
     fn boot_stop_notice_preserves_callback_admission_until_completion() {
         std::thread::Builder::new()
@@ -1956,7 +1957,7 @@ mod tests {
                     "-module(boot_stop_admission).\n\
                      -export([go/0, callback/1]).\n\
                      go() -> init:stop(), receive after infinity -> ok end.\n\
-                     callback(Value) -> {Value, [1,2,3]}.\n",
+                     callback(Value) -> ok = io:format(whereis(init), \"shutdown callback~n\", []), {Value, [1,2,3]}.\n",
                 );
                 let mut bifs = BifTable::new();
                 bifs.extend_process_bif_resolver();
@@ -1975,6 +1976,14 @@ mod tests {
                     .with_apply_slot_budget(128)
                     .run(&apply_script("dreamvm_user_io", "ensure_init_relay"))
                     .expect("register the shipped init receiver");
+                // Install the actual user server before accepting stop. The
+                // callback deliberately addresses init, exercising its shutdown
+                // forwarding phase rather than a direct user request.
+                BootExecutor::new(&mut scheduler)
+                    .with_apply_slot_budget(128)
+                    .run(&apply_script("dreamvm_user_io", "ensure_kernel_io"))
+                    .expect("install the shipped user I/O receiver");
+                seed_otp_stdlib_code_path(&scheduler);
                 let module = load_beam(&mut scheduler, &dir, "boot_stop_admission");
                 assert!(matches!(
                     BootExecutor::new(&mut scheduler)
@@ -1997,7 +2006,7 @@ mod tests {
                     &mut scheduler, &callback_pid, 128, RETRY_SLEEP_BUDGET_MS, None, None,
                 ) {
                     DriveOutcome::Returned(value) => value,
-                    _ => panic!("admitted callback must execute its tuple build"),
+                    _ => panic!("admitted callback must receive its real I/O reply and build its tuple"),
                 };
                 assert_eq!(
                     dreamvm_etf::owned_to_etf(returned).expect("callback result is plain ETF"),

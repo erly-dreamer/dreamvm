@@ -1300,6 +1300,78 @@ const _: fn() = || {
 mod tests {
     use super::{HaltKind, SharedHaltCell};
 
+
+    #[cfg(feature = "beam")]
+    fn retained_stop_publication(
+        init: &dreamvm_term::Pid,
+        code: i32,
+    ) -> dreamvm_interp::SelectedInitStopPublication {
+        dreamvm_interp::SelectedInitStopPublication {
+            action: dreamvm_bif_erlang::HaltAction::ExitCode(code),
+            heart_source: dreamvm_etf::SelectedEtfTermBuildRecipe::for_shutdown_exit(init)
+                .expect("fixed original-init EXIT recipe"),
+            heart: None,
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn retained_stop_completion_withdraws_original_source_and_action_before_seal() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let init = domain.mint_pid(1, 0).unwrap();
+        let cell = SharedHaltCell::new();
+        assert!(cell.request_action(
+            init.clone(), retained_stop_publication(&init, 3), HaltKind::Drain,
+        ));
+        {
+            let retained = cell.action.lock().unwrap();
+            let stop = retained.as_ref().unwrap();
+            assert_eq!(stop.init, init);
+            assert!(stop.heart_source.is_some());
+            assert!(matches!(stop.action, dreamvm_bif_erlang::HaltAction::ExitCode(3)));
+        }
+        assert!(cell.pause_stop_action());
+        assert_eq!(cell.get(), None);
+        assert_eq!(
+            cell.advance_stop_completion(None, |_| false, || {
+                let retained = cell.action.try_lock().expect("seal holds no action guard");
+                assert!(retained.is_none(), "original source and action are withdrawn");
+                drop(retained);
+                assert!(!cell.request(9, HaltKind::Immediate));
+            }),
+            super::InitStopCompletion::Complete(3),
+        );
+        assert!(!cell.has_stop_action());
+        assert_eq!(cell.get(), Some((3, HaltKind::Immediate)));
+        assert!(!cell.request_action(
+            init.clone(), retained_stop_publication(&init, 7), HaltKind::Drain,
+        ));
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn immediate_halt_withdraws_retained_stop_before_guard_free_seal() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let init = domain.mint_pid(1, 0).unwrap();
+        let cell = SharedHaltCell::new();
+        assert!(cell.request_action(
+            init.clone(), retained_stop_publication(&init, 3), HaltKind::Drain,
+        ));
+        assert!(cell.pause_stop_action());
+        assert!(cell.request_with_seal(23, HaltKind::Immediate, || {
+            let retained = cell.action.try_lock().expect("seal holds no action guard");
+            assert!(retained.is_none(), "superseded source and action are withdrawn");
+            drop(retained);
+            assert!(!cell.request(9, HaltKind::Immediate));
+        }));
+        assert!(!cell.has_stop_action());
+        assert_eq!(cell.get(), Some((23, HaltKind::Immediate)));
+        assert!(!cell.request_action(
+            init.clone(), retained_stop_publication(&init, 7), HaltKind::Drain,
+        ));
+        assert_eq!(cell.get(), Some((23, HaltKind::Immediate)));
+    }
+
     #[test]
     fn halt_cell_starts_unset() {
         let cell = SharedHaltCell::new();
