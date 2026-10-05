@@ -76754,6 +76754,84 @@ mod tests {
         assert!(REJECT_NEXT_TERMINAL_CLEANUP_ALLOCATION.with(|reject| reject.replace(false)));
         kernel.finish_selected_resident_terminal(selected);
         assert!(directory.directory_generation(&halted).is_none());
+
+        struct HaltReasonProbe {
+            directory: Arc<dreamvm_process::PidDirectory>,
+            pid: DreamPid,
+            drops: Arc<AtomicUsize>,
+            closed_at_drop: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for HaltReasonProbe {
+            fn drop(&mut self) {
+                self.closed_at_drop.store(
+                    self.directory.directory_generation(&self.pid).is_none(),
+                    Ordering::SeqCst,
+                );
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl ErasedResource for HaltReasonProbe {
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn force_close(&self) {}
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let panic_pid = kernel.spawn_resident(SpawnOpts::default());
+        let reason_drops = Arc::new(AtomicUsize::new(0));
+        let closed_at_drop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let resource = ResourceRef::from_erased(
+            Arc::new(HaltReasonProbe {
+                directory: Arc::clone(&directory),
+                pid: panic_pid.clone(),
+                drops: Arc::clone(&reason_drops),
+                closed_at_drop: Arc::clone(&closed_at_drop),
+            }),
+            "halted_live_panic_reason",
+        );
+        let plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+            let value = builder.resource(resource)?;
+            builder.select_result(value)
+        })
+        .unwrap();
+        let (reason, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            kernel.state.term_domain_lease(),
+            plan,
+            |atom: erly_symbols::Atom| kernel.atom_table.intern(atom.as_str()),
+        )
+        .unwrap();
+        assert!(!incident);
+        let selected = match kernel
+            .select_resident_exit(&panic_pid, ExitReason::Normal)
+            .unwrap()
+        {
+            ResidentTerminalStart::Ready(selected) => selected,
+            _ => panic!("taskless panic seed selects its existing retry owner"),
+        };
+        kernel.park_live_panic_owner_exit_retry(
+            selected,
+            LivePanicOwnerExitPayload::Owned {
+                reason: Some(reason),
+            },
+            0,
+            0,
+        );
+        assert_eq!(reason_drops.load(Ordering::SeqCst), 0);
+        REJECT_NEXT_TERMINAL_CLEANUP_ALLOCATION.with(|reject| reject.set(true));
+        let selected = match kernel.select_resident_halt(&panic_pid).unwrap() {
+            ResidentTerminalStart::Ready(selected) => selected,
+            _ => panic!("halt reuses the admitted live-panic cleanup owner"),
+        };
+        assert!(REJECT_NEXT_TERMINAL_CLEANUP_ALLOCATION.with(|reject| reject.replace(false)));
+        assert_eq!(reason_drops.load(Ordering::SeqCst), 0);
+        assert!(directory.directory_generation(&panic_pid).is_some());
+        kernel.finish_selected_resident_terminal(selected);
+        assert_eq!(reason_drops.load(Ordering::SeqCst), 1);
+        assert!(closed_at_drop.load(Ordering::SeqCst));
+        assert!(directory.directory_generation(&panic_pid).is_none());
     }
 
     #[cfg(feature = "beam")]
