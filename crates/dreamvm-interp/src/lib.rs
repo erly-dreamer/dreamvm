@@ -3807,6 +3807,8 @@ pub enum ResidentEtsOperation {
     New,
     All,
     Info,
+    /// Change a table's current name without changing its anonymous identity.
+    Rename,
     DeleteTable,
     /// Atomically remove every object while retaining the table identity.
     ClearObjects,
@@ -4082,6 +4084,10 @@ enum ResidentEtsStage {
         plan: Option<PreparedTermBuildPlan>,
     },
     InfoBuild {
+        value: ResidentEtsInfoValue,
+    },
+    RenameBuild {
+        receipt: dreamvm_ets::ResidentEtsPreparedRename,
         value: ResidentEtsInfoValue,
     },
     InfoBinaryStart {
@@ -19663,6 +19669,41 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let Some(holder) = self.resident_ets.as_mut() else {
             return;
         };
+        if holder.operation == ResidentEtsOperation::Rename {
+            if !matches!(holder.stage, ResidentEtsStage::RenameBuild { .. }) {
+                return;
+            }
+            let source = ResidentEtsCounterSourceRetirement {
+                match_compile: None,
+                match_program: None,
+                match_candidate: None,
+                match_retirement: None,
+                element_plan: None,
+                stage: Some(core::mem::replace(
+                    &mut holder.stage,
+                    ResidentEtsStage::Badarg,
+                )),
+                input: None,
+                recipe: None,
+                plan: None,
+                prepared_plan: None,
+                decoded_values: None,
+                original_integers: None,
+            };
+            let retirement = self.pending_ets_clear_retirement.get_or_insert_with(|| {
+                ResidentEtsClearRetirementOwner {
+                    receipt: None,
+                    displaced: None,
+                    point: None,
+                    counter_source: None,
+                    select_step: None,
+                    select_publication: None,
+                }
+            });
+            assert!(retirement.counter_source.is_none());
+            retirement.counter_source = Some(source);
+            return;
+        }
         if matches!(
             holder.operation,
             ResidentEtsOperation::SelectCount | ResidentEtsOperation::SelectReplace
@@ -20075,8 +20116,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 self.ets_select_delete_pending_count()?,
             ));
         }
-        let ResidentEtsStage::InfoBuild { value } = &holder.stage else {
-            return Err(ResidentEtsFailure::StaleRequest);
+        let value = match &holder.stage {
+            ResidentEtsStage::InfoBuild { value } | ResidentEtsStage::RenameBuild { value, .. } => {
+                value
+            }
+            _ => return Err(ResidentEtsFailure::StaleRequest),
         };
         Self::ets_info_plan(value)
     }
@@ -20093,6 +20137,41 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         result: ProcessWord,
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
+        if self
+            .resident_ets
+            .as_ref()
+            .is_some_and(|holder| matches!(holder.stage, ResidentEtsStage::RenameBuild { .. }))
+        {
+            let holder = self.resident_ets.as_ref().expect("validated holder");
+            let ResidentEtsStage::RenameBuild { receipt, .. } = &holder.stage else {
+                unreachable!("qualified rename stage")
+            };
+            let outcome = holder.registry.commit_rename(receipt);
+            match outcome {
+                Err(dreamvm_ets::ResidentEtsRenameRejection::Allocation) => {
+                    return Err(ResidentEtsFailure::Allocation);
+                }
+                Err(dreamvm_ets::ResidentEtsRenameRejection::Invariant) => {
+                    return Err(ResidentEtsFailure::Table);
+                }
+                _ => {}
+            }
+            // Preserve the exact table owner through physical postlease cleanup,
+            // including a table removed while its return value was built.
+            self.withdraw_ets_clear_receipt();
+            match outcome {
+                Ok(()) => self.finish_ets_result_validated(result),
+                Err(dreamvm_ets::ResidentEtsRenameRejection::SystemLimit) => {
+                    self.resident_ets.as_mut().expect("validated holder").stage =
+                        ResidentEtsStage::SystemLimit;
+                }
+                Err(_) => {
+                    self.resident_ets.as_mut().expect("validated holder").stage =
+                        ResidentEtsStage::Badarg;
+                }
+            }
+            return Ok(());
+        }
         if self.resident_ets.as_ref().is_some_and(|holder| {
             matches!(holder.stage, ResidentEtsStage::SelectCountResult { .. })
         }) {
@@ -21236,9 +21315,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsStage::AllStart => Ok(ResidentEtsAction::BeginAll),
             ResidentEtsStage::AllBuild { next: 0, .. } => Ok(ResidentEtsAction::FinishAll),
             ResidentEtsStage::AllBuild { .. } => Ok(ResidentEtsAction::BuildAllItem),
-            ResidentEtsStage::InfoBuild { .. } | ResidentEtsStage::ClearBuildCount { .. } => {
-                Ok(ResidentEtsAction::BuildInfo)
-            }
+            ResidentEtsStage::InfoBuild { .. }
+            | ResidentEtsStage::RenameBuild { .. }
+            | ResidentEtsStage::ClearBuildCount { .. } => Ok(ResidentEtsAction::BuildInfo),
             ResidentEtsStage::ClearCommit { .. } => Ok(ResidentEtsAction::CommitClearObjects),
             ResidentEtsStage::SelectDeleteCount | ResidentEtsStage::SelectCountResult { .. } => {
                 Ok(ResidentEtsAction::BuildInfo)
@@ -62170,6 +62249,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("all", 0) => (ResidentEtsOperation::All, "all"),
                 ("info", 1 | 2) => (ResidentEtsOperation::Info, "info"),
                 ("whereis", 1) => (ResidentEtsOperation::Whereis, "whereis"),
+                ("rename", 2) => (ResidentEtsOperation::Rename, "rename"),
                 ("first", 1) => (ResidentEtsOperation::RawFirst, "first"),
                 ("last", 1) => (ResidentEtsOperation::RawLast, "last"),
                 ("next", 2) => (ResidentEtsOperation::RawNext, "next"),
@@ -62631,6 +62711,54 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .as_mut()
                             .expect("an ETS holder was admitted")
                             .stage = ResidentEtsStage::Badarg;
+                        continue;
+                    }
+                    if operation == ResidentEtsOperation::Rename {
+                        let name =
+                            with_selected_resident_term(terms, self.process.x_regs[1], |term| {
+                                term.as_atom().map_err(|_| ())
+                            });
+                        let name = match name {
+                            Ok(Some(name)) => name,
+                            Ok(None) => {
+                                self.process
+                                    .resident_ets
+                                    .as_mut()
+                                    .expect("admitted holder")
+                                    .stage = ResidentEtsStage::Badarg;
+                                continue;
+                            }
+                            Err(_) => {
+                                return Some(Err(InterpError::EtsSettlementFailed(
+                                    ResidentEtsFailure::Projection,
+                                )));
+                            }
+                        };
+                        let locator = match with_selected_resident_term(
+                            terms,
+                            self.process.x_regs[0],
+                            |term| term.as_atom().map_err(|_| ()),
+                        ) {
+                            Ok(locator) => locator,
+                            Err(_) => {
+                                return Some(Err(InterpError::EtsSettlementFailed(
+                                    ResidentEtsFailure::Projection,
+                                )));
+                            }
+                        };
+                        let receipt = registry.prepare_rename(
+                            table,
+                            locator,
+                            name,
+                            self.process.pid.clone(),
+                            self.process.ets_super_user,
+                        );
+                        let value = receipt.result();
+                        self.process
+                            .resident_ets
+                            .as_mut()
+                            .expect("admitted holder")
+                            .stage = ResidentEtsStage::RenameBuild { receipt, value };
                         continue;
                     }
                     if matches!(
@@ -63510,6 +63638,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     | ResidentEtsStage::AllStart
                     | ResidentEtsStage::AllBuild { .. }
                     | ResidentEtsStage::InfoBuild { .. }
+                    | ResidentEtsStage::RenameBuild { .. }
                     | ResidentEtsStage::InfoBinaryStart { .. }
                     | ResidentEtsStage::InfoBinaryScan { .. }
                     | ResidentEtsStage::InfoBinaryBuild { .. }

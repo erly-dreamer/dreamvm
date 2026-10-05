@@ -1168,6 +1168,7 @@ struct ResidentEtsTableOptions {
 }
 
 struct ResidentEtsTableMetadata {
+    name: Atom,
     owner: Pid,
     heir: Option<(Pid, Option<OwnedTerm>)>,
 }
@@ -1175,7 +1176,6 @@ struct ResidentEtsTableMetadata {
 /// One selected table with typed metadata and table-owned Store state.
 pub struct ResidentEtsTable {
     id: TableId,
-    name: Atom,
     tid: ResidentEtsTid,
     options: ResidentEtsTableOptions,
     metadata: RwLock<ResidentEtsTableMetadata>,
@@ -1185,6 +1185,45 @@ pub struct ResidentEtsTable {
 enum ResidentEtsTableStorage {
     Hash(ResidentEtsHashTable),
     Ordered(ResidentEtsOrderedTable),
+}
+
+/// Exact table and original locator retained until a rename result is resident.
+#[must_use = "a rename receipt must remain owned through commit or retirement"]
+pub struct ResidentEtsPreparedRename {
+    table: Arc<ResidentEtsTable>,
+    locator: Option<Atom>,
+    name: Atom,
+    caller: Pid,
+    super_user: bool,
+}
+
+/// Refusal of one qualified name publication; no name or index changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentEtsRenameRejection {
+    /// The exact table or original named locator is no longer live.
+    Missing,
+    /// The requested name is already indexed, including the current name.
+    NameExists,
+    /// The caller no longer has write access to the live table.
+    Access,
+    /// The names directory could not admit its new entry.
+    Allocation,
+    /// The directory generation cannot advance without wrapping.
+    SystemLimit,
+    /// An indexed identity differs from the retained exact table.
+    Invariant,
+}
+
+impl ResidentEtsPreparedRename {
+    /// Freeze the return shape without publishing the new name.
+    #[must_use]
+    pub fn result(&self) -> ResidentEtsInfoValue {
+        if self.table.options.named_table {
+            ResidentEtsInfoValue::Atom(self.name.clone())
+        } else {
+            ResidentEtsInfoValue::Tid(self.table.tid.clone())
+        }
+    }
 }
 
 /// One exact table version prepared for atomic deletion of every object.
@@ -1312,10 +1351,14 @@ impl ResidentEtsTable {
         self.id
     }
 
-    /// Canonical creation name.
+    /// Clone the current canonical table name.
     #[must_use]
-    pub fn name(&self) -> &Atom {
-        &self.name
+    pub fn name(&self) -> Atom {
+        self.metadata
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .name
+            .clone()
     }
 
     /// Logical table kind.
@@ -1334,7 +1377,7 @@ impl ResidentEtsTable {
     #[must_use]
     pub fn public_handle(&self) -> ResidentEtsPublicHandle {
         if self.options.named_table {
-            ResidentEtsPublicHandle::Named(self.name.clone())
+            ResidentEtsPublicHandle::Named(self.name())
         } else {
             ResidentEtsPublicHandle::Anonymous(self.tid.clone())
         }
@@ -1431,6 +1474,7 @@ impl ResidentEtsTable {
         };
         for (name, item) in ITEMS {
             let value = match item {
+                Item::Name => ResidentEtsInfoValue::Atom(metadata.name.clone()),
                 Item::Owner => ResidentEtsInfoValue::Pid(metadata.owner.clone()),
                 Item::Node => ResidentEtsInfoValue::Atom(metadata.owner.node_atom()),
                 Item::Heir => match metadata.heir.as_ref() {
@@ -1496,7 +1540,7 @@ impl ResidentEtsTable {
                 );
                 Some(ResidentEtsInfoValue::Unsigned(words))
             }
-            ResidentEtsInfoItem::Name => Some(ResidentEtsInfoValue::Atom(self.name.clone())),
+            ResidentEtsInfoItem::Name => Some(ResidentEtsInfoValue::Atom(self.name())),
             ResidentEtsInfoItem::NamedTable => {
                 Some(ResidentEtsInfoValue::Boolean(self.options.named_table))
             }
@@ -1853,7 +1897,7 @@ impl ResidentEtsRegistry {
         for (_, table) in ordered {
             infos.push(ResidentEtsHostTableInfo {
                 owner: table.owner(),
-                name: table.name().clone(),
+                name: table.name(),
                 table_type: table.table_type(),
                 object_count: match &table.storage {
                     ResidentEtsTableStorage::Hash(store) => store.snapshot().object_count(),
@@ -1905,12 +1949,13 @@ impl ResidentEtsRegistry {
             if expired() {
                 return Err(ResidentEtsTryHostSnapshotFailure::Deadline);
             }
-            let owner = table
-                .metadata
-                .try_read()
-                .map_err(|_| ResidentEtsTryHostSnapshotFailure::Busy)?
-                .owner
-                .clone();
+            let (owner, name) = {
+                let metadata = table
+                    .metadata
+                    .try_read()
+                    .map_err(|_| ResidentEtsTryHostSnapshotFailure::Busy)?;
+                (metadata.owner.clone(), metadata.name.clone())
+            };
             let object_count = match &table.storage {
                 ResidentEtsTableStorage::Hash(store) => store
                     .try_snapshot()
@@ -1923,7 +1968,7 @@ impl ResidentEtsRegistry {
             };
             infos.push(ResidentEtsHostTableInfo {
                 owner,
-                name: table.name().clone(),
+                name,
                 table_type: table.table_type(),
                 object_count,
             });
@@ -2055,7 +2100,7 @@ impl ResidentEtsRegistry {
                     heir,
                 },
         } = request;
-        let metadata = ResidentEtsTableMetadata { owner, heir };
+        let metadata = ResidentEtsTableMetadata { name, owner, heir };
         let storage = if table_type.is_ordered() {
             ResidentEtsTableStorage::Ordered(ResidentEtsOrderedTable::new(id, self.vm.clone()))
         } else {
@@ -2064,7 +2109,6 @@ impl ResidentEtsRegistry {
         Ok(ResidentEtsPreparedCreate {
             table: Arc::new(ResidentEtsTable {
                 id,
-                name,
                 tid,
                 options: ResidentEtsTableOptions {
                     table_type,
@@ -2107,7 +2151,7 @@ impl ResidentEtsRegistry {
             .names
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if prepared.table.options.named_table && names.contains_key(prepared.table.name()) {
+        if prepared.table.options.named_table && names.contains_key(&prepared.table.name()) {
             return Err(reject(prepared, ResidentEtsCreateFailure::NameExists));
         }
         let mut references = self
@@ -2137,7 +2181,7 @@ impl ResidentEtsRegistry {
         let id = table.id();
         references.insert(table.tid.identity().clone(), id);
         if table.options.named_table {
-            names.insert(table.name().clone(), id);
+            names.insert(table.name(), id);
         }
         tables.insert(id, Arc::clone(&table));
         *generation = next_generation;
@@ -2361,9 +2405,108 @@ impl ResidentEtsRegistry {
         Ok(true)
     }
 
+    /// Retain a decoded rename request without changing the directory.
+    /// The interpreter has already validated write access and the atom name.
+    #[must_use]
+    pub fn prepare_rename(
+        &self,
+        table: Arc<ResidentEtsTable>,
+        locator: Option<Atom>,
+        name: Atom,
+        caller: Pid,
+        super_user: bool,
+    ) -> ResidentEtsPreparedRename {
+        ResidentEtsPreparedRename {
+            table,
+            locator,
+            name,
+            caller,
+            super_user,
+        }
+    }
+
+    /// Publish a rename only after its return value is resident.
+    ///
+    /// The caller retains the receipt through every outcome and retires it
+    /// after its resident lease ends. Named indexes and current metadata change
+    /// under the same directory locks; anonymous identities remain unchanged.
+    ///
+    /// # Errors
+    /// Returns missing or changed locator, a named collision, allocation refusal,
+    /// generation exhaustion, or an exact-directory invariant rejection before
+    /// changing any metadata or index.
+    pub fn commit_rename(
+        &self,
+        receipt: &ResidentEtsPreparedRename,
+    ) -> Result<(), ResidentEtsRenameRejection> {
+        let tables = self.tables_mut();
+        let Some(current) = tables.get(&receipt.table.id()) else {
+            return Err(ResidentEtsRenameRejection::Missing);
+        };
+        if !Arc::ptr_eq(current, &receipt.table) {
+            return Err(ResidentEtsRenameRejection::Invariant);
+        }
+        let mut names = self
+            .names
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let references = self
+            .references
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut generation = self
+            .directory_generation
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut metadata = receipt
+            .table
+            .metadata
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if references.get(receipt.table.tid.identity()) != Some(&receipt.table.id()) {
+            return Err(ResidentEtsRenameRejection::Invariant);
+        }
+        if !receipt.super_user
+            && receipt.table.options.access != AccessMode::Public
+            && metadata.owner != receipt.caller
+        {
+            return Err(ResidentEtsRenameRejection::Access);
+        }
+        if receipt
+            .locator
+            .as_ref()
+            .is_some_and(|name| *name != metadata.name)
+        {
+            return Err(ResidentEtsRenameRejection::Missing);
+        }
+        let next_generation = generation
+            .checked_add(1)
+            .ok_or(ResidentEtsRenameRejection::SystemLimit)?;
+        if receipt.table.options.named_table {
+            if names.get(&metadata.name) != Some(&receipt.table.id()) {
+                return Err(ResidentEtsRenameRejection::Invariant);
+            }
+            // OTP insert_named_tab also rejects renaming to the current name.
+            if names.contains_key(&receipt.name) {
+                return Err(ResidentEtsRenameRejection::NameExists);
+            }
+            names
+                .try_reserve(1)
+                .map_err(|_| ResidentEtsRenameRejection::Allocation)?;
+            names.insert(receipt.name.clone(), receipt.table.id());
+            names.remove(&metadata.name);
+        }
+        metadata.name = receipt.name.clone();
+        *generation = next_generation;
+        Ok(())
+    }
+
     /// Resolve one canonical named-table atom.
     #[must_use]
     pub fn resolve_name(&self, name: &Atom) -> ResidentEtsTableLookup {
+        // Directory writers take tables before names. Retain both observations
+        // so a rename cannot separate a name lookup from its table identity.
+        let tables = self.tables();
         let Some(id) = self
             .names
             .read()
@@ -2373,7 +2516,7 @@ impl ResidentEtsRegistry {
         else {
             return ResidentEtsTableLookup::Missing;
         };
-        match self.tables().get(&id).cloned() {
+        match tables.get(&id).cloned() {
             Some(table) => ResidentEtsTableLookup::Live(table),
             None => ResidentEtsTableLookup::Invariant,
         }
@@ -2815,7 +2958,7 @@ impl ResidentEtsRegistry {
         if !Arc::ptr_eq(current, &receipt.table)
             || references.get(receipt.table.tid.identity()) != Some(&receipt.table.id())
             || (receipt.table.options.named_table
-                && names.get(receipt.table.name()) != Some(&receipt.table.id()))
+                && names.get(&receipt.table.name()) != Some(&receipt.table.id()))
         {
             return Err(reject(receipt, ResidentEtsTableLookup::Invariant));
         }
@@ -2824,7 +2967,7 @@ impl ResidentEtsRegistry {
             .expect("the exact checked table remains present under all directory locks");
         references.remove(table.tid.identity());
         if table.options.named_table {
-            names.remove(table.name());
+            names.remove(&table.name());
         }
         *generation = next_generation;
         Ok(table)
@@ -2942,7 +3085,7 @@ impl ResidentEtsRegistry {
             );
             if table.options.named_table {
                 assert_eq!(
-                    names.remove(table.name()),
+                    names.remove(&table.name()),
                     Some(table.id()),
                     "owner-exit removal clears the exact public name"
                 );
@@ -3015,7 +3158,7 @@ impl ResidentEtsRegistry {
                 );
                 if table.options.named_table {
                     assert_eq!(
-                        names.remove(table.name()),
+                        names.remove(&table.name()),
                         Some(table.id()),
                         "shutdown removal clears the exact public name"
                     );
@@ -3306,7 +3449,7 @@ mod tests {
         assert_eq!(retired.len(), 1);
         assert!(Arc::ptr_eq(&retired[0], &table));
         assert!(matches!(
-            registry.resolve_name(table.name()),
+            registry.resolve_name(&table.name()),
             ResidentEtsTableLookup::Missing
         ));
     }
@@ -3353,7 +3496,7 @@ mod tests {
         assert!(retired.iter().all(|table| table.owner() == owner));
         assert_eq!(registry.table_count(), 0);
         assert!(matches!(
-            registry.resolve_name(named.name()),
+            registry.resolve_name(&named.name()),
             ResidentEtsTableLookup::Missing
         ));
         assert!(matches!(
@@ -3393,7 +3536,7 @@ mod tests {
             calls += 1;
             assert!(registry.table_count() < 2);
             assert!(matches!(
-                registry.resolve_name(table.name()),
+                registry.resolve_name(&table.name()),
                 ResidentEtsTableLookup::Missing
             ));
             if calls == 1 {
@@ -3406,11 +3549,11 @@ mod tests {
         assert_eq!(calls, 2);
         assert_eq!(registry.table_count(), 0);
         assert!(matches!(
-            registry.resolve_name(first.name()),
+            registry.resolve_name(&first.name()),
             ResidentEtsTableLookup::Missing
         ));
         assert!(matches!(
-            registry.resolve_name(second.name()),
+            registry.resolve_name(&second.name()),
             ResidentEtsTableLookup::Missing
         ));
     }
@@ -3473,7 +3616,7 @@ mod tests {
         };
         let table = create_table(&registry, atom("named_selected"), owner, options).unwrap();
         assert!(matches!(
-            registry.resolve_name(table.name()),
+            registry.resolve_name(&table.name()),
             ResidentEtsTableLookup::Live(_)
         ));
         assert!(matches!(
@@ -3815,7 +3958,7 @@ mod tests {
         ));
         assert!(matches!(
             frozen.handle(1),
-            Some(ResidentEtsPublicHandle::Named(name)) if name == named.name()
+            Some(ResidentEtsPublicHandle::Named(name)) if *name == named.name()
         ));
 
         remove_table(&registry, named).unwrap();

@@ -38,6 +38,15 @@ removes only the helper-owned synthetic table when OTP's logger starts.
 
 ## Selected operations
 
+`rename/2` changes the one current name in table metadata. The registry
+publishes a named-table index change under its existing directory locks,
+revalidating the exact table, original named locator, and caller write access.
+Name capacity and the caller's result are admitted before mutation. A named
+table returns its new atom; an anonymous table keeps its reference while
+changing `info(name)`. A collision leaves the old name and indexes unchanged.
+The retained receipt retires after the resident lease, including cancellation
+or table removal during result preparation.
+
 `match_spec_compile/1` detaches its qualified source through the complete-root
 ETS transaction and uses the table-dialect compiler without resolving a table.
 The completed program is retained in the canonical magic-reference payload;

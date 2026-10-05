@@ -453,6 +453,23 @@ table_info() ->
         New = ets:rename(oldname, newname),
         {New, ets:lookup(newname, x)}
     end),
+    p("rename_identity_and_collision_atomicity", fun() ->
+        T = ets:new(rename_anon_before, [public]),
+        ets:insert(T, {x, anon}),
+        R = ets:rename(T, rename_anon_after),
+        ets:new(rename_collision_a, [named_table]),
+        ets:new(rename_collision_b, [named_table]),
+        ets:insert(rename_collision_a, {x, first}),
+        ets:insert(rename_collision_b, {x, second}),
+        Collision = try ets:rename(rename_collision_a, rename_collision_b)
+                    catch error:badarg -> badarg end,
+        {R =:= T, ets:info(T, id) =:= T,
+         ets:info(T, name), ets:lookup(T, x), Collision,
+         ets:info(rename_collision_a, name),
+         ets:info(rename_collision_b, name),
+         ets:lookup(rename_collision_a, x),
+         ets:lookup(rename_collision_b, x)}
+    end),
     p("setopts_heir_none", fun() ->
         T = ets:new(t, [public]), ets:setopts(T, {heir, none})
     end),

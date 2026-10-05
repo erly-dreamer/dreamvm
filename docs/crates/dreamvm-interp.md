@@ -2212,3 +2212,12 @@ A version refusal retries only that uncommitted row. The numeric answer is
 built before each qualified point commit, and successful commits advance once.
 Consumed routes, displaced versions, and final scan/program owners retire
 through the existing postlease ETS cleanup seat, including cancellation.
+
+Selected `ets:rename/2` resolves the original table with write access before
+validating the new atom name. Its existing information-result build installs
+the return value before the registry changes any name. The registry rechecks
+current write access, exact table identity, and the original named locator at
+commit. The word-free rename stage retains the table receipt through retries
+and moves into the existing postlease ETS cleanup seat on success, refusal,
+or cancellation. Anonymous references keep their identity; named return values
+and table metadata use the newly committed atom.
