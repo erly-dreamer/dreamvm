@@ -118,6 +118,36 @@ fn runnable_processes_drain_before_halt_surfaces() {
     );
 
     let mut sched = fixture_scheduler();
+    // init:stop/0 is the real preloaded wrapper, which sends to registered
+    // init. Bring up the shipped relay before this test's parent and child;
+    // BootExecutor consumes setup exits before the assertions below begin.
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("the compiler's pinned OTP installation remains available");
+    let init_bytes = std::fs::read(
+        otp.app_ebin("erts")
+            .expect("pinned preloaded module directory")
+            .join("init.beam"),
+    )
+    .expect("read actual pinned OTP init wrapper");
+    let init_repr = dreamvm_loader::parse_beam(&init_bytes).expect("parse actual OTP init");
+    let init_module = lower(&init_repr, &fixture_bif_table()).expect("lower actual OTP init");
+    sched
+        .activate_portable_module(Arc::new(init_module))
+        .expect("activate actual init:stop wrapper");
+    dreamvm_sched::BootExecutor::new(&mut sched)
+        .with_apply_slot_budget(16)
+        .run(&dreamvm_code_server::BootScript {
+            name: "halt-drain-init-relay".into(),
+            version: "1".into(),
+            instructions: vec![dreamvm_code_server::BootInstruction::Apply(
+                dreamvm_code_server::ApplyEntry {
+                    module: erly_symbols::Atom::known("dreamvm_user_io"),
+                    function: erly_symbols::Atom::known("ensure_init_relay"),
+                    args: vec![],
+                },
+            )],
+        })
+        .expect("park the genuine registered init relay before the caller");
     sched.code_path_mut().add_pathz(dir.clone());
 
     let bytes = std::fs::read(dir.join("halt_drain_caller.beam")).expect("read caller .beam");
@@ -817,7 +847,8 @@ fn erlang_halt_in_otp_ho_wrapper_stops_callback_loop() {
         .expect("pinned OTP lists wrapper is present");
     let lists = dreamvm_loader::parse_beam(lists).expect("parse OTP lists wrapper");
     let lists = lower(&lists, &fixture_bif_table()).expect("lower OTP lists wrapper");
-    sched.activate_portable_module(Arc::new(lists))
+    sched
+        .activate_portable_module(Arc::new(lists))
         .expect("activate real filtermap wrapper");
     sched.code_path_mut().add_pathz(dir.clone());
 

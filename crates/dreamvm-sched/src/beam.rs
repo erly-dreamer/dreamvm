@@ -8241,9 +8241,16 @@ mod tests {
                 let switches = environment.vm_registries.runtime_metrics.context_switches();
                 let mut closed = false;
                 for _ in 0..64 {
-                    if let Some(current) = sched.kernel.with_beam_task_mut(&pid, |task| {
-                        (task.interp.ip, first_x(&mut task.interp))
-                    }) {
+                    // A retained completion may already own the directory's
+                    // close claim. Ordinary task loans apply only before that
+                    // one-way transition; the same FIFO completes physical close.
+                    if sched.kernel.test_resident_generation(&pid).is_some() {
+                        let current = sched
+                            .kernel
+                            .with_beam_task_mut(&pid, |task| {
+                                (task.interp.ip, first_x(&mut task.interp))
+                            })
+                            .expect("the live invoking owner retains its task");
                         assert_eq!(current, original, "cleanup never advances add/2");
                     }
                     match sched.run_one() {
@@ -8252,7 +8259,7 @@ mod tests {
                         RunResult::ProfileDeliveryWait => {}
                         other => panic!("cleanup incident must not execute add/2: {other:?}"),
                     }
-                    if sched.kernel.residents.observe(&pid).unwrap().is_none() {
+                    if !sched.kernel.resident_pids().contains(&pid) {
                         closed = true;
                         break;
                     }
@@ -8283,15 +8290,15 @@ mod tests {
                         &mut sched.io.port_table,
                     );
                     if sched.test_with_resident(&tracer, |process| process.inbox.message_len())
-                        == Some(2)
+                        == Some(3)
                     {
                         break;
                     }
                 }
                 assert_eq!(
                     sched.test_with_resident(&tracer, |process| process.inbox.message_len()),
-                    Some(2),
-                    "both accepted schedule edges reach the exact tracer mailbox"
+                    Some(3),
+                    "invoking slot and physical-close edges reach the exact tracer mailbox"
                 );
                 let mut operations = Vec::new();
                 loop {
@@ -8329,11 +8336,14 @@ mod tests {
                     assert_eq!(fields[1], erly_etf::Term::Pid(pid.to_erly()));
                     operations.push(fields[2].clone());
                 }
+                // The invoking slot contributes in/out_exiting. Its retained
+                // completion admits out_exited before consuming physical close.
                 assert_eq!(
                     operations,
                     vec![
                         erly_etf::Term::Atom(erly_symbols::Atom::known("in")),
                         erly_etf::Term::Atom(erly_symbols::Atom::known("out_exiting")),
+                        erly_etf::Term::Atom(erly_symbols::Atom::known("out_exited")),
                     ]
                 );
             })

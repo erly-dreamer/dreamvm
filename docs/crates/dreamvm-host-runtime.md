@@ -548,6 +548,8 @@ Application boot failure after construction also invokes abort before the
 scheduler is joined. The service is owned by one `SchedulerRuntime`; two
 embedded VMs never share one accidentally.
 
+OTP-profile startup installs the real init relay before application boot, so
+OTP's asynchronous stop wrappers address the registered runtime owner.
 Selected init-stop notices retain the same accepted action while runtime
 workers perform cooperative shutdown. The primary settles applications and
 advances the exact boot-heart notification before waiting for sibling drain

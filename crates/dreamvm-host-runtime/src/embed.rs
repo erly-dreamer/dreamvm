@@ -1127,6 +1127,21 @@ fn boot_applications(
             ))
         })
     };
+    // The application boot driver captures init as its group leader at entry.
+    // Bring up the existing durable relay in a preceding driver, before any
+    // application master or kernel process is published.
+    BootExecutor::new(scheduler)
+        .run(&BootScript {
+            name: "embedded_init_relay".into(),
+            version: "1.0".into(),
+            instructions: vec![BootInstruction::Apply(ApplyEntry {
+                module: atom("dreamvm_user_io")?,
+                function: atom("ensure_init_relay")?,
+                args: vec![],
+            })],
+        })
+        .map_err(|source| BootError::from(BeamBootError::from_application_boot(source)))?;
+
     let mut instructions = vec![BootInstruction::KernelProcess(KernelProcessEntry {
         name: atom("application_controller")?,
         module: atom("application_controller")?,
