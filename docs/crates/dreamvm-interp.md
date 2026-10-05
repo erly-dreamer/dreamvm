@@ -2272,8 +2272,12 @@ other leaves. Navigation retains only child ordinals; projected operands use
 the holder's inventoried roots. Resumed endpoint checks run after 1000
 evaluated rows, with chunk equality taking precedence; scheduler work slices
 do not alter that boundary. Chunk-zero traversal uses the reversed endpoint
-direction. Fresh-version admission at internal traversal boundaries and
-multi-clause least/most selection remain an open pagination parity boundary.
+direction. After a resumed traversal boundary that does not finish the call,
+the old cursor withdraws into the admitted postlease receipt. The same
+anonymous table identity, exact table owner, and current read access qualify a
+fresh version; the retained last key becomes the inventoried seek anchor.
+Initial internal traversal refresh and multi-clause least/most selection
+remain an open pagination parity boundary.
 
 Selected `ets:select_replace/2` admits write access and rejects bag tables
 before compiling its source. Set, ordered-set, and duplicate-bag tables use

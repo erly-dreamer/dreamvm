@@ -4395,6 +4395,7 @@ enum ResidentEtsStage {
     PageResumeProject {
         table: Arc<ResidentEtsTable>,
     },
+    PageRefreshTable,
     PageCompare {
         cursor: ResidentEtsFoldCursor,
     },
@@ -4549,6 +4550,7 @@ enum ResidentEtsTerminal {
 }
 
 enum ResidentEtsCandidateContinuation {
+    PageRestart,
     PageBoundaryEndpoint {
         cursor: ResidentEtsFoldCursor,
     },
@@ -23318,6 +23320,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 Ok(ResidentEtsAction::AdvanceMatchCandidate)
             }
             ResidentEtsStage::ResolveTable
+            | ResidentEtsStage::PageRefreshTable
             | ResidentEtsStage::RawEnd
             | ResidentEtsStage::FoldCallback { .. }
             | ResidentEtsStage::RunCallback
@@ -24555,17 +24558,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if page.hash || !page.resumed || page.ordered_rows != 1000 || page.stopped {
             return Ok(false);
         }
+        if holder.match_retirement.is_some() {
+            return Ok(true);
+        }
         let Some(endpoint) = page
             .end_condition
             .as_ref()
             .filter(|end| !end.is_portable_nil())
         else {
-            page.ordered_rows = 0;
-            return Ok(false);
-        };
-        if holder.match_retirement.is_some() {
+            self.restart_ets_page_table();
             return Ok(true);
-        }
+        };
         let plan = Self::ets_existing_plan()?;
         let mut owned = Vec::new();
         owned
@@ -24600,6 +24603,74 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             plan: Some(plan),
         };
         Ok(true)
+    }
+
+    fn restart_ets_page_table(&mut self) {
+        // The dispatcher drains this admitted receipt before a new snapshot.
+        self.withdraw_ets_stage_source();
+        self.resident_ets
+            .as_mut()
+            .expect("admitted page holder")
+            .stage = ResidentEtsStage::PageRefreshTable;
+    }
+
+    fn prepare_ets_page_refresh(&mut self) -> Result<(), ResidentEtsFailure> {
+        let holder = self
+            .resident_ets
+            .as_mut()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        if !matches!(holder.stage, ResidentEtsStage::PageRefreshTable)
+            || holder.retirement_token.is_none()
+            || self.pending_ets_clear_retirement.is_some()
+        {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        let page = holder
+            .pagination
+            .as_ref()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        if page.hash || !page.resumed || page.ordered_rows != 1000 {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        let tid = page.table.continuation_tid();
+        let table = match holder
+            .registry
+            .resolve_tid(tid.identity(), Some(&tid.payload()))
+        {
+            ResidentEtsTableLookup::Live(table) if Arc::ptr_eq(&table, &page.table) => table,
+            ResidentEtsTableLookup::Invariant | ResidentEtsTableLookup::Live(_) => {
+                return Err(ResidentEtsFailure::Table);
+            }
+            _ => {
+                holder.stage = ResidentEtsStage::Badarg;
+                return Ok(());
+            }
+        };
+        if !self.ets_super_user
+            && table.access() == dreamvm_ets::AccessMode::Private
+            && table.owner() != self.pid
+        {
+            holder.stage = ResidentEtsStage::Badarg;
+            return Ok(());
+        }
+        let plan = Self::ets_existing_plan()?;
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(1)
+            .map_err(|_| ResidentEtsFailure::Allocation)?;
+        owned.push(
+            page.last_key
+                .as_ref()
+                .ok_or(ResidentEtsFailure::Projection)?
+                .clone(),
+        );
+        holder.stage = ResidentEtsStage::CandidateImport {
+            continuation: Some(ResidentEtsCandidateContinuation::PageRestart),
+            owned: Some(owned),
+            plan: Some(plan),
+        };
+        self.fcalls = self.fcalls.saturating_sub(1);
+        Ok(())
     }
 
     // The path contains only child ordinals. Every projected operand occupies
@@ -24786,12 +24857,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             holder.fold_acc_root = None;
             if page.endpoint_boundary {
                 page.endpoint_boundary = false;
-                page.ordered_rows = 0;
                 if beyond {
                     page.stopped = true;
                     page.exhausted = true;
                 }
                 holder.stage = ResidentEtsStage::FoldCursor { cursor };
+                if !beyond {
+                    self.restart_ets_page_table();
+                }
                 return Ok(());
             }
             if beyond {
@@ -26599,6 +26672,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         };
         holder.candidate_root = Some(candidate);
         holder.stage = match continuation {
+            ResidentEtsCandidateContinuation::PageRestart => {
+                holder.key_root = Some(candidate);
+                holder.candidate_root = None;
+                let page = holder
+                    .pagination
+                    .as_mut()
+                    .ok_or(ResidentEtsFailure::StaleRequest)?;
+                page.ordered_rows = 0;
+                page.seek_complete = false;
+                page.endpoint_root_ready = false;
+                ResidentEtsStage::FoldStart {
+                    table: Arc::clone(&page.table),
+                }
+            }
             ResidentEtsCandidateContinuation::PageBoundaryEndpoint { cursor } => {
                 holder.key_root = Some(candidate);
                 holder.candidate_root = None;
@@ -65140,6 +65227,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .as_ref()
                 .map(|holder| &holder.stage);
             match stage {
+                Some(ResidentEtsStage::PageRefreshTable) => {
+                    match self.process.prepare_ets_page_refresh() {
+                        Ok(()) => continue,
+                        Err(ResidentEtsFailure::Allocation) => {
+                            self.process.fcalls = 0;
+                            return Some(Err(InterpError::Yielded {
+                                resume_ip: self.process.ip,
+                            }));
+                        }
+                        Err(failure) => {
+                            return Some(Err(InterpError::EtsSettlementFailed(failure)));
+                        }
+                    }
+                }
                 Some(ResidentEtsStage::ResolveTable) => {
                     let Some(context) = self.proc_ctx.as_deref() else {
                         return Some(Err(InterpError::EtsSettlementFailed(
