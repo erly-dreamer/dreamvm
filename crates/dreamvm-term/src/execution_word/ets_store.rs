@@ -351,6 +351,8 @@ pub struct ResidentEtsHashStoreVersion {
     fixed: bool,
     map: OtpHamtMap<PersistentRoot, ResidentEtsObjectBucket>,
     object_count: usize,
+    // Live buckets only; retained deleted-key seats are excluded.
+    live_key_count: usize,
 }
 
 /// Exact logical bucket geometry of one selected ETS hash version.
@@ -378,6 +380,7 @@ impl Clone for ResidentEtsHashStoreVersion {
             fixed: self.fixed,
             map: self.map.clone(),
             object_count: self.object_count,
+            live_key_count: self.live_key_count,
         }
     }
 }
@@ -414,6 +417,7 @@ pub struct ResidentEtsHashQueryRoute {
     vm: VmIdentityDomain,
     fixed: bool,
     object_count: usize,
+    live_key_count: usize,
     route: OtpHamtQueryRoute<PersistentRoot, ResidentEtsObjectBucket>,
 }
 
@@ -433,6 +437,7 @@ pub struct ResidentEtsHashSelectedRoute {
     vm: VmIdentityDomain,
     fixed: bool,
     object_count: usize,
+    live_key_count: usize,
     selected: OtpHamtSelectedQuery<PersistentRoot, ResidentEtsObjectBucket>,
 }
 
@@ -714,6 +719,7 @@ impl ResidentEtsHashStoreVersion {
             fixed: false,
             map: OtpHamtMap::new(),
             object_count: 0,
+            live_key_count: 0,
         }
     }
 
@@ -733,14 +739,8 @@ impl ResidentEtsHashStoreVersion {
 
     /// Number of distinct exact keys.
     #[must_use]
-    pub fn key_count(&self) -> usize {
-        if !self.fixed {
-            return self.map.len();
-        }
-        self.map
-            .iter()
-            .filter(|entry| !entry.value().objects().is_empty())
-            .count()
+    pub const fn key_count(&self) -> usize {
+        self.live_key_count
     }
 
     /// Number of retained ETS objects across all keys.
@@ -838,6 +838,7 @@ impl ResidentEtsHashStoreVersion {
             vm: self.vm.clone(),
             fixed: self.fixed,
             object_count: self.object_count,
+            live_key_count: self.live_key_count,
             route,
         })
     }
@@ -886,6 +887,7 @@ impl ResidentEtsHashQueryRoute {
             vm: self.vm,
             fixed: self.fixed,
             object_count: self.object_count,
+            live_key_count: self.live_key_count,
             selected,
         })
     }
@@ -947,6 +949,15 @@ impl ResidentEtsHashQueryRoute {
                 ));
             }
         };
+        let Some(next_keys) = self.live_key_count.checked_add(1) else {
+            return Err(hash_missing_failure(
+                self,
+                key,
+                bucket,
+                collision_insertion,
+                ResidentEtsSetStoreRejection::SystemLimit,
+            ));
+        };
         match self
             .route
             .try_prepare_missing_insert(key, bucket, collision_insertion)
@@ -959,6 +970,7 @@ impl ResidentEtsHashQueryRoute {
                         fixed: self.fixed,
                         map: mutation.map,
                         object_count: next_count,
+                        live_key_count: next_keys,
                     },
                     inserted: mutation.inserted,
                 })
@@ -967,6 +979,7 @@ impl ResidentEtsHashQueryRoute {
                 self.vm,
                 self.fixed,
                 self.object_count,
+                self.live_key_count,
                 error,
             )),
         }
@@ -1051,6 +1064,14 @@ impl ResidentEtsHashSelectedRoute {
                 ResidentEtsSetStoreRejection::SystemLimit,
             ));
         };
+        let Some(next_keys) = self.live_key_count.checked_add(usize::from(old_len == 0)) else {
+            return Err(hash_selected_failure(
+                self,
+                key,
+                bucket,
+                ResidentEtsSetStoreRejection::SystemLimit,
+            ));
+        };
         match self.selected.try_prepare_replace(key, bucket) {
             Ok(prepared) => {
                 let mutation = prepared.commit().into_parts();
@@ -1060,6 +1081,7 @@ impl ResidentEtsHashSelectedRoute {
                         fixed: self.fixed,
                         map: mutation.map,
                         object_count: next_count,
+                        live_key_count: next_keys,
                     },
                     inserted: mutation.inserted,
                 })
@@ -1068,6 +1090,7 @@ impl ResidentEtsHashSelectedRoute {
                 self.vm,
                 self.fixed,
                 self.object_count,
+                self.live_key_count,
                 error,
             )),
         }
@@ -1097,6 +1120,15 @@ impl ResidentEtsHashSelectedRoute {
                 rejection: ResidentEtsSetStoreRejection::Invariant,
             });
         };
+        let Some(next_keys) = self
+            .live_key_count
+            .checked_sub(usize::from(removed_objects != 0))
+        else {
+            return Err(ResidentEtsHashRemovalFailure {
+                route: self,
+                rejection: ResidentEtsSetStoreRejection::Invariant,
+            });
+        };
         if self.fixed {
             let key = match self.selected.key() {
                 Ok(key) => key.clone(),
@@ -1120,6 +1152,7 @@ impl ResidentEtsHashSelectedRoute {
                             fixed: true,
                             map: mutation.map,
                             object_count: next_count,
+                            live_key_count: next_keys,
                         },
                         removed_objects,
                     })
@@ -1131,6 +1164,7 @@ impl ResidentEtsHashSelectedRoute {
                             vm: self.vm,
                             fixed: true,
                             object_count: self.object_count,
+                            live_key_count: self.live_key_count,
                             selected,
                         },
                         rejection: ets_hamt_rejection(cause),
@@ -1147,6 +1181,7 @@ impl ResidentEtsHashSelectedRoute {
                         fixed: self.fixed,
                         map: removed.map,
                         object_count: next_count,
+                        live_key_count: next_keys,
                     },
                     removed_objects,
                 })
@@ -1155,6 +1190,7 @@ impl ResidentEtsHashSelectedRoute {
                 self.vm,
                 self.fixed,
                 self.object_count,
+                self.live_key_count,
                 error,
             )),
         }
@@ -1165,6 +1201,7 @@ fn hash_removal_error(
     vm: VmIdentityDomain,
     fixed: bool,
     object_count: usize,
+    live_key_count: usize,
     error: OtpHamtSelectedRemovalError<PersistentRoot, ResidentEtsObjectBucket>,
 ) -> ResidentEtsHashRemovalFailure {
     let (cause, selected) = error.into_parts();
@@ -1173,6 +1210,7 @@ fn hash_removal_error(
             vm,
             fixed,
             object_count,
+            live_key_count,
             selected,
         },
         rejection: ets_hamt_rejection(cause),
@@ -1183,6 +1221,7 @@ fn hash_missing_error(
     vm: VmIdentityDomain,
     fixed: bool,
     object_count: usize,
+    live_key_count: usize,
     error: OtpHamtMissingInsertError<PersistentRoot, ResidentEtsObjectBucket>,
 ) -> ResidentEtsHashMutationFailure {
     let (cause, route, key, bucket, _insertion) = error.into_parts();
@@ -1192,6 +1231,7 @@ fn hash_missing_error(
                 vm,
                 fixed,
                 object_count,
+                live_key_count,
                 route,
             },
             collision_insertion: _insertion,
@@ -1205,6 +1245,7 @@ fn hash_selected_error(
     vm: VmIdentityDomain,
     fixed: bool,
     object_count: usize,
+    live_key_count: usize,
     error: OtpHamtSelectedReplacementError<PersistentRoot, ResidentEtsObjectBucket>,
 ) -> ResidentEtsHashMutationFailure {
     let (cause, selected, key, bucket) = error.into_parts();
@@ -1213,6 +1254,7 @@ fn hash_selected_error(
             vm,
             fixed,
             object_count,
+            live_key_count,
             selected,
         }),
         inputs: ResidentEtsHashMutationInputs::Persistent { key, bucket },
@@ -1396,6 +1438,20 @@ mod tests {
         assert_eq!(route.candidate_count(), 1);
         assert_eq!(route.candidate(0).unwrap().unwrap().object_count, 0);
         assert!(route.select(0).unwrap().objects().unwrap().is_empty());
+        let revived = match anchored
+            .query(0x1234)
+            .unwrap()
+            .select(0)
+            .unwrap()
+            .prepare_replace(small(1), vec![small(30)])
+        {
+            Ok(prepared) => prepared.into_version(),
+            Err(_) => panic!("an anchor replacement must restore one live key"),
+        };
+        assert_eq!(revived.key_count(), 1);
+        assert_eq!(revived.object_count(), 1);
+        assert_eq!(anchored.key_count(), 0);
+
         assert_eq!(one.object_count(), 1, "old versions retain their live rows");
     }
 
