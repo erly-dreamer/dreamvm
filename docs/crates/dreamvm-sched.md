@@ -23,14 +23,18 @@ owns neither resident words nor detached sources. Ordinary taskless refusal
 keeps the original resident reason in the existing owner-exit holder and FIFO.
 The resident seating transaction already reserves discovery capacity for each
 live owner. The prepared relationship publication owner occupies that same cold
-cohort. Prepared-close metadata, retry authority, and ordered exit cursors occupy
-that cohort too; pending and deferred slots carry the same thin prepared owner.
+cohort. Exact resident prevalidation metadata, prepared-close metadata, retry
+authority, and ordered exit cursors occupy that cohort too; pending and deferred
+slots carry the same thin prepared owner.
 Final close takes the metadata and publication owner for the existing commit or
 contain protocol; its returned retirement still runs after physical close.
 Retries move the same admitted cohort through preparation and close;
 no second cleanup queue or source owner exists. VM halt uses an allocation-free
-terminal purpose, withdrawing cancellation receipts into lexical cleanup and
-retiring them after physical resident close. The first incident remains retained
+transient terminal purpose that cannot enter the ordinary owner-exit FIFO.
+Fresh halt carries exact prevalidation metadata without allocating; adoption
+moves a parked terminal's same admitted cohort and retains its reason owners.
+Both paths withdraw cancellation receipts into lexical cleanup and retire them
+after physical resident close, including active-scope unwind. The first incident remains retained
 until every independent cleanup completes.
 
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)

@@ -6804,8 +6804,13 @@ enum PreparedTerminalAttachment {
     Fiber(FiberAttachmentKey),
 }
 
-/// One copy-free, allocation-free resident terminal prevalidation result.
+/// Ordinary terminal metadata lives in its already admitted cleanup cohort.
 pub(crate) struct PreparedResidentTerminal {
+    cleanup: PreparedResidentTerminalCleanupOwner,
+}
+
+/// Exact prevalidation metadata, also carried inline by transient VM halt.
+pub(crate) struct PreparedResidentTerminalRecord {
     pid: DreamPid,
     directory: dreamvm_process::DirectoryGeneration,
     attachment: PreparedTerminalAttachment,
@@ -6824,18 +6829,16 @@ pub(crate) struct PreparedResidentTerminal {
     #[cfg(feature = "beam")]
     schedule_exit_entry_published: bool,
     holder_drop_panic: Option<crate::host_attachment::HostPanic>,
-    cleanup: PreparedResidentTerminalCleanupOwner,
 }
 
 /// One fallibly admitted cleanup cohort, moved unchanged through terminal retries.
-pub(crate) enum PreparedResidentTerminalCleanupOwner {
-    /// No retry fanout is admitted after VM halt has committed.
-    Halt,
-    /// Ordinary terminal cleanup has one fallibly admitted storage element.
-    Admitted(Vec<PreparedResidentTerminalCleanup>),
+pub(crate) struct PreparedResidentTerminalCleanupOwner {
+    storage: Vec<PreparedResidentTerminalCleanup>,
 }
 
 pub(crate) struct PreparedResidentTerminalCleanup {
+    record: Option<PreparedResidentTerminalRecord>,
+    halted_reason_retirement: Option<ExitReason>,
     close_state: Option<PreparedSelectedResidentCloseState>,
     owner_exit: Option<dreamvm_process::PreparedSelectedOwnerExit>,
     live_panic_retirement: Option<LivePanicOwnerExitPayload>,
@@ -6868,18 +6871,11 @@ pub(crate) fn reject_next_terminal_cleanup_allocation_for_test() {
 }
 
 impl PreparedResidentTerminalCleanupOwner {
-    /// Halt does not enter ordinary fanout and must not allocate after commit.
-    fn empty_for_halt() -> Self {
-        Self::Halt
-    }
-
     fn into_cleanup(self) -> PreparedResidentTerminalCleanup {
-        match self {
-            Self::Halt => PreparedResidentTerminalCleanup::empty(),
-            Self::Admitted(mut storage) => storage
-                .pop()
-                .expect("ordinary terminal cleanup retains its admitted cohort"),
-        }
+        let mut storage = self.storage;
+        storage
+            .pop()
+            .expect("ordinary terminal cleanup retains its admitted cohort")
     }
 
     pub(crate) fn try_new() -> Result<Self, ResidentTerminalPrepareError> {
@@ -6892,26 +6888,20 @@ impl PreparedResidentTerminalCleanupOwner {
             .try_reserve_exact(1)
             .map_err(|_| ResidentTerminalPrepareError::CleanupAllocation)?;
         storage.push(PreparedResidentTerminalCleanup::empty());
-        Ok(Self::Admitted(storage))
+        Ok(Self { storage })
     }
 }
 
 impl std::ops::Deref for PreparedResidentTerminalCleanupOwner {
     type Target = PreparedResidentTerminalCleanup;
     fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Admitted(storage) => &storage[0],
-            Self::Halt => panic!("VM halt cannot enter ordinary terminal cleanup"),
-        }
+        &self.storage[0]
     }
 }
 
 impl std::ops::DerefMut for PreparedResidentTerminalCleanupOwner {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        match self {
-            Self::Admitted(storage) => &mut storage[0],
-            Self::Halt => panic!("VM halt cannot enter ordinary terminal cleanup"),
-        }
+        &mut self.storage[0]
     }
 }
 
@@ -6944,6 +6934,8 @@ impl PreparedResidentTerminalCleanup {
 
     fn empty() -> Self {
         Self {
+            record: None,
+            halted_reason_retirement: None,
             close_state: None,
             owner_exit: None,
             live_panic_retirement: None,
@@ -10431,11 +10423,13 @@ fn advance_claimed_selected_owner_exit(
                         PreparedTerminalAttachment::RustHost(host) if host.is_live()
                     ),
                 );
+                let pid = selected.prepared.pid.clone();
+                let directory = selected.prepared.directory;
                 prepare_selected_owner_exit_close_on_lease(
                     state,
                     lease,
-                    &selected.prepared.pid,
-                    selected.prepared.directory,
+                    &pid,
+                    directory,
                     selected.halted,
                     &selected.reason,
                     supplemental,
@@ -10480,11 +10474,13 @@ fn advance_claimed_selected_owner_exit(
                         PreparedTerminalAttachment::RustHost(host) if host.is_live()
                     ),
                 );
+                let pid = selected.prepared.pid.clone();
+                let directory = selected.prepared.directory;
                 prepare_selected_owner_exit_close_on_lease(
                     state,
                     lease,
-                    &selected.prepared.pid,
-                    selected.prepared.directory,
+                    &pid,
+                    directory,
                     selected.halted,
                     &selected.reason,
                     supplemental,
@@ -11381,10 +11377,8 @@ fn take_reprojected_pending_terminal_for_halt(
         .take()
         .expect("the validated halt purpose retains its terminal");
     let reason = lease.process_mut().take_pending_owner_exit_reason();
-    let (mut prepared, retired) = match pending {
-        PendingSelectedResidentTerminal::Prepare { prepared, .. } => {
-            (prepared, retire_selected_send_values(reason))
-        }
+    let mut prepared = match pending {
+        PendingSelectedResidentTerminal::Prepare { prepared, .. } => prepared,
         PendingSelectedResidentTerminal::LivePanic {
             mut prepared,
             payload,
@@ -11393,12 +11387,13 @@ fn take_reprojected_pending_terminal_for_halt(
             assert!(prepared.cleanup.live_panic_retirement.is_none());
             // Keep the final owned reason until physical close releases the lease.
             prepared.cleanup.live_panic_retirement = Some(payload);
-            (prepared, retire_selected_send_values(reason))
+            prepared
         }
         _ => unreachable!("halt consumes only the validated unprepared purpose"),
     };
+    assert!(prepared.cleanup.halted_reason_retirement.is_none());
+    prepared.cleanup.halted_reason_retirement = Some(reason);
     lease.clear_taken_owner_exit_pending();
-    retain_first_panic(retired.map_or(Ok(()), Err), &mut prepared.holder_drop_panic);
     Ok(Some(prepared))
 }
 
@@ -11422,6 +11417,15 @@ fn prepare_resident_terminal_with_cleanup(
     fibers: &NativeFiberRegistry,
     cleanup: PreparedResidentTerminalCleanupOwner,
 ) -> Result<PreparedResidentTerminal, ResidentTerminalPrepareError> {
+    let record = prepare_resident_terminal_record(lease, hosts, fibers)?;
+    Ok(PreparedResidentTerminal::with_record(cleanup, record))
+}
+
+fn prepare_resident_terminal_record(
+    lease: &RunLease<'_>,
+    hosts: &HostAttachmentStore,
+    fibers: &NativeFiberRegistry,
+) -> Result<PreparedResidentTerminalRecord, ResidentTerminalPrepareError> {
     lease
         .prevalidate_close()
         .map_err(ResidentTerminalPrepareError::Resident)?;
@@ -11461,9 +11465,8 @@ fn prepare_resident_terminal_with_cleanup(
             PreparedTerminalAttachment::Fiber(key)
         }
     };
-    Ok(PreparedResidentTerminal {
+    Ok(PreparedResidentTerminalRecord {
         pid,
-        cleanup,
         holder_drop_panic: None,
         directory,
         attachment,
@@ -11501,6 +11504,16 @@ fn prepare_active_resident_terminal_with_cleanup(
     fibers: &NativeFiberRegistry,
     cleanup: PreparedResidentTerminalCleanupOwner,
 ) -> Result<PreparedResidentTerminal, ResidentTerminalPrepareError> {
+    let record = prepare_active_resident_terminal_record(resident, hosts, fibers)?;
+    Ok(PreparedResidentTerminal::with_record(cleanup, record))
+}
+
+#[cfg(feature = "beam")]
+fn prepare_active_resident_terminal_record(
+    resident: &ActiveBeamResidentScope<'_>,
+    hosts: &HostAttachmentStore,
+    fibers: &NativeFiberRegistry,
+) -> Result<PreparedResidentTerminalRecord, ResidentTerminalPrepareError> {
     resident
         .prevalidate_close()
         .map_err(ResidentTerminalPrepareError::Resident)?;
@@ -11540,9 +11553,8 @@ fn prepare_active_resident_terminal_with_cleanup(
             PreparedTerminalAttachment::Fiber(key)
         }
     };
-    Ok(PreparedResidentTerminal {
+    Ok(PreparedResidentTerminalRecord {
         pid,
-        cleanup,
         holder_drop_panic: None,
         directory,
         attachment,
@@ -11561,6 +11573,104 @@ fn prepare_active_resident_terminal_with_cleanup(
         #[cfg(feature = "beam")]
         schedule_exit_entry_published: false,
     })
+}
+
+impl std::ops::Deref for PreparedResidentTerminal {
+    type Target = PreparedResidentTerminalRecord;
+    fn deref(&self) -> &Self::Target {
+        self.cleanup
+            .record
+            .as_ref()
+            .expect("ordinary terminal retains its admitted metadata")
+    }
+}
+impl std::ops::DerefMut for PreparedResidentTerminal {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.cleanup
+            .record
+            .as_mut()
+            .expect("ordinary terminal retains its admitted metadata")
+    }
+}
+
+/// VM halt is transient and never enters the ordinary terminal FIFO.
+pub(crate) struct SelectedResidentHalt {
+    record: PreparedResidentTerminalRecord,
+    cleanup: Option<PreparedResidentTerminalCleanupOwner>,
+}
+impl std::ops::Deref for SelectedResidentHalt {
+    type Target = PreparedResidentTerminalRecord;
+    fn deref(&self) -> &Self::Target {
+        &self.record
+    }
+}
+impl std::ops::DerefMut for SelectedResidentHalt {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.record
+    }
+}
+
+pub(crate) enum ResidentHaltStart {
+    Missing,
+    Ready(SelectedResidentHalt),
+}
+
+/// A lexical close input owns all withdrawn sources until physical close.
+struct PreparedResidentTerminalClose {
+    record: PreparedResidentTerminalRecord,
+    cleanup: PreparedResidentTerminalCleanup,
+}
+impl std::ops::Deref for PreparedResidentTerminalClose {
+    type Target = PreparedResidentTerminalRecord;
+    fn deref(&self) -> &Self::Target {
+        &self.record
+    }
+}
+impl std::ops::DerefMut for PreparedResidentTerminalClose {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.record
+    }
+}
+impl PreparedResidentTerminal {
+    fn with_record(
+        mut cleanup: PreparedResidentTerminalCleanupOwner,
+        record: PreparedResidentTerminalRecord,
+    ) -> Self {
+        assert!(cleanup.record.is_none());
+        cleanup.record = Some(record);
+        Self { cleanup }
+    }
+    fn into_halt(mut self) -> SelectedResidentHalt {
+        let record = self
+            .cleanup
+            .record
+            .take()
+            .expect("adopted halt retains exact terminal metadata");
+        SelectedResidentHalt {
+            record,
+            cleanup: Some(self.cleanup),
+        }
+    }
+    fn into_close(self) -> PreparedResidentTerminalClose {
+        let mut cleanup = self.cleanup.into_cleanup();
+        let record = cleanup
+            .record
+            .take()
+            .expect("ordinary close consumes exact metadata once");
+        PreparedResidentTerminalClose { record, cleanup }
+    }
+}
+impl SelectedResidentHalt {
+    fn into_close(self) -> PreparedResidentTerminalClose {
+        let cleanup = self.cleanup.map_or_else(
+            PreparedResidentTerminalCleanup::empty,
+            PreparedResidentTerminalCleanupOwner::into_cleanup,
+        );
+        PreparedResidentTerminalClose {
+            record: self.record,
+            cleanup,
+        }
+    }
 }
 
 impl PreparedResidentTerminal {
@@ -11763,21 +11873,6 @@ impl PreparedResidentTerminal {
 /// and resident-body failure is contained until `Dead`, `+P` release, and the
 /// startup completion ticket are settled. The chronologically first panic is
 /// returned for the caller to resume last.
-fn finish_prepared_resident_terminal(
-    lease: RunLease<'_>,
-    prepared: PreparedResidentTerminal,
-    hosts: &mut HostAttachmentStore,
-    fibers: &mut NativeFiberRegistry,
-    retirement: ResidentRetirement,
-) -> std::thread::Result<()> {
-    let (pid, claim) = retirement.into_parts();
-    assert_eq!(
-        pid, prepared.pid,
-        "the common walk retired the prepared resident"
-    );
-    finish_prepared_resident_terminal_with_claim(lease, prepared, hosts, fibers, claim)
-}
-
 fn finish_prepared_resident_terminal_with_claim(
     lease: RunLease<'_>,
     prepared: PreparedResidentTerminal,
@@ -11786,7 +11881,7 @@ fn finish_prepared_resident_terminal_with_claim(
     claim: ResidentCloseClaim,
 ) -> std::thread::Result<()> {
     let close = lease.begin_close_with_claim(claim);
-    finish_prepared_resident_close(close, prepared, hosts, fibers)
+    finish_prepared_resident_close(close, prepared.into_close(), hosts, fibers)
 }
 
 fn finish_prepared_closing_resident_terminal(
@@ -11803,21 +11898,20 @@ fn finish_prepared_closing_resident_terminal(
         "the selected owner walk retired the prepared closing resident"
     );
     let close = lease.begin_close_with_selected_claim(closing, claim);
-    finish_prepared_resident_close(close, prepared, hosts, fibers)
+    finish_prepared_resident_close(close, prepared.into_close(), hosts, fibers)
 }
 
 fn finish_prepared_resident_close(
     mut close: crate::resident_store::CloseTransaction<'_>,
-    prepared: PreparedResidentTerminal,
+    prepared: PreparedResidentTerminalClose,
     hosts: &mut HostAttachmentStore,
     fibers: &mut NativeFiberRegistry,
 ) -> std::thread::Result<()> {
     let mut prepared = prepared;
     let mut cleanup = std::mem::replace(
         &mut prepared.cleanup,
-        PreparedResidentTerminalCleanupOwner::empty_for_halt(),
-    )
-    .into_cleanup();
+        PreparedResidentTerminalCleanup::empty(),
+    );
     #[cfg(feature = "beam")]
     if let Some(retirement) = close.take_nif_init_retirement() {
         assert!(cleanup.nif_init_retirement.is_none());
@@ -11853,19 +11947,20 @@ fn finish_prepared_resident_close(
         retain_first_panic(admission.incident.take().map_or(Ok(()), Err), &mut first);
     }
 
-    let detached =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match prepared.attachment {
+    let detached = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match prepared.record.attachment {
             PreparedTerminalAttachment::None => DetachedTerminalAttachment::None,
             PreparedTerminalAttachment::RustHost(host) => {
                 DetachedTerminalAttachment::RustHost(hosts.take_prepared_terminal(host))
             }
             PreparedTerminalAttachment::Fiber(key) => {
                 let fiber = fibers
-                    .take_exact(&prepared.pid, prepared.directory, key)
+                    .take_exact(&prepared.record.pid, prepared.record.directory, key)
                     .expect("a prepared fiber terminal remains exact until detach");
                 DetachedTerminalAttachment::Fiber(fiber)
             }
-        }));
+        }
+    }));
     match detached {
         Ok(detached) => retain_first_panic(detached.drop_contained(), &mut first),
         Err(payload) => retain_first_panic(Err(payload), &mut first),
@@ -11943,6 +12038,10 @@ fn finish_prepared_resident_close(
             );
         }
     }
+    retain_first_panic(
+        retire_selected_send_values(cleanup.halted_reason_retirement.take()).map_or(Ok(()), Err),
+        &mut first,
+    );
     if let Some(payload) = cleanup.live_panic_retirement.take() {
         let incident = match payload {
             LivePanicOwnerExitPayload::Rootless(message) => retire_selected_send_values(message),
@@ -43959,6 +44058,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Some(PreparedBeamTerminal::Selected(selected)) => {
                 selected.retain_contained_publication_incident(incident)
             }
+            Some(PreparedBeamTerminal::Halt(halt)) => {
+                retain_first_panic(Err(incident), &mut halt.record.holder_drop_panic);
+                halt.record.absorb_holder_drop_panic = true;
+            }
             None => panic!("a selected publication incident requires an active terminal purpose"),
         }
     }
@@ -44191,12 +44294,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let ResidentAccess::Current(resident) = &mut self.context.residents else {
                 unreachable!("an active BEAM terminal owns its current resident")
             };
-            prepare_active_resident_terminal_with_cleanup(
-                resident,
-                self.hosts,
-                self.fibers,
-                PreparedResidentTerminalCleanupOwner::empty_for_halt(),
-            )?
+            prepare_active_resident_terminal_record(resident, self.hosts, self.fibers)?
         };
         {
             let ResidentAccess::Current(resident) = &mut self.context.residents else {
@@ -44212,11 +44310,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
 
         {
-            *self.terminal = Some(PreparedBeamTerminal::Selected(SelectedResidentTerminal {
-                prepared,
-                reason: ExitReason::Normal,
-                halted: true,
-                retry: None,
+            *self.terminal = Some(PreparedBeamTerminal::Halt(SelectedResidentHalt {
+                record: prepared,
+                cleanup: None,
             }));
         }
         Ok(())
@@ -47080,6 +47176,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
 #[cfg(feature = "beam")]
 enum PreparedBeamTerminal {
     Selected(SelectedResidentTerminal),
+    Halt(SelectedResidentHalt),
 }
 
 /// One completed BEAM slot plus any selected terminal retained by its outer
@@ -47420,18 +47517,11 @@ impl EmbeddedKernelShutdown<'_> {
             .select_resident_halt(pid)
             .expect("an embedded shutdown resident retains terminal authority")
         {
-            ResidentTerminalStart::Ready(selected) => {
-                self.kernel.finish_selected_resident_terminal(selected);
+            ResidentHaltStart::Ready(selected) => {
+                self.kernel.finish_selected_halt_terminal(selected);
             }
 
-            ResidentTerminalStart::Prepared(prepared) => {
-                self.kernel
-                    .finish_prepared_selected_resident_terminal(prepared);
-            }
-            ResidentTerminalStart::Missing => {}
-            ResidentTerminalStart::Deferred => {
-                unreachable!("VM-halt selection never defers a host terminal")
-            }
+            ResidentHaltStart::Missing => {}
         }
     }
 
@@ -47708,17 +47798,11 @@ impl ProcessKernel {
                     .select_resident_halt(&pid)
                     .expect("a shutdown resident retains exact terminal authority")
                 {
-                    ResidentTerminalStart::Ready(selected) => {
-                        self.finish_selected_resident_terminal(selected);
+                    ResidentHaltStart::Ready(selected) => {
+                        self.finish_selected_halt_terminal(selected);
                     }
 
-                    ResidentTerminalStart::Prepared(prepared) => {
-                        self.finish_prepared_selected_resident_terminal(prepared);
-                    }
-                    ResidentTerminalStart::Missing => {}
-                    ResidentTerminalStart::Deferred => {
-                        unreachable!("VM-halt selection never defers a host terminal")
-                    }
+                    ResidentHaltStart::Missing => {}
                 }
             }));
             retain_first_panic(closed, &mut first);
@@ -48044,25 +48128,39 @@ impl ProcessKernel {
                     Some(PreparedBeamTerminal::Selected(selected)) => {
                         park_selected_owner_exit_on_lease(lease, selected, false, None, 0, 0);
                     }
+                    Some(PreparedBeamTerminal::Halt(mut halt)) => {
+                        // Physical halt close runs after restoration even if the
+                        // active scope unwound. Keep the original incident first.
+                        let mut first = Some(first_panic);
+                        retain_first_panic(
+                            halt.record.holder_drop_panic.take().map_or(Ok(()), Err),
+                            &mut first,
+                        );
+                        halt.record.holder_drop_panic = first;
+                        halt.record.absorb_holder_drop_panic = false;
+                        lease.finish_parked();
+                        self.finish_selected_halt_terminal(halt);
+                        unreachable!("halt close resumes its retained first incident")
+                    }
                     None => drop(lease),
                 }
                 std::panic::resume_unwind(first_panic);
             }
         };
 
-        if let Some(PreparedBeamTerminal::Selected(mut selected)) = terminal {
-            if selected.halted {
-                // VM halt suppresses ordinary owner-exit fanout and owns no
-                // retry reservation. Restore the withdrawn seat before the
-                // existing halt closer claims that exact selected resident.
+        let terminal = match terminal {
+            Some(PreparedBeamTerminal::Halt(halt)) => {
                 lease.finish_parked();
-                self.finish_selected_halt_terminal(selected);
+                self.finish_selected_halt_terminal(halt);
                 return Ok(Some(DrivenBeam {
                     value,
                     prepared_terminal: None,
                     owner_exit_retry_delay_ms: None,
                 }));
             }
+            other => other,
+        };
+        if let Some(PreparedBeamTerminal::Selected(mut selected)) = terminal {
             if !selected.prepared.selected_prefix_drained {
                 let attempt = 1;
                 let delay = selected_owner_exit_retry_delay_ms(attempt);
@@ -57208,7 +57306,7 @@ impl ProcessKernel {
     pub(crate) fn select_resident_halt(
         &mut self,
         pid: &DreamPid,
-    ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
+    ) -> Result<ResidentHaltStart, ResidentTerminalPrepareError> {
         self.residents
             .claim_current_thread()
             .map_err(ResidentTerminalPrepareError::Resident)?;
@@ -57217,7 +57315,7 @@ impl ProcessKernel {
             .lease_pid(pid)
             .map_err(ResidentTerminalPrepareError::Resident)?
         else {
-            return Ok(ResidentTerminalStart::Missing);
+            return Ok(ResidentHaltStart::Missing);
         };
         let prepared = take_reprojected_pending_terminal_for_halt(
             &mut lease,
@@ -57225,13 +57323,12 @@ impl ProcessKernel {
             &self.fibers,
         )
         .and_then(|pending| match pending {
-            Some(prepared) => Ok(prepared),
-            None => prepare_resident_terminal_with_cleanup(
-                &lease,
-                &self.host_attachments,
-                &self.fibers,
-                PreparedResidentTerminalCleanupOwner::empty_for_halt(),
-            ),
+            Some(prepared) => Ok(prepared.into_halt()),
+            None => prepare_resident_terminal_record(&lease, &self.host_attachments, &self.fibers)
+                .map(|record| SelectedResidentHalt {
+                    record,
+                    cleanup: None,
+                }),
         });
         let mut prepared = match prepared {
             Ok(prepared) => prepared,
@@ -57262,13 +57359,7 @@ impl ProcessKernel {
             prepared.startup_selected = true;
         }
         lease.finish_parked();
-        Ok(ResidentTerminalStart::Ready(SelectedResidentTerminal {
-            prepared,
-            reason: ExitReason::Normal,
-            halted: true,
-
-            retry: None,
-        }))
+        Ok(ResidentHaltStart::Ready(prepared))
     }
 
     /// Select the rootless completion fence for one deferred selected host.
@@ -57593,10 +57684,6 @@ impl ProcessKernel {
 
     /// Drive a selected terminal through preparation or its retained retry.
     pub(crate) fn finish_selected_resident_terminal(&mut self, selected: SelectedResidentTerminal) {
-        if selected.halted {
-            self.finish_selected_halt_terminal(selected);
-            return;
-        }
         match self.prepare_selected_resident_terminal(selected) {
             Ok(Some(prepared)) => self.finish_prepared_selected_resident_terminal(prepared),
             Ok(None) => {}
@@ -57635,19 +57722,8 @@ impl ProcessKernel {
     /// [`Self::select_resident_halt`]; this consumes that exact authority
     /// through the common halted walk and contains owner-hook incidents until
     /// the resident seat is dead.
-    fn finish_selected_halt_terminal(&mut self, selected: SelectedResidentTerminal) {
-        let SelectedResidentTerminal {
-            mut prepared,
-            reason,
-            halted,
-            retry,
-        } = selected;
-        assert!(halted, "the VM-terminal close retains its halt marker");
-        assert!(
-            retry.is_none(),
-            "a VM-terminal close never owns a retry slot"
-        );
-        let _ = reason;
+    fn finish_selected_halt_terminal(&mut self, selected: SelectedResidentHalt) {
+        let mut prepared = selected;
         let pid = prepared.pid.clone();
         #[cfg(feature = "beam")]
         let pending_receive_trace = self.pending_selected_receive_traces.remove(&pid);
@@ -57723,13 +57799,17 @@ impl ProcessKernel {
             retain_first_panic(incident, &mut first);
         }
         retain_first_panic(
-            finish_prepared_resident_terminal(
-                lease,
-                prepared,
-                host_attachments,
-                fibers,
-                retirement,
-            ),
+            {
+                let (retired_pid, claim) = retirement.into_parts();
+                assert_eq!(retired_pid, prepared.pid);
+                let close = lease.begin_close_with_claim(claim);
+                finish_prepared_resident_close(
+                    close,
+                    prepared.into_close(),
+                    host_attachments,
+                    fibers,
+                )
+            },
             &mut first,
         );
         if let Some(payload) = first {
@@ -60068,20 +60148,14 @@ impl ProcessKernel {
             .select_resident_halt(&pid)
             .expect("a failed hosted-service start retains exact terminal authority")
         {
-            ResidentTerminalStart::Ready(selected) => {
+            ResidentHaltStart::Ready(selected) => {
                 if let Some(placement) = placement {
                     placement.remove(&pid);
                 }
-                self.finish_selected_resident_terminal(selected)
+                self.finish_selected_halt_terminal(selected)
             }
 
-            ResidentTerminalStart::Prepared(prepared) => {
-                if let Some(placement) = placement {
-                    placement.remove(&pid);
-                }
-                self.finish_prepared_selected_resident_terminal(prepared)
-            }
-            ResidentTerminalStart::Missing | ResidentTerminalStart::Deferred => {
+            ResidentHaltStart::Missing => {
                 unreachable!("an installed unstarted host closes synchronously")
             }
         }
@@ -76715,11 +76789,11 @@ mod tests {
         let halted = kernel.spawn_resident(SpawnOpts::default());
         REJECT_NEXT_TERMINAL_CLEANUP_ALLOCATION.with(|reject| reject.set(true));
         let selected = match kernel.select_resident_halt(&halted).unwrap() {
-            ResidentTerminalStart::Ready(selected) => selected,
+            ResidentHaltStart::Ready(selected) => selected,
             _ => panic!("halt selects an allocation-free close"),
         };
         assert!(REJECT_NEXT_TERMINAL_CLEANUP_ALLOCATION.with(|reject| reject.replace(false)));
-        kernel.finish_selected_resident_terminal(selected);
+        kernel.finish_selected_halt_terminal(selected);
         assert!(directory.directory_generation(&halted).is_none());
 
         struct HaltReasonProbe {
@@ -76789,13 +76863,13 @@ mod tests {
         assert_eq!(reason_drops.load(Ordering::SeqCst), 0);
         REJECT_NEXT_TERMINAL_CLEANUP_ALLOCATION.with(|reject| reject.set(true));
         let selected = match kernel.select_resident_halt(&panic_pid).unwrap() {
-            ResidentTerminalStart::Ready(selected) => selected,
+            ResidentHaltStart::Ready(selected) => selected,
             _ => panic!("halt reuses the admitted live-panic cleanup owner"),
         };
         assert!(REJECT_NEXT_TERMINAL_CLEANUP_ALLOCATION.with(|reject| reject.replace(false)));
         assert_eq!(reason_drops.load(Ordering::SeqCst), 0);
         assert!(directory.directory_generation(&panic_pid).is_some());
-        kernel.finish_selected_resident_terminal(selected);
+        kernel.finish_selected_halt_terminal(selected);
         assert_eq!(reason_drops.load(Ordering::SeqCst), 1);
         assert!(closed_at_drop.load(Ordering::SeqCst));
         assert!(directory.directory_generation(&panic_pid).is_none());
