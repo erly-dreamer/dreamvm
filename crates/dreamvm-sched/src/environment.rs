@@ -178,35 +178,57 @@ impl SharedHaltCell {
     /// already pending (the earlier request stands in full, code and kind --
     /// OTP's first-`init:stop`-wins).
     fn request(&self, code: i32, kind: HaltKind) -> bool {
-        let _action = self.action.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _action = self
+            .action
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.published
-            .compare_exchange(Self::UNSET, Self::encode(code, kind), Ordering::Relaxed, Ordering::Relaxed)
+            .compare_exchange(
+                Self::UNSET,
+                Self::encode(code, kind),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
             .is_ok()
     }
 
-    fn request_action(&self, action: dreamvm_bif_erlang::lifecycle::HaltAction, kind: HaltKind) -> bool {
+    fn request_action(
+        &self,
+        action: dreamvm_bif_erlang::lifecycle::HaltAction,
+        kind: HaltKind,
+    ) -> bool {
         use dreamvm_bif_erlang::lifecycle::HaltAction;
         let code = match &action {
             HaltAction::ExitCode(code) => *code,
             HaltAction::Abort | HaltAction::SloganExit(_) => 1,
         };
-        let mut retained = self.action.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut retained = self
+            .action
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.published.load(Ordering::Relaxed) != Self::UNSET {
             drop(retained);
             return false;
         }
         *retained = Some(action);
-        self.published.store(Self::encode(code, kind), Ordering::Relaxed);
+        self.published
+            .store(Self::encode(code, kind), Ordering::Relaxed);
         true
     }
 
     /// Whether the first accepted control retains an init stop action.
     pub(crate) fn has_stop_action(&self) -> bool {
-        self.action.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
+        self.action
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
     fn take_action(&self) -> Option<dreamvm_bif_erlang::lifecycle::HaltAction> {
-        self.action.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+        self.action
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// Read the pending halt code and kind, or `None` if no halt is pending.
@@ -901,11 +923,16 @@ impl Environment {
     }
 
     /// Retain the selected init owner's validated action in the existing halt transaction.
-    pub(crate) fn request_global_stop_action(&self, action: dreamvm_bif_erlang::lifecycle::HaltAction) -> bool {
+    pub(crate) fn request_global_stop_action(
+        &self,
+        action: dreamvm_bif_erlang::lifecycle::HaltAction,
+    ) -> bool {
         self.halt_cell.request_action(action, HaltKind::Drain)
     }
 
-    pub(crate) fn take_completed_stop_action(&self) -> Option<dreamvm_bif_erlang::lifecycle::HaltAction> {
+    pub(crate) fn take_completed_stop_action(
+        &self,
+    ) -> Option<dreamvm_bif_erlang::lifecycle::HaltAction> {
         self.halt_cell.take_action()
     }
 

@@ -1430,7 +1430,9 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::FailedNativeBuild(pending) => {
-            task.pending_resident_materialization.set(Some(PendingResidentMaterialization::FailedNativeBuild(pending)));
+            task.pending_resident_materialization.set(Some(
+                PendingResidentMaterialization::FailedNativeBuild(pending),
+            ));
             PendingResidentMaterializationAttempt::Fatal(InterpError::SelectedSendFailed(
                 dreamvm_interp::SelectedSendFailure::Detach,
             ))
@@ -4025,298 +4027,302 @@ impl Scheduler {
         let mut selected_trap_retry_exclusions = Vec::new();
         // No resident word, Task borrow or resource owner crosses retirement.
         // This records only the original slot's exact identity and accounting.
-        let mut same_slot: Option<(dreamvm_term::Pid,
-            crate::resident_store::ResidentAddress, i32, bool, std::time::Duration)> = None;
+        let mut same_slot: Option<(
+            dreamvm_term::Pid,
+            crate::resident_store::ResidentAddress,
+            i32,
+            bool,
+            std::time::Duration,
+        )> = None;
         let mut same_slot_incident: Option<crate::PendingSelectedSlotIncident> = None;
 
         loop {
             if same_slot.is_none() {
-            if !self.drain_selected_profile_events() {
-                return RunResult::ProfileDeliveryWait;
-            }
-            if let Some(slot) = self.pending_profile_events.take_completed_slot() {
-                return self.finish_selected_system_slot(slot);
-            }
-
-            self.io.begin_trace_delivered_ingress_pass();
-
-            if dreamvm_bif_erlang::trace::drain_selected_trace_session_retirements_on(
-                &self.env.vm_registries,
-                64,
-            ) == 64
-            {
-                // A full batch may leave queued finalizers. Keep the idle
-                // driver armed for another scheduler entry.
-                self.io.socket_delivery_notify.notify_one();
-            }
-
-            // `port` monitor DOWNs queued by a port that died with its exiting
-            // owner. Those are queued by the exit branches at the very END of a
-            // slot, after the epilogue flush below has already run and typically
-            // just before this function returns, so this entry flush is what
-            // gets them out. Delivering here rather than inside the exit cleanup
-            // also preserves OTP's arrival order for a process watching both the
-            // owner and its port: the owner's own process DOWN (sent by
-            // `exit_process`, still inside the exiting slot) lands first, then
-            // the port's -- OTP terminates the port as a separate scheduled
-            // activity after the owning process's signals have gone out.
-            //
-            // A queued DOWN must not wait for some *other* process to take a
-            // slot: when the only other process is the one blocked in `receive`
-            // waiting for exactly this DOWN, that never happens and it hangs.
-            self.flush_port_monitor_downs();
-
-            self.flush_busy_port_suspends();
-
-            // Advance this worker's clock once per logical slot so reduction
-            // accounting advances at slot granularity.
-            // A plain increment on this scheduler's own thread; no atomics.
-            self.logical_slot_clock = self.logical_slot_clock.wrapping_add(1);
-
-            msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Aux);
-
-            {
-                // Crashdump requests originate off-thread, but every local
-                // snapshot is produced by this scheduler at an ownership-safe
-                // slot boundary. Keep this lane unthrottled: fault capture has
-                // a short deadline and may be the only work waking an idle VM.
-                self.drain_crashdump_requests();
-
-                // A fiber may exit while a transient resolver or eval runner is
-                // still active. ResidentStore records that ownership before it
-                // drops the fiber; reclaim the runner and its result route at
-                // the next slot boundary.
-                self.drain_fiber_apply_cancels();
-                self.drain_native_resource_finalizers();
-
-                if let Some(completion) = self.drain_pending_selected_owner_exits() {
-                    return self.settle_active_beam_completion(completion);
+                if !self.drain_selected_profile_events() {
+                    return RunResult::ProfileDeliveryWait;
+                }
+                if let Some(slot) = self.pending_profile_events.take_completed_slot() {
+                    return self.finish_selected_system_slot(slot);
                 }
 
-                self.drive_runnable_on_load_terminal_effect();
+                self.io.begin_trace_delivered_ingress_pass();
 
-                // Poll the VM-wide halt cell. If another worker published a halt
-                // and this scheduler has no local halt activity, wind down too.
-                //
-                // Distinct from the cross-scheduler signal-inbox drain
-                // (`drain_scheduler_inbox`) and from the local `pending_halt` arming in
-                // the post-slot epilogue: the halt latch is VM-global state in
-                // `Environment`, not a per-scheduler signal. At N=1 there is no sibling
-                // publisher; the requesting scheduler has already acted on the
-                // request before this poll runs again.
-                //
-                // The halt's kind is NOT consulted here, and deliberately so.
-                // Arming the drain is what lets the halt surface at the
-                // run-queue-empty gate below; the kind's effect is applied at
-                // the dequeue instead (`dispatch_halted`), by withholding
-                // process slots. An `erlang:halt` sibling therefore reaches the
-                // empty-queue gate on its very next slot and surfaces the halt
-                // at once, while an `init:stop` sibling keeps slotting through
-                // its share of the shutdown walk.
-                //
-                // Surfacing the halt from here directly would be wrong: this
-                // runs near the top of the slot, ahead of the timer, signal,
-                // dist-inbox and fence drains, and a runtime owner tearing down
-                // distribution drives `run_one` precisely to make that
-                // machinery progress. Short-circuiting starved it and the
-                // teardown failed closed.
-                if self.io.halt_drain.is_none()
-                    && self.io.pending_halt.is_none()
-                    && let Some((code, _kind)) = self.env.halt_cell.get()
+                if dreamvm_bif_erlang::trace::drain_selected_trace_session_retirements_on(
+                    &self.env.vm_registries,
+                    64,
+                ) == 64
                 {
-                    self.io.halt_drain = Some(crate::io::HaltDrain {
-                        code,
-                        slots_left: HALT_DRAIN_SLOT_BUDGET,
-                    });
+                    // A full batch may leave queued finalizers. Keep the idle
+                    // driver armed for another scheduler entry.
+                    self.io.socket_delivery_notify.notify_one();
                 }
 
-                // Fire any timers due as of now (scheduler-polled expiry, option A).
-                // `expire_timers` delivers the timer message into each fired timer's
-                // target mailbox: `{timeout, Ref, Msg}` for `start_timer` timers,
-                // bare `Msg` for `send_after` timers, and nothing for a `receive ...
-                // after` timer (`ReceiveTimeout`) -- which instead flips the target
-                // Runnable and records its post-receive resume IP. All push the target
-                // into pending wake nominations; `drain_resident_signal_wakeups` below
-                // then transitions those targets Waiting -> Runnable before
-                // Store dequeue. This runs every slot, so a timer fires on the first
-                // slot at or after its deadline.
+                // `port` monitor DOWNs queued by a port that died with its exiting
+                // owner. Those are queued by the exit branches at the very END of a
+                // slot, after the epilogue flush below has already run and typically
+                // just before this function returns, so this entry flush is what
+                // gets them out. Delivering here rather than inside the exit cleanup
+                // also preserves OTP's arrival order for a process watching both the
+                // owner and its port: the owner's own process DOWN (sent by
+                // `exit_process`, still inside the exiting slot) lands first, then
+                // the port's -- OTP terminates the port as a separate scheduled
+                // activity after the owning process's signals have gone out.
                 //
-                // When the run queue empties with a timer still
-                // pending, `run`/`run_entry` park on `next_timer_deadline` via
-                // `park_until_next_timer` and loop, so this still runs at the deadline
-                // even on an otherwise-idle node. When no timer is pending but alive
-                // tasks remain blocked on port I/O, `park_for_io` (notify-select, 10 ms
-                // cap) wakes the scheduler as soon as the port reader delivers data.
-                //
-                // Empty compute slots skip the clock read entirely. The gate is the
-                // timer heap, not the live-entry map: cancelled timers leave tombstones
-                // in the heap, and those still need the normal expiry sweep when they
-                // reach their deadline.
-                if self.kernel.state().timers().has_scheduled_slots() || {
-                    self.kernel.has_pending_selected_timer_delivery()
-                } {
-                    let now = dreamvm_timer::now_ms();
-                    self.kernel.expire_timers(now);
-                }
+                // A queued DOWN must not wait for some *other* process to take a
+                // slot: when the only other process is the one blocked in `receive`
+                // waiting for exactly this DOWN, that never happens and it hangs.
+                self.flush_port_monitor_downs();
 
-                // Drain any signal wakeups that were enqueued by exit_process (e.g.
-                // DOWN messages delivered when a monitored process exited last slot)
-                // or by timer expiry above. This must happen before Store dequeue so
-                // that processes woken by these are in the run queue before we check
-                // for Drained.
-                self.drain_resident_signal_wakeups();
+                self.flush_busy_port_suspends();
 
-                // Drain async socket and port messages into owner mailboxes. A
-                // delivered message that targets a parked owner unparks it; this runs
-                // before Store dequeue so a freshly-woken owner is on the run queue
-                // before the Drained check (same contract as the wakeup drains above).
+                // Advance this worker's clock once per logical slot so reduction
+                // accounting advances at slot granularity.
+                // A plain increment on this scheduler's own thread; no atomics.
+                self.logical_slot_clock = self.logical_slot_clock.wrapping_add(1);
 
-                self.stage_selected_inet_control_quiescence();
+                msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Aux);
 
-                self.begin_selected_inet_control_delivery_barrier();
-                self.deliver_async_io_messages();
-
-                self.finish_selected_inet_control_delivery_barrier();
-
-                self.settle_selected_inet_control_quiescence();
-                // Serve purge live-frame scans for tasks parked in a trapping BIF before
-                // polling trap completions. Ordinary cross-process introspection still
-                // runs in the target's interpreter slot.
-
-                // Resume any process whose blocking-I/O BIF trap has completed: its
-                // driver task pushed the result, so write it into X[0] and unpark the
-                // process. Same contract as the drains above: it runs before Store dequeue
-                // so a freshly-resumed process is on the run queue before the Drained
-                // check. This is the resume half of the BIF trapping convention.
-                //
-                // Install this VM's socket-delivery registry for the trap-completion
-                // poll: a connect trap that arms its socket's default `{active, true}`
-                // delivery (`gen_tcp:connect` with no explicit `{active, _}`) calls
-                // Registries are set once before the loop by VmGlobalGuard.
-                self.enforce_fiber_pending_work_limits();
-
-                self.resume_completed_traps(&mut selected_trap_retry_exclusions);
-
-                if self
-                    .env
-                    .code_operation_pending
-                    .load(std::sync::atomic::Ordering::Acquire)
                 {
-                    self.drive_code_operations();
-                }
+                    // Crashdump requests originate off-thread, but every local
+                    // snapshot is produced by this scheduler at an ownership-safe
+                    // slot boundary. Keep this lane unthrottled: fault capture has
+                    // a short deadline and may be the only work waking an idle VM.
+                    self.drain_crashdump_requests();
 
-                // Drain the persistent DistInbox and apply every queued event to the
-                // resident Store. Non-blocking: the inbox uses
-                // Arc<Mutex<Vec>> and drain() returns immediately with an empty Vec if
-                // nothing is queued. Runs before Store dequeue so events pushed by the
-                // dist coordinator in the previous cycle are visible to processes woken
-                // in this slot. This matches the BEAM slot-boundary semantics: messages
-                // queued externally are not visible until the next slot boundary.
-                // Throttle feature-specific drains (module loads, dist, host
-                // ops, rust hosts, substrate queries) to every 64th slot while
-                // an outer drive loop still has compute work. An empty run
-                // queue always drains: an off-thread completion may be the only
-                // event capable of making a parked process runnable. The
-                // run_one path (tests, one-shot) also always drains.
-                // For workloads that don't use distribution or NodeSubstrate
-                // (ring, gen_server, most compute), these channels are always
-                // empty -- try_recv costs ~6% of ring's cycles.
-                // Latency for a real dist/host message is bounded to ~64 slots.
-                if !outer_drive_loop
-                    || self.kernel.runnable_resident_count() == 0
-                    || self.logical_slot_clock.is_multiple_of(64)
-                {
-                    // Module preparation is off-thread. Apply its typed
-                    // completions before dequeue so staging, hooks,
-                    // publication, and wakeups remain scheduler-owned. The
-                    // empty-channel Acquire load shares this active-work
-                    // throttle with the other feature-specific drains.
-                    self.drain_autoload_preparations();
-                    self.drain_dist_inbox();
-                    self.drain_host_ops();
-                    self.drive_rust_hosts();
-                    self.drain_substrate_queries();
-                    self.drain_spawn_child_requests();
-                }
+                    // A fiber may exit while a transient resolver or eval runner is
+                    // still active. ResidentStore records that ownership before it
+                    // drops the fiber; reclaim the runner and its result route at
+                    // the next slot boundary.
+                    self.drain_fiber_apply_cancels();
+                    self.drain_native_resource_finalizers();
 
-                let inbound_signal_applied = self.drain_scheduler_inbox();
+                    if let Some(completion) = self.drain_pending_selected_owner_exits() {
+                        return self.settle_active_beam_completion(completion);
+                    }
 
-                // An inbound cross-scheduler signal is frequently the very thing
-                // a process trapped on THIS scheduler is waiting for: the
-                // `IntrospectReply` that answers `process_info(SiblingPid, _)`,
-                // `suspend_process/1`, or `check_process_code/2`, and the
-                // `{io_reply, Ref, _}` intercept a staged delivery runs. Those
-                // arms fill the caller's reply slot, but the slot's
-                // `resume_completed_traps` pass has already run by the time they
-                // do, so the now-resolvable trap is not polled until some LATER
-                // slot -- and on an otherwise-idle scheduler there is no later
-                // slot to have, because the poke that carried the reply was
-                // consumed waking us for this drain. The scheduler therefore
-                // parks again on top of a completed trap and the caller waits out
-                // the idle backstop. Measured: the whole cross-scheduler round
-                // trip takes ~60 us, and `process_info` on a sibling's process
-                // still cost ~2 ms because of that one missed poll.
-                //
-                // This is the trap-completion twin of the second
-                // `drain_resident_signal_wakeups` below, and it has the same rule:
-                // the poll must run after the last reply-producing drain of the
-                // slot, not before it. Gated twice so the common slot pays
-                // nothing: the drain must have applied something, and some trap
-                // must actually be published. `has_pending_trap_candidates` is
-                // the no-drain form of that check, so a scheduler with no
-                // trapped process never builds the candidate list at all.
-                if inbound_signal_applied && self.kernel.has_pending_trap_candidates() {
+                    self.drive_runnable_on_load_terminal_effect();
+
+                    // Poll the VM-wide halt cell. If another worker published a halt
+                    // and this scheduler has no local halt activity, wind down too.
+                    //
+                    // Distinct from the cross-scheduler signal-inbox drain
+                    // (`drain_scheduler_inbox`) and from the local `pending_halt` arming in
+                    // the post-slot epilogue: the halt latch is VM-global state in
+                    // `Environment`, not a per-scheduler signal. At N=1 there is no sibling
+                    // publisher; the requesting scheduler has already acted on the
+                    // request before this poll runs again.
+                    //
+                    // The halt's kind is NOT consulted here, and deliberately so.
+                    // Arming the drain is what lets the halt surface at the
+                    // run-queue-empty gate below; the kind's effect is applied at
+                    // the dequeue instead (`dispatch_halted`), by withholding
+                    // process slots. An `erlang:halt` sibling therefore reaches the
+                    // empty-queue gate on its very next slot and surfaces the halt
+                    // at once, while an `init:stop` sibling keeps slotting through
+                    // its share of the shutdown walk.
+                    //
+                    // Surfacing the halt from here directly would be wrong: this
+                    // runs near the top of the slot, ahead of the timer, signal,
+                    // dist-inbox and fence drains, and a runtime owner tearing down
+                    // distribution drives `run_one` precisely to make that
+                    // machinery progress. Short-circuiting starved it and the
+                    // teardown failed closed.
+                    if self.io.halt_drain.is_none()
+                        && self.io.pending_halt.is_none()
+                        && let Some((code, _kind)) = self.env.halt_cell.get()
+                    {
+                        self.io.halt_drain = Some(crate::io::HaltDrain {
+                            code,
+                            slots_left: HALT_DRAIN_SLOT_BUDGET,
+                        });
+                    }
+
+                    // Fire any timers due as of now (scheduler-polled expiry, option A).
+                    // `expire_timers` delivers the timer message into each fired timer's
+                    // target mailbox: `{timeout, Ref, Msg}` for `start_timer` timers,
+                    // bare `Msg` for `send_after` timers, and nothing for a `receive ...
+                    // after` timer (`ReceiveTimeout`) -- which instead flips the target
+                    // Runnable and records its post-receive resume IP. All push the target
+                    // into pending wake nominations; `drain_resident_signal_wakeups` below
+                    // then transitions those targets Waiting -> Runnable before
+                    // Store dequeue. This runs every slot, so a timer fires on the first
+                    // slot at or after its deadline.
+                    //
+                    // When the run queue empties with a timer still
+                    // pending, `run`/`run_entry` park on `next_timer_deadline` via
+                    // `park_until_next_timer` and loop, so this still runs at the deadline
+                    // even on an otherwise-idle node. When no timer is pending but alive
+                    // tasks remain blocked on port I/O, `park_for_io` (notify-select, 10 ms
+                    // cap) wakes the scheduler as soon as the port reader delivers data.
+                    //
+                    // Empty compute slots skip the clock read entirely. The gate is the
+                    // timer heap, not the live-entry map: cancelled timers leave tombstones
+                    // in the heap, and those still need the normal expiry sweep when they
+                    // reach their deadline.
+                    if self.kernel.state().timers().has_scheduled_slots() || {
+                        self.kernel.has_pending_selected_timer_delivery()
+                    } {
+                        let now = dreamvm_timer::now_ms();
+                        self.kernel.expire_timers(now);
+                    }
+
+                    // Drain any signal wakeups that were enqueued by exit_process (e.g.
+                    // DOWN messages delivered when a monitored process exited last slot)
+                    // or by timer expiry above. This must happen before Store dequeue so
+                    // that processes woken by these are in the run queue before we check
+                    // for Drained.
+                    self.drain_resident_signal_wakeups();
+
+                    // Drain async socket and port messages into owner mailboxes. A
+                    // delivered message that targets a parked owner unparks it; this runs
+                    // before Store dequeue so a freshly-woken owner is on the run queue
+                    // before the Drained check (same contract as the wakeup drains above).
+
+                    self.stage_selected_inet_control_quiescence();
+
+                    self.begin_selected_inet_control_delivery_barrier();
+                    self.deliver_async_io_messages();
+
+                    self.finish_selected_inet_control_delivery_barrier();
+
+                    self.settle_selected_inet_control_quiescence();
+                    // Serve purge live-frame scans for tasks parked in a trapping BIF before
+                    // polling trap completions. Ordinary cross-process introspection still
+                    // runs in the target's interpreter slot.
+
+                    // Resume any process whose blocking-I/O BIF trap has completed: its
+                    // driver task pushed the result, so write it into X[0] and unpark the
+                    // process. Same contract as the drains above: it runs before Store dequeue
+                    // so a freshly-resumed process is on the run queue before the Drained
+                    // check. This is the resume half of the BIF trapping convention.
+                    //
+                    // Install this VM's socket-delivery registry for the trap-completion
+                    // poll: a connect trap that arms its socket's default `{active, true}`
+                    // delivery (`gen_tcp:connect` with no explicit `{active, _}`) calls
+                    // Registries are set once before the loop by VmGlobalGuard.
+                    self.enforce_fiber_pending_work_limits();
+
                     self.resume_completed_traps(&mut selected_trap_retry_exclusions);
-                }
 
-                // The first wakeup drain at the top of this slot ran before the
-                // inbound-event drains above
-                // (`drain_dist_inbox`, `drain_host_ops`, `drain_substrate_queries`,
-                // `drain_scheduler_inbox`). Those drains are Category-B producers: they
-                // push a signal or mailbox message and nominate the target for
-                // wakeup. The enqueue is the scheduler's job because the Store
-                // owns run-lane membership. Without this second drain, a wake
-                // produced by inbound dist, host, or cross-scheduler work could
-                // remain staged until the next slot while Store dequeue reports
-                // `Drained`, stranding the receiver until another event arrives.
-                //
-                // Draining again here, after every inbound producer and before
-                // Store dequeue enqueues those wakeups in the same slot, so a
-                // process woken by an inbound event is on the run queue before the
-                // Drained check, exactly like the top-of-slot timer / async-io / trap
-                // wakeups already are. With no inbound traffic this is an empty
-                // `pending_wakeups` drain.
-                //
-                // OTP analogue: `erts_proc_notify_new_sig` enqueues the receiver onto its
-                // run queue atomically with the signal append; DREAM defers the enqueue
-                // to this drain, so the drain must run after the last signal-append of the
-                // slot, not before it.
-                self.drain_resident_signal_wakeups();
+                    if self
+                        .env
+                        .code_operation_pending
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        self.drive_code_operations();
+                    }
 
-                {
-                    self.drain_pending_resident_services();
-                    // A selected resident service can complete a self-introspection
-                    // reply after both earlier trap polls in this slot. Settle that
-                    // completion before Store dequeue, while the direct process-BIF
-                    // continuation still owns the parked caller. Otherwise the same
-                    // CallExtOnly can replay against its awaiting trap holder.
-                    if self.kernel.has_pending_trap_candidates() {
+                    // Drain the persistent DistInbox and apply every queued event to the
+                    // resident Store. Non-blocking: the inbox uses
+                    // Arc<Mutex<Vec>> and drain() returns immediately with an empty Vec if
+                    // nothing is queued. Runs before Store dequeue so events pushed by the
+                    // dist coordinator in the previous cycle are visible to processes woken
+                    // in this slot. This matches the BEAM slot-boundary semantics: messages
+                    // queued externally are not visible until the next slot boundary.
+                    // Throttle feature-specific drains (module loads, dist, host
+                    // ops, rust hosts, substrate queries) to every 64th slot while
+                    // an outer drive loop still has compute work. An empty run
+                    // queue always drains: an off-thread completion may be the only
+                    // event capable of making a parked process runnable. The
+                    // run_one path (tests, one-shot) also always drains.
+                    // For workloads that don't use distribution or NodeSubstrate
+                    // (ring, gen_server, most compute), these channels are always
+                    // empty -- try_recv costs ~6% of ring's cycles.
+                    // Latency for a real dist/host message is bounded to ~64 slots.
+                    if !outer_drive_loop
+                        || self.kernel.runnable_resident_count() == 0
+                        || self.logical_slot_clock.is_multiple_of(64)
+                    {
+                        // Module preparation is off-thread. Apply its typed
+                        // completions before dequeue so staging, hooks,
+                        // publication, and wakeups remain scheduler-owned. The
+                        // empty-channel Acquire load shares this active-work
+                        // throttle with the other feature-specific drains.
+                        self.drain_autoload_preparations();
+                        self.drain_dist_inbox();
+                        self.drain_host_ops();
+                        self.drive_rust_hosts();
+                        self.drain_substrate_queries();
+                        self.drain_spawn_child_requests();
+                    }
+
+                    let inbound_signal_applied = self.drain_scheduler_inbox();
+
+                    // An inbound cross-scheduler signal is frequently the very thing
+                    // a process trapped on THIS scheduler is waiting for: the
+                    // `IntrospectReply` that answers `process_info(SiblingPid, _)`,
+                    // `suspend_process/1`, or `check_process_code/2`, and the
+                    // `{io_reply, Ref, _}` intercept a staged delivery runs. Those
+                    // arms fill the caller's reply slot, but the slot's
+                    // `resume_completed_traps` pass has already run by the time they
+                    // do, so the now-resolvable trap is not polled until some LATER
+                    // slot -- and on an otherwise-idle scheduler there is no later
+                    // slot to have, because the poke that carried the reply was
+                    // consumed waking us for this drain. The scheduler therefore
+                    // parks again on top of a completed trap and the caller waits out
+                    // the idle backstop. Measured: the whole cross-scheduler round
+                    // trip takes ~60 us, and `process_info` on a sibling's process
+                    // still cost ~2 ms because of that one missed poll.
+                    //
+                    // This is the trap-completion twin of the second
+                    // `drain_resident_signal_wakeups` below, and it has the same rule:
+                    // the poll must run after the last reply-producing drain of the
+                    // slot, not before it. Gated twice so the common slot pays
+                    // nothing: the drain must have applied something, and some trap
+                    // must actually be published. `has_pending_trap_candidates` is
+                    // the no-drain form of that check, so a scheduler with no
+                    // trapped process never builds the candidate list at all.
+                    if inbound_signal_applied && self.kernel.has_pending_trap_candidates() {
                         self.resume_completed_traps(&mut selected_trap_retry_exclusions);
                     }
+
+                    // The first wakeup drain at the top of this slot ran before the
+                    // inbound-event drains above
+                    // (`drain_dist_inbox`, `drain_host_ops`, `drain_substrate_queries`,
+                    // `drain_scheduler_inbox`). Those drains are Category-B producers: they
+                    // push a signal or mailbox message and nominate the target for
+                    // wakeup. The enqueue is the scheduler's job because the Store
+                    // owns run-lane membership. Without this second drain, a wake
+                    // produced by inbound dist, host, or cross-scheduler work could
+                    // remain staged until the next slot while Store dequeue reports
+                    // `Drained`, stranding the receiver until another event arrives.
+                    //
+                    // Draining again here, after every inbound producer and before
+                    // Store dequeue enqueues those wakeups in the same slot, so a
+                    // process woken by an inbound event is on the run queue before the
+                    // Drained check, exactly like the top-of-slot timer / async-io / trap
+                    // wakeups already are. With no inbound traffic this is an empty
+                    // `pending_wakeups` drain.
+                    //
+                    // OTP analogue: `erts_proc_notify_new_sig` enqueues the receiver onto its
+                    // run queue atomically with the signal append; DREAM defers the enqueue
+                    // to this drain, so the drain must run after the last signal-append of the
+                    // slot, not before it.
+                    self.drain_resident_signal_wakeups();
+
+                    {
+                        self.drain_pending_resident_services();
+                        // A selected resident service can complete a self-introspection
+                        // reply after both earlier trap polls in this slot. Settle that
+                        // completion before Store dequeue, while the direct process-BIF
+                        // continuation still owns the parked caller. Otherwise the same
+                        // CallExtOnly can replay against its awaiting trap holder.
+                        if self.kernel.has_pending_trap_candidates() {
+                            self.resume_completed_traps(&mut selected_trap_retry_exclusions);
+                        }
+                    }
+
+                    self.io.finish_trace_delivered_ingress_pass();
+
+                    // Store dequeue validates the lane token, resident generation,
+                    // and active BEAM execution together. A stale token is therefore
+                    // rejected at the authority boundary instead of becoming a
+                    // separate ghost-pid recovery path.
+                    msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Other);
+                    if let Some(reason) = self.io.pending_node_termination.take() {
+                        return RunResult::NodeTerminated(reason);
+                    }
                 }
-
-                self.io.finish_trace_delivered_ingress_pass();
-
-                // Store dequeue validates the lane token, resident generation,
-                // and active BEAM execution together. A stale token is therefore
-                // rejected at the authority boundary instead of becoming a
-                // separate ghost-pid recovery path.
-                msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Other);
-                if let Some(reason) = self.io.pending_node_termination.take() {
-                    return RunResult::NodeTerminated(reason);
-                }
-            }
-
             }
 
             // `erlang:halt` withholds process slots from here on. OTP's
@@ -4379,7 +4385,6 @@ impl Scheduler {
             let restore_origin = std::cell::Cell::new(false);
             let next_same_slot = std::cell::RefCell::new(None);
             let run_slice = |scope: crate::process_kernel::ActiveBeamKernelScope<'_>| {
-
                 let (task, mut heap_scope, mut active_kernel) = scope.into_parts();
 
                 // Timer expiry can publish Store membership directly without
@@ -4391,7 +4396,8 @@ impl Scheduler {
                 }
                 let erl_pid = active_kernel.process().pid.clone();
                 let _call_time_slot = dreamvm_bif_erlang::trace::SelectedCallTimeSlot::enter(
-                    std::sync::Arc::clone(&slot.env.vm_registries), erl_pid.clone(),
+                    std::sync::Arc::clone(&slot.env.vm_registries),
+                    erl_pid.clone(),
                 );
                 if resuming_slot.is_none() {
                     slot.apply_autoload_completion(&active_kernel, task, &erl_pid);
@@ -4411,9 +4417,7 @@ impl Scheduler {
                 }
                 macro_rules! fold_slot_reductions {
                     () => {{
-                        if let Some(spent) =
-                            reduction_accounting.take_spent(task.interp.fcalls)
-                        {
+                        if let Some(spent) = reduction_accounting.take_spent(task.interp.fcalls) {
                             let metrics = &slot.env.vm_registries.runtime_metrics;
                             metrics.add_reductions(spent);
                             let process = active_kernel.process_mut();
@@ -4424,42 +4428,70 @@ impl Scheduler {
                 macro_rules! finish_slot {
                     ($result:expr) => {{
                         let result = $result;
-                        if matches!(task.pending_resident_materialization.as_ref(),
-                            Some(crate::task::PendingResidentMaterialization::Send(_))) {
-                            selected_send_trace_callback.replace(Some(active_kernel.process().pid.clone()));
+                        if matches!(
+                            task.pending_resident_materialization.as_ref(),
+                            Some(crate::task::PendingResidentMaterialization::Send(_))
+                        ) {
+                            selected_send_trace_callback
+                                .replace(Some(active_kernel.process().pid.clone()));
                         }
 
-                        if matches!(task.pending_resident_materialization.as_ref(),
-                            Some(crate::task::PendingResidentMaterialization::CallTrace(_)
-                                | crate::task::PendingResidentMaterialization::ExceptionFrom(_))) {
-                            selected_call_trace_callback.replace(Some(active_kernel.process().pid.clone()));
+                        if matches!(
+                            task.pending_resident_materialization.as_ref(),
+                            Some(
+                                crate::task::PendingResidentMaterialization::CallTrace(_)
+                                    | crate::task::PendingResidentMaterialization::ExceptionFrom(_)
+                            )
+                        ) {
+                            selected_call_trace_callback
+                                .replace(Some(active_kernel.process().pid.clone()));
                         }
 
-                        if matches!(task.pending_resident_materialization.as_ref(), Some(crate::task::PendingResidentMaterialization::RootlessTrace(_))) {
-                            selected_rootless_trace_callback.replace(Some(active_kernel.process().pid.clone()));
+                        if matches!(
+                            task.pending_resident_materialization.as_ref(),
+                            Some(crate::task::PendingResidentMaterialization::RootlessTrace(
+                                _
+                            ))
+                        ) {
+                            selected_rootless_trace_callback
+                                .replace(Some(active_kernel.process().pid.clone()));
                         }
 
-                        if matches!(task.pending_resident_materialization.as_ref(), Some(crate::task::PendingResidentMaterialization::NameRegistry(_))) {
-                            selected_name_trace_callback.replace(Some(active_kernel.process().pid.clone()));
+                        if matches!(
+                            task.pending_resident_materialization.as_ref(),
+                            Some(crate::task::PendingResidentMaterialization::NameRegistry(_))
+                        ) {
+                            selected_name_trace_callback
+                                .replace(Some(active_kernel.process().pid.clone()));
                         }
                         if let Some(retirement) = task.interp.take_on_load_trace_retirement() {
                             assert!(selected_on_load_trace_retirement.borrow().is_none());
-                            selected_on_load_trace_retirement.replace(Some((active_kernel.process().pid.clone(), retirement)));
+                            selected_on_load_trace_retirement
+                                .replace(Some((active_kernel.process().pid.clone(), retirement)));
                         }
                         if let Some(retirement) = task.interp.take_ets_clear_retirement() {
                             assert!(selected_ets_clear_retirement.borrow().is_none());
-                            selected_ets_clear_retirement.replace(Some((active_kernel.process().pid.clone(), retirement)));
+                            selected_ets_clear_retirement
+                                .replace(Some((active_kernel.process().pid.clone(), retirement)));
                         }
                         if let Some(retirement) = task.interp.take_ets_candidate_retirement() {
                             assert!(selected_ets_candidate_retirement.borrow().is_none());
-                            selected_ets_candidate_retirement.replace(Some((active_kernel.process().pid.clone(), retirement)));
+                            selected_ets_candidate_retirement
+                                .replace(Some((active_kernel.process().pid.clone(), retirement)));
                         }
-                        if let Some(retirement) = task.interp.take_resident_code_mutation_retirement() {
+                        if let Some(retirement) =
+                            task.interp.take_resident_code_mutation_retirement()
+                        {
                             assert!(selected_nif_init_retirement.borrow().is_none());
-                            selected_nif_init_retirement.replace(Some((active_kernel.process().pid.clone(), retirement)));
+                            selected_nif_init_retirement
+                                .replace(Some((active_kernel.process().pid.clone(), retirement)));
                         }
                         if schedule_trace_armed {
-                            selected_schedule_out_retained.set(slot.retain_schedule_out(&active_kernel, task, resuming_incident));
+                            selected_schedule_out_retained.set(slot.retain_schedule_out(
+                                &active_kernel,
+                                task,
+                                resuming_incident,
+                            ));
                         }
                         if active_kernel.has_selected_terminal() {
                             // A receive candidate can request post-slot
@@ -4470,13 +4502,12 @@ impl Scheduler {
                             selected_receive_removal_retry.replace(None);
                         }
                         if active_kernel.has_selected_terminal()
-                            && let Some(effect) = task.take_on_load_terminal_effect(
-                                if on_load_returned {
+                            && let Some(effect) =
+                                task.take_on_load_terminal_effect(if on_load_returned {
                                     crate::task::OnLoadCoordinatorTerminalOutcome::Returned
                                 } else {
                                     crate::task::OnLoadCoordinatorTerminalOutcome::Terminated
-                                },
-                            )
+                                })
                         {
                             on_load_terminal_effect.replace(Some(effect));
                         }
@@ -4484,11 +4515,21 @@ impl Scheduler {
                         if let Some(seat) = gc_retry_seat.take() {
                             slot.pending_profile_events.restore_gc_retry_seat(seat);
                         }
-                        selected_gc_start_trace.set(task.pending_post_dispatch_gc.as_ref()
-                            .and_then(|seat| seat[0].as_ref())
-                            .and_then(|pending| pending.state.as_ref())
-                            .is_some_and(|state| matches!(state,
-                                PendingPostDispatchGcState::BeforeCollection { trace: Some(_), .. })));
+                        selected_gc_start_trace.set(
+                            task.pending_post_dispatch_gc
+                                .as_ref()
+                                .and_then(|seat| seat[0].as_ref())
+                                .and_then(|pending| pending.state.as_ref())
+                                .is_some_and(|state| {
+                                    matches!(
+                                        state,
+                                        PendingPostDispatchGcState::BeforeCollection {
+                                            trace: Some(_),
+                                            ..
+                                        }
+                                    )
+                                }),
+                        );
                         return (result, post_effect);
                     }};
                 }
@@ -4553,23 +4594,43 @@ impl Scheduler {
                     // terminal profile edge and accumulated slot timing first.
                     if resuming_incident && task.profile_runnable {
                         task.profile_runnable = false;
-                        let module = task.interp.current_dispatch_activated_module()
+                        let module = task
+                            .interp
+                            .current_dispatch_activated_module()
                             .unwrap_or(task.module.as_ref());
-                        if let Some(event) = dreamvm_bif_erlang::system_profile::selected_runnable_process_event(
-                            &slot.env.vm_registries, erl_pid.clone(), false,
-                            selected_profile_mfa_at_ip(module, task.interp.ip),
-                        ) {
+                        if let Some(event) =
+                            dreamvm_bif_erlang::system_profile::selected_runnable_process_event(
+                                &slot.env.vm_registries,
+                                erl_pid.clone(),
+                                false,
+                                selected_profile_mfa_at_ip(module, task.interp.ip),
+                            )
+                        {
                             slot.pending_profile_events.push(event);
                         }
                     }
                     let timing_on = dreamvm_bif_erlang::trace::system_monitor_long_schedule_on(
-                        &slot.env.vm_registries);
-                    let mfa = timing_on.then(|| task.interp.current_dispatch_activated_module()
-                        .and_then(|module| selected_system_monitor_mfa_at_ip(module, task.interp.ip)));
-                    emit_slot_long_schedule!(timing_on.then(|| resuming_slot.as_ref()
-                        .expect("cleanup epilogue retains its slot").4), mfa);
-                    finish_slot!(if resuming_incident { RunResult::Waiting(erl_pid) }
-                        else { RunResult::Yielded(erl_pid) });
+                        &slot.env.vm_registries,
+                    );
+                    let mfa = timing_on.then(|| {
+                        task.interp
+                            .current_dispatch_activated_module()
+                            .and_then(|module| {
+                                selected_system_monitor_mfa_at_ip(module, task.interp.ip)
+                            })
+                    });
+                    emit_slot_long_schedule!(
+                        timing_on.then(|| resuming_slot
+                            .as_ref()
+                            .expect("cleanup epilogue retains its slot")
+                            .4),
+                        mfa
+                    );
+                    finish_slot!(if resuming_incident {
+                        RunResult::Waiting(erl_pid)
+                    } else {
+                        RunResult::Yielded(erl_pid)
+                    });
                 }
 
                 // The process selected for this slot is held by this scheduler's
@@ -4577,202 +4638,203 @@ impl Scheduler {
                 // retain it across scheduler entry, accounting, and common result
                 // paths. The interpreter receives the same key below; no separate
                 // process borrow or lifecycle authority escapes dispatch.
-            erl_pid
-                .local_parts(active_kernel.identity_domain())
-                .expect("a scheduler slot always carries this VM's process identity");
-            let current_pid_key = dreamvm_process::LocalPidKey::validated(
-                active_kernel.identity_domain(),
-                &erl_pid,
-            )
-            .expect("a scheduler slot always runs a local process");
+                erl_pid
+                    .local_parts(active_kernel.identity_domain())
+                    .expect("a scheduler slot always carries this VM's process identity");
+                let current_pid_key = dreamvm_process::LocalPidKey::validated(
+                    active_kernel.identity_domain(),
+                    &erl_pid,
+                )
+                .expect("a scheduler slot always runs a local process");
 
-            // Enforce DREAM's off-heap, in-transit signal-queue hard cap
-            // (`[resilience] max_signal_queue_len`).
-            //
-            // The mailbox cap below bounds folded messages; this bounds the outer
-            // queue -- the typed
-            // `Process::signal_queue` of Exit / Down / Monitor / Link / Unlink
-            // signals that have arrived but not yet been folded into the mailbox by
-            // the interp's LoopRec / reduction-boundary drain. OTP places no length
-            // bound on this queue (`sig_inq` is an unbounded linked list;
-            // `erl_message.h`'s `ErtsSignalInQueue` carries no length field, and
-            // `erl_proc_sig_queue.c` never rejects an enqueue), so the cap is an
-            // additive DREAM correctness bound: it prevents a flood of in-transit
-            // signals (e.g. a fast producer link/monitor/exit-signalling a slower
-            // target across many of its own slots) from exhausting memory.
-            //
-            // Check at slot entry, before dispatch drains the queue, rather than
-            // in the post-dispatch epilogue, because the dispatcher
-            // drains the whole signal queue every slot (at LoopRec and at the
-            // reduction-yield boundary, `drain_signals` in dreamvm-interp). A
-            // post-dispatch check would always observe a near-empty queue and never
-            // see the accumulated peak. Slot entry is the moment the in-transit
-            // backlog is at its largest for this process, so it is the faithful
-            // memory bound. It composes with the mailbox cap: a process can
-            // breach either independently, with a reason naming exactly which.
-            //
-            // A process that keeps up drains to a small queue each slot, so it sits
-            // well under any reasonable cap and never trips. Only a genuine backlog
-            // of `>= N` undrained signals terminates the owning process with the
-            // trappable reason `{signal_queue_overflow, N}` (distinct from
-            // `{message_queue_overflow, N}` and OTP's `killed`, so a crash report
-            // names the bound that tripped). Signals are not dropped or reordered:
-            // the whole queue is reclaimed by the normal exit cascade.
-            //
-            // With no effective cap, the queue-length work is skipped and the
-            // ordinary unbounded signal behavior is unchanged.
-            let sig_limit = active_kernel.effective_pending_work_limit(
-                dreamvm_process::PendingWorkKind::PendingSignals,
-            );
-            let sig_cap = sig_limit
-                .map(dreamvm_process::PendingWorkLimit::get)
-                .unwrap_or(0);
-            let mut signal_queue_len = 0usize;
-            let mut sigq_over_cap = false;
-            let mut running_slot = RunningSlotContext::default();
-            // A stale ordinary nomination cannot consume a canonical hold or
-            // enter the retained task. Service still owns queued controls.
-            if active_kernel.process().has_suspend_hold() {
-                active_kernel.process_mut().status = ProcessStatus::Suspended;
-                selected_signal_service.replace(Some(erl_pid.clone()));
-                finish_slot!(RunResult::Waiting(erl_pid));
-            }
-            // Admit the unique empty terminal cohort before any instruction or
-            // slot service can construct an escaping completion. Refusal leaves
-            // the producer-entry IP and all sources intact. Scalar wake/autoload
-            // resume folds already committed above remain committed.
-            if task.pending_resident_materialization.try_admit().is_err() {
-                active_kernel.process_mut().status = ProcessStatus::Runnable;
-                finish_slot!(RunResult::Yielded(erl_pid));
-            }
-            if task.try_prepare_terminal_cleanup().is_err() {
-                active_kernel.process_mut().status = ProcessStatus::Runnable;
-                finish_slot!(RunResult::Yielded(erl_pid));
-            }
-            {
-                let proc = active_kernel.process_mut();
-                proc.status = ProcessStatus::Running;
-                if sig_cap > 0 {
-                    signal_queue_len = proc.pending_signal_len();
-                    sigq_over_cap = (signal_queue_len as u64) >= sig_cap;
+                // Enforce DREAM's off-heap, in-transit signal-queue hard cap
+                // (`[resilience] max_signal_queue_len`).
+                //
+                // The mailbox cap below bounds folded messages; this bounds the outer
+                // queue -- the typed
+                // `Process::signal_queue` of Exit / Down / Monitor / Link / Unlink
+                // signals that have arrived but not yet been folded into the mailbox by
+                // the interp's LoopRec / reduction-boundary drain. OTP places no length
+                // bound on this queue (`sig_inq` is an unbounded linked list;
+                // `erl_message.h`'s `ErtsSignalInQueue` carries no length field, and
+                // `erl_proc_sig_queue.c` never rejects an enqueue), so the cap is an
+                // additive DREAM correctness bound: it prevents a flood of in-transit
+                // signals (e.g. a fast producer link/monitor/exit-signalling a slower
+                // target across many of its own slots) from exhausting memory.
+                //
+                // Check at slot entry, before dispatch drains the queue, rather than
+                // in the post-dispatch epilogue, because the dispatcher
+                // drains the whole signal queue every slot (at LoopRec and at the
+                // reduction-yield boundary, `drain_signals` in dreamvm-interp). A
+                // post-dispatch check would always observe a near-empty queue and never
+                // see the accumulated peak. Slot entry is the moment the in-transit
+                // backlog is at its largest for this process, so it is the faithful
+                // memory bound. It composes with the mailbox cap: a process can
+                // breach either independently, with a reason naming exactly which.
+                //
+                // A process that keeps up drains to a small queue each slot, so it sits
+                // well under any reasonable cap and never trips. Only a genuine backlog
+                // of `>= N` undrained signals terminates the owning process with the
+                // trappable reason `{signal_queue_overflow, N}` (distinct from
+                // `{message_queue_overflow, N}` and OTP's `killed`, so a crash report
+                // names the bound that tripped). Signals are not dropped or reordered:
+                // the whole queue is reclaimed by the normal exit cascade.
+                //
+                // With no effective cap, the queue-length work is skipped and the
+                // ordinary unbounded signal behavior is unchanged.
+                let sig_limit = active_kernel
+                    .effective_pending_work_limit(dreamvm_process::PendingWorkKind::PendingSignals);
+                let sig_cap = sig_limit
+                    .map(dreamvm_process::PendingWorkLimit::get)
+                    .unwrap_or(0);
+                let mut signal_queue_len = 0usize;
+                let mut sigq_over_cap = false;
+                let mut running_slot = RunningSlotContext::default();
+                // A stale ordinary nomination cannot consume a canonical hold or
+                // enter the retained task. Service still owns queued controls.
+                if active_kernel.process().has_suspend_hold() {
+                    active_kernel.process_mut().status = ProcessStatus::Suspended;
+                    selected_signal_service.replace(Some(erl_pid.clone()));
+                    finish_slot!(RunResult::Waiting(erl_pid));
                 }
-
-                let pending_purge = proc
-                    .rare_opt()
-                    .and_then(|rare| rare.pending_purge_scan.as_ref());
-                running_slot.pending_purge_scan = pending_purge.is_some();
-                running_slot.pending_hard_purge =
-                    pending_purge.is_some_and(|scan| scan.is_hard);
-                // Mask by `sensitive`: the interp hot loop reads this cached
-                // copy for its send/call trace gates, so a sensitive process
-                // must see zero effective flags (OTP `all_trace_flags` ->
-                // `F_SENSITIVE`, every event bit clear).
-                task.interp.trace_flags = proc.flags.effective_trace_flags();
-                task.interp.save_calls_depth = if proc.flags.sensitive {
-                    None
-                } else {
-                    proc.flags.save_calls_depth
-                };
-            }
-
-            {
-                let terminal_signal_pending = {
-                    let process = active_kernel.process();
-                    process.has_high_priority_signal()
-                        || process.has_pending_fatal_exit()
-                };
-                running_slot.drain_high_priority_signals_before_dispatch =
-                    terminal_signal_pending;
-                let service_retry_pending = active_kernel.has_pending_resident_service();
-                // Action intake may already have moved the accepted prefix
-                // into the resident Inbox, or a posted notice may still own it.
-                // General Service folds either FIFO before user execution.
-                // Suspension remains arrival ordered, never high priority.
-                if active_kernel.process().has_pending_signals()
-                    || active_kernel.has_current_staged_arrival()
+                // Admit the unique empty terminal cohort before any instruction or
+                // slot service can construct an escaping completion. Refusal leaves
+                // the producer-entry IP and all sources intact. Scalar wake/autoload
+                // resume folds already committed above remain committed.
+                if task.pending_resident_materialization.try_admit().is_err() {
+                    active_kernel.process_mut().status = ProcessStatus::Runnable;
+                    finish_slot!(RunResult::Yielded(erl_pid));
+                }
+                if task.try_prepare_terminal_cleanup().is_err() {
+                    active_kernel.process_mut().status = ProcessStatus::Runnable;
+                    finish_slot!(RunResult::Yielded(erl_pid));
+                }
                 {
-                    active_kernel.process_mut().status = ProcessStatus::Waiting;
-                    selected_signal_service.replace(Some(erl_pid.clone()));
-                    finish_slot!(RunResult::Waiting(erl_pid));
+                    let proc = active_kernel.process_mut();
+                    proc.status = ProcessStatus::Running;
+                    if sig_cap > 0 {
+                        signal_queue_len = proc.pending_signal_len();
+                        sigq_over_cap = (signal_queue_len as u64) >= sig_cap;
+                    }
+
+                    let pending_purge = proc
+                        .rare_opt()
+                        .and_then(|rare| rare.pending_purge_scan.as_ref());
+                    running_slot.pending_purge_scan = pending_purge.is_some();
+                    running_slot.pending_hard_purge =
+                        pending_purge.is_some_and(|scan| scan.is_hard);
+                    // Mask by `sensitive`: the interp hot loop reads this cached
+                    // copy for its send/call trace gates, so a sensitive process
+                    // must see zero effective flags (OTP `all_trace_flags` ->
+                    // `F_SENSITIVE`, every event bit clear).
+                    task.interp.trace_flags = proc.flags.effective_trace_flags();
+                    task.interp.save_calls_depth = if proc.flags.sensitive {
+                        None
+                    } else {
+                        proc.flags.save_calls_depth
+                    };
                 }
-                let gc_purpose_live = task.pending_post_dispatch_gc.is_some();
-                if gc_purpose_live && terminal_signal_pending {
-                    active_kernel.process_mut().status = ProcessStatus::Waiting;
-                    selected_signal_service.replace(Some(erl_pid.clone()));
-                    finish_slot!(RunResult::Waiting(erl_pid));
-                }
-                let completed_gc_waiting = {
-                    let process = active_kernel.process();
-                    process.has_pending_system_gc() && process.flags.gc_request.is_none()
-                };
-                if completed_gc_waiting && !gc_purpose_live && !terminal_signal_pending && !service_retry_pending
-                    && active_kernel
-                        .complete_running_selected_system_gc(task, &mut heap_scope)
-                        .is_err()
+
+                {
+                    let terminal_signal_pending = {
+                        let process = active_kernel.process();
+                        process.has_high_priority_signal() || process.has_pending_fatal_exit()
+                    };
+                    running_slot.drain_high_priority_signals_before_dispatch =
+                        terminal_signal_pending;
+                    let service_retry_pending = active_kernel.has_pending_resident_service();
+                    // Action intake may already have moved the accepted prefix
+                    // into the resident Inbox, or a posted notice may still own it.
+                    // General Service folds either FIFO before user execution.
+                    // Suspension remains arrival ordered, never high priority.
+                    if active_kernel.process().has_pending_signals()
+                        || active_kernel.has_current_staged_arrival()
+                    {
+                        active_kernel.process_mut().status = ProcessStatus::Waiting;
+                        selected_signal_service.replace(Some(erl_pid.clone()));
+                        finish_slot!(RunResult::Waiting(erl_pid));
+                    }
+                    let gc_purpose_live = task.pending_post_dispatch_gc.is_some();
+                    if gc_purpose_live && terminal_signal_pending {
+                        active_kernel.process_mut().status = ProcessStatus::Waiting;
+                        selected_signal_service.replace(Some(erl_pid.clone()));
+                        finish_slot!(RunResult::Waiting(erl_pid));
+                    }
+                    let completed_gc_waiting = {
+                        let process = active_kernel.process();
+                        process.has_pending_system_gc() && process.flags.gc_request.is_none()
+                    };
+                    if completed_gc_waiting
+                        && !gc_purpose_live
+                        && !terminal_signal_pending
+                        && !service_retry_pending
+                        && active_kernel
+                            .complete_running_selected_system_gc(task, &mut heap_scope)
+                            .is_err()
                     {
                         selected_system_task_retry.replace(Some(erl_pid.clone()));
                     }
-                if !gc_purpose_live
-                    && !terminal_signal_pending
-                    && !service_retry_pending
-                    && !active_kernel.process().has_pending_system_gc()
-                    && active_kernel.process().has_pending_system_code_checks()
-                {
-                    match active_kernel.complete_running_selected_system_code_checks(
-                        task,
-                        &mut heap_scope,
-                        &slot.env.code_server,
-                    ) {
-                        Ok(completion) => {
-                            task.interp
-                                .charge_resident_system_task_reductions(completion.reductions);
-                            if let Some(incident) = completion.publication_incident {
+                    if !gc_purpose_live
+                        && !terminal_signal_pending
+                        && !service_retry_pending
+                        && !active_kernel.process().has_pending_system_gc()
+                        && active_kernel.process().has_pending_system_code_checks()
+                    {
+                        match active_kernel.complete_running_selected_system_code_checks(
+                            task,
+                            &mut heap_scope,
+                            &slot.env.code_server,
+                        ) {
+                            Ok(completion) => {
+                                task.interp
+                                    .charge_resident_system_task_reductions(completion.reductions);
+                                if let Some(incident) = completion.publication_incident {
+                                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                    selected_system_task_containment
+                                        .replace(Some((erl_pid.clone(), incident)));
+                                    finish_slot!(RunResult::Waiting(erl_pid));
+                                }
+                            }
+                            Err(()) => {
                                 active_kernel.process_mut().status = ProcessStatus::Waiting;
-                                selected_system_task_containment
-                                    .replace(Some((erl_pid.clone(), incident)));
+                                selected_system_task_retry.replace(Some(erl_pid.clone()));
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                         }
-                        Err(()) => {
-                            active_kernel.process_mut().status = ProcessStatus::Waiting;
-                            selected_system_task_retry.replace(Some(erl_pid.clone()));
-                            finish_slot!(RunResult::Waiting(erl_pid));
-                        }
                     }
-                }
-                if !gc_purpose_live
-                    && service_retry_pending
-                    && !terminal_signal_pending
-                    && active_kernel.process().has_pending_selected_system_tasks()
-                {
-                    if let Some(observed_status) = active_kernel
-                        .process()
-                        .pending_selected_introspect_observed_status()
+                    if !gc_purpose_live
+                        && service_retry_pending
+                        && !terminal_signal_pending
+                        && active_kernel.process().has_pending_selected_system_tasks()
                     {
+                        if let Some(observed_status) = active_kernel
+                            .process()
+                            .pending_selected_introspect_observed_status()
+                        {
+                            let resume_target = active_kernel
+                                .process()
+                                .pending_selected_introspect_requires_resume();
+                            active_kernel.process_mut().status = if resume_target {
+                                ProcessStatus::Waiting
+                            } else {
+                                observed_status
+                            };
+                        }
+                        finish_slot!(RunResult::Waiting(erl_pid));
+                    }
+                    if !gc_purpose_live
+                        && !terminal_signal_pending
+                        && !service_retry_pending
+                        && !active_kernel.process().pending_introspect_is_empty()
+                    {
+                        let observed_status = active_kernel
+                            .process()
+                            .pending_selected_introspect_observed_status()
+                            .expect("accepted introspection retains its pre-service holder");
                         let resume_target = active_kernel
                             .process()
                             .pending_selected_introspect_requires_resume();
-                        active_kernel.process_mut().status = if resume_target {
-                            ProcessStatus::Waiting
-                        } else {
-                            observed_status
-                        };
-                    }
-                    finish_slot!(RunResult::Waiting(erl_pid));
-                }
-                if !gc_purpose_live
-                    && !terminal_signal_pending
-                    && !service_retry_pending
-                    && !active_kernel.process().pending_introspect_is_empty()
-                {
-                    let observed_status = active_kernel
-                        .process()
-                        .pending_selected_introspect_observed_status()
-                        .expect("accepted introspection retains its pre-service holder");
-                    let resume_target = active_kernel
-                        .process()
-                        .pending_selected_introspect_requires_resume();
-                    match active_kernel.complete_running_selected_introspect(task, &mut heap_scope)
+                        match active_kernel.complete_running_selected_introspect(task, &mut heap_scope)
                     {
                         Ok(Some(completion)) => {
                             selected_introspect_retirement
@@ -4841,146 +4903,159 @@ impl Scheduler {
                             "running introspection settles incidents after the active lease"
                         ),
                     }
-                }
-            }
-            if sigq_over_cap {
-                tracing::warn!(
-                    pid = %erl_pid,
-                    signal_queue_len = signal_queue_len,
-                    cap = sig_cap,
-                    "signal-queue hard cap (max_signal_queue_len) breached; terminating \
-                     process with {{signal_queue_overflow, N}}"
-                );
-
-                let reason = slot.build_pending_work_overflow_reason(
-                    &mut active_kernel,
-                    task,
-                    &mut heap_scope,
-                    erly_symbols::Atom::from_utf8(b"signal_queue_overflow")
-                        .expect("static atom is valid UTF-8"),
-                    i64::from(sig_limit.expect("positive cap has a checked limit")),
-                );
-                if let Some(reason) = reason {
-
-                    {
-                        let result = OwnedTerm::portable_small(0)
-                            .expect("zero belongs to the portable small domain");
-                        let completion = PendingActiveBeamCompletion::new(
-                            erl_pid.clone(),
-                            result,
-                            PostBeamSlotEffect::None,
-                        );
-                        active_kernel
-                            .exit(
-                                task,
-                                &mut heap_scope,
-                                crate::process_kernel::ActiveSelectedExitReason::from_owned(reason),
-                                completion,
-                            )
-                            .expect(
-                                "active BEAM terminal prevalidation must match its exact lease",
-                            );
-                        finish_slot!(RunResult::Waiting(erl_pid));
                     }
-
                 }
-            }
+                if sigq_over_cap {
+                    tracing::warn!(
+                        pid = %erl_pid,
+                        signal_queue_len = signal_queue_len,
+                        cap = sig_cap,
+                        "signal-queue hard cap (max_signal_queue_len) breached; terminating \
+                         process with {{signal_queue_overflow, N}}"
+                    );
 
-            // The trace-flag and save-calls caches were synced in the entry
-            // exact resident borrow above, next to the Running transition and
-            // signal-cap check.
+                    let reason = slot.build_pending_work_overflow_reason(
+                        &mut active_kernel,
+                        task,
+                        &mut heap_scope,
+                        erly_symbols::Atom::from_utf8(b"signal_queue_overflow")
+                            .expect("static atom is valid UTF-8"),
+                        i64::from(sig_limit.expect("positive cap has a checked limit")),
+                    );
+                    if let Some(reason) = reason {
+                        {
+                            let result = OwnedTerm::portable_small(0)
+                                .expect("zero belongs to the portable small domain");
+                            let completion = PendingActiveBeamCompletion::new(
+                                erl_pid.clone(),
+                                result,
+                                PostBeamSlotEffect::None,
+                            );
+                            active_kernel
+                                .exit(
+                                    task,
+                                    &mut heap_scope,
+                                    crate::process_kernel::ActiveSelectedExitReason::from_owned(
+                                        reason,
+                                    ),
+                                    completion,
+                                )
+                                .expect(
+                                    "active BEAM terminal prevalidation must match its exact lease",
+                                );
+                            finish_slot!(RunResult::Waiting(erl_pid));
+                        }
+                    }
+                }
 
-            if resuming_slot.is_none() {
-            // Reset reduction budget for this slot.
-            task.interp.fcalls = LatencyPolicy::SLOT_BUDGET;
-            reduction_accounting.open();
-            slot.env.vm_registries.runtime_metrics.add_context_switch();
+                // The trace-flag and save-calls caches were synced in the entry
+                // exact resident borrow above, next to the Running transition and
+                // signal-cap check.
 
-            // Admission of the in edge gates the body, even when the tracer
-            // destination needs a later capacity retry. A published exact
-            // generation marker prevents another in on that resumed slot.
-            let schedule_generation = active_kernel.schedule_directory_generation();
-            let schedule_in_published = task.pending_schedule_in.take() == Some(schedule_generation);
-            if !slot.pending_profile_events.schedule_pair_fits() {
-                active_kernel.process_mut().status = ProcessStatus::Runnable;
-                finish_slot!(RunResult::Yielded(erl_pid));
-            }
-            if !schedule_in_published
-                && active_kernel.process().flags.effective_trace_flags()
-                    & dreamvm_trace::registry::SelectedScheduleTraceOperation::In.flag() != 0
-            {
-                let module = task.interp.current_dispatch_activated_module().unwrap_or(task.module.as_ref());
-                let request = crate::process_kernel::PendingSelectedScheduleCapture {
-                    tracee: erl_pid.clone(),
-                    resume_generation: Some(schedule_generation),
-                    operation: dreamvm_trace::registry::SelectedScheduleTraceOperation::In,
-                    mfa: selected_profile_mfa_at_ip(module, task.interp.ip).map(|mfa| (mfa.module, mfa.function, mfa.arity)),
-                    scheduler_id: slot.id.get(),
-                };
-                let event = match request.capture(&slot.env.vm_registries) {
-                    Err(()) => {
-                        slot.pending_profile_events.push_capture(request);
+                if resuming_slot.is_none() {
+                    // Reset reduction budget for this slot.
+                    task.interp.fcalls = LatencyPolicy::SLOT_BUDGET;
+                    reduction_accounting.open();
+                    slot.env.vm_registries.runtime_metrics.add_context_switch();
+
+                    // Admission of the in edge gates the body, even when the tracer
+                    // destination needs a later capacity retry. A published exact
+                    // generation marker prevents another in on that resumed slot.
+                    let schedule_generation = active_kernel.schedule_directory_generation();
+                    let schedule_in_published =
+                        task.pending_schedule_in.take() == Some(schedule_generation);
+                    if !slot.pending_profile_events.schedule_pair_fits() {
                         active_kernel.process_mut().status = ProcessStatus::Runnable;
                         finish_slot!(RunResult::Yielded(erl_pid));
                     }
-                    Ok(event) => event,
-                };
-                if let Some(event) = event {
-                    match active_kernel.publish_running_schedule_trace(&mut slot.io.port_table, &event) {
-                        Err(()) => {
-                            slot.pending_profile_events.push_schedule(event);
-                            active_kernel.process_mut().status = ProcessStatus::Runnable;
-                            finish_slot!(RunResult::Yielded(erl_pid));
-                        }
-                        Ok((work, incident)) => {
-                            task.interp.fcalls = task.interp.fcalls.saturating_sub(i32::try_from(work).unwrap_or(i32::MAX));
-                            if let Err(incident) = incident { crate::host_attachment::retire_panic_contained(incident); }
+                    if !schedule_in_published
+                        && active_kernel.process().flags.effective_trace_flags()
+                            & dreamvm_trace::registry::SelectedScheduleTraceOperation::In.flag()
+                            != 0
+                    {
+                        let module = task
+                            .interp
+                            .current_dispatch_activated_module()
+                            .unwrap_or(task.module.as_ref());
+                        let request = crate::process_kernel::PendingSelectedScheduleCapture {
+                            tracee: erl_pid.clone(),
+                            resume_generation: Some(schedule_generation),
+                            operation: dreamvm_trace::registry::SelectedScheduleTraceOperation::In,
+                            mfa: selected_profile_mfa_at_ip(module, task.interp.ip)
+                                .map(|mfa| (mfa.module, mfa.function, mfa.arity)),
+                            scheduler_id: slot.id.get(),
+                        };
+                        let event = match request.capture(&slot.env.vm_registries) {
+                            Err(()) => {
+                                slot.pending_profile_events.push_capture(request);
+                                active_kernel.process_mut().status = ProcessStatus::Runnable;
+                                finish_slot!(RunResult::Yielded(erl_pid));
+                            }
+                            Ok(event) => event,
+                        };
+                        if let Some(event) = event {
+                            match active_kernel
+                                .publish_running_schedule_trace(&mut slot.io.port_table, &event)
+                            {
+                                Err(()) => {
+                                    slot.pending_profile_events.push_schedule(event);
+                                    active_kernel.process_mut().status = ProcessStatus::Runnable;
+                                    finish_slot!(RunResult::Yielded(erl_pid));
+                                }
+                                Ok((work, incident)) => {
+                                    task.interp.fcalls = task
+                                        .interp
+                                        .fcalls
+                                        .saturating_sub(i32::try_from(work).unwrap_or(i32::MAX));
+                                    if let Err(incident) = incident {
+                                        crate::host_attachment::retire_panic_contained(incident);
+                                    }
+                                }
+                            }
                         }
                     }
-                }
-            }
-            schedule_trace_armed = true;
+                    schedule_trace_armed = true;
 
-            // Emit the scheduler `running` trace at the true schedule-in edge.
-            // Emit `{trace, Pid, in, MFA}` at the schedule-IN boundary when the
-            // `running` (TRACE_SCHED) flag is set, or `in_exiting` when `exiting`
-            // (TRACE_SCHED_EXIT) is set on an exiting process. The MFA is the
-            // function the process is about to resume at (or `0` if unknown),
-            // mirroring OTP's `trace_sched` (`erl_trace.c:703`). The paired `out`
-            // event fires after dispatch returns (search "running` trace hook
-            // (out)"). Computed here while `task` is borrowed; the MFA is an owned
-            // Term so the emit can run after the borrow is dropped.
-            //
-            // If the slot-boundary shape moves, keep these two emit points at
-            // the true schedule-in and schedule-out edges.
+                    // Emit the scheduler `running` trace at the true schedule-in edge.
+                    // Emit `{trace, Pid, in, MFA}` at the schedule-IN boundary when the
+                    // `running` (TRACE_SCHED) flag is set, or `in_exiting` when `exiting`
+                    // (TRACE_SCHED_EXIT) is set on an exiting process. The MFA is the
+                    // function the process is about to resume at (or `0` if unknown),
+                    // mirroring OTP's `trace_sched` (`erl_trace.c:703`). The paired `out`
+                    // event fires after dispatch returns (search "running` trace hook
+                    // (out)"). Computed here while `task` is borrowed; the MFA is an owned
+                    // Term so the emit can run after the borrow is dropped.
+                    //
+                    // If the slot-boundary shape moves, keep these two emit points at
+                    // the true schedule-in and schedule-out edges.
 
-            // system_profile(runnable_procs / scheduler) schedule-IN hook.
-            //
-            // OTP emits `{profile, Pid, active, {M,F,A}|0, Ts}` when a process
-            // *becomes runnable* from a non-runnable state -- a previously-inactive
-            // process being added to the run queue (`profile_runnable_proc(p,
-            // am_active)` fires only when `(n & SUSPENDED|ACTIVE) == ACTIVE` while
-            // the prior state was not, `erl_process.c:6981`/`7104`). It does NOT
-            // fire on every scheduler context switch: a process that exhausts its
-            // reduction budget and is re-enqueued stays runnable and emits nothing.
-            //
-            // DREAM detects that edge with `Task::profile_runnable`: emit `active`
-            // (and arm the flag) only when this process runs while NOT already
-            // counted active. A reduction-yield re-enqueue leaves the flag set
-            // (cleared only at the schedule-OUT non-runnable transition below), so
-            // the second and later slots of a multi-slot run emit nothing -- one
-            // active per true wake, matching OTP. Computed while `task` is still
-            // borrowed; the `where` MFA is an owned Term so the emit (which borrows
-            // exact Task and Process Store projection is valid. Gated on a
-            // registered `runnable_procs` profiler, so the hot path pays nothing.
-            // The self-drop (`is_system_profiler`) reproduces OTP's dispatcher-side
-            // `from == receiver` drop: a self-registered profiler observes every
-            // process EXCEPT itslot. Its own transitions still arm `profile_runnable`
-            // (mirroring OTP, where the state is tracked and only the message is
-            // dropped at delivery), so the paired schedule-OUT `inactive` is likewise
-            // suppressed for the profiler and never leaks a self-message.
+                    // system_profile(runnable_procs / scheduler) schedule-IN hook.
+                    //
+                    // OTP emits `{profile, Pid, active, {M,F,A}|0, Ts}` when a process
+                    // *becomes runnable* from a non-runnable state -- a previously-inactive
+                    // process being added to the run queue (`profile_runnable_proc(p,
+                    // am_active)` fires only when `(n & SUSPENDED|ACTIVE) == ACTIVE` while
+                    // the prior state was not, `erl_process.c:6981`/`7104`). It does NOT
+                    // fire on every scheduler context switch: a process that exhausts its
+                    // reduction budget and is re-enqueued stays runnable and emits nothing.
+                    //
+                    // DREAM detects that edge with `Task::profile_runnable`: emit `active`
+                    // (and arm the flag) only when this process runs while NOT already
+                    // counted active. A reduction-yield re-enqueue leaves the flag set
+                    // (cleared only at the schedule-OUT non-runnable transition below), so
+                    // the second and later slots of a multi-slot run emit nothing -- one
+                    // active per true wake, matching OTP. Computed while `task` is still
+                    // borrowed; the `where` MFA is an owned Term so the emit (which borrows
+                    // exact Task and Process Store projection is valid. Gated on a
+                    // registered `runnable_procs` profiler, so the hot path pays nothing.
+                    // The self-drop (`is_system_profiler`) reproduces OTP's dispatcher-side
+                    // `from == receiver` drop: a self-registered profiler observes every
+                    // process EXCEPT itslot. Its own transitions still arm `profile_runnable`
+                    // (mirroring OTP, where the state is tracked and only the message is
+                    // dropped at delivery), so the paired schedule-OUT `inactive` is likewise
+                    // suppressed for the profiler and never leaks a self-message.
 
-            if !task.profile_runnable {
+                    if !task.profile_runnable {
                 let module = task
                     .interp
                     .current_dispatch_activated_module()
@@ -5005,118 +5080,139 @@ impl Scheduler {
             // The paired `inactive` fires at the Drained park above.
             ;
 
-            if !*slot.sched_profile_active {
-                let no_scheds = slot
-                    .env
-                    .active_scheduler_count
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    + 1;
-                if let Some(event) = dreamvm_bif_erlang::system_profile::selected_scheduler_event(
-                    &slot.env.vm_registries,
-                    slot.id.get(),
-                    true,
-                    no_scheds,
-                ) {
-                    slot.pending_profile_events.push(event);
-                }
-                *slot.sched_profile_active = true;
-            }
-
-            }
-            // Install the running process's young cons Region as this scheduler
-            // thread's current arena. Every Term::cons built during the slot then
-            // belongs to that process. The unbound guard is an explicitly unsafe
-            // scheduler capability: a lexical heap borrow cannot span the slot
-            // because BIFs reach this process through scoped resident operations.
-            // Its Drop still guarantees context-out on early return or unwind.
-
-            let _alloc_pressure_guard = {
-                let observation = heap_scope.observation();
-                dreamvm_gc::arm_alloc_pressure_cap(
-                    observation.young_limit,
-                    observation.young_len,
-                );
-                SnapshotAllocPressureGuard
-            };
-            dreamvm_gc::set_stack_words(task.interp.stack_words);
-
-            let long_schedule_timing_on =
-                dreamvm_bif_erlang::trace::system_monitor_long_schedule_on(
-                    &slot.env.vm_registries,
-                );
-            let mut slot_timing_on;
-
-            // Drive the process for one slot via the dispatcher.
-            #[cfg(feature = "test-observability")]
-            slot.work_observation.record_normal_process_slot();
-            // Wire the ProcessBifCtx so that spawn/send/self BIFs can reach the
-            // resident callback backend. The block scope ensures `proc_ctx` is
-            // dropped before the subsequent
-            // owner-aware process-exit calls below.
-
-            let mut operand_materialization_elapsed = std::time::Duration::ZERO;
-
-
-            gc_retry_seat = Some(match task.pending_post_dispatch_gc.take() {
-                Some(seat) => seat,
-                None => match slot.pending_profile_events.take_gc_retry_seat() {
-                    Ok(seat) => seat,
-                    Err(()) => {
-                        active_kernel.process_mut().status = ProcessStatus::Runnable;
-                        finish_slot!(RunResult::Yielded(erl_pid));
+                    if !*slot.sched_profile_active {
+                        let no_scheds = slot
+                            .env
+                            .active_scheduler_count
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            + 1;
+                        if let Some(event) =
+                            dreamvm_bif_erlang::system_profile::selected_scheduler_event(
+                                &slot.env.vm_registries,
+                                slot.id.get(),
+                                true,
+                                no_scheds,
+                            )
+                        {
+                            slot.pending_profile_events.push(event);
+                        }
+                        *slot.sched_profile_active = true;
                     }
-                },
-            });
-            let resuming_gc = gc_retry_seat.as_ref().expect("an admitted GC seat")[0].is_some();
-            if let Some(pending) = gc_retry_seat.as_mut().expect("an admitted GC seat")[0].as_mut() {
-                assert_eq!(pending.generation, active_kernel.schedule_directory_generation(),
-                    "a GC continuation remains in its exact resident task");
-                post_effect = std::mem::replace(&mut pending.post_effect, PostBeamSlotEffect::None);
-                on_load_returned = pending.on_load_returned;
-            }
-            let mut owned_return_value = gc_retry_seat.as_mut().expect("an admitted GC seat")[0].as_mut().and_then(|pending| pending.owned_return_value.take());
+                }
+                // Install the running process's young cons Region as this scheduler
+                // thread's current arena. Every Term::cons built during the slot then
+                // belongs to that process. The unbound guard is an explicitly unsafe
+                // scheduler capability: a lexical heap borrow cannot span the slot
+                // because BIFs reach this process through scoped resident operations.
+                // Its Drop still guarantees context-out on early return or unwind.
 
-            let mut lexical_semantic_read_used = false;
+                let _alloc_pressure_guard = {
+                    let observation = heap_scope.observation();
+                    dreamvm_gc::arm_alloc_pressure_cap(
+                        observation.young_limit,
+                        observation.young_len,
+                    );
+                    SnapshotAllocPressureGuard
+                };
+                dreamvm_gc::set_stack_words(task.interp.stack_words);
 
-            let mut selected_native_fiber_wait = gc_retry_seat.as_ref().expect("an admitted GC seat")[0].as_ref().is_some_and(|pending| pending.selected_native_fiber_wait);
+                let long_schedule_timing_on =
+                    dreamvm_bif_erlang::trace::system_monitor_long_schedule_on(
+                        &slot.env.vm_registries,
+                    );
+                let mut slot_timing_on;
 
-            let mut saved_gc_state = None;
-            let (result, wakeups, signal_wakeups, deleted_modules, slot_elapsed) =
-                if let Some(pending) = gc_retry_seat.as_mut().expect("an admitted GC seat")[0].as_mut() {
-                    saved_gc_state = pending.state.take();
-                    let result = pending.result.take().expect("a GC purpose retains one original outcome");
-                    clear_consumed_gc_seat(gc_retry_seat.as_mut().expect("an admitted GC seat"));
-                    (result, slot.take_default_message_wakes(), slot.take_default_signal_wakes(),
-                        std::mem::take(slot.deleted_modules_scratch), None)
-                } else {
-            let (
-                result,
-                wakeups,
-                signal_wakeups,
-                deleted_modules,
-                slot_elapsed,
-            ) = loop {
-                if task.pending_hibernate_collection.is_some()
-                    && active_kernel.process().has_pending_signals()
+                // Drive the process for one slot via the dispatcher.
+                #[cfg(feature = "test-observability")]
+                slot.work_observation.record_normal_process_slot();
+                // Wire the ProcessBifCtx so that spawn/send/self BIFs can reach the
+                // resident callback backend. The block scope ensures `proc_ctx` is
+                // dropped before the subsequent
+                // owner-aware process-exit calls below.
+
+                let mut operand_materialization_elapsed = std::time::Duration::ZERO;
+
+                gc_retry_seat = Some(match task.pending_post_dispatch_gc.take() {
+                    Some(seat) => seat,
+                    None => match slot.pending_profile_events.take_gc_retry_seat() {
+                        Ok(seat) => seat,
+                        Err(()) => {
+                            active_kernel.process_mut().status = ProcessStatus::Runnable;
+                            finish_slot!(RunResult::Yielded(erl_pid));
+                        }
+                    },
+                });
+                let resuming_gc = gc_retry_seat.as_ref().expect("an admitted GC seat")[0].is_some();
+                if let Some(pending) =
+                    gc_retry_seat.as_mut().expect("an admitted GC seat")[0].as_mut()
                 {
-                    // Retain the prepared hibernate continuation while its
-                    // exact owner folds the arrival prefix, including fatal exits.
-                    active_kernel.process_mut().status = ProcessStatus::Waiting;
-                    selected_signal_service.replace(Some(erl_pid.clone()));
-                    finish_slot!(RunResult::Waiting(erl_pid));
+                    assert_eq!(
+                        pending.generation,
+                        active_kernel.schedule_directory_generation(),
+                        "a GC continuation remains in its exact resident task"
+                    );
+                    post_effect =
+                        std::mem::replace(&mut pending.post_effect, PostBeamSlotEffect::None);
+                    on_load_returned = pending.on_load_returned;
                 }
-                if let Some(continuation) = task.pending_hibernate_collection {
-                    break (Err(InterpError::Hibernate { continuation }),
-                        slot.take_default_message_wakes(), slot.take_default_signal_wakes(),
-                        std::mem::take(slot.deleted_modules_scratch), None);
-                }
+                let mut owned_return_value = gc_retry_seat.as_mut().expect("an admitted GC seat")
+                    [0]
+                .as_mut()
+                .and_then(|pending| pending.owned_return_value.take());
 
-                msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Emulator);
-                slot_timing_on = long_schedule_timing_on;
+                let mut lexical_semantic_read_used = false;
 
-                if let Some(pending) = task.pending_fiber_relationship.take() {
-                    let resume_start = slot_timing_on.then(std::time::Instant::now);
-                    match active_kernel.settle_running_selected_fiber_relationship(pending) {
+                let mut selected_native_fiber_wait =
+                    gc_retry_seat.as_ref().expect("an admitted GC seat")[0]
+                        .as_ref()
+                        .is_some_and(|pending| pending.selected_native_fiber_wait);
+
+                let mut saved_gc_state = None;
+                let (result, wakeups, signal_wakeups, deleted_modules, slot_elapsed) = if let Some(
+                    pending,
+                ) =
+                    gc_retry_seat.as_mut().expect("an admitted GC seat")[0].as_mut()
+                {
+                    saved_gc_state = pending.state.take();
+                    let result = pending
+                        .result
+                        .take()
+                        .expect("a GC purpose retains one original outcome");
+                    clear_consumed_gc_seat(gc_retry_seat.as_mut().expect("an admitted GC seat"));
+                    (
+                        result,
+                        slot.take_default_message_wakes(),
+                        slot.take_default_signal_wakes(),
+                        std::mem::take(slot.deleted_modules_scratch),
+                        None,
+                    )
+                } else {
+                    let (result, wakeups, signal_wakeups, deleted_modules, slot_elapsed) = loop {
+                        if task.pending_hibernate_collection.is_some()
+                            && active_kernel.process().has_pending_signals()
+                        {
+                            // Retain the prepared hibernate continuation while its
+                            // exact owner folds the arrival prefix, including fatal exits.
+                            active_kernel.process_mut().status = ProcessStatus::Waiting;
+                            selected_signal_service.replace(Some(erl_pid.clone()));
+                            finish_slot!(RunResult::Waiting(erl_pid));
+                        }
+                        if let Some(continuation) = task.pending_hibernate_collection {
+                            break (
+                                Err(InterpError::Hibernate { continuation }),
+                                slot.take_default_message_wakes(),
+                                slot.take_default_signal_wakes(),
+                                std::mem::take(slot.deleted_modules_scratch),
+                                None,
+                            );
+                        }
+
+                        msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Emulator);
+                        slot_timing_on = long_schedule_timing_on;
+
+                        if let Some(pending) = task.pending_fiber_relationship.take() {
+                            let resume_start = slot_timing_on.then(std::time::Instant::now);
+                            match active_kernel.settle_running_selected_fiber_relationship(pending) {
                         crate::process_kernel::RunningResidentFiberRelationshipSettlement::Ready(
                             deliver,
                         ) => {
@@ -5164,114 +5260,117 @@ impl Scheduler {
                             );
                         }
                     }
-                }
+                        }
 
-                if let Some(pending) = task.pending_resident_materialization.take() {
-                    let resume_start = slot_timing_on.then(std::time::Instant::now);
-                    // Keep send, NIF initialization, and stateless BIF settlement
-                    // out of the large general materialization frame. Each can
-                    // synchronously import a structured value into this process.
-                    let attempt = match pending {
-                        PendingResidentMaterialization::Send(pending) =>
-                            settle_running_pending_send(
-                                &mut active_kernel,
-                                task,
-                                &mut heap_scope,
-                                &mut slot,
-                                pending,
-                            ),
-                        PendingResidentMaterialization::NifInit(request) =>
-                            settle_running_pending_nif_init(
-                                &mut active_kernel,
-                                task,
-                                &mut heap_scope,
-                                &mut slot,
-                                request,
-                            ),
-                        PendingResidentMaterialization::StatelessBif(request) =>
-                            settle_running_pending_stateless_bif(
-                                &mut active_kernel,
-                                task,
-                                &mut heap_scope,
-                                &mut slot,
-                                request,
-                            ),
-                        pending => settle_running_non_send_materialization(
-                            &mut active_kernel,
-                            task,
-                            &mut heap_scope,
-                            &mut slot,
-                            pending,
-                        ),
-                    };
-                    if let Some(elapsed) = resume_start.map(|start| start.elapsed()) {
-                        operand_materialization_elapsed += elapsed;
-                    }
-                    match attempt {
-                        PendingResidentMaterializationAttempt::Installed => continue,
-                        PendingResidentMaterializationAttempt::MailboxAwaitStarted => {
-                            finish_slot!(RunResult::Waiting(erl_pid));
-                        }
-                        PendingResidentMaterializationAttempt::BeamYield => {
-                            if active_kernel.process().status == ProcessStatus::TrapWaiting
-                                && active_kernel.process().pending_trap.is_some()
-                            {
-                                finish_slot!(RunResult::Waiting(erl_pid));
+                        if let Some(pending) = task.pending_resident_materialization.take() {
+                            let resume_start = slot_timing_on.then(std::time::Instant::now);
+                            // Keep send, NIF initialization, and stateless BIF settlement
+                            // out of the large general materialization frame. Each can
+                            // synchronously import a structured value into this process.
+                            let attempt = match pending {
+                                PendingResidentMaterialization::Send(pending) => {
+                                    settle_running_pending_send(
+                                        &mut active_kernel,
+                                        task,
+                                        &mut heap_scope,
+                                        &mut slot,
+                                        pending,
+                                    )
+                                }
+                                PendingResidentMaterialization::NifInit(request) => {
+                                    settle_running_pending_nif_init(
+                                        &mut active_kernel,
+                                        task,
+                                        &mut heap_scope,
+                                        &mut slot,
+                                        request,
+                                    )
+                                }
+                                PendingResidentMaterialization::StatelessBif(request) => {
+                                    settle_running_pending_stateless_bif(
+                                        &mut active_kernel,
+                                        task,
+                                        &mut heap_scope,
+                                        &mut slot,
+                                        request,
+                                    )
+                                }
+                                pending => settle_running_non_send_materialization(
+                                    &mut active_kernel,
+                                    task,
+                                    &mut heap_scope,
+                                    &mut slot,
+                                    pending,
+                                ),
+                            };
+                            if let Some(elapsed) = resume_start.map(|start| start.elapsed()) {
+                                operand_materialization_elapsed += elapsed;
                             }
-                            break (
-                                Err(InterpError::Yielded {
-                                    resume_ip: task.interp.ip,
-                                }),
-                                slot.take_default_message_wakes(),
-                                slot.take_default_signal_wakes(),
-                                std::mem::take(slot.deleted_modules_scratch),
-                                resume_start.map(|_| operand_materialization_elapsed),
-                            );
-                        }
-                        PendingResidentMaterializationAttempt::RustlerNifComplete => {
-                            debug_assert!(active_kernel.process().pending_trap.is_some());
-                            active_kernel.process_mut().status = ProcessStatus::TrapWaiting;
-                            active_kernel.with_resident_ops(&mut heap_scope, |residents| {
-                                residents.publish_pending_trap(&erl_pid);
-                            });
-                            finish_slot!(RunResult::Waiting(erl_pid));
-                        }
-                        PendingResidentMaterializationAttempt::FiberEval(request) => {
-                            post_effect = PostBeamSlotEffect::FiberEvalStart {
-                                fiber: erl_pid.clone(),
-                                request,
-                            };
-                            active_kernel.process_mut().status = ProcessStatus::TrapWaiting;
-                            selected_native_fiber_wait = true;
-                            break (
-                                Err(InterpError::Yielded {
-                                    resume_ip: task.interp.ip,
-                                }),
-                                slot.take_default_message_wakes(),
-                                slot.take_default_signal_wakes(),
-                                std::mem::take(slot.deleted_modules_scratch),
-                                resume_start.map(|_| operand_materialization_elapsed),
-                            );
-                        }
-                        PendingResidentMaterializationAttempt::FiberResolver(request) => {
-                            post_effect = PostBeamSlotEffect::FiberResolverStart {
-                                fiber: erl_pid.clone(),
-                                request,
-                            };
-                            active_kernel.process_mut().status = ProcessStatus::TrapWaiting;
-                            selected_native_fiber_wait = true;
-                            break (
-                                Err(InterpError::Yielded {
-                                    resume_ip: task.interp.ip,
-                                }),
-                                slot.take_default_message_wakes(),
-                                slot.take_default_signal_wakes(),
-                                std::mem::take(slot.deleted_modules_scratch),
-                                resume_start.map(|_| operand_materialization_elapsed),
-                            );
-                        }
-                        PendingResidentMaterializationAttempt::NativeFiber(outcome) => {
-                            match outcome {
+                            match attempt {
+                                PendingResidentMaterializationAttempt::Installed => continue,
+                                PendingResidentMaterializationAttempt::MailboxAwaitStarted => {
+                                    finish_slot!(RunResult::Waiting(erl_pid));
+                                }
+                                PendingResidentMaterializationAttempt::BeamYield => {
+                                    if active_kernel.process().status == ProcessStatus::TrapWaiting
+                                        && active_kernel.process().pending_trap.is_some()
+                                    {
+                                        finish_slot!(RunResult::Waiting(erl_pid));
+                                    }
+                                    break (
+                                        Err(InterpError::Yielded {
+                                            resume_ip: task.interp.ip,
+                                        }),
+                                        slot.take_default_message_wakes(),
+                                        slot.take_default_signal_wakes(),
+                                        std::mem::take(slot.deleted_modules_scratch),
+                                        resume_start.map(|_| operand_materialization_elapsed),
+                                    );
+                                }
+                                PendingResidentMaterializationAttempt::RustlerNifComplete => {
+                                    debug_assert!(active_kernel.process().pending_trap.is_some());
+                                    active_kernel.process_mut().status = ProcessStatus::TrapWaiting;
+                                    active_kernel.with_resident_ops(&mut heap_scope, |residents| {
+                                        residents.publish_pending_trap(&erl_pid);
+                                    });
+                                    finish_slot!(RunResult::Waiting(erl_pid));
+                                }
+                                PendingResidentMaterializationAttempt::FiberEval(request) => {
+                                    post_effect = PostBeamSlotEffect::FiberEvalStart {
+                                        fiber: erl_pid.clone(),
+                                        request,
+                                    };
+                                    active_kernel.process_mut().status = ProcessStatus::TrapWaiting;
+                                    selected_native_fiber_wait = true;
+                                    break (
+                                        Err(InterpError::Yielded {
+                                            resume_ip: task.interp.ip,
+                                        }),
+                                        slot.take_default_message_wakes(),
+                                        slot.take_default_signal_wakes(),
+                                        std::mem::take(slot.deleted_modules_scratch),
+                                        resume_start.map(|_| operand_materialization_elapsed),
+                                    );
+                                }
+                                PendingResidentMaterializationAttempt::FiberResolver(request) => {
+                                    post_effect = PostBeamSlotEffect::FiberResolverStart {
+                                        fiber: erl_pid.clone(),
+                                        request,
+                                    };
+                                    active_kernel.process_mut().status = ProcessStatus::TrapWaiting;
+                                    selected_native_fiber_wait = true;
+                                    break (
+                                        Err(InterpError::Yielded {
+                                            resume_ip: task.interp.ip,
+                                        }),
+                                        slot.take_default_message_wakes(),
+                                        slot.take_default_signal_wakes(),
+                                        std::mem::take(slot.deleted_modules_scratch),
+                                        resume_start.map(|_| operand_materialization_elapsed),
+                                    );
+                                }
+                                PendingResidentMaterializationAttempt::NativeFiber(outcome) => {
+                                    match outcome {
                                 crate::task::PendingNativeFiberSendSuccess::EffectDone => {
                                     active_kernel.process_mut().set_fiber_park(
                                         dreamvm_process::FiberPark::Deliver(
@@ -5308,74 +5407,76 @@ impl Scheduler {
                                     active_kernel.process_mut().set_fiber_park(park);
                                 }
                             }
-                            active_kernel.process_mut().status = ProcessStatus::TrapWaiting;
-                            active_kernel.with_resident_ops(&mut heap_scope, |residents| {
-                                residents.publish_pending_trap(&erl_pid);
-                            });
-                            selected_native_fiber_wait = true;
-                            break (
-                                Err(InterpError::Yielded {
-                                    resume_ip: task.interp.ip,
-                                }),
-                                slot.take_default_message_wakes(),
-                                slot.take_default_signal_wakes(),
-                                std::mem::take(slot.deleted_modules_scratch),
-                                resume_start.map(|_| operand_materialization_elapsed),
-                            );
-                        }
-                        PendingResidentMaterializationAttempt::FiberDeliver(deliver) => {
-                            active_kernel
-                                .process_mut()
-                                .set_fiber_park(dreamvm_process::FiberPark::Deliver(deliver));
-                            active_kernel.process_mut().status = ProcessStatus::TrapWaiting;
-                            active_kernel.with_resident_ops(&mut heap_scope, |residents| {
-                                residents.publish_pending_trap(&erl_pid);
-                            });
-                            selected_native_fiber_wait = true;
-                            break (
-                                Err(InterpError::Yielded {
-                                    resume_ip: task.interp.ip,
-                                }),
-                                slot.take_default_message_wakes(),
-                                slot.take_default_signal_wakes(),
-                                std::mem::take(slot.deleted_modules_scratch),
-                                resume_start.map(|_| operand_materialization_elapsed),
-                            );
-                        }
-                        PendingResidentMaterializationAttempt::InetWaitInstalled => {
-                            debug_assert_eq!(
-                                active_kernel.process().status,
-                                ProcessStatus::TrapWaiting
-                            );
-                            debug_assert!(active_kernel.process().pending_trap.is_some());
-                            // The final ack waiter replaces the consumed I/O trap.
-                            // Parking does not nominate it for completion polling.
-                            active_kernel.with_resident_ops(&mut heap_scope, |residents| {
+                                    active_kernel.process_mut().status = ProcessStatus::TrapWaiting;
+                                    active_kernel.with_resident_ops(&mut heap_scope, |residents| {
+                                        residents.publish_pending_trap(&erl_pid);
+                                    });
+                                    selected_native_fiber_wait = true;
+                                    break (
+                                        Err(InterpError::Yielded {
+                                            resume_ip: task.interp.ip,
+                                        }),
+                                        slot.take_default_message_wakes(),
+                                        slot.take_default_signal_wakes(),
+                                        std::mem::take(slot.deleted_modules_scratch),
+                                        resume_start.map(|_| operand_materialization_elapsed),
+                                    );
+                                }
+                                PendingResidentMaterializationAttempt::FiberDeliver(deliver) => {
+                                    active_kernel.process_mut().set_fiber_park(
+                                        dreamvm_process::FiberPark::Deliver(deliver),
+                                    );
+                                    active_kernel.process_mut().status = ProcessStatus::TrapWaiting;
+                                    active_kernel.with_resident_ops(&mut heap_scope, |residents| {
+                                        residents.publish_pending_trap(&erl_pid);
+                                    });
+                                    selected_native_fiber_wait = true;
+                                    break (
+                                        Err(InterpError::Yielded {
+                                            resume_ip: task.interp.ip,
+                                        }),
+                                        slot.take_default_message_wakes(),
+                                        slot.take_default_signal_wakes(),
+                                        std::mem::take(slot.deleted_modules_scratch),
+                                        resume_start.map(|_| operand_materialization_elapsed),
+                                    );
+                                }
+                                PendingResidentMaterializationAttempt::InetWaitInstalled => {
+                                    debug_assert_eq!(
+                                        active_kernel.process().status,
+                                        ProcessStatus::TrapWaiting
+                                    );
+                                    debug_assert!(active_kernel.process().pending_trap.is_some());
+                                    // The final ack waiter replaces the consumed I/O trap.
+                                    // Parking does not nominate it for completion polling.
+                                    active_kernel.with_resident_ops(&mut heap_scope, |residents| {
                                 assert!(
                                     residents.publish_pending_trap(&erl_pid),
                                     "the retained inet ack wait has prepared trap publication"
                                 );
                             });
-                            finish_slot!(RunResult::Waiting(erl_pid));
-                        }
-                        PendingResidentMaterializationAttempt::InetSignalFirst(pending) => {
-                            assert!(
-                                task.pending_resident_materialization
-                                    .replace(PendingResidentMaterialization::InetControl(pending))
-                                    .is_none(),
-                                "one inet transfer restores one signal-first holder"
-                            );
-                        }
-                        PendingResidentMaterializationAttempt::ExceptionFrom(completed) => {
-                            let crate::task::CompletedResidentExceptionFromSequence {
-                                tracee,
-                                class,
-                                value,
-                                continuation,
-                                first_incident,
-                            } = completed;
-                            debug_assert_eq!(tracee, erl_pid);
-                            match continuation {
+                                    finish_slot!(RunResult::Waiting(erl_pid));
+                                }
+                                PendingResidentMaterializationAttempt::InetSignalFirst(pending) => {
+                                    assert!(
+                                        task.pending_resident_materialization
+                                            .replace(PendingResidentMaterialization::InetControl(
+                                                pending
+                                            ))
+                                            .is_none(),
+                                        "one inet transfer restores one signal-first holder"
+                                    );
+                                }
+                                PendingResidentMaterializationAttempt::ExceptionFrom(completed) => {
+                                    let crate::task::CompletedResidentExceptionFromSequence {
+                                        tracee,
+                                        class,
+                                        value,
+                                        continuation,
+                                        first_incident,
+                                    } = completed;
+                                    debug_assert_eq!(tracee, erl_pid);
+                                    match continuation {
                                 crate::task::PendingResidentExceptionContinuation::Caught => {
                                     let Some(incident) = first_incident else {
                                         continue;
@@ -5424,130 +5525,136 @@ impl Scheduler {
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
                             }
-                        }
-                        PendingResidentMaterializationAttempt::NifInitRetry {
-                            request,
-                            allocation_retry,
-                        } => {
-                            task.pending_resident_materialization.set(Some(PendingResidentMaterialization::NifInit(request)));
-                            if allocation_retry {
-                                active_kernel.process_mut().status = ProcessStatus::Waiting;
-                                selected_nif_init_retry.replace(Some(erl_pid.clone()));
-                                finish_slot!(RunResult::Waiting(erl_pid));
-                            }
-                            break (
-                                Err(InterpError::Yielded {
-                                    resume_ip: task.interp.ip,
-                                }),
-                                slot.take_default_message_wakes(),
-                                slot.take_default_signal_wakes(),
-                                std::mem::take(slot.deleted_modules_scratch),
-                                resume_start.map(|_| operand_materialization_elapsed),
-                            );
-                        }
-                        PendingResidentMaterializationAttempt::Retry(request) => {
-                            if matches!(
-                                &request,
-                                PendingResidentMaterialization::ReceiveRemoval(_)
-                            ) {
-                                let attempt = active_kernel
-                                    .receive_removal_service_attempt()
-                                    .unwrap_or(0)
-                                    .saturating_add(1)
-                                    .max(1);
-                                selected_receive_removal_retry
-                                    .replace(Some((erl_pid.clone(), attempt)));
-                            }
-                            task.pending_resident_materialization.set(Some(request));
-                            break (
-                                Err(InterpError::Yielded {
-                                    resume_ip: task.interp.ip,
-                                }),
-                                slot.take_default_message_wakes(),
-                                slot.take_default_signal_wakes(),
-                                std::mem::take(slot.deleted_modules_scratch),
-                                resume_start.map(|_| operand_materialization_elapsed),
-                            );
-                        }
-                        PendingResidentMaterializationAttempt::Fatal(error) => {
-                            if matches!(task.pending_resident_materialization.as_ref(),
-                                Some(PendingResidentMaterialization::FailedNativeBuild(_))) {
-                                // The failed recipe is cleanup-only. Select the
-                                // same native system-limit terminal without
-                                // replaying it or retiring sources under this lease.
-                                let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("system_limit"));
-                                let completion = PendingActiveBeamCompletion::uncaught(
-                                    erl_pid.clone(),
-                                    dreamvm_interp::OwnedUncaughtException::new(
-                                        dreamvm_error::Class::Exit,
-                                        dreamvm_error::ExceptionFlags::signal_exit(),
-                                        reason.clone(),
-                                        OwnedTerm::portable_nil(),
-                                    ),
-                                    PostBeamSlotEffect::None,
-                                );
-                                active_kernel.exit(task, &mut heap_scope,
+                                }
+                                PendingResidentMaterializationAttempt::NifInitRetry {
+                                    request,
+                                    allocation_retry,
+                                } => {
+                                    task.pending_resident_materialization.set(Some(
+                                        PendingResidentMaterialization::NifInit(request),
+                                    ));
+                                    if allocation_retry {
+                                        active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                        selected_nif_init_retry.replace(Some(erl_pid.clone()));
+                                        finish_slot!(RunResult::Waiting(erl_pid));
+                                    }
+                                    break (
+                                        Err(InterpError::Yielded {
+                                            resume_ip: task.interp.ip,
+                                        }),
+                                        slot.take_default_message_wakes(),
+                                        slot.take_default_signal_wakes(),
+                                        std::mem::take(slot.deleted_modules_scratch),
+                                        resume_start.map(|_| operand_materialization_elapsed),
+                                    );
+                                }
+                                PendingResidentMaterializationAttempt::Retry(request) => {
+                                    if matches!(
+                                        &request,
+                                        PendingResidentMaterialization::ReceiveRemoval(_)
+                                    ) {
+                                        let attempt = active_kernel
+                                            .receive_removal_service_attempt()
+                                            .unwrap_or(0)
+                                            .saturating_add(1)
+                                            .max(1);
+                                        selected_receive_removal_retry
+                                            .replace(Some((erl_pid.clone(), attempt)));
+                                    }
+                                    task.pending_resident_materialization.set(Some(request));
+                                    break (
+                                        Err(InterpError::Yielded {
+                                            resume_ip: task.interp.ip,
+                                        }),
+                                        slot.take_default_message_wakes(),
+                                        slot.take_default_signal_wakes(),
+                                        std::mem::take(slot.deleted_modules_scratch),
+                                        resume_start.map(|_| operand_materialization_elapsed),
+                                    );
+                                }
+                                PendingResidentMaterializationAttempt::Fatal(error) => {
+                                    if matches!(
+                                        task.pending_resident_materialization.as_ref(),
+                                        Some(PendingResidentMaterialization::FailedNativeBuild(_))
+                                    ) {
+                                        // The failed recipe is cleanup-only. Select the
+                                        // same native system-limit terminal without
+                                        // replaying it or retiring sources under this lease.
+                                        let reason = OwnedTerm::portable_atom(
+                                            erly_symbols::Atom::known("system_limit"),
+                                        );
+                                        let completion = PendingActiveBeamCompletion::uncaught(
+                                            erl_pid.clone(),
+                                            dreamvm_interp::OwnedUncaughtException::new(
+                                                dreamvm_error::Class::Exit,
+                                                dreamvm_error::ExceptionFlags::signal_exit(),
+                                                reason.clone(),
+                                                OwnedTerm::portable_nil(),
+                                            ),
+                                            PostBeamSlotEffect::None,
+                                        );
+                                        active_kernel.exit(task, &mut heap_scope,
                                     crate::process_kernel::ActiveSelectedExitReason::from_owned(reason),
                                     completion).expect("a failed native build retains its exact terminal owner");
-                                finish_slot!(RunResult::Waiting(erl_pid));
+                                        finish_slot!(RunResult::Waiting(erl_pid));
+                                    }
+                                    break (
+                                        Err(error),
+                                        slot.take_default_message_wakes(),
+                                        slot.take_default_signal_wakes(),
+                                        std::mem::take(slot.deleted_modules_scratch),
+                                        resume_start.map(|_| operand_materialization_elapsed),
+                                    );
+                                }
                             }
-                            break (
-                                Err(error),
-                                slot.take_default_message_wakes(),
-                                slot.take_default_signal_wakes(),
-                                std::mem::take(slot.deleted_modules_scratch),
-                                resume_start.map(|_| operand_materialization_elapsed),
-                            );
                         }
-                    }
-                }
 
-                if task.interp.has_resident_yielding_bif()
-                    && active_kernel.process().has_pending_signals()
-                {
-                    // A yielding waiter may depend on an arrival-ordered
-                    // reply fence. Its continuation cannot complete that cell
-                    // before the exact caller owner folds the signal prefix.
-                    // The same Service retains fatal priority and the sealed
-                    // arrival frontier; the yielding roots remain untouched.
-                    active_kernel.process_mut().status = ProcessStatus::Waiting;
-                    selected_signal_service.replace(Some(erl_pid.clone()));
-                    finish_slot!(RunResult::Waiting(erl_pid));
-                }
-                if task.interp.has_resident_yielding_bif() {
-                    let resume_start = slot_timing_on.then(std::time::Instant::now);
-                    let yielding_slice = {
-                        let _attribution = ProcessSlotAttributionGuard::install(
-                            slot.async_bif_vm_state,
-                            erl_pid.clone(),
-                        );
-                        active_kernel.resume_running_yielding_bif(
-                            task,
-                            &mut heap_scope,
-                            slot.env,
-                        )
-                    };
-                    match yielding_slice {
-                        Ok(crate::process_kernel::RunningYieldingSlice::Yielded) => {
-                            let elapsed = resume_start.map(|start| start.elapsed());
-                            break (
-                                Err(InterpError::Yielded {
-                                    resume_ip: task.interp.ip,
-                                }),
-                                slot.take_default_message_wakes(),
-                                slot.take_default_signal_wakes(),
-                                std::mem::take(slot.deleted_modules_scratch),
-                                elapsed,
-                            );
-                        }
-                        Ok(crate::process_kernel::RunningYieldingSlice::TrapInstalled) => {
+                        if task.interp.has_resident_yielding_bif()
+                            && active_kernel.process().has_pending_signals()
+                        {
+                            // A yielding waiter may depend on an arrival-ordered
+                            // reply fence. Its continuation cannot complete that cell
+                            // before the exact caller owner folds the signal prefix.
+                            // The same Service retains fatal priority and the sealed
+                            // arrival frontier; the yielding roots remain untouched.
+                            active_kernel.process_mut().status = ProcessStatus::Waiting;
+                            selected_signal_service.replace(Some(erl_pid.clone()));
                             finish_slot!(RunResult::Waiting(erl_pid));
                         }
-                        Ok(crate::process_kernel::RunningYieldingSlice::Complete {
-                            dist_spawn,
-                        }) => {
-                            if let Some(dist_spawn) = dist_spawn {
-                                match dist_spawn {
+                        if task.interp.has_resident_yielding_bif() {
+                            let resume_start = slot_timing_on.then(std::time::Instant::now);
+                            let yielding_slice = {
+                                let _attribution = ProcessSlotAttributionGuard::install(
+                                    slot.async_bif_vm_state,
+                                    erl_pid.clone(),
+                                );
+                                active_kernel.resume_running_yielding_bif(
+                                    task,
+                                    &mut heap_scope,
+                                    slot.env,
+                                )
+                            };
+                            match yielding_slice {
+                                Ok(crate::process_kernel::RunningYieldingSlice::Yielded) => {
+                                    let elapsed = resume_start.map(|start| start.elapsed());
+                                    break (
+                                        Err(InterpError::Yielded {
+                                            resume_ip: task.interp.ip,
+                                        }),
+                                        slot.take_default_message_wakes(),
+                                        slot.take_default_signal_wakes(),
+                                        std::mem::take(slot.deleted_modules_scratch),
+                                        elapsed,
+                                    );
+                                }
+                                Ok(crate::process_kernel::RunningYieldingSlice::TrapInstalled) => {
+                                    finish_slot!(RunResult::Waiting(erl_pid));
+                                }
+                                Ok(crate::process_kernel::RunningYieldingSlice::Complete {
+                                    dist_spawn,
+                                }) => {
+                                    if let Some(dist_spawn) = dist_spawn {
+                                        match dist_spawn {
                                     dreamvm_process::SelectedDistSpawnTicketOutcome::Ready(
                                         publication,
                                     ) => {
@@ -5574,215 +5681,227 @@ impl Scheduler {
                                             );
                                     }
                                 }
+                                    }
+                                }
+                                Err(_) => {
+                                    active_kernel.install_running_resident_transaction_failure(
+                                        task,
+                                        &mut heap_scope,
+                                    );
+                                }
                             }
                         }
-                        Err(_) => {
-                            active_kernel.install_running_resident_transaction_failure(
-                                task,
-                                &mut heap_scope,
-                            );
-                        }
-                    }
-                }
-                let pre_iteration_fcalls = task.interp.fcalls;
-                let (
-                    iteration_result,
-                    iteration_wakeups,
-                    iteration_signal_wakeups,
-                    iteration_deleted_modules,
-                    iteration_elapsed,
-                ) = {
-                // Snapshot the read-mostly slot context handles. The cache refreshes
-                // only when a generation changed; unchanged compute slots avoid the
-                // module/init-args read locks entirely.
-                let init_args_arc = slot.slot_context_cache.init_args(slot.env);
-                let module_table = slot
-                    .env
-                    .modules
-                    .acquire_current_dispatch_snapshot()
-                    .dispatch;
-                // Snapshot the runtime scheduler count for this slot's
-                // `system_info` replies (Relaxed: set once at boot, never races a
-                // reader). Bound before `proc_ctx` so the `&mut slot.io`/`&mut
-                // active resident borrows below do not conflict with the `&slot.env`
-                // read.
-                let scheduler_count = slot
-                    .env
-                    .scheduler_count
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let process_services = active_kernel.services().clone();
+                        let pre_iteration_fcalls = task.interp.fcalls;
+                        let (
+                            iteration_result,
+                            iteration_wakeups,
+                            iteration_signal_wakeups,
+                            iteration_deleted_modules,
+                            iteration_elapsed,
+                        ) = {
+                            // Snapshot the read-mostly slot context handles. The cache refreshes
+                            // only when a generation changed; unchanged compute slots avoid the
+                            // module/init-args read locks entirely.
+                            let init_args_arc = slot.slot_context_cache.init_args(slot.env);
+                            let module_table = slot
+                                .env
+                                .modules
+                                .acquire_current_dispatch_snapshot()
+                                .dispatch;
+                            // Snapshot the runtime scheduler count for this slot's
+                            // `system_info` replies (Relaxed: set once at boot, never races a
+                            // reader). Bound before `proc_ctx` so the `&mut slot.io`/`&mut
+                            // active resident borrows below do not conflict with the `&slot.env`
+                            // read.
+                            let scheduler_count = slot
+                                .env
+                                .scheduler_count
+                                .load(std::sync::atomic::Ordering::Relaxed);
+                            let process_services = active_kernel.services().clone();
 
-                {
-                    task.with_optional_lexical_semantic_workspace(
-                        |interp, workspace, home_module| {
-                            // Every resident view is created below the Task's
-                            // higher-ranked loan. `ProcessBifCtx` is invariant
-                            // over this lifetime because it holds mutable
-                            // capabilities, so constructing it outside this
-                            // callback would let the lexical workspace borrow
-                            // escape its one scheduler slot.
-                            let mut resident_backend =
-                                active_kernel.resident_callback_backend();
-                            let term_context =
-                                dreamvm_process::ProcessTermContext::new(&mut heap_scope);
-                            let resident_ops = ResidentOps::bind_callbacks_with_current_heap(
-                                &mut resident_backend,
-                                CurrentResident::new(&erl_pid, &current_pid_key),
-                                &term_context,
-                            );
-                            let mut proc_ctx = ProcessBifCtx {
-                                resident_ops,
-                                term_context: Some(&term_context),
-                                lexical_semantics: None,
-                                services: (&process_services).into(),
-                                vm_registries: Some(slot.env.vm_registries.as_ref()),
-                                current_process: Some(CurrentProcessSlot {
-                                    pid: &erl_pid,
-                                    key: &current_pid_key,
-                                }),
-                                process_bif_table: &slot.env.bifs.process_bif_table,
-                                native_entry_lookup: Some(slot.env.as_ref()),
-                                atom_table: &slot.env.atom_table,
-                                prepared_code: Arc::clone(
-                                    &slot.env.vm_registries.prepared_code,
-                                ),
-                                code_load_epoch: Arc::clone(&slot.env.code_load_epoch),
-                                resident_ets_registry: Some(Arc::clone(
-                                    &slot.env.resident_ets_registry,
-                                )),
-                                module_table: Some(module_table),
-                                code_server: Some(Arc::clone(&slot.env.code_server)),
-                                code_path: Some(Arc::clone(&slot.env.code_path)),
-                                code_service: Some(Arc::clone(slot.code_service)),
-                                #[cfg(feature = "test-observability")]
-                                code_service_observation: Some(Arc::clone(
-                                    &slot.env.code_service_observation,
-                                )),
-                                #[cfg(not(feature = "test-observability"))]
-                                code_service_observation: None,
-                                deleted_modules: std::mem::take(slot.deleted_modules_scratch),
-                                init_args: Some(init_args_arc),
-                                init_started_gate: Arc::clone(&slot.env.init_started_gate),
-                                port_table: Some(&mut slot.io.port_table),
-                                halt_request: Some(&mut slot.io.pending_halt),
-                                halt_caller: false,
-                                persistent_term_table: Some(Arc::clone(
-                                    &slot.env.persistent_term_table,
-                                )),
-                                native_imports: Some(Arc::clone(&slot.env.native_imports)),
-                                running_slot: Some(running_slot),
-                                scheduler_info: Some(SchedulerInfo {
-                                    scheduler_count,
-                                    online_count: slot
-                                        .env
-                                        .vm_registries
-                                        .online_schedulers
-                                        .load(std::sync::atomic::Ordering::Relaxed)
-                                        .min(scheduler_count as usize)
-                                        as u32,
-                                    scheduler_id: slot.id.get(),
-                                    smp_support: true,
-                                    dist_buf_busy_limit: slot
-                                        .env
-                                        .dist_buf_busy_limit
-                                        .load(std::sync::atomic::Ordering::Relaxed),
-                                }),
-                            };
-                            let slot_start = slot_timing_on.then(std::time::Instant::now);
-                            let current_pid = erl_pid.clone();
-                            async_bif::set_slot_pid_only(
-                                slot.async_bif_vm_state,
-                                current_pid.clone(),
-                            );
-                            resource_registry::set_current_process(current_pid);
-                            interp.seed_activated_dispatch_module(Arc::clone(home_module));
-                            if interp.bif_table.is_none() {
-                                interp.bif_table =
-                                    Some(Arc::clone(&slot.env.bifs.bif_table));
-                            }
-                            // Preserve the completed interpreter handoff without
-                            // allocating after an effect or refusal.
-                            #[allow(clippy::result_large_err)]
-                            let outcome = match workspace {
-                                Some(workspace) => proc_ctx.with_lexical_semantics(
-                                    workspace,
-                                    &mut lexical_semantic_read_used,
-                                    |proc_ctx| {
-                                        Dispatcher::new(
-                                            interp,
-                                            home_module.as_ref(),
-                                            &slot.env.bifs.bif_table,
-                                            Some(proc_ctx),
+                            {
+                                task.with_optional_lexical_semantic_workspace(
+                                    |interp, workspace, home_module| {
+                                        // Every resident view is created below the Task's
+                                        // higher-ranked loan. `ProcessBifCtx` is invariant
+                                        // over this lifetime because it holds mutable
+                                        // capabilities, so constructing it outside this
+                                        // callback would let the lexical workspace borrow
+                                        // escape its one scheduler slot.
+                                        let mut resident_backend =
+                                            active_kernel.resident_callback_backend();
+                                        let term_context = dreamvm_process::ProcessTermContext::new(
+                                            &mut heap_scope,
+                                        );
+                                        let resident_ops =
+                                            ResidentOps::bind_callbacks_with_current_heap(
+                                                &mut resident_backend,
+                                                CurrentResident::new(&erl_pid, &current_pid_key),
+                                                &term_context,
+                                            );
+                                        let mut proc_ctx = ProcessBifCtx {
+                                            resident_ops,
+                                            term_context: Some(&term_context),
+                                            lexical_semantics: None,
+                                            services: (&process_services).into(),
+                                            vm_registries: Some(slot.env.vm_registries.as_ref()),
+                                            current_process: Some(CurrentProcessSlot {
+                                                pid: &erl_pid,
+                                                key: &current_pid_key,
+                                            }),
+                                            process_bif_table: &slot.env.bifs.process_bif_table,
+                                            native_entry_lookup: Some(slot.env.as_ref()),
+                                            atom_table: &slot.env.atom_table,
+                                            prepared_code: Arc::clone(
+                                                &slot.env.vm_registries.prepared_code,
+                                            ),
+                                            code_load_epoch: Arc::clone(&slot.env.code_load_epoch),
+                                            resident_ets_registry: Some(Arc::clone(
+                                                &slot.env.resident_ets_registry,
+                                            )),
+                                            module_table: Some(module_table),
+                                            code_server: Some(Arc::clone(&slot.env.code_server)),
+                                            code_path: Some(Arc::clone(&slot.env.code_path)),
+                                            code_service: Some(Arc::clone(slot.code_service)),
+                                            #[cfg(feature = "test-observability")]
+                                            code_service_observation: Some(Arc::clone(
+                                                &slot.env.code_service_observation,
+                                            )),
+                                            #[cfg(not(feature = "test-observability"))]
+                                            code_service_observation: None,
+                                            deleted_modules: std::mem::take(
+                                                slot.deleted_modules_scratch,
+                                            ),
+                                            init_args: Some(init_args_arc),
+                                            init_started_gate: Arc::clone(
+                                                &slot.env.init_started_gate,
+                                            ),
+                                            port_table: Some(&mut slot.io.port_table),
+                                            halt_request: Some(&mut slot.io.pending_halt),
+                                            halt_caller: false,
+                                            persistent_term_table: Some(Arc::clone(
+                                                &slot.env.persistent_term_table,
+                                            )),
+                                            native_imports: Some(Arc::clone(
+                                                &slot.env.native_imports,
+                                            )),
+                                            running_slot: Some(running_slot),
+                                            scheduler_info: Some(SchedulerInfo {
+                                                scheduler_count,
+                                                online_count: slot
+                                                    .env
+                                                    .vm_registries
+                                                    .online_schedulers
+                                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                                    .min(scheduler_count as usize)
+                                                    as u32,
+                                                scheduler_id: slot.id.get(),
+                                                smp_support: true,
+                                                dist_buf_busy_limit: slot
+                                                    .env
+                                                    .dist_buf_busy_limit
+                                                    .load(std::sync::atomic::Ordering::Relaxed),
+                                            }),
+                                        };
+                                        let slot_start =
+                                            slot_timing_on.then(std::time::Instant::now);
+                                        let current_pid = erl_pid.clone();
+                                        async_bif::set_slot_pid_only(
+                                            slot.async_bif_vm_state,
+                                            current_pid.clone(),
+                                        );
+                                        resource_registry::set_current_process(current_pid);
+                                        interp.seed_activated_dispatch_module(Arc::clone(
+                                            home_module,
+                                        ));
+                                        if interp.bif_table.is_none() {
+                                            interp.bif_table =
+                                                Some(Arc::clone(&slot.env.bifs.bif_table));
+                                        }
+                                        // Preserve the completed interpreter handoff without
+                                        // allocating after an effect or refusal.
+                                        #[allow(clippy::result_large_err)]
+                                        let outcome = match workspace {
+                                            Some(workspace) => proc_ctx.with_lexical_semantics(
+                                                workspace,
+                                                &mut lexical_semantic_read_used,
+                                                |proc_ctx| {
+                                                    Dispatcher::new(
+                                                        interp,
+                                                        home_module.as_ref(),
+                                                        &slot.env.bifs.bif_table,
+                                                        Some(proc_ctx),
+                                                    )
+                                                    .run()
+                                                },
+                                            ),
+                                            None => Dispatcher::new(
+                                                interp,
+                                                home_module.as_ref(),
+                                                &slot.env.bifs.bif_table,
+                                                Some(&mut proc_ctx),
+                                            )
+                                            .run(),
+                                        };
+                                        resource_registry::clear_current_process();
+                                        async_bif::clear_slot_pid_only(slot.async_bif_vm_state);
+                                        let slot_elapsed = slot_start.map(|start| start.elapsed());
+                                        let wakeups = Vec::new();
+                                        let signal_wakeups = Vec::new();
+                                        let deleted_modules =
+                                            std::mem::take(&mut proc_ctx.deleted_modules);
+                                        (
+                                            outcome,
+                                            wakeups,
+                                            signal_wakeups,
+                                            deleted_modules,
+                                            slot_elapsed,
                                         )
-                                        .run()
                                     },
-                                ),
-                                None => Dispatcher::new(
-                                    interp,
-                                    home_module.as_ref(),
-                                    &slot.env.bifs.bif_table,
-                                    Some(&mut proc_ctx),
                                 )
-                                .run(),
-                            };
-                            resource_registry::clear_current_process();
-                            async_bif::clear_slot_pid_only(slot.async_bif_vm_state);
-                            let slot_elapsed = slot_start.map(|start| start.elapsed());
-                            let wakeups = Vec::new();
-                            let signal_wakeups = Vec::new();
-                            let deleted_modules =
-                                std::mem::take(&mut proc_ctx.deleted_modules);
-                            (
-                                outcome,
-                                wakeups,
-                                signal_wakeups,
-                                deleted_modules,
-                                slot_elapsed,
-                            )
-                        },
-                    )
-                }
+                            }
+                        };
 
-                };
-
-                if !matches!(
-                    &iteration_result,
-                    Err(InterpError::LexicalSemanticWorkspaceRequested { .. })
-                        | Err(InterpError::LexicalSemanticService { .. })
-                        | Err(InterpError::LexicalSemanticRootRequested { .. })
-                        | Err(InterpError::MapUpdateSettlementRequested { .. })
-                        | Err(InterpError::SelectedTraceSemanticService { .. })
-                ) && !task.has_active_lexical_semantic_workspace()
-                {
-                    let _ = active_kernel.complete_lexical_semantic_service();
-                }
-
-                if task.interp.has_active_resident_receive_candidate()
-                    && !matches!(
-                        &iteration_result,
-                        Err(InterpError::ResidentReceiveRemovalRequested { .. })
-                            | Err(InterpError::ResidentReceiveFailed(_))
-                            | Err(InterpError::LexicalSemanticWorkspaceRequested { .. })
-                            | Err(InterpError::LexicalSemanticService { .. })
-                            | Err(InterpError::LexicalSemanticRootRequested { .. })
-                            | Err(InterpError::MapUpdateSettlementRequested { .. })
-                            | Err(InterpError::SelectedTraceSemanticService { .. })
-                    )
-                {
-                    selected_receive_removal_retry.replace(Some((erl_pid.clone(), 0)));
-                } else if !task.interp.has_active_resident_receive_candidate() {
-                    let _ = active_kernel.complete_receive_removal_service();
-                }
-
-                match iteration_result {
-                    Err(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: _ }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
+                        if !matches!(
+                            &iteration_result,
+                            Err(InterpError::LexicalSemanticWorkspaceRequested { .. })
+                                | Err(InterpError::LexicalSemanticService { .. })
+                                | Err(InterpError::LexicalSemanticRootRequested { .. })
+                                | Err(InterpError::MapUpdateSettlementRequested { .. })
+                                | Err(InterpError::SelectedTraceSemanticService { .. })
+                        ) && !task.has_active_lexical_semantic_workspace()
+                        {
+                            let _ = active_kernel.complete_lexical_semantic_service();
                         }
-                        let attempt = match task.try_prepare_lexical_semantic_workspace() {
+
+                        if task.interp.has_active_resident_receive_candidate()
+                            && !matches!(
+                                &iteration_result,
+                                Err(InterpError::ResidentReceiveRemovalRequested { .. })
+                                    | Err(InterpError::ResidentReceiveFailed(_))
+                                    | Err(InterpError::LexicalSemanticWorkspaceRequested { .. })
+                                    | Err(InterpError::LexicalSemanticService { .. })
+                                    | Err(InterpError::LexicalSemanticRootRequested { .. })
+                                    | Err(InterpError::MapUpdateSettlementRequested { .. })
+                                    | Err(InterpError::SelectedTraceSemanticService { .. })
+                            )
+                        {
+                            selected_receive_removal_retry.replace(Some((erl_pid.clone(), 0)));
+                        } else if !task.interp.has_active_resident_receive_candidate() {
+                            let _ = active_kernel.complete_receive_removal_service();
+                        }
+
+                        match iteration_result {
+                            Err(InterpError::LexicalSemanticWorkspaceRequested {
+                                resume_ip: _,
+                            }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                let attempt = match task.try_prepare_lexical_semantic_workspace() {
                             Ok(()) => 0,
                             Err(dreamvm_term::PreparedLexicalSemanticWorkspaceRejection::Allocation) => {
                                 active_kernel
@@ -5802,25 +5921,28 @@ impl Scheduler {
                                 continue;
                             }
                         };
-                        active_kernel.process_mut().status = ProcessStatus::Waiting;
-                        selected_lexical_semantic_retry
-                            .replace(Some((erl_pid.clone(), attempt)));
-                        finish_slot!(RunResult::Waiting(erl_pid));
-                    }
-                    Err(InterpError::LexicalSemanticRootRequested {
-                        resume_ip: _,
-                        mut admission,
-                    }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        let fulfilled = active_kernel.fulfill_running_lexical_semantic_root(
-                            task, &heap_scope, &mut admission,
-                        );
-                        let allocation_retry = match fulfilled {
+                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                selected_lexical_semantic_retry
+                                    .replace(Some((erl_pid.clone(), attempt)));
+                                finish_slot!(RunResult::Waiting(erl_pid));
+                            }
+                            Err(InterpError::LexicalSemanticRootRequested {
+                                resume_ip: _,
+                                mut admission,
+                            }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                let fulfilled = active_kernel
+                                    .fulfill_running_lexical_semantic_root(
+                                        task,
+                                        &heap_scope,
+                                        &mut admission,
+                                    );
+                                let allocation_retry = match fulfilled {
                             Ok(Ok(())) => match task
                                 .interp
                                 .finish_resident_lexical_semantic_root(admission)
@@ -5861,218 +5983,236 @@ impl Scheduler {
                                 continue;
                             }
                         };
-                        // The scoped read loan has ended and this exact root
-                        // admission committed. Renew only after positive work,
-                        // preserving the remaining canonical reduction budget.
-                        if !allocation_retry
-                            && task.interp.fcalls > 0
-                            && task.interp.fcalls < pre_iteration_fcalls
-                        {
-                            lexical_semantic_read_used = false;
-                            continue;
-                        }
-                        let attempt = if allocation_retry {
-                            active_kernel
-                                .lexical_semantic_service_attempt()
-                                .unwrap_or(0)
-                                .saturating_add(1)
-                                .max(1)
-                        } else {
-                            0
-                        };
-                        active_kernel.process_mut().status = ProcessStatus::Waiting;
-                        selected_lexical_semantic_retry
-                            .replace(Some((erl_pid.clone(), attempt)));
-                        finish_slot!(RunResult::Waiting(erl_pid));
-                    }
-                    Err(InterpError::LexicalSemanticService { resume_ip: _, allocation_retry }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        let attempt = if allocation_retry {
-                            active_kernel
-                                .lexical_semantic_service_attempt()
-                                .unwrap_or(0)
-                                .saturating_add(1)
-                                .max(1)
-                        } else {
-                            0
-                        };
-                        active_kernel.process_mut().status = ProcessStatus::Waiting;
-                        selected_lexical_semantic_retry.replace(Some((
-                            erl_pid.clone(),
-                            attempt,
-                        )));
-                        finish_slot!(RunResult::Waiting(erl_pid));
-                    }
-                    Err(InterpError::SelectedTraceSemanticService { resume_ip: _, allocation_retry }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        let allocation_retry = if let Some(request) = task.interp.selected_call_trace_source_request() {
-                            match active_kernel.settle_running_selected_call_trace_source(task, &mut heap_scope, &request) {
-                                Ok(None) => continue,
-                                Ok(Some(allocation_retry)) => allocation_retry,
-                                Err(failure) => {
-                                    break (
+                                // The scoped read loan has ended and this exact root
+                                // admission committed. Renew only after positive work,
+                                // preserving the remaining canonical reduction budget.
+                                if !allocation_retry
+                                    && task.interp.fcalls > 0
+                                    && task.interp.fcalls < pre_iteration_fcalls
+                                {
+                                    lexical_semantic_read_used = false;
+                                    continue;
+                                }
+                                let attempt = if allocation_retry {
+                                    active_kernel
+                                        .lexical_semantic_service_attempt()
+                                        .unwrap_or(0)
+                                        .saturating_add(1)
+                                        .max(1)
+                                } else {
+                                    0
+                                };
+                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                selected_lexical_semantic_retry
+                                    .replace(Some((erl_pid.clone(), attempt)));
+                                finish_slot!(RunResult::Waiting(erl_pid));
+                            }
+                            Err(InterpError::LexicalSemanticService {
+                                resume_ip: _,
+                                allocation_retry,
+                            }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                let attempt = if allocation_retry {
+                                    active_kernel
+                                        .lexical_semantic_service_attempt()
+                                        .unwrap_or(0)
+                                        .saturating_add(1)
+                                        .max(1)
+                                } else {
+                                    0
+                                };
+                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                selected_lexical_semantic_retry
+                                    .replace(Some((erl_pid.clone(), attempt)));
+                                finish_slot!(RunResult::Waiting(erl_pid));
+                            }
+                            Err(InterpError::SelectedTraceSemanticService {
+                                resume_ip: _,
+                                allocation_retry,
+                            }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                let allocation_retry =
+                                    if let Some(request) =
+                                        task.interp.selected_call_trace_source_request()
+                                    {
+                                        match active_kernel
+                                            .settle_running_selected_call_trace_source(
+                                                task,
+                                                &mut heap_scope,
+                                                &request,
+                                            ) {
+                                            Ok(None) => continue,
+                                            Ok(Some(allocation_retry)) => allocation_retry,
+                                            Err(failure) => {
+                                                break (
                                         Err(InterpError::SelectedCallTraceEmissionFailed(failure)),
                                         slot.take_default_message_wakes(),
                                         slot.take_default_signal_wakes(),
                                         std::mem::take(slot.deleted_modules_scratch),
                                         iteration_elapsed.map(|_| operand_materialization_elapsed),
                                     );
+                                            }
+                                        }
+                                    } else {
+                                        allocation_retry
+                                    };
+                                let attempt = if allocation_retry {
+                                    active_kernel
+                                        .lexical_semantic_service_attempt()
+                                        .unwrap_or(0)
+                                        .saturating_add(1)
+                                        .max(1)
+                                } else {
+                                    0
+                                };
+                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                selected_lexical_semantic_retry
+                                    .replace(Some((erl_pid.clone(), attempt)));
+                                finish_slot!(RunResult::Waiting(erl_pid));
+                            }
+                            Err(InterpError::LexicalSemanticFailure(_)) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
                                 }
-                            }
-                        } else { allocation_retry };
-                        let attempt = if allocation_retry {
-                            active_kernel
-                                .lexical_semantic_service_attempt()
-                                .unwrap_or(0)
-                                .saturating_add(1)
-                                .max(1)
-                        } else {
-                            0
-                        };
-                        active_kernel.process_mut().status = ProcessStatus::Waiting;
-                        selected_lexical_semantic_retry.replace(Some((
-                            erl_pid.clone(),
-                            attempt,
-                        )));
-                        finish_slot!(RunResult::Waiting(erl_pid));
-                    }
-                    Err(InterpError::LexicalSemanticFailure(_)) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        let _ = task.interp.abort_active_map_update_semantic_failure();
-                        task.interp.finish_resident_lexical_semantic();
-                        task.finish_lexical_semantic_instruction();
-                        let _ = active_kernel.complete_lexical_semantic_service();
-                        active_kernel.install_running_resident_transaction_failure(
-                            task,
-                            &mut heap_scope,
-                        );
-                        continue;
-                    }
-                    Err(InterpError::ResidentReceiveService {
-                        resume_ip: _,
-                        allocation_retry,
-                    }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        let attempt = if allocation_retry {
-                            active_kernel
-                                .receive_removal_service_attempt()
-                                .unwrap_or(0)
-                                .saturating_add(1)
-                                .max(1)
-                        } else {
-                            0
-                        };
-                        active_kernel.process_mut().status = ProcessStatus::Waiting;
-                        selected_receive_removal_retry
-                            .replace(Some((erl_pid.clone(), attempt)));
-                        finish_slot!(RunResult::Waiting(erl_pid));
-                    }
-                    Ok(return_value) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        match active_kernel.advance_running_completed_return(
-                            task,
-                            &mut heap_scope,
-                            return_value,
-                        ) {
-                            Ok(Some(detached)) => {
-                                owned_return_value = Some(detached);
-                                break (
-                                    Ok(return_value),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
-                            }
-                            Ok(None) => {
-                                break (
-                                    Err(InterpError::Yielded { resume_ip: task.interp.ip }),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
-                            }
-                            Err(_) => {
+                                let _ = task.interp.abort_active_map_update_semantic_failure();
+                                task.interp.finish_resident_lexical_semantic();
+                                task.finish_lexical_semantic_instruction();
+                                let _ = active_kernel.complete_lexical_semantic_service();
                                 active_kernel.install_running_resident_transaction_failure(
                                     task,
                                     &mut heap_scope,
                                 );
                                 continue;
                             }
-                        }
-                    }
-                    Err(InterpError::OperandMaterializationRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        match active_kernel.install_running_operand_materialization(
-                            task,
-                            &mut heap_scope,
-                            request,
-                        ) {
-                            RunningResidentMaterialization::Installed => continue,
-                            RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization.set(Some(
-                                    PendingResidentMaterialization::Operand(request),
-                                ));
-                                break (
-                                    Err(InterpError::Yielded {
-                                        resume_ip: task.interp.ip,
-                                    }),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
+                            Err(InterpError::ResidentReceiveService {
+                                resume_ip: _,
+                                allocation_retry,
+                            }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                let attempt = if allocation_retry {
+                                    active_kernel
+                                        .receive_removal_service_attempt()
+                                        .unwrap_or(0)
+                                        .saturating_add(1)
+                                        .max(1)
+                                } else {
+                                    0
+                                };
+                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                selected_receive_removal_retry
+                                    .replace(Some((erl_pid.clone(), attempt)));
+                                finish_slot!(RunResult::Waiting(erl_pid));
                             }
-                            RunningResidentMaterialization::Fatal(failure) => {
-                                break (
-                                    Err(InterpError::OperandMaterializationFailed(failure)),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
+                            Ok(return_value) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                match active_kernel.advance_running_completed_return(
+                                    task,
+                                    &mut heap_scope,
+                                    return_value,
+                                ) {
+                                    Ok(Some(detached)) => {
+                                        owned_return_value = Some(detached);
+                                        break (
+                                            Ok(return_value),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                    Ok(None) => {
+                                        break (
+                                            Err(InterpError::Yielded {
+                                                resume_ip: task.interp.ip,
+                                            }),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                    Err(_) => {
+                                        active_kernel.install_running_resident_transaction_failure(
+                                            task,
+                                            &mut heap_scope,
+                                        );
+                                        continue;
+                                    }
+                                }
                             }
-                        }
-                    }
-                    Err(InterpError::GetMapElementsSettlementRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        match active_kernel.install_running_get_map_elements_settlement(
+                            Err(InterpError::OperandMaterializationRequested { request }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                match active_kernel.install_running_operand_materialization(
+                                    task,
+                                    &mut heap_scope,
+                                    request,
+                                ) {
+                                    RunningResidentMaterialization::Installed => continue,
+                                    RunningResidentMaterialization::Retry(request) => {
+                                        task.pending_resident_materialization.set(Some(
+                                            PendingResidentMaterialization::Operand(request),
+                                        ));
+                                        break (
+                                            Err(InterpError::Yielded {
+                                                resume_ip: task.interp.ip,
+                                            }),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                    RunningResidentMaterialization::Fatal(failure) => {
+                                        break (
+                                            Err(InterpError::OperandMaterializationFailed(failure)),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                }
+                            }
+                            Err(InterpError::GetMapElementsSettlementRequested { request }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                match active_kernel.install_running_get_map_elements_settlement(
                             task,
                             &mut heap_scope,
                             request,
@@ -6103,15 +6243,15 @@ impl Scheduler {
                                 );
                             }
                         }
-                    }
-                    Err(InterpError::MapUpdateSettlementRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        match active_kernel.settle_running_map_update(
+                            }
+                            Err(InterpError::MapUpdateSettlementRequested { request }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                match active_kernel.settle_running_map_update(
                             task,
                             &mut heap_scope,
                             request,
@@ -6164,15 +6304,17 @@ impl Scheduler {
                                 );
                             }
                         }
-                    }
-                    Err(InterpError::WritableConstructionSettlementRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        match active_kernel.settle_running_writable_construction(
+                            }
+                            Err(InterpError::WritableConstructionSettlementRequested {
+                                request,
+                            }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                match active_kernel.settle_running_writable_construction(
                             task,
                             &mut heap_scope,
                             request,
@@ -6220,15 +6362,15 @@ impl Scheduler {
                                 );
                             }
                         }
-                    }
-                    Err(InterpError::WritableInitializationRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        match active_kernel.install_running_writable_initialization(
+                            }
+                            Err(InterpError::WritableInitializationRequested { request }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                match active_kernel.install_running_writable_initialization(
                             task,
                             &mut heap_scope,
                             request,
@@ -6258,203 +6400,221 @@ impl Scheduler {
                                 );
                             }
                         }
-                    }
-                    Err(InterpError::ListDeconstructionRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        match active_kernel.install_running_list_deconstruction(
-                            task,
-                            &mut heap_scope,
-                            request,
-                        ) {
-                            RunningResidentMaterialization::Installed => continue,
-                            RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization.set(Some(
-                                    PendingResidentMaterialization::ListDeconstruction(request),
-                                ));
-                                break (
-                                    Err(InterpError::Yielded {
-                                        resume_ip: task.interp.ip,
-                                    }),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
                             }
-                            RunningResidentMaterialization::Fatal(failure) => {
-                                break (
-                                    Err(InterpError::ListDeconstructionFailed(failure)),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
+                            Err(InterpError::ListDeconstructionRequested { request }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                match active_kernel.install_running_list_deconstruction(
+                                    task,
+                                    &mut heap_scope,
+                                    request,
+                                ) {
+                                    RunningResidentMaterialization::Installed => continue,
+                                    RunningResidentMaterialization::Retry(request) => {
+                                        task.pending_resident_materialization.set(Some(
+                                            PendingResidentMaterialization::ListDeconstruction(
+                                                request,
+                                            ),
+                                        ));
+                                        break (
+                                            Err(InterpError::Yielded {
+                                                resume_ip: task.interp.ip,
+                                            }),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                    RunningResidentMaterialization::Fatal(failure) => {
+                                        break (
+                                            Err(InterpError::ListDeconstructionFailed(failure)),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                }
                             }
-                        }
-                    }
-                    Err(InterpError::TupleElementProjectionRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        match active_kernel.install_running_tuple_element_projection(
-                            task,
-                            &mut heap_scope,
-                            request,
-                        ) {
-                            RunningResidentMaterialization::Installed => continue,
-                            RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization.set(Some(
-                                    PendingResidentMaterialization::TupleElement(request),
-                                ));
-                                break (
-                                    Err(InterpError::Yielded {
-                                        resume_ip: task.interp.ip,
-                                    }),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
+                            Err(InterpError::TupleElementProjectionRequested { request }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                match active_kernel.install_running_tuple_element_projection(
+                                    task,
+                                    &mut heap_scope,
+                                    request,
+                                ) {
+                                    RunningResidentMaterialization::Installed => continue,
+                                    RunningResidentMaterialization::Retry(request) => {
+                                        task.pending_resident_materialization.set(Some(
+                                            PendingResidentMaterialization::TupleElement(request),
+                                        ));
+                                        break (
+                                            Err(InterpError::Yielded {
+                                                resume_ip: task.interp.ip,
+                                            }),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                    RunningResidentMaterialization::Fatal(failure) => {
+                                        break (
+                                            Err(InterpError::TupleElementProjectionFailed(failure)),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                }
                             }
-                            RunningResidentMaterialization::Fatal(failure) => {
-                                break (
-                                    Err(InterpError::TupleElementProjectionFailed(failure)),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
+                            Err(InterpError::UpdateRecordMaterializationRequested { request }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                match active_kernel.install_running_update_record_materialization(
+                                    task,
+                                    &mut heap_scope,
+                                    request,
+                                ) {
+                                    RunningResidentMaterialization::Installed => continue,
+                                    RunningResidentMaterialization::Retry(request) => {
+                                        task.pending_resident_materialization.set(Some(
+                                            PendingResidentMaterialization::UpdateRecord(request),
+                                        ));
+                                        break (
+                                            Err(InterpError::Yielded {
+                                                resume_ip: task.interp.ip,
+                                            }),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                    RunningResidentMaterialization::Fatal(failure) => {
+                                        break (
+                                            Err(InterpError::UpdateRecordMaterializationFailed(
+                                                failure,
+                                            )),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                }
                             }
-                        }
-                    }
-                    Err(InterpError::UpdateRecordMaterializationRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        match active_kernel.install_running_update_record_materialization(
-                            task,
-                            &mut heap_scope,
-                            request,
-                        ) {
-                            RunningResidentMaterialization::Installed => continue,
-                            RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization.set(Some(
-                                    PendingResidentMaterialization::UpdateRecord(request),
-                                ));
-                                break (
-                                    Err(InterpError::Yielded {
-                                        resume_ip: task.interp.ip,
-                                    }),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
+                            Err(InterpError::PersistentTermSettlementRequested { request }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                match active_kernel.install_running_persistent_term_settlement(
+                                    task,
+                                    &mut heap_scope,
+                                    request,
+                                ) {
+                                    RunningResidentMaterialization::Installed => continue,
+                                    RunningResidentMaterialization::Retry(request) => {
+                                        task.pending_resident_materialization.set(Some(
+                                            PendingResidentMaterialization::PersistentTerm(request),
+                                        ));
+                                        break (
+                                            Err(InterpError::Yielded {
+                                                resume_ip: task.interp.ip,
+                                            }),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                    RunningResidentMaterialization::Fatal(failure) => {
+                                        break (
+                                            Err(InterpError::PersistentTermSettlementFailed(
+                                                failure,
+                                            )),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                }
                             }
-                            RunningResidentMaterialization::Fatal(failure) => {
-                                break (
-                                    Err(InterpError::UpdateRecordMaterializationFailed(failure)),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
+                            Err(InterpError::EtsSettlementRequested { request }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                match active_kernel.install_running_ets_settlement(
+                                    task,
+                                    &mut heap_scope,
+                                    request,
+                                ) {
+                                    RunningResidentMaterialization::Installed => continue,
+                                    RunningResidentMaterialization::Retry(request) => {
+                                        task.pending_resident_materialization.set(Some(
+                                            PendingResidentMaterialization::Ets(request),
+                                        ));
+                                        break (
+                                            Err(InterpError::Yielded {
+                                                resume_ip: task.interp.ip,
+                                            }),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                    RunningResidentMaterialization::Fatal(failure) => {
+                                        break (
+                                            Err(InterpError::EtsSettlementFailed(failure)),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                }
                             }
-                        }
-                    }
-                    Err(InterpError::PersistentTermSettlementRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        match active_kernel.install_running_persistent_term_settlement(
-                            task,
-                            &mut heap_scope,
-                            request,
-                        ) {
-                            RunningResidentMaterialization::Installed => continue,
-                            RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization.set(Some(
-                                    PendingResidentMaterialization::PersistentTerm(request),
-                                ));
-                                break (
-                                    Err(InterpError::Yielded {
-                                        resume_ip: task.interp.ip,
-                                    }),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
-                            }
-                            RunningResidentMaterialization::Fatal(failure) => {
-                                break (
-                                    Err(InterpError::PersistentTermSettlementFailed(failure)),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
-                            }
-                        }
-                    }
-                    Err(InterpError::EtsSettlementRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        match active_kernel.install_running_ets_settlement(
-                            task,
-                            &mut heap_scope,
-                            request,
-                        ) {
-                            RunningResidentMaterialization::Installed => continue,
-                            RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization.set(Some(PendingResidentMaterialization::Ets(request)));
-                                break (
-                                    Err(InterpError::Yielded {
-                                        resume_ip: task.interp.ip,
-                                    }),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
-                            }
-                            RunningResidentMaterialization::Fatal(failure) => {
-                                break (
-                                    Err(InterpError::EtsSettlementFailed(failure)),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
-                            }
-                        }
-                    }
-                    Err(InterpError::ResidentNifInitSettlementRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        match active_kernel.settle_running_resident_nif_init(
+                            Err(InterpError::ResidentNifInitSettlementRequested { request }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                match active_kernel.settle_running_resident_nif_init(
                             task,
                             &mut heap_scope,
                             &slot.env.code_server,
@@ -6547,217 +6707,242 @@ impl Scheduler {
                                 );
                             }
                         }
-                    }
-                    Err(InterpError::SelectValMaterializationRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        match active_kernel.install_running_select_val_materialization(
-                            task,
-                            &mut heap_scope,
-                            request,
-                        ) {
-                            RunningResidentMaterialization::Installed => continue,
-                            RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization.set(Some(
-                                    PendingResidentMaterialization::SelectVal(request),
-                                ));
-                                break (
-                                    Err(InterpError::Yielded {
-                                        resume_ip: task.interp.ip,
-                                    }),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
                             }
-                            RunningResidentMaterialization::Fatal(failure) => {
-                                break (
-                                    Err(InterpError::SelectValMaterializationFailed(failure)),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
+                            Err(InterpError::SelectValMaterializationRequested { request }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                match active_kernel.install_running_select_val_materialization(
+                                    task,
+                                    &mut heap_scope,
+                                    request,
+                                ) {
+                                    RunningResidentMaterialization::Installed => continue,
+                                    RunningResidentMaterialization::Retry(request) => {
+                                        task.pending_resident_materialization.set(Some(
+                                            PendingResidentMaterialization::SelectVal(request),
+                                        ));
+                                        break (
+                                            Err(InterpError::Yielded {
+                                                resume_ip: task.interp.ip,
+                                            }),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                    RunningResidentMaterialization::Fatal(failure) => {
+                                        break (
+                                            Err(InterpError::SelectValMaterializationFailed(
+                                                failure,
+                                            )),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                }
                             }
-                        }
-                    }
-                    Err(InterpError::PutRecordMaterializationRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        match active_kernel.install_running_put_record_materialization(
-                            task,
-                            &mut heap_scope,
-                            request,
-                        ) {
-                            RunningResidentMaterialization::Installed => continue,
-                            RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization.set(Some(
-                                    PendingResidentMaterialization::PutRecord(request),
-                                ));
-                                break (
-                                    Err(InterpError::Yielded {
-                                        resume_ip: task.interp.ip,
-                                    }),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
+                            Err(InterpError::PutRecordMaterializationRequested { request }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                match active_kernel.install_running_put_record_materialization(
+                                    task,
+                                    &mut heap_scope,
+                                    request,
+                                ) {
+                                    RunningResidentMaterialization::Installed => continue,
+                                    RunningResidentMaterialization::Retry(request) => {
+                                        task.pending_resident_materialization.set(Some(
+                                            PendingResidentMaterialization::PutRecord(request),
+                                        ));
+                                        break (
+                                            Err(InterpError::Yielded {
+                                                resume_ip: task.interp.ip,
+                                            }),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                    RunningResidentMaterialization::Fatal(failure) => {
+                                        break (
+                                            Err(InterpError::PutRecordMaterializationFailed(
+                                                failure,
+                                            )),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                }
                             }
-                            RunningResidentMaterialization::Fatal(failure) => {
-                                break (
-                                    Err(InterpError::PutRecordMaterializationFailed(failure)),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
+                            Err(InterpError::ModuleInfoMaterializationRequested { request }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                match active_kernel.install_running_module_info_materialization(
+                                    task,
+                                    &mut heap_scope,
+                                    request,
+                                ) {
+                                    RunningResidentMaterialization::Installed => continue,
+                                    RunningResidentMaterialization::Retry(request) => {
+                                        task.pending_resident_materialization.set(Some(
+                                            PendingResidentMaterialization::ModuleInfo(request),
+                                        ));
+                                        break (
+                                            Err(InterpError::Yielded {
+                                                resume_ip: task.interp.ip,
+                                            }),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                    RunningResidentMaterialization::Fatal(failure) => {
+                                        break (
+                                            Err(InterpError::ModuleInfoMaterializationFailed(
+                                                failure,
+                                            )),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                }
                             }
-                        }
-                    }
-                    Err(InterpError::ModuleInfoMaterializationRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        match active_kernel.install_running_module_info_materialization(
-                            task,
-                            &mut heap_scope,
-                            request,
-                        ) {
-                            RunningResidentMaterialization::Installed => continue,
-                            RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization.set(Some(
-                                    PendingResidentMaterialization::ModuleInfo(request),
-                                ));
-                                break (
-                                    Err(InterpError::Yielded {
-                                        resume_ip: task.interp.ip,
-                                    }),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
+                            Err(InterpError::SelectedTracePatternSourceRequested { request }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                match active_kernel.install_running_selected_trace_pattern_source(
+                                    task,
+                                    &mut heap_scope,
+                                    slot.env.as_ref(),
+                                    request,
+                                ) {
+                                    RunningResidentMaterialization::Installed => continue,
+                                    RunningResidentMaterialization::Retry(request) => {
+                                        task.pending_resident_materialization.set(Some(
+                                            PendingResidentMaterialization::TracePatternSource(
+                                                request,
+                                            ),
+                                        ));
+                                        break (
+                                            Err(InterpError::Yielded {
+                                                resume_ip: task.interp.ip,
+                                            }),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                    RunningResidentMaterialization::Fatal(failure) => {
+                                        break (
+                                            Err(InterpError::SelectedTracePatternSourceFailed(
+                                                failure,
+                                            )),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                }
                             }
-                            RunningResidentMaterialization::Fatal(failure) => {
-                                break (
-                                    Err(InterpError::ModuleInfoMaterializationFailed(failure)),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
+                            Err(InterpError::SelectedCallTraceEmissionRequested { request }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                match active_kernel.publish_running_selected_call_trace(
+                                    task,
+                                    &mut slot.io.port_table,
+                                    crate::task::PendingResidentCallTrace::new(request),
+                                ) {
+                                    RunningResidentMaterialization::Installed => continue,
+                                    RunningResidentMaterialization::Retry(request) => {
+                                        task.pending_resident_materialization.set(Some(
+                                            PendingResidentMaterialization::CallTrace(request),
+                                        ));
+                                        break (
+                                            Err(InterpError::Yielded {
+                                                resume_ip: task.interp.ip,
+                                            }),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                    RunningResidentMaterialization::Fatal(failure) => {
+                                        break (
+                                            Err(InterpError::SelectedCallTraceEmissionFailed(
+                                                failure,
+                                            )),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                }
                             }
-                        }
-                    }
-                    Err(InterpError::SelectedTracePatternSourceRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        match active_kernel.install_running_selected_trace_pattern_source(
-                            task,
-                            &mut heap_scope,
-                            slot.env.as_ref(),
-                            request,
-                        ) {
-                            RunningResidentMaterialization::Installed => continue,
-                            RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization.set(Some(
-                                    PendingResidentMaterialization::TracePatternSource(request),
-                                ));
-                                break (
-                                    Err(InterpError::Yielded {
-                                        resume_ip: task.interp.ip,
-                                    }),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
-                            }
-                            RunningResidentMaterialization::Fatal(failure) => {
-                                break (
-                                    Err(InterpError::SelectedTracePatternSourceFailed(failure)),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
-                            }
-                        }
-                    }
-                    Err(InterpError::SelectedCallTraceEmissionRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        match active_kernel.publish_running_selected_call_trace(
-                            task,
-                            &mut slot.io.port_table,
-                            crate::task::PendingResidentCallTrace::new(request),
-                        ) {
-                            RunningResidentMaterialization::Installed => continue,
-                            RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization.set(Some(PendingResidentMaterialization::CallTrace(request)));
-                                break (
-                                    Err(InterpError::Yielded {
-                                        resume_ip: task.interp.ip,
-                                    }),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
-                            }
-                            RunningResidentMaterialization::Fatal(failure) => {
-                                break (
-                                    Err(InterpError::SelectedCallTraceEmissionFailed(failure)),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
-                            }
-                        }
-                    }
-                    Err(InterpError::SelectedSendRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        let pending = crate::task::PendingResidentSend::BeamUnprepared { request };
-                        let settlement = {
-                            let _attribution = ProcessSlotAttributionGuard::install(
-                                slot.async_bif_vm_state,
-                                erl_pid.clone(),
-                            );
-                            active_kernel.settle_running_selected_send(
-                                task,
-                                &mut heap_scope,
-                                &mut slot.io.port_table,
-                                pending,
-                            )
-                        };
-                        match settlement {
+                            Err(InterpError::SelectedSendRequested { request }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                let pending =
+                                    crate::task::PendingResidentSend::BeamUnprepared { request };
+                                let settlement = {
+                                    let _attribution = ProcessSlotAttributionGuard::install(
+                                        slot.async_bif_vm_state,
+                                        erl_pid.clone(),
+                                    );
+                                    active_kernel.settle_running_selected_send(
+                                        task,
+                                        &mut heap_scope,
+                                        &mut slot.io.port_table,
+                                        pending,
+                                    )
+                                };
+                                match settlement {
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::BeamContinue,
                             ) => continue,
@@ -6832,29 +7017,31 @@ impl Scheduler {
                                 );
                             }
                         }
-                    }
-                    Err(InterpError::RuntimeDebuggerSendRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        let pending =
-                            crate::task::PendingResidentSend::RuntimeDebuggerUnprepared { request };
-                        let settlement = {
-                            let _attribution = ProcessSlotAttributionGuard::install(
-                                slot.async_bif_vm_state,
-                                erl_pid.clone(),
-                            );
-                            active_kernel.settle_running_selected_send(
-                                task,
-                                &mut heap_scope,
-                                &mut slot.io.port_table,
-                                pending,
-                            )
-                        };
-                        match settlement {
+                            }
+                            Err(InterpError::RuntimeDebuggerSendRequested { request }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                let pending =
+                                    crate::task::PendingResidentSend::RuntimeDebuggerUnprepared {
+                                        request,
+                                    };
+                                let settlement = {
+                                    let _attribution = ProcessSlotAttributionGuard::install(
+                                        slot.async_bif_vm_state,
+                                        erl_pid.clone(),
+                                    );
+                                    active_kernel.settle_running_selected_send(
+                                        task,
+                                        &mut heap_scope,
+                                        &mut slot.io.port_table,
+                                        pending,
+                                    )
+                                };
+                                match settlement {
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::RuntimeDebuggerContinue,
                             ) => continue,
@@ -6920,76 +7107,80 @@ impl Scheduler {
                                 );
                             }
                         }
-                    }
-                    Err(InterpError::ResidentReceiveRemovalRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        let pending = crate::task::PendingResidentReceiveRemoval::Unprepared {
-                            request,
-                        };
-                        match active_kernel.settle_running_resident_receive_removal(
-                            task,
-                            &mut heap_scope,
-                            pending,
-                        ) {
-                            RunningResidentMaterialization::Installed => continue,
-                            RunningResidentMaterialization::Retry(pending) => {
-                                let attempt = active_kernel
-                                    .receive_removal_service_attempt()
-                                    .unwrap_or(0)
-                                    .saturating_add(1)
-                                    .max(1);
-                                selected_receive_removal_retry
-                                    .replace(Some((erl_pid.clone(), attempt)));
-                                task.pending_resident_materialization.set(Some(
-                                    PendingResidentMaterialization::ReceiveRemoval(pending),
-                                ));
-                                break (
-                                    Err(InterpError::Yielded {
-                                        resume_ip: task.interp.ip,
-                                    }),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
                             }
-                            RunningResidentMaterialization::Fatal(failure) => {
+                            Err(InterpError::ResidentReceiveRemovalRequested { request }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                let pending =
+                                    crate::task::PendingResidentReceiveRemoval::Unprepared {
+                                        request,
+                                    };
+                                match active_kernel.settle_running_resident_receive_removal(
+                                    task,
+                                    &mut heap_scope,
+                                    pending,
+                                ) {
+                                    RunningResidentMaterialization::Installed => continue,
+                                    RunningResidentMaterialization::Retry(pending) => {
+                                        let attempt = active_kernel
+                                            .receive_removal_service_attempt()
+                                            .unwrap_or(0)
+                                            .saturating_add(1)
+                                            .max(1);
+                                        selected_receive_removal_retry
+                                            .replace(Some((erl_pid.clone(), attempt)));
+                                        task.pending_resident_materialization.set(Some(
+                                            PendingResidentMaterialization::ReceiveRemoval(pending),
+                                        ));
+                                        break (
+                                            Err(InterpError::Yielded {
+                                                resume_ip: task.interp.ip,
+                                            }),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                    RunningResidentMaterialization::Fatal(failure) => {
+                                        task.interp.abort_resident_receive_candidate();
+                                        let _ = active_kernel.complete_receive_removal_service();
+                                        active_kernel.install_running_resident_transaction_failure(
+                                            task,
+                                            &mut heap_scope,
+                                        );
+                                        let _ = failure;
+                                        continue;
+                                    }
+                                }
+                            }
+                            Err(InterpError::ResidentReceiveFailed(_)) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 task.interp.abort_resident_receive_candidate();
                                 let _ = active_kernel.complete_receive_removal_service();
                                 active_kernel.install_running_resident_transaction_failure(
                                     task,
                                     &mut heap_scope,
                                 );
-                                let _ = failure;
                                 continue;
                             }
-                        }
-                    }
-                    Err(InterpError::ResidentReceiveFailed(_)) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        task.interp.abort_resident_receive_candidate();
-                        let _ = active_kernel.complete_receive_removal_service();
-                        active_kernel.install_running_resident_transaction_failure(
-                            task,
-                            &mut heap_scope,
-                        );
-                        continue;
-                    }
-                    Err(InterpError::ResidentExceptionMaterializationRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        match active_kernel.install_running_resident_exception_materialization(
+                            Err(InterpError::ResidentExceptionMaterializationRequested {
+                                request,
+                            }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                match active_kernel.install_running_resident_exception_materialization(
                             task,
                             &mut heap_scope,
                             request,
@@ -7010,63 +7201,65 @@ impl Scheduler {
                                 continue;
                             }
                         }
-                    }
-                    Err(InterpError::StatelessBifDispatchRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        let materialization = {
-                            let _attribution = ProcessSlotAttributionGuard::install(
-                                slot.async_bif_vm_state,
-                                erl_pid.clone(),
-                            );
-                            active_kernel.install_running_resident_stateless_bif(
-                                task,
-                                &mut heap_scope,
-                                slot.env.as_ref(),
-                                &slot.env.bifs.bif_table,
-                                request,
-                            )
-                        };
-                        match materialization {
-                            RunningResidentMaterialization::Installed => continue,
-                            RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization.set(Some(
-                                    PendingResidentMaterialization::StatelessBif(request),
-                                ));
-                                break (
-                                    Err(InterpError::Yielded {
-                                        resume_ip: task.interp.ip,
-                                    }),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
                             }
-                            RunningResidentMaterialization::Fatal(failure) => {
-                                break (
-                                    Err(InterpError::StatelessBifDispatchFailed(failure)),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
+                            Err(InterpError::StatelessBifDispatchRequested { request }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                let materialization = {
+                                    let _attribution = ProcessSlotAttributionGuard::install(
+                                        slot.async_bif_vm_state,
+                                        erl_pid.clone(),
+                                    );
+                                    active_kernel.install_running_resident_stateless_bif(
+                                        task,
+                                        &mut heap_scope,
+                                        slot.env.as_ref(),
+                                        &slot.env.bifs.bif_table,
+                                        request,
+                                    )
+                                };
+                                match materialization {
+                                    RunningResidentMaterialization::Installed => continue,
+                                    RunningResidentMaterialization::Retry(request) => {
+                                        task.pending_resident_materialization.set(Some(
+                                            PendingResidentMaterialization::StatelessBif(request),
+                                        ));
+                                        break (
+                                            Err(InterpError::Yielded {
+                                                resume_ip: task.interp.ip,
+                                            }),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                    RunningResidentMaterialization::Fatal(failure) => {
+                                        break (
+                                            Err(InterpError::StatelessBifDispatchFailed(failure)),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                }
                             }
-                        }
-                    }
-                    Err(InterpError::ProcessBifSettlementReady { completion }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        let (call, invocation, effect) = completion.into_parts();
-                        match active_kernel.settle_running_process_bif_with_services(
+                            Err(InterpError::ProcessBifSettlementReady { completion }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                let (call, invocation, effect) = completion.into_parts();
+                                match active_kernel.settle_running_process_bif_with_services(
                             task,
                             &mut heap_scope,
                             &slot.env.bifs.process_bif_table,
@@ -7222,43 +7415,44 @@ impl Scheduler {
                                 continue;
                             }
                         }
-                    }
-                    Err(InterpError::ResidentPortSettlementRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        let handle = tokio::runtime::Handle::try_current().ok();
-                        // A selected port trap may now be installed and its
-                        // dormant lower effect committed inside the borrowed
-                        // settlement frame. Retire any bootstrap marker before
-                        // entering that frame so no later fallible scheduler
-                        // preparation follows trap publication.
-                        slot.finish_pending_fiber_bootstrap(&active_kernel, &erl_pid);
-                        let module = task
-                            .interp
-                            .current_dispatch_activated_module()
-                            .unwrap_or(task.module.as_ref());
-                        let profile_mfa = selected_profile_mfa_at_ip(module, task.interp.ip);
-                        let settlement = {
-                            let _attribution = ProcessSlotAttributionGuard::install(
-                                slot.async_bif_vm_state,
-                                erl_pid.clone(),
-                            );
-                            active_kernel.settle_running_direct_port_call(
-                                task,
-                                &mut heap_scope,
-                                &mut slot.io.port_table,
-                                handle.as_ref(),
-                                &slot.env.vm_registries,
-                                &mut *slot.pending_profile_events,
-                                profile_mfa,
-                                request,
-                            )
-                        };
-                        match settlement {
+                            }
+                            Err(InterpError::ResidentPortSettlementRequested { request }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                let handle = tokio::runtime::Handle::try_current().ok();
+                                // A selected port trap may now be installed and its
+                                // dormant lower effect committed inside the borrowed
+                                // settlement frame. Retire any bootstrap marker before
+                                // entering that frame so no later fallible scheduler
+                                // preparation follows trap publication.
+                                slot.finish_pending_fiber_bootstrap(&active_kernel, &erl_pid);
+                                let module = task
+                                    .interp
+                                    .current_dispatch_activated_module()
+                                    .unwrap_or(task.module.as_ref());
+                                let profile_mfa =
+                                    selected_profile_mfa_at_ip(module, task.interp.ip);
+                                let settlement = {
+                                    let _attribution = ProcessSlotAttributionGuard::install(
+                                        slot.async_bif_vm_state,
+                                        erl_pid.clone(),
+                                    );
+                                    active_kernel.settle_running_direct_port_call(
+                                        task,
+                                        &mut heap_scope,
+                                        &mut slot.io.port_table,
+                                        handle.as_ref(),
+                                        &slot.env.vm_registries,
+                                        &mut *slot.pending_profile_events,
+                                        profile_mfa,
+                                        request,
+                                    )
+                                };
+                                match settlement {
                             Ok(crate::process_kernel::RunningSelectedPortSettlement::Retry { request }) => {
                                 if task.interp.park_direct_port_request(request).is_err() {
                                     task.interp.cancel_direct_port_source();
@@ -7333,48 +7527,50 @@ impl Scheduler {
                                 continue;
                             }
                         }
-                    }
-                    Err(InterpError::ProcessBifPrepublicationFailed { failure: _ }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        active_kernel.install_running_resident_transaction_failure(
-                            task,
-                            &mut heap_scope,
-                        );
-                        continue;
-                    }
-                    Err(InterpError::ResidentPortPrepublicationFailed { failure: _ }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        active_kernel.install_running_resident_transaction_failure(
-                            task,
-                            &mut heap_scope,
-                        );
-                        continue;
-                    }
-                    Err(InterpError::ResidentIntrospectServiceBoundary) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        let resume_target = active_kernel
-                            .process()
-                            .pending_selected_introspect_requires_resume();
-                        let observed_status = active_kernel
-                            .process()
-                            .pending_selected_introspect_observed_status()
-                            .expect("accepted introspection retains its pre-service holder");
-                        match active_kernel
+                            }
+                            Err(InterpError::ProcessBifPrepublicationFailed { failure: _ }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                active_kernel.install_running_resident_transaction_failure(
+                                    task,
+                                    &mut heap_scope,
+                                );
+                                continue;
+                            }
+                            Err(InterpError::ResidentPortPrepublicationFailed { failure: _ }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                active_kernel.install_running_resident_transaction_failure(
+                                    task,
+                                    &mut heap_scope,
+                                );
+                                continue;
+                            }
+                            Err(InterpError::ResidentIntrospectServiceBoundary) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                let resume_target = active_kernel
+                                    .process()
+                                    .pending_selected_introspect_requires_resume();
+                                let observed_status = active_kernel
+                                    .process()
+                                    .pending_selected_introspect_observed_status()
+                                    .expect(
+                                        "accepted introspection retains its pre-service holder",
+                                    );
+                                match active_kernel
                             .complete_running_selected_introspect(task, &mut heap_scope)
                         {
                             Ok(Some(completion)) => {
@@ -7453,73 +7649,73 @@ impl Scheduler {
                                 "running introspection settles incidents after the active lease"
                             ),
                         }
-                    }
-                    Err(InterpError::ResidentIntrospectAdmissionFailed) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        // The boxed request remains at the exact Inbox front.
-                        // Park this user slice while the purpose-bound Service
-                        // nomination retries both holder reservations.
-                        active_kernel.process_mut().status = ProcessStatus::Waiting;
-                        selected_system_task_retry.replace(Some(erl_pid.clone()));
-                        finish_slot!(RunResult::Waiting(erl_pid));
-                    }
-                    Err(InterpError::ResidentInternalSystemTaskAdmissionFailed) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        // The boxed task remains at the exact Inbox front.
-                        // Park the user slice while the purpose-bound Service
-                        // nomination retries holder reservation.
-                        active_kernel.process_mut().status = ProcessStatus::Waiting;
-                        selected_system_task_retry.replace(Some(erl_pid.clone()));
-                        finish_slot!(RunResult::Waiting(erl_pid));
-                    }
-                    Err(InterpError::ResidentInternalSystemTaskServiceBoundary) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        // The accepted internal CPC is the exact signal-stream
-                        // cutoff. Park before user code and service it before a
-                        // later public system-task suffix can be admitted.
-                        active_kernel.process_mut().status = ProcessStatus::Waiting;
-                        selected_system_task_retry.replace(Some(erl_pid.clone()));
-                        finish_slot!(RunResult::Waiting(erl_pid));
-                    }
-                    Err(InterpError::ResidentSignalServiceBoundary) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        // The interpreter only observed that the resident
-                        // signal prefix is nonempty. Restore the resident and
-                        // nominate its owner Service before the same IP may be
-                        // dispatched again; no signal payload or mailbox token
-                        // crosses this boundary.
-                        active_kernel.process_mut().status = ProcessStatus::Waiting;
-                        selected_signal_service.replace(Some(erl_pid.clone()));
-                        finish_slot!(RunResult::Waiting(erl_pid));
-                    }
-                    Err(InterpError::ResidentExceptionUnwindRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        match active_kernel.install_running_resident_exception_unwind(
+                            }
+                            Err(InterpError::ResidentIntrospectAdmissionFailed) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                // The boxed request remains at the exact Inbox front.
+                                // Park this user slice while the purpose-bound Service
+                                // nomination retries both holder reservations.
+                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                selected_system_task_retry.replace(Some(erl_pid.clone()));
+                                finish_slot!(RunResult::Waiting(erl_pid));
+                            }
+                            Err(InterpError::ResidentInternalSystemTaskAdmissionFailed) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                // The boxed task remains at the exact Inbox front.
+                                // Park the user slice while the purpose-bound Service
+                                // nomination retries holder reservation.
+                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                selected_system_task_retry.replace(Some(erl_pid.clone()));
+                                finish_slot!(RunResult::Waiting(erl_pid));
+                            }
+                            Err(InterpError::ResidentInternalSystemTaskServiceBoundary) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                // The accepted internal CPC is the exact signal-stream
+                                // cutoff. Park before user code and service it before a
+                                // later public system-task suffix can be admitted.
+                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                selected_system_task_retry.replace(Some(erl_pid.clone()));
+                                finish_slot!(RunResult::Waiting(erl_pid));
+                            }
+                            Err(InterpError::ResidentSignalServiceBoundary) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                // The interpreter only observed that the resident
+                                // signal prefix is nonempty. Restore the resident and
+                                // nominate its owner Service before the same IP may be
+                                // dispatched again; no signal payload or mailbox token
+                                // crosses this boundary.
+                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                selected_signal_service.replace(Some(erl_pid.clone()));
+                                finish_slot!(RunResult::Waiting(erl_pid));
+                            }
+                            Err(InterpError::ResidentExceptionUnwindRequested { request }) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                match active_kernel.install_running_resident_exception_unwind(
                             task,
                             &mut heap_scope,
                             request,
@@ -7588,342 +7784,374 @@ impl Scheduler {
                                 continue;
                             }
                         }
-                    }
-                    Err(InterpError::ResidentExceptionReady) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        continue;
-                    }
-                    Err(InterpError::ResidentYieldingBifReady) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        // The holder has transferred every argument root to the
-                        // continuation. Resume it under this withdrawn slot;
-                        // only its own Yielded step surrenders the scheduler.
-                        continue;
-                    }
-                    other => {
-                        break (
-                            other,
-                            iteration_wakeups,
-                            iteration_signal_wakeups,
-                            iteration_deleted_modules,
-                            iteration_elapsed
-                                .map(|elapsed| operand_materialization_elapsed + elapsed),
-                        );
-                    }
-                }
-                ;
-            };
+                            }
+                            Err(InterpError::ResidentExceptionReady) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                continue;
+                            }
+                            Err(InterpError::ResidentYieldingBifReady) => {
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                // The holder has transferred every argument root to the
+                                // continuation. Resume it under this withdrawn slot;
+                                // only its own Yielded step surrenders the scheduler.
+                                continue;
+                            }
+                            other => {
+                                break (
+                                    other,
+                                    iteration_wakeups,
+                                    iteration_signal_wakeups,
+                                    iteration_deleted_modules,
+                                    iteration_elapsed
+                                        .map(|elapsed| operand_materialization_elapsed + elapsed),
+                                );
+                            }
+                        };
+                    };
 
-                    (result.map(|_| ()), wakeups, signal_wakeups, deleted_modules, slot_elapsed)
+                    (
+                        result.map(|_| ()),
+                        wakeups,
+                        signal_wakeups,
+                        deleted_modules,
+                        slot_elapsed,
+                    )
                 };
 
-            let result = match result {
-                Err(InterpError::SelectedSendOptionsPending { resume_ip }) => {
-                    Err(InterpError::Yielded { resume_ip })
-                }
-                result => result,
-            };
-            if let Err(InterpError::ResidentSourceRetirementRequired { resume_ip }) = &result {
-                assert!(!active_kernel.has_selected_terminal(),
-                    "a cleanup stop cannot bypass a selected terminal");
-                assert!(!resuming_gc, "GC retains its own result transaction");
-                assert!(matches!(&post_effect, PostBeamSlotEffect::None),
-                    "cleanup continuation carries no terminal source owner");
-                task.interp.ip = *resume_ip;
-                slot.restore_default_message_wakes(wakeups);
-                slot.restore_default_signal_wakes(signal_wakeups);
-                *slot.deleted_modules_scratch = deleted_modules;
-                let retirement = task.interp.take_resident_code_mutation_retirement()
-                    .expect("the cleanup stop retains its exact immutable cohort");
-                assert!(selected_nif_init_retirement.borrow().is_none());
-                selected_nif_init_retirement.replace(Some((erl_pid.clone(), retirement)));
-                if let Some(seat) = gc_retry_seat.take() {
-                    slot.pending_profile_events.restore_gc_retry_seat(seat);
-                }
-                let prior_elapsed = resuming_slot.as_ref().map_or(std::time::Duration::ZERO, |state| state.4);
-                next_same_slot.replace(Some((erl_pid.clone(), active_kernel.schedule_resident_address(),
-                    task.interp.fcalls, schedule_trace_armed,
-                    prior_elapsed + slot_elapsed.unwrap_or_default())));
-                restore_origin.set(true);
-                return (RunResult::Yielded(erl_pid), post_effect);
-            }
-            let slot_elapsed = slot_elapsed.map(|elapsed| elapsed
-                + resuming_slot.as_ref().map_or(std::time::Duration::ZERO, |state| state.4));
-            #[cfg(feature = "test-observability")]
-            {
-                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                slot.authority_observation
-                    .record_schedule_boundary(x_extent, y_extent);
-            }
-            if !resuming_gc {
-            let mut deleted_modules = deleted_modules;
-            let _post_slot_trace_flags = task.interp.trace_flags;
-            let post_slot_ip = task.interp.ip;
-
-            let post_long_schedule_mfa = long_schedule_timing_on.then(|| {
-                task.interp
-                    .current_dispatch_activated_module()
-                    .and_then(|module| selected_system_monitor_mfa_at_ip(module, post_slot_ip))
-            });
-            // Module loads publish their exact activated owner through the
-            // composite registry immediately. The interpreter removes a
-            // same-slot reload from this deletion list, so every remaining
-            // entry is an exact current-generation removal.
-            for name in deleted_modules.drain(..) {
-                slot.unregister_module(&name);
-            }
-            *slot.deleted_modules_scratch = deleted_modules;
-
-            msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Other);
-
-            // Accumulate the per-process reduction counter, including budget
-            // overshoot by the boundary operation.
-            //
-            // `fcalls` starts at `SLOT_BUDGET` (4000) and counts down by each
-            // instruction's / BIF's cost. Reductions consumed this slot =
-            // `SLOT_BUDGET - fcalls`. The final instruction or BIF of a slot can
-            // overshoot the budget (a BIF charging more than the remaining `fcalls`
-            // drives `fcalls` negative via `saturating_sub`), so `fcalls` may be < 0
-            // at slot end. Do not clamp it: counting only `SLOT_BUDGET -
-            // max(0, fcalls)` would silently drop the overshoot of the boundary op.
-            //
-            // OTP carries that overshoot into the reduction count: at schedule-out
-            // `actual_reds = context_reds - reds` where `reds` (the leftover budget)
-            // may be negative, so `actual_reds > context_reds` for an overshooting
-            // boundary op (`erl_process.c:10437`; the same in the `calls = REDS_IN -
-            // fcalls` normal-scheduler path, `erts_current_reductions`). DREAM
-            // mirrors it by subtracting the raw (possibly negative) `fcalls`.
-            //
-            // Note this is *overshoot* carry-forward into the per-process reduction
-            // tally, not per-slot budget carry: OTP refreshes the per-process budget
-            // to a full `context_reds` on every schedule-in (`erl_process.c:10183`,
-            // `reds = context_reds`), exactly as DREAM resets `fcalls = SLOT_BUDGET`
-            // at slot entry. The reset is OTP-correct and stays; the clamp was the
-            // sole divergence.
-            // `i64` so a negative `fcalls` (overshoot) widens the spend past
-            // `SLOT_BUDGET` rather than wrapping; the result is always >= 0
-            // because `fcalls` only reaches < 0 after consuming the full budget.
-            fold_slot_reductions!();
-
-            if schedule_trace_armed {
-                if !matches!(&result, Ok(_) | Err(InterpError::ResidentExceptionUncaughtReady { .. })) {
-                    selected_schedule_out_retained.set(slot.retain_schedule_out(&active_kernel, task, false));
-                }
-                schedule_trace_armed = false;
-            }
-
-            // Emit the matching scheduler `running` trace at schedule-out.
-            // Paired with the schedule-IN emit above: `{trace, Pid, out, MFA}` at
-            // the schedule-OUT boundary (or `out_exiting` under the `exiting`
-            // flag). The process's PCB is still live here -- `exit_process` runs
-            // later in the result match below, so reading the trace flags + MFA
-            // is valid even for a process that finished this slot. The MFA is the
-            // function the process is suspended at (or `0` if unknown).
-            // OTP: `trace_sched(p, ..., am_out, ...)` at context-out
-            // (`erl_trace.c:703`). Keep this at the true schedule-out edge if
-            // the loop changes.
-
-            // system_profile(runnable_procs / scheduler) schedule-OUT hook.
-            //
-            // Paired with the schedule-IN emit above: `{profile, Pid, inactive,
-            // {M,F,A}|0, Ts}` when the process *leaves the run queue* for a
-            // non-runnable state (`profile_runnable_proc(p, am_inactive)`,
-            // `erl_process.c:6817`/`7294`). OTP fires this only on the true
-            // runnable->non-runnable transition; a process that merely exhausted its
-            // reduction budget stays runnable and emits nothing.
-            //
-            // DREAM's non-runnable outcomes are everything EXCEPT a reduction-
-            // exhaustion `Yielded` (which re-enqueues the process Runnable): parked
-            // on receive (`WaitingForMessage` / `WaitingForTimeout`), trapped
-            // (`Trapped` / `ApplyFunRequested` -> `TrapWaiting`), or terminating
-            // (`Ok` return / uncaught `Exception`). So emit `inactive` -- and clear
-            // the `profile_runnable` edge flag -- exactly when the slot did NOT end
-            // on a `Yielded`, and only if the process was counted active (the flag
-            // is set, paired with the schedule-IN `active`). The PCB / task is still
-            // live here (exit_process and remove_task run later in the result
-            // match), so reading the resume IP for the `where` MFA is valid even for
-            // a process that finished its work this slot.
-            // Self-drop (OTP `from == receiver`): the registered profiler never
-            // receives an `inactive` about itslot. The flag is still cleared so a
-            // later re-activation edge is detected cleanly, but no message is built.
-
-            {
-                let stays_runnable = matches!(
-                    result,
-                    Err(InterpError::Yielded { .. })
-                        | Err(InterpError::OperandMaterializationFailed(_))
-                        | Err(InterpError::SelectValMaterializationFailed(_))
-                );
-                if !stays_runnable && task.profile_runnable {
-                    task.profile_runnable = false;
-                    let module = task
-                        .interp
-                        .current_dispatch_activated_module()
-                        .unwrap_or(task.module.as_ref());
-                    let mfa = selected_profile_mfa_at_ip(module, task.interp.ip);
-                    if let Some(event) =
-                        dreamvm_bif_erlang::system_profile::selected_runnable_process_event(
-                            &slot.env.vm_registries,
-                            erl_pid.clone(),
-                            false,
-                            mfa,
-                        )
-                    {
-                        slot.pending_profile_events.push(event);
+                let result = match result {
+                    Err(InterpError::SelectedSendOptionsPending { resume_ip }) => {
+                        Err(InterpError::Yielded { resume_ip })
                     }
+                    result => result,
+                };
+                if let Err(InterpError::ResidentSourceRetirementRequired { resume_ip }) = &result {
+                    assert!(
+                        !active_kernel.has_selected_terminal(),
+                        "a cleanup stop cannot bypass a selected terminal"
+                    );
+                    assert!(!resuming_gc, "GC retains its own result transaction");
+                    assert!(
+                        matches!(&post_effect, PostBeamSlotEffect::None),
+                        "cleanup continuation carries no terminal source owner"
+                    );
+                    task.interp.ip = *resume_ip;
+                    slot.restore_default_message_wakes(wakeups);
+                    slot.restore_default_signal_wakes(signal_wakeups);
+                    *slot.deleted_modules_scratch = deleted_modules;
+                    let retirement = task
+                        .interp
+                        .take_resident_code_mutation_retirement()
+                        .expect("the cleanup stop retains its exact immutable cohort");
+                    assert!(selected_nif_init_retirement.borrow().is_none());
+                    selected_nif_init_retirement.replace(Some((erl_pid.clone(), retirement)));
+                    if let Some(seat) = gc_retry_seat.take() {
+                        slot.pending_profile_events.restore_gc_retry_seat(seat);
+                    }
+                    let prior_elapsed = resuming_slot
+                        .as_ref()
+                        .map_or(std::time::Duration::ZERO, |state| state.4);
+                    next_same_slot.replace(Some((
+                        erl_pid.clone(),
+                        active_kernel.schedule_resident_address(),
+                        task.interp.fcalls,
+                        schedule_trace_armed,
+                        prior_elapsed + slot_elapsed.unwrap_or_default(),
+                    )));
+                    restore_origin.set(true);
+                    return (RunResult::Yielded(erl_pid), post_effect);
                 }
-            }
-            // The scheduler `inactive` edge is NOT emitted here (per process slot):
-            // it fires only when the run queue drains and this scheduler thread parks
-            // (the Drained arm above, OTP `sched_waiting`). A process scheduled out
-            // that leaves other runnable work does not idle the scheduler, so no
-            // `inactive` is due -- the scheduler stays active for the next slot.
+                let slot_elapsed = slot_elapsed.map(|elapsed| {
+                    elapsed
+                        + resuming_slot
+                            .as_ref()
+                            .map_or(std::time::Duration::ZERO, |state| state.4)
+                });
+                #[cfg(feature = "test-observability")]
+                {
+                    let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                    slot.authority_observation
+                        .record_schedule_boundary(x_extent, y_extent);
+                }
+                if !resuming_gc {
+                    let mut deleted_modules = deleted_modules;
+                    let _post_slot_trace_flags = task.interp.trace_flags;
+                    let post_slot_ip = task.interp.ip;
 
-            // system_monitor({long_schedule, N}) hook.
-            //
-            // Emit `{monitor, Pid, long_schedule, [{timeout,T},{in,{M,F,A}},{out,undefined}]}`
-            // when the wall-clock slot time exceeds the configured threshold.
-            //
-            // OTP: `check_monitor_long_schedule` in `beam_common.c:347` checks
-            // `erts_system_monitor_long_schedule` after each process context-out.
-            // The `in_fp` / `out_fp` MFA pointers are used for `{in,...}/{out,...}`;
-            // DREAM approximates with the module/function at the current IP.
-            emit_slot_long_schedule!(
-                long_schedule_timing_on.then_some(slot_elapsed).flatten(),
-                post_long_schedule_mfa
-            );
-
-            // system_monitor({long_message_queue, {Off, On}}) hook (observability O3).
-            //
-            // Edge-triggered mailbox-length watermark check on the process that just
-            // ran. A process whose mailbox grew past `On` fires `{monitor, Pid,
-            // long_message_queue, true}`; one that drained to `Off` fires `false`.
-            // The armed HIGH/LOW edge state lives on the process flags so each edge
-            // fires exactly once per crossing (see `check_long_msgq`).
-            //
-            // Why post-slot (vs OTP's per-enqueue/per-dequeue check): DREAM keeps
-            // the watermark check out of the interp's core send/receive opcodes.
-            // Every mailbox-length change for a given process happens while that
-            // process is the running one (its own receives) or wakes it (an external
-            // send flips Waiting -> Runnable + enqueues a wakeup, so it runs at its
-            // next slot). Checking at the slot boundary of the affected process
-            // therefore catches every crossing -- the same edge OTP catches, just
-            // observed at the next reduction slot rather than the exact signal.
-            //
-            // OTP: `erts_chk_sys_mon_long_msgq_on` / `_off`
-            // (`erl_proc_sig_queue.h:1979-1993`).
-
-            if dreamvm_bif_erlang::trace::system_monitor_msgq_edges_on(&slot.env.vm_registries)
-                || active_kernel
-                    .with_process(&erl_pid, |process| {
-                        !process.flags.system_monitor_msgq_low.is_empty()
-                    })
-                    .unwrap_or(false)
-            {
-                let sessions = dreamvm_bif_erlang::trace::system_monitor_sessions_on(
-                    &slot.env.vm_registries,
-                );
-                if let Ok(sessions) = sessions {
-                    let mut events = Vec::new();
-                    let prepared = active_kernel.with_process_mut(&erl_pid, |process| {
-                        check_long_msgq_edges(process, &sessions, &mut events)
+                    let post_long_schedule_mfa = long_schedule_timing_on.then(|| {
+                        task.interp
+                            .current_dispatch_activated_module()
+                            .and_then(|module| {
+                                selected_system_monitor_mfa_at_ip(module, post_slot_ip)
+                            })
                     });
-                    if matches!(prepared, Some(Ok(()))) {
-                        for (monitor, high) in events {
-                            monitor
-                                .local_parts(active_kernel.identity_domain())
-                                .expect("system monitor target must belong to this VM");
-                            let event = SelectedSystemMonitorEvent::LongMessageQueue {
-                                process: erl_pid.clone(),
-                                high,
-                            };
-                            let _ = queue_selected_system_monitor_event(
-                                &selected_system_monitor_sender,
-                                &monitor,
-                                event,
-                            );
+                    // Module loads publish their exact activated owner through the
+                    // composite registry immediately. The interpreter removes a
+                    // same-slot reload from this deletion list, so every remaining
+                    // entry is an exact current-generation removal.
+                    for name in deleted_modules.drain(..) {
+                        slot.unregister_module(&name);
+                    }
+                    *slot.deleted_modules_scratch = deleted_modules;
+
+                    msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Other);
+
+                    // Accumulate the per-process reduction counter, including budget
+                    // overshoot by the boundary operation.
+                    //
+                    // `fcalls` starts at `SLOT_BUDGET` (4000) and counts down by each
+                    // instruction's / BIF's cost. Reductions consumed this slot =
+                    // `SLOT_BUDGET - fcalls`. The final instruction or BIF of a slot can
+                    // overshoot the budget (a BIF charging more than the remaining `fcalls`
+                    // drives `fcalls` negative via `saturating_sub`), so `fcalls` may be < 0
+                    // at slot end. Do not clamp it: counting only `SLOT_BUDGET -
+                    // max(0, fcalls)` would silently drop the overshoot of the boundary op.
+                    //
+                    // OTP carries that overshoot into the reduction count: at schedule-out
+                    // `actual_reds = context_reds - reds` where `reds` (the leftover budget)
+                    // may be negative, so `actual_reds > context_reds` for an overshooting
+                    // boundary op (`erl_process.c:10437`; the same in the `calls = REDS_IN -
+                    // fcalls` normal-scheduler path, `erts_current_reductions`). DREAM
+                    // mirrors it by subtracting the raw (possibly negative) `fcalls`.
+                    //
+                    // Note this is *overshoot* carry-forward into the per-process reduction
+                    // tally, not per-slot budget carry: OTP refreshes the per-process budget
+                    // to a full `context_reds` on every schedule-in (`erl_process.c:10183`,
+                    // `reds = context_reds`), exactly as DREAM resets `fcalls = SLOT_BUDGET`
+                    // at slot entry. The reset is OTP-correct and stays; the clamp was the
+                    // sole divergence.
+                    // `i64` so a negative `fcalls` (overshoot) widens the spend past
+                    // `SLOT_BUDGET` rather than wrapping; the result is always >= 0
+                    // because `fcalls` only reaches < 0 after consuming the full budget.
+                    fold_slot_reductions!();
+
+                    if schedule_trace_armed {
+                        if !matches!(
+                            &result,
+                            Ok(_) | Err(InterpError::ResidentExceptionUncaughtReady { .. })
+                        ) {
+                            selected_schedule_out_retained.set(slot.retain_schedule_out(
+                                &active_kernel,
+                                task,
+                                false,
+                            ));
+                        }
+                        schedule_trace_armed = false;
+                    }
+
+                    // Emit the matching scheduler `running` trace at schedule-out.
+                    // Paired with the schedule-IN emit above: `{trace, Pid, out, MFA}` at
+                    // the schedule-OUT boundary (or `out_exiting` under the `exiting`
+                    // flag). The process's PCB is still live here -- `exit_process` runs
+                    // later in the result match below, so reading the trace flags + MFA
+                    // is valid even for a process that finished this slot. The MFA is the
+                    // function the process is suspended at (or `0` if unknown).
+                    // OTP: `trace_sched(p, ..., am_out, ...)` at context-out
+                    // (`erl_trace.c:703`). Keep this at the true schedule-out edge if
+                    // the loop changes.
+
+                    // system_profile(runnable_procs / scheduler) schedule-OUT hook.
+                    //
+                    // Paired with the schedule-IN emit above: `{profile, Pid, inactive,
+                    // {M,F,A}|0, Ts}` when the process *leaves the run queue* for a
+                    // non-runnable state (`profile_runnable_proc(p, am_inactive)`,
+                    // `erl_process.c:6817`/`7294`). OTP fires this only on the true
+                    // runnable->non-runnable transition; a process that merely exhausted its
+                    // reduction budget stays runnable and emits nothing.
+                    //
+                    // DREAM's non-runnable outcomes are everything EXCEPT a reduction-
+                    // exhaustion `Yielded` (which re-enqueues the process Runnable): parked
+                    // on receive (`WaitingForMessage` / `WaitingForTimeout`), trapped
+                    // (`Trapped` / `ApplyFunRequested` -> `TrapWaiting`), or terminating
+                    // (`Ok` return / uncaught `Exception`). So emit `inactive` -- and clear
+                    // the `profile_runnable` edge flag -- exactly when the slot did NOT end
+                    // on a `Yielded`, and only if the process was counted active (the flag
+                    // is set, paired with the schedule-IN `active`). The PCB / task is still
+                    // live here (exit_process and remove_task run later in the result
+                    // match), so reading the resume IP for the `where` MFA is valid even for
+                    // a process that finished its work this slot.
+                    // Self-drop (OTP `from == receiver`): the registered profiler never
+                    // receives an `inactive` about itslot. The flag is still cleared so a
+                    // later re-activation edge is detected cleanly, but no message is built.
+
+                    {
+                        let stays_runnable = matches!(
+                            result,
+                            Err(InterpError::Yielded { .. })
+                                | Err(InterpError::OperandMaterializationFailed(_))
+                                | Err(InterpError::SelectValMaterializationFailed(_))
+                        );
+                        if !stays_runnable && task.profile_runnable {
+                            task.profile_runnable = false;
+                            let module = task
+                                .interp
+                                .current_dispatch_activated_module()
+                                .unwrap_or(task.module.as_ref());
+                            let mfa = selected_profile_mfa_at_ip(module, task.interp.ip);
+                            if let Some(event) =
+                                dreamvm_bif_erlang::system_profile::selected_runnable_process_event(
+                                    &slot.env.vm_registries,
+                                    erl_pid.clone(),
+                                    false,
+                                    mfa,
+                                )
+                            {
+                                slot.pending_profile_events.push(event);
+                            }
                         }
                     }
-                } else {
-                    tracing::error!(target: "dreamvm_sched::system_monitor", "system-monitor session snapshot capacity refused");
-                }
-            }
+                    // The scheduler `inactive` edge is NOT emitted here (per process slot):
+                    // it fires only when the run queue drains and this scheduler thread parks
+                    // (the Drained arm above, OTP `sched_waiting`). A process scheduled out
+                    // that leaves other runnable work does not idle the scheduler, so no
+                    // `inactive` is due -- the scheduler stays active for the next slot.
 
-            // `system_monitor([busy_port])` hook. A `port_command/2` sender
-            // that suspended on a busy port this slot (recorded by `PortTable::write`)
-            // gets a `{monitor, SusPid, busy_port, Port}` delivered to the monitor
-            // process, exactly at OTP's suspend point
-            // (`erts_suspend` -> `monitor_busy_port`, `erl_process.c:9396`). The
-            // drain is unconditional (a single `mem::take`), but the message is only
-            // built when `system_monitor` actually has the `busy_port` flag set --
-            // otherwise the events are discarded, matching OTP's
-            // `erts_system_monitor_busy_port_cnt` guard.
+                    // system_monitor({long_schedule, N}) hook.
+                    //
+                    // Emit `{monitor, Pid, long_schedule, [{timeout,T},{in,{M,F,A}},{out,undefined}]}`
+                    // when the wall-clock slot time exceeds the configured threshold.
+                    //
+                    // OTP: `check_monitor_long_schedule` in `beam_common.c:347` checks
+                    // `erts_system_monitor_long_schedule` after each process context-out.
+                    // The `in_fp` / `out_fp` MFA pointers are used for `{in,...}/{out,...}`;
+                    // DREAM approximates with the module/function at the current IP.
+                    emit_slot_long_schedule!(
+                        long_schedule_timing_on.then_some(slot_elapsed).flatten(),
+                        post_long_schedule_mfa
+                    );
 
-            // `port` monitor DOWNs from ports that terminated during this slot
-            // via `port_close/1` or child EOF -- the two death modes that leave
-            // the slot's process still running. Flushing them here rather than
-            // waiting for the next run-loop entry keeps a process that closes
-            // its own monitored port and then blocks on `receive` from parking
-            // without its DOWN. Owner exit is queued after this point and is
-            // picked up by the entry flush.
-            slot.flush_port_monitor_downs(&mut active_kernel);
+                    // system_monitor({long_message_queue, {Off, On}}) hook (observability O3).
+                    //
+                    // Edge-triggered mailbox-length watermark check on the process that just
+                    // ran. A process whose mailbox grew past `On` fires `{monitor, Pid,
+                    // long_message_queue, true}`; one that drained to `Off` fires `false`.
+                    // The armed HIGH/LOW edge state lives on the process flags so each edge
+                    // fires exactly once per crossing (see `check_long_msgq`).
+                    //
+                    // Why post-slot (vs OTP's per-enqueue/per-dequeue check): DREAM keeps
+                    // the watermark check out of the interp's core send/receive opcodes.
+                    // Every mailbox-length change for a given process happens while that
+                    // process is the running one (its own receives) or wakes it (an external
+                    // send flips Waiting -> Runnable + enqueues a wakeup, so it runs at its
+                    // next slot). Checking at the slot boundary of the affected process
+                    // therefore catches every crossing -- the same edge OTP catches, just
+                    // observed at the next reduction slot rather than the exact signal.
+                    //
+                    // OTP: `erts_chk_sys_mon_long_msgq_on` / `_off`
+                    // (`erl_proc_sig_queue.h:1979-1993`).
 
-            // Enforce the optional mailbox cap at the same boundary as the
-            // `long_message_queue` monitor check above. Zero disables the cap.
-            // A breach terminates the owner through the normal exit cascade;
-            // no message is selectively dropped.
-            let limit = active_kernel.effective_pending_work_limit(
-                dreamvm_process::PendingWorkKind::PendingMessages,
-            );
-            let cap = limit
-                .map(dreamvm_process::PendingWorkLimit::get)
-                .unwrap_or(0);
-            let mailbox_over_cap = cap > 0
-                && active_kernel.with_process(&erl_pid, |proc| {
-                    (proc.pending_message_len() as u64) >= cap
-                        && !matches!(proc.status, ProcessStatus::Exiting(_))
-                }).unwrap_or(false);
-            if mailbox_over_cap {
-                let mq_len = active_kernel
-                    .with_process(&erl_pid, |p| p.pending_message_len())
-                    .unwrap_or(0);
-                tracing::warn!(
-                    pid = %erl_pid,
-                    mailbox_len = mq_len,
-                    cap = cap,
-                    "mailbox hard cap (max_message_queue_len) breached; terminating \
-                     process with {{message_queue_overflow, N}}"
-                );
-
-                let reason = slot.build_pending_work_overflow_reason(
-                    &mut active_kernel,
-                    task,
-                    &mut heap_scope,
-                    erly_symbols::Atom::from_utf8(b"message_queue_overflow")
-                        .expect("static atom is valid UTF-8"),
-                    i64::from(limit.expect("positive cap has a checked limit")),
-                );
-                if let Some(reason) = reason {
-
+                    if dreamvm_bif_erlang::trace::system_monitor_msgq_edges_on(
+                        &slot.env.vm_registries,
+                    ) || active_kernel
+                        .with_process(&erl_pid, |process| {
+                            !process.flags.system_monitor_msgq_low.is_empty()
+                        })
+                        .unwrap_or(false)
                     {
-                        let result = OwnedTerm::portable_small(0)
-                            .expect("zero belongs to the portable small domain");
-                        let completion = PendingActiveBeamCompletion::new(
-                            erl_pid.clone(),
-                            result,
-                            PostBeamSlotEffect::None,
+                        let sessions = dreamvm_bif_erlang::trace::system_monitor_sessions_on(
+                            &slot.env.vm_registries,
                         );
-                        active_kernel
+                        if let Ok(sessions) = sessions {
+                            let mut events = Vec::new();
+                            let prepared = active_kernel.with_process_mut(&erl_pid, |process| {
+                                check_long_msgq_edges(process, &sessions, &mut events)
+                            });
+                            if matches!(prepared, Some(Ok(()))) {
+                                for (monitor, high) in events {
+                                    monitor
+                                        .local_parts(active_kernel.identity_domain())
+                                        .expect("system monitor target must belong to this VM");
+                                    let event = SelectedSystemMonitorEvent::LongMessageQueue {
+                                        process: erl_pid.clone(),
+                                        high,
+                                    };
+                                    let _ = queue_selected_system_monitor_event(
+                                        &selected_system_monitor_sender,
+                                        &monitor,
+                                        event,
+                                    );
+                                }
+                            }
+                        } else {
+                            tracing::error!(target: "dreamvm_sched::system_monitor", "system-monitor session snapshot capacity refused");
+                        }
+                    }
+
+                    // `system_monitor([busy_port])` hook. A `port_command/2` sender
+                    // that suspended on a busy port this slot (recorded by `PortTable::write`)
+                    // gets a `{monitor, SusPid, busy_port, Port}` delivered to the monitor
+                    // process, exactly at OTP's suspend point
+                    // (`erts_suspend` -> `monitor_busy_port`, `erl_process.c:9396`). The
+                    // drain is unconditional (a single `mem::take`), but the message is only
+                    // built when `system_monitor` actually has the `busy_port` flag set --
+                    // otherwise the events are discarded, matching OTP's
+                    // `erts_system_monitor_busy_port_cnt` guard.
+
+                    // `port` monitor DOWNs from ports that terminated during this slot
+                    // via `port_close/1` or child EOF -- the two death modes that leave
+                    // the slot's process still running. Flushing them here rather than
+                    // waiting for the next run-loop entry keeps a process that closes
+                    // its own monitored port and then blocks on `receive` from parking
+                    // without its DOWN. Owner exit is queued after this point and is
+                    // picked up by the entry flush.
+                    slot.flush_port_monitor_downs(&mut active_kernel);
+
+                    // Enforce the optional mailbox cap at the same boundary as the
+                    // `long_message_queue` monitor check above. Zero disables the cap.
+                    // A breach terminates the owner through the normal exit cascade;
+                    // no message is selectively dropped.
+                    let limit = active_kernel.effective_pending_work_limit(
+                        dreamvm_process::PendingWorkKind::PendingMessages,
+                    );
+                    let cap = limit
+                        .map(dreamvm_process::PendingWorkLimit::get)
+                        .unwrap_or(0);
+                    let mailbox_over_cap = cap > 0
+                        && active_kernel
+                            .with_process(&erl_pid, |proc| {
+                                (proc.pending_message_len() as u64) >= cap
+                                    && !matches!(proc.status, ProcessStatus::Exiting(_))
+                            })
+                            .unwrap_or(false);
+                    if mailbox_over_cap {
+                        let mq_len = active_kernel
+                            .with_process(&erl_pid, |p| p.pending_message_len())
+                            .unwrap_or(0);
+                        tracing::warn!(
+                            pid = %erl_pid,
+                            mailbox_len = mq_len,
+                            cap = cap,
+                            "mailbox hard cap (max_message_queue_len) breached; terminating \
+                             process with {{message_queue_overflow, N}}"
+                        );
+
+                        let reason = slot.build_pending_work_overflow_reason(
+                            &mut active_kernel,
+                            task,
+                            &mut heap_scope,
+                            erly_symbols::Atom::from_utf8(b"message_queue_overflow")
+                                .expect("static atom is valid UTF-8"),
+                            i64::from(limit.expect("positive cap has a checked limit")),
+                        );
+                        if let Some(reason) = reason {
+                            {
+                                let result = OwnedTerm::portable_small(0)
+                                    .expect("zero belongs to the portable small domain");
+                                let completion = PendingActiveBeamCompletion::new(
+                                    erl_pid.clone(),
+                                    result,
+                                    PostBeamSlotEffect::None,
+                                );
+                                active_kernel
                             .exit(
                                 task,
                                 &mut heap_scope,
@@ -7933,68 +8161,67 @@ impl Scheduler {
                             .expect(
                                 "active BEAM terminal prevalidation must match its exact lease",
                             );
-                        finish_slot!(RunResult::Waiting(erl_pid));
+                                finish_slot!(RunResult::Waiting(erl_pid));
+                            }
+                        }
                     }
 
-                }
-            }
-
-            // Halt intercept: the slot may have set a halt request through
-            // either shutdown entry point, and they want opposite things.
-            //
-            // `init:stop/{0,1}` and `init:reboot/0` ARM a drain rather than
-            // surfacing the halt immediately. OTP's `init:stop/0` is
-            // asynchronous; the halt sits behind init's orderly shutdown walk,
-            // so every already-runnable process gets its slots first -- in
-            // particular the shell's synchronous io round-trip after `q().`
-            // (the `ok` echo + next prompt). The armed halt surfaces in the
-            // Drained branch above once the run queue empties, or via the
-            // slot-budget backstop below. First stop wins (OTP's init consumes
-            // one `{stop, stop}`; later ones land in a dead mailbox).
-            //
-            // `erlang:halt/0,1,2` must NOT drain. OTP's `erts_halt` flags every
-            // run queue ERTS_RUNQ_FLG_HALTING and from that point "no processes
-            // will be scheduled, only ports" (erl_process.c, the erts_halt
-            // header comment). A drain here let a busy process run on for the
-            // whole backstop after its own VM was told to stop.
-            //
-            // The two are told apart by this slot's dispatch outcome, with no
-            // extra state: `InterpError::HaltCalled` is reached only by
-            // `erlang:halt` (via `ProcessBifCtx::halt_caller` ->
-            // `DispatchStep::HaltCaller`). `init:stop`'s caller returns `ok` and
-            // runs on, exactly as OTP's `init.erl` does, so it never lands here.
-            // The drain is still armed for the immediate case: the arm that
-            // handles `HaltCalled` below takes it after the halting process has
-            // released its ports, ETS tables, and other owned resources.
-            //
-            // The runtime owner applies kernel hooks and begins the application
-            // drain after this loop reports the halt request.
-            if let Some(code) = slot.io.pending_halt.take() {
-                let kind = if matches!(result, Err(InterpError::HaltCalled)) {
-                    crate::environment::HaltKind::Immediate
-                } else {
-                    crate::environment::HaltKind::Drain
-                };
-                // Publish to the VM-wide halt cell so sibling workers wind down
-                // via the slot-entry poll -- draining or stopping to match this
-                // kind. First-writer-wins (OTP's first-`init:stop` wins); a
-                // later request finds the cell already set and the earlier code
-                // and kind stand. At N=1 this is the same scheduler that acts on
-                // the request locally, so the cell is published and (next slot)
-                // re-read by self -- a no-op given it has already acted.
-                slot.request_global_halt(code, kind);
-                if slot.io.halt_drain.is_none() {
-                    slot.io.halt_drain = Some(crate::io::HaltDrain {
-                        code,
-                        slots_left: HALT_DRAIN_SLOT_BUDGET,
-                    });
-                }
-            }
-            // Backstop: a busy-looping process must not postpone the halt
-            // forever (OTP guarantees the halt via force-kill in
-            // `init.erl::shutdown_pids`). Decrement per completed slot; on
-            // exhaustion surface the halt unconditionally.
-            if let Some(drain) = slot.io.halt_drain.as_mut() {
+                    // Halt intercept: the slot may have set a halt request through
+                    // either shutdown entry point, and they want opposite things.
+                    //
+                    // `init:stop/{0,1}` and `init:reboot/0` ARM a drain rather than
+                    // surfacing the halt immediately. OTP's `init:stop/0` is
+                    // asynchronous; the halt sits behind init's orderly shutdown walk,
+                    // so every already-runnable process gets its slots first -- in
+                    // particular the shell's synchronous io round-trip after `q().`
+                    // (the `ok` echo + next prompt). The armed halt surfaces in the
+                    // Drained branch above once the run queue empties, or via the
+                    // slot-budget backstop below. First stop wins (OTP's init consumes
+                    // one `{stop, stop}`; later ones land in a dead mailbox).
+                    //
+                    // `erlang:halt/0,1,2` must NOT drain. OTP's `erts_halt` flags every
+                    // run queue ERTS_RUNQ_FLG_HALTING and from that point "no processes
+                    // will be scheduled, only ports" (erl_process.c, the erts_halt
+                    // header comment). A drain here let a busy process run on for the
+                    // whole backstop after its own VM was told to stop.
+                    //
+                    // The two are told apart by this slot's dispatch outcome, with no
+                    // extra state: `InterpError::HaltCalled` is reached only by
+                    // `erlang:halt` (via `ProcessBifCtx::halt_caller` ->
+                    // `DispatchStep::HaltCaller`). `init:stop`'s caller returns `ok` and
+                    // runs on, exactly as OTP's `init.erl` does, so it never lands here.
+                    // The drain is still armed for the immediate case: the arm that
+                    // handles `HaltCalled` below takes it after the halting process has
+                    // released its ports, ETS tables, and other owned resources.
+                    //
+                    // The runtime owner applies kernel hooks and begins the application
+                    // drain after this loop reports the halt request.
+                    if let Some(code) = slot.io.pending_halt.take() {
+                        let kind = if matches!(result, Err(InterpError::HaltCalled)) {
+                            crate::environment::HaltKind::Immediate
+                        } else {
+                            crate::environment::HaltKind::Drain
+                        };
+                        // Publish to the VM-wide halt cell so sibling workers wind down
+                        // via the slot-entry poll -- draining or stopping to match this
+                        // kind. First-writer-wins (OTP's first-`init:stop` wins); a
+                        // later request finds the cell already set and the earlier code
+                        // and kind stand. At N=1 this is the same scheduler that acts on
+                        // the request locally, so the cell is published and (next slot)
+                        // re-read by self -- a no-op given it has already acted.
+                        slot.request_global_halt(code, kind);
+                        if slot.io.halt_drain.is_none() {
+                            slot.io.halt_drain = Some(crate::io::HaltDrain {
+                                code,
+                                slots_left: HALT_DRAIN_SLOT_BUDGET,
+                            });
+                        }
+                    }
+                    // Backstop: a busy-looping process must not postpone the halt
+                    // forever (OTP guarantees the halt via force-kill in
+                    // `init.erl::shutdown_pids`). Decrement per completed slot; on
+                    // exhaustion surface the halt unconditionally.
+                    if let Some(drain) = slot.io.halt_drain.as_mut() {
                 drain.slots_left = drain.slots_left.saturating_sub(1);
                 if drain.slots_left == 0 {
                     let code = drain.code;
@@ -8008,408 +8235,450 @@ impl Scheduler {
             // message count feeds wake classification; typed-signal wakes use the
             // same Store-owned membership authority.
             ;
-            // Hand the drained (empty, capacity-preserved) buffer back to the
-            // per-scheduler scratch so the next slot's `ProcessBifCtx` reuses it.
-            slot.restore_default_message_wakes(wakeups);
-            slot.restore_default_signal_wakes(signal_wakeups);
+                    // Hand the drained (empty, capacity-preserved) buffer back to the
+                    // per-scheduler scratch so the next slot's `ProcessBifCtx` reuses it.
+                    slot.restore_default_message_wakes(wakeups);
+                    slot.restore_default_signal_wakes(signal_wakeups);
+                }
+                // GC trigger: slot-boundary collection between wakeup drain and spawn drain.
+                //
+                // Collect the interpreter's live register contents as GC roots, push them
+                // into the process heap's young generation, then run `gc_minor`. The
+                // `ProcessHeap::gc_minor` implementation handles escalation to a full major
+                // sweep when the minor-GC counter saturates or the old generation is full,
+                // matching OTP's `garbage_collect` decision at `erl_gc.c:800`:
+                //
+                //   if (GEN_GCS(p) < MAX_GEN_GCS(p) && !(FLAGS(p) & F_NEED_FULLSWEEP))
+                //       ... minor_collection ...
+                //   else
+                //       ... major_collection ...
+                //
+                // Collection receives a `ForceCloseResourceDropHook` so resources in
+                // reclaimed terms release their native ownership at this boundary.
+                // A BEAM heap-check instruction can also end the slot before the
+                // following allocation. Its requested words travel in the arena's
+                // thread-local context and are consumed exactly once by this owner.
+                let heap_capacity_request = match saved_gc_state.as_ref() {
+                    Some(PendingPostDispatchGcState::BeforeCollection {
+                        heap_capacity_request,
+                        ..
+                    }) => *heap_capacity_request,
+                    None => dreamvm_gc::take_young_capacity_request(),
+                };
+                // Ordinary in-slot allocation can cross the combined heap/stack
+                // boundary without carrying a future instruction reservation. In
+                // particular, the physical young heap may still be below its limit
+                // while the current Y stack and OTP guard consume the remaining
+                // words. Preserve that pressure edge after consuming any explicit
+                // request so the boundary collector cannot mistake it for a plain
+                // reduction-budget yield and immediately re-run the same process.
+                let allocation_pressure = match saved_gc_state.as_ref() {
+                    Some(PendingPostDispatchGcState::BeforeCollection {
+                        allocation_pressure,
+                        ..
+                    }) => *allocation_pressure,
+                    None => dreamvm_gc::young_alloc_pressure(),
+                };
+                //
+                // Set by max_heap_size_do_kill inside the GC block below. Declared here
+                // (outside the block) so the max_heap_size kill intercept after the block
+                // can read it and drive the exit cascade with reason `killed`.
+                let mut max_heap_killed = false;
 
-            }
-            // GC trigger: slot-boundary collection between wakeup drain and spawn drain.
-            //
-            // Collect the interpreter's live register contents as GC roots, push them
-            // into the process heap's young generation, then run `gc_minor`. The
-            // `ProcessHeap::gc_minor` implementation handles escalation to a full major
-            // sweep when the minor-GC counter saturates or the old generation is full,
-            // matching OTP's `garbage_collect` decision at `erl_gc.c:800`:
-            //
-            //   if (GEN_GCS(p) < MAX_GEN_GCS(p) && !(FLAGS(p) & F_NEED_FULLSWEEP))
-            //       ... minor_collection ...
-            //   else
-            //       ... major_collection ...
-            //
-            // Collection receives a `ForceCloseResourceDropHook` so resources in
-            // reclaimed terms release their native ownership at this boundary.
-            // A BEAM heap-check instruction can also end the slot before the
-            // following allocation. Its requested words travel in the arena's
-            // thread-local context and are consumed exactly once by this owner.
-            let heap_capacity_request = match saved_gc_state.as_ref() {
-                Some(PendingPostDispatchGcState::BeforeCollection { heap_capacity_request, .. }) => *heap_capacity_request,
-                None => dreamvm_gc::take_young_capacity_request(),
-            };
-            // Ordinary in-slot allocation can cross the combined heap/stack
-            // boundary without carrying a future instruction reservation. In
-            // particular, the physical young heap may still be below its limit
-            // while the current Y stack and OTP guard consume the remaining
-            // words. Preserve that pressure edge after consuming any explicit
-            // request so the boundary collector cannot mistake it for a plain
-            // reduction-budget yield and immediately re-run the same process.
-            let allocation_pressure = match saved_gc_state.as_ref() {
-                Some(PendingPostDispatchGcState::BeforeCollection { allocation_pressure, .. }) => *allocation_pressure,
-                None => dreamvm_gc::young_alloc_pressure(),
-            };
-            //
-            // Set by max_heap_size_do_kill inside the GC block below. Declared here
-            // (outside the block) so the max_heap_size kill intercept after the block
-            // can read it and drive the exit cascade with reason `killed`.
-            let mut max_heap_killed = false;
+                // Detach a terminating slot's escaping value off-heap before the slot-boundary
+                // collection runs. A normal return (`Ok(value)`) or an uncaught
+                // exception (`Err(Exception)`) has already word-copied its term out of
+                // `x_regs[0]` into `result` (with arena terms, cons `Clone` is a word copy
+                // that SHARES the arena cells). The GC below relocates / bulk-reclaims
+                // those young cells -- `x_regs[0]` is a root and gets rewritten, but the
+                // separate `result` word-copy is NOT a root, so its shared pointers
+                // would dangle into freed from-space (the exact UAF the differential
+                // surfaced: the exit arm's off-heap copy then reads a forwarded /
+                // reclaimed cell and aborts). Copying `result`'s term into the
+                // heap-independent off-heap form here -- ahead of the GC, while the
+                // cells are still live -- makes it survivable; the GC may then run as
+                // usual (preserving `max_heap_size` enforcement + GC accounting in
+                // lockstep). The exit arms below re-detach idempotently (off-heap copy
+                // of an already-off-heap term is a no-op-shaped deep copy).
 
-            // Detach a terminating slot's escaping value off-heap before the slot-boundary
-            // collection runs. A normal return (`Ok(value)`) or an uncaught
-            // exception (`Err(Exception)`) has already word-copied its term out of
-            // `x_regs[0]` into `result` (with arena terms, cons `Clone` is a word copy
-            // that SHARES the arena cells). The GC below relocates / bulk-reclaims
-            // those young cells -- `x_regs[0]` is a root and gets rewritten, but the
-            // separate `result` word-copy is NOT a root, so its shared pointers
-            // would dangle into freed from-space (the exact UAF the differential
-            // surfaced: the exit arm's off-heap copy then reads a forwarded /
-            // reclaimed cell and aborts). Copying `result`'s term into the
-            // heap-independent off-heap form here -- ahead of the GC, while the
-            // cells are still live -- makes it survivable; the GC may then run as
-            // usual (preserving `max_heap_size` enforcement + GC accounting in
-            // lockstep). The exit arms below re-detach idempotently (off-heap copy
-            // of an already-off-heap term is a no-op-shaped deep copy).
+                {
+                    // Collect live register values as roots. x_regs and y_stack are the
+                    // interpreter's register file and frame stack. C BEAM passes only the
+                    // `live`-tagged subset (the `live` operand from the next bytecode op;
+                    // `objv = reg, nobj = live` at `beam_common.c:1325`, `:1386`, `:1654`).
+                    // DREAM's GC-bearing opcodes (gc_bif{1,2,3}, allocate,
+                    // allocate_heap, test_heap)
+                    // record `live` into `ProcessImpl::gc_live_hint` via
+                    // `record_gc_live`; the GC drain here consumes that hint via
+                    // `take_gc_live_hint` and slices `x_regs[..x_end]` via
+                    // `crate::gc_x_root_extent`. When the hint is None (fresh process,
+                    // slot of non-GC-bearing ops, post-exception unwind), the helper
+                    // falls back to the conservative full 1024-slot scan.
+                    // Did this slot end on a reduction-exhaustion yield? Only then is
+                    // `task.interp.ip` the resume op whose live-X bound is sound (the
+                    // OTP context-switch invariant -- see `resume_live_x_extent`). A
+                    // terminal return / park / trap leaves the register file in a state
+                    // the resume-op bound does not describe, so those take the
+                    // conservative full scan. Flip-OFF ignores this entirely.
 
-            {
-                // Collect live register values as roots. x_regs and y_stack are the
-                // interpreter's register file and frame stack. C BEAM passes only the
-                // `live`-tagged subset (the `live` operand from the next bytecode op;
-                // `objv = reg, nobj = live` at `beam_common.c:1325`, `:1386`, `:1654`).
-                // DREAM's GC-bearing opcodes (gc_bif{1,2,3}, allocate,
-                // allocate_heap, test_heap)
-                // record `live` into `ProcessImpl::gc_live_hint` via
-                // `record_gc_live`; the GC drain here consumes that hint via
-                // `take_gc_live_hint` and slices `x_regs[..x_end]` via
-                // `crate::gc_x_root_extent`. When the hint is None (fresh process,
-                // slot of non-GC-bearing ops, post-exception unwind), the helper
-                // falls back to the conservative full 1024-slot scan.
-                // Did this slot end on a reduction-exhaustion yield? Only then is
-                // `task.interp.ip` the resume op whose live-X bound is sound (the
-                // OTP context-switch invariant -- see `resume_live_x_extent`). A
-                // terminal return / park / trap leaves the register file in a state
-                // the resume-op bound does not describe, so those take the
-                // conservative full scan. Flip-OFF ignores this entirely.
+                    let (x_root_extent, y_gc_extent): (usize, usize) =
+                        if let Some(PendingPostDispatchGcState::BeforeCollection {
+                            x_extent,
+                            y_extent,
+                            ..
+                        }) = saved_gc_state.as_ref()
+                        {
+                            (*x_extent, *y_extent)
+                        } else {
+                            let live_hint = task.interp.take_gc_live_hint();
+                            // The copying collectors root the full allocated X register
+                            // file. An earlier narrowed-root experiment was unsound.
+                            //
+                            // That experiment narrowed the X rootset to
+                            // `resume_live_x_extent(resume_op)` on a reduction-exhaustion
+                            // yield, on the premise that OTP's `p->arity`-at-context-switch
+                            // invariant holds at DREAM's yield point: the resume op's
+                            // arity/`live` operand bounds every live X register, and the
+                            // BEAM calling convention makes the rest dead. The dialyzer
+                            // `--build_plt --apps erts` boot fan-out DISPROVED that premise
+                            // for DREAM: the `DREAMVM_GC_LEAK_POISON` tripwire and
+                            // missed-root finder named live cons values in
+                            // `x_regs[12..16]` (owner == the collecting process itself) that
+                            // a `resume_live_x_extent` bound below 12 dropped from the
+                            // rootset. Their young cells were never promoted, were
+                            // bulk-reclaimed with the from-space, and the next slot's GC
+                            // re-encountered the now-dangling X register and dereferenced a
+                            // freed slab, causing a heap use-after-free.
+                            //
+                            // The exact live X extent at an arbitrary slot-boundary GC point
+                            // is NOT reliably recoverable from the resume op in DREAM -- the
+                            // same conclusion reached for the Y stack (a deep
+                            // proc_lib/gen_server/supervisor call chain, the inets/dialyzer
+                            // boot shape, leaves live values the watermark / op-operand does
+                            // not describe). Root the whole
+                            // allocated X bank. Over-tracing a dead slot is a minor memory
+                            // over-approximation; dropping a live root is a silent UAF. The
+                            // narrowed model is a perf lever (~19% on sieve N=5000), not a
+                            // correctness primitive; it returns only behind a sound,
+                            // independently verified live-X source. `live_hint` is still
+                            // drained for state hygiene but
+                            // not used as the bound with either copying collector.
+                            //
+                            // The snapshot collector keeps the recorded-hint model below.
 
-                let (x_root_extent, y_gc_extent): (usize, usize) = if let Some(
-                    PendingPostDispatchGcState::BeforeCollection { x_extent, y_extent, .. }
-                ) = saved_gc_state.as_ref() { (*x_extent, *y_extent) } else {
-                        let live_hint = task.interp.take_gc_live_hint();
-                        // The copying collectors root the full allocated X register
-                        // file. An earlier narrowed-root experiment was unsound.
-                        //
-                        // That experiment narrowed the X rootset to
-                        // `resume_live_x_extent(resume_op)` on a reduction-exhaustion
-                        // yield, on the premise that OTP's `p->arity`-at-context-switch
-                        // invariant holds at DREAM's yield point: the resume op's
-                        // arity/`live` operand bounds every live X register, and the
-                        // BEAM calling convention makes the rest dead. The dialyzer
-                        // `--build_plt --apps erts` boot fan-out DISPROVED that premise
-                        // for DREAM: the `DREAMVM_GC_LEAK_POISON` tripwire and
-                        // missed-root finder named live cons values in
-                        // `x_regs[12..16]` (owner == the collecting process itself) that
-                        // a `resume_live_x_extent` bound below 12 dropped from the
-                        // rootset. Their young cells were never promoted, were
-                        // bulk-reclaimed with the from-space, and the next slot's GC
-                        // re-encountered the now-dangling X register and dereferenced a
-                        // freed slab, causing a heap use-after-free.
-                        //
-                        // The exact live X extent at an arbitrary slot-boundary GC point
-                        // is NOT reliably recoverable from the resume op in DREAM -- the
-                        // same conclusion reached for the Y stack (a deep
-                        // proc_lib/gen_server/supervisor call chain, the inets/dialyzer
-                        // boot shape, leaves live values the watermark / op-operand does
-                        // not describe). Root the whole
-                        // allocated X bank. Over-tracing a dead slot is a minor memory
-                        // over-approximation; dropping a live root is a silent UAF. The
-                        // narrowed model is a perf lever (~19% on sieve N=5000), not a
-                        // correctness primitive; it returns only behind a sound,
-                        // independently verified live-X source. `live_hint` is still
-                        // drained for state hygiene but
-                        // not used as the bound with either copying collector.
-                        //
-                        // The snapshot collector keeps the recorded-hint model below.
+                            let effective_hint: Option<u16> = {
+                                let _ = live_hint;
 
-                        let effective_hint: Option<u16> = {
-                            let _ = live_hint;
+                                // None => `gc_x_root_extent` falls back to the full bank.
+                                None::<u16>
+                            };
 
-                            // None => `gc_x_root_extent` falls back to the full bank.
-                            None::<u16>
+                            let (x_capacity, y_capacity) =
+                                task.interp.suspended_execution_root_extents();
+                            let x_root_extent = crate::gc_x_root_extent(effective_hint, x_capacity);
+
+                            // Compute the live extent of y_stack: up to max(y_top,
+                            // deepest-catch depth). Slots in y_stack[..extent] are live
+                            // (either currently addressed by y_top or latent, preserved
+                            // across an inner-catch shrink so a future raise_exception can
+                            // lift y_top back over them). Slots above extent can never be
+                            // reached by any active catch frame, so they are safe to
+                            // truncate once GC is done.
+                            let catch_depth = task
+                                .interp
+                                .catch_stack
+                                .iter()
+                                .map(|f| f.y_stack_depth as usize)
+                                .max()
+                                .unwrap_or(0);
+                            #[allow(unused_variables)]
+                            let extent = task.interp.y_top.max(catch_depth);
+                            // The copying collectors root the entire allocated y_stack,
+                            // not just `[..max(y_top, catch_depth)]`. The `y_top`
+                            // watermark tracks the CURRENT frame, but a deep call chain
+                            // (proc_lib / gen_server / supervisor -- the inets boot)
+                            // leaves live values in LATENT slots ABOVE `y_top`: a `Return`
+                            // restores the caller's saved `caller_y_top` (which can exceed
+                            // the callee's `y_top` -- the partial-deallocation /
+                            // trim-before-call_last pattern, see `ReturnFrame`), and a
+                            // catch unwind can lift `y_top` back over latent slots. The
+                            // exact live extent at an arbitrary slot-boundary GC point is
+                            // not recoverable from `y_top` + catch alone. Under the
+                            // structural-`=:=` snapshot model an un-rooted-but-live Y slot
+                            // was harmless (RAII owned the cell); under the copying trace
+                            // it is a use-after-free -- the cell is bulk-reclaimed and the
+                            // post-return / post-unwind read dereferences a freed slot.
+                            // OTP roots the whole stack region `[p->stop, STACK_START)`;
+                            // DREAM does the same here.
+                            // Source-lowered `call_last` and `call_ext_last` are a
+                            // narrower case: their exact lowering provenance lets
+                            // the interpreter nil the retired physical range before
+                            // the split pair can yield. Full-stack scanning then sees
+                            // immediate nils rather than retaining dead cold owners.
+                            // Conservatively keeping a latent-but-dead cell alive (a minor
+                            // memory over-approximation, like the X-register full-file
+                            // scan) is correct against a silent UAF. This pairs with not
+                            // truncating y_stack under the copying collectors below. The
+                            // snapshot collector keeps the original extent.
+
+                            let extent = y_capacity;
+                            let y_gc_extent = extent.min(y_capacity);
+
+                            (x_root_extent, y_gc_extent)
                         };
 
-                        let (x_capacity, y_capacity) =
-                            task.interp.suspended_execution_root_extents();
-                        let x_root_extent = crate::gc_x_root_extent(effective_hint, x_capacity);
+                    let selected_heap_observation = heap_scope.observation();
+                    let (retained_snapshot, mut gc_trace, retained_start_info) =
+                        match saved_gc_state.take() {
+                            Some(PendingPostDispatchGcState::BeforeCollection {
+                                snapshot,
+                                trace,
+                                start_info,
+                                ..
+                            }) => (Some(snapshot), trace, Some(start_info)),
+                            None => (None, None, None),
+                        };
+                    let gc_snapshot: RunningGcSnapshot = if let Some(snapshot) = retained_snapshot {
+                        snapshot
+                    } else {
+                        active_kernel
+                            .with_process(&erl_pid, |p| RunningGcSnapshot {
+                                heap_before_gc: selected_heap_observation.young_len,
 
-                        // Compute the live extent of y_stack: up to max(y_top,
-                        // deepest-catch depth). Slots in y_stack[..extent] are live
-                        // (either currently addressed by y_top or latent, preserved
-                        // across an inner-catch shrink so a future raise_exception can
-                        // lift y_top back over them). Slots above extent can never be
-                        // reached by any active catch frame, so they are safe to
-                        // truncate once GC is done.
-                        let catch_depth = task
-                            .interp
-                            .catch_stack
-                            .iter()
-                            .map(|f| f.y_stack_depth as usize)
-                            .max()
-                            .unwrap_or(0);
-                        #[allow (unused_variables)]
-                        let extent = task.interp.y_top.max(catch_depth);
-                        // The copying collectors root the entire allocated y_stack,
-                        // not just `[..max(y_top, catch_depth)]`. The `y_top`
-                        // watermark tracks the CURRENT frame, but a deep call chain
-                        // (proc_lib / gen_server / supervisor -- the inets boot)
-                        // leaves live values in LATENT slots ABOVE `y_top`: a `Return`
-                        // restores the caller's saved `caller_y_top` (which can exceed
-                        // the callee's `y_top` -- the partial-deallocation /
-                        // trim-before-call_last pattern, see `ReturnFrame`), and a
-                        // catch unwind can lift `y_top` back over latent slots. The
-                        // exact live extent at an arbitrary slot-boundary GC point is
-                        // not recoverable from `y_top` + catch alone. Under the
-                        // structural-`=:=` snapshot model an un-rooted-but-live Y slot
-                        // was harmless (RAII owned the cell); under the copying trace
-                        // it is a use-after-free -- the cell is bulk-reclaimed and the
-                        // post-return / post-unwind read dereferences a freed slot.
-                        // OTP roots the whole stack region `[p->stop, STACK_START)`;
-                        // DREAM does the same here.
-                        // Source-lowered `call_last` and `call_ext_last` are a
-                        // narrower case: their exact lowering provenance lets
-                        // the interpreter nil the retired physical range before
-                        // the split pair can yield. Full-stack scanning then sees
-                        // immediate nils rather than retaining dead cold owners.
-                        // Conservatively keeping a latent-but-dead cell alive (a minor
-                        // memory over-approximation, like the X-register full-file
-                        // scan) is correct against a silent UAF. This pairs with not
-                        // truncating y_stack under the copying collectors below. The
-                        // snapshot collector keeps the original extent.
+                                young_limit: selected_heap_observation.young_limit,
 
-                        let extent = y_capacity;
-                        let y_gc_extent = extent.min(y_capacity);
+                                binary_vheap_full: selected_heap_observation.bin_vheap
+                                    > selected_heap_observation.bin_vheap_size,
 
-                    (x_root_extent, y_gc_extent)
-                };
+                                old_before_gc: selected_heap_observation.old_len,
+                                has_collected: selected_heap_observation.has_collected,
 
-                let selected_heap_observation = heap_scope.observation();
-                let (retained_snapshot, mut gc_trace, retained_start_info) = match saved_gc_state.take() {
-                    Some(PendingPostDispatchGcState::BeforeCollection { snapshot, trace, start_info, .. }) => (Some(snapshot), trace, Some(start_info)),
-                    None => (None, None, None),
-                };
-                let gc_snapshot: RunningGcSnapshot = if let Some(snapshot) = retained_snapshot { snapshot } else { active_kernel
-                    .with_process(&erl_pid, |p| RunningGcSnapshot {
+                                minor_escalates: selected_heap_observation.minor_gcs
+                                    >= selected_heap_observation.max_minor_gcs
+                                    || (selected_heap_observation.old_limit != 0
+                                        && selected_heap_observation.old_len
+                                            >= selected_heap_observation.old_limit)
+                                    || selected_heap_observation.bin_old_vheap
+                                        >= selected_heap_observation.bin_old_vheap_size,
+                                gc_request: p.flags.gc_request,
+                                // Masked by `sensitive` so the `gc_minor/major` trace
+                                // events are suppressed for a sensitive process, matching
+                                // OTP's collapsed `all_trace_flags`.
+                                trace_flags: p.flags.effective_trace_flags(),
 
-                        heap_before_gc: selected_heap_observation.young_len,
+                                max_heap_size: p.flags.max_heap_size,
 
-                        young_limit: selected_heap_observation.young_limit,
+                                max_heap_size_kill: p.flags.max_heap_size_kill,
 
-                        binary_vheap_full: selected_heap_observation.bin_vheap
-                            > selected_heap_observation.bin_vheap_size,
+                                max_heap_size_error_logger: p.flags.max_heap_size_error_logger,
 
-                        old_before_gc: selected_heap_observation.old_len,
-                        has_collected: selected_heap_observation.has_collected,
+                                max_heap_size_include_shared_binaries: p
+                                    .flags
+                                    .max_heap_size_include_shared_binaries,
 
-                        minor_escalates: selected_heap_observation.minor_gcs
-                            >= selected_heap_observation.max_minor_gcs
-                            || (selected_heap_observation.old_limit != 0
-                                && selected_heap_observation.old_len
-                                    >= selected_heap_observation.old_limit)
-                            || selected_heap_observation.bin_old_vheap
-                                >= selected_heap_observation.bin_old_vheap_size,
-                        gc_request: p.flags.gc_request,
-                        // Masked by `sensitive` so the `gc_minor/major` trace
-                        // events are suppressed for a sensitive process, matching
-                        // OTP's collapsed `all_trace_flags`.
-                        trace_flags: p.flags.effective_trace_flags(),
+                                min_heap_size: p.flags.min_heap_size,
 
-                        max_heap_size: p.flags.max_heap_size,
+                                mailbox_root_words: p.selected_mailbox_root_words(),
 
-                        max_heap_size_kill: p.flags.max_heap_size_kill,
+                                message_queue_data_off_heap: p.flags.message_queue_data_off_heap,
+                            })
+                            .unwrap_or_default()
+                    };
 
-                        max_heap_size_error_logger: p.flags.max_heap_size_error_logger,
+                    // Chain B trace + system_monitor hooks both need state from inside
+                    // the `proc` borrow but consumed OUTSIDE it (since `emit_gc_event`
+                    // needs the outer slot driver, conflicting with `&mut Process`).
+                    // Read trace state before, and use a Cell + plain mutables to
+                    // surface GC results after the block.
+                    // OTP: `trace_gc(p, am_gc_*_start, ...)` fires BEFORE the GC
+                    // sweep (erl_trace.c:1439).  DREAM emits the start event here,
+                    // before the proc borrow block that runs the collection, so
+                    // tracer processes observe the correct causal ordering: start
+                    // arrives before the GC pause, end arrives after.
+                    //
+                    // `will_gc` exactly mirrors the later boundary decision so the
+                    // start/end pair stays balanced. The sole heap observation
+                    // reads physical occupancy without copying inventory roots.
 
-                        max_heap_size_include_shared_binaries: p
-                            .flags
-                            .max_heap_size_include_shared_binaries,
+                    let predicted_heap_full = gc_snapshot.heap_before_gc > gc_snapshot.young_limit;
 
-                        min_heap_size: p.flags.min_heap_size,
+                    // OTP fullsweep_after selects the kind of a requested GC;
+                    // it does not request collection on an allocation-free slot.
+                    let will_gc = should_collect_at_boundary(
+                        predicted_heap_full,
+                        allocation_pressure,
+                        gc_snapshot.gc_request.is_some(),
+                        heap_capacity_request.is_some(),
+                        gc_snapshot.binary_vheap_full,
+                    );
+                    // A fresh OTP process has no old generation or mature young
+                    // data, including copied spawn arguments before its first GC.
+                    // A heap reservation that does not fit takes the full-
+                    // sweep resize path, leaving `minor_gcs` at zero and avoiding
+                    // an empty old generation. Settled from the snapshot rather
+                    // than re-read inside the `proc` borrow so the trace tag and
+                    // the collection cannot be decided from two different states
+                    // (the start event itself can allocate into a self-tracing
+                    // process's heap).
+                    let reservation_without_mature_data = heap_capacity_request.is_some()
+                        && (gc_snapshot.heap_before_gc == 0 || !gc_snapshot.has_collected)
+                        && gc_snapshot.old_before_gc == 0;
+                    // OTP tests which kind of collection to run BEFORE it emits the
+                    // start event -- `GEN_GCS(p) < MAX_GEN_GCS(p) && !(FLAGS(p) &
+                    // F_NEED_FULLSWEEP)` selects the branch, and `am_gc_minor_start`
+                    // / `am_gc_major_start` are emitted inside it (`erl_gc.c:800`,
+                    // `:827`). DREAM mirrors that: every input to the branch is
+                    // heap state the sweep has not touched yet, so the kind is
+                    // known here. `minor_escalates` is `ProcessHeap`'s own
+                    // escalation predicate, the same call `gc_minor_roots` makes as
+                    // its first act, which is what keeps the tag and the sweep from
+                    // disagreeing.
+                    let explicit_major = matches!(
+                        gc_snapshot.gc_request,
+                        Some(dreamvm_process::GcRequest::Major)
+                    );
+                    let _major_sweep = explicit_major
+                        || reservation_without_mature_data
+                        || gc_snapshot.minor_escalates;
 
-                        mailbox_root_words: p.selected_mailbox_root_words(),
-
-                        message_queue_data_off_heap: p.flags.message_queue_data_off_heap,
-                    })
-                    .unwrap_or_default() };
-
-                // Chain B trace + system_monitor hooks both need state from inside
-                // the `proc` borrow but consumed OUTSIDE it (since `emit_gc_event`
-                // needs the outer slot driver, conflicting with `&mut Process`).
-                // Read trace state before, and use a Cell + plain mutables to
-                // surface GC results after the block.
-                // OTP: `trace_gc(p, am_gc_*_start, ...)` fires BEFORE the GC
-                // sweep (erl_trace.c:1439).  DREAM emits the start event here,
-                // before the proc borrow block that runs the collection, so
-                // tracer processes observe the correct causal ordering: start
-                // arrives before the GC pause, end arrives after.
-                //
-                // `will_gc` exactly mirrors the later boundary decision so the
-                // start/end pair stays balanced. The sole heap observation
-                // reads physical occupancy without copying inventory roots.
-
-                let predicted_heap_full =
-                    gc_snapshot.heap_before_gc > gc_snapshot.young_limit;
-
-                // OTP fullsweep_after selects the kind of a requested GC;
-                // it does not request collection on an allocation-free slot.
-                let will_gc = should_collect_at_boundary(
-                    predicted_heap_full,
-                    allocation_pressure,
-                    gc_snapshot.gc_request.is_some(),
-                    heap_capacity_request.is_some(),
-                    gc_snapshot.binary_vheap_full,
-                );
-                // A fresh OTP process has no old generation or mature young
-                // data, including copied spawn arguments before its first GC.
-                // A heap reservation that does not fit takes the full-
-                // sweep resize path, leaving `minor_gcs` at zero and avoiding
-                // an empty old generation. Settled from the snapshot rather
-                // than re-read inside the `proc` borrow so the trace tag and
-                // the collection cannot be decided from two different states
-                // (the start event itself can allocate into a self-tracing
-                // process's heap).
-                let reservation_without_mature_data = heap_capacity_request.is_some()
-                    && (gc_snapshot.heap_before_gc == 0 || !gc_snapshot.has_collected)
-                    && gc_snapshot.old_before_gc == 0;
-                // OTP tests which kind of collection to run BEFORE it emits the
-                // start event -- `GEN_GCS(p) < MAX_GEN_GCS(p) && !(FLAGS(p) &
-                // F_NEED_FULLSWEEP)` selects the branch, and `am_gc_minor_start`
-                // / `am_gc_major_start` are emitted inside it (`erl_gc.c:800`,
-                // `:827`). DREAM mirrors that: every input to the branch is
-                // heap state the sweep has not touched yet, so the kind is
-                // known here. `minor_escalates` is `ProcessHeap`'s own
-                // escalation predicate, the same call `gc_minor_roots` makes as
-                // its first act, which is what keeps the tag and the sweep from
-                // disagreeing.
-                let explicit_major = matches!(
-                    gc_snapshot.gc_request,
-                    Some(dreamvm_process::GcRequest::Major)
-                );
-                let _major_sweep =
-                    explicit_major || reservation_without_mature_data || gc_snapshot.minor_escalates;
-
-                if will_gc && gc_snapshot.trace_flags & dreamvm_trace::flags::TRACE_GC != 0 {
-                    let start_info = retained_start_info.unwrap_or_else(||
-                        selected_gc_trace_info(selected_heap_observation, task.interp.stack_words,
-                            heap_capacity_request.unwrap_or(0)));
-                    macro_rules! retain_gc_before_collection {
-                        () => {{
-                            retain_post_dispatch_gc(gc_retry_seat.as_mut().expect("an admitted GC seat"),
-                                active_kernel.schedule_directory_generation(), result,
-                                owned_return_value, post_effect, on_load_returned,
-                                selected_native_fiber_wait, gc_snapshot, x_root_extent,
-                                y_gc_extent, allocation_pressure, heap_capacity_request,
-                                gc_trace, start_info);
-                            task.pending_post_dispatch_gc = gc_retry_seat.take();
-                            task.pending_schedule_in = Some(active_kernel.schedule_directory_generation());
-                            schedule_trace_armed = false;
-                            active_kernel.process_mut().status = ProcessStatus::Runnable;
-                            post_effect = PostBeamSlotEffect::None;
-                            finish_slot!(RunResult::Yielded(erl_pid));
-                        }};
-                    }
-                    if gc_trace.is_none() {
-                        match crate::process_kernel::PendingSelectedGcTrace::capture(
-                            &slot.env.vm_registries, erl_pid.clone(), _major_sweep,
-                            start_info,
-                        ) {
-                            Ok(event) => gc_trace = Some(event),
-                            Err(()) => retain_gc_before_collection!(),
+                    if will_gc && gc_snapshot.trace_flags & dreamvm_trace::flags::TRACE_GC != 0 {
+                        let start_info = retained_start_info.unwrap_or_else(|| {
+                            selected_gc_trace_info(
+                                selected_heap_observation,
+                                task.interp.stack_words,
+                                heap_capacity_request.unwrap_or(0),
+                            )
+                        });
+                        macro_rules! retain_gc_before_collection {
+                            () => {{
+                                retain_post_dispatch_gc(
+                                    gc_retry_seat.as_mut().expect("an admitted GC seat"),
+                                    active_kernel.schedule_directory_generation(),
+                                    result,
+                                    owned_return_value,
+                                    post_effect,
+                                    on_load_returned,
+                                    selected_native_fiber_wait,
+                                    gc_snapshot,
+                                    x_root_extent,
+                                    y_gc_extent,
+                                    allocation_pressure,
+                                    heap_capacity_request,
+                                    gc_trace,
+                                    start_info,
+                                );
+                                task.pending_post_dispatch_gc = gc_retry_seat.take();
+                                task.pending_schedule_in =
+                                    Some(active_kernel.schedule_directory_generation());
+                                schedule_trace_armed = false;
+                                active_kernel.process_mut().status = ProcessStatus::Runnable;
+                                post_effect = PostBeamSlotEffect::None;
+                                finish_slot!(RunResult::Yielded(erl_pid));
+                            }};
                         }
-                    }
-                    match active_kernel.publish_running_gc_trace(&mut slot.io.port_table,
-                        gc_trace.as_ref().expect("a captured collection owns its start edge")) {
-                        Err(()) => retain_gc_before_collection!(),
-                        Ok((work, incident)) => {
-                            slot.env.vm_registries.runtime_metrics.add_reductions(work as u64);
-                            if let Err(incident) = incident {
-                                crate::host_attachment::retire_panic_contained(incident);
+                        if gc_trace.is_none() {
+                            match crate::process_kernel::PendingSelectedGcTrace::capture(
+                                &slot.env.vm_registries,
+                                erl_pid.clone(),
+                                _major_sweep,
+                                start_info,
+                            ) {
+                                Ok(event) => gc_trace = Some(event),
+                                Err(()) => retain_gc_before_collection!(),
+                            }
+                        }
+                        match active_kernel.publish_running_gc_trace(
+                            &mut slot.io.port_table,
+                            gc_trace
+                                .as_ref()
+                                .expect("a captured collection owns its start edge"),
+                        ) {
+                            Err(()) => retain_gc_before_collection!(),
+                            Ok((work, incident)) => {
+                                slot.env
+                                    .vm_registries
+                                    .runtime_metrics
+                                    .add_reductions(work as u64);
+                                if let Err(incident) = incident {
+                                    crate::host_attachment::retire_panic_contained(incident);
+                                }
                             }
                         }
                     }
-                }
 
-                let gc_timing_on = will_gc
-                    && dreamvm_bif_erlang::trace::system_monitor_gc_on(
-                        &slot.env.vm_registries,
+                    let gc_timing_on = will_gc
+                        && dreamvm_bif_erlang::trace::system_monitor_gc_on(&slot.env.vm_registries);
+                    let gc_start = gc_timing_on.then(std::time::Instant::now);
+                    if will_gc {
+                        msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Gc);
+                    }
+
+                    // Updated inside the `proc` borrow via a Cell so the `emit_gc_event`
+                    // path can read it after the borrow releases.
+                    let did_gc_cell = std::cell::Cell::new(false);
+                    // Charge the reduction cost of this slot's collection,
+                    // carried out of the GC closure (which borrows `proc.heap`) so
+                    // it can be charged to `proc.reductions` once that borrow
+                    // releases.
+                    let gc_reds_cell = std::cell::Cell::new(0usize);
+                    // Record peak heap occupancy (young + old physical words) just
+                    // before the slot's collection. `max_heap_size` is checked against
+                    // this peak, not the post-GC occupancy: a real copying collector
+                    // reclaims dead intermediates (e.g. an unused `_Big = build_list(N)`)
+                    // at the slot-boundary GC, so the post-GC size can be ~0 even when a
+                    // transient term blew past the limit. C BEAM kills when the heap
+                    // *needs* to exceed the limit (`reached_max_heap_size` is consulted
+                    // at the collection that the over-limit allocation forces), i.e. at
+                    // the pre-collection high-water -- so the peak is the faithful figure.
+                    let gc_peak_cell = std::cell::Cell::new(0usize);
+                    let _ = &gc_peak_cell; // (read only under `unsafe-arena`)
+
+                    let gc_excluded_cell = std::cell::Cell::new(
+                        dreamvm_term::RegionSetCollectionExcludedReachability::default(),
                     );
-                let gc_start = gc_timing_on.then(std::time::Instant::now);
-                if will_gc {
-                    msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Gc);
-                }
+                    // system_monitor hook state, populated inside the proc borrow and
+                    // consumed after. `gc_elapsed` is nanosecond-precision so the
+                    // long_gc threshold comparison works for sub-ms GCs.
+                    let mut gc_did_run = false;
+                    let mut gc_elapsed = std::time::Duration::ZERO;
+                    let gc_heap_young: usize;
+                    let gc_heap_old: usize;
 
-                // Updated inside the `proc` borrow via a Cell so the `emit_gc_event`
-                // path can read it after the borrow releases.
-                let did_gc_cell = std::cell::Cell::new(false);
-                // Charge the reduction cost of this slot's collection,
-                // carried out of the GC closure (which borrows `proc.heap`) so
-                // it can be charged to `proc.reductions` once that borrow
-                // releases.
-                let gc_reds_cell = std::cell::Cell::new(0usize);
-                // Record peak heap occupancy (young + old physical words) just
-                // before the slot's collection. `max_heap_size` is checked against
-                // this peak, not the post-GC occupancy: a real copying collector
-                // reclaims dead intermediates (e.g. an unused `_Big = build_list(N)`)
-                // at the slot-boundary GC, so the post-GC size can be ~0 even when a
-                // transient term blew past the limit. C BEAM kills when the heap
-                // *needs* to exceed the limit (`reached_max_heap_size` is consulted
-                // at the collection that the over-limit allocation forces), i.e. at
-                // the pre-collection high-water -- so the peak is the faithful figure.
-                let gc_peak_cell = std::cell::Cell::new(0usize);
-                let _ = &gc_peak_cell; // (read only under `unsafe-arena`)
+                    // The exact Store lease projects the interpreter Task and Process
+                    // together while the slot driver holds only disjoint non-kernel I/O.
+                    // This is what lets the
+                    // GC reach the complete root set -- interpreter registers/stack/
+                    // dictionary/exception state (in `task.interp`) AND the on-heap
+                    // mailbox (in `proc.mailbox`) -- as `&mut Term` slots in one place,
+                    // with no value snapshot.
+                    // The arena's physical occupancy decision precedes this split.
+                    // A non-collecting slot therefore performs no Rust-host scan,
+                    // fiber lookup, or other native-owner absence proof. The safe
+                    // collector counts and admits roots only when the physical
+                    // boundary predicate requests collection.
+                    // Drain an explicit self-GC request before entering the exact
+                    // Task+Process root projection. A second request can be armed only
+                    // after this slot releases its lease.
+                    let explicit_gc = active_kernel.process_mut().take_gc_request();
 
-                let gc_excluded_cell = std::cell::Cell::new(
-                    dreamvm_term::RegionSetCollectionExcludedReachability::default(),
-                );
-                // system_monitor hook state, populated inside the proc borrow and
-                // consumed after. `gc_elapsed` is nanosecond-precision so the
-                // long_gc threshold comparison works for sub-ms GCs.
-                let mut gc_did_run = false;
-                let mut gc_elapsed = std::time::Duration::ZERO;
-                let gc_heap_young: usize;
-                let gc_heap_old: usize;
+                    if will_gc {
+                        let current_stack_words = task.interp.stack_words;
+                        // Trace publication can add roots to a self-tracing owner.
+                        // Count the exact stopped inventory only after that effect.
+                        let root_plan = plan_running_gc_roots(
+                            active_kernel.process(),
+                            task,
+                            x_root_extent,
+                            y_gc_extent,
+                        );
 
-                // The exact Store lease projects the interpreter Task and Process
-                // together while the slot driver holds only disjoint non-kernel I/O.
-                // This is what lets the
-                // GC reach the complete root set -- interpreter registers/stack/
-                // dictionary/exception state (in `task.interp`) AND the on-heap
-                // mailbox (in `proc.mailbox`) -- as `&mut Term` slots in one place,
-                // with no value snapshot.
-                // The arena's physical occupancy decision precedes this split.
-                // A non-collecting slot therefore performs no Rust-host scan,
-                // fiber lookup, or other native-owner absence proof. The safe
-                // collector counts and admits roots only when the physical
-                // boundary predicate requests collection.
-                // Drain an explicit self-GC request before entering the exact
-                // Task+Process root projection. A second request can be armed only
-                // after this slot releases its lease.
-                let explicit_gc = active_kernel.process_mut().take_gc_request();
+                        let lexical_authority = task
+                            .interp
+                            .current_dispatch_literal_semantic_authority()
+                            .expect("a running selected dispatch retains lexical authority");
 
-                if will_gc {
-                    let current_stack_words = task.interp.stack_words;
-                    // Trace publication can add roots to a self-tracing owner.
-                    // Count the exact stopped inventory only after that effect.
-                    let root_plan = plan_running_gc_roots(
-                        active_kernel.process(),
-                        task,
-                        x_root_extent,
-                        y_gc_extent,
-                    );
-
-                    let lexical_authority = task
-                        .interp
-                        .current_dispatch_literal_semantic_authority()
-                        .expect("a running selected dispatch retains lexical authority");
-
-                    let allocation_retry = std::cell::Cell::new(None);
-                    let should_gc = lexical_authority
+                        let allocation_retry = std::cell::Cell::new(None);
+                        let should_gc = lexical_authority
                         .consume(|capability| active_kernel.with_running_root_inventory(
                             task,
                             x_root_extent,
@@ -8507,18 +8776,17 @@ impl Scheduler {
                         ))
                         .expect("an active BEAM resident cannot have a native execution owner")
                         .expect("the admitted running inventory must collect");
-                    if let Some(mode) = allocation_retry.get() {
-                        active_kernel.process_mut().request_gc(mode);
-                    }
+                        if let Some(mode) = allocation_retry.get() {
+                            active_kernel.process_mut().request_gc(mode);
+                        }
                         if let Some(start) = gc_start {
                             gc_elapsed = start.elapsed();
                         }
                         gc_did_run = should_gc;
                         msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Other);
-                }
+                    }
 
-                {
-
+                    {
                         let proc = active_kernel.process_mut();
 
                         // Charge the collection's reduction cost to the
@@ -8602,9 +8870,7 @@ impl Scheduler {
                             // exclusive attribution only after a collection has
                             // established the current root graph. On-heap mode
                             // retains the existing physical accounting.
-                            if !gc_snapshot.message_queue_data_off_heap
-                                || did_gc_cell.get()
-                            {
+                            if !gc_snapshot.message_queue_data_off_heap || did_gc_cell.get() {
                                 let post_gc_observation = heap_scope.observation();
                                 let excluded = gc_excluded_cell.get();
                                 let excluded_before = excluded
@@ -8616,37 +8882,34 @@ impl Scheduler {
                                 let physical_post_gc = post_gc_observation
                                     .young_len
                                     .saturating_add(post_gc_observation.old_len);
-                                let (post_gc, peak, reservation_words, mailbox_words) = if gc_snapshot
-                                    .message_queue_data_off_heap
-                                {
-                                    (
-                                        physical_post_gc.saturating_sub(excluded_after),
-                                        gc_peak_cell.get().saturating_sub(excluded_before),
-                                        post_gc_observation
-                                            .max_heap_young_limit
-                                            .saturating_add(
-                                                post_gc_observation
-                                                    .old_len
-                                                    .saturating_sub(
+                                let (post_gc, peak, reservation_words, mailbox_words) =
+                                    if gc_snapshot.message_queue_data_off_heap {
+                                        (
+                                            physical_post_gc.saturating_sub(excluded_after),
+                                            gc_peak_cell.get().saturating_sub(excluded_before),
+                                            post_gc_observation
+                                                .max_heap_young_limit
+                                                .saturating_add(
+                                                    post_gc_observation.old_len.saturating_sub(
                                                         excluded.old_direct_words_after,
                                                     ),
-                                            ),
-                                        0,
-                                    )
-                                } else {
-                                    (
-                                        physical_post_gc,
-                                        gc_peak_cell.get(),
-                                        heap_capacity_request
-                                            .map(|_| {
-                                                post_gc_observation
-                                                    .young_limit
-                                                    .saturating_add(post_gc_observation.old_len)
-                                            })
-                                            .unwrap_or(0),
-                                        gc_snapshot.mailbox_root_words,
-                                    )
-                                };
+                                                ),
+                                            0,
+                                        )
+                                    } else {
+                                        (
+                                            physical_post_gc,
+                                            gc_peak_cell.get(),
+                                            heap_capacity_request
+                                                .map(|_| {
+                                                    post_gc_observation
+                                                        .young_limit
+                                                        .saturating_add(post_gc_observation.old_len)
+                                                })
+                                                .unwrap_or(0),
+                                            gc_snapshot.mailbox_root_words,
+                                        )
+                                    };
                                 let logical_used_words = post_gc
                                     .max(peak)
                                     .saturating_add(task.interp.stack_words)
@@ -8655,26 +8918,23 @@ impl Scheduler {
                                     .max(peak)
                                     .max(reservation_words)
                                     .max(logical_used_words);
-                                let shared_binary_words = if gc_snapshot
-                                    .max_heap_size_include_shared_binaries
-                                {
-                                    let physical = post_gc_observation
-                                        .bin_vheap
-                                        .saturating_add(post_gc_observation.bin_old_vheap);
-                                    if gc_snapshot.message_queue_data_off_heap {
-                                        physical.saturating_sub(
-                                            excluded
-                                                .young_binary_words_after
-                                                .saturating_add(
+                                let shared_binary_words =
+                                    if gc_snapshot.max_heap_size_include_shared_binaries {
+                                        let physical = post_gc_observation
+                                            .bin_vheap
+                                            .saturating_add(post_gc_observation.bin_old_vheap);
+                                        if gc_snapshot.message_queue_data_off_heap {
+                                            physical.saturating_sub(
+                                                excluded.young_binary_words_after.saturating_add(
                                                     excluded.old_binary_words_after,
                                                 ),
-                                        )
+                                            )
+                                        } else {
+                                            physical
+                                        }
                                     } else {
-                                        physical
-                                    }
-                                } else {
-                                    0
-                                };
+                                        0
+                                    };
                                 let total = heap_words
                                     .saturating_add(mailbox_words)
                                     .saturating_add(shared_binary_words);
@@ -8706,250 +8966,181 @@ impl Scheduler {
                             gc_heap_young = observation.young_len;
                             gc_heap_old = observation.old_len;
                         }
+                    }
 
-                }
-
-                if did_gc_cell.get()
-                    && active_kernel
-                        .complete_running_selected_system_gc(task, &mut heap_scope)
-                        .is_err()
+                    if did_gc_cell.get()
+                        && active_kernel
+                            .complete_running_selected_system_gc(task, &mut heap_scope)
+                            .is_err()
                     {
                         selected_system_task_retry.replace(Some(erl_pid.clone()));
                     }
 
-                // A successful system-GC notification is causally after the
-                // collection and its accounting update. `deliver_send` handles
-                // both resident and sibling-owned requesters.
+                    // A successful system-GC notification is causally after the
+                    // collection and its accounting update. `deliver_send` handles
+                    // both resident and sibling-owned requesters.
 
-                // system_monitor GC hooks (sm-1: large_heap, sm-2: long_gc).
-                //
-                // Executed outside the Process borrow so the resident backend is available
-                // for message delivery.  The heap sizes were captured above.
-                //
-                // Read the parsed snapshot once after the GC so both threshold
-                // checks share the same consistent read.  This is always a fast
-                // path (no lock contention under single-scheduler) and the
-                // `large_heap == 0 && long_gc_ms == 0` fast-exit avoids the
-                // Term allocation entirely when no monitor is configured.
-                //
-                // OTP: `erl_gc.c:873-888` -- checked unconditionally after every
-                // GC sweep: `erts_system_monitor_long_gc` + `erts_system_monitor_large_heap`.
-                if gc_did_run
-                    && dreamvm_bif_erlang::trace::system_monitor_gc_on(&slot.env.vm_registries)
-                {
-
-                    match dreamvm_bif_erlang::trace::system_monitor_sessions_on(
-                        &slot.env.vm_registries,
-                    ) {
-                        Ok(sessions) => {
-                            for (_, snap) in sessions {
-                                let Some(mon_pid) = snap.pid else {
-                                    continue;
-                                };
-                                mon_pid
-                                    .local_parts(active_kernel.identity_domain())
-                                    .expect("system monitor target must belong to this VM");
-                                if snap.large_heap > 0
-                                    && gc_heap_young.saturating_add(gc_heap_old) >= snap.large_heap
-                                {
-                                    let event = SelectedSystemMonitorEvent::LargeHeap {
-                                        process: erl_pid.clone(),
-                                        young_words: gc_heap_young,
-                                        old_words: gc_heap_old,
+                    // system_monitor GC hooks (sm-1: large_heap, sm-2: long_gc).
+                    //
+                    // Executed outside the Process borrow so the resident backend is available
+                    // for message delivery.  The heap sizes were captured above.
+                    //
+                    // Read the parsed snapshot once after the GC so both threshold
+                    // checks share the same consistent read.  This is always a fast
+                    // path (no lock contention under single-scheduler) and the
+                    // `large_heap == 0 && long_gc_ms == 0` fast-exit avoids the
+                    // Term allocation entirely when no monitor is configured.
+                    //
+                    // OTP: `erl_gc.c:873-888` -- checked unconditionally after every
+                    // GC sweep: `erts_system_monitor_long_gc` + `erts_system_monitor_large_heap`.
+                    if gc_did_run
+                        && dreamvm_bif_erlang::trace::system_monitor_gc_on(&slot.env.vm_registries)
+                    {
+                        match dreamvm_bif_erlang::trace::system_monitor_sessions_on(
+                            &slot.env.vm_registries,
+                        ) {
+                            Ok(sessions) => {
+                                for (_, snap) in sessions {
+                                    let Some(mon_pid) = snap.pid else {
+                                        continue;
                                     };
-                                    let _ = queue_selected_system_monitor_event(
-                                        &selected_system_monitor_sender,
-                                        &mon_pid,
-                                        event,
-                                    );
-                                }
-                                if snap.long_gc_ms > 0
-                                    && gc_elapsed
-                                        > std::time::Duration::from_millis(snap.long_gc_ms)
-                                {
-                                    let event = SelectedSystemMonitorEvent::LongGc {
-                                        process: erl_pid.clone(),
-                                        young_words: gc_heap_young,
-                                        old_words: gc_heap_old,
-                                        elapsed_ms: gc_elapsed.as_millis() as u64,
-                                    };
-                                    let _ = queue_selected_system_monitor_event(
-                                        &selected_system_monitor_sender,
-                                        &mon_pid,
-                                        event,
-                                    );
+                                    mon_pid
+                                        .local_parts(active_kernel.identity_domain())
+                                        .expect("system monitor target must belong to this VM");
+                                    if snap.large_heap > 0
+                                        && gc_heap_young.saturating_add(gc_heap_old)
+                                            >= snap.large_heap
+                                    {
+                                        let event = SelectedSystemMonitorEvent::LargeHeap {
+                                            process: erl_pid.clone(),
+                                            young_words: gc_heap_young,
+                                            old_words: gc_heap_old,
+                                        };
+                                        let _ = queue_selected_system_monitor_event(
+                                            &selected_system_monitor_sender,
+                                            &mon_pid,
+                                            event,
+                                        );
+                                    }
+                                    if snap.long_gc_ms > 0
+                                        && gc_elapsed
+                                            > std::time::Duration::from_millis(snap.long_gc_ms)
+                                    {
+                                        let event = SelectedSystemMonitorEvent::LongGc {
+                                            process: erl_pid.clone(),
+                                            young_words: gc_heap_young,
+                                            old_words: gc_heap_old,
+                                            elapsed_ms: gc_elapsed.as_millis() as u64,
+                                        };
+                                        let _ = queue_selected_system_monitor_event(
+                                            &selected_system_monitor_sender,
+                                            &mon_pid,
+                                            event,
+                                        );
+                                    }
                                 }
                             }
+                            Err(_) => tracing::error!(
+                                target: "dreamvm_sched::system_monitor",
+                                "system-monitor GC session snapshot capacity refused"
+                            ),
                         }
-                        Err(_) => tracing::error!(
-                            target: "dreamvm_sched::system_monitor",
-                            "system-monitor GC session snapshot capacity refused"
-                        ),
+
+                        // Call emit if a monitor pid is configured, regardless of
+                        // threshold values: the threshold checks inside determine
+                        // whether each individual message fires.  A threshold of 0
+                        // means "fire on any measurable event", so we always call in
+                        // and let the inner checks decide.
                     }
 
-                    // Call emit if a monitor pid is configured, regardless of
-                    // threshold values: the threshold checks inside determine
-                    // whether each individual message fires.  A threshold of 0
-                    // means "fire on any measurable event", so we always call in
-                    // and let the inner checks decide.
+                    // Chain B: emit the gc end event now that the proc borrow is
+                    // released and we can call `table.send()`.
+                    //
+                    // OTP: `trace_gc(p, gc_trace_end_tag, ...)` fires AFTER the GC
+                    // sweep (erl_trace.c:1439).  The matching start event was already
+                    // emitted BEFORE the proc borrow block above, so tracer processes
+                    // see the correct causal ordering: start before the pause, end
+                    // after. `gc_trace_end_tag` is set on the branch that actually
+                    // ran (`erl_gc.c:822`, `:835`); `major_sweep` is that same branch
+                    // decision, so the pair is always minor/minor or major/major.
 
-                }
+                    if gc_did_run && let Some(mut event) = gc_trace {
+                        let after = heap_scope.observation();
+                        let reclaimed = selected_heap_observation
+                            .young_len
+                            .saturating_add(selected_heap_observation.old_len)
+                            .saturating_sub(after.young_len.saturating_add(after.old_len));
+                        event.finish_collection(selected_gc_trace_info(
+                            after,
+                            task.interp.stack_words,
+                            reclaimed,
+                        ));
+                        slot.pending_profile_events.push_gc(event);
+                        // The existing completed-slot gate keeps the original result
+                        // and prepared close behind the end event, including max-heap kill.
+                        selected_schedule_out_retained.set(true);
+                    }
 
-                // Chain B: emit the gc end event now that the proc borrow is
-                // released and we can call `table.send()`.
-                //
-                // OTP: `trace_gc(p, gc_trace_end_tag, ...)` fires AFTER the GC
-                // sweep (erl_trace.c:1439).  The matching start event was already
-                // emitted BEFORE the proc borrow block above, so tracer processes
-                // see the correct causal ordering: start before the pause, end
-                // after. `gc_trace_end_tag` is set on the branch that actually
-                // ran (`erl_gc.c:822`, `:835`); `major_sweep` is that same branch
-                // decision, so the pair is always minor/minor or major/major.
-
-                if gc_did_run && let Some(mut event) = gc_trace {
-                    let after = heap_scope.observation();
-                    let reclaimed = selected_heap_observation.young_len
-                        .saturating_add(selected_heap_observation.old_len)
-                        .saturating_sub(after.young_len.saturating_add(after.old_len));
-                    event.finish_collection(selected_gc_trace_info(after, task.interp.stack_words, reclaimed));
-                    slot.pending_profile_events.push_gc(event);
-                    // The existing completed-slot gate keeps the original result
-                    // and prepared close behind the end event, including max-heap kill.
-                    selected_schedule_out_retained.set(true);
-                }
-
-                // Truncate y_stack latent slots: anything above y_gc_extent is
-                // now unreachable (no active catch frame can restore y_top above
-                // it) and was not a GC root, so dropping it here is safe.
-                // This converts the "max-seen" memory characteristic to
-                // "current" for processes that grow the Y-stack once then
-                // shrink.  The y_stack.len() >= y_top invariant is preserved
-                // because y_gc_extent >= y_top by construction.
-                //
-                // Do not truncate under the arena collector.
-                // `y_gc_extent == y_stack.len()` (the full stack is rooted, since a
-                // latent slot above `y_top` can hold a live cell a later return /
-                // catch brings back), so the latent slots are
-                // GC roots and must not be dropped. Truncating a rooted slot would
-                // discard a live cell the trace just relocated. The "max-seen ->
-                // current" shrink optimisation is unavailable with arena collection (a minor
-                // memory over-approximation, paired with the full-stack rooting).
-
-                {
-                    task.interp.truncate_suspended_y_roots(y_gc_extent);
-                }
-
-            }
-
-            slot.pending_profile_events.restore_gc_retry_seat(gc_retry_seat.take().expect("an admitted empty GC seat"));
-
-
-            // max_heap_size kill intercept.
-            //
-            // When the post-slot GC detected a heap-limit breach and set
-            // `max_heap_killed = true`, the `proc.status` is already
-            // `ProcessStatus::Exiting`. The `result` below is whatever the
-            // interpreter returned THIS slot (e.g. `Err(Yielded)`, `Ok(value)`,
-            // `Err(WaitingForMessage)`). If we let `match result` proceed normally
-            // the wrong handler fires: a `Yielded` arm would set status back to
-            // `Runnable` and re-enqueue the process, silently undoing the kill.
-            //
-            // Intercept here: drive the exit cascade immediately with reason
-            // `killed` (OTP: `erts_set_self_exiting(c_p, am_killed)` at
-            // erl_gc.c:1177; gc_SUITE.erl:202 confirms the DOWN reason is `killed`).
-            // The common resident-owner exit cascade pushes DOWN signals to
-            // monitors and EXIT signals to linked processes, so observers receive
-            // the correct reason rather than never receiving anything.
-            if max_heap_killed {
-
-                let killed_atom =
-                    OwnedTerm::portable_atom(erly_symbols::Atom::known("killed"));
-
-                {
-                    let result = OwnedTerm::portable_small(0)
-                        .expect("zero belongs to the portable small domain");
-                    let completion = PendingActiveBeamCompletion::new(
-                        erl_pid.clone(),
-                        result,
-                        PostBeamSlotEffect::None,
-                    );
-                    active_kernel
-                        .exit(
-                            task,
-                            &mut heap_scope,
-                            crate::process_kernel::ActiveSelectedExitReason::from_owned(killed_atom),
-                            completion,
-                        )
-                        .expect("active BEAM terminal prevalidation must match its exact lease");
-                    finish_slot!(RunResult::Waiting(erl_pid));
-                }
-
-            }
-
-            if let Some(retirement) = task.interp.take_on_load_trace_retirement() {
-                assert!(selected_on_load_trace_retirement.borrow().is_none());
-                selected_on_load_trace_retirement.replace(Some((erl_pid.clone(), retirement)));
-            }
-
-            if let Some(retirement) = task.interp.take_ets_clear_retirement() {
-                assert!(selected_ets_clear_retirement.borrow().is_none());
-                selected_ets_clear_retirement.replace(Some((erl_pid.clone(), retirement)));
-            }
-            if let Some(retirement) = task.interp.take_ets_candidate_retirement() {
-                assert!(selected_ets_candidate_retirement.borrow().is_none());
-                selected_ets_candidate_retirement.replace(Some((erl_pid.clone(), retirement)));
-            }
-            if let Some(retirement) = task.interp.take_resident_code_mutation_retirement() {
-                assert!(selected_nif_init_retirement.borrow().is_none());
-                selected_nif_init_retirement.replace(Some((erl_pid.clone(), retirement)));
-            }
-            if matches!(task.pending_resident_materialization.as_ref(),
-                Some(crate::task::PendingResidentMaterialization::CallTrace(_)
-                                | crate::task::PendingResidentMaterialization::ExceptionFrom(_))) {
-                selected_call_trace_callback.replace(Some(erl_pid.clone()));
-            }
-            if matches!(task.pending_resident_materialization.as_ref(),
-                Some(crate::task::PendingResidentMaterialization::Send(_))) {
-                selected_send_trace_callback.replace(Some(erl_pid.clone()));
-            }
-            if matches!(task.pending_resident_materialization.as_ref(), Some(crate::task::PendingResidentMaterialization::RootlessTrace(_))) {
-                selected_rootless_trace_callback.replace(Some(erl_pid.clone()));
-            }
-            if matches!(task.pending_resident_materialization.as_ref(), Some(crate::task::PendingResidentMaterialization::NameRegistry(_))) {
-                selected_name_trace_callback.replace(Some(erl_pid.clone()));
-            }
-            let slot_result = match result {
-                Ok(_return_value) => {
-                    on_load_returned = true;
-                    // Process returned normally. Capture X[0] before removing the
-                    // task so callers (e.g. `Vm::run_scheduled`) can read the result.
-                    // The return value escapes the dying process, but its
-                    // cons cells are arena-resident in the heap `exit_process` drops
-                    // below, so detach it into the off-heap form first.
-
-                    let return_value = owned_return_value
-                        .take()
-                        .expect("a selected terminal detaches X0 before publication");
-                    // KA-3 get_until trampoline: if this is a transient file-device
-                    // applier, its return value IS the apply result (`{stop, R, Buf}`
-                    // or a continuation). Deliver it to the device before the heap
-                    // dies. A no-op for every other process.
-                    post_effect = PostBeamSlotEffect::ApplyResult {
-                        pid: erl_pid.clone(),
-                        result: return_value.clone(),
-                    };
+                    // Truncate y_stack latent slots: anything above y_gc_extent is
+                    // now unreachable (no active catch frame can restore y_top above
+                    // it) and was not a GC root, so dropping it here is safe.
+                    // This converts the "max-seen" memory characteristic to
+                    // "current" for processes that grow the Y-stack once then
+                    // shrink.  The y_stack.len() >= y_top invariant is preserved
+                    // because y_gc_extent >= y_top by construction.
+                    //
+                    // Do not truncate under the arena collector.
+                    // `y_gc_extent == y_stack.len()` (the full stack is rooted, since a
+                    // latent slot above `y_top` can hold a live cell a later return /
+                    // catch brings back), so the latent slots are
+                    // GC roots and must not be dropped. Truncating a rooted slot would
+                    // discard a live cell the trace just relocated. The "max-seen ->
+                    // current" shrink optimisation is unavailable with arena collection (a minor
+                    // memory over-approximation, paired with the full-stack rooting).
 
                     {
+                        task.interp.truncate_suspended_y_roots(y_gc_extent);
+                    }
+                }
+
+                slot.pending_profile_events.restore_gc_retry_seat(
+                    gc_retry_seat.take().expect("an admitted empty GC seat"),
+                );
+
+                // max_heap_size kill intercept.
+                //
+                // When the post-slot GC detected a heap-limit breach and set
+                // `max_heap_killed = true`, the `proc.status` is already
+                // `ProcessStatus::Exiting`. The `result` below is whatever the
+                // interpreter returned THIS slot (e.g. `Err(Yielded)`, `Ok(value)`,
+                // `Err(WaitingForMessage)`). If we let `match result` proceed normally
+                // the wrong handler fires: a `Yielded` arm would set status back to
+                // `Runnable` and re-enqueue the process, silently undoing the kill.
+                //
+                // Intercept here: drive the exit cascade immediately with reason
+                // `killed` (OTP: `erts_set_self_exiting(c_p, am_killed)` at
+                // erl_gc.c:1177; gc_SUITE.erl:202 confirms the DOWN reason is `killed`).
+                // The common resident-owner exit cascade pushes DOWN signals to
+                // monitors and EXIT signals to linked processes, so observers receive
+                // the correct reason rather than never receiving anything.
+                if max_heap_killed {
+                    let killed_atom = OwnedTerm::portable_atom(erly_symbols::Atom::known("killed"));
+
+                    {
+                        let result = OwnedTerm::portable_small(0)
+                            .expect("zero belongs to the portable small domain");
                         let completion = PendingActiveBeamCompletion::new(
                             erl_pid.clone(),
-                            return_value,
-                            std::mem::replace(&mut post_effect, PostBeamSlotEffect::None),
+                            result,
+                            PostBeamSlotEffect::None,
                         );
                         active_kernel
                             .exit(
                                 task,
                                 &mut heap_scope,
-                                crate::process_kernel::ActiveSelectedExitReason::Normal,
+                                crate::process_kernel::ActiveSelectedExitReason::from_owned(
+                                    killed_atom,
+                                ),
                                 completion,
                             )
                             .expect(
@@ -8957,424 +9148,510 @@ impl Scheduler {
                             );
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
-                    // Post-mortem #4: close ports owned by this process.
-                    // OTP: `erts_do_exit_process` -> `erts_port_release` for each
-                    // owned port. We close before `exit_process` so the port resources
-                    // are freed before monitors/links see the death signal.
-
-                    // A master exiting `normal` only takes the node down for a
-                    // `permanent` app; check before exit_process consumes the pid.
-
-                }
-                Err(InterpError::WaitingForMessage { resume_ip }) => {
-                    // Process blocked on receive. Park it in the Store without
-                    // re-enqueuing it. The process will be woken when a
-                    // message arrives (via a future send that generates a wakeup).
-                    active_kernel.process_mut().status = ProcessStatus::Waiting;
-                    // Store the resume IP so the process resumes at the correct point.
-                    task.interp.ip = resume_ip;
-                    // Delivery-arrived-while-running race (OTP
-                    // `erts_proc_notify_new_sig`): a message or signal can land
-                    // after this process's last receive scan but before the slot
-                    // commits its park. Re-check after parking so the process
-                    // cannot sleep over inbox work that is already present.
-                    if slot.unpark_if_pending_inbox(&mut active_kernel, &erl_pid, task, resume_ip) {
-                        finish_slot!(RunResult::Yielded(erl_pid));
-                    }
-                    if task.pending_resident_materialization.is_none()
-                        && active_kernel.process().pending_trap.is_none()
-                        && selected_call_trace_callback.borrow().is_none()
-                        && selected_send_trace_callback.borrow().is_none()
-                        && selected_name_trace_callback.borrow().is_none()
-                        && selected_rootless_trace_callback.borrow().is_none()
-                    {
-                        task.pending_resident_materialization.release_empty();
-                    }
-                    RunResult::Waiting(erl_pid)
-                }
-                Err(InterpError::WaitingForTimeout {
-                    resume_ip,
-                    timeout_ip,
-                    timeout_ms,
-                }) => {
-                    // Process blocked on `receive ... after T` with a finite T. Park
-                    // it like `WaitingForMessage`, AND arm a receive-after timer so
-                    // the scheduler wakes it when the deadline passes even if no
-                    // message ever arrives.
-                    //
-                    // Two resume paths:
-                    //   - a message arrives first -> the message-wakeup drain
-                    //     re-enqueues the process at `resume_ip` (the LoopRec) and
-                    //     `RemoveMessage` cancels this timer on a successful match;
-                    //   - the timer fires first -> `expire_timers` records
-                    //     `timeout_ip` as the resume point and flips the process
-                    //     Runnable; `resume_after_timeout` sets `task.interp.ip =
-                    //     timeout_ip` before re-enqueueing.
-                    //
-                    // OTP: `wait.execute` parks at the LoopRec label and the proc
-                    // timer (set by `wait.src`/`wait.int`) overrides `c_p->i` to the
-                    // post-`wait_timeout` instruction on expiry (`emu/msg_instrs.tab`).
-                    active_kernel.process_mut().status = ProcessStatus::Waiting;
-                    task.interp.ip = resume_ip;
-                    let deadline = dreamvm_timer::now_ms().saturating_add(timeout_ms);
-                    active_kernel.arm_receive_timer(&erl_pid, deadline, timeout_ip);
-                    // Wake the daemon's idle select at the timer deadline. The
-                    // daemon parks an idle scheduler on a flat backstop timeout that
-                    // does NOT consult `next_timer_deadline`; without this, a parked
-                    // `receive ... after T` (the only runnable-blocker) is not
-                    // re-driven until the multi-second backstop fires. That stalled
-                    // OTP `global`'s locker, whose `select_node` runs off a ~200ms
-                    // `after` timeout -- the whole resolver exchange crawled at the
-                    // backstop cadence. Firing the existing idle-wake `Notify` at the
-                    // deadline lets the daemon re-run `run_one` (and `expire_timers`)
-                    // on time. Only when a tokio runtime is active (daemon /
-                    // acceptance); bare-unit schedulers have no idle select to wake.
-                    slot.schedule_timer_wake(timeout_ms);
-                    // Same delivery-arrived-while-running race as the
-                    // `WaitingForMessage` arm. The armed receive timer stays live:
-                    // `RemoveMessage` cancels it on a match, or it fires normally
-                    // when the pending inbox entry does not satisfy the receive.
-                    if slot.unpark_if_pending_inbox(&mut active_kernel, &erl_pid, task, resume_ip) {
-                        finish_slot!(RunResult::Yielded(erl_pid));
-                    }
-                    if task.pending_resident_materialization.is_none()
-                        && active_kernel.process().pending_trap.is_none()
-                        && selected_call_trace_callback.borrow().is_none()
-                        && selected_send_trace_callback.borrow().is_none()
-                        && selected_name_trace_callback.borrow().is_none()
-                        && selected_rootless_trace_callback.borrow().is_none()
-                    {
-                        task.pending_resident_materialization.release_empty();
-                    }
-                    RunResult::Waiting(erl_pid)
-                }
-                Err(InterpError::Yielded { resume_ip }) => {
-                    // A.3: the process exhausted its reduction budget, or selected
-                    // `erlang:yield/0` explicitly surrendered through its direct
-                    // ProcessBIF disposition. Unlike a receive, it stays `Runnable`:
-                    // re-enqueue it at the tail of its priority class, after processes
-                    // already runnable at that priority. This is what prevents a tight
-                    // loop in one process from starving another runnable process.
-                    //
-                    // `fcalls` is reset to `SLOT_BUDGET` at the top of the next
-                    // `run_one` slot that dequeues this PID, so the budget is fresh
-                    // on resume.
-                    //
-                    // OTP reduction exhaustion reaches `erts_schedule` when `fcalls`
-                    // goes non-positive. Loader-selected `i_yield` instead publishes
-                    // `true`, saves the next continuation, and returns to
-                    // `do_schedule` (`emu/ops.tab`, `emu/trace_instrs.tab`). Both
-                    // dispositions place the caller at its priority queue tail.
-                    task.interp.ip = resume_ip;
-                    if selected_native_fiber_wait {
-                        RunResult::Waiting(erl_pid)
-                    } else {
-                        active_kernel.process_mut().status = ProcessStatus::Runnable;
-                        RunResult::Yielded(erl_pid)
-                    }
                 }
 
-                Err(error @ InterpError::OperandMaterializationFailed(_)) => {
-                    // The exact unpublished request was retired before this
-                    // result reached the scheduling boundary. Keep the process
-                    // resident and surface the typed VM failure without
-                    // disguising it as reduction fairness.
-                    RunResult::Exception(erl_pid, error)
+                if let Some(retirement) = task.interp.take_on_load_trace_retirement() {
+                    assert!(selected_on_load_trace_retirement.borrow().is_none());
+                    selected_on_load_trace_retirement.replace(Some((erl_pid.clone(), retirement)));
                 }
 
-                Err(error @ InterpError::SelectValMaterializationFailed(_)) => {
-                    RunResult::Exception(erl_pid, error)
+                if let Some(retirement) = task.interp.take_ets_clear_retirement() {
+                    assert!(selected_ets_clear_retirement.borrow().is_none());
+                    selected_ets_clear_retirement.replace(Some((erl_pid.clone(), retirement)));
                 }
+                if let Some(retirement) = task.interp.take_ets_candidate_retirement() {
+                    assert!(selected_ets_candidate_retirement.borrow().is_none());
+                    selected_ets_candidate_retirement.replace(Some((erl_pid.clone(), retirement)));
+                }
+                if let Some(retirement) = task.interp.take_resident_code_mutation_retirement() {
+                    assert!(selected_nif_init_retirement.borrow().is_none());
+                    selected_nif_init_retirement.replace(Some((erl_pid.clone(), retirement)));
+                }
+                if matches!(
+                    task.pending_resident_materialization.as_ref(),
+                    Some(
+                        crate::task::PendingResidentMaterialization::CallTrace(_)
+                            | crate::task::PendingResidentMaterialization::ExceptionFrom(_)
+                    )
+                ) {
+                    selected_call_trace_callback.replace(Some(erl_pid.clone()));
+                }
+                if matches!(
+                    task.pending_resident_materialization.as_ref(),
+                    Some(crate::task::PendingResidentMaterialization::Send(_))
+                ) {
+                    selected_send_trace_callback.replace(Some(erl_pid.clone()));
+                }
+                if matches!(
+                    task.pending_resident_materialization.as_ref(),
+                    Some(crate::task::PendingResidentMaterialization::RootlessTrace(
+                        _
+                    ))
+                ) {
+                    selected_rootless_trace_callback.replace(Some(erl_pid.clone()));
+                }
+                if matches!(
+                    task.pending_resident_materialization.as_ref(),
+                    Some(crate::task::PendingResidentMaterialization::NameRegistry(_))
+                ) {
+                    selected_name_trace_callback.replace(Some(erl_pid.clone()));
+                }
+                let slot_result = match result {
+                    Ok(_return_value) => {
+                        on_load_returned = true;
+                        // Process returned normally. Capture X[0] before removing the
+                        // task so callers (e.g. `Vm::run_scheduled`) can read the result.
+                        // The return value escapes the dying process, but its
+                        // cons cells are arena-resident in the heap `exit_process` drops
+                        // below, so detach it into the off-heap form first.
 
-                Err(InterpError::SelectedInetControlRequested { request }) => {
-                    let dreamvm_interp::SelectedInetControlRequest {
-                        caller,
-                        new_owner,
-                        source,
-                        ack,
-                        final_trap,
-                        resume_ip,
-                    } = request;
+                        let return_value = owned_return_value
+                            .take()
+                            .expect("a selected terminal detaches X0 before publication");
+                        // KA-3 get_until trampoline: if this is a transient file-device
+                        // applier, its return value IS the apply result (`{stop, R, Buf}`
+                        // or a continuation). Deliver it to the device before the heap
+                        // dies. A no-op for every other process.
+                        post_effect = PostBeamSlotEffect::ApplyResult {
+                            pid: erl_pid.clone(),
+                            result: return_value.clone(),
+                        };
 
-                    // The exact Ack waiter becomes the resident's final trap
-                    // before reader quiescence can publish any effect. Every
-                    // later cutoff and mailbox-forwarding retry retains this
-                    // same future; there is no post-retarget trap admission.
-                    slot.finish_pending_fiber_bootstrap(&active_kernel, &erl_pid);
-                    if !active_kernel.install_pending_trap(&erl_pid, final_trap) {
-                        // Trap-seat refusal precedes every provider effect.
-                        // Retiring the untouched source preserves the old
-                        // owner and reader mode; Ack fail-closes after the sole
-                        // Wait has already been rejected.
-                        drop(source);
-                        drop(ack);
-                        active_kernel.install_running_resident_transaction_failure(
-                            task,
-                            &mut heap_scope,
-                        );
-                        active_kernel.process_mut().status = ProcessStatus::Runnable;
-                        RunResult::Yielded(erl_pid)
-                    } else {
-                    task.interp.ip = resume_ip;
-
-                    let sender = slot.io.inet_control_tx.clone();
-                    let notify = Arc::clone(&slot.io.socket_delivery_notify);
-                    match tokio::runtime::Handle::try_current() {
-                        Ok(handle) => {
-                            handle.spawn(async move {
-                                match source.begin_quiesce().await {
-                                    Ok(source) => sender.send(crate::io::SelectedInetControlQuiesced {
-                                        caller,
-                                        new_owner,
-                                        source,
-                                        ack,
-                                    }),
-                                    Err(result) => ack.complete(result),
-                                }
-                                notify.notify_one();
-                            });
+                        {
+                            let completion = PendingActiveBeamCompletion::new(
+                                erl_pid.clone(),
+                                return_value,
+                                std::mem::replace(&mut post_effect, PostBeamSlotEffect::None),
+                            );
+                            active_kernel
+                                .exit(
+                                    task,
+                                    &mut heap_scope,
+                                    crate::process_kernel::ActiveSelectedExitReason::Normal,
+                                    completion,
+                                )
+                                .expect(
+                                    "active BEAM terminal prevalidation must match its exact lease",
+                                );
+                            finish_slot!(RunResult::Waiting(erl_pid));
                         }
-                        Err(_) => {
-                            // No provider work started. Dropping the source
-                            // preserves the old owner and Ack publishes the
-                            // fail-closed result into the installed waiter.
+                        // Post-mortem #4: close ports owned by this process.
+                        // OTP: `erts_do_exit_process` -> `erts_port_release` for each
+                        // owned port. We close before `exit_process` so the port resources
+                        // are freed before monitors/links see the death signal.
+
+                        // A master exiting `normal` only takes the node down for a
+                        // `permanent` app; check before exit_process consumes the pid.
+                    }
+                    Err(InterpError::WaitingForMessage { resume_ip }) => {
+                        // Process blocked on receive. Park it in the Store without
+                        // re-enqueuing it. The process will be woken when a
+                        // message arrives (via a future send that generates a wakeup).
+                        active_kernel.process_mut().status = ProcessStatus::Waiting;
+                        // Store the resume IP so the process resumes at the correct point.
+                        task.interp.ip = resume_ip;
+                        // Delivery-arrived-while-running race (OTP
+                        // `erts_proc_notify_new_sig`): a message or signal can land
+                        // after this process's last receive scan but before the slot
+                        // commits its park. Re-check after parking so the process
+                        // cannot sleep over inbox work that is already present.
+                        if slot.unpark_if_pending_inbox(
+                            &mut active_kernel,
+                            &erl_pid,
+                            task,
+                            resume_ip,
+                        ) {
+                            finish_slot!(RunResult::Yielded(erl_pid));
+                        }
+                        if task.pending_resident_materialization.is_none()
+                            && active_kernel.process().pending_trap.is_none()
+                            && selected_call_trace_callback.borrow().is_none()
+                            && selected_send_trace_callback.borrow().is_none()
+                            && selected_name_trace_callback.borrow().is_none()
+                            && selected_rootless_trace_callback.borrow().is_none()
+                        {
+                            task.pending_resident_materialization.release_empty();
+                        }
+                        RunResult::Waiting(erl_pid)
+                    }
+                    Err(InterpError::WaitingForTimeout {
+                        resume_ip,
+                        timeout_ip,
+                        timeout_ms,
+                    }) => {
+                        // Process blocked on `receive ... after T` with a finite T. Park
+                        // it like `WaitingForMessage`, AND arm a receive-after timer so
+                        // the scheduler wakes it when the deadline passes even if no
+                        // message ever arrives.
+                        //
+                        // Two resume paths:
+                        //   - a message arrives first -> the message-wakeup drain
+                        //     re-enqueues the process at `resume_ip` (the LoopRec) and
+                        //     `RemoveMessage` cancels this timer on a successful match;
+                        //   - the timer fires first -> `expire_timers` records
+                        //     `timeout_ip` as the resume point and flips the process
+                        //     Runnable; `resume_after_timeout` sets `task.interp.ip =
+                        //     timeout_ip` before re-enqueueing.
+                        //
+                        // OTP: `wait.execute` parks at the LoopRec label and the proc
+                        // timer (set by `wait.src`/`wait.int`) overrides `c_p->i` to the
+                        // post-`wait_timeout` instruction on expiry (`emu/msg_instrs.tab`).
+                        active_kernel.process_mut().status = ProcessStatus::Waiting;
+                        task.interp.ip = resume_ip;
+                        let deadline = dreamvm_timer::now_ms().saturating_add(timeout_ms);
+                        active_kernel.arm_receive_timer(&erl_pid, deadline, timeout_ip);
+                        // Wake the daemon's idle select at the timer deadline. The
+                        // daemon parks an idle scheduler on a flat backstop timeout that
+                        // does NOT consult `next_timer_deadline`; without this, a parked
+                        // `receive ... after T` (the only runnable-blocker) is not
+                        // re-driven until the multi-second backstop fires. That stalled
+                        // OTP `global`'s locker, whose `select_node` runs off a ~200ms
+                        // `after` timeout -- the whole resolver exchange crawled at the
+                        // backstop cadence. Firing the existing idle-wake `Notify` at the
+                        // deadline lets the daemon re-run `run_one` (and `expire_timers`)
+                        // on time. Only when a tokio runtime is active (daemon /
+                        // acceptance); bare-unit schedulers have no idle select to wake.
+                        slot.schedule_timer_wake(timeout_ms);
+                        // Same delivery-arrived-while-running race as the
+                        // `WaitingForMessage` arm. The armed receive timer stays live:
+                        // `RemoveMessage` cancels it on a match, or it fires normally
+                        // when the pending inbox entry does not satisfy the receive.
+                        if slot.unpark_if_pending_inbox(
+                            &mut active_kernel,
+                            &erl_pid,
+                            task,
+                            resume_ip,
+                        ) {
+                            finish_slot!(RunResult::Yielded(erl_pid));
+                        }
+                        if task.pending_resident_materialization.is_none()
+                            && active_kernel.process().pending_trap.is_none()
+                            && selected_call_trace_callback.borrow().is_none()
+                            && selected_send_trace_callback.borrow().is_none()
+                            && selected_name_trace_callback.borrow().is_none()
+                            && selected_rootless_trace_callback.borrow().is_none()
+                        {
+                            task.pending_resident_materialization.release_empty();
+                        }
+                        RunResult::Waiting(erl_pid)
+                    }
+                    Err(InterpError::Yielded { resume_ip }) => {
+                        // A.3: the process exhausted its reduction budget, or selected
+                        // `erlang:yield/0` explicitly surrendered through its direct
+                        // ProcessBIF disposition. Unlike a receive, it stays `Runnable`:
+                        // re-enqueue it at the tail of its priority class, after processes
+                        // already runnable at that priority. This is what prevents a tight
+                        // loop in one process from starving another runnable process.
+                        //
+                        // `fcalls` is reset to `SLOT_BUDGET` at the top of the next
+                        // `run_one` slot that dequeues this PID, so the budget is fresh
+                        // on resume.
+                        //
+                        // OTP reduction exhaustion reaches `erts_schedule` when `fcalls`
+                        // goes non-positive. Loader-selected `i_yield` instead publishes
+                        // `true`, saves the next continuation, and returns to
+                        // `do_schedule` (`emu/ops.tab`, `emu/trace_instrs.tab`). Both
+                        // dispositions place the caller at its priority queue tail.
+                        task.interp.ip = resume_ip;
+                        if selected_native_fiber_wait {
+                            RunResult::Waiting(erl_pid)
+                        } else {
+                            active_kernel.process_mut().status = ProcessStatus::Runnable;
+                            RunResult::Yielded(erl_pid)
+                        }
+                    }
+
+                    Err(error @ InterpError::OperandMaterializationFailed(_)) => {
+                        // The exact unpublished request was retired before this
+                        // result reached the scheduling boundary. Keep the process
+                        // resident and surface the typed VM failure without
+                        // disguising it as reduction fairness.
+                        RunResult::Exception(erl_pid, error)
+                    }
+
+                    Err(error @ InterpError::SelectValMaterializationFailed(_)) => {
+                        RunResult::Exception(erl_pid, error)
+                    }
+
+                    Err(InterpError::SelectedInetControlRequested { request }) => {
+                        let dreamvm_interp::SelectedInetControlRequest {
+                            caller,
+                            new_owner,
+                            source,
+                            ack,
+                            final_trap,
+                            resume_ip,
+                        } = request;
+
+                        // The exact Ack waiter becomes the resident's final trap
+                        // before reader quiescence can publish any effect. Every
+                        // later cutoff and mailbox-forwarding retry retains this
+                        // same future; there is no post-retarget trap admission.
+                        slot.finish_pending_fiber_bootstrap(&active_kernel, &erl_pid);
+                        if !active_kernel.install_pending_trap(&erl_pid, final_trap) {
+                            // Trap-seat refusal precedes every provider effect.
+                            // Retiring the untouched source preserves the old
+                            // owner and reader mode; Ack fail-closes after the sole
+                            // Wait has already been rejected.
                             drop(source);
-                            ack.complete(
+                            drop(ack);
+                            active_kernel.install_running_resident_transaction_failure(
+                                task,
+                                &mut heap_scope,
+                            );
+                            active_kernel.process_mut().status = ProcessStatus::Runnable;
+                            RunResult::Yielded(erl_pid)
+                        } else {
+                            task.interp.ip = resume_ip;
+
+                            let sender = slot.io.inet_control_tx.clone();
+                            let notify = Arc::clone(&slot.io.socket_delivery_notify);
+                            match tokio::runtime::Handle::try_current() {
+                                Ok(handle) => {
+                                    handle.spawn(async move {
+                                        match source.begin_quiesce().await {
+                                            Ok(source) => sender.send(
+                                                crate::io::SelectedInetControlQuiesced {
+                                                    caller,
+                                                    new_owner,
+                                                    source,
+                                                    ack,
+                                                },
+                                            ),
+                                            Err(result) => ack.complete(result),
+                                        }
+                                        notify.notify_one();
+                                    });
+                                }
+                                Err(_) => {
+                                    // No provider work started. Dropping the source
+                                    // preserves the old owner and Ack publishes the
+                                    // fail-closed result into the installed waiter.
+                                    drop(source);
+                                    ack.complete(
                                 dreamvm_resources::inet_control::SelectedInetControlResult::Error(
                                     dreamvm_resources::inet_control::SelectedInetControlError::Einval,
                                 ),
                             );
-                            notify.notify_one();
+                                    notify.notify_one();
+                                }
+                            }
+                            RunResult::Waiting(erl_pid)
                         }
                     }
-                    RunResult::Waiting(erl_pid)
-                    }
-                }
-                Err(InterpError::Trapped { resume_ip, future }) => {
-                    // The process called a blocking I/O BIF that trapped.
-                    //
-                    // The BIF returned `NativeOutcome::Trap(future)` directly. Install
-                    // the future on the process's `pending_trap` slot;
-                    // `resume_completed_traps` polls it.
-                    //
-                    // Park the process in the DISTINCT `TrapWaiting` state (NOT
-                    // `Waiting`): its IP is already advanced past the call and X[0]
-                    // holds a placeholder, so a message/signal/monitor-DOWN
-                    // arriving mid-trap must NOT wake it prematurely. The SOLE
-                    // exit from trap-park is `resume_completed_traps`.
-                    slot.finish_pending_fiber_bootstrap(&active_kernel, &erl_pid);
-                    active_kernel.install_pending_trap(&erl_pid, future.0);
-                    task.interp.ip = resume_ip;
-                    RunResult::Waiting(erl_pid)
-                }
-                Err(InterpError::ModuleActivationPending { resume_ip }) => {
-                    let future = task
-                        .interp
-                        .take_module_activation_retry_future()
-                        .expect("module activation retry retains one exact waiter");
-                    slot.finish_pending_fiber_bootstrap(&active_kernel, &erl_pid);
-                    if !active_kernel.install_pending_trap(&erl_pid, future) {
-                        task.interp.cancel_module_activation_retry();
-                        RunResult::Exception(
-                            erl_pid,
-                            InterpError::ModuleActivationRetryInstallFailed,
-                        )
-                    } else {
+                    Err(InterpError::Trapped { resume_ip, future }) => {
+                        // The process called a blocking I/O BIF that trapped.
+                        //
+                        // The BIF returned `NativeOutcome::Trap(future)` directly. Install
+                        // the future on the process's `pending_trap` slot;
+                        // `resume_completed_traps` polls it.
+                        //
+                        // Park the process in the DISTINCT `TrapWaiting` state (NOT
+                        // `Waiting`): its IP is already advanced past the call and X[0]
+                        // holds a placeholder, so a message/signal/monitor-DOWN
+                        // arriving mid-trap must NOT wake it prematurely. The SOLE
+                        // exit from trap-park is `resume_completed_traps`.
+                        slot.finish_pending_fiber_bootstrap(&active_kernel, &erl_pid);
+                        active_kernel.install_pending_trap(&erl_pid, future.0);
                         task.interp.ip = resume_ip;
                         RunResult::Waiting(erl_pid)
                     }
-                }
-                Err(InterpError::CallablePurgePending { resume_ip }) => {
-                    // Callable admission is closed while an exact old-generation
-                    // purge attempt is pending. Park on that attempt's wakeable
-                    // resolution and re-run the original call after slot entry
-                    // restores its saved terms.
-                    let future = task
-                        .interp
-                        .take_callable_admission_future()
-                        .expect("callable admission park retains one retry receiver");
-                    slot.finish_pending_fiber_bootstrap(&active_kernel, &erl_pid);
-                    active_kernel.install_pending_trap(&erl_pid, future);
-                    task.interp.ip = resume_ip;
-                    RunResult::Waiting(erl_pid)
-                }
-
-                Err(InterpError::Hibernate { continuation }) => {
-                    // Both hibernate forms use one scheduler operation. The typed
-                    // continuation makes the lifecycle difference executable:
-                    // hibernate/0 retains the caller and implies one live `ok` X
-                    // register; hibernate/3 has already discarded the complete
-                    // caller and carries the target MFA arity.
-                    let parked = slot.hibernate_park(
-                        &mut active_kernel,
-                        task,
-
-                        &mut heap_scope,
-                        continuation,
-                    );
-                    if active_kernel.process().has_pending_signals() {
-                        selected_system_task_retry.replace(Some(erl_pid.clone()));
+                    Err(InterpError::ModuleActivationPending { resume_ip }) => {
+                        let future = task
+                            .interp
+                            .take_module_activation_retry_future()
+                            .expect("module activation retry retains one exact waiter");
+                        slot.finish_pending_fiber_bootstrap(&active_kernel, &erl_pid);
+                        if !active_kernel.install_pending_trap(&erl_pid, future) {
+                            task.interp.cancel_module_activation_retry();
+                            RunResult::Exception(
+                                erl_pid,
+                                InterpError::ModuleActivationRetryInstallFailed,
+                            )
+                        } else {
+                            task.interp.ip = resume_ip;
+                            RunResult::Waiting(erl_pid)
+                        }
                     }
-                    parked
-                }
+                    Err(InterpError::CallablePurgePending { resume_ip }) => {
+                        // Callable admission is closed while an exact old-generation
+                        // purge attempt is pending. Park on that attempt's wakeable
+                        // resolution and re-run the original call after slot entry
+                        // restores its saved terms.
+                        let future = task
+                            .interp
+                            .take_callable_admission_future()
+                            .expect("callable admission park retains one retry receiver");
+                        slot.finish_pending_fiber_bootstrap(&active_kernel, &erl_pid);
+                        active_kernel.install_pending_trap(&erl_pid, future);
+                        task.interp.ip = resume_ip;
+                        RunResult::Waiting(erl_pid)
+                    }
 
-                Err(InterpError::ResidentExceptionUncaughtReady { terminal }) => {
-                    let (
-                        class,
-                        flags,
-                        value,
-                        stacktrace,
-                        caught_reason,
-                        exception_from,
-                    ) = terminal.into_parts();
-                    debug_assert!(exception_from.is_empty());
-                    slot.select_active_uncaught_exception(
-                        &mut active_kernel,
-                        task,
-                        &mut heap_scope,
-                        &erl_pid,
-                        class,
-                        flags,
-                        value,
-                        stacktrace,
-                        caught_reason,
-                        None,
-                        &mut post_effect,
-                    );
-                    RunResult::Waiting(erl_pid)
-                }
-
-                Err(InterpError::ModuleNotLoaded { module, resume_ip }) => {
-                    // A cross-module call or apply targeted a module
-                    // not in the dispatch table. Resolve + load it on the code path
-                    // (OTP error_handler:undefined_function/3 -> code:ensure_loaded/1),
-                    // then RE-RUN the slot at `resume_ip` (the same call instruction).
-                    //
-                    // Task #109: in Embedded mode the autoload attempt is skipped
-                    // entirely. OTP: `code.erl:ensure_loaded/1` returns
-                    // `{error, embedded}` without touching the code path.
-                    // DREAM mirrors this by arming `failed_autoload` directly so the
-                    // re-run raises a catchable `undef` (same path as `nofile`).
-                    //
-                    // Interactive mode: the two failure modes both arm `failed_autoload`
-                    // so the dispatch site re-runs and raises a catchable undef
-                    // (degrade-not-crash per resilience.md), but they have
-                    // very different debugging stories:
-                    //
-                    // - **`Ok(false)` (NoFile).** The module name has no
-                    //   `<module>.beam` on the code path. This is the OTP-compat
-                    //   case (`code:ensure_loaded/1` returns `{error, nofile}`);
-                    //   silent is correct.
-                    // - **`Err(_)` (Parse / Lower / Io).** The `.beam` was
-                    //   resolved on disk but loading failed. This is *almost
-                    //   certainly a DREAM gap* (a missing BIF the lower needs,
-                    //   a malformed user `.beam` is the only legitimate case),
-                    //   and silently armed undef is what made the iter-14
-                    //   "autoload-then-undef on an exported function" trace
-                    //   misleading -- the dispatch site raised undef on the
-                    //   MFA it was *trying* to resolve, never naming the
-                    //   load error on the (different) module. Route the
-                    //   error to the trace stream so a
-                    //   `DREAM_LOG=dreamvm_interp=trace` run surfaces "load
-                    //   failed: UnknownBif erlang:band/2" directly.
-                    dreamvm_interp::trace_autoload_entry(module.atom().as_str());
-                    task.interp.ip = resume_ip;
-                    active_kernel.process_mut().status = ProcessStatus::Waiting;
-                    post_effect = PostBeamSlotEffect::Autoload {
-                        pid: erl_pid.clone(),
-                        module,
-                    };
-                    RunResult::Waiting(erl_pid)
-                }
-
-                Err(InterpError::HaltCalled) => {
-                    // The halt-caller process
-                    // terminates WITHOUT signal propagation.
-                    //
-                    // OTP semantics: `erts_halt` / `erts_exit` bypass
-                    // `erts_do_exit_process` entirely -- the VM is exiting, so no
-                    // per-process signal teardown runs for the halting process. No DOWN
-                    // message is delivered to monitors; no EXIT signal is delivered to
-                    // linked processes. We still clean up owned OS resources (ports,
-                    // sockets, ETS tables) because those are external and must be
-                    // released, but resident removal is done via
-                    // `remove_process_halted` which skips signal propagation.
-
-                    {
-                        let port_close = std::panic::catch_unwind(
-                            std::panic::AssertUnwindSafe(|| {
-                                slot.close_owned_ports(&mut active_kernel, &erl_pid)
-                            }),
+                    Err(InterpError::Hibernate { continuation }) => {
+                        // Both hibernate forms use one scheduler operation. The typed
+                        // continuation makes the lifecycle difference executable:
+                        // hibernate/0 retains the caller and implies one live `ok` X
+                        // register; hibernate/3 has already discarded the complete
+                        // caller and carries the target MFA arity.
+                        let parked = slot.hibernate_park(
+                            &mut active_kernel,
+                            task,
+                            &mut heap_scope,
+                            continuation,
                         );
-                        match port_close {
-                            Ok(Ok(())) => {}
-                            Ok(Err(_)) => {
-                                slot.shutdown_close_owned_ports(&mut active_kernel, &erl_pid);
+                        if active_kernel.process().has_pending_signals() {
+                            selected_system_task_retry.replace(Some(erl_pid.clone()));
+                        }
+                        parked
+                    }
+
+                    Err(InterpError::ResidentExceptionUncaughtReady { terminal }) => {
+                        let (class, flags, value, stacktrace, caught_reason, exception_from) =
+                            terminal.into_parts();
+                        debug_assert!(exception_from.is_empty());
+                        slot.select_active_uncaught_exception(
+                            &mut active_kernel,
+                            task,
+                            &mut heap_scope,
+                            &erl_pid,
+                            class,
+                            flags,
+                            value,
+                            stacktrace,
+                            caught_reason,
+                            None,
+                            &mut post_effect,
+                        );
+                        RunResult::Waiting(erl_pid)
+                    }
+
+                    Err(InterpError::ModuleNotLoaded { module, resume_ip }) => {
+                        // A cross-module call or apply targeted a module
+                        // not in the dispatch table. Resolve + load it on the code path
+                        // (OTP error_handler:undefined_function/3 -> code:ensure_loaded/1),
+                        // then RE-RUN the slot at `resume_ip` (the same call instruction).
+                        //
+                        // Task #109: in Embedded mode the autoload attempt is skipped
+                        // entirely. OTP: `code.erl:ensure_loaded/1` returns
+                        // `{error, embedded}` without touching the code path.
+                        // DREAM mirrors this by arming `failed_autoload` directly so the
+                        // re-run raises a catchable `undef` (same path as `nofile`).
+                        //
+                        // Interactive mode: the two failure modes both arm `failed_autoload`
+                        // so the dispatch site re-runs and raises a catchable undef
+                        // (degrade-not-crash per resilience.md), but they have
+                        // very different debugging stories:
+                        //
+                        // - **`Ok(false)` (NoFile).** The module name has no
+                        //   `<module>.beam` on the code path. This is the OTP-compat
+                        //   case (`code:ensure_loaded/1` returns `{error, nofile}`);
+                        //   silent is correct.
+                        // - **`Err(_)` (Parse / Lower / Io).** The `.beam` was
+                        //   resolved on disk but loading failed. This is *almost
+                        //   certainly a DREAM gap* (a missing BIF the lower needs,
+                        //   a malformed user `.beam` is the only legitimate case),
+                        //   and silently armed undef is what made the iter-14
+                        //   "autoload-then-undef on an exported function" trace
+                        //   misleading -- the dispatch site raised undef on the
+                        //   MFA it was *trying* to resolve, never naming the
+                        //   load error on the (different) module. Route the
+                        //   error to the trace stream so a
+                        //   `DREAM_LOG=dreamvm_interp=trace` run surfaces "load
+                        //   failed: UnknownBif erlang:band/2" directly.
+                        dreamvm_interp::trace_autoload_entry(module.atom().as_str());
+                        task.interp.ip = resume_ip;
+                        active_kernel.process_mut().status = ProcessStatus::Waiting;
+                        post_effect = PostBeamSlotEffect::Autoload {
+                            pid: erl_pid.clone(),
+                            module,
+                        };
+                        RunResult::Waiting(erl_pid)
+                    }
+
+                    Err(InterpError::HaltCalled) => {
+                        // The halt-caller process
+                        // terminates WITHOUT signal propagation.
+                        //
+                        // OTP semantics: `erts_halt` / `erts_exit` bypass
+                        // `erts_do_exit_process` entirely -- the VM is exiting, so no
+                        // per-process signal teardown runs for the halting process. No DOWN
+                        // message is delivered to monitors; no EXIT signal is delivered to
+                        // linked processes. We still clean up owned OS resources (ports,
+                        // sockets, ETS tables) because those are external and must be
+                        // released, but resident removal is done via
+                        // `remove_process_halted` which skips signal propagation.
+
+                        {
+                            let port_close =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    slot.close_owned_ports(&mut active_kernel, &erl_pid)
+                                }));
+                            match port_close {
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) => {
+                                    slot.shutdown_close_owned_ports(&mut active_kernel, &erl_pid);
+                                }
+                                Err(incident) => {
+                                    crate::host_attachment::retire_panic_contained(incident);
+                                }
                             }
-                            Err(incident) => {
+                            if let Some(incident) =
+                                slot.io.port_table.shutdown_retire_monitor_downs()
+                            {
                                 crate::host_attachment::retire_panic_contained(incident);
                             }
+                            slot.shutdown_retire_owned_ets_tables(&erl_pid);
+                            slot.cleanup_owned_resources(&erl_pid);
+                            active_kernel.remove_halted().expect(
+                                "active BEAM halt prevalidation must match its exact lease",
+                            );
                         }
-                        if let Some(incident) =
-                            slot.io.port_table.shutdown_retire_monitor_downs()
-                        {
-                            crate::host_attachment::retire_panic_contained(incident);
+                        // The VM stops here rather than draining. OTP's `erts_halt`
+                        // flags the run queues ERTS_RUNQ_FLG_HALTING and schedules
+                        // only ports from this point, so no other process gets
+                        // another slot -- a busy loop cannot outlive the halt that
+                        // was called on it. The epilogue armed the drain earlier
+                        // this slot; taking it now, after the owned-resource
+                        // cleanup just above, is what converts it to an exit.
+                        //
+                        // Returning here skips the post-match autoload / code-
+                        // operation hooks, which is what the run-queue-empty and
+                        // slot-budget halt gates upstream already do -- halting is
+                        // not a slot outcome those hooks have ever observed.
+                        if let Some(drain) = slot.io.halt_drain.take() {
+                            finish_slot!(RunResult::HaltRequested(drain.code));
                         }
-                        slot.shutdown_retire_owned_ets_tables(&erl_pid);
-                        slot.cleanup_owned_resources(&erl_pid);
-                        active_kernel.remove_halted().expect(
-                            "active BEAM halt prevalidation must match its exact lease",
+
+                        let result = OwnedTerm::portable_nil();
+                        RunResult::Exited(erl_pid, crate::SchedulerExitReason::Normal, result)
+                    }
+                    Err(other_err) => {
+                        // Interpreter fault (framework invariant violation).
+                        // Fail fast per docs/stewardship/resilience.md.
+                        let dispatch_module = task
+                            .interp
+                            .current_dispatch_activated_module()
+                            .map(|module| module.module().module_name().as_str().to_string());
+                        let entry_module = task
+                            .interp
+                            .module
+                            .as_ref()
+                            .map(|module| module.module().module_name().as_str().to_string());
+                        let active_module = task.interp.current_dispatch_activated_module();
+                        let instr_desc = active_module
+                            .and_then(|module| module.module().instructions.get(task.interp.ip))
+                            .map(|instruction| format!("{instruction:?}"))
+                            .unwrap_or_else(|| "<no-instr>".into());
+                        let ip = task.interp.ip;
+                        let y_stack_len = task.interp.y_top;
+                        let call_depth = task.interp.call_stack.len();
+                        panic!(
+                            "interpreter fault in process {:?} at ip={ip} dispatch_module={:?} entry_module={:?} y_stack_len={y_stack_len} call_depth={call_depth} instr={instr_desc}: {:?}",
+                            erl_pid, dispatch_module, entry_module, other_err
                         );
                     }
-                    // The VM stops here rather than draining. OTP's `erts_halt`
-                    // flags the run queues ERTS_RUNQ_FLG_HALTING and schedules
-                    // only ports from this point, so no other process gets
-                    // another slot -- a busy loop cannot outlive the halt that
-                    // was called on it. The epilogue armed the drain earlier
-                    // this slot; taking it now, after the owned-resource
-                    // cleanup just above, is what converts it to an exit.
-                    //
-                    // Returning here skips the post-match autoload / code-
-                    // operation hooks, which is what the run-queue-empty and
-                    // slot-budget halt gates upstream already do -- halting is
-                    // not a slot outcome those hooks have ever observed.
-                    if let Some(drain) = slot.io.halt_drain.take() {
-                        finish_slot!(RunResult::HaltRequested(drain.code));
-                    }
-
-                    let result = OwnedTerm::portable_nil();
-                    RunResult::Exited(
-                        erl_pid,
-                        crate::SchedulerExitReason::Normal,
-                        result,
-                    )
-                }
-                Err(other_err) => {
-                    // Interpreter fault (framework invariant violation).
-                    // Fail fast per docs/stewardship/resilience.md.
-                    let dispatch_module = task
-                        .interp
-                        .current_dispatch_activated_module()
-                        .map(|module| module.module().module_name().as_str().to_string());
-                    let entry_module = task
-                        .interp
-                        .module
-                        .as_ref()
-                        .map(|module| module.module().module_name().as_str().to_string());
-                    let active_module = task.interp.current_dispatch_activated_module();
-                    let instr_desc = active_module
-                        .and_then(|module| module.module().instructions.get(task.interp.ip))
-                        .map(|instruction| format!("{instruction:?}"))
-                        .unwrap_or_else(|| "<no-instr>".into());
-                    let ip = task.interp.ip;
-                    let y_stack_len = task.interp.y_top;
-                    let call_depth = task.interp.call_stack.len();
-                    panic!(
-                        "interpreter fault in process {:?} at ip={ip} dispatch_module={:?} entry_module={:?} y_stack_len={y_stack_len} call_depth={call_depth} instr={instr_desc}: {:?}",
-                        erl_pid, dispatch_module, entry_module, other_err
-                    );
-                }
-            };
+                };
 
                 if active_kernel.has_selected_terminal() {
                     // Some selected terminal paths finish through the common
@@ -9386,40 +9663,62 @@ impl Scheduler {
                     selected_receive_removal_retry.replace(None);
                 }
                 if active_kernel.has_selected_terminal()
-                    && let Some(effect) = task.take_on_load_terminal_effect(
-                        if on_load_returned {
-                            crate::task::OnLoadCoordinatorTerminalOutcome::Returned
-                        } else {
-                            crate::task::OnLoadCoordinatorTerminalOutcome::Terminated
-                        },
-                    )
+                    && let Some(effect) = task.take_on_load_terminal_effect(if on_load_returned {
+                        crate::task::OnLoadCoordinatorTerminalOutcome::Returned
+                    } else {
+                        crate::task::OnLoadCoordinatorTerminalOutcome::Terminated
+                    })
                 {
                     on_load_terminal_effect.replace(Some(effect));
                 }
-                selected_gc_start_trace.set(task.pending_post_dispatch_gc.as_ref()
-                            .and_then(|seat| seat[0].as_ref())
-                            .and_then(|pending| pending.state.as_ref())
-                            .is_some_and(|state| matches!(state,
-                                PendingPostDispatchGcState::BeforeCollection { trace: Some(_), .. })));
+                selected_gc_start_trace.set(
+                    task.pending_post_dispatch_gc
+                        .as_ref()
+                        .and_then(|seat| seat[0].as_ref())
+                        .and_then(|pending| pending.state.as_ref())
+                        .is_some_and(|state| {
+                            matches!(
+                                state,
+                                PendingPostDispatchGcState::BeforeCollection { trace: Some(_), .. }
+                            )
+                        }),
+                );
                 (slot_result, post_effect)
             };
             let driven = match &resuming_slot {
-                Some(state) => kernel.drive_same_beam_slot(&state.0, state.1, &restore_origin,
-                    &query_environment.dist_buf_busy_limit, run_slice),
-                None => kernel.drive_next_beam_slot(&restore_origin,
-                    &query_environment.dist_buf_busy_limit, run_slice),
+                Some(state) => kernel.drive_same_beam_slot(
+                    &state.0,
+                    state.1,
+                    &restore_origin,
+                    &query_environment.dist_buf_busy_limit,
+                    run_slice,
+                ),
+                None => kernel.drive_next_beam_slot(
+                    &restore_origin,
+                    &query_environment.dist_buf_busy_limit,
+                    run_slice,
+                ),
             };
             if let Some(continuation) = next_same_slot.borrow_mut().take() {
-                assert!(matches!(&driven, Ok(Some(_))),
-                    "the exact selected lease restores before source retirement");
-                let (_, retirement) = selected_nif_init_retirement.borrow_mut().take()
+                assert!(
+                    matches!(&driven, Ok(Some(_))),
+                    "the exact selected lease restores before source retirement"
+                );
+                let (_, retirement) = selected_nif_init_retirement
+                    .borrow_mut()
+                    .take()
                     .expect("a restored cleanup stop retains one source receipt");
                 // drive_selected_beam consumed restore_origin. No Store lease,
                 // resident loan, heap projection or code guard remains here.
                 if let Err(incident) = retirement.retire() {
-                    assert!(same_slot_incident.is_none(), "one cleanup incident finishes the slot");
+                    assert!(
+                        same_slot_incident.is_none(),
+                        "one cleanup incident finishes the slot"
+                    );
                     same_slot_incident = Some(crate::PendingSelectedSlotIncident::new(
-                        continuation.0.clone(), incident));
+                        continuation.0.clone(),
+                        incident,
+                    ));
                 }
                 same_slot = Some(continuation);
                 continue;
@@ -9427,8 +9726,10 @@ impl Scheduler {
             let driven = match driven {
                 Ok(Some(result)) => result,
                 Ok(None) => {
-                    assert!(resuming_slot.is_none(),
-                        "cleanup retirement cannot change this owner-private resident's exact address or queued origin");
+                    assert!(
+                        resuming_slot.is_none(),
+                        "cleanup retirement cannot change this owner-private resident's exact address or queued origin"
+                    );
                     if let Some(result) = self.finish_empty_run_queue(true) {
                         return result;
                     }
@@ -9441,7 +9742,10 @@ impl Scheduler {
             // until the exact running lease and resident borrow have ended.
             if let Some((pid, retirement)) = selected_ets_clear_retirement.borrow_mut().take() {
                 let (token, result) = retirement.retire_and_reuse();
-                let returned = match self.kernel.restore_selected_ets_retirement_token(&pid, token) {
+                let returned = match self
+                    .kernel
+                    .restore_selected_ets_retirement_token(&pid, token)
+                {
                     Ok(token) => token,
                     Err((_error, token)) => {
                         // The token is empty and retains no user owner. It
@@ -9607,7 +9911,10 @@ impl Scheduler {
             // The original out edge has crossed the FIFO. No lease or source
             // guard survives here, so canonical containment may now close.
             self.terminate_process_immediately_with_incident(
-                &pid, ExitReason::SystemLimit, payload);
+                &pid,
+                ExitReason::SystemLimit,
+                payload,
+            );
         }
         let active_completion = driven
             .prepared_terminal

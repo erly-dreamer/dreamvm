@@ -65,8 +65,12 @@ impl ResidentMaterializationSeat {
         Ok(())
     }
 
-    pub(crate) fn is_some(&self) -> bool { self.as_ref().is_some() }
-    pub(crate) fn is_none(&self) -> bool { self.as_ref().is_none() }
+    pub(crate) fn is_some(&self) -> bool {
+        self.as_ref().is_some()
+    }
+    pub(crate) fn is_none(&self) -> bool {
+        self.as_ref().is_none()
+    }
     pub(crate) fn as_ref(&self) -> Option<&PendingResidentMaterialization> {
         self.0.first().and_then(Option::as_ref)
     }
@@ -76,15 +80,29 @@ impl ResidentMaterializationSeat {
     pub(crate) fn take(&mut self) -> Option<PendingResidentMaterialization> {
         self.0.first_mut().and_then(Option::take)
     }
-    pub(crate) fn replace(&mut self, value: PendingResidentMaterialization) -> Option<PendingResidentMaterialization> {
-        self.0.first_mut().expect("materialization effects require admitted storage").replace(value)
+    pub(crate) fn replace(
+        &mut self,
+        value: PendingResidentMaterialization,
+    ) -> Option<PendingResidentMaterialization> {
+        self.0
+            .first_mut()
+            .expect("materialization effects require admitted storage")
+            .replace(value)
     }
     pub(crate) fn set(&mut self, value: Option<PendingResidentMaterialization>) {
-        *self.0.first_mut().expect("materialization effects require admitted storage") = value;
+        *self
+            .0
+            .first_mut()
+            .expect("materialization effects require admitted storage") = value;
     }
-    pub(crate) fn withdraw(&mut self) -> Self { std::mem::take(self) }
+    pub(crate) fn withdraw(&mut self) -> Self {
+        std::mem::take(self)
+    }
     pub(crate) fn release_empty(&mut self) {
-        assert!(self.is_none(), "only an empty materialization seat can be released");
+        assert!(
+            self.is_none(),
+            "only an empty materialization seat can be released"
+        );
         self.0 = Vec::new();
     }
 }

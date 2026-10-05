@@ -15382,7 +15382,8 @@ fn selected_init_stop_action(
             return Ok(HaltAction::ExitCode((value & i64::from(i32::MAX)) as i32));
         }
         Some(dreamvm_term::RegionSetNumber::BigInt(value))
-            if value.sign() != num_bigint::Sign::Minus => {
+            if value.sign() != num_bigint::Sign::Minus =>
+        {
             let low = value.iter_u32_digits().next().unwrap_or(0);
             return Ok(HaltAction::ExitCode((low & i32::MAX as u32) as i32));
         }
@@ -15393,27 +15394,40 @@ fn selected_init_stop_action(
     // This receiver stage mirrors halt_2: its independent capacity is four
     // UTF-8 bytes per accepted codepoint, with at most 1023 codepoints.
     let mut slogan = String::new();
-    slogan.try_reserve_exact(4 * 1023).map_err(|_| Failure::Allocation)?;
+    slogan
+        .try_reserve_exact(4 * 1023)
+        .map_err(|_| Failure::Allocation)?;
     let mut invalid = false;
-    let visit = status.visit_list(1023, |item| {
-        let dreamvm_term::RegionSetListItem::Element(value) = item else {
-            invalid = true;
-            return false;
-        };
-        let Some(character) = value.as_small().and_then(|value| u32::try_from(value).ok()).and_then(char::from_u32) else {
-            invalid = true;
-            return false;
-        };
-        let mut bytes = [0_u8; 4];
-        let encoded = character.encode_utf8(&mut bytes);
-        slogan.push_str(encoded);
-        true
-    }).map_err(|failure| match failure {
-        dreamvm_term::RegionSetTermProjectionRejection::Allocation => Failure::Allocation,
-        _ => Failure::Projection,
-    })?;
-    if invalid || !matches!(visit,
-        dreamvm_term::RegionSetListVisit::Proper { .. } | dreamvm_term::RegionSetListVisit::Limit { .. }) {
+    let visit = status
+        .visit_list(1023, |item| {
+            let dreamvm_term::RegionSetListItem::Element(value) = item else {
+                invalid = true;
+                return false;
+            };
+            let Some(character) = value
+                .as_small()
+                .and_then(|value| u32::try_from(value).ok())
+                .and_then(char::from_u32)
+            else {
+                invalid = true;
+                return false;
+            };
+            let mut bytes = [0_u8; 4];
+            let encoded = character.encode_utf8(&mut bytes);
+            slogan.push_str(encoded);
+            true
+        })
+        .map_err(|failure| match failure {
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation => Failure::Allocation,
+            _ => Failure::Projection,
+        })?;
+    if invalid
+        || !matches!(
+            visit,
+            dreamvm_term::RegionSetListVisit::Proper { .. }
+                | dreamvm_term::RegionSetListVisit::Limit { .. }
+        )
+    {
         return Err(Failure::BadStatus);
     }
     Ok(HaltAction::SloganExit(slogan))
@@ -30283,13 +30297,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let Some(holder) = self.resident_stateless_bif.as_ref() else {
             return Ok(false);
         };
-        if !matches!(holder.compatibility_build,
-            Some(ResidentCompatibilityBuildAnswer::InitStop(Some(_)))) {
+        if !matches!(
+            holder.compatibility_build,
+            Some(ResidentCompatibilityBuildAnswer::InitStop(Some(_)))
+        ) {
             return Ok(false);
         }
-        if holder.generation != request.generation || holder.resume_ip != request.resume_ip
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
             || holder.resume_ip != self.ip
-            || !matches!(holder.terminal, Some(ResidentStatelessBifTerminal::Return)) {
+            || !matches!(holder.terminal, Some(ResidentStatelessBifTerminal::Return))
+        {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
         Ok(true)
@@ -30305,18 +30323,24 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         request: &ResidentStatelessBifRequest,
     ) -> Result<Option<dreamvm_bif_erlang::HaltAction>, ResidentStatelessBifFailure> {
-        let holder = self.resident_stateless_bif.as_mut()
+        let holder = self
+            .resident_stateless_bif
+            .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        if holder.generation != request.generation || holder.resume_ip != request.resume_ip
-            || holder.resume_ip != self.ip {
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || holder.resume_ip != self.ip
+        {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
-        let Some(ResidentCompatibilityBuildAnswer::InitStop(action)) = holder.compatibility_build.as_mut() else {
-            return Ok(None);
-        };
         if !matches!(holder.terminal, Some(ResidentStatelessBifTerminal::Return)) {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
+        let Some(ResidentCompatibilityBuildAnswer::InitStop(action)) =
+            holder.compatibility_build.as_mut()
+        else {
+            return Ok(None);
+        };
         Ok(action.take())
     }
 
@@ -62671,9 +62695,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             ResidentStatelessBifSite::CallExt
         };
         let owner = self.cur_module.owner().dispatch_borrow();
-        if self.process.selected_compatibility_build_replay_ready(resident_site, tail, &owner) {
-            return Some(self.process.replay_selected_compatibility_build(resident_site, tail, owner)
-                .and_then(|()| self.finish_resident_stateless_bif_replay()));
+        if self
+            .process
+            .selected_compatibility_build_replay_ready(resident_site, tail, &owner)
+        {
+            return Some(
+                self.process
+                    .replay_selected_compatibility_build(resident_site, tail, owner)
+                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
+            );
         }
         let context = self.proc_ctx.as_deref()?;
         let current = context.current_process.as_ref()?;
@@ -62681,9 +62711,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let qualified = matches!(context.services.whereis_name(&init),
             Some(dreamvm_process::RegName::Pid(ref pid)) if pid == current.pid);
         if !site.is_direct() || !qualified {
-            return Some(Err(self.process.request_bif_badarg_materialization(
-                "dreamvm_user_io", "request_stop", 1)
-                .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)));
+            return Some(Err(self
+                .process
+                .request_bif_badarg_materialization("dreamvm_user_io", "request_stop", 1)
+                .unwrap_or_else(
+                    InterpError::ResidentExceptionMaterializationFailed,
+                )));
         }
         let terms = context.term_context?;
         let action = with_selected_resident_term(terms, self.process.x_regs[0], |value| {
@@ -62692,20 +62725,43 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let action = match action {
             Ok(Ok(action)) => action,
             Ok(Err(SelectedInitStopDecodeFailure::BadStatus)) => {
-                return Some(Err(self.process.request_bif_badarg_materialization(
-                    "dreamvm_user_io", "request_stop", 1)
-                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)));
+                return Some(Err(self
+                    .process
+                    .request_bif_badarg_materialization("dreamvm_user_io", "request_stop", 1)
+                    .unwrap_or_else(
+                        InterpError::ResidentExceptionMaterializationFailed,
+                    )));
             }
             Ok(Err(SelectedInitStopDecodeFailure::Allocation)) => {
-                return Some(Err(ResidentStatelessBifFailure::HolderAllocation.into()));
+                self.save_dispatch_module();
+                self.process.fcalls = 0;
+                return Some(Err(InterpError::Yielded {
+                    resume_ip: self.process.ip,
+                }));
             }
             Ok(Err(SelectedInitStopDecodeFailure::Projection)) | Err(()) => {
                 return Some(Err(ResidentStatelessBifFailure::Dispatch.into()));
             }
         };
-        Some(self.process.prepare_selected_compatibility_build(resident_site, tail, owner,
-            ResidentCompatibilityBuildAnswer::InitStop(Some(action)))
-            .and_then(|()| self.finish_resident_stateless_bif_replay()))
+        let prepared = self.process.prepare_selected_compatibility_build(
+            resident_site,
+            tail,
+            owner,
+            ResidentCompatibilityBuildAnswer::InitStop(Some(action)),
+        );
+        if matches!(
+            prepared,
+            Err(InterpError::StatelessBifDispatchFailed(
+                ResidentStatelessBifFailure::HolderAllocation
+            ))
+        ) {
+            self.save_dispatch_module();
+            self.process.fcalls = 0;
+            return Some(Err(InterpError::Yielded {
+                resume_ip: self.process.ip,
+            }));
+        }
+        Some(prepared.and_then(|()| self.finish_resident_stateless_bif_replay()))
     }
 
     fn try_intercept_runtime_bif(

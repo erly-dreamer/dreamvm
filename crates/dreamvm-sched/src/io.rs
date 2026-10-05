@@ -1298,7 +1298,10 @@ impl SchedulerIo {
             || !self.trace_delivered_participant_rx.is_empty()
             || !self.trace_delivered_completion_rx.is_empty()
             || self.pending_trace_delivered_completion.is_some()
-            || self.active_trace_delivered_participants.as_ref().is_some_and(|batch| !batch.is_empty())
+            || self
+                .active_trace_delivered_participants
+                .as_ref()
+                .is_some_and(|batch| !batch.is_empty())
     }
 
     /// Admit at most one physical participant per pass. Allocation refusal

@@ -109,7 +109,10 @@ impl ProcessServices {
         publish: impl FnOnce() -> bool,
     ) -> Option<bool> {
         let name = AtomIndex::pack(erly_symbols::Atom::known("init"), 0, 0);
-        let registry = self.name_registry.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let registry = self
+            .name_registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match registry.whereis(&name) {
             Some(RegisteredId::Pid(registered)) if registered == *pid => Some(publish()),
             _ => None,

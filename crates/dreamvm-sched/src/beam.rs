@@ -905,11 +905,19 @@ pub(crate) struct PendingSelectedSlotIncident {
 
 impl PendingSelectedSlotIncident {
     pub(crate) fn new(pid: dreamvm_term::Pid, payload: crate::host_attachment::HostPanic) -> Self {
-        Self { pid, payload: Some(payload) }
+        Self {
+            pid,
+            payload: Some(payload),
+        }
     }
 
     pub(crate) fn take(&mut self) -> (dreamvm_term::Pid, crate::host_attachment::HostPanic) {
-        (self.pid.clone(), self.payload.take().expect("one slot incident transfers once"))
+        (
+            self.pid.clone(),
+            self.payload
+                .take()
+                .expect("one slot incident transfers once"),
+        )
     }
 }
 
@@ -1505,19 +1513,31 @@ impl Drop for Scheduler {
 
         // Fixations live in the shared registry and may outlive this scheduler.
         // End each arena borrow before table-source retirement or capacity wait.
-        self.kernel.settle_resident_recovery()
+        self.kernel
+            .settle_resident_recovery()
             .expect("local fixation teardown restores resident recovery");
         for seat in 0..self.kernel.shutdown_resident_seat_count() {
-            if let Some(pid) = self.kernel.shutdown_resident_pid_at_seat(seat)
-                .expect("local fixation teardown observes an exact resident seat") {
-                if matches!(self.env.halt_cell.get(), Some((_, crate::environment::HaltKind::Immediate))) {
-                    if let Some(incident) = self.env.resident_ets_registry.shutdown_owner_without_heir(&pid, drop) {
+            if let Some(pid) = self
+                .kernel
+                .shutdown_resident_pid_at_seat(seat)
+                .expect("local fixation teardown observes an exact resident seat")
+            {
+                if matches!(
+                    self.env.halt_cell.get(),
+                    Some((_, crate::environment::HaltKind::Immediate))
+                ) {
+                    if let Some(incident) = self
+                        .env
+                        .resident_ets_registry
+                        .shutdown_owner_without_heir(&pid, drop)
+                    {
                         retain_first_panic(Err(incident), &mut first_panic);
                     }
                 } else {
                     retain_first_panic(
                         crate::process_kernel::release_selected_ets_fixations_for_teardown(
-                            &self.env.resident_ets_registry, &pid,
+                            &self.env.resident_ets_registry,
+                            &pid,
                         ),
                         &mut first_panic,
                     );
@@ -7878,17 +7898,25 @@ mod tests {
             .name("cleanup-source-halt".into())
             .stack_size(crate::BEAM_INTERP_STACK_SIZE)
             .spawn(|| {
-                fn first_x(interp: &mut dreamvm_interp::ProcessImpl<LatencyPolicy>) -> dreamvm_term::ExecutionWord {
+                fn first_x(
+                    interp: &mut dreamvm_interp::ProcessImpl<LatencyPolicy>,
+                ) -> dreamvm_term::ExecutionWord {
                     let mut first = None;
                     interp.visit_execution_roots_mut(
-                        dreamvm_interp::InterpreterExecutionRootLifecycle::Running { x_extent: 1, y_extent: 0 },
+                        dreamvm_interp::InterpreterExecutionRootLifecycle::Running {
+                            x_extent: 1,
+                            y_extent: 0,
+                        },
                         |role, word| {
                             if role == dreamvm_interp::InterpreterExecutionRootRole::XRegister {
                                 first = Some(*word);
                             }
                         },
-                        |_, _, _, _| {}, |_, _, _, _| {}, |_, _, _, _| {},
-                        |_, _, _, _, _| {}, |_, _, _, _, _, _| {},
+                        |_, _, _, _| {},
+                        |_, _, _, _| {},
+                        |_, _, _, _| {},
+                        |_, _, _, _, _| {},
+                        |_, _, _, _, _, _| {},
                     );
                     first.expect("the real entry's first argument is inventoried")
                 }
@@ -7899,157 +7927,252 @@ mod tests {
                 impl Drop for HaltOnDrop {
                     fn drop(&mut self) {
                         self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        self.environment.request_global_halt(23, crate::HaltKind::Immediate);
+                        self.environment
+                            .request_global_halt(23, crate::HaltKind::Immediate);
                     }
                 }
                 impl dreamvm_term::ErasedResource for HaltOnDrop {
-                    fn is_closed(&self) -> bool { false }
+                    fn is_closed(&self) -> bool {
+                        false
+                    }
                     fn force_close(&self) {}
-                    fn as_any(&self) -> &dyn std::any::Any { self }
+                    fn as_any(&self) -> &dyn std::any::Any {
+                        self
+                    }
                 }
 
                 let mut sched = make_scheduler_with_atom_table(AtomTable::default());
                 // Seat and park a genuine BEAM receive owner before the
                 // arithmetic producer exists. The post-halt observation may
                 // build arrivals, but must never execute this receiver again.
-                let tracer_repr = dreamvm_loader::parse_beam(
-                    dreamvm_test_fixtures::fixture_bytes("waiting_suspend"),
-                ).expect("parse genuine parked receive fixture");
-                let tracer_module = dreamvm_ir::lower(&tracer_repr,
-                    sched.arc_environment().bifs.bif_table.as_ref())
-                    .expect("lower genuine parked receive fixture");
-                let tracer_module = sched.activate_portable_module(Arc::new(tracer_module))
+                let tracer_repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                    "waiting_suspend",
+                ))
+                .expect("parse genuine parked receive fixture");
+                let tracer_module = dreamvm_ir::lower(
+                    &tracer_repr,
+                    sched.arc_environment().bifs.bif_table.as_ref(),
+                )
+                .expect("lower genuine parked receive fixture");
+                let tracer_module = sched
+                    .activate_portable_module(Arc::new(tracer_module))
                     .expect("activate genuine receive owner");
                 let watched = sched.atom_table().intern("watched").expect("watched entry");
-                let tracer_entry = sched.prepare_selected_direct_entry(watched, &[])
+                let tracer_entry = sched
+                    .prepare_selected_direct_entry(watched, &[])
                     .expect("prepare genuine watched/0 entry");
-                let tracer = sched.spawn_activated_module(tracer_module, tracer_entry, SpawnOpts::default());
+                let tracer =
+                    sched.spawn_activated_module(tracer_module, tracer_entry, SpawnOpts::default());
                 let mut parked = false;
                 for _ in 0..64 {
                     match sched.run_one() {
-                        RunResult::Waiting(ref owner) if owner == &tracer => { parked = true; break; }
+                        RunResult::Waiting(ref owner) if owner == &tracer => {
+                            parked = true;
+                            break;
+                        }
                         RunResult::Yielded(ref owner) if owner == &tracer => {}
-                        other => panic!("watched/0 must park before the producer starts: {other:?}"),
+                        other => {
+                            panic!("watched/0 must park before the producer starts: {other:?}")
+                        }
                     }
                 }
-                assert!(parked, "the genuine receive owner parks within its bounded entry drive");
-                let repr = dreamvm_loader::parse_beam(
-                    dreamvm_test_fixtures::fixture_bytes("arith"),
-                ).expect("parse real arithmetic fixture");
-                let module = dreamvm_ir::lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
-                    .expect("lower real arithmetic fixture");
-                let module = sched.activate_portable_module(Arc::new(module))
+                assert!(
+                    parked,
+                    "the genuine receive owner parks within its bounded entry drive"
+                );
+                let repr =
+                    dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("arith"))
+                        .expect("parse real arithmetic fixture");
+                let module =
+                    dreamvm_ir::lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+                        .expect("lower real arithmetic fixture");
+                let module = sched
+                    .activate_portable_module(Arc::new(module))
                     .expect("activate exact arithmetic owner");
                 let function = sched.atom_table().intern("add").expect("add entry");
-                let entry = sched.prepare_selected_direct_entry(function, &[
-                    erly_etf::Term::SmallInteger(1), erly_etf::Term::SmallInteger(2),
-                ]).expect("prepare genuine add/2 arguments");
+                let entry = sched
+                    .prepare_selected_direct_entry(
+                        function,
+                        &[
+                            erly_etf::Term::SmallInteger(1),
+                            erly_etf::Term::SmallInteger(2),
+                        ],
+                    )
+                    .expect("prepare genuine add/2 arguments");
                 let pid = sched.spawn_activated_module(module, entry, SpawnOpts::default());
 
                 let environment = sched.arc_environment();
                 {
                     let mut sessions = environment.vm_registries.trace.write().unwrap();
-                    let reservation = sessions.reserve_selected_tracee(
-                        dreamvm_trace::registry::SESSION_DEFAULT, 1,
-                    ).expect("reserve the running tracee");
-                    let displaced = sessions.publish_selected_tracee(&reservation, pid.clone(),
-                        dreamvm_trace::registry::SelectedTraceePublication::Set {
-                            flags: dreamvm_trace::flags::TRACE_SCHED,
-                            association: dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
-                                dreamvm_trace::registry::SelectedTraceDestination::Process(tracer.clone()),
-                            ),
-                        },
-                    ).expect("publish canonical running trace association");
+                    let reservation = sessions
+                        .reserve_selected_tracee(dreamvm_trace::registry::SESSION_DEFAULT, 1)
+                        .expect("reserve the running tracee");
+                    let displaced = sessions
+                        .publish_selected_tracee(
+                            &reservation,
+                            pid.clone(),
+                            dreamvm_trace::registry::SelectedTraceePublication::Set {
+                                flags: dreamvm_trace::flags::TRACE_SCHED,
+                                association:
+                                    dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
+                                        dreamvm_trace::registry::SelectedTraceDestination::Process(
+                                            tracer.clone(),
+                                        ),
+                                    ),
+                            },
+                        )
+                        .expect("publish canonical running trace association");
                     drop(sessions);
                     drop(displaced);
                     drop(reservation);
                 }
-                sched.test_with_resident_mut_preserving_membership(&pid, |process| {
-                    process.flags.trace_flags = dreamvm_trace::flags::TRACE_SCHED;
-                }).expect("retain the producer's running trace gate");
+                sched
+                    .test_with_resident_mut_preserving_membership(&pid, |process| {
+                        process.flags.trace_flags = dreamvm_trace::flags::TRACE_SCHED;
+                    })
+                    .expect("retain the producer's running trace gate");
 
                 let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let resource = dreamvm_term::ResourceRef::from_erased(Arc::new(HaltOnDrop {
-                    environment: Arc::clone(&environment), drops: Arc::clone(&drops),
-                }), "cleanup_halt_resource");
+                let resource = dreamvm_term::ResourceRef::from_erased(
+                    Arc::new(HaltOnDrop {
+                        environment: Arc::clone(&environment),
+                        drops: Arc::clone(&drops),
+                    }),
+                    "cleanup_halt_resource",
+                );
                 let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, _| {
                     let resource = builder.resource(resource)?;
                     builder.select_result(resource)
-                }).expect("prepare the same owned resource recipe used by cancellation tests");
+                })
+                .expect("prepare the same owned resource recipe used by cancellation tests");
                 let (source, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
-                    sched.kernel.state().term_domain_lease(), plan,
-                    |_| -> Result<dreamvm_term::AtomIndex, std::convert::Infallible> { unreachable!() },
-                ).expect("build immutable resource source");
+                    sched.kernel.state().term_domain_lease(),
+                    plan,
+                    |_| -> Result<dreamvm_term::AtomIndex, std::convert::Infallible> {
+                        unreachable!()
+                    },
+                )
+                .expect("build immutable resource source");
                 assert!(!incident);
                 let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
                     let nil = builder.nil()?;
                     builder.select_result(nil)
-                }).expect("prepare the source-free output recipe");
-                let original = sched.kernel.with_beam_task_mut(&pid, |task| {
-                    let original = (task.interp.ip, first_x(&mut task.interp));
-                    task.interp.retain_resident_code_mutation_retirement(
-                        dreamvm_interp::ResidentCodeMutationRetirement::OwnedBuildRecipe(vec![source], plan),
-                    );
-                    original
-                }).expect("the real BEAM task retains its canonical source receipt");
+                })
+                .expect("prepare the source-free output recipe");
+                let original = sched
+                    .kernel
+                    .with_beam_task_mut(&pid, |task| {
+                        let original = (task.interp.ip, first_x(&mut task.interp));
+                        task.interp.retain_resident_code_mutation_retirement(
+                            dreamvm_interp::ResidentCodeMutationRetirement::OwnedBuildRecipe(
+                                vec![source],
+                                plan,
+                            ),
+                        );
+                        original
+                    })
+                    .expect("the real BEAM task retains its canonical source receipt");
                 let switches = environment.vm_registries.runtime_metrics.context_switches();
                 let mut halted = false;
                 for _ in 0..400 {
                     match sched.run_one() {
                         RunResult::HaltRequested(23) => halted = true,
-                        RunResult::Yielded(ref owner) if owner == &pid => {},
-                        RunResult::ProfileDeliveryWait => {},
+                        RunResult::Yielded(ref owner) if owner == &pid => {}
+                        RunResult::ProfileDeliveryWait => {}
                         other => panic!("cleanup halt must not execute add/2: {other:?}"),
                     }
                 }
                 assert!(halted);
                 assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
-                assert_eq!(sched.kernel.with_beam_task_mut(&pid, |task| (task.interp.ip, first_x(&mut task.interp))), Some(original));
-                assert_eq!(environment.vm_registries.runtime_metrics.context_switches() - switches, 1);
+                assert_eq!(
+                    sched.kernel.with_beam_task_mut(&pid, |task| (
+                        task.interp.ip,
+                        first_x(&mut task.interp)
+                    )),
+                    Some(original)
+                );
+                assert_eq!(
+                    environment.vm_registries.runtime_metrics.context_switches() - switches,
+                    1
+                );
                 // VM totals also include legitimate source-free trace work.
                 // The resident has consumed no opcode reductions at this stop.
-                assert_eq!(sched.test_with_resident(&pid, |process| process.reductions), Some(0));
-                assert!(sched.kernel.with_beam_task(&tracer, |_| ()).is_some(),
-                    "halt preserves the already parked receive owner before observation");
+                assert_eq!(
+                    sched.test_with_resident(&pid, |process| process.reductions),
+                    Some(0)
+                );
+                assert!(
+                    sched.kernel.with_beam_task(&tracer, |_| ()).is_some(),
+                    "halt preserves the already parked receive owner before observation"
+                );
                 // Immediate halt withholds ordinary target service. The
                 // accepted schedule recipes still belong to this parked
                 // BEAM tracer's arrival stream; mailbox take does not build them.
                 // Complete that exact canonical stream without running BEAM.
                 for _ in 0..64 {
                     sched.kernel.drain_selected_process_signals_with_ports(
-                        &tracer, Some(true), &mut sched.io.port_table,
+                        &tracer,
+                        Some(true),
+                        &mut sched.io.port_table,
                     );
-                    if sched.test_with_resident(&tracer, |process| process.inbox.message_len()) == Some(2) {
+                    if sched.test_with_resident(&tracer, |process| process.inbox.message_len())
+                        == Some(2)
+                    {
                         break;
                     }
                 }
-                assert_eq!(sched.test_with_resident(&tracer, |process| process.inbox.message_len()), Some(2),
-                    "both accepted schedule edges reach the exact tracer mailbox");
+                assert_eq!(
+                    sched.test_with_resident(&tracer, |process| process.inbox.message_len()),
+                    Some(2),
+                    "both accepted schedule edges reach the exact tracer mailbox"
+                );
                 let mut operations = Vec::new();
                 loop {
                     let mut observed = None;
                     for _ in 0..64 {
                         match sched.test_take_mailbox_message(&tracer) {
-                            Ok(message) => { observed = Some(message); break; },
-                            Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
-                                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
-                            )) => {},
+                            Ok(message) => {
+                                observed = Some(message);
+                                break;
+                            }
+                            Err(
+                                crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
+                                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending {
+                                        ..
+                                    },
+                                ),
+                            ) => {}
                             Err(error) => panic!("running trace observation failed: {error:?}"),
                         }
                     }
-                    let Some(message) = observed.expect("bounded mailbox observation completes") else { break; };
-                    let erly_etf::Term::Tuple(ref fields) = dreamvm_etf::owned_to_etf(message).unwrap() else { panic!("running trace is a tuple"); };
+                    let Some(message) = observed.expect("bounded mailbox observation completes")
+                    else {
+                        break;
+                    };
+                    let erly_etf::Term::Tuple(ref fields) =
+                        dreamvm_etf::owned_to_etf(message).unwrap()
+                    else {
+                        panic!("running trace is a tuple");
+                    };
                     assert_eq!(fields.len(), 4);
-                    assert_eq!(fields[0], erly_etf::Term::Atom(erly_symbols::Atom::known("trace")));
+                    assert_eq!(
+                        fields[0],
+                        erly_etf::Term::Atom(erly_symbols::Atom::known("trace"))
+                    );
                     assert_eq!(fields[1], erly_etf::Term::Pid(pid.to_erly()));
                     operations.push(fields[2].clone());
                 }
-                assert_eq!(operations, vec![
-                    erly_etf::Term::Atom(erly_symbols::Atom::known("in")),
-                    erly_etf::Term::Atom(erly_symbols::Atom::known("out")),
-                ]);
-            }).expect("spawn canonical BEAM stack")
-            .join().unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+                assert_eq!(
+                    operations,
+                    vec![
+                        erly_etf::Term::Atom(erly_symbols::Atom::known("in")),
+                        erly_etf::Term::Atom(erly_symbols::Atom::known("out")),
+                    ]
+                );
+            })
+            .expect("spawn canonical BEAM stack")
+            .join()
+            .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
     }
 
     #[test]
@@ -12321,8 +12444,8 @@ mod tests {
     #[test]
     fn local_scheduler_drop_releases_nested_nonowner_fixations() {
         use dreamvm_ets::{
-            ResidentEtsCreateOptions, ResidentEtsCreateRequest,
-            ResidentEtsFixationTime, ResidentEtsTableLookup,
+            ResidentEtsCreateOptions, ResidentEtsCreateRequest, ResidentEtsFixationTime,
+            ResidentEtsTableLookup,
         };
 
         let mut primary = make_scheduler_with_atom_table(AtomTable::default());
@@ -12331,20 +12454,27 @@ mod tests {
         let fixer = sibling.test_admit_resident(SpawnOpts::default());
         let registry = Arc::clone(&primary.env.resident_ets_registry);
         let name = erly_symbols::Atom::known("local_teardown_fixation");
-        let prepared = registry.prepare_create(ResidentEtsCreateRequest::new(
-            name.clone(), owner.clone(), ResidentEtsCreateOptions {
-                named_table: true,
-                access: dreamvm_ets::AccessMode::Public,
-                ..ResidentEtsCreateOptions::default()
-            },
-        )).unwrap_or_else(|_| panic!("the shared table creation is admitted"));
-        let table = registry.commit_create(prepared)
+        let prepared = registry
+            .prepare_create(ResidentEtsCreateRequest::new(
+                name.clone(),
+                owner.clone(),
+                ResidentEtsCreateOptions {
+                    named_table: true,
+                    access: dreamvm_ets::AccessMode::Public,
+                    ..ResidentEtsCreateOptions::default()
+                },
+            ))
+            .unwrap_or_else(|_| panic!("the shared table creation is admitted"));
+        let table = registry
+            .commit_create(prepared)
             .unwrap_or_else(|_| panic!("the shared table creation commits"));
-        let time = ResidentEtsFixationTime { monotonic: 7, timestamp: [0, 0, 7] };
+        let time = ResidentEtsFixationTime {
+            monotonic: 7,
+            timestamp: [0, 0, 7],
+        };
         for _ in 0..2 {
-            let mut request = registry.prepare_fixation(
-                Arc::clone(&table), fixer.clone(), false, true, time,
-            );
+            let mut request =
+                registry.prepare_fixation(Arc::clone(&table), fixer.clone(), false, true, time);
             for _ in 0..400 {
                 if registry.advance_fixation(&mut request, 64).unwrap() {
                     break;

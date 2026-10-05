@@ -10587,9 +10587,16 @@ impl Scheduler {
             return;
         };
         while let Some(completion) = staged.completions.next() {
-            if let Err(completion) = self.kernel.accept_selected_inet_control_quiesced(completion) {
-                staged.completions.restore_front(completion)
-                    .unwrap_or_else(|_| unreachable!("one claimed inet completion restores its empty front"));
+            if let Err(completion) = self
+                .kernel
+                .accept_selected_inet_control_quiesced(completion)
+            {
+                staged
+                    .completions
+                    .restore_front(completion)
+                    .unwrap_or_else(|_| {
+                        unreachable!("one claimed inet completion restores its empty front")
+                    });
                 self.io.pending_inet_control_quiescence = Some(staged);
                 return;
             }
@@ -10702,9 +10709,12 @@ impl Scheduler {
 
             if self.kernel.with_beam_task_mut(&pid, |task| {
                 task.pending_resident_materialization.try_admit().is_ok()
-            }) != Some(true) {
-                assert!(self.kernel.publish_pending_trap(&pid),
-                    "a retained trap admission refusal preserves its notification");
+            }) != Some(true)
+            {
+                assert!(
+                    self.kernel.publish_pending_trap(&pid),
+                    "a retained trap admission refusal preserves its notification"
+                );
                 continue;
             }
 
@@ -10777,9 +10787,12 @@ impl Scheduler {
         // Admission precedes receive/wake consumption and arbitrary future code.
         if self.kernel.with_beam_task_mut(pid, |task| {
             task.pending_resident_materialization.try_admit().is_ok()
-        }) != Some(true) {
-            assert!(self.kernel.publish_pending_trap(pid),
-                "a retained fiber admission refusal preserves its notification");
+        }) != Some(true)
+        {
+            assert!(
+                self.kernel.publish_pending_trap(pid),
+                "a retained fiber admission refusal preserves its notification"
+            );
             return;
         }
 
@@ -11361,7 +11374,9 @@ impl Scheduler {
                         task.pending_resident_materialization.is_none(),
                         "one parked fiber retains at most one send transaction"
                     );
-                    task.pending_resident_materialization.set(Some(crate::task::PendingResidentMaterialization::Send(pending)));
+                    task.pending_resident_materialization.set(Some(
+                        crate::task::PendingResidentMaterialization::Send(pending),
+                    ));
                 });
                 if installed.is_none() {
                     self.kernel.with_resident_mut(pid, |proc| {
@@ -11642,7 +11657,8 @@ impl Scheduler {
                 task.pending_resident_materialization.is_none(),
                 "one parked fiber retains at most one timer arm transaction"
             );
-            task.pending_resident_materialization.set(Some(PendingResidentMaterialization::FiberTimerArm(pending)));
+            task.pending_resident_materialization
+                .set(Some(PendingResidentMaterialization::FiberTimerArm(pending)));
         });
         if installed.is_none() {
             return false;
@@ -11738,7 +11754,8 @@ impl Scheduler {
                 task.pending_resident_materialization.is_none(),
                 "one parked fiber retains at most one gen-call transaction"
             );
-            task.pending_resident_materialization.set(Some(PendingResidentMaterialization::FiberGenCall(pending)));
+            task.pending_resident_materialization
+                .set(Some(PendingResidentMaterialization::FiberGenCall(pending)));
         });
         if installed.is_none() {
             return;

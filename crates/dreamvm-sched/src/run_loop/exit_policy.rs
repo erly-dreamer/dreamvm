@@ -568,18 +568,28 @@ impl Scheduler {
     ) -> std::thread::Result<()> {
         let pid = prepared.pid().clone();
         if !prepared.scheduler_cleanup_complete() {
-            let immediate_halt = matches!(self.env.halt_cell.get(), Some((_, crate::environment::HaltKind::Immediate)));
+            let immediate_halt = matches!(
+                self.env.halt_cell.get(),
+                Some((_, crate::environment::HaltKind::Immediate))
+            );
             let mut attempt = 0;
-            if !immediate_halt { loop {
-                match prepared.advance_ets_fixation_exit(&self.env.resident_ets_registry, 64) {
-                    Ok(true) => break,
-                    Ok(false) => { attempt = 0; std::thread::yield_now(); }
-                    Err(dreamvm_ets::ResidentEtsFixationRejection::Allocation) => {
-                        crate::process_kernel::wait_selected_cleanup_admission(&mut attempt);
+            if !immediate_halt {
+                loop {
+                    match prepared.advance_ets_fixation_exit(&self.env.resident_ets_registry, 64) {
+                        Ok(true) => break,
+                        Ok(false) => {
+                            attempt = 0;
+                            std::thread::yield_now();
+                        }
+                        Err(dreamvm_ets::ResidentEtsFixationRejection::Allocation) => {
+                            crate::process_kernel::wait_selected_cleanup_admission(&mut attempt);
+                        }
+                        Err(failure) => panic!(
+                            "withheld close fixation release violates its invariant: {failure:?}"
+                        ),
                     }
-                    Err(failure) => panic!("withheld close fixation release violates its invariant: {failure:?}"),
                 }
-            } }
+            }
             let ports = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.close_owned_ports_with_reason(&pid, prepared.reason())
             }));
@@ -604,7 +614,11 @@ impl Scheduler {
             }
             let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if immediate_halt {
-                    if let Some(incident) = self.env.resident_ets_registry.shutdown_owner_without_heir(&pid, drop) {
+                    if let Some(incident) = self
+                        .env
+                        .resident_ets_registry
+                        .shutdown_owner_without_heir(&pid, drop)
+                    {
                         std::panic::resume_unwind(incident);
                     }
                 } else {
@@ -919,22 +933,30 @@ impl Scheduler {
         if prepared.scheduler_cleanup_complete() {
             return Some(prepared);
         }
-        let (ready, allocation_refused) = match prepared.advance_ets_fixation_exit(&self.env.resident_ets_registry, 64) {
-            Ok(ready) => (ready, false),
-            Err(Failure::Allocation) => (false, true),
-            Err(failure) => panic!("selected exit fixation preparation violates its invariant: {failure:?}"),
-        };
+        let (ready, allocation_refused) =
+            match prepared.advance_ets_fixation_exit(&self.env.resident_ets_registry, 64) {
+                Ok(ready) => (ready, false),
+                Err(Failure::Allocation) => (false, true),
+                Err(failure) => {
+                    panic!("selected exit fixation preparation violates its invariant: {failure:?}")
+                }
+            };
         if ready {
             return Some(prepared);
         }
         let (attempt, delay) = if allocation_refused {
             let attempt = prepared.retry_attempt().saturating_add(1);
-            (attempt, crate::process_kernel::selected_owner_exit_retry_delay_ms(attempt))
+            (
+                attempt,
+                crate::process_kernel::selected_owner_exit_retry_delay_ms(attempt),
+            )
         } else {
             (0, 0)
         };
         self.kernel.park_prepared_selected_owner_exit_retry(
-            prepared, attempt, dreamvm_timer::now_ms().saturating_add(delay),
+            prepared,
+            attempt,
+            dreamvm_timer::now_ms().saturating_add(delay),
         );
         self.schedule_timer_wake(delay);
         None
