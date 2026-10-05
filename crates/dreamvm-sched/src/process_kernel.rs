@@ -149,7 +149,7 @@ use dreamvm_process::{
 use dreamvm_process::{
     ExitReason, ExitStatusReason, MonitorRef, NameRegError, PendingWorkDefaultsStore,
     PendingWorkLimits, ProcessLimit, ProcessServices, ProcessState, ProcessStatus, RegName,
-    ResidentCloseClaim, ResidentOwner, ResidentRetirement, SignalDispatch, SpawnDefaultsStore,
+    ResidentOwner, ResidentRetirement, SignalDispatch, SpawnDefaultsStore,
     SpawnOpts,
 };
 
@@ -11879,7 +11879,7 @@ fn finish_prepared_resident_terminal_with_claim(
     prepared: PreparedResidentTerminal,
     hosts: &mut HostAttachmentStore,
     fibers: &mut NativeFiberRegistry,
-    claim: ResidentCloseClaim,
+    claim: dreamvm_process::ResidentCloseClaim,
 ) -> std::thread::Result<()> {
     let close = lease.begin_close_with_claim(claim);
     finish_prepared_resident_close(close, prepared.into_close(), hosts, fibers)
