@@ -2096,6 +2096,15 @@ dynamic apply/fun calls enter the preloaded
 `erts_internal:system_flag_scheduler_wall_time/1` body. The interpreter
 qualifies its current module owner before replacing the argument prefix;
 autoload keeps the original call arguments and instruction for retry.
+Selected call-trace transactions occupy a fallibly admitted cold slot only
+when a call or return actually needs tracing. Admission precedes generation
+consumption, return-mark withdrawal, status probes and match-program effects.
+Retries retain the same transaction and its existing execution root roles.
+Clear and terminal cancellation withdraw accepted callback and route source
+owners through the existing postlease retirement receipt before releasing the
+slot. Refused slot admission likewise retires the exact route snapshot after
+the lease; an ordinary untraced interpreter carries only the empty thin owner.
+
 The existing normal or tail return boundary retains the public call trace,
 while `kernel_refc` owns enable references and caller-death cleanup.
 

@@ -5958,6 +5958,44 @@ enum SelectedCallTracePurpose {
     },
 }
 
+/// One cold call-trace transaction, admitted before marks or effects move.
+/// The sole populated slot keeps the existing root and retirement authority.
+struct SelectedCallTraceEvaluationOwner(Vec<SelectedCallTraceEvaluationHolder>);
+
+impl SelectedCallTraceEvaluationOwner {
+    fn reserve(resume_ip: usize) -> Result<Vec<SelectedCallTraceEvaluationHolder>, InterpError> {
+        let mut slot = Vec::new();
+        slot.try_reserve_exact(1).map_err(|_| InterpError::SelectedTraceSemanticService {
+            resume_ip,
+            allocation_retry: true,
+        })?;
+        Ok(slot)
+    }
+
+    fn publish(
+        mut slot: Vec<SelectedCallTraceEvaluationHolder>,
+        holder: SelectedCallTraceEvaluationHolder,
+    ) -> Self {
+        debug_assert!(slot.is_empty() && slot.capacity() >= 1);
+        slot.push(holder);
+        Self(slot)
+    }
+}
+
+impl core::ops::Deref for SelectedCallTraceEvaluationOwner {
+    type Target = SelectedCallTraceEvaluationHolder;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0[0]
+    }
+}
+
+impl core::ops::DerefMut for SelectedCallTraceEvaluationOwner {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0[0]
+    }
+}
+
 struct SelectedCallTraceEvaluationHolder {
     purpose: SelectedCallTracePurpose,
     generation: core::num::NonZeroU64,
@@ -13761,7 +13799,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     pending_ets_clear_retirement: Option<ResidentEtsClearRetirementOwner>,
 
     /// Root-free selected call matcher and its destination-build baton.
-    selected_call_trace: Option<SelectedCallTraceEvaluationHolder>,
+    selected_call_trace: Option<SelectedCallTraceEvaluationOwner>,
 
     selected_completed_call_trace_entry: Option<SelectedCompletedCallTraceEntry>,
 
@@ -53887,6 +53925,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .process
                 .next_selected_call_trace_generation
                 .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+            let slot = SelectedCallTraceEvaluationOwner::reserve(self.process.ip)?;
             // All admission checks precede the move of the frame's sole marks.
             let mark = self
                 .process
@@ -53898,7 +53937,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .get()
                 .checked_add(1)
                 .and_then(core::num::NonZeroU64::new);
-            self.process.selected_call_trace = Some(SelectedCallTraceEvaluationHolder {
+            self.process.selected_call_trace = Some(SelectedCallTraceEvaluationOwner::publish(slot, SelectedCallTraceEvaluationHolder {
                 purpose: SelectedCallTracePurpose::Return {
                     frame_depth: depth,
                     caller,
@@ -53931,7 +53970,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 source_cache: Default::default(),
                 expression_result: None,
                 primitive: None,
-            });
+            }));
         }
         loop {
             let holder = self
@@ -55073,11 +55112,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .process
                 .next_selected_call_trace_generation
                 .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+            let slot = match SelectedCallTraceEvaluationOwner::reserve(self.process.ip) {
+                Ok(slot) => slot,
+                Err(error) => {
+                    // This snapshot can become the final program or State owner
+                    // while admission is refused. Retire it after the lease.
+                    self.process.retain_resident_code_mutation_retirement(
+                        ResidentCodeMutationRetirement::CallTraceRoutes(routes),
+                    );
+                    return Err(error);
+                }
+            };
             self.process.next_selected_call_trace_generation = generation
                 .get()
                 .checked_add(1)
                 .and_then(core::num::NonZeroU64::new);
-            self.process.selected_call_trace = Some(SelectedCallTraceEvaluationHolder {
+            self.process.selected_call_trace = Some(SelectedCallTraceEvaluationOwner::publish(slot, SelectedCallTraceEvaluationHolder {
                 purpose: SelectedCallTracePurpose::Entry,
                 generation,
                 resume_ip: self.process.ip,
@@ -55111,7 +55161,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 source_cache: Default::default(),
                 expression_result: None,
                 primitive: None,
-            });
+            }));
         }
 
         loop {
