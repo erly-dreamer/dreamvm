@@ -29,6 +29,12 @@ pub use dreamvm_resources::{
 pub use num_bigint::BigInt;
 
 /// A BEAM exception owned independently of the process that raised it.
+///
+/// Display prints the exception class and a human-readable semantic reason.
+/// Formatting is bounded and reports truncation or unavailable projection
+/// explicitly. Lists may use cons notation; opaque identities use the canonical
+/// identity types' diagnostic notation. The exact reason and stacktrace remain
+/// available independently of this display.
 #[derive(Debug, Clone)]
 pub struct BeamException {
     /// Whether the runner raised an `error`, `exit`, or `throw`.
@@ -41,7 +47,8 @@ pub struct BeamException {
 
 impl std::fmt::Display for BeamException {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}:{:?}", self.class.as_str(), self.reason)
+        write!(formatter, "{}:", self.class.as_str())?;
+        crate::exception_format::reason(&self.reason, formatter)
     }
 }
 
@@ -3852,6 +3859,29 @@ mod tests {
 
     fn materialize(plan: PreparedTermBuildPlan) -> (OwnedTerm, OwnedFixture) {
         materialize_in_domain(plan, VmIdentityDomain::new(), None)
+    }
+
+    #[test]
+    fn beam_exception_display_preserves_compound_reason_semantics() {
+        let source = Arc::new(NifCallTermDocument::map(vec![(
+            Arc::new(NifCallTermDocument::Atom(Atom::known("bad value"))),
+            Arc::new(NifCallTermDocument::cons(
+                Arc::new(NifCallTermDocument::Integer(7_u8.into())),
+                Arc::new(NifCallTermDocument::Nil),
+            )),
+        )]));
+        let recipe = SelectedEncodeRecipe::try_from_owned(source)
+            .unwrap_or_else(|_| panic!("compound exception recipe"));
+        let (roles, plan) = recipe.into_parts();
+        assert!(roles.is_empty());
+        let (reason, _fixture) = materialize(plan);
+        let exception = BeamException {
+            class: ExceptionClass::Error,
+            reason,
+            stacktrace: OwnedTerm::portable_nil(),
+        };
+        assert_eq!(exception.to_string(), "error:#{'bad value'=>[7|[]]}");
+        assert_eq!(exception.to_string(), "error:#{'bad value'=>[7|[]]}");
     }
 
     #[test]

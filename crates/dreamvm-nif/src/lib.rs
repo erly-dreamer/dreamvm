@@ -11,6 +11,7 @@
 
 extern crate self as dreamvm_nif;
 
+mod exception_format;
 mod selected;
 pub use selected::*;
 
