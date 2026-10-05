@@ -560,6 +560,15 @@ impl SelectedTraceMatchProgram {
         Some((node.ordered_variable, node.ordered_map))
     }
 
+    /// Classify an endpoint atom with the table match compiler's grammar.
+    /// This observes syntax only and grants no root or storage authority.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn ordered_endpoint_atom_is_variable(&self, name: &str) -> bool {
+        self.ets_ordered_bounds
+            && (name == "_" || matches!(parse_ets_dollar_var(name), Ok(Some(_))))
+    }
+
     /// Open bounded syntax navigation for ordered table key analysis.
     /// The returned node identifies the immutable, validated clause list.
     #[must_use]
@@ -592,6 +601,50 @@ impl SelectedTraceMatchProgram {
         }
         let mut fields = self.ordered_children(clause)?;
         self.ordered_next_child(&mut fields)
+    }
+
+    /// Retain a sole clause's qualified key from its original immutable source.
+    /// Only the clause-list head and two tuple fields are projected. Descendants
+    /// remain in the same backing, including match variables and opaque owners.
+    #[doc(hidden)]
+    pub fn ordered_single_key_source(
+        &self,
+        node: SelectedTraceProgramNode,
+    ) -> Result<OwnedTerm, SelectedTraceMatchCompileRejection> {
+        let head = self
+            .ordered_single_clause_head()
+            .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?;
+        let (parent, ordinal) = self
+            .program_node_parent_step(node)
+            .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?;
+        if parent != head {
+            return Err(SelectedTraceMatchCompileRejection::SourceProjection);
+        }
+        let path = dreamvm_term::OwnedTermRolePath::root()
+            .cons_head()
+            .and_then(|path| path.tuple_field(0))
+            .and_then(|path| path.tuple_field(ordinal as usize))
+            .map_err(|_| SelectedTraceMatchCompileRejection::Storage)?;
+        let mut paths = Vec::new();
+        paths
+            .try_reserve_exact(1)
+            .map_err(|_| SelectedTraceMatchCompileRejection::Storage)?;
+        if paths.capacity() != 1 {
+            return Err(SelectedTraceMatchCompileRejection::Storage);
+        }
+        paths.push(path);
+        self.source
+            .clone()
+            .select_same_backing_roles(paths.into_boxed_slice())
+            .map_err(|failure| match failure.rejection {
+                dreamvm_term::OwnedTermRoleSelectionRejection::Storage => {
+                    SelectedTraceMatchCompileRejection::Storage
+                }
+                _ => SelectedTraceMatchCompileRejection::SourceProjection,
+            })?
+            .into_roles()
+            .pop()
+            .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)
     }
 
     /// Open an ordered child cursor without traversing the source graph.

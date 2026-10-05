@@ -2264,9 +2264,13 @@ version at that same head slot; no dense object ordinal or saved version is
 published. Each cursor outcome, including refusal, debits its reported work.
 The initial ordered sole-clause key analysis advances one syntax child per
 charged step. A fully bound key returns the terminal marker with its page,
-including when that page fills the limit. Partial-bound least/most selection
-and multi-clause extrema remain an open pagination parity boundary; retaining
-the caller's resume end role alone does not implement that initial analysis.
+including when that page fills the limit. A sole partially bound key retains
+its exact original source role as the visible end condition. Initial traversal
+compares this endpoint through bounded tuple/cons navigation, stopping at the
+first match variable and using the existing arithmetic-order service for
+other leaves. Navigation retains only child ordinals; projected operands use
+the holder's inventoried roots. Resumed internal traversal endpoint checks and
+multi-clause least/most selection remain an open pagination parity boundary.
 
 Selected `ets:select_replace/2` admits write access and rejects bag tables
 before compiling its source. Set, ordered-set, and duplicate-bag tables use
