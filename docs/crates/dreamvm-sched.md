@@ -14,8 +14,9 @@ owns neither resident words nor detached sources. Ordinary taskless refusal
 keeps the original resident reason in the existing owner-exit holder and FIFO.
 The resident seating transaction already reserves discovery capacity for each
 live owner. The prepared relationship publication owner occupies that same cold
-cohort, so idle pending and deferred terminal slots contain no inline fanout
-payload. Final close takes the owner from the cohort for the existing commit or
+cohort. Prepared-close metadata, retry authority, and ordered exit cursors occupy
+that cohort too; pending and deferred slots carry the same thin prepared owner.
+Final close takes the metadata and publication owner for the existing commit or
 contain protocol; its returned retirement still runs after physical close.
 Retries move the same admitted cohort through preparation and close;
 no second cleanup queue or source owner exists. VM halt uses an allocation-free

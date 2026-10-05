@@ -3814,6 +3814,8 @@ pub enum ResidentEtsOperation {
     UpdateCounter,
     /// Update integer fields, supplying a tuple when the key is absent.
     UpdateCounterDefault,
+    UpdateElement,
+    UpdateElementDefault,
     Lookup,
     LookupElement,
     LookupElementDefault,
@@ -3862,6 +3864,7 @@ struct ResidentEtsPointRetirement {
 // The stage carries only immutable owners, cursors and root-index recipes.
 // Counter execution words stay in the separately inventoried holder seats.
 struct ResidentEtsCounterSourceRetirement {
+    element_plan: Option<selected_ets_counter::ElementResultPlan>,
     stage: Option<ResidentEtsStage>,
     input: Option<selected_ets_counter::CounterInput>,
     recipe: Option<selected_ets_counter::CounterRecipe>,
@@ -3882,6 +3885,13 @@ impl ResidentEtsClearRetirementOwner {
         let mut point = self.point.take();
         let mut counter_source = self.counter_source.take();
         for result in [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(
+                    counter_source
+                        .as_mut()
+                        .and_then(|source| source.element_plan.take()),
+                )
+            })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(
                     counter_source
@@ -4370,6 +4380,10 @@ struct ResidentEtsCounterOperation {
 }
 
 struct ResidentEtsCounter {
+    element: bool,
+    element_list: Option<bool>,
+    element_complete: bool,
+    element_plan: Option<selected_ets_counter::ElementResultPlan>,
     operations_root: ProcessWord,
     operations_cursor: Option<ProcessWord>,
     pending_operation: Option<ProcessWord>,
@@ -19464,6 +19478,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     operation,
                     ResidentEtsOperation::UpdateCounter
                         | ResidentEtsOperation::UpdateCounterDefault
+                        | ResidentEtsOperation::UpdateElement
+                        | ResidentEtsOperation::UpdateElementDefault
                         | ResidentEtsOperation::MatchObject
                         | ResidentEtsOperation::Match
                         | ResidentEtsOperation::Select
@@ -19479,6 +19495,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 operation,
                 ResidentEtsOperation::LookupElementDefault
                     | ResidentEtsOperation::UpdateCounterDefault
+                    | ResidentEtsOperation::UpdateElementDefault
             )
             .then_some(self.x_regs[3]),
             result_root: None,
@@ -19512,9 +19529,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             insert_batch: None,
             counter: matches!(
                 operation,
-                ResidentEtsOperation::UpdateCounter | ResidentEtsOperation::UpdateCounterDefault
+                ResidentEtsOperation::UpdateCounter
+                    | ResidentEtsOperation::UpdateCounterDefault
+                    | ResidentEtsOperation::UpdateElement
+                    | ResidentEtsOperation::UpdateElementDefault
             )
             .then(|| ResidentEtsCounter {
+                element: matches!(
+                    operation,
+                    ResidentEtsOperation::UpdateElement
+                        | ResidentEtsOperation::UpdateElementDefault
+                ),
+                element_list: None,
+                element_complete: false,
+                element_plan: None,
                 operations_root: self.x_regs[2],
                 operations_cursor: None,
                 pending_operation: None,
@@ -19526,7 +19554,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 next_field: 0,
                 original_integers: Vec::new(),
                 keypos: None,
-                default_checked: operation == ResidentEtsOperation::UpdateCounter,
+                default_checked: matches!(
+                    operation,
+                    ResidentEtsOperation::UpdateCounter | ResidentEtsOperation::UpdateElement
+                ),
                 phase: ResidentEtsCounterPhase::Project,
                 missing: false,
                 prepared_plan: None,
@@ -19596,6 +19627,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 ))
             };
             let source = ResidentEtsCounterSourceRetirement {
+                element_plan: counter.element_plan.take(),
                 stage,
                 input: counter.input.take(),
                 recipe: counter.recipe.take(),
@@ -19608,7 +19640,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 original_integers: (!counter.original_integers.is_empty())
                     .then(|| std::mem::take(&mut counter.original_integers)),
             };
-            if source.stage.is_some()
+            if source.element_plan.is_some()
+                || source.stage.is_some()
                 || source.input.is_some()
                 || source.recipe.is_some()
                 || source.plan.is_some()
@@ -21610,6 +21643,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     ResidentEtsStage::MissingHashInsert { .. }
                         | ResidentEtsStage::MissingOrderedInsert { .. }
                 );
+                if missing && operation == ResidentEtsOperation::UpdateElement {
+                    return Ok(ResidentEtsAction::Boolean(false));
+                }
                 if missing && operation == ResidentEtsOperation::UpdateCounter {
                     self.finish_ets_badarg(request)?;
                     return Ok(ResidentEtsAction::Badarg);
@@ -23102,6 +23138,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             scope
                 .project_tuple_element_into(row, counter.next_field, &mut field)
                 .map_err(|_| ResidentEtsFailure::Projection)?;
+            if counter.element {
+                counter.fields.push(field);
+                counter.next_field += 1;
+                charged_work = 1;
+                continue;
+            }
             let (integer, work, copy_work) = Self::decode_ets_counter_integer(
                 scope,
                 field,
@@ -23351,6 +23393,152 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .is_none())
     }
 
+    /// Validate one element update per turn and retain arbitrary replacement
+    /// values in the complete point-call root inventory before publication.
+    fn advance_ets_element(
+        &mut self,
+        request: &ResidentEtsRequest,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        budget: usize,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        let phase = self
+            .resident_ets
+            .as_ref()
+            .unwrap()
+            .counter
+            .as_ref()
+            .unwrap()
+            .phase;
+        if phase == ResidentEtsCounterPhase::Project {
+            let (ready, work) = self.project_ets_counter_fields(request, scope, budget)?;
+            if ready {
+                self.resident_ets
+                    .as_mut()
+                    .unwrap()
+                    .counter
+                    .as_mut()
+                    .unwrap()
+                    .phase = ResidentEtsCounterPhase::Decode;
+            }
+            self.charge_reductions(u32::try_from(work).unwrap_or(u32::MAX));
+            return Ok(());
+        }
+        let counter = self
+            .resident_ets
+            .as_mut()
+            .unwrap()
+            .counter
+            .as_mut()
+            .unwrap();
+        if phase == ResidentEtsCounterPhase::Decode {
+            if counter.element_complete {
+                counter.phase = ResidentEtsCounterPhase::Build;
+                return Ok(());
+            }
+            if counter.element_list.is_none() {
+                let arity = scope
+                    .with_term_ref(counter.operations_root, |term| term.tuple_arity())
+                    .map_err(|_| ResidentEtsFailure::Projection)?
+                    .map_err(|_| ResidentEtsFailure::Projection)?;
+                counter.element_list = Some(arity.is_none());
+                if arity.is_none() {
+                    counter.operations_cursor = Some(counter.operations_root);
+                }
+            }
+            let list = counter.element_list.unwrap();
+            let word = if list {
+                let cursor = counter
+                    .operations_cursor
+                    .as_mut()
+                    .ok_or(ResidentEtsFailure::StaleRequest)?;
+                if counter.pending_operation.is_none() {
+                    let mut head = *cursor;
+                    match scope
+                        .project_list_cell_into(cursor, &mut head)
+                        .map_err(|_| ResidentEtsFailure::Projection)?
+                    {
+                        dreamvm_term::RegionSetResidentListCell::Nil => {
+                            counter.operations_cursor = None;
+                            counter.element_complete = true;
+                            self.charge_reductions(1);
+                            return Ok(());
+                        }
+                        dreamvm_term::RegionSetResidentListCell::Improper => {
+                            return Err(ResidentEtsFailure::Badarg);
+                        }
+                        dreamvm_term::RegionSetResidentListCell::Cons => {
+                            counter.pending_operation = Some(head)
+                        }
+                    }
+                }
+                counter.pending_operation.unwrap()
+            } else {
+                counter.operations_root
+            };
+            let arity = scope
+                .with_term_ref(word, |term| term.tuple_arity())
+                .map_err(|_| ResidentEtsFailure::Projection)?
+                .map_err(|_| ResidentEtsFailure::Projection)?;
+            if arity != Some(2) {
+                return Err(ResidentEtsFailure::Badarg);
+            }
+            let mut position = word;
+            let mut value = word;
+            scope
+                .project_tuple_element_into(word, 0, &mut position)
+                .map_err(|_| ResidentEtsFailure::Projection)?;
+            scope
+                .project_tuple_element_into(word, 1, &mut value)
+                .map_err(|_| ResidentEtsFailure::Projection)?;
+            let position = scope
+                .with_term_ref(position, |term| term.as_small())
+                .map_err(|_| ResidentEtsFailure::Projection)?
+                .ok_or(ResidentEtsFailure::Badarg)?;
+            let position = usize::try_from(position).map_err(|_| ResidentEtsFailure::Badarg)?;
+            if position == 0 || position > counter.fields.len() || Some(position) == counter.keypos
+            {
+                return Err(ResidentEtsFailure::Badarg);
+            }
+            counter.fields[position - 1] = value;
+            counter.pending_operation = None;
+            if !list {
+                counter.element_complete = true;
+            }
+            self.charge_reductions(1);
+            return Ok(());
+        }
+        if phase != ResidentEtsCounterPhase::Build {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        if counter.element_plan.is_none() {
+            counter.element_plan = Some(
+                selected_ets_counter::ElementResultPlan::new(
+                    counter.fields.len(),
+                    counter
+                        .missing
+                        .then_some(counter.keypos.ok_or(ResidentEtsFailure::StaleRequest)? - 1),
+                )
+                .map_err(|_| ResidentEtsFailure::Allocation)?,
+            );
+        }
+        let (plan, work) = counter
+            .element_plan
+            .as_mut()
+            .unwrap()
+            .resume(budget)
+            .map_err(|failure| match failure {
+                selected_ets_counter::CounterFailure::Allocation => ResidentEtsFailure::Allocation,
+                _ => ResidentEtsFailure::Projection,
+            })?;
+        if let Some(plan) = plan {
+            counter.prepared_plan = Some(plan);
+            counter.phase = ResidentEtsCounterPhase::Import;
+        }
+        self.charge_reductions(u32::try_from(work).unwrap_or(u32::MAX));
+        Ok(())
+    }
+
     /// Advance the retained counter recipe without any table publication.
     #[doc(hidden)]
     pub fn advance_ets_counter(
@@ -23360,6 +23548,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         budget: usize,
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
+        if self
+            .resident_ets
+            .as_ref()
+            .and_then(|holder| holder.counter.as_ref())
+            .is_some_and(|counter| counter.element)
+        {
+            return self.advance_ets_element(request, scope, budget);
+        }
         let phase = self
             .resident_ets
             .as_ref()
@@ -23537,6 +23733,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         counter.plan = None;
+        counter.element_plan = None;
         counter.prepared_plan = None;
         counter.phase = ResidentEtsCounterPhase::Build;
         Ok(())
@@ -23599,7 +23796,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let holder = self.resident_ets.as_mut().expect("validated holder");
         if !matches!(
             holder.operation,
-            ResidentEtsOperation::UpdateCounter | ResidentEtsOperation::UpdateCounterDefault
+            ResidentEtsOperation::UpdateCounter
+                | ResidentEtsOperation::UpdateCounterDefault
+                | ResidentEtsOperation::UpdateElement
+                | ResidentEtsOperation::UpdateElementDefault
         ) || holder.counter.is_none()
             || holder.result_root.is_none()
             || !matches!(
@@ -23682,6 +23882,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     counter.next_field = 0;
                     counter.recipe = None;
                     counter.plan = None;
+                    counter.element_plan = None;
+                    counter.element_list = None;
+                    counter.element_complete = false;
+                    counter.operations_cursor = None;
+                    counter.pending_operation = None;
                     counter.replacement_root = None;
                     counter.phase = ResidentEtsCounterPhase::Project;
                     counter.prepared_plan = None;
@@ -61748,6 +61953,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("take", 2) => (ResidentEtsOperation::Take, "take"),
                 ("delete", 2) => (ResidentEtsOperation::DeleteKey, "delete"),
                 ("delete_object", 2) => (ResidentEtsOperation::DeleteObject, "delete_object"),
+                ("update_element", 3) => (ResidentEtsOperation::UpdateElement, "update_element"),
+                ("update_element", 4) => {
+                    (ResidentEtsOperation::UpdateElementDefault, "update_element")
+                }
                 ("update_counter", 3) => (ResidentEtsOperation::UpdateCounter, "update_counter"),
                 ("update_counter", 4) => {
                     (ResidentEtsOperation::UpdateCounterDefault, "update_counter")
@@ -62258,17 +62467,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         operation,
                         ResidentEtsOperation::UpdateCounter
                             | ResidentEtsOperation::UpdateCounterDefault
+                            | ResidentEtsOperation::UpdateElement
+                            | ResidentEtsOperation::UpdateElementDefault
                     ) {
                         let keypos = table.keypos();
-                        if !matches!(
-                            table.table_type(),
-                            dreamvm_ets::TableType::Set | dreamvm_ets::TableType::OrderedSet
+                        if matches!(
+                            operation,
+                            ResidentEtsOperation::UpdateCounterDefault
+                                | ResidentEtsOperation::UpdateElementDefault
                         ) {
-                            self.process.resident_ets.as_mut().unwrap().stage =
-                                ResidentEtsStage::Badarg;
-                            continue;
-                        }
-                        if operation == ResidentEtsOperation::UpdateCounterDefault {
                             let arity = with_selected_resident_term(
                                 terms,
                                 self.process.x_regs[3],
@@ -62279,6 +62486,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     ResidentEtsStage::Badarg;
                                 continue;
                             }
+                        }
+                        if !matches!(
+                            table.table_type(),
+                            dreamvm_ets::TableType::Set | dreamvm_ets::TableType::OrderedSet
+                        ) {
+                            self.process.resident_ets.as_mut().unwrap().stage =
+                                ResidentEtsStage::Badarg;
+                            continue;
                         }
                         let counter = self
                             .process
@@ -62735,6 +62950,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 | ResidentEtsOperation::InsertNew
                                 | ResidentEtsOperation::UpdateCounter
                                 | ResidentEtsOperation::UpdateCounterDefault
+                                | ResidentEtsOperation::UpdateElement
+                                | ResidentEtsOperation::UpdateElementDefault
                         ) {
                             ResidentEtsStage::MissingHashInsert {
                                 table,
@@ -62780,6 +62997,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     | ResidentEtsOperation::InsertNew
                                     | ResidentEtsOperation::UpdateCounter
                                     | ResidentEtsOperation::UpdateCounterDefault
+                                    | ResidentEtsOperation::UpdateElement
+                                    | ResidentEtsOperation::UpdateElementDefault
                             ) {
                                 ResidentEtsStage::MissingOrderedInsert { table, step }
                             } else {
@@ -62898,6 +63117,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             | ResidentEtsOperation::InsertNew
                             | ResidentEtsOperation::UpdateCounter
                             | ResidentEtsOperation::UpdateCounterDefault
+                            | ResidentEtsOperation::UpdateElement
+                            | ResidentEtsOperation::UpdateElementDefault
                     );
                     let purpose = if hash_candidates {
                         if inserting {

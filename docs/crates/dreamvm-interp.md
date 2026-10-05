@@ -2173,3 +2173,13 @@ that VM's canonical CodePath and build the path through the retained selected
 compatibility result. Missing or invalid names return `{error, bad_name}`;
 other argument classes execute the genuine OTP wrapper's clause error.
 Local calls in the activated `code` module use the same query producer.
+
+Selected `ets:update_element/3,4` shares the exact point-update route and
+postlease retirement seat with counter updates. Write access precedes default
+validation; the default is validated even for an existing row. Missing rows
+without a default return false before update syntax validation. Existing or
+unpublished default rows retain all arbitrary replacement fields in the
+complete root inventory. A proper list is fully validated before a bounded
+tuple and true answer build, then one generation-qualified atomic publication.
+Repeated positions apply in list order. Stale publication restarts against the
+same table owner; successful publication cannot replay on result retry.

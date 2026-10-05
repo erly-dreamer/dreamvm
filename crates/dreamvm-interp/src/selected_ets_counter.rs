@@ -343,3 +343,68 @@ fn stage_integer(
         }
     }
 }
+
+/// Bounded tuple replacement and boolean answer for the same point publisher.
+/// Source ordinals are original or updated field roots followed by the key.
+pub(super) struct ElementResultPlan {
+    session: SelectedTermBuildSession,
+    fields: usize,
+    key_override: Option<usize>,
+    next: usize,
+}
+
+impl ElementResultPlan {
+    pub(super) fn new(fields: usize, key_override: Option<usize>) -> Result<Self, CounterFailure> {
+        let roots = fields.checked_add(1).ok_or(CounterFailure::Allocation)?;
+        fields.checked_add(3).ok_or(CounterFailure::Allocation)?;
+        Ok(Self {
+            session: SelectedTermBuildSession::with_source_root_count(roots),
+            fields,
+            key_override,
+            next: 0,
+        })
+    }
+
+    pub(super) fn resume(
+        &mut self,
+        budget: usize,
+    ) -> Result<(Option<PreparedTermBuildPlan>, usize), CounterFailure> {
+        let progress = (|| {
+            if self.next == self.fields + 3 {
+                return self.session.finish_bounded(budget.max(1));
+            }
+            let progress = if self.next < self.fields {
+                let role = if self.key_override == Some(self.next) {
+                    self.fields
+                } else {
+                    self.next
+                };
+                self.session.apply_existing_source_root(role)?;
+                SelectedTermBuildProgress::Complete { work: 1 }
+            } else if self.next == self.fields {
+                self.session
+                    .apply_bounded(SelectedTermBuildStep::Tuple(self.fields), budget.max(1))?
+            } else if self.next == self.fields + 1 {
+                self.session.apply_bounded(
+                    SelectedTermBuildStep::Atom(&erly_symbols::Atom::known("true")),
+                    budget.max(1),
+                )?
+            } else {
+                self.session
+                    .apply_bounded(SelectedTermBuildStep::Tuple(2), budget.max(1))?
+            };
+            let work = match progress {
+                SelectedTermBuildProgress::Pending { work } => work,
+                SelectedTermBuildProgress::Complete { work } => {
+                    self.next += 1;
+                    work
+                }
+            };
+            Ok((None, work))
+        })();
+        progress.map_err(|error| match error {
+            RegionSetTermBuildRejection::Allocation => CounterFailure::Allocation,
+            _ => CounterFailure::Badarg,
+        })
+    }
+}

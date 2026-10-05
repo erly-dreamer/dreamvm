@@ -6834,6 +6834,7 @@ pub(crate) enum PreparedResidentTerminalCleanupOwner {
 }
 
 pub(crate) struct PreparedResidentTerminalCleanup {
+    close_state: Option<PreparedSelectedResidentCloseState>,
     owner_exit: Option<dreamvm_process::PreparedSelectedOwnerExit>,
     live_panic_retirement: Option<LivePanicOwnerExitPayload>,
     #[cfg(feature = "beam")]
@@ -6941,6 +6942,7 @@ impl PreparedResidentTerminalCleanup {
 
     fn empty() -> Self {
         Self {
+            close_state: None,
             owner_exit: None,
             live_panic_retirement: None,
             #[cfg(feature = "beam")]
@@ -9557,27 +9559,29 @@ fn assemble_selected_owner_exit_post_close(
     let _ = was_application_controller;
     let mut prepared = prepared;
     prepared.cleanup.install_owner_exit(owner_exit);
-    *post_prepared = Some(PreparedSelectedResidentTerminal {
+    *post_prepared = Some(PreparedSelectedResidentTerminal::new(
         prepared,
-        closing,
-        #[cfg(any(feature = "beam", test))]
-        was_application_controller,
-        containment: false,
-        retry: None,
-        retry_attempt,
-        #[cfg(feature = "beam")]
-        exit_routes: None,
-        #[cfg(feature = "beam")]
-        exit_prepare_cursor: 0,
-        #[cfg(feature = "beam")]
-        exit_publish_cursor: 0,
-        #[cfg(feature = "beam")]
-        exit_port_batch: None,
-        #[cfg(feature = "beam")]
-        scheduler_cleanup_complete: false,
-        #[cfg(feature = "beam")]
-        schedule_close_handed_off: false,
-    });
+        PreparedSelectedResidentCloseState {
+            closing,
+            #[cfg(any(feature = "beam", test))]
+            was_application_controller,
+            containment: false,
+            retry: None,
+            retry_attempt,
+            #[cfg(feature = "beam")]
+            exit_routes: None,
+            #[cfg(feature = "beam")]
+            exit_prepare_cursor: 0,
+            #[cfg(feature = "beam")]
+            exit_publish_cursor: 0,
+            #[cfg(feature = "beam")]
+            exit_port_batch: None,
+            #[cfg(feature = "beam")]
+            scheduler_cleanup_complete: false,
+            #[cfg(feature = "beam")]
+            schedule_close_handed_off: false,
+        },
+    ));
     let _ = reason;
     let _ = retry;
 }
@@ -9811,27 +9815,29 @@ impl Drop for PendingSelectedOwnerExitClaim<'_> {
             let _ = was_application_controller;
             let mut prepared = prepared;
             prepared.cleanup.install_owner_exit(owner_exit);
-            let mut prepared = PreparedSelectedResidentTerminal {
+            let mut prepared = PreparedSelectedResidentTerminal::new(
                 prepared,
-                closing,
-                #[cfg(any(feature = "beam", test))]
-                was_application_controller,
-                containment: true,
-                retry: None,
-                retry_attempt: 0,
-                #[cfg(feature = "beam")]
-                exit_routes: None,
-                #[cfg(feature = "beam")]
-                exit_prepare_cursor: 0,
-                #[cfg(feature = "beam")]
-                exit_publish_cursor: 0,
-                #[cfg(feature = "beam")]
-                exit_port_batch: None,
-                #[cfg(feature = "beam")]
-                scheduler_cleanup_complete: false,
-                #[cfg(feature = "beam")]
-                schedule_close_handed_off: false,
-            };
+                PreparedSelectedResidentCloseState {
+                    closing,
+                    #[cfg(any(feature = "beam", test))]
+                    was_application_controller,
+                    containment: true,
+                    retry: None,
+                    retry_attempt: 0,
+                    #[cfg(feature = "beam")]
+                    exit_routes: None,
+                    #[cfg(feature = "beam")]
+                    exit_prepare_cursor: 0,
+                    #[cfg(feature = "beam")]
+                    exit_publish_cursor: 0,
+                    #[cfg(feature = "beam")]
+                    exit_port_batch: None,
+                    #[cfg(feature = "beam")]
+                    scheduler_cleanup_complete: false,
+                    #[cfg(feature = "beam")]
+                    schedule_close_handed_off: false,
+                },
+            );
             prepared.mark_contained_after_claim();
             let closing = lease.prepare_closing_disposition(
                 &prepared.closing,
@@ -10868,6 +10874,9 @@ enum SelectedScheduledExitTrace {
 /// Selected owner-exit carriers prepared before external cleanup.
 pub(crate) struct PreparedSelectedResidentTerminal {
     prepared: PreparedResidentTerminal,
+}
+
+pub(crate) struct PreparedSelectedResidentCloseState {
     closing: PreparedClosingResident,
     #[cfg(any(feature = "beam", test))]
     was_application_controller: bool,
@@ -10888,7 +10897,41 @@ pub(crate) struct PreparedSelectedResidentTerminal {
     schedule_close_handed_off: bool,
 }
 
+impl std::ops::Deref for PreparedSelectedResidentTerminal {
+    type Target = PreparedSelectedResidentCloseState;
+
+    fn deref(&self) -> &Self::Target {
+        self.prepared
+            .cleanup
+            .close_state
+            .as_ref()
+            .expect("prepared terminal retains its admitted close state")
+    }
+}
+
+impl std::ops::DerefMut for PreparedSelectedResidentTerminal {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.prepared
+            .cleanup
+            .close_state
+            .as_mut()
+            .expect("prepared terminal retains its admitted close state")
+    }
+}
+
 impl PreparedSelectedResidentTerminal {
+    fn new(
+        mut prepared: PreparedResidentTerminal,
+        close_state: PreparedSelectedResidentCloseState,
+    ) -> Self {
+        assert!(
+            prepared.cleanup.close_state.is_none(),
+            "prepared close state enters its admitted cohort once"
+        );
+        prepared.cleanup.close_state = Some(close_state);
+        Self { prepared }
+    }
+
     #[cfg(feature = "beam")]
     pub(crate) fn scheduler_cleanup_complete(&self) -> bool {
         self.scheduler_cleanup_complete
@@ -58066,27 +58109,29 @@ impl ProcessKernel {
                 )
             });
         selected.prepared.cleanup.install_owner_exit(owner_exit);
-        let mut terminal = PreparedSelectedResidentTerminal {
-            prepared: selected.prepared,
-            closing,
-            #[cfg(any(feature = "beam", test))]
-            was_application_controller,
-            containment,
-            retry: selected.retry.take(),
-            retry_attempt: 0,
-            #[cfg(feature = "beam")]
-            exit_routes: None,
-            #[cfg(feature = "beam")]
-            exit_prepare_cursor: 0,
-            #[cfg(feature = "beam")]
-            exit_publish_cursor: 0,
-            #[cfg(feature = "beam")]
-            exit_port_batch: None,
-            #[cfg(feature = "beam")]
-            scheduler_cleanup_complete: false,
-            #[cfg(feature = "beam")]
-            schedule_close_handed_off: false,
-        };
+        let mut terminal = PreparedSelectedResidentTerminal::new(
+            selected.prepared,
+            PreparedSelectedResidentCloseState {
+                closing,
+                #[cfg(any(feature = "beam", test))]
+                was_application_controller,
+                containment,
+                retry: selected.retry.take(),
+                retry_attempt: 0,
+                #[cfg(feature = "beam")]
+                exit_routes: None,
+                #[cfg(feature = "beam")]
+                exit_prepare_cursor: 0,
+                #[cfg(feature = "beam")]
+                exit_publish_cursor: 0,
+                #[cfg(feature = "beam")]
+                exit_port_batch: None,
+                #[cfg(feature = "beam")]
+                scheduler_cleanup_complete: false,
+                #[cfg(feature = "beam")]
+                schedule_close_handed_off: false,
+            },
+        );
         terminal.retain_preclose_panic(source_retirement);
         let selection = terminal.select_supplemental_roles(&mut lease, host_attachments);
         let selection = match selection {
@@ -59440,6 +59485,7 @@ impl ProcessKernel {
             }
             selected.exit_routes = Some(routes);
         }
+        let selected = &mut **selected;
         let routes = selected
             .exit_routes
             .as_mut()
@@ -59582,6 +59628,7 @@ impl ProcessKernel {
     ) -> (bool, std::thread::Result<()>) {
         use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
         let mut first = None;
+        let selected = &mut **selected;
         let Some(routes) = selected.exit_routes.as_mut() else {
             return (true, Ok(()));
         };
@@ -59662,8 +59709,8 @@ impl ProcessKernel {
         &mut self,
         selected: PreparedSelectedResidentTerminal,
     ) {
-        let PreparedSelectedResidentTerminal {
-            mut prepared,
+        let PreparedSelectedResidentTerminal { mut prepared } = selected;
+        let PreparedSelectedResidentCloseState {
             closing,
             #[cfg(any(feature = "beam", test))]
                 was_application_controller: _,
@@ -59671,7 +59718,11 @@ impl ProcessKernel {
             retry,
             retry_attempt: _,
             ..
-        } = selected;
+        } = prepared
+            .cleanup
+            .close_state
+            .take()
+            .expect("final close consumes its admitted close state once");
         let owner_exit = prepared.cleanup.take_owner_exit();
         let _ = retry;
         let pid = prepared.pid.clone();
@@ -59755,8 +59806,8 @@ impl ProcessKernel {
             self.finish_contained_prepared_selected_resident_terminal(selected);
             return;
         }
-        let PreparedSelectedResidentTerminal {
-            mut prepared,
+        let PreparedSelectedResidentTerminal { mut prepared } = selected;
+        let PreparedSelectedResidentCloseState {
             closing,
             #[cfg(any(feature = "beam", test))]
                 was_application_controller: _,
@@ -59764,7 +59815,11 @@ impl ProcessKernel {
             retry,
             retry_attempt: _,
             ..
-        } = selected;
+        } = prepared
+            .cleanup
+            .close_state
+            .take()
+            .expect("final close consumes its admitted close state once");
         let owner_exit = prepared.cleanup.take_owner_exit();
         let _ = retry;
         let pid = prepared.pid.clone();
