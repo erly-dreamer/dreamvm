@@ -3811,6 +3811,8 @@ pub enum ResidentEtsOperation {
     Whereis,
     New,
     All,
+    /// Return a fresh reference and exactly one directory reply per scheduler.
+    InternalRequestAll,
     Info,
     /// Change a table's current name without changing its anonymous identity.
     Rename,
@@ -4303,11 +4305,14 @@ enum ResidentEtsStage {
         candidate_live: bool,
     },
     RawEnd,
-    AllStart,
+    AllStart {
+        request_identity: Option<(dreamvm_term::Ref, usize)>,
+    },
     AllBuild {
         snapshot: ResidentEtsDirectorySnapshot,
         next: usize,
         plan: Option<PreparedTermBuildPlan>,
+        replies: Option<(usize, bool)>,
     },
     InfoBuild {
         value: ResidentEtsInfoValue,
@@ -4941,6 +4946,8 @@ pub enum ResidentEtsAction {
     BuildAllItem,
     /// Publish the completed version-bound table list.
     FinishAll,
+    /// Publish one exact self-reply before advancing its retained progress.
+    PublishAllReply,
     /// Build one frozen scalar or identity `ets:info/2` result.
     BuildInfo,
     /// Freeze one table version and seed a nil tail for binary diagnostics.
@@ -20414,8 +20421,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             select_delete_table: None,
             select_delete: None,
             tail_call: false,
-            stage: if operation == ResidentEtsOperation::All {
-                ResidentEtsStage::AllStart
+            stage: if matches!(
+                operation,
+                ResidentEtsOperation::All | ResidentEtsOperation::InternalRequestAll
+            ) {
+                ResidentEtsStage::AllStart {
+                    request_identity: None,
+                }
             } else if operation == ResidentEtsOperation::CompileMatchSpec {
                 ResidentEtsStage::MatchPatternDetach { table: None }
             } else {
@@ -20833,7 +20845,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        if !matches!(holder.stage, ResidentEtsStage::AllStart) {
+        if !matches!(holder.stage, ResidentEtsStage::AllStart { .. }) {
             return Err(ResidentEtsFailure::StaleRequest);
         }
         let snapshot = holder
@@ -20846,7 +20858,132 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             snapshot,
             next,
             plan: None,
+            replies: None,
         };
+        Ok(())
+    }
+
+    /// Qualify the exact private request operation before any mailbox effect.
+    #[doc(hidden)]
+    pub fn ets_all_is_request(
+        &self,
+        request: &ResidentEtsRequest,
+    ) -> Result<bool, ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        Ok(request.operation == ResidentEtsOperation::InternalRequestAll)
+    }
+
+    /// Observe a previously admitted identity without minting another on retry.
+    #[doc(hidden)]
+    pub fn ets_all_request_identity(
+        &self,
+        request: &ResidentEtsRequest,
+    ) -> Result<Option<(dreamvm_term::Ref, usize)>, ResidentEtsFailure> {
+        if !self.ets_all_is_request(request)? {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        let holder = self.resident_ets.as_ref().expect("validated holder");
+        let ResidentEtsStage::AllStart { request_identity } = &holder.stage else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        Ok(request_identity.clone())
+    }
+
+    /// Retain the sole fresh request identity before reference construction.
+    #[doc(hidden)]
+    pub fn retain_ets_all_request_identity(
+        &mut self,
+        request: &ResidentEtsRequest,
+        reference: dreamvm_term::Ref,
+        schedulers: usize,
+    ) -> Result<(), ResidentEtsFailure> {
+        if !self.ets_all_is_request(request)? || schedulers == 0 {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        let ResidentEtsStage::AllStart { request_identity } = &mut holder.stage else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        if request_identity.is_some() {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        *request_identity = Some((reference, schedulers));
+        Ok(())
+    }
+
+    /// Retain the installed reference and actual VM scheduler reply count.
+    #[doc(hidden)]
+    pub fn begin_ets_all_request(
+        &mut self,
+        request: &ResidentEtsRequest,
+        tail: ProcessWord,
+        reference: ProcessWord,
+        schedulers: usize,
+    ) -> Result<(), ResidentEtsFailure> {
+        if !self.ets_all_is_request(request)? || schedulers == 0 {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        self.begin_ets_all(request, tail)?;
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        holder.key_root = Some(reference);
+        let ResidentEtsStage::AllBuild { replies, .. } = &mut holder.stage else {
+            unreachable!("all request seeded its list")
+        };
+        *replies = Some((schedulers, true));
+        Ok(())
+    }
+
+    /// Lend only inventoried roots for the next still-unpublished self-reply.
+    #[doc(hidden)]
+    pub fn ets_all_reply_roots(
+        &self,
+        request: &ResidentEtsRequest,
+    ) -> Result<(ProcessWord, Option<ProcessWord>), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        let holder = self.resident_ets.as_ref().expect("validated holder");
+        let ResidentEtsStage::AllBuild {
+            next: 0,
+            plan: None,
+            replies: Some((remaining, first)),
+            ..
+        } = &holder.stage
+        else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        if *remaining == 0 {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        Ok((
+            holder.key_root.ok_or(ResidentEtsFailure::StaleRequest)?,
+            if *first {
+                Some(holder.result_root.ok_or(ResidentEtsFailure::StaleRequest)?)
+            } else {
+                None
+            },
+        ))
+    }
+
+    /// Advance only after the exact reserved mailbox publication commits.
+    #[doc(hidden)]
+    pub fn finish_ets_all_reply(
+        &mut self,
+        request: &ResidentEtsRequest,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        let ResidentEtsStage::AllBuild {
+            next: 0,
+            plan: None,
+            replies: Some((remaining, first)),
+            ..
+        } = &mut holder.stage
+        else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        *remaining = remaining
+            .checked_sub(1)
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        *first = false;
         Ok(())
     }
 
@@ -20891,6 +21028,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             snapshot,
             next,
             plan,
+            ..
         } = &mut holder.stage
         else {
             return Err(ResidentEtsFailure::StaleRequest);
@@ -20942,12 +21080,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsStage::AllBuild {
                 next: 0,
                 plan: None,
+                replies: None | Some((0, _)),
                 ..
             }
         ) {
             return Err(ResidentEtsFailure::StaleRequest);
         }
-        let result = holder.result_root.ok_or(ResidentEtsFailure::StaleRequest)?;
+        let result = if holder.operation == ResidentEtsOperation::InternalRequestAll {
+            holder.key_root
+        } else {
+            holder.result_root
+        }
+        .ok_or(ResidentEtsFailure::StaleRequest)?;
+        // The frozen directory can own the last deleted table reference.
+        // Move it into the admitted postlease seat before replacing its stage.
+        self.withdraw_ets_stage_source();
         self.finish_ets_result(request, result)
     }
 
@@ -22611,7 +22758,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsStage::DeleteObjectDetach { .. } => {
                 Ok(ResidentEtsAction::DetachDeleteObject)
             }
-            ResidentEtsStage::AllStart => Ok(ResidentEtsAction::BeginAll),
+            ResidentEtsStage::AllStart { .. } => Ok(ResidentEtsAction::BeginAll),
+            ResidentEtsStage::AllBuild {
+                next: 0,
+                replies: Some((remaining, _)),
+                ..
+            } if *remaining != 0 => Ok(ResidentEtsAction::PublishAllReply),
             ResidentEtsStage::AllBuild { next: 0, .. } => Ok(ResidentEtsAction::FinishAll),
             ResidentEtsStage::AllBuild { .. } => Ok(ResidentEtsAction::BuildAllItem),
             ResidentEtsStage::InfoBuild { .. }
@@ -65190,6 +65342,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             match (func_name, arity) {
                 ("new", 2) => (ResidentEtsOperation::New, "new"),
                 ("all", 0) => (ResidentEtsOperation::All, "all"),
+                ("internal_request_all", 0) => (
+                    ResidentEtsOperation::InternalRequestAll,
+                    "internal_request_all",
+                ),
                 ("info", 1 | 2) => (ResidentEtsOperation::Info, "info"),
                 ("whereis", 1) => (ResidentEtsOperation::Whereis, "whereis"),
                 ("rename", 2) => (ResidentEtsOperation::Rename, "rename"),
@@ -67191,7 +67347,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Some(
                     ResidentEtsStage::RawStart { .. }
                     | ResidentEtsStage::RawKeys { .. }
-                    | ResidentEtsStage::AllStart
+                    | ResidentEtsStage::AllStart { .. }
                     | ResidentEtsStage::AllBuild { .. }
                     | ResidentEtsStage::InfoBuild { .. }
                     | ResidentEtsStage::FixationBuild { .. }

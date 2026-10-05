@@ -29322,8 +29322,69 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Err(failure) => abort(task, request, failure),
             },
             Action::BeginAll => {
+                let is_request = match task.interp.ets_all_is_request(&request) {
+                    Ok(value) => value,
+                    Err(failure) => return abort(task, request, failure),
+                };
+                let prepared_request = if is_request {
+                    let identity = match task.interp.ets_all_request_identity(&request) {
+                        Ok(identity) => identity,
+                        Err(failure) => return abort(task, request, failure),
+                    };
+                    let (reference, schedulers) = if let Some(identity) = identity {
+                        identity
+                    } else {
+                        let Some(vm) = self.vm_registries else {
+                            return abort(task, request, Failure::Projection);
+                        };
+                        let schedulers = vm
+                            .total_schedulers
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        if schedulers == 0 {
+                            return abort(task, request, Failure::Projection);
+                        }
+                        let reference = self.context.state.mint_ref();
+                        if let Err(failure) = task.interp.retain_ets_all_request_identity(
+                            &request,
+                            reference.clone(),
+                            schedulers,
+                        ) {
+                            return abort(task, request, failure);
+                        }
+                        (reference, schedulers)
+                    };
+                    let plan = match PreparedTermBuildPlan::build(0, move |builder, _| {
+                        let reference = builder.reference(reference)?;
+                        builder.select_result(reference)
+                    }) {
+                        Ok(plan) => plan,
+                        Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
+                            return RunningResidentMaterialization::Retry(request);
+                        }
+                        Err(_) => return abort(task, request, Failure::Projection),
+                    };
+                    let built =
+                        match self.build_running_ets_all_term(task, heap_scope, plan, Vec::new()) {
+                            Ok(built) => built,
+                            Err(Failure::Allocation | Failure::RootInventory) => {
+                                return RunningResidentMaterialization::Retry(request);
+                            }
+                            Err(failure) => return abort(task, request, failure),
+                        };
+                    let mut reference = heap_scope.nil();
+                    built.publish_into(&mut reference);
+                    Some((reference, schedulers))
+                } else {
+                    None
+                };
                 let tail = heap_scope.nil();
-                match task.interp.begin_ets_all(&request, tail) {
+                let result = match prepared_request {
+                    Some((reference, schedulers)) => task
+                        .interp
+                        .begin_ets_all_request(&request, tail, reference, schedulers),
+                    None => task.interp.begin_ets_all(&request, tail),
+                };
+                match result {
                     Ok(()) => RunningResidentMaterialization::Installed,
                     Err(Failure::Allocation | Failure::RootInventory) => {
                         RunningResidentMaterialization::Retry(request)
@@ -29331,9 +29392,89 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Err(failure) => abort(task, request, failure),
                 }
             }
+            Action::PublishAllReply => {
+                let (reference, list) = match task.interp.ets_all_reply_roots(&request) {
+                    Ok(roots) => roots,
+                    Err(failure) => return abort(task, request, failure),
+                };
+                let mut pins = Vec::new();
+                let count = 1 + usize::from(list.is_some());
+                if pins.try_reserve_exact(count).is_err() {
+                    return RunningResidentMaterialization::Retry(request);
+                }
+                for word in core::iter::once(reference).chain(list) {
+                    let pin = match heap_scope.with_term_ref(word, |value| {
+                        dreamvm_gc::ProcessTermScope::pin_term_ref(&value)
+                    }) {
+                        Ok(Ok(pin)) => pin,
+                        _ => return abort(task, request, Failure::Projection),
+                    };
+                    pins.push(pin);
+                }
+                let plan = match PreparedTermBuildPlan::build(count, |builder, roots| {
+                    let reference = builder.existing(
+                        roots
+                            .get(0)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let list = if count == 2 {
+                        builder.existing(
+                            roots
+                                .get(1)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?
+                    } else {
+                        builder.nil()?
+                    };
+                    let reply = builder.tuple(&[reference, list])?;
+                    builder.select_result(reply)
+                }) {
+                    Ok(plan) => plan,
+                    Err(RegionSetTermBuildRejection::Allocation) => {
+                        return RunningResidentMaterialization::Retry(request);
+                    }
+                    Err(_) => return abort(task, request, Failure::Projection),
+                };
+                let mut output = Vec::new();
+                if output.try_reserve_exact(1).is_err() || output.capacity() != 1 {
+                    return RunningResidentMaterialization::Retry(request);
+                }
+                output.push(heap_scope.non_value());
+                let mut output = output.into_boxed_slice();
+                let reservation = match self.process_mut().inbox.reserve_message_insertion(
+                    dreamvm_process::InboxMessageTokenPurpose::Preserve,
+                    false,
+                    1,
+                ) {
+                    Ok(reservation) => reservation,
+                    Err(_) => return RunningResidentMaterialization::Retry(request),
+                };
+                let built = match self.build_running_ets_all_term(task, heap_scope, plan, pins) {
+                    Ok(built) => built,
+                    Err(failure) => {
+                        self.process_mut()
+                            .inbox
+                            .cancel_message_insertion(reservation)
+                            .expect("exclusive all-request publication remains unpublished");
+                        return match failure {
+                            Failure::Allocation | Failure::RootInventory => {
+                                RunningResidentMaterialization::Retry(request)
+                            }
+                            failure => abort(task, request, failure),
+                        };
+                    }
+                };
+                built.publish_into(&mut output[0]);
+                self.process_mut()
+                    .inbox
+                    .publish_reserved_messages(reservation, output, None);
+                task.interp
+                    .finish_ets_all_reply(&request)
+                    .expect("exact all-request progress advances only after committed publication");
+                task.interp.charge_reductions(1);
+                RunningResidentMaterialization::Installed
+            }
             Action::BuildAllItem => {
-                use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as BuildFailure;
-
                 let (tail, plan) = match task.interp.take_ets_all_build(&request) {
                     Ok(build) => build,
                     Err(Failure::Allocation | Failure::RootInventory) => {
@@ -29347,63 +29488,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Ok(Ok(pin)) => pin,
                     Ok(Err(_)) | Err(_) => return abort(task, request, Failure::Projection),
                 };
-                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                let root_plan =
-                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-                let atom_table = self.context.state.arc_atom_table();
-                let attempt = self.with_running_root_inventory(
-                    task,
-                    x_extent,
-                    y_extent,
-                    root_plan,
-                    |term_lease, inventory| {
-                        let mut retained_zero_roots = None;
-                        let prepared = heap_scope.prepare_term_build_with_pins(
-                            term_lease,
-                            plan,
-                            vec![pin],
-                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-                            |admission| {
-                                let inventory = inventory.admit(admission)?;
-                                let (roots, zero_roots) =
-                                    inventory.into_process_region_install_parts();
-                                retained_zero_roots = Some(zero_roots);
-                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-                            },
-                        );
-                        let prepared = match prepared {
-                            Ok(prepared) => prepared,
-                            Err(BuildFailure::Inventory(_)) => {
-                                return Err(Failure::RootInventory);
-                            }
-                            Err(BuildFailure::RootScratchAllocationFailure)
-                            | Err(BuildFailure::Plan(
-                                dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
-                            )) => return Err(Failure::Allocation),
-                            Err(
-                                BuildFailure::TermDomain(_)
-                                | BuildFailure::Pins(_)
-                                | BuildFailure::Plan(_),
-                            ) => return Err(Failure::HeapInstall),
-                        };
-                        let retained_zero_roots = retained_zero_roots
-                            .expect("an ETS all/0 cell build admitted every running root");
-                        let commit = prepared.build().map_err(|rejection| match rejection {
-                            dreamvm_term::RegionSetTermBuildRejection::Allocation => {
-                                Failure::Allocation
-                            }
-                            _ => Failure::HeapInstall,
-                        })?;
-                        let (built, _objects, _words, retirement_incident) = commit.into_parts();
-                        drop(retained_zero_roots);
-                        if retirement_incident {
-                            return Err(Failure::HeapInstall);
-                        }
-                        Ok(built)
-                    },
-                );
+                let mut pins = Vec::new();
+                if pins.try_reserve_exact(1).is_err() {
+                    return RunningResidentMaterialization::Retry(request);
+                }
+                pins.push(pin);
+                let attempt = self.build_running_ets_all_term(task, heap_scope, plan, pins);
                 match attempt {
-                    Ok(Ok(built)) => {
+                    Ok(built) => {
                         let mut result = heap_scope.nil();
                         built.publish_into(&mut result);
                         match task.interp.finish_ets_all_item(&request, result) {
@@ -29414,10 +29506,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             Err(failure) => abort(task, request, failure),
                         }
                     }
-                    Ok(Err(Failure::Allocation | Failure::RootInventory)) | Err(_) => {
+                    Err(Failure::Allocation | Failure::RootInventory) => {
                         RunningResidentMaterialization::Retry(request)
                     }
-                    Ok(Err(failure)) => abort(task, request, failure),
+                    Err(failure) => abort(task, request, failure),
                 }
             }
             Action::FinishAll => match task.interp.finish_ets_all(&request) {
@@ -30677,6 +30769,71 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 task.interp.clear_resident_introspect_source();
                 Err(failure)
             }
+        }
+    }
+
+    // Same canonical prepared-plan installer as AllBuild; no alternate term authority.
+    fn build_running_ets_all_term(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        plan: PreparedTermBuildPlan,
+        pins: Vec<RegionSetPinnedTerm>,
+    ) -> Result<dreamvm_gc::ProcessBuiltTerm, dreamvm_interp::ResidentEtsFailure> {
+        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as BuildFailure;
+        use dreamvm_interp::ResidentEtsFailure as Failure;
+        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+        let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        let atom_table = self.context.state.arc_atom_table();
+        let attempt = self.with_running_root_inventory(
+            task,
+            x_extent,
+            y_extent,
+            root_plan,
+            |term_lease, inventory| {
+                let mut retained_zero_roots = None;
+                let prepared = heap_scope.prepare_term_build_with_pins(
+                    term_lease,
+                    plan,
+                    pins,
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                    |admission| {
+                        let inventory = inventory.admit(admission)?;
+                        let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                        retained_zero_roots = Some(zero_roots);
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                    },
+                );
+                let prepared = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(BuildFailure::Inventory(_)) => {
+                        return Err(Failure::RootInventory);
+                    }
+                    Err(BuildFailure::RootScratchAllocationFailure)
+                    | Err(BuildFailure::Plan(
+                        dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
+                    )) => return Err(Failure::Allocation),
+                    Err(
+                        BuildFailure::TermDomain(_) | BuildFailure::Pins(_) | BuildFailure::Plan(_),
+                    ) => return Err(Failure::HeapInstall),
+                };
+                let retained_zero_roots = retained_zero_roots
+                    .expect("an ETS all/0 cell build admitted every running root");
+                let commit = prepared.build().map_err(|rejection| match rejection {
+                    dreamvm_term::RegionSetTermBuildRejection::Allocation => Failure::Allocation,
+                    _ => Failure::HeapInstall,
+                })?;
+                let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                drop(retained_zero_roots);
+                if retirement_incident {
+                    return Err(Failure::HeapInstall);
+                }
+                Ok(built)
+            },
+        );
+        match attempt {
+            Ok(result) => result,
+            Err(_) => Err(Failure::RootInventory),
         }
     }
 

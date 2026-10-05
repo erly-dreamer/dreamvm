@@ -184,8 +184,12 @@ construction boundary.
 The process boundary also completes `ets:internal_request_all/0`: ETS supplies
 the node-local directory snapshot, while the interpreter uses the live process
 table to mint the request reference and enqueue the exact scheduler-count
-reply messages before returning it. Keeping that step here avoids giving the
-storage crate process-mailbox authority.
+reply messages before returning it. The single canonical directory is carried
+in one reply and the remaining replies carry empty lists; the unordered reply
+union contains each public handle once. Each mailbox credit and complete result
+plan precedes its publication, and retained progress advances only afterward.
+The frozen directory retires through the existing postlease ETS cleanup seat.
+Keeping that step here avoids giving storage process-mailbox authority.
 
 ## Generated object inspection boundary
 
