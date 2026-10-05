@@ -273,9 +273,11 @@ pub(crate) fn is_closed_handle_pub(rref: &dreamvm_term::ResourceRef) -> bool {
 }
 
 /// Exact VM-local classic socket retained by a selected file transfer.
-/// This capability owns the existing socket state, not a descriptor copy.
+/// Live capabilities own the existing socket state, not a descriptor copy.
+/// Closed typed allocations retain only the closed classification, so argument
+/// and file-controller validation precede the socket's `einval` reply.
 #[doc(hidden)]
-pub struct SelectedClassicSendfileSocket(Resource<SocketState>);
+pub struct SelectedClassicSendfileSocket(Option<Resource<SocketState>>);
 
 /// Qualify a classic socket in the current VM's canonical TCP registry.
 #[doc(hidden)]
@@ -283,7 +285,13 @@ pub struct SelectedClassicSendfileSocket(Resource<SocketState>);
 pub fn select_classic_sendfile_socket(
     reference: &dreamvm_term::ResourceRef,
 ) -> Option<SelectedClassicSendfileSocket> {
-    lookup_socket(reference).map(SelectedClassicSendfileSocket)
+    if let Some(socket) = lookup_socket(reference) {
+        return Some(SelectedClassicSendfileSocket(Some(socket)));
+    }
+    // A closed allocation retains its own typed provenance. Do not downcast
+    // an unregistered live allocation, which could belong to another VM.
+    (reference.is_closed() && Resource::<SocketState>::from_resource_ref(reference).is_ok())
+        .then_some(SelectedClassicSendfileSocket(None))
 }
 
 impl SelectedClassicSendfileSocket {
@@ -292,7 +300,11 @@ impl SelectedClassicSendfileSocket {
     /// # Errors
     /// Returns the canonical socket error without changing its owner.
     pub fn check_owner(&self, caller: &dreamvm_term::Pid) -> Result<(), erly_symbols::Atom> {
-        self.0
+        let socket = self
+            .0
+            .as_ref()
+            .ok_or_else(|| erly_symbols::Atom::known("einval"))?;
+        socket
             .with_value(|socket| socket.owner().as_ref() == Some(caller))
             .map_err(|_| atom_closed())?
             .then_some(())
@@ -323,8 +335,8 @@ impl SelectedClassicSendfileSocket {
         F: FnOnce() -> Result<std::os::fd::OwnedFd, std::io::Error> + Send + 'static,
     {
         self.check_owner(&caller)?;
-        let (inner, timeout, close) = self
-            .0
+        let socket = self.0.ok_or_else(|| erly_symbols::Atom::known("einval"))?;
+        let (inner, timeout, close) = socket
             .with_value(|state| {
                 (
                     state.clone_inner(),

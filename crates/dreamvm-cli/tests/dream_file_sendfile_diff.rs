@@ -24,6 +24,7 @@ main(_) ->
     run_case(Path, Content, partial),
     run_case(Path, Content, bad_option),
     run_case(Path ++ ".missing", Content, missing),
+    run_closed_before_case(Path),
     run_close_case(Path),
     ok = file:delete(Path),
     halt(0).
@@ -92,6 +93,25 @@ run_case(Path, Content, Mode) ->
               [Mode, Result,
                {Received =:= Expected,
                 case Received of timeout -> timeout; _ -> byte_size(Received) end}]).
+
+%% A closed classic port is still a typed socket operand. With valid raw
+%% file arguments, prim_inet:sendfile sees port_info(...,connected)=undefined
+%% and returns einval before admitting a transfer.
+run_closed_before_case(Path) ->
+    {ok, Listener} = gen_tcp:listen(
+                       0, [binary, {active, false}, {ip, {127,0,0,1}},
+                           {reuseaddr, true}]),
+    {ok, Port} = inet:port(Listener),
+    {ok, Client} = gen_tcp:connect(
+                     {127,0,0,1}, Port, [binary, {active, false}], 5000),
+    {ok, Peer} = gen_tcp:accept(Listener, 5000),
+    {ok, Fd} = file:open(Path, [read, raw, binary]),
+    ok = gen_tcp:close(Client),
+    Result = file:sendfile(Fd, Client, 0, 1, [{chunk_size, 4}]),
+    ok = file:close(Fd),
+    ok = gen_tcp:close(Peer),
+    ok = gen_tcp:close(Listener),
+    io:format("file_sendfile_closed_before|~0p~n", [Result]).
 
 %% The writer opens both handles itself, preserving raw-file and socket
 %% controller identity. Tiny buffers and a peer which stops after one prefix
@@ -175,6 +195,7 @@ fn classic_file_sendfile_wrappers_match_otp() {
             "file_sendfile_partial|{ok,12}|{true,12}",
             "file_sendfile_bad_option|{error,badarg}|{true,0}",
             "file_sendfile_missing|{error,enoent}|{true,0}",
+            "file_sendfile_closed_before|{error,einval}",
             "file_sendfile_local_close|{{error,closed},ok,normal}",
         ],
         "sanity: pinned OTP classic file sendfile baseline changed:\n{otp:#?}"
