@@ -284,7 +284,7 @@ of PID/count entries and rejects a changed revision without discarding copied
 sources. Result builders borrow the completed observation while its exact
 table remains retained until postlease retirement. The scalar `fixed` query
 reads the canonical total directly. The old eager PID-list snapshot is removed;
-safe-fixed result encoding still awaits the interpreter consumer.
+safe-fixed result encoding uses the interpreter's bounded info consumer.
 
 Hash pagination uses the canonical HAMT head's sixteen low-hash-nibble slots.
 These physical bucket identities survive insertion, fixed deleted anchors,

@@ -537,6 +537,35 @@ table_info() ->
         ets:safe_fixtable(T, false),
         Refixed = {ets:info(T, fixed), ets:info(T, safe_fixed)},
         {Unfixed, FixedShape, Refixed}
+    end),
+    p("info_nested_exit_and_fixed_walk", fun() ->
+        T = ets:new(t, [set, public]),
+        [ets:insert(T, {K, K}) || K <- lists:seq(1, 6)],
+        true = ets:safe_fixtable(T, true),
+        true = ets:safe_fixtable(T, true),
+        {Time, [{_, 2}]} = ets:info(T, safe_fixed_monotonic_time),
+        Parent = self(),
+        {Child, Monitor} = spawn_monitor(fun() ->
+            true = ets:safe_fixtable(T, true),
+            true = ets:safe_fixtable(T, true),
+            Parent ! {fixed, self()},
+            receive finish -> ok end
+        end),
+        receive {fixed, Child} -> ok after 3000 -> error(fix_timeout) end,
+        {Time, Counts} = ets:info(T, safe_fixed_monotonic_time),
+        Walk = fun W('$end_of_table', Acc) -> lists:sort(Acc);
+                   W(K, Acc) -> ets:delete(T, K), W(ets:next(T, K), [K | Acc])
+               end,
+        Seen = Walk(ets:first(T), []),
+        Child ! finish,
+        receive {'DOWN', Monitor, process, Child, normal} -> ok
+        after 3000 -> error(exit_timeout) end,
+        {Time, [{_, 2}]} = ets:info(T, safe_fixed_monotonic_time),
+        true = ets:safe_fixtable(T, false),
+        {Time, [{_, 1}]} = ets:info(T, safe_fixed_monotonic_time),
+        true = ets:delete_all_objects(T),
+        true = ets:safe_fixtable(T, false),
+        {lists:sort([N || {_, N} <- Counts]), Seen, ets:info(T, safe_fixed)}
     end).
 
 %% ---- fun2ms feeding select ----
