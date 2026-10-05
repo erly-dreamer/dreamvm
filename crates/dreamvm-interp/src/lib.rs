@@ -23307,7 +23307,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             let pattern_kind = holder.pagination_request.expect("page request").pattern;
             let plan = match PreparedTermBuildPlan::build(1, |builder, roots| {
-                let pattern = builder.existing(roots[0])?;
+                let pattern = builder.existing(roots.get(0).expect("one exact pattern root"))?;
                 let guards = builder.nil()?;
                 let expression = builder.atom(Atom::known(
                     if pattern_kind == ResidentEtsPagePattern::Match {
@@ -23316,9 +23316,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         "$_"
                     },
                 ))?;
-                let body = builder.list(&[expression])?;
+                let body = builder.cons(expression, guards)?;
                 let clause = builder.tuple(&[pattern, guards, body])?;
-                let source = builder.list(&[clause])?;
+                let source = builder.cons(clause, guards)?;
                 builder.select_result(source)
             }) {
                 Ok(plan) => plan,

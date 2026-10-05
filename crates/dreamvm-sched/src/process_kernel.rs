@@ -48468,6 +48468,7 @@ impl ProcessKernel {
             return Ok(false);
         };
         let mut completion = Some(completion);
+        let mut allocation_refused = false;
         let admitted = lease
             .with_active_beam(|scope| {
                 let (task, _heap_scope, _store_roots, mut resident) = scope.into_parts();
@@ -48475,9 +48476,10 @@ impl ProcessKernel {
                     || resident.process().pending_trap.is_none()
                     || task.pending_resident_materialization.is_some()
                 {
-                    return Some(false);
+                    return None;
                 }
                 if task.pending_resident_materialization.try_admit().is_err() {
+                    allocation_refused = true;
                     return None;
                 }
                 let crate::io::SelectedInetControlQuiesced {
@@ -48539,7 +48541,12 @@ impl ProcessKernel {
                 lease
                     .restore_origin()
                     .expect("a rejected inet completion restores its exact old-owner seat");
-                Err(completion.expect("admission refusal preserves the original inet completion"))
+                if allocation_refused {
+                    Err(completion
+                        .expect("admission refusal preserves the original inet completion"))
+                } else {
+                    Ok(false)
+                }
             }
         }
     }
