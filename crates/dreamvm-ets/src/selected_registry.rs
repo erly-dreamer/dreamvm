@@ -1908,10 +1908,10 @@ impl ResidentEtsTable {
 
     /// Freeze one metadata or scalar `ets:info/2` result from this live table.
     ///
-    /// `binary` and `stats` intentionally return a snapshot with no scalar
-    /// value. Their table-owned traversals are driven separately so neither
-    /// can monopolize a scheduler slice. No selected fixation producer exists
-    /// yet, therefore all three fixation observations are truthfully `false`.
+    /// `binary`, `stats`, `safe_fixed`, and `safe_fixed_monotonic_time`
+    /// return no scalar value. Their bounded observations are driven separately
+    /// so neither row nor fixer traversal monopolizes a scheduler slice.
+    /// Use [`Self::prepare_fixation_observation`] for fixation fields.
     pub fn snapshot_info(&self, item: ResidentEtsInfoItem) -> ResidentEtsInfoSnapshot {
         let object_count = || match &self.storage {
             ResidentEtsTableStorage::Hash(table) => table.snapshot().object_count(),
@@ -1932,11 +1932,7 @@ impl ResidentEtsTable {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 Some(ResidentEtsInfoValue::Boolean(metadata.fixation.total != 0))
             }
-            ResidentEtsInfoItem::SafeFixed | ResidentEtsInfoItem::SafeFixedMonotonicTime => {
-                // The bounded info producer consumes prepare_fixation_observation.
-                // Until that producer is joined, unfixed observations are false.
-                Some(ResidentEtsInfoValue::Boolean(false))
-            }
+            ResidentEtsInfoItem::SafeFixed | ResidentEtsInfoItem::SafeFixedMonotonicTime => None,
             ResidentEtsInfoItem::Heir => {
                 let metadata = self
                     .metadata

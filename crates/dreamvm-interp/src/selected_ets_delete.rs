@@ -2,6 +2,40 @@
 use super::*;
 use dreamvm_term::{OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace};
 
+fn predicate_entry_mfa(ets: &ResidentEtsHolder) -> Option<(&'static str, u32)> {
+    if let Some(request) = &ets.pagination_request {
+        if !matches!(request.arity, 1 | 3)
+            || !matches!(
+                ets.operation,
+                ResidentEtsOperation::Select | ResidentEtsOperation::SelectReverse
+            )
+        {
+            return None;
+        }
+        let function = match request.pattern {
+            ResidentEtsPagePattern::Match => "match",
+            ResidentEtsPagePattern::Object => "match_object",
+            ResidentEtsPagePattern::Select => {
+                if ets.operation == ResidentEtsOperation::SelectReverse {
+                    "select_reverse"
+                } else {
+                    "select"
+                }
+            }
+        };
+        return Some((function, request.arity));
+    }
+    Some(match ets.operation {
+        ResidentEtsOperation::Select => ("select", 2),
+        ResidentEtsOperation::SelectReverse => ("select_reverse", 2),
+        ResidentEtsOperation::SelectCount => ("select_count", 2),
+        ResidentEtsOperation::SelectReplace => ("select_replace", 2),
+        ResidentEtsOperation::SelectDelete => ("internal_select_delete", 2),
+        ResidentEtsOperation::RunMatchSpec => ("match_spec_run_r", 3),
+        _ => return None,
+    })
+}
+
 pub(super) struct Publication {
     pub(super) table: Arc<ResidentEtsTable>,
     matched: Vec<dreamvm_term::OwnedTerm>,
@@ -910,19 +944,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .as_ref()
             .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
         if module != "ets"
-            || !matches!(
-                (function, ets.operation, arity),
-                ("select", ResidentEtsOperation::Select, 2)
-                    | ("select_reverse", ResidentEtsOperation::SelectReverse, 2)
-                    | ("select_count", ResidentEtsOperation::SelectCount, 2)
-                    | ("select_replace", ResidentEtsOperation::SelectReplace, 2)
-                    | (
-                        "internal_select_delete",
-                        ResidentEtsOperation::SelectDelete,
-                        2
-                    )
-                    | ("match_spec_run_r", ResidentEtsOperation::RunMatchSpec, 3)
-            )
+            || predicate_entry_mfa(ets) != Some((function, arity))
             || ets.generation != *ets_generation
             || ets.resume_ip != self.process.ip
             || holder.resume_ip != self.process.ip
@@ -1007,6 +1029,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if !program.is_ets_match_spec() {
                 return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
             }
+            let (function, arity) = predicate_entry_mfa(ets)
+                .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
             let generation = self
                 .process
                 .next_selected_call_trace_generation
@@ -1027,18 +1051,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     provider_generation: 0,
                     tracee: self.process.pid.clone(),
                     module: Atom::known("ets"),
-                    function: Atom::known(match ets.operation {
-                        ResidentEtsOperation::Select => "select",
-                        ResidentEtsOperation::SelectReverse => "select_reverse",
-                        ResidentEtsOperation::SelectReplace => "select_replace",
-                        ResidentEtsOperation::RunMatchSpec => "match_spec_run_r",
-                        _ => "internal_select_delete",
-                    }),
-                    arity: if ets.operation == ResidentEtsOperation::RunMatchSpec {
-                        3
-                    } else {
-                        2
-                    },
+                    function: Atom::known(function),
+                    arity,
                     routes: Vec::new(),
                     supports_exception_trace: false,
                     include_global: false,
