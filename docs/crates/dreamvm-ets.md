@@ -256,3 +256,15 @@ The interpreter clear-progress and raw-live consumers, non-owner exit release
 and fixation info encoding are still unjoined; `safe_fixtable/2` remains
 inactive. Ordinary unfixed mutations
 retain their existing behavior.
+
+Exit fixation preparation admits the existing live directory handle snapshot
+before irreversible cleanup. Subsequent steps resolve nonreused internal
+identities, so rename or atom reuse cannot redirect the release. Each retained
+receipt removes the exiting caller's whole nested count through the same
+revision and hash-generation gates; this cleanup purpose does not require the
+caller's current private-table read access. A stale request can be prepared
+again while its old sources remain explicitly owned for postlease retirement.
+The terminal consumer must settle and retire each receipt and displaced
+version before advancing the next identity, then run owner deletion or heir
+transfer. The scheduler exit consumer and fixation-info encoding remain
+unjoined, so fixation dispatch remains inactive.

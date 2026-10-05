@@ -142,6 +142,12 @@ impl ResidentEtsDirectorySnapshot {
         self.entries.is_empty()
     }
 
+    /// Internal nonreused identity at one admitted live-directory ordinal.
+    #[must_use]
+    pub fn table_id(&self, ordinal: usize) -> Option<TableId> {
+        self.entries.get(ordinal).map(|(id, _)| *id)
+    }
+
     /// Borrow one handle in deterministic table-creation order.
     #[must_use]
     pub fn handle(&self, ordinal: usize) -> Option<&ResidentEtsPublicHandle> {
@@ -353,21 +359,6 @@ pub enum ResidentEtsRawKeyRejection {
 }
 
 impl ResidentEtsRawKeyCursor {
-    /// Advance by at most one table object and return its independently owned key.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Allocation` when snapshot traversal or key selection cannot
-    /// reserve storage, or `Projection` if a stored object violates its tuple
-    /// contract. A refused key selection retains that exact object for retry.
-    // This fallible cursor must retain a refused object rather than advance an
-    // Iterator<Item = Result<...>> past the source on its next call.
-    #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> Result<Option<OwnedTerm>, ResidentEtsRawKeyRejection> {
-        self.next_with_liveness()
-            .map(|step| step.map(|(key, _live)| key))
-    }
-
     /// Advance one canonical key seat, retaining deleted-anchor qualification.
     /// `live = false` validates a navigation anchor but is never a returned row.
     ///
@@ -1311,9 +1302,57 @@ pub struct ResidentEtsPreparedFixation {
     caller: Pid,
     super_user: bool,
     fix: bool,
+    release_all: bool,
     time: ResidentEtsFixationTime,
     prepared: Option<ResidentEtsFixationPreparation>,
     retired_processes: Vec<(Pid, u64)>,
+}
+
+/// Admitted current live identities for one process's preclose fixation release.
+/// No object rows or table owners are frozen in this directory cohort.
+#[doc(hidden)]
+#[must_use = "exit fixation identities must be consumed or retired"]
+pub struct ResidentEtsFixationExitScan {
+    caller: Pid,
+    snapshot: ResidentEtsDirectorySnapshot,
+    next: usize,
+}
+
+impl ResidentEtsFixationExitScan {
+    /// Maximum table-release receipts in this admitted live identity cohort.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.snapshot.len()
+    }
+
+    /// Whether the admitted live identity cohort contains no tables.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.snapshot.is_empty()
+    }
+
+    /// Retire admitted public handle shells after the resident lease ends.
+    ///
+    /// # Errors
+    /// Returns a contained backing-owner cleanup incident.
+    pub fn retire(self) -> std::thread::Result<()> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
+    }
+}
+
+/// One bounded live-directory exit scan outcome.
+#[doc(hidden)]
+#[must_use = "a release request retains the exact table source"]
+// Return the existing request without another allocation after directory scan.
+// The terminal consumer retains it in its admitted cleanup cohort.
+#[allow(clippy::large_enum_variant)]
+pub enum ResidentEtsFixationExitStep {
+    /// The supplied key budget was consumed without a live table request.
+    Pending,
+    /// Release this caller's entire nesting on the exact retained live table.
+    Request(ResidentEtsPreparedFixation),
+    /// Every originally live identity has been examined.
+    Complete,
 }
 
 struct ResidentEtsFixationPreparation {
@@ -1378,6 +1417,22 @@ impl ResidentEtsPreparedFixation {
     pub fn time(&self) -> ResidentEtsFixationTime {
         self.time
     }
+    /// Retain the same request for fresh preparation after a stale revision.
+    /// The previous receipt still owns its prepared sources and must retire
+    /// after the resident lease; this method never discards them.
+    pub fn retry_request(&self) -> Self {
+        Self {
+            table: Arc::clone(&self.table),
+            caller: self.caller.clone(),
+            super_user: self.super_user,
+            fix: self.fix,
+            release_all: self.release_all,
+            time: self.time,
+            prepared: None,
+            retired_processes: Vec::new(),
+        }
+    }
+
     /// Retire the exact table outside directory, metadata and resident guards.
     ///
     /// # Errors
@@ -1479,6 +1534,16 @@ pub enum ResidentEtsClearRetirement {
 }
 
 impl ResidentEtsPreparedClear {
+    /// Whether bounded clear preparation already retains its replacement.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_prepared(&self) -> bool {
+        match &self.version {
+            ResidentEtsClearVersion::Hash { replacement, .. } => replacement.is_some(),
+            ResidentEtsClearVersion::Ordered { replacement, .. } => replacement.is_some(),
+        }
+    }
+
     /// Number of objects in the exact version this receipt will replace.
     #[must_use]
     pub fn object_count(&self) -> usize {
@@ -2685,10 +2750,85 @@ impl ResidentEtsRegistry {
             caller,
             super_user,
             fix,
+            release_all: false,
             time,
             prepared: None,
             retired_processes: Vec::new(),
         }
+    }
+
+    /// Admit current live table identities before any irreversible exit cleanup.
+    /// This reuses the ordinary directory snapshot; table rows remain live.
+    ///
+    /// # Errors
+    /// Returns invalid caller or scratch refusal without changing metadata.
+    pub fn begin_fixation_exit(
+        &self,
+        caller: Pid,
+    ) -> Result<ResidentEtsFixationExitScan, ResidentEtsFixationRejection> {
+        if caller.local_parts(&self.vm).is_none() {
+            return Err(ResidentEtsFixationRejection::Badarg);
+        }
+        let snapshot = self
+            .snapshot_all()
+            .map_err(|_| ResidentEtsFixationRejection::Allocation)?;
+        Ok(ResidentEtsFixationExitScan {
+            caller,
+            snapshot,
+            next: 0,
+        })
+    }
+
+    /// Examine at most `budget` admitted live identities. A request remains
+    /// owned by the terminal consumer until preparation, commit and source
+    /// retirement settle, before this scan is advanced again.
+    ///
+    /// # Errors
+    /// Returns a checked ordinal or private directory invariant rejection.
+    pub fn advance_fixation_exit(
+        &self,
+        scan: &mut ResidentEtsFixationExitScan,
+        budget: usize,
+    ) -> Result<ResidentEtsFixationExitStep, ResidentEtsFixationRejection> {
+        for _ in 0..budget {
+            let Some(id) = scan.snapshot.table_id(scan.next) else {
+                return Ok(ResidentEtsFixationExitStep::Complete);
+            };
+            scan.next = scan
+                .next
+                .checked_add(1)
+                .ok_or(ResidentEtsFixationRejection::SystemLimit)?;
+            let table = {
+                let tables = self.tables();
+                let Some(table) = tables.get(&id) else {
+                    continue;
+                };
+                if table.id() != id {
+                    return Err(ResidentEtsFixationRejection::Invariant);
+                }
+                let metadata = table
+                    .metadata
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if metadata.fixation.total == 0 {
+                    continue;
+                }
+                Arc::clone(table)
+            };
+            let mut receipt = self.prepare_fixation(
+                table,
+                scan.caller.clone(),
+                false,
+                false,
+                ResidentEtsFixationTime {
+                    monotonic: 0,
+                    timestamp: [0; 3],
+                },
+            );
+            receipt.release_all = true;
+            return Ok(ResidentEtsFixationExitStep::Request(receipt));
+        }
+        Ok(ResidentEtsFixationExitStep::Pending)
     }
 
     /// Prepare per-process nested counts and any final-purge version in bounded
@@ -2773,12 +2913,13 @@ impl ResidentEtsRegistry {
                             .checked_add(1)
                             .ok_or(ResidentEtsFixationRejection::SystemLimit)?;
                     } else {
+                        let released = if receipt.release_all { count } else { 1 };
                         count = count
-                            .checked_sub(1)
+                            .checked_sub(released)
                             .ok_or(ResidentEtsFixationRejection::Invariant)?;
                         prepared.total = prepared
                             .total
-                            .checked_sub(1)
+                            .checked_sub(released)
                             .ok_or(ResidentEtsFixationRejection::Invariant)?;
                     }
                 }
@@ -2859,7 +3000,8 @@ impl ResidentEtsRegistry {
             .metadata
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !receipt.super_user
+        if !receipt.release_all
+            && !receipt.super_user
             && metadata.access == AccessMode::Private
             && metadata.owner != receipt.caller
         {

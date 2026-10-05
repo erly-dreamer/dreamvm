@@ -88,3 +88,46 @@ fixation remain incomplete. This diagnostic establishes neither their
 behavior nor memory acceptance: the remaining per-process cost is large, and
 the current DREAM 100,000-worker row and retained, peak, shrink, backlog and
 post-owner-death proof are still open.
+## Materialization seat admission
+
+The existing Task materialization purpose and terminal cleanup receipt now
+share one fallibly admitted cold seat. Instruction entry reserves storage
+before producers run. Trap polling reserves before consuming wake inputs or
+Ready results. An inet admission refusal restores the original completion to
+its existing FIFO batch before registry pause. Occupied purposes and empty
+postlease loans retain the same allocation through retries. Genuine receive
+parking releases empty storage after the final inbox race check, only when
+no trap, pending purpose or callback loan remains. Terminal withdrawal moves
+that same storage to the existing cleanup receipt, which retires it after
+physical close.
+
+The [complete materialization diagnostic](../evidence/c1-cold-call-trace-density-2026-10-05/cold-materialization.json.gz)
+identifies binary SHA256
+`d4ea8333dcd269df14e103dbee4b7c1a6052a88801ec59171deb6e6eac6f004f`.
+The binary hash remains unchanged before and after the run. The same committed
+fixture and pinned OTP complete the 10,000-worker pair with one debug
+repetition. Topology, process conservation, memory, host pressure, swap and
+cleanup checks all pass. Both owned child processes are reaped.
+
+| Measurement | Cold ETS retirement | Cold materialization seat |
+| --- | ---: | ---: |
+| DREAM marginal PSS per worker, KiB | 91.4436 | 78.7240 |
+| Pinned OTP marginal PSS per worker, KiB | 2.5372 | 2.5396 |
+| Static Task bytes | 59,584 | 53,400 |
+| Static ProcessImpl bytes | 49,296 | 49,448 |
+| Mandatory terminal cleanup backing bytes | 12,624 | 6,288 |
+
+Static DWARF from the exact measured binary reports a 24-byte materialization
+seat. Task storage decreases by 6,184 bytes and mandatory terminal cleanup
+backing decreases by 6,336 bytes. ProcessImpl grows by 152 bytes during the
+concurrent pagination work. The descriptive marginal PSS difference from the
+previous diagnostic is 12.7196 KiB per worker. These runs do not isolate every
+source change or allocator effect, and static sizes do not predict physical
+memory byte for byte.
+
+The existing compiled advanced ETS driver still matches pinned OTP for its
+supported observations. Pagination and fixation remain incomplete in this
+measured binary. This one debug repetition does not establish memory
+acceptance, a valid DREAM 100,000-worker row, or retained, simultaneous peak,
+shrink, backlog-retirement and post-owner-death bounds. The remaining ordinary
+process cost still requires source attribution and the complete current proof.

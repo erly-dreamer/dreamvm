@@ -4236,6 +4236,7 @@ enum ResidentEtsStage {
         cursor: ResidentEtsRawKeyCursor,
         ordered: bool,
         seen_anchor: bool,
+        candidate_live: bool,
     },
     RawEnd,
     AllStart,
@@ -4487,6 +4488,7 @@ enum ResidentEtsCandidateContinuation {
         cursor: ResidentEtsRawKeyCursor,
         ordered: bool,
         seen_anchor: bool,
+        candidate_live: bool,
     },
     Hash {
         table: Arc<ResidentEtsTable>,
@@ -4729,6 +4731,11 @@ struct ResidentEtsPagination {
     pattern_synthesized: bool,
     chunked: bool,
     overflow_count: i64,
+    buffered_count: usize,
+    result_count: usize,
+    buffer_complete: bool,
+    visited: bool,
+    stopped: bool,
     resume_key: Option<dreamvm_term::OwnedTerm>,
     end_condition: Option<dreamvm_term::OwnedTerm>,
     overflow: Option<dreamvm_term::OwnedTerm>,
@@ -20732,6 +20739,47 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    /// Finish bounded fixed-table clear preparation before admitting its result.
+    /// Ordinary information and already prepared clears need no work here.
+    ///
+    /// # Errors
+    /// Returns exact-request, allocation, or storage refusal with the clear
+    /// receipt and original table version retained.
+    #[doc(hidden)]
+    pub fn advance_ets_clear_preparation(
+        &mut self,
+        request: &ResidentEtsRequest,
+    ) -> Result<bool, ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        let ResidentEtsStage::ClearBuildCount {
+            receipt: Some(receipt),
+        } = &mut holder.stage
+        else {
+            return Ok(true);
+        };
+        if receipt.is_prepared() {
+            return Ok(true);
+        }
+        if self.fcalls <= 0 {
+            return Ok(false);
+        }
+        let budget = usize::try_from(self.fcalls).unwrap_or(usize::MAX).min(64);
+        self.fcalls = self.fcalls.saturating_sub(budget as i64);
+        holder
+            .registry
+            .advance_clear(receipt, budget)
+            .map_err(|rejection| match rejection {
+                dreamvm_term::ResidentEtsSetStoreRejection::Allocation => {
+                    ResidentEtsFailure::Allocation
+                }
+                dreamvm_term::ResidentEtsSetStoreRejection::SystemLimit => {
+                    ResidentEtsFailure::Table
+                }
+                _ => ResidentEtsFailure::Table,
+            })
+    }
+
     /// Rebuild a frozen ETS information or mutation-count result recipe without
     /// replaying table resolution, metadata observation, or committed mutation.
     ///
@@ -23040,7 +23088,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             ResidentEtsOperation::FoldRight | ResidentEtsOperation::SelectReverse
                         )
                     },
-                    |page| page.reverse,
+                    |page| page.reverse != !page.chunked,
                 );
                 if let Some(ordered) = table.ordered() {
                     let snapshot = ordered.snapshot();
@@ -23750,6 +23798,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 cursor,
                 ordered,
                 seen_anchor: false,
+                candidate_live: true,
             };
             return Ok(());
         }
@@ -23774,10 +23823,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         let key = match &mut holder.stage {
             ResidentEtsStage::RawKeys { cursor, .. } => {
-                cursor.next().map_err(|rejection| match rejection {
-                    ResidentEtsRawKeyRejection::Allocation => ResidentEtsFailure::Allocation,
-                    ResidentEtsRawKeyRejection::Projection => ResidentEtsFailure::Projection,
-                })?
+                cursor
+                    .next_with_liveness()
+                    .map_err(|rejection| match rejection {
+                        ResidentEtsRawKeyRejection::Allocation => ResidentEtsFailure::Allocation,
+                        ResidentEtsRawKeyRejection::Projection => ResidentEtsFailure::Projection,
+                    })?
             }
             _ => return Err(ResidentEtsFailure::StaleRequest),
         };
@@ -23787,17 +23838,58 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             cursor,
             ordered,
             seen_anchor,
+            ..
         } = old
         else {
             unreachable!("the raw key stage was checked")
         };
+        let mut retired_cursor = None;
         match key {
-            Some(key) => {
+            Some((key, live)) => {
+                if !live
+                    && matches!(
+                        holder.operation,
+                        ResidentEtsOperation::RawFirst | ResidentEtsOperation::RawLast
+                    )
+                {
+                    holder.stage = ResidentEtsStage::RawKeys {
+                        cursor,
+                        ordered,
+                        seen_anchor,
+                        candidate_live: false,
+                    };
+                    assert!(self.pending_ets_clear_retirement.is_none());
+                    self.pending_ets_clear_retirement =
+                        Some(ResidentEtsClearRetirementOwner::fill(
+                            &mut holder.retirement_token,
+                            ResidentEtsClearRetirementState {
+                                pagination: None,
+                                receipt: None,
+                                displaced: None,
+                                point: Some(ResidentEtsPointRetirement {
+                                    table: None,
+                                    route: None,
+                                    key: Some(key),
+                                    object: None,
+                                }),
+                                counter_source: None,
+                                select_step: None,
+                                select_publication: None,
+                            },
+                        ));
+                    return Ok(());
+                }
                 owned.push(key);
                 holder.stage = if matches!(
                     holder.operation,
                     ResidentEtsOperation::RawFirst | ResidentEtsOperation::RawLast
                 ) {
+                    retired_cursor = Some(ResidentEtsStage::RawKeys {
+                        cursor,
+                        ordered,
+                        seen_anchor,
+                        candidate_live: live,
+                    });
                     ResidentEtsStage::ResultImport {
                         owned: Some(owned),
                         plan: Some(plan),
@@ -23808,6 +23900,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             cursor,
                             ordered,
                             seen_anchor,
+                            candidate_live: live,
                         }),
                         owned: Some(owned),
                         plan: Some(plan),
@@ -23815,6 +23908,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 };
             }
             None => {
+                retired_cursor = Some(ResidentEtsStage::RawKeys {
+                    cursor,
+                    ordered,
+                    seen_anchor,
+                    candidate_live: false,
+                });
                 holder.stage = if matches!(
                     holder.operation,
                     ResidentEtsOperation::RawNext | ResidentEtsOperation::RawPrevious
@@ -23826,6 +23925,36 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     ResidentEtsStage::RawEnd
                 };
             }
+        }
+        if let Some(stage) = retired_cursor {
+            // A deleted table can leave this cursor as the final version owner.
+            // Retire its immutable graph through the same postlease carrier.
+            assert!(self.pending_ets_clear_retirement.is_none());
+            self.pending_ets_clear_retirement = Some(ResidentEtsClearRetirementOwner::fill(
+                &mut holder.retirement_token,
+                ResidentEtsClearRetirementState {
+                    pagination: None,
+                    receipt: None,
+                    displaced: None,
+                    point: None,
+                    counter_source: Some(ResidentEtsCounterSourceRetirement {
+                        match_compile: None,
+                        match_program: None,
+                        match_candidate: None,
+                        match_retirement: None,
+                        element_plan: None,
+                        stage: Some(stage),
+                        input: None,
+                        recipe: None,
+                        plan: None,
+                        prepared_plan: None,
+                        decoded_values: None,
+                        original_integers: None,
+                    }),
+                    select_step: None,
+                    select_publication: None,
+                },
+            ));
         }
         Ok(())
     }
@@ -23853,24 +23982,42 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .resident_ets
             .as_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
-        let ResidentEtsStage::FoldCursor { cursor } = &holder.stage else {
+        let ResidentEtsStage::FoldCursor { .. } = &holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         let page = holder
             .pagination
             .as_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
-        let exhausted = cursor.remaining == 0 && page.overflow_count == 0;
+        let exhausted = !page.chunked || page.overflow_count < page.chunk_size || !page.visited;
+        let extras = if !page.chunked {
+            1
+        } else if exhausted {
+            0
+        } else {
+            1 + usize::from(page.end_condition.is_some())
+        };
+        holder
+            .match_results
+            .try_reserve(extras)
+            .map_err(|_| ResidentEtsFailure::Allocation)?;
+        page.result_count = holder.match_results.len();
         if !exhausted {
-            holder
-                .match_results
-                .try_reserve(1)
-                .map_err(|_| ResidentEtsFailure::Allocation)?;
             let key = page
                 .last_key
                 .take()
                 .ok_or(ResidentEtsFailure::StaleRequest)?;
             holder.match_results.push(key);
+            if let Some(end) = page.end_condition.as_ref() {
+                holder.match_results.push(end.clone());
+            }
+        } else if !page.chunked {
+            holder.match_results.push(
+                page.overflow
+                    .as_ref()
+                    .ok_or(ResidentEtsFailure::StaleRequest)?
+                    .clone(),
+            );
         }
         page.exhausted = exhausted;
         let roots = holder.match_results.len();
@@ -23974,7 +24121,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .pagination
             .as_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
-        let wanted = if page.reverse {
+        let wanted = if page.reverse != !page.chunked {
             core::cmp::Ordering::Less
         } else {
             core::cmp::Ordering::Greater
@@ -23987,6 +24134,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         holder.candidate_root = None;
         if ordering == wanted {
             page.seek_complete = true;
+            page.visited = true;
             holder.stage = ResidentEtsStage::FoldCallback { cursor };
         } else {
             if holder.match_retirement.is_some() {
@@ -23996,6 +24144,72 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             holder.stage = ResidentEtsStage::FoldCursor { cursor };
         }
         Ok(())
+    }
+
+    // Consume one buffered cons through exact immutable roles. The original
+    // cursor retires in the existing postlease seat before another step.
+    fn advance_ets_page_buffer(&mut self) -> Result<bool, ResidentEtsFailure> {
+        let holder = self
+            .resident_ets
+            .as_mut()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        let Some(page) = holder.pagination.as_mut() else {
+            return Ok(false);
+        };
+        if page.buffer_complete || !matches!(holder.stage, ResidentEtsStage::FoldCursor { .. }) {
+            return Ok(false);
+        }
+        if !page.chunked
+            || page
+                .overflow
+                .as_ref()
+                .is_some_and(|value| value.is_portable_nil())
+        {
+            page.buffer_complete = true;
+            return Ok(false);
+        }
+        let source = page
+            .overflow
+            .as_ref()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        holder
+            .match_results
+            .try_reserve(1)
+            .map_err(|_| ResidentEtsFailure::Allocation)?;
+        let mut paths = Vec::new();
+        paths
+            .try_reserve_exact(2)
+            .map_err(|_| ResidentEtsFailure::Allocation)?;
+        if paths.capacity() != 2 {
+            return Err(ResidentEtsFailure::Allocation);
+        }
+        let root = dreamvm_term::OwnedTermRolePath::root();
+        paths.push(
+            root.cons_head()
+                .map_err(|_| ResidentEtsFailure::Allocation)?,
+        );
+        paths.push(
+            root.cons_tail()
+                .map_err(|_| ResidentEtsFailure::Allocation)?,
+        );
+        let selection = source
+            .clone()
+            .select_same_backing_roles(paths.into_boxed_slice())
+            .map_err(|failure| {
+                if failure.rejection == dreamvm_term::OwnedTermRoleSelectionRejection::Storage {
+                    ResidentEtsFailure::Allocation
+                } else {
+                    ResidentEtsFailure::Badarg
+                }
+            })?;
+        let mut roles = selection.into_roles();
+        let tail = roles.pop().expect("buffer tail");
+        let head = roles.pop().expect("buffer head");
+        holder.match_retirement = page.overflow.replace(tail);
+        holder.match_results.push(head);
+        page.buffered_count += 1;
+        self.fcalls = self.fcalls.saturating_sub(1);
+        Ok(true)
     }
 
     /// Advance one exact fold object without replaying a completed callback.
@@ -24012,8 +24226,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             return Ok(false);
         }
+        if self.advance_ets_page_buffer()? {
+            return Ok(false);
+        }
         if self.resident_ets.as_ref().is_some_and(|holder| {
-            holder.pagination.as_ref().is_some_and(|page| holder.match_results.len() >= page.limit)
+            holder.pagination.as_ref().is_some_and(|page| page.stopped)
                 || (holder.pagination.is_some() && matches!(&holder.stage, ResidentEtsStage::FoldCursor { cursor } if cursor.remaining == 0))
         }) {
             self.prepare_ets_page_result()?;
@@ -24198,6 +24415,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if match_object {
             if let Some(page) = holder.pagination.as_mut() {
                 page.candidate_prepared = false;
+                if page.seek_complete {
+                    page.visited = true;
+                }
             }
             holder.match_candidate = Some(object);
             holder.stage = ResidentEtsStage::FoldCallback { cursor };
@@ -25648,10 +25868,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 cursor,
                 ordered,
                 seen_anchor,
+                candidate_live,
             } => ResidentEtsStage::RawKeys {
                 cursor,
                 ordered,
                 seen_anchor,
+                candidate_live,
             },
             ResidentEtsCandidateContinuation::Hash {
                 table,
@@ -25811,6 +26033,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .match_candidate
             .take()
             .expect("candidate was checked");
+        if let Some(page) = holder.pagination.as_mut() {
+            if matched && page.chunked {
+                page.overflow_count = page
+                    .overflow_count
+                    .checked_add(1)
+                    .ok_or(ResidentEtsFailure::StaleRequest)?;
+            }
+            page.stopped = page.chunked && page.overflow_count == page.chunk_size;
+        }
         if matched && holder.operation != ResidentEtsOperation::Match {
             if holder.operation == ResidentEtsOperation::SelectReplace {
                 let original = holder
@@ -26072,9 +26303,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_ref()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         let root_count = holder.match_results.len();
-        let count = root_count
-            .checked_sub(usize::from(!page.exhausted))
-            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        let count = page.result_count;
         let ResidentEtsStage::PageResult {
             cursor,
             session,
@@ -26083,7 +26312,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
-        if page.exhausted != (cursor.remaining == 0 && page.overflow_count == 0) {
+        if cursor.remaining != 0 && !page.stopped {
             return Err(ResidentEtsFailure::StaleRequest);
         }
         let tid = page.table.continuation_tid();
@@ -26092,7 +26321,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let progress = (|| {
             // Every result role is pushed in scan order. The last extra role,
             // when present, is the exact last key rather than a table snapshot.
-            if count == 0 && page.exhausted && page.chunked {
+            if page.overflow_count == 0 && page.exhausted && page.chunked {
                 if *next == 0 {
                     let progress = session.apply_bounded(
                         dreamvm_term::SelectedTermBuildStep::Atom(&terminal),
@@ -26109,12 +26338,24 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 return session.finish_bounded(budget);
             }
             if *next < count {
-                session.apply_existing_source_root(*next)?;
+                let index = if page.chunked && *next < page.buffered_count {
+                    page.buffered_count - 1 - *next
+                } else if !page.chunked {
+                    count - 1 - *next
+                } else {
+                    *next
+                };
+                session.apply_existing_source_root(index)?;
                 *next += 1;
                 return Ok((None, 1));
             }
             let offset = *next - count;
             let step = if offset == 0 {
+                if !page.chunked {
+                    session.apply_existing_source_root(count)?;
+                    *next += 1;
+                    return Ok((None, 1));
+                }
                 Some(dreamvm_term::SelectedTermBuildStep::Nil)
             } else if offset == 1 {
                 Some(dreamvm_term::SelectedTermBuildStep::List(count))
@@ -26138,6 +26379,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     }),
                     3 => {
                         session.apply_existing_source_root(count)?;
+                        *next += 1;
+                        return Ok((None, 1));
+                    }
+                    4 if page.end_condition.is_some() => {
+                        session.apply_existing_source_root(count + 1)?;
                         *next += 1;
                         return Ok((None, 1));
                     }
@@ -64290,6 +64536,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             pattern_synthesized: true,
                             chunked: true,
                             overflow_count: 0,
+                            buffered_count: 0,
+                            result_count: 0,
+                            buffer_complete: false,
+                            visited: false,
+                            stopped: false,
                             resume_key: None,
                             end_condition: None,
                             overflow: None,
@@ -64696,6 +64947,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             pattern_synthesized: false,
                             chunked: true,
                             overflow_count: 0,
+                            buffered_count: 0,
+                            result_count: 0,
+                            buffer_complete: true,
+                            visited: false,
+                            stopped: false,
                             resume_key: None,
                             end_condition: None,
                             overflow: None,
@@ -64861,12 +65117,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let ResidentEtsStage::RawKeys {
                         ordered,
                         seen_anchor,
+                        candidate_live,
                         ..
                     } = &holder.stage
                     else {
                         unreachable!("the raw candidate stage was checked")
                     };
-                    let (ordered, seen_anchor) = (*ordered, *seen_anchor);
+                    let (ordered, seen_anchor, candidate_live) =
+                        (*ordered, *seen_anchor, *candidate_live);
                     let anchor = holder.key_root.expect("raw next retains its X1 root");
                     let candidate = holder.candidate_root.expect("checked candidate root");
                     let purpose = if ordered {
@@ -64912,7 +65170,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                     };
                     let issuing_owner = self.cur_module.owner().dispatch_borrow();
-                    let settled = if selected {
+                    let settled = if selected && candidate_live {
                         self.process.finish_ets_result_in_dispatch(
                             &request,
                             &issuing_owner,

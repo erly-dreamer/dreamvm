@@ -28776,6 +28776,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             action @ (Action::BuildInfo | Action::BuildCompiledMatchSpecCons) => {
                 use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as BuildFailure;
                 let cons = matches!(action, Action::BuildCompiledMatchSpecCons);
+                if !cons {
+                    match task.interp.advance_ets_clear_preparation(&request) {
+                        Ok(true) => {}
+                        Ok(false) => return RunningResidentMaterialization::Installed,
+                        Err(Failure::Allocation | Failure::RootInventory) => {
+                            return RunningResidentMaterialization::Retry(request);
+                        }
+                        Err(failure) => return abort(task, request, failure),
+                    }
+                }
                 let plan = match if cons {
                     task.interp.ets_compiled_run_cons_plan(&request)
                 } else {
