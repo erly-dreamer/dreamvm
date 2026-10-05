@@ -407,6 +407,31 @@ pub struct ResidentEtsHashTableSnapshot {
 }
 
 impl ResidentEtsHashTableSnapshot {
+    pub(crate) fn fixed(&self) -> bool {
+        self.version.retains_deleted_anchors()
+    }
+    pub(crate) fn clear_transform(
+        &self,
+    ) -> Result<
+        dreamvm_term::ResidentEtsHashAnchorTransform,
+        dreamvm_term::ResidentEtsSetStoreRejection,
+    > {
+        self.version
+            .clone()
+            .prepare_anchor_transform(true)
+            .map_err(|(_, reason)| reason)
+    }
+    /// Begin exact key-seat traversal, preserving deleted-anchor qualification.
+    ///
+    /// # Errors
+    /// Returns typed storage admission refusal before traversal.
+    pub fn begin_keys(
+        &self,
+    ) -> Result<dreamvm_term::ResidentEtsHashKeyCursor, dreamvm_term::ResidentEtsSetStoreRejection>
+    {
+        self.version.begin_keys()
+    }
+
     pub(crate) fn fixation_replacement(
         &self,
         fixed: bool,

@@ -41,9 +41,24 @@ pub(crate) enum OnLoadCoordinatorDestination {
 #[derive(Default)]
 pub(crate) struct ResidentMaterializationSeat(Vec<Option<PendingResidentMaterialization>>);
 
+#[cfg(all(test, feature = "beam"))]
+std::thread_local! {
+    static REJECT_NEXT_MATERIALIZATION_SEAT_ALLOCATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, feature = "beam"))]
+pub(crate) fn reject_next_materialization_seat_allocation_for_test() {
+    REJECT_NEXT_MATERIALIZATION_SEAT_ALLOCATION.with(|reject| reject.set(true));
+}
+
 impl ResidentMaterializationSeat {
     pub(crate) fn try_admit(&mut self) -> Result<(), std::collections::TryReserveError> {
         if self.0.is_empty() {
+            #[cfg(all(test, feature = "beam"))]
+            if REJECT_NEXT_MATERIALIZATION_SEAT_ALLOCATION.with(|reject| reject.replace(false)) {
+                // Use the allocator API's typed capacity refusal without allocating.
+                self.0.try_reserve_exact(usize::MAX)?;
+            }
             self.0.try_reserve_exact(1)?;
             self.0.push(None);
         }

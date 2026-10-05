@@ -527,6 +527,36 @@ impl ResidentEtsHashAnchorTransform {
     }
 }
 
+/// One canonical hash key-seat traversal, including retained deleted anchors.
+#[doc(hidden)]
+#[must_use = "the key cursor retains its exact immutable version"]
+pub struct ResidentEtsHashKeyCursor {
+    cursor: OtpHamtCursor<PersistentRoot, ResidentEtsObjectBucket>,
+    advance: bool,
+}
+
+impl ResidentEtsHashKeyCursor {
+    /// Return one independently owned key and whether its bucket has live rows.
+    ///
+    /// # Errors
+    /// Returns typed cursor or source projection refusal without consuming the
+    /// current key. A successful key is advanced only on the following call.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<Option<(OwnedTerm, bool)>, ResidentEtsSetStoreRejection> {
+        if self.advance {
+            self.cursor.advance().map_err(ets_hamt_rejection)?;
+            self.advance = false;
+        }
+        let Some(entry) = self.cursor.current() else {
+            return Ok(None);
+        };
+        let key = ets_root_into_owned(entry.key().clone())?;
+        let live = !entry.value().objects().is_empty();
+        self.advance = true;
+        Ok(Some((key, live)))
+    }
+}
+
 /// One immutable object vector retained under an exact ETS key.
 #[derive(Clone)]
 struct ResidentEtsObjectBucket(Option<Arc<[PersistentRoot]>>);
@@ -906,6 +936,17 @@ impl ResidentEtsHashStoreVersion {
             clear,
             advance: false,
             complete: false,
+        })
+    }
+
+    /// Begin canonical key-seat traversal including deleted fixation anchors.
+    ///
+    /// # Errors
+    /// Returns typed cursor admission refusal without changing this version.
+    pub fn begin_keys(&self) -> Result<ResidentEtsHashKeyCursor, ResidentEtsSetStoreRejection> {
+        Ok(ResidentEtsHashKeyCursor {
+            cursor: self.map.cursor().map_err(ets_hamt_rejection)?,
+            advance: false,
         })
     }
 
@@ -1604,6 +1645,9 @@ mod tests {
         };
         let anchored = removed.into_version();
         assert!(anchored.retains_deleted_anchors());
+        let mut keys = anchored.begin_keys().unwrap();
+        assert!(!keys.next().unwrap().unwrap().1);
+        assert!(keys.next().unwrap().is_none());
         assert_eq!(anchored.object_count(), 0);
         assert_eq!(anchored.key_count(), 0);
         let route = anchored.query(0x1234).unwrap();

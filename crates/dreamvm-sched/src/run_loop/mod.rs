@@ -10501,6 +10501,16 @@ mod terminal_preadmission_tests {
                     .kernel
                     .with_beam_task(&pid, |task| task.interp.ip)
                     .expect("entry retains its real Task");
+                crate::task::reject_next_materialization_seat_allocation_for_test();
+                assert!(
+                    matches!(scheduler.run_one(), RunResult::Yielded(ref target) if target == &pid)
+                );
+                assert_eq!(
+                    scheduler.kernel.with_beam_task(&pid, |task| task.interp.ip),
+                    Some(ip)
+                );
+                assert_eq!(scheduler.kernel.pending_owner_exit_retry_len(), 0);
+                assert!(scheduler.kernel.resident_pid(&pid).is_some());
                 crate::process_kernel::reject_next_terminal_cleanup_allocation_for_test();
                 assert!(
                     matches!(scheduler.run_one(), RunResult::Yielded(ref target) if target == &pid)

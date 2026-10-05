@@ -3998,6 +3998,13 @@ impl ResidentEtsClearRetirementOwner {
                 drop(
                     pagination
                         .as_mut()
+                        .and_then(|page| page.end_condition.take()),
+                )
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(
+                    pagination
+                        .as_mut()
                         .and_then(|page| page.program_reference.take()),
                 )
             })),
@@ -4712,6 +4719,8 @@ struct ResidentEtsPaginationRequest {
 struct ResidentEtsPagination {
     table: Arc<ResidentEtsTable>,
     limit: usize,
+    chunk_size: i64,
+    reverse_word: i64,
     reverse: bool,
     last_key: Option<dreamvm_term::OwnedTerm>,
     candidate_prepared: bool,
@@ -4719,8 +4728,9 @@ struct ResidentEtsPagination {
     seek_complete: bool,
     pattern_synthesized: bool,
     chunked: bool,
-    overflow_count: usize,
+    overflow_count: i64,
     resume_key: Option<dreamvm_term::OwnedTerm>,
+    end_condition: Option<dreamvm_term::OwnedTerm>,
     overflow: Option<dreamvm_term::OwnedTerm>,
     program_reference: Option<(dreamvm_term::Ref, dreamvm_term::MagicPayload)>,
     exhausted: bool,
@@ -16652,9 +16662,9 @@ fn resolve_resident_ets_locator(
 }
 
 struct ResidentEtsPageHeader {
-    limit: usize,
-    reverse: bool,
-    overflow_count: usize,
+    limit: i64,
+    reverse: i64,
+    overflow_count: i64,
     program: Arc<SelectedTraceMatchProgram>,
     reference: dreamvm_term::Ref,
     payload: dreamvm_term::MagicPayload,
@@ -16682,11 +16692,6 @@ fn parse_resident_ets_page_header(
             .map_err(|_| ())?
             .flatten();
         let (Some(limit), Some(reverse), Some(overflow_count)) = (limit, reverse, overflow_count)
-        else {
-            return Ok(None);
-        };
-        let (Ok(limit), Ok(overflow_count)) =
-            (usize::try_from(limit), usize::try_from(overflow_count))
         else {
             return Ok(None);
         };
@@ -16721,7 +16726,7 @@ fn parse_resident_ets_page_header(
         };
         Ok(Some(ResidentEtsPageHeader {
             limit,
-            reverse: reverse != 0,
+            reverse,
             overflow_count,
             program,
             reference,
@@ -23268,7 +23273,25 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err((ResidentEtsFailure::StaleRequest, source));
         }
         if holder.pagination.as_ref().is_some_and(|page| page.resumed) {
-            let paths = match Self::ets_lookup_element_paths(1) {
+            // Keep the exact continuation graph roles. These are immutable
+            // aliases, not a second traversal or continuation authority.
+            let paths = match (|| {
+                let mut paths = Vec::new();
+                paths
+                    .try_reserve_exact(3)
+                    .map_err(|_| ResidentEtsFailure::Allocation)?;
+                if paths.capacity() != 3 {
+                    return Err(ResidentEtsFailure::Allocation);
+                }
+                for index in [1, 2, 5] {
+                    paths.push(
+                        dreamvm_term::OwnedTermRolePath::root()
+                            .tuple_field(index)
+                            .map_err(|_| ResidentEtsFailure::Allocation)?,
+                    );
+                }
+                Ok(paths.into_boxed_slice())
+            })() {
                 Ok(paths) => paths,
                 Err(failure) => return Err((failure, source)),
             };
@@ -23287,12 +23310,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     ));
                 }
             };
-            let key = selection
-                .into_roles()
-                .pop()
-                .expect("one continuation anchor role");
+            let mut roles = selection.into_roles();
+            let overflow = roles.pop().expect("continuation accumulator role");
+            let end_condition = roles.pop().expect("continuation end role");
+            let key = roles.pop().expect("continuation anchor role");
             let page = holder.pagination.as_mut().expect("validated continuation");
             page.resume_key = Some(key);
+            page.end_condition = Some(end_condition);
+            page.overflow = Some(overflow);
             let table = Arc::clone(&page.table);
             holder.stage = ResidentEtsStage::PageResumeProject { table };
             return Ok(());
@@ -26117,17 +26142,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         return Ok((None, 1));
                     }
                     4 | 7 => Some(dreamvm_term::SelectedTermBuildStep::Nil),
-                    5 => Some(dreamvm_term::SelectedTermBuildStep::Small(
-                        i64::try_from(page.limit)
-                            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                    )),
+                    5 => Some(dreamvm_term::SelectedTermBuildStep::Small(page.chunk_size)),
                     6 => Some(dreamvm_term::SelectedTermBuildStep::MagicReference {
                         reference,
                         payload,
                     }),
-                    8 => Some(dreamvm_term::SelectedTermBuildStep::Small(i64::from(
-                        page.reverse,
-                    ))),
+                    8 => Some(dreamvm_term::SelectedTermBuildStep::Small(
+                        page.reverse_word,
+                    )),
                     9 => Some(dreamvm_term::SelectedTermBuildStep::Small(0)),
                     10 => Some(dreamvm_term::SelectedTermBuildStep::Tuple(8)),
                     11 => Some(dreamvm_term::SelectedTermBuildStep::Tuple(2)),
@@ -64258,6 +64280,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         holder.pagination = Some(ResidentEtsPagination {
                             table: Arc::clone(&table),
                             limit: 0,
+                            chunk_size: 0,
+                            reverse_word: 0,
                             reverse: false,
                             last_key: None,
                             candidate_prepared: false,
@@ -64267,6 +64291,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             chunked: true,
                             overflow_count: 0,
                             resume_key: None,
+                            end_condition: None,
                             overflow: None,
                             program_reference: None,
                             exhausted: false,
@@ -64298,12 +64323,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .as_mut()
                             .expect("continuation source retained");
                         page.chunked = header.limit != 0;
-                        page.limit = if header.limit == 0 {
-                            usize::MAX
-                        } else {
-                            header.limit
-                        };
-                        page.reverse = header.reverse;
+                        page.limit = usize::try_from(header.limit).unwrap_or(usize::MAX);
+                        page.chunk_size = header.limit;
+                        page.reverse_word = header.reverse;
+                        page.reverse = header.reverse != 0;
                         page.overflow_count = header.overflow_count;
                         page.program_reference = Some((header.reference, header.payload));
                         holder.match_program = Some(header.program);
@@ -64661,6 +64684,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         holder.pagination = Some(ResidentEtsPagination {
                             table: Arc::clone(&table),
                             limit: 0,
+                            chunk_size: 0,
+                            reverse_word: i64::from(
+                                operation == ResidentEtsOperation::SelectReverse,
+                            ),
                             reverse: operation == ResidentEtsOperation::SelectReverse,
                             last_key: None,
                             candidate_prepared: false,
@@ -64670,6 +64697,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             chunked: true,
                             overflow_count: 0,
                             resume_key: None,
+                            end_condition: None,
                             overflow: None,
                             program_reference: None,
                             exhausted: false,
@@ -64698,14 +64726,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 )));
                             }
                         };
-                        self.process
+                        let page = self
+                            .process
                             .resident_ets
                             .as_mut()
                             .expect("page holder")
                             .pagination
                             .as_mut()
-                            .expect("admitted pagination")
-                            .limit = limit;
+                            .expect("admitted pagination");
+                        page.limit = limit;
+                        page.chunk_size = i64::try_from(limit).expect("positive small page limit");
                     }
                     let inserting = matches!(
                         operation,

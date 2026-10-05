@@ -248,7 +248,11 @@ checked metadata revision. First/final transitions prepare a generation-bound
 hash replacement; commit takes directory, metadata, then storage guards and
 publishes without allocation. The actual first successful commit supplies the
 clock sample. The receipt retains its source snapshots and displaced PID
-vector for postlease retirement. Active bulk-clear preparation, raw deleted
-anchor qualification, non-owner exit release and the interpreter producer are
-still unjoined; `safe_fixtable/2` remains inactive. Ordinary unfixed mutations
+vector for postlease retirement. Fixed-table clear receipts advance the same bounded transform before their
+replacement becomes committable; ordinary clears retain constant preparation.
+Canonical hash key cursors return the retained key and a live-bucket flag, so
+navigation can validate a deleted anchor without exposing it as a live row.
+The interpreter clear-progress and raw-live consumers, non-owner exit release
+and fixation info encoding are still unjoined; `safe_fixtable/2` remains
+inactive. Ordinary unfixed mutations
 retain their existing behavior.

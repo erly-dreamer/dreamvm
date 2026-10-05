@@ -323,13 +323,21 @@ enum ResidentEtsBinaryInfoObjects {
     Empty,
 }
 
+// Keep the source in its admitted cursor instead of adding a fallible phase
+// allocation. The cursor is retained by the existing cold ETS receipt.
+#[allow(clippy::large_enum_variant)]
+enum ResidentEtsRawKeySource {
+    Hash(dreamvm_term::ResidentEtsHashKeyCursor),
+    Ordered(crate::ResidentEtsOrderedSnapshotCursor),
+}
+
 /// One immutable, work-bounded traversal of table keys in backend order.
 ///
 /// A bag may yield its key more than once. The resident caller performs exact
 /// comparison and skips equal keys when implementing `raw_next/2`.
 #[must_use = "an ETS key cursor must be advanced or retired"]
 pub struct ResidentEtsRawKeyCursor {
-    source: ResidentEtsBinaryInfoSource,
+    source: ResidentEtsRawKeySource,
     keypos: usize,
     // A failed key projection must not consume this object on retry.
     pending: Option<OwnedTerm>,
@@ -356,21 +364,39 @@ impl ResidentEtsRawKeyCursor {
     // Iterator<Item = Result<...>> past the source on its next call.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<OwnedTerm>, ResidentEtsRawKeyRejection> {
+        self.next_with_liveness()
+            .map(|step| step.map(|(key, _live)| key))
+    }
+
+    /// Advance one canonical key seat, retaining deleted-anchor qualification.
+    /// `live = false` validates a navigation anchor but is never a returned row.
+    ///
+    /// # Errors
+    /// Returns source admission or projection refusal without consuming that key.
+    ///
+    /// # Panics
+    /// Panics if the hash branch reaches the ordered-only projection path.
+    pub fn next_with_liveness(
+        &mut self,
+    ) -> Result<Option<(OwnedTerm, bool)>, ResidentEtsRawKeyRejection> {
+        if let ResidentEtsRawKeySource::Hash(keys) = &mut self.source {
+            return keys.next().map_err(|reason| match reason {
+                dreamvm_term::ResidentEtsSetStoreRejection::Allocation => {
+                    ResidentEtsRawKeyRejection::Allocation
+                }
+                _ => ResidentEtsRawKeyRejection::Projection,
+            });
+        }
         let path = OwnedTermRolePath::root()
             .tuple_field(self.keypos - 1)
             .map_err(|_| ResidentEtsRawKeyRejection::Allocation)?;
         let object = match self.pending.take() {
             Some(object) => Some(object),
             None => match &mut self.source {
-                ResidentEtsBinaryInfoSource::Hash(rows) => match rows.next() {
-                    Ok(ResidentEtsHashSnapshotStep::Object(object)) => Some(object),
-                    Ok(ResidentEtsHashSnapshotStep::End) => None,
-                    Err(dreamvm_term::ResidentEtsSetStoreRejection::Allocation) => {
-                        return Err(ResidentEtsRawKeyRejection::Allocation);
-                    }
-                    Err(_) => return Err(ResidentEtsRawKeyRejection::Projection),
-                },
-                ResidentEtsBinaryInfoSource::Ordered(rows) => rows.next().map_err(|reason| {
+                ResidentEtsRawKeySource::Hash(_) => {
+                    unreachable!("hash key seats were handled above")
+                }
+                ResidentEtsRawKeySource::Ordered(rows) => rows.next().map_err(|reason| {
                     if reason == crate::ResidentEtsOrderedRejection::Allocation {
                         ResidentEtsRawKeyRejection::Allocation
                     } else {
@@ -398,7 +424,7 @@ impl ResidentEtsRawKeyCursor {
             .into_iter()
             .next()
             .ok_or(ResidentEtsRawKeyRejection::Projection)
-            .map(Some)
+            .map(|key| Some((key, true)))
     }
 }
 
@@ -1414,10 +1440,15 @@ pub struct ResidentEtsPreparedClear {
     version: ResidentEtsClearVersion,
 }
 
+// The admitted clear receipt carries bounded preparation through retries.
+// Boxing its transform would add a separate allocation and refusal boundary.
+#[allow(clippy::large_enum_variant)]
 enum ResidentEtsClearVersion {
     Hash {
         snapshot: crate::ResidentEtsHashTableSnapshot,
         replacement: Option<dreamvm_term::ResidentEtsHashStoreVersion>,
+        transform: Option<dreamvm_term::ResidentEtsHashAnchorTransform>,
+        source: Option<dreamvm_term::ResidentEtsHashStoreVersion>,
     },
     Ordered {
         snapshot: crate::ResidentEtsOrderedTableSnapshot,
@@ -1890,16 +1921,16 @@ impl ResidentEtsTable {
     ) -> Result<ResidentEtsRawKeyCursor, ResidentEtsRawKeyRejection> {
         let source = match &self.storage {
             ResidentEtsTableStorage::Hash(table) => {
-                ResidentEtsBinaryInfoSource::Hash(table.snapshot().begin_objects(false).map_err(
-                    |reason| match reason {
+                ResidentEtsRawKeySource::Hash(table.snapshot().begin_keys().map_err(|reason| {
+                    match reason {
                         dreamvm_term::ResidentEtsSetStoreRejection::Allocation => {
                             ResidentEtsRawKeyRejection::Allocation
                         }
                         _ => ResidentEtsRawKeyRejection::Projection,
-                    },
-                )?)
+                    }
+                })?)
             }
-            ResidentEtsTableStorage::Ordered(table) => ResidentEtsBinaryInfoSource::Ordered(
+            ResidentEtsTableStorage::Ordered(table) => ResidentEtsRawKeySource::Ordered(
                 table.snapshot().begin_objects(reverse).map_err(|reason| {
                     if reason == crate::ResidentEtsOrderedRejection::Allocation {
                         ResidentEtsRawKeyRejection::Allocation
@@ -3391,18 +3422,79 @@ impl ResidentEtsRegistry {
             }
         }
         let version = match &table.storage {
-            ResidentEtsTableStorage::Hash(storage) => ResidentEtsClearVersion::Hash {
-                snapshot: storage.snapshot(),
-                replacement: Some(dreamvm_term::ResidentEtsHashStoreVersion::new(
-                    self.vm.clone(),
-                )),
-            },
+            ResidentEtsTableStorage::Hash(storage) => {
+                let snapshot = storage.snapshot();
+                let replacement = if snapshot.fixed() {
+                    None
+                } else {
+                    Some(dreamvm_term::ResidentEtsHashStoreVersion::new(
+                        self.vm.clone(),
+                    ))
+                };
+                ResidentEtsClearVersion::Hash {
+                    snapshot,
+                    replacement,
+                    transform: None,
+                    source: None,
+                }
+            }
             ResidentEtsTableStorage::Ordered(storage) => ResidentEtsClearVersion::Ordered {
                 snapshot: storage.snapshot(),
                 replacement: Some(crate::ResidentEtsOrderedStoreVersion::new(self.vm.clone())),
             },
         };
         Ok(ResidentEtsPreparedClear { table, version })
+    }
+
+    /// Advance fixed-table clear preparation without publishing or changing counts.
+    /// Unfixed and ordered clears are already prepared and return immediately.
+    ///
+    /// # Errors
+    /// Returns typed scratch or storage refusal, retaining the receipt for retry.
+    ///
+    /// # Panics
+    /// Panics if a completed transform loses its admitted version pair.
+    pub fn advance_clear(
+        &self,
+        receipt: &mut ResidentEtsPreparedClear,
+        budget: usize,
+    ) -> Result<bool, dreamvm_term::ResidentEtsSetStoreRejection> {
+        let ResidentEtsClearVersion::Hash {
+            snapshot,
+            replacement,
+            transform,
+            source,
+        } = &mut receipt.version
+        else {
+            return Ok(true);
+        };
+        if replacement.is_some() {
+            return Ok(true);
+        }
+        if budget == 0 {
+            return Ok(false);
+        }
+        if transform.is_none() {
+            *transform = Some(snapshot.clear_transform()?);
+            return Ok(false);
+        }
+        if !transform
+            .as_mut()
+            .expect("clear transform retains admission")
+            .resume(budget)?
+        {
+            return Ok(false);
+        }
+        let completed = transform
+            .take()
+            .expect("completed clear retains its transform");
+        let (successor, original) = match completed.into_versions() {
+            Ok(versions) => versions,
+            Err(_) => unreachable!("completed clear withdraws both versions"),
+        };
+        *replacement = Some(successor);
+        *source = Some(original);
+        Ok(true)
     }
 
     /// Publish an empty version after exact directory and object-generation checks.
@@ -3428,6 +3520,7 @@ impl ResidentEtsRegistry {
                 ResidentEtsClearVersion::Hash {
                     snapshot,
                     replacement,
+                    ..
                 },
             ) => storage
                 .commit_clear(snapshot, replacement)

@@ -110,14 +110,14 @@ pub enum LexicalFunctionArityArgument {
 }
 
 pub use ets_store::{
-    ResidentEtsHashAnchorTransform, ResidentEtsHashCandidate, ResidentEtsHashMutationFailure,
-    ResidentEtsHashPreparedMutation, ResidentEtsHashPreparedRemoval, ResidentEtsHashQueryRoute,
-    ResidentEtsHashRemovalFailure, ResidentEtsHashSelectedRoute, ResidentEtsHashSnapshot,
-    ResidentEtsHashSnapshotStep, ResidentEtsHashStatistics, ResidentEtsHashStoreVersion,
-    ResidentEtsObjectCursor, ResidentEtsSetErase, ResidentEtsSetLookupFailure,
-    ResidentEtsSetMutation, ResidentEtsSetMutationFailure, ResidentEtsSetMutationOutcome,
-    ResidentEtsSetSnapshot, ResidentEtsSetSnapshotStep, ResidentEtsSetStoreRejection,
-    ResidentEtsSetStoreVersion,
+    ResidentEtsHashAnchorTransform, ResidentEtsHashCandidate, ResidentEtsHashKeyCursor,
+    ResidentEtsHashMutationFailure, ResidentEtsHashPreparedMutation,
+    ResidentEtsHashPreparedRemoval, ResidentEtsHashQueryRoute, ResidentEtsHashRemovalFailure,
+    ResidentEtsHashSelectedRoute, ResidentEtsHashSnapshot, ResidentEtsHashSnapshotStep,
+    ResidentEtsHashStatistics, ResidentEtsHashStoreVersion, ResidentEtsObjectCursor,
+    ResidentEtsSetErase, ResidentEtsSetLookupFailure, ResidentEtsSetMutation,
+    ResidentEtsSetMutationFailure, ResidentEtsSetMutationOutcome, ResidentEtsSetSnapshot,
+    ResidentEtsSetSnapshotStep, ResidentEtsSetStoreRejection, ResidentEtsSetStoreVersion,
 };
 pub use fragment_lifecycle::{
     DetachedTerm, FragmentBuildRejection, FragmentLifecycleSnapshot, FragmentOwnerGeneration,
