@@ -731,16 +731,16 @@ replaces `SIGKILL`. With no command anywhere the watchdog reports
 `Would reboot. Terminating.` and stops rather than pretending to restart
 anything.
 
-A deliberate stop must not reboot. `init:stop/0,1` hands the watchdog OTP's
-`SHUT_DOWN`; `halt/0`, `init:reboot/0`, a killed VM, and a wedged VM all reach
-the reboot path. DREAM answers `init:stop/0,1` in the interpreter rather than
-in `init.beam`'s request loop, and DREAM's boot driver (not OTP's `init`) runs
-the boot script's `kernelProcess` directives, so `init.erl`'s own
-`stop_heart/1` has no kernel-process list to consult; the shutdown message is
-sent from that intercept instead. The watchdog is Unix-only: it reboots by
-`kill(2)` and `/bin/sh -c`, so elsewhere `-heart` is withheld with a warning
-and OTP takes its "not configured" path rather than registering a watchdog
-that cannot watch.
+A deliberate stop must not reboot. The real OTP `init:stop/0,1` wrappers
+send their ordered control message to DREAM's registered init relay. The
+boot driver records the exact kernel Heart PID in that relay before later
+boot directives run. The runtime first runs application shutdown callbacks,
+then sends Heart the original init owner's shutdown EXIT and waits for Heart
+to finish its `SHUT_DOWN` protocol before publishing the final halt. A later
+immediate `erlang:halt` can supersede a pending deliberate stop. `halt/0`,
+`init:reboot/0`, a killed VM, and a wedged VM reach the reboot path. The
+watchdog is Unix-only: it reboots by `kill(2)` and `/bin/sh -c`, so elsewhere
+`-heart` is withheld with a warning and OTP takes its unconfigured path.
 
 `erl -master MASTER` implements OTP's boot-time file and user relays. It
 requires `-name` or `-sname`; DREAM starts the configured native distribution

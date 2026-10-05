@@ -1718,6 +1718,15 @@ reinstalling literals or invoking the callback. The fixed `ok` result for
 installs that terminal proof before the validated atomic mutation, after which
 the scheduler copies the prevalidated word without fallible construction.
 
+The private `dreamvm_user_io:request_stop/2` receiver qualifies the current
+registered init owner before accepting the real OTP stop control. Its Status
+and retained kernel Heart PID remain in the complete X-root inventory while
+the selected decoder prepares one consumable root-free action and fixed EXIT
+recipe. Allocation refusal preserves the arguments for same-IP retry. Only an
+installed Return publishes that action, under the canonical registered-init
+qualification; replay does not decode or publish it again. Application and
+Heart completion remain with the existing runtime halt transaction.
+
 Most other selected process BIFs do not enter that stateless holder or replay
 path. `Bif0`, direct and tail external calls, and a process sentinel reached
 through `nif_start` invoke the selected process table at the lexical

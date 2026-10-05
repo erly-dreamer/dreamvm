@@ -3489,16 +3489,22 @@ settled after the resident lease ends.
 
 ## Shutdown
 
-Any scheduler may request a VM halt. `Environment::halt_cell` is a
-first-writer-wins latch observed by every sibling, so `init:stop`, reboot, and
-`erlang:halt` stop the VM rather than one worker. The latch carries a
-`HaltKind` alongside the exit code, and the two shutdown entry points get
-opposite answers from it.
+Any scheduler may request a VM halt. `Environment::halt_cell` is the shared
+halt transaction observed by every sibling. An actual halt reserves its
+winner before sealing admission, releases the action guard before close
+callbacks, and publishes the final code even when a contained close fails.
 
-`init:stop/{0,1}` and `init:reboot/0` are `HaltKind::Drain`. The scheduler
-drains already runnable shutdown work before returning `HaltRequested`,
-subject to a bounded slot backstop. OTP's `init:stop` is asynchronous and its
-shutdown walk is ordinary Erlang, so those processes must keep getting slots.
+The registered init relay consumes the real OTP `init:stop/0,1` control
+message once. Its retained action carries the original init PID, the exact
+kernel Heart PID recorded during boot, and the original status or slogan.
+Its initial `HaltKind::Drain` notice asks the runtime owner to start existing
+application shutdown. Cooperative shutdown pauses that notice without
+sealing the term and code admission needed by callbacks. Siblings keep
+servicing accepted work. After AC finishes, the runtime sends the prepared
+shutdown EXIT to Heart and waits for that exact process before sealing and
+publishing the final action. An actual immediate halt can supersede this
+pending stop; another stop cannot replay the accepted control. Reboot keeps
+its existing bounded runnable drain.
 
 `erlang:halt/0,1,2` is `HaltKind::Immediate`. No further process slots run on
 any scheduler. OTP's `erts_halt` flags every run queue `ERTS_RUNQ_FLG_HALTING`
@@ -4316,3 +4322,9 @@ The rootless first incident stays in the existing completed-slot FIFO until
 the out edge publishes. Only then does canonical containment select and close
 the resident. The incident itself grants no owner-exit authority, and aborted
 slot/FIFO retirement contains its payload destructor outside source guards.
+
+Final embedded shutdown withdraws on-load coordinator completions before physical
+close. A retained prepared close qualifies the installed task through its exact
+owner-exit claim, rather than ordinary live-directory admission. This narrow
+source-free withdrawal keeps execution words inventoried and preserves the sole
+completion destination for the existing shutdown journal.

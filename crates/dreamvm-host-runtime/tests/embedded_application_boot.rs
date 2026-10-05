@@ -473,12 +473,19 @@ fn otp_profile_init_stop_runs_ordered_callbacks_without_a_host_stop_request() {
         vec![dreamvm_nif::SelectedEncodeSource::from_owned(3_i64)],
         Duration::from_secs(10),
     );
+    let raised = match &requested {
+        Err(dreamvm_host_runtime::EvalError::Raised(exception)) => Some((
+            dreamvm_etf::owned_to_etf(exception.reason.clone()),
+            dreamvm_etf::owned_to_etf(exception.stacktrace.clone()),
+        )),
+        _ => None,
+    };
     assert!(
         matches!(
             &requested,
             Ok(_) | Err(dreamvm_host_runtime::EvalError::VmStopped)
         ),
-        "init:stop(3) must run or close its already-dispatched eval: {requested:?}"
+        "init:stop(3) must run or close its already-dispatched eval: {requested:?}; raised={raised:?}"
     );
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {

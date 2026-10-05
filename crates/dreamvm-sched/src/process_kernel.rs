@@ -33462,7 +33462,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     let admitted =
                         services.publish_from_registered_init(&init_owner, || {
                             match task.interp.take_completed_init_stop_action(&request) {
-                                Ok(Some(publication)) => environment.request_global_stop_action(init_owner.clone(), publication),
+                                Ok(Some(publication)) => environment
+                                    .request_global_stop_action(init_owner.clone(), publication),
                                 Ok(None) => {
                                     withdrawal_failure =
                                         Some(ResidentStatelessBifFailure::StaleRequest);
@@ -48186,12 +48187,9 @@ impl EmbeddedKernelShutdown<'_> {
         pid: &DreamPid,
     ) -> Option<crate::task::OnLoadCoordinatorTerminalEffect> {
         self.kernel
-            .with_beam_task_mut(pid, |task| {
-                task.take_on_load_terminal_effect(
-                    crate::task::OnLoadCoordinatorTerminalOutcome::Terminated,
-                )
-            })
-            .flatten()
+            .residents
+            .take_shutdown_on_load_terminal_effect(pid)
+            .expect("shutdown on-load extraction retains exact live or closing authority")
     }
 
     pub(crate) fn halt_resident(&mut self, pid: &DreamPid) {

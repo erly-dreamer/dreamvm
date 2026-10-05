@@ -31,6 +31,10 @@ borrow a process heap after its destination scope ends.
 - `SelectedEtfDecodeSession` parses one version-prefixed ETF term and
   produces `SelectedEtfTermBuildRecipe`. The receiving scheduler admits
   atoms and identities and builds the result under its root inventory.
+  The fixed shutdown EXIT recipe uses the same postfix BuildOp authority,
+  retaining the original canonical init PID directly rather than converting
+  it through wire identity. Its fallible storage and scalar admission finish
+  before the runtime accepts the stop action; it owns only atoms and a PID.
 - The selected decoder BIF resumes plan construction one postfix recipe
   operation per slice. Its term-owned builder session retains only opaque
   portable handles across yields. Wide tuple, list, map-pair, and native-record

@@ -7646,6 +7646,7 @@ fn run_erl_shim_flags_scaled(
                                 }
                                 sib.park_for_io_public(10);
                             }
+                            RunResult::HaltRequested(_) if sib.has_pending_init_stop() => {}
                             RunResult::HaltRequested(_) | RunResult::NodeTerminated(_)
                                 if dynamic_dist.phase() == DynamicDistWorkerPhase::Dormant =>
                             {
@@ -7699,7 +7700,13 @@ fn run_erl_shim_flags(
     if s_entries.is_empty() {
         return Ok(None);
     }
-    run_erl_shim_inner(scheduler, &s_entries, on_demand_dist, dynamic_dist)
+    run_erl_shim_inner(
+        scheduler,
+        &s_entries,
+        on_demand_dist,
+        dynamic_dist,
+        args.shutdown_time,
+    )
 }
 
 /// Collect the ordered stream of `-s` / `-run` / `-S` / `-eval` / `-noshell` flags from
@@ -7769,6 +7776,7 @@ fn run_erl_shim_inner(
     entries: &[(String, Vec<String>)],
     on_demand_dist: &mut Option<OnDemandDist>,
     dynamic_dist: Option<&DynamicDistWorkers>,
+    shutdown_time_ms: Option<u64>,
 ) -> Result<Option<u8>, DaemonError> {
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
     use dreamvm_sched::{BootExecError, BootExecutor};
@@ -7837,6 +7845,15 @@ fn run_erl_shim_inner(
             // then the system halts because `init:stop` sends `{stop, stop}`
             // to init, which calls `do_stop` -> `erl_prim_loader:stop` -> OS
             // exit. DREAM's halt-drain path surfaces the exit code here.
+            if scheduler.has_pending_init_stop() {
+                drain_on_signal_shutdown(scheduler, shutdown_time_ms);
+            }
+            let code = scheduler
+                .arc_environment()
+                .halt_cell
+                .get()
+                .map(|(final_code, _)| final_code)
+                .unwrap_or(code);
             let os_code = halt_code_for_exit(code);
             daemon_enote!(
                 "dreamvm daemon: halt requested during erl shim (code={code}, os={os_code})"
@@ -10964,6 +10981,20 @@ async fn drive_scheduler_until_signal(
 
         let finish =
             |code: Option<i32>, on_demand: &mut Option<OnDemandDist>, scheduler: &mut Scheduler| {
+                let pending_stop = scheduler.has_pending_init_stop();
+                if pending_stop {
+                    drain_on_signal_shutdown(scheduler, shutdown_time_ms);
+                }
+                let code = if pending_stop {
+                    scheduler
+                        .arc_environment()
+                        .halt_cell
+                        .get()
+                        .map(|(final_code, _)| halt_code_for_exit(final_code) as i32)
+                        .or(code)
+                } else {
+                    code
+                };
                 if let Some(distribution) = on_demand.take() {
                     finish_on_demand_dist(distribution, scheduler, &handle);
                 }
@@ -10988,7 +11019,11 @@ async fn drive_scheduler_until_signal(
                 // The async owner has accepted a signal for the whole VM.
                 // Seal VM-wide publication before any scheduler-local drain;
                 // sibling wind-down remains local cleanup under this decision.
-                scheduler.begin_vm_shutdown();
+                if scheduler.has_pending_init_stop() {
+                    scheduler.begin_cooperative_shutdown();
+                } else {
+                    scheduler.begin_vm_shutdown();
+                }
                 if let Some(distribution) = on_demand.as_mut() {
                     handle.block_on(distribution.begin_shutdown());
                 }
@@ -11207,7 +11242,10 @@ async fn drive_scheduler_until_signal(
                                 }
                                 sib.park_for_io_public(10);
                             }
-                            // A sibling that observes the shared halt winds down.
+                            // The Heart owner must keep serving until the primary
+                            // finishes application shutdown and the retained stop.
+                            RunResult::HaltRequested(_) if sib.has_pending_init_stop() => {}
+                            // A sibling that observes the final shared halt winds down.
                             RunResult::HaltRequested(_) | RunResult::NodeTerminated(_) => {
                                 break;
                             }
@@ -11474,10 +11512,14 @@ fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Opt
     use dreamvm_sched::RunResult;
     use std::time::{Duration, Instant};
 
-    // This function is entered only after the runtime owner accepts a clean
-    // signal for the whole VM. Seal publication before applying hooks or
-    // delivering scheduler-local teardown work.
-    scheduler.begin_vm_shutdown();
+    // A selected stop announces shutdown before AC callbacks. Keep accepted
+    // callback admission open until the retained Heart protocol completes.
+    let pending_stop = scheduler.has_pending_init_stop();
+    if pending_stop {
+        scheduler.begin_cooperative_shutdown();
+    } else {
+        scheduler.begin_vm_shutdown();
+    }
 
     // Apply kernel env hooks: run shutdown_func (if configured) and update the
     // deadline from shutdown_timeout (if set and no CLI value was provided).
@@ -11496,6 +11538,7 @@ fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Opt
     scheduler.begin_shutdown_drain();
 
     if scheduler.is_resident_store_empty() && cli_graceful_shutdown_complete(scheduler) {
+        finish_cli_init_stop(scheduler);
         return; // nothing to drain
     }
 
@@ -11514,6 +11557,7 @@ fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Opt
                  (applications did not stop within {}ms)",
                 shutdown_time_ms.unwrap_or(0)
             );
+            finish_cli_init_stop(scheduler);
             return;
         }
 
@@ -11535,14 +11579,38 @@ fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Opt
                     batch_drained = cli_graceful_shutdown_complete(scheduler);
                     break;
                 }
-                RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => return,
+                RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                    finish_cli_init_stop(scheduler);
+                    return;
+                }
                 _ => {}
             }
         }
         if batch_drained {
+            finish_cli_init_stop(scheduler);
             return;
         }
         scheduler.park_for_io_public(1);
+    }
+}
+
+// OTP init:stop sends the Heart EXIT only after application shutdown and
+// waits for that exact kernel process. It has no independent Heart timer.
+fn finish_cli_init_stop(scheduler: &mut Scheduler) {
+    while scheduler.has_pending_init_stop() {
+        match scheduler.advance_init_stop_completion() {
+            dreamvm_sched::InitStopCompletion::Complete(_) => return,
+            dreamvm_sched::InitStopCompletion::Waiting => {}
+        }
+        match scheduler.run_one() {
+            dreamvm_sched::RunResult::ProcessCapacityWait(wait) => {
+                scheduler.park_for_process_capacity(wait);
+            }
+            dreamvm_sched::RunResult::Drained
+            | dreamvm_sched::RunResult::ResidentActionWait(_)
+            | dreamvm_sched::RunResult::ProfileDeliveryWait => scheduler.park_for_io_public(1),
+            _ => {}
+        }
     }
 }
 
@@ -11936,7 +12004,7 @@ async fn run_until_signal(
     // Tokio retains its process-wide signal handler after the first stream is
     // dropped. Explicitly listen for the operator's second TERM/INT before any
     // teardown step that could block.
-    if forced_exit_code.is_none() {
+    if forced_exit_code.is_none() || scheduler.has_pending_init_stop() {
         arm_forced_shutdown_signal(shutdown_signals);
     }
 
@@ -11944,7 +12012,7 @@ async fn run_until_signal(
     // cancelled and joined, so an idle node cannot hang here waiting for a peer
     // that may never arrive. Existing peer connections retain the registered
     // node identity through the grace period.
-    if forced_exit_code.is_none() {
+    if forced_exit_code.is_none() || scheduler.has_pending_init_stop() {
         distribution.begin_shutdown().await;
         tracing::info!("drain: dist listener closed; refusing new inbound connections");
     } else {
@@ -11954,7 +12022,7 @@ async fn run_until_signal(
     // Drain pre-step 2: emit STOPPING=1 on $NOTIFY_SOCKET so systemd records
     // the pre-stop state before the -shutdown_time grace period begins.  A
     // no-op when NOTIFY_SOCKET is unset (not under systemd).
-    if forced_exit_code.is_none() {
+    if forced_exit_code.is_none() || scheduler.has_pending_init_stop() {
         sd_notify_stopping();
     }
 
@@ -11970,13 +12038,16 @@ async fn run_until_signal(
     // set a deadline from the `-shutdown_time` flag (default: `infinity`),
     // then drives the drain loop and force-kills any app that did not exit
     // within the deadline (`init.erl:1048-1050`).
-    if forced_exit_code.is_none() {
+    if forced_exit_code.is_none() || scheduler.has_pending_init_stop() {
         // Use block_in_place so the tokio IO driver keeps ticking during
         // the teardown drain (same pattern as the main BEAM batch above).
         // Without it, a stubborn app's BIF trap futures could not progress.
         tokio::task::block_in_place(|| drain_on_signal_shutdown(scheduler, shutdown_time_ms));
     }
 
+    if let Some((code, _)) = scheduler.arc_environment().halt_cell.get() {
+        forced_exit_code = Some(halt_code_for_exit(code));
+    }
     forced_exit_code.unwrap_or(EXIT_SUCCESS)
 }
 

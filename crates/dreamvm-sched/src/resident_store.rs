@@ -2862,6 +2862,70 @@ impl ResidentStore {
         Ok(Some(value))
     }
 
+    /// Withdraw only the source-free on-load completion during final shutdown.
+    ///
+    /// A retained prepared close qualifies its installed body through the exact
+    /// owner-exit claim. It cannot mint an ordinary live-directory lease. The
+    /// task remains inventoried, and this operation moves no execution words.
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_shutdown_on_load_terminal_effect(
+        &mut self,
+        pid: &Pid,
+    ) -> Result<Option<crate::task::OnLoadCoordinatorTerminalEffect>, ResidentSeatError> {
+        self.require_home()?;
+        if self.recovery.is_some() {
+            return Err(ResidentSeatError::RecoveryPending);
+        }
+        let key = ResidentKey::from_pid(&self.identity_domain, pid)
+            .ok_or(ResidentSeatError::ForeignPid)?;
+        let Some(slot_id) = self.index.get(&key).copied() else {
+            return Ok(None);
+        };
+        let slot = self
+            .arena
+            .get(slot_id.index())
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if slot.key != key {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        let body = slot
+            .body
+            .as_ref()
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        let prepared = body
+            .pending_owner_exit
+            .as_ref()
+            .and_then(crate::process_kernel::PendingSelectedResidentTerminal::prepared_closing)
+            .or(body.deferred_owner_exit.as_ref());
+        if let Some(prepared) = prepared {
+            let closing = prepared.closing_resident();
+            if closing.address.slot != slot_id || closing.address.key != key {
+                return Err(ResidentSeatError::StaleDirectory);
+            }
+            self.prevalidate_closing_installed(
+                closing.address,
+                closing,
+                prepared.closing_owner_exit(),
+            )?;
+            let body = self.arena[slot_id.index()]
+                .body
+                .as_mut()
+                .expect("the exact qualified closing body remains installed");
+            let ResidentExecution::Active(ActiveExecution::Beam(task)) = &mut body.execution else {
+                return Ok(None);
+            };
+            return Ok(task.take_on_load_terminal_effect(
+                crate::task::OnLoadCoordinatorTerminalOutcome::Terminated,
+            ));
+        }
+        self.with_beam_task_mut(pid, |task| {
+            task.take_on_load_terminal_effect(
+                crate::task::OnLoadCoordinatorTerminalOutcome::Terminated,
+            )
+        })
+        .map(Option::flatten)
+    }
+
     /// Count active BEAM task residents while the owner is between slots.
     #[cfg(feature = "beam")]
     pub(crate) fn beam_task_count(&self) -> usize {

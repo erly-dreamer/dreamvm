@@ -258,6 +258,13 @@ The selected `HostOp::OffVmSendSource` carries one
 complete scoped tag and value of a detached reply. Both remain semantic while
 bounded ingress owns the FIFO head, including across scheduler-local capacity
 retry, and every rejection retires the exact source once.
+The recipient-qualified runtime system lane uses that same source for
+accepted shutdown work after cooperative external admission closes. It
+checks the canonical recipient route, returns the original source on route
+or channel refusal, and emits no native sender trace. Transferring an already
+prepared ETF recipe allocates nothing; channel enqueue retains the existing
+channel allocation contract. Physical receiver teardown still disconnects
+this lane.
 An awaiting dispatch takes its capacity wait before it deposits anything, so a
 caller that gives up mid-wait (a timeout, a cancelled task) leaves no
 completion sender in the eval registry. The reservation it acquires completes
