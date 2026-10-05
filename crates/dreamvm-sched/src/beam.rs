@@ -7909,6 +7909,30 @@ mod tests {
                 }
 
                 let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+                // Seat and park a genuine BEAM receive owner before the
+                // arithmetic producer exists. The post-halt observation may
+                // build arrivals, but must never execute this receiver again.
+                let tracer_repr = dreamvm_loader::parse_beam(
+                    dreamvm_test_fixtures::fixture_bytes("waiting_suspend"),
+                ).expect("parse genuine parked receive fixture");
+                let tracer_module = dreamvm_ir::lower(&tracer_repr,
+                    sched.arc_environment().bifs.bif_table.as_ref())
+                    .expect("lower genuine parked receive fixture");
+                let tracer_module = sched.activate_portable_module(Arc::new(tracer_module))
+                    .expect("activate genuine receive owner");
+                let watched = sched.atom_table().intern("watched").expect("watched entry");
+                let tracer_entry = sched.prepare_selected_direct_entry(watched, &[])
+                    .expect("prepare genuine watched/0 entry");
+                let tracer = sched.spawn_activated_module(tracer_module, tracer_entry, SpawnOpts::default());
+                let mut parked = false;
+                for _ in 0..64 {
+                    match sched.run_one() {
+                        RunResult::Waiting(ref owner) if owner == &tracer => { parked = true; break; }
+                        RunResult::Yielded(ref owner) if owner == &tracer => {}
+                        other => panic!("watched/0 must park before the producer starts: {other:?}"),
+                    }
+                }
+                assert!(parked, "the genuine receive owner parks within its bounded entry drive");
                 let repr = dreamvm_loader::parse_beam(
                     dreamvm_test_fixtures::fixture_bytes("arith"),
                 ).expect("parse real arithmetic fixture");
@@ -7921,7 +7945,7 @@ mod tests {
                     erly_etf::Term::SmallInteger(1), erly_etf::Term::SmallInteger(2),
                 ]).expect("prepare genuine add/2 arguments");
                 let pid = sched.spawn_activated_module(module, entry, SpawnOpts::default());
-                let tracer = sched.test_admit_resident(SpawnOpts::default());
+
                 let environment = sched.arc_environment();
                 {
                     let mut sessions = environment.vm_registries.trace.write().unwrap();
@@ -7985,9 +8009,11 @@ mod tests {
                 // VM totals also include legitimate source-free trace work.
                 // The resident has consumed no opcode reductions at this stop.
                 assert_eq!(sched.test_with_resident(&pid, |process| process.reductions), Some(0));
+                assert!(sched.kernel.with_beam_task(&tracer, |_| ()).is_some(),
+                    "halt preserves the already parked receive owner before observation");
                 // Immediate halt withholds ordinary target service. The
-                // accepted schedule recipes still belong to this taskless
-                // tracer's arrival stream; mailbox take does not build them.
+                // accepted schedule recipes still belong to this parked
+                // BEAM tracer's arrival stream; mailbox take does not build them.
                 // Complete that exact canonical stream without running BEAM.
                 for _ in 0..64 {
                     sched.kernel.drain_selected_process_signals_with_ports(
