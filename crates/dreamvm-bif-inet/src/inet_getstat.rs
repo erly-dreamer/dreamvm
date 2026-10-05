@@ -181,11 +181,7 @@ impl YieldingBifContinuation for Query {
                     YieldingListCell::Cons { head } => self.pending = Some(head),
                     YieldingListCell::Nil => self.validated = true,
                     YieldingListCell::Improper => {
-                        // OTP enc_stats/1 has no improper-tail clause.
-                        context.raise_error(&[], |builder, _| {
-                            let reason = builder.atom(Atom::known("function_clause"))?;
-                            builder.select_result(reason)
-                        })?;
+                        context.raise_inet_stats_function_clause(self.cursor, self.keys.len())?;
                         return Ok(YieldingBifStep::Complete { reductions: work });
                     }
                 }

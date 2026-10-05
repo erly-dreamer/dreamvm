@@ -467,6 +467,29 @@ impl ResidentExceptionInstallMetadata {
         }
     }
 
+    /// Prepare a qualified `function_clause` with its complete captured stack.
+    ///
+    /// The destination supplies reason and stacktrace as the two term roles.
+    /// The captured graph includes the failing argument frame and bounded
+    /// caller frames, so ordinary unwind must not append the live caller again.
+    /// This schema grants no frame construction or resident-root authority.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the fixed value-plus-captured-stack layout conflicts.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn function_clause_with_captured_stacktrace() -> Self {
+        Self {
+            class: Class::Error,
+            flags: ExceptionFlags::generic_error().with_reason_code(6),
+            stack_trace: StackTrace::empty(),
+            omit_raise_site_frame: false,
+            layout: OwnedExceptionTermLayout::new(false, false, false, true, false, false)
+                .expect("a function-clause value and captured trace cannot conflict"),
+        }
+    }
+
     /// Prepare `auth:set_cookie/1,2`'s ordinary Erlang error frame.
     ///
     /// The transaction supplies `distribution_not_started` and the complete

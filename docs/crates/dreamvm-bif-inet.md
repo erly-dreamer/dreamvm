@@ -26,6 +26,12 @@ retain OTP's floating average and receive-deviation recurrences. Ordinary TCP se
 tracks the exact buffer remainder through FIFO writes and cancellation; native
 sendfile does not enter that ordinary output backlog or packet accounting.
 
+An improper statistics-list tail raises the genuine `function_clause`
+parser error. Its retained tail is the failing `prim_inet:enc_stats/1`
+argument; validated names contribute recursive parser frames before the
+ordinary bounded caller stack. Allocation refusal retains the same parser
+progress and never takes a second statistics snapshot.
+
 ## Responsibilities
 
 - Create, bind, connect, listen, accept, read, write, configure, and close TCP

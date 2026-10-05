@@ -3475,6 +3475,21 @@ pub trait YieldingResumeDestination {
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
+    /// Install the selected classic statistics parser's improper-tail error.
+    ///
+    /// The destination qualifies the retained `inet:getstat/2` origin and
+    /// joins `tail` to its resident slab. `encoded_names` supplies only the
+    /// number of already validated recursive parser frames, never an MFA or
+    /// caller-supplied stack. A refusal preserves both the tail and progress.
+    fn install_inet_stats_function_clause(
+        &mut self,
+        tail: YieldingRootId,
+        encoded_names: usize,
+    ) -> Result<(), YieldingResumeFailure> {
+        let _ = (tail, encoded_names);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Atomically install `length/1`'s late improper-list `badarg`.
     ///
     /// The exception retains `original` in the synthetic
@@ -4714,6 +4729,38 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.require_active()?;
         self.terminal = YieldingResumeTerminal::Failed;
         match self.destination.install_crypto_hash_nif_error(kind) {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Raised;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
+    /// Raise the classic statistics parser's exact improper-tail exception.
+    ///
+    /// The destination captures the bounded canonical caller stack and adds
+    /// only the source-defined `prim_inet` parser frames. No frame identity or
+    /// raw execution word is accepted from the producer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the typed destination rejection and restores this context to
+    /// active so the same tail and validated-name count can be retried.
+    pub fn raise_inet_stats_function_clause(
+        &mut self,
+        tail: YieldingRootId,
+        encoded_names: usize,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self
+            .destination
+            .install_inet_stats_function_clause(tail, encoded_names)
+        {
             Ok(()) => {
                 self.terminal = YieldingResumeTerminal::Raised;
                 Ok(())

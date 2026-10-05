@@ -49370,6 +49370,121 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map(|origin| (origin.bif, origin.arguments.as_ref()))
     }
 
+    /// Prepare the classic statistics parser's qualified improper-tail stack.
+    ///
+    /// One local role is the exact retained tail. The closed `prim_inet`
+    /// prefix follows its preloaded parser: one failing `enc_stats/1` argument
+    /// frame, one recursive frame per validated name, then `encode_stats/1`
+    /// and `getstat/2`. These pinned preloaded frames carry no line locations.
+    /// The remaining frames come from the same canonical execution owners as
+    /// ordinary exception unwind and share its configured backtrace bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed refusal for a foreign origin, missing current dispatch,
+    /// or failure to prepare the unchanged destination-only plan.
+    #[doc(hidden)]
+    pub fn prepare_inet_stats_function_clause_plan(
+        &self,
+        encoded_names: usize,
+    ) -> Result<PreparedTermBuildPlan, dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::YieldingResumeFailure;
+        let (bif, arguments) = self
+            .resident_yielding_bif_origin()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let entry = self
+            .bif_table
+            .as_deref()
+            .and_then(|table| table.entry_view(bif))
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        if entry.module != "inet"
+            || entry.function != "getstat"
+            || entry.arity != 2
+            || entry.visibility != dreamvm_bif_traits::BifVisibility::Public
+            || entry.native_impl != "dreamvm-bif-inet"
+            || arguments.len() != 2
+        {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        }
+        let current = self
+            .dispatch_module
+            .as_ref()
+            .map(ExecutionModuleOwner::dispatch_borrow)
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let cap = dreamvm_bif_erlang::vm_registries::spawn_defaults_snapshot()
+            .backtrace_depth
+            .max(1);
+        let prefix_len = encoded_names.saturating_add(3).min(cap);
+        let omit_raise_site = matches!(
+            current.instructions.get(self.ip),
+            Some(
+                dreamvm_ir::Instruction::CallExtOnly { .. }
+                    | dreamvm_ir::Instruction::ApplyLast { .. }
+                    | dreamvm_ir::Instruction::CallFunLast { .. }
+                    | dreamvm_ir::Instruction::CallFun2Last { .. }
+            )
+        );
+        let frames = self
+            .resident_stacktrace_frames(&current, omit_raise_site, cap.saturating_sub(prefix_len))
+            .map_err(|_| YieldingResumeFailure::Build)?;
+        PreparedTermBuildPlan::build(1, move |builder, roots| {
+            let tail = builder.existing(
+                roots
+                    .get(0)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let mut stack = builder.nil()?;
+            for frame in frames.iter().rev() {
+                let module = builder.atom(frame.module.clone())?;
+                let function = builder.atom(frame.function.clone())?;
+                let arity = builder.small(frame.arity)?;
+                let mut location = builder.nil()?;
+                if let Some(file) = frame.file.as_ref() {
+                    let line_key = builder.atom(Atom::known("line"))?;
+                    let line = builder.small(i64::from(frame.line))?;
+                    let line_row = builder.tuple(&[line_key, line])?;
+                    location = builder.cons(line_row, location)?;
+                    let mut chars = builder.nil()?;
+                    for character in file.chars().rev() {
+                        let character = builder.small(i64::from(u32::from(character)))?;
+                        chars = builder.cons(character, chars)?;
+                    }
+                    let file_key = builder.atom(Atom::known("file"))?;
+                    let file_row = builder.tuple(&[file_key, chars])?;
+                    location = builder.cons(file_row, location)?;
+                }
+                let frame = builder.tuple(&[module, function, arity, location])?;
+                stack = builder.cons(frame, stack)?;
+            }
+            // prim_inet.erl enc_stats/1 constructs each cons after the recursive
+            // call. Unlike tail delegation in inet:getstat/2, these frames stay.
+            for ordinal in (0..prefix_len).rev() {
+                let module = builder.atom(Atom::known("prim_inet"))?;
+                let (name, arity) = if ordinal <= encoded_names {
+                    ("enc_stats", 1)
+                } else if ordinal == encoded_names.saturating_add(1) {
+                    ("encode_stats", 1)
+                } else {
+                    ("getstat", 2)
+                };
+                let function = builder.atom(Atom::known(name))?;
+                let args_or_arity = if ordinal == 0 {
+                    let nil = builder.nil()?;
+                    builder.cons(tail, nil)?
+                } else {
+                    builder.small(arity)?
+                };
+                let location = builder.nil()?;
+                let frame = builder.tuple(&[module, function, args_or_arity, location])?;
+                stack = builder.cons(frame, stack)?;
+            }
+            let reason = builder.atom(Atom::known("function_clause"))?;
+            let roles = builder.tuple(&[reason, stack])?;
+            builder.select_result(roles)
+        })
+        .map_err(|_| YieldingResumeFailure::Build)
+    }
+
     /// Select a scalar representation-key prefix before per-entry semantic
     /// root admission. A missing prefix leaves the ordinary step untouched.
     #[doc(hidden)]
