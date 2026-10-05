@@ -1,4 +1,4 @@
-# Cold call-trace owner density diagnostic
+# Cold transaction owner density diagnostic
 
 The ordinary selected runtime reserves call-trace work only when it admits a
 trace transaction. Removing the inactive inline holder reduces stopped-process
@@ -7,7 +7,7 @@ the remaining C1 memory or integrated validation gates.
 
 ## Method and evidence
 
-Both runs use the default debug CLI, the committed `spawn_idle.beam`, pinned
+The runs use the default debug CLI, the committed `spawn_idle.beam`, pinned
 OTP 29.0.5, and `scripts/perf-process-density.py` with one repetition. The real
 fixture spawns workers sequentially, acknowledges admission, checks their
 waiting state, and parks them indefinitely. Marginal memory subtracts the
@@ -53,3 +53,38 @@ workers. It does not establish a valid DREAM 100,000-worker row, retained or
 simultaneous-space peak accounting, shrink, backlog retirement, or the
 post-owner-death floor. The remaining ordinary-process memory cost requires
 source attribution and the current C1 proof before acceptance.
+
+## ETS retirement admission
+
+The same harness measures the default binary after ETS retirement moves into
+one fallible operation-admitted slot. Normal postlease cleanup returns the
+empty allocation only to the exact process, registry, generation and instruction
+position. Terminal close consumes it after physical removal. A process that
+does not enter ETS allocates no ETS retirement backing.
+
+The [complete ETS diagnostic](../evidence/c1-cold-call-trace-density-2026-10-05/cold-ets.json.gz)
+identifies binary SHA256
+`53b29b8071f1c88181f3059bdcbf85c81e315a9aef10e52349e77e221710728b`.
+It completes the 10,000-worker pair with one debug repetition:
+
+| Measurement | Cold call-trace owner | Cold ETS retirement |
+| --- | ---: | ---: |
+| DREAM marginal PSS per worker, KiB | 121.6920 | 91.4436 |
+| Pinned OTP marginal PSS per worker, KiB | 2.5376 | 2.5372 |
+| Static Task bytes | 73,336 | 59,584 |
+| Static ProcessImpl bytes | 63,048 | 49,296 |
+| Mandatory terminal cleanup backing bytes | 26,912 | 12,624 |
+
+The exact binary's DWARF shows a 72-byte ETS owner and a 14,864-byte cold
+payload. The Task reduction is 13,752 bytes and mandatory cleanup reduction is
+14,288 bytes. These figures include the new pagination descriptor and inline
+page stage, whose added storage is visible rather than excluded from the
+comparison. Allocator and capacity effects are included only in the measured
+PSS; these static differences do not predict it byte for byte.
+
+The rebuilt runtime preserves the supported observations in the existing
+advanced ETS driver's pinned-OTP comparison. Paginated continuations and
+fixation remain incomplete. This diagnostic establishes neither their
+behavior nor memory acceptance: the remaining per-process cost is large, and
+the current DREAM 100,000-worker row and retained, peak, shrink, backlog and
+post-owner-death proof are still open.
