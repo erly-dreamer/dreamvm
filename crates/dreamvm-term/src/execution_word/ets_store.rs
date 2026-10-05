@@ -385,6 +385,148 @@ impl Clone for ResidentEtsHashStoreVersion {
     }
 }
 
+/// Bounded unpublished clear or final-fixation purge of canonical key seats.
+#[doc(hidden)]
+#[must_use = "a transform retains original and unpublished successor owners"]
+pub struct ResidentEtsHashAnchorTransform {
+    original: ResidentEtsHashStoreVersion,
+    successor: ResidentEtsHashStoreVersion,
+    cursor: OtpHamtCursor<PersistentRoot, ResidentEtsObjectBucket>,
+    query: Option<OtpHamtQueryRoute<PersistentRoot, ResidentEtsObjectBucket>>,
+    selected: Option<OtpHamtSelectedQuery<PersistentRoot, ResidentEtsObjectBucket>>,
+    candidate: usize,
+    clear: bool,
+    advance: bool,
+    complete: bool,
+}
+
+impl ResidentEtsHashAnchorTransform {
+    /// Advance at most `budget` key-seat, collision, mutation or cursor steps.
+    ///
+    /// # Errors
+    /// Allocation refusal retains the same uncommitted selected route.
+    /// Checked bounds and private storage faults return typed rejections.
+    ///
+    /// # Panics
+    /// Panics if an internal query phase loses its admitted route.
+    pub fn resume(&mut self, budget: usize) -> Result<bool, ResidentEtsSetStoreRejection> {
+        if self.complete {
+            return Ok(true);
+        }
+        for _ in 0..budget {
+            if self.advance {
+                self.cursor.advance().map_err(ets_hamt_rejection)?;
+                self.advance = false;
+                continue;
+            }
+            let Some(entry) = self.cursor.current() else {
+                self.successor.fixed = self.clear && self.original.fixed;
+                self.complete = true;
+                return Ok(true);
+            };
+            let objects = entry.value().objects().len();
+            if let Some(selected) = self.selected.take() {
+                let next_objects = if self.clear {
+                    self.successor
+                        .object_count
+                        .checked_sub(objects)
+                        .ok_or(ResidentEtsSetStoreRejection::Invariant)?
+                } else {
+                    self.successor.object_count
+                };
+                let next_keys = if self.clear {
+                    self.successor
+                        .live_key_count
+                        .checked_sub(1)
+                        .ok_or(ResidentEtsSetStoreRejection::Invariant)?
+                } else {
+                    self.successor.live_key_count
+                };
+                if self.clear && self.original.fixed {
+                    match selected
+                        .try_prepare_replace(entry.key().clone(), ResidentEtsObjectBucket(None))
+                    {
+                        Ok(prepared) => self.successor.map = prepared.commit().into_parts().map,
+                        Err(error) => {
+                            let (cause, selected, _, _) = error.into_parts();
+                            self.selected = Some(selected);
+                            return Err(ets_hamt_rejection(cause));
+                        }
+                    }
+                } else {
+                    match selected.try_prepare_remove() {
+                        Ok(prepared) => self.successor.map = prepared.commit().map,
+                        Err(error) => {
+                            let (cause, selected) = error.into_parts();
+                            self.selected = Some(selected);
+                            return Err(ets_hamt_rejection(cause));
+                        }
+                    }
+                }
+                self.successor.object_count = next_objects;
+                self.successor.live_key_count = next_keys;
+                self.advance = true;
+                continue;
+            }
+            if (self.clear && objects == 0) || (!self.clear && objects != 0) {
+                self.advance = true;
+                continue;
+            }
+            if self.query.is_none() {
+                self.query = Some(
+                    self.successor
+                        .map
+                        .prepare_query_route(entry.hash())
+                        .map_err(ets_hamt_rejection)?,
+                );
+                self.candidate = 0;
+                continue;
+            }
+            let query = self
+                .query
+                .as_ref()
+                .expect("the current seat retains its query");
+            let candidate = query
+                .candidate(self.candidate)
+                .map_err(ets_hamt_rejection)?
+                .ok_or(ResidentEtsSetStoreRejection::Invariant)?;
+            if !candidate.key().same_storage(entry.key()) {
+                self.candidate = self
+                    .candidate
+                    .checked_add(1)
+                    .ok_or(ResidentEtsSetStoreRejection::SystemLimit)?;
+                continue;
+            }
+            self.selected = Some(
+                self.query
+                    .take()
+                    .expect("qualified query")
+                    .select(self.candidate)
+                    .map_err(ets_hamt_rejection)?,
+            );
+        }
+        Ok(false)
+    }
+
+    /// Withdraw a completed successor together with its original source.
+    /// Both owners remain explicit until publication and postlease retirement.
+    ///
+    /// # Errors
+    /// Returns the unchanged transform if traversal has not completed.
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the admitted transform without allocation"
+    )]
+    pub fn into_versions(
+        self,
+    ) -> Result<(ResidentEtsHashStoreVersion, ResidentEtsHashStoreVersion), Self> {
+        if !self.complete {
+            return Err(self);
+        }
+        Ok((self.successor, self.original))
+    }
+}
+
 /// One immutable object vector retained under an exact ETS key.
 #[derive(Clone)]
 struct ResidentEtsObjectBucket(Option<Arc<[PersistentRoot]>>);
@@ -735,6 +877,36 @@ impl ResidentEtsHashStoreVersion {
         let mut version = self.clone();
         version.fixed = true;
         version
+    }
+
+    /// Prepare bounded clear (`clear = true`) or final-fixation anchor purge.
+    /// No published version changes while this retained transform advances.
+    ///
+    /// # Errors
+    /// Returns the original owner if cursor admission fails.
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the exact source owner"
+    )]
+    pub fn prepare_anchor_transform(
+        self,
+        clear: bool,
+    ) -> Result<ResidentEtsHashAnchorTransform, (Self, ResidentEtsSetStoreRejection)> {
+        let cursor = match self.map.cursor() {
+            Ok(cursor) => cursor,
+            Err(error) => return Err((self, ets_hamt_rejection(error))),
+        };
+        Ok(ResidentEtsHashAnchorTransform {
+            successor: self.clone(),
+            original: self,
+            cursor,
+            query: None,
+            selected: None,
+            candidate: 0,
+            clear,
+            advance: false,
+            complete: false,
+        })
     }
 
     /// Number of distinct exact keys.
@@ -1451,6 +1623,32 @@ mod tests {
         assert_eq!(revived.key_count(), 1);
         assert_eq!(revived.object_count(), 1);
         assert_eq!(anchored.key_count(), 0);
+
+        let mut clear = match revived.prepare_anchor_transform(true) {
+            Ok(transform) => transform,
+            Err(_) => panic!("fixed clear cursor must admit"),
+        };
+        while !clear.resume(1).unwrap() {}
+        let (cleared, original) = match clear.into_versions() {
+            Ok(versions) => versions,
+            Err(_) => panic!("completed clear must withdraw both versions"),
+        };
+        assert_eq!(original.object_count(), 1);
+        assert_eq!(cleared.object_count(), 0);
+        assert_eq!(cleared.key_count(), 0);
+        assert_eq!(cleared.query(0x1234).unwrap().candidate_count(), 1);
+        let mut purge = match cleared.prepare_anchor_transform(false) {
+            Ok(transform) => transform,
+            Err(_) => panic!("final purge cursor must admit"),
+        };
+        while !purge.resume(1).unwrap() {}
+        let (purged, fixed_source) = match purge.into_versions() {
+            Ok(versions) => versions,
+            Err(_) => panic!("completed purge must retain its fixed source"),
+        };
+        assert!(fixed_source.retains_deleted_anchors());
+        assert!(!purged.retains_deleted_anchors());
+        assert_eq!(purged.query(0x1234).unwrap().candidate_count(), 0);
 
         assert_eq!(one.object_count(), 1, "old versions retain their live rows");
     }

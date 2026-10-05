@@ -181,20 +181,20 @@ pub use execution_word::{
 };
 #[doc(hidden)]
 pub use execution_word::{
-    ResidentEtsHashCandidate, ResidentEtsHashMutationFailure, ResidentEtsHashPreparedMutation,
-    ResidentEtsHashPreparedRemoval, ResidentEtsHashQueryRoute, ResidentEtsHashRemovalFailure,
-    ResidentEtsHashSelectedRoute, ResidentEtsHashSnapshot, ResidentEtsHashSnapshotStep,
-    ResidentEtsHashStatistics, ResidentEtsHashStoreVersion, ResidentEtsObjectCursor,
-    ResidentEtsSetErase, ResidentEtsSetLookupFailure, ResidentEtsSetMutation,
-    ResidentEtsSetMutationFailure, ResidentEtsSetMutationOutcome, ResidentEtsSetSnapshot,
-    ResidentEtsSetSnapshotStep, ResidentEtsSetStoreRejection, ResidentEtsSetStoreVersion,
-    ResidentPersistentTermCohortMutationFailure, ResidentPersistentTermErase,
-    ResidentPersistentTermEraseFailure, ResidentPersistentTermInfoCursor,
-    ResidentPersistentTermInfoProgress, ResidentPersistentTermLookupFailure,
-    ResidentPersistentTermMutation, ResidentPersistentTermMutationFailure,
-    ResidentPersistentTermPutNewOutcome, ResidentPersistentTermRejection,
-    ResidentPersistentTermSnapshot, ResidentPersistentTermSnapshotStep,
-    ResidentPersistentTermStoreVersion,
+    ResidentEtsHashAnchorTransform, ResidentEtsHashCandidate, ResidentEtsHashMutationFailure,
+    ResidentEtsHashPreparedMutation, ResidentEtsHashPreparedRemoval, ResidentEtsHashQueryRoute,
+    ResidentEtsHashRemovalFailure, ResidentEtsHashSelectedRoute, ResidentEtsHashSnapshot,
+    ResidentEtsHashSnapshotStep, ResidentEtsHashStatistics, ResidentEtsHashStoreVersion,
+    ResidentEtsObjectCursor, ResidentEtsSetErase, ResidentEtsSetLookupFailure,
+    ResidentEtsSetMutation, ResidentEtsSetMutationFailure, ResidentEtsSetMutationOutcome,
+    ResidentEtsSetSnapshot, ResidentEtsSetSnapshotStep, ResidentEtsSetStoreRejection,
+    ResidentEtsSetStoreVersion, ResidentPersistentTermCohortMutationFailure,
+    ResidentPersistentTermErase, ResidentPersistentTermEraseFailure,
+    ResidentPersistentTermInfoCursor, ResidentPersistentTermInfoProgress,
+    ResidentPersistentTermLookupFailure, ResidentPersistentTermMutation,
+    ResidentPersistentTermMutationFailure, ResidentPersistentTermPutNewOutcome,
+    ResidentPersistentTermRejection, ResidentPersistentTermSnapshot,
+    ResidentPersistentTermSnapshotStep, ResidentPersistentTermStoreVersion,
 };
 pub use float_fmt::{format_float, format_float_scientific};
 pub use fun_kind::FunKind;
