@@ -2573,16 +2573,15 @@ fn replace_key_expansion(
             if offset == len {
                 return Ok([None, None]);
             }
-            if !ets_exact_event_equal(
-                events
-                    .get(a.event_start + offset)
-                    .ok_or(projection.clone())?,
-                events
-                    .get(b.event_start + offset)
-                    .ok_or(projection.clone())?,
-            ) {
-                return Err(rejected());
-            }
+            let left = events.get(a.event_start + offset).ok_or(projection.clone())?;
+            let right = events.get(b.event_start + offset).ok_or(projection.clone())?;
+            // OTP boxed equality preserves signed-zero bits and local fun entry identity.
+            let equal = match (left, right) {
+                (OwnedTermBoundedVisitEvent::Float(a), OwnedTermBoundedVisitEvent::Float(b)) => a.to_bits() == b.to_bits(),
+                (OwnedTermBoundedVisitEvent::BeginFun(a), OwnedTermBoundedVisitEvent::BeginFun(b)) => a.new_uniq == b.new_uniq && ets_exact_event_equal(left, right),
+                _ => ets_exact_event_equal(left, right),
+            };
+            if !equal { return Err(rejected()); }
             one(ValidationTask::ReplaceKeyEvents {
                 pattern,
                 body,
