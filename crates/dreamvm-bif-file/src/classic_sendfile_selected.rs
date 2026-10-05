@@ -322,8 +322,7 @@ impl YieldingBifContinuation for Continuation {
             let result = socket
                 .transfer(
                     caller,
-                    offset,
-                    count,
+                    (offset, count),
                     move || {
                         crate::handles::duplicate_selected_sendfile_resource(
                             &source,

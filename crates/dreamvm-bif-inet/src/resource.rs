@@ -4168,7 +4168,7 @@ where
     let shutdown = inner.shutdown.notified();
     tokio::pin!(shutdown);
     shutdown.as_mut().enable();
-    if inner.closed.load(Ordering::Acquire) {
+    if inner.closed.load(std::sync::atomic::Ordering::Acquire) {
         drop(guard.take());
         return Err(failure());
     }

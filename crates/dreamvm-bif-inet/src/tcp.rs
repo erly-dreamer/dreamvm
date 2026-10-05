@@ -364,8 +364,7 @@ impl SelectedClassicSendfileSocket {
     pub async fn transfer<F>(
         self,
         caller: dreamvm_term::Pid,
-        offset: u64,
-        count: u64,
+        range: (u64, u64),
         duplicate: F,
         workers: (
             Arc<dreamvm_resources::blocking_pool::BlockingPoolAccounting>,
@@ -380,6 +379,7 @@ impl SelectedClassicSendfileSocket {
     where
         F: FnOnce() -> Result<std::os::fd::OwnedFd, std::io::Error> + Send + 'static,
     {
+        let (offset, count) = range;
         self.check_owner(&caller)?;
         if offset > i64::MAX as u64 || count > i64::MAX as u64 {
             return Err(erly_symbols::Atom::known("einval"));
