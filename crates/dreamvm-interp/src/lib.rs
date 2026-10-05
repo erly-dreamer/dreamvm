@@ -14935,54 +14935,6 @@ impl Default for InitStartedGate {
     }
 }
 
-/// `init:*` external-call interception.
-///
-/// In C BEAM `init` is the very first process: started by the runtime
-/// before kernel, registered under its own atom, and serving requests like
-/// `get_argument`, `get_arguments`, `get_plain_arguments`, `script_id`,
-/// `boot/restart/stop`
-/// through `init ! {self(),Req}, receive {init,Rep} -> Rep end`
-/// (`init.erl`). DREAM's Rust scheduler drives boot directly. The registered
-/// init sink relays I/O but does not serve OTP's init request protocol, so
-/// argument queries are answered here before entering that request loop.
-/// We intercept at the dispatch level, the same shape used for
-/// `application_controller:set_env/4` and `unset_env/3`.
-///
-/// `get_argument/1` is the first request the OTP boot trips on (from
-/// `peer:supervision_child_spec/0`, asking whether the kernel was started
-/// with `-user peer`). When the operator passed the flag on the command
-/// line, `dreamvm-cli` populates `ProcessBifCtx::init_args` and the
-/// answer is OTP's `{ok, [[Value, ...]]}` shape (per
-/// `erts/preloaded/src/init.erl::get_argument/1`); when the flag is
-/// absent, the answer is the atom `error` -- the exact shape `init.erl`
-/// returns at `:391-395`. A small set of synthesised flags (`root`,
-/// `mode`, `nouser`) is answered directly from the DREAM substrate
-/// regardless of the command line, since the embedded boot path needs
-/// them to converge.
-///
-/// Returns `Some(Term)` for handled `init:*` MFAs; `None` falls through to
-/// the regular dispatch chain (autoload then user-module), which is what
-/// happens for any sibling `init:*` we have not modelled yet.
-/// Tell the `heart` watchdog that this stop is deliberate.
-///
-/// `init.erl::do_stop/2` calls `stop_heart/1` before `halt/0,1` on the
-/// `stop` paths and *not* on the `reboot` path. `stop_heart` sends the
-/// registered heart process the `{'EXIT', Init, shutdown}` message its loop
-/// answers with `no_reboot_shutdown/1`, which hands the port program
-/// `SHUT_DOWN` so it exits without running `HEART_COMMAND`.
-///
-/// DREAM answers `init:stop/0,1` here rather than in `init.beam`'s request
-/// loop, and DREAM's boot driver -- not OTP's `init` -- runs the boot script's
-/// `kernelProcess` directives, so `init`'s own kernel-process list is empty and
-/// its `stop_heart/1` would find nothing. Sending the message here is what
-/// keeps a deliberate `init:stop/0` from being read by the watchdog as a dead
-/// node and answered with a reboot. `init:reboot/0` deliberately does not call
-/// this: the reboot is the point.
-///
-/// The halt is armed only after this, and `init:stop/0` is asynchronous in OTP
-/// too, so heart runs during the halt drain like any other runnable process.
-/// Derive the OTP installation root from the current code path.
-///
 /// Compute `net_kernel:longnames/0`'s answer from the init flags.
 ///
 /// OTP semantics (`lib/kernel/src/net_kernel.erl::longnames/0`):
