@@ -590,6 +590,10 @@ impl SelectedClassicSendfileSocket {
 }
 
 pub(crate) struct ClassicTcpBirthPlan(ClassicTcpBirthKind);
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the dormant birth plan retains its original source without a new allocation"
+)]
 enum ClassicTcpBirthKind {
     Listen(SelectedTcpListenOptions),
     Accept {

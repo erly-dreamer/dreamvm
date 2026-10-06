@@ -1362,7 +1362,6 @@ fn publish_empty_out_notices(
             publish(first);
         }
     }
-    drop(publish);
     if let Some(incident) = incident {
         std::panic::resume_unwind(incident);
     }
@@ -3016,17 +3015,20 @@ fn drain_active_frames(
 // OTP io.c counts driver_output{,2,_binary} bytes before mailbox enqueue.
 // erl_drv_output_term does not contribute. The admitted reader retains the
 // original port source; explicit close suppresses a closing driver's callback.
+#[allow(
+    clippy::result_large_err,
+    reason = "refusal returns the original admitted socket message without allocating"
+)]
 fn send_active_message(
     inner: &SocketInner,
     tx: &std::sync::mpsc::Sender<dreamvm_resources::socket_delivery::SocketMessage>,
     message: dreamvm_resources::socket_delivery::SocketMessage,
 ) -> Result<(), std::sync::mpsc::SendError<dreamvm_resources::socket_delivery::SocketMessage>> {
-    if let dreamvm_resources::socket_delivery::SocketMessage::PortData { data, .. } = &message {
-        if !inner.closed.load(std::sync::atomic::Ordering::Acquire) {
-            if let Some(source) = inner.port_activity.as_ref() {
-                source.record_driver_input(data.len());
-            }
-        }
+    if let dreamvm_resources::socket_delivery::SocketMessage::PortData { data, .. } = &message
+        && !inner.closed.load(std::sync::atomic::Ordering::Acquire)
+        && let Some(source) = inner.port_activity.as_ref()
+    {
+        source.record_driver_input(data.len());
     }
     tx.send(message)
 }
@@ -3296,10 +3298,9 @@ fn record_passive_port_body(inner: &SocketInner, bytes: usize) {
         .deliver_term
         .load(std::sync::atomic::Ordering::Relaxed)
         && !inner.closed.load(std::sync::atomic::Ordering::Acquire)
+        && let Some(source) = inner.port_activity.as_ref()
     {
-        if let Some(source) = inner.port_activity.as_ref() {
-            source.record_driver_input(bytes);
-        }
+        source.record_driver_input(bytes);
     }
 }
 

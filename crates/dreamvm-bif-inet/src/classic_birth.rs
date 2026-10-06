@@ -119,6 +119,10 @@ impl ClassicBirthRegistry {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the dormant birth plan retains its original source without a new allocation"
+)]
 enum BirthPlan {
     Tcp(crate::tcp::ClassicTcpBirthPlan),
     Udp(crate::udp::ClassicUdpBirthPlan),

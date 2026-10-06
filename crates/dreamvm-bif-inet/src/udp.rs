@@ -500,10 +500,10 @@ impl UdpInner {
             // inet_drv packet_reply_binary_data uses byte output only for
             // active deliver=port, including this peer prefix. Passive replies
             // use inet_async_binary_data and do not contribute input bytes.
-            if !self.closed.load(std::sync::atomic::Ordering::Acquire) {
-                if let Some(source) = self.classic_activity.as_ref() {
-                    source.record_driver_input(raw.len());
-                }
+            if !self.closed.load(std::sync::atomic::Ordering::Acquire)
+                && let Some(source) = self.classic_activity.as_ref()
+            {
+                source.record_driver_input(raw.len());
             }
             socket_delivery::SocketMessage::PortData {
                 data: raw,
@@ -4991,6 +4991,10 @@ impl PreparedClassicUdpCommand {
     ///
     /// # Errors
     /// Returns unit on Unix address storage refusal; all source bytes survive.
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the original payload reports only retryable Unix address storage refusal"
+    )]
     pub fn prepare_payload(&mut self) -> Result<(), ()> {
         if !matches!(self.payload, ClassicUdpPayloadState::Pending) {
             return Ok(());
@@ -5012,6 +5016,10 @@ impl PreparedClassicUdpCommand {
     ///
     /// # Errors
     /// Returns this same source if payload preparation has not completed.
+    #[allow(
+        clippy::result_large_err,
+        reason = "pre-effect refusal returns the same command source without allocating"
+    )]
     pub fn start_after_caller_admission(
         self,
     ) -> Result<
@@ -5141,7 +5149,7 @@ fn parse_classic_udp_payload(
         return reject();
     };
     let mut controls = [None; 2];
-    if ancillary_len % 5 != 0 || ancillary_len / 5 > 2 {
+    if !ancillary_len.is_multiple_of(5) || ancillary_len / 5 > 2 {
         return reject();
     }
     for (slot, raw) in controls.iter_mut().zip(ancillary.chunks_exact(5)) {
