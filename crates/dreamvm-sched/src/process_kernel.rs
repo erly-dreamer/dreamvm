@@ -65657,7 +65657,7 @@ impl ProcessKernel {
         }
     }
 
-    /// Settle one failed stable prefix through one selected close authority.
+    /// Retain a failed stable prefix for scheduler-owned relationship cleanup.
     #[cfg(feature = "beam")]
     pub(crate) fn finish_resident_staged_fatal(
         &mut self,
@@ -65682,10 +65682,10 @@ impl ProcessKernel {
         };
         match selected {
             ResidentTerminalStart::Ready(selected) => {
-                self.finish_selected_resident_terminal(selected)
+                self.park_selected_owner_exit_retry(selected, 0, dreamvm_timer::now_ms());
             }
             ResidentTerminalStart::Prepared(prepared) => {
-                self.finish_prepared_selected_resident_terminal(prepared)
+                self.park_prepared_selected_owner_exit_retry(prepared, 0, dreamvm_timer::now_ms());
             }
             ResidentTerminalStart::Missing | ResidentTerminalStart::Deferred => {}
         }

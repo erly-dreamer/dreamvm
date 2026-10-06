@@ -4786,3 +4786,7 @@ arrival prefix through the existing root-qualified traced installer. Refusal
 keeps the original Port source in its existing FIFO; it cannot bypass an older
 process DOWN still awaiting destination installation. No interpreter execution
 or second message queue participates in this ordering join.
+
+Fatal arrival-prefix containment retains its selected reason and first incident
+in the same prepared owner-exit retry purpose. Scheduler-owned port cleanup
+and relationship publication precede physical resident removal.
