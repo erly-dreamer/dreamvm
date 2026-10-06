@@ -4,6 +4,9 @@ A qualified binary match position read validates the current cursor, source
 window, and backing lease without copying bytes or retaining or freezing the
 carrier. Ordinary binaries report position zero.
 
+The same scalar projection can qualify an existing match context without
+retaining or freezing its backing. Ordinary binaries are not contexts.
+
 Layer: 4 (see `crates/xtask/src/main.rs::layer_map`).
 
 A rootless single-PID build may use the existing audited term-tail installer

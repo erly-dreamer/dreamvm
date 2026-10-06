@@ -12549,6 +12549,24 @@ impl RegionSetTermRef<'_> {
         lexical_exact_f64(&source).map_err(map_live_semantic_rejection)
     }
 
+    /// Qualify an existing match context without retaining its binary backing.
+    /// Ordinary binaries and other term families return false.
+    ///
+    /// # Errors
+    /// Returns the scalar cursor projection's source, window, or lease rejection.
+    #[doc(hidden)]
+    pub fn is_binary_match_context(&self) -> Result<bool, RegionSetTermProjectionRejection> {
+        let decoded = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if !matches!(decoded, DecodedExecutionWord::External(_)) {
+            return Ok(false);
+        }
+        self.binary_match_position()
+            .map(|position| position.is_some())
+    }
+
     /// Read the qualified source-relative match cursor without retaining or
     /// freezing its backing. An ordinary binary or bitstring has position zero.
     ///

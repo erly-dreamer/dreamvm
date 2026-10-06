@@ -14,6 +14,10 @@ selects its admitted original context root in the same atomic result cohort.
 Plain binary sources and changed cursors still construct a context through the
 qualified source-rooted builder. Source preparation and retirement are unchanged.
 
+Starting a match from a qualified resident context copies that original word
+to the destination without resetting its cursor, as OTP does. Plain binary and
+activated sources retain canonical context construction.
+
 Layer: 7 (`crates/xtask/src/main.rs::layer_map`)
 
 UpdateRecord prepares its coordinate storage and checks update ordinals and

@@ -75676,6 +75676,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.ip += 1;
             return Ok(DispatchStep::Continue);
         }
+        if let Operand::Register(register) = source {
+            let terms = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.term_context)
+                .ok_or(InterpError::MissingLexicalTermLender)?;
+            // Preserve the original word and qualify it before an aliased write.
+            let value = self.process.resident_process_word(*register)?;
+            let reuse = with_lexical_operand(
+                source,
+                self.process,
+                self.cur_module.activated_module(),
+                terms,
+                |term| match term {
+                    LexicalOperandRef::Resident(term) => term
+                        .is_binary_match_context()
+                        .map_err(|_| ResidentStatelessBifFailure::Dispatch.into()),
+                    LexicalOperandRef::Activated(_) => {
+                        unreachable!("register has resident authority")
+                    }
+                },
+            )?;
+            if reuse {
+                self.process.reserve_operand_destination(destination)?;
+                self.process.write_process_word(destination, value)?;
+                self.process.ip += 1;
+                return Ok(DispatchStep::Continue);
+            }
+        }
         let fail = match mode {
             BsStartMode::Branch(label) => label,
             BsStartMode::NoFail => Label::NO_FAIL,
