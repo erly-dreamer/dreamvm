@@ -1,5 +1,11 @@
 # dreamvm-process
 
+The process iterator scans the canonical stable publication shards under the
+same read guards and live-phase qualification as `processes/0`. Its integer
+cursor selects shard boundaries scaled to the canonical process limit. Initial
+traversal admits every live PID in one snapshot and ends at that limit; no
+fluctuating snapshot rank or second process index supplies continuation.
+
 Selected process-info links carry typed PID and Port identities in one
 scalar snapshot. Port identities come from the original shared canonical
 link cohort, without a process-side mirror or current-owner approximation.

@@ -7629,6 +7629,20 @@ impl<'a> ResidentOps<'a> {
         self.backend.live_set_handle().try_snapshot()
     }
 
+    /// Scan a validated opaque process cursor over the canonical publication shards.
+    ///
+    /// # Errors
+    /// Returns scratch admission refusal without publishing a partial page.
+    #[doc(hidden)]
+    pub fn try_vm_process_iterator_pids(
+        &self,
+        cursor: u32,
+    ) -> Result<Vec<Pid>, std::collections::TryReserveError> {
+        self.backend
+            .live_set_handle()
+            .try_iterator_snapshot(cursor, self.process_limit())
+    }
+
     /// Return the number of VM-wide live processes.
     ///
     /// The count peer of [`Self::vm_live_pids`], and what

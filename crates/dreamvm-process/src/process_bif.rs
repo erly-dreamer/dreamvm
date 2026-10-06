@@ -1262,6 +1262,11 @@ trait SelectedProcessBifResidents {
         &self,
     ) -> Result<Vec<erly_symbols::Atom>, crate::name_registry::SelectedNameRegistryRejection>;
     fn try_vm_live_pids(&self) -> Result<Vec<Pid>, std::collections::TryReserveError>;
+    fn process_limit(&self) -> u32;
+    fn try_vm_process_iterator_pids(
+        &self,
+        cursor: u32,
+    ) -> Result<Vec<Pid>, std::collections::TryReserveError>;
     fn monitor_active(&self, reference: &dreamvm_term::Ref) -> bool;
     fn abandon_dist_spawn_request(
         &mut self,
@@ -1349,6 +1354,17 @@ impl SelectedProcessBifResidents for ResidentOps<'_> {
 
     fn try_vm_live_pids(&self) -> Result<Vec<Pid>, std::collections::TryReserveError> {
         ResidentOps::try_vm_live_pids(self)
+    }
+
+    fn process_limit(&self) -> u32 {
+        ResidentOps::process_limit(self)
+    }
+
+    fn try_vm_process_iterator_pids(
+        &self,
+        cursor: u32,
+    ) -> Result<Vec<Pid>, std::collections::TryReserveError> {
+        ResidentOps::try_vm_process_iterator_pids(self, cursor)
     }
 
     fn monitor_active(&self, reference: &dreamvm_term::Ref) -> bool {
@@ -1661,6 +1677,25 @@ impl<'resident> ProcessBifContext<'resident> {
     #[doc(hidden)]
     pub fn try_vm_live_pids(&self) -> Result<Vec<Pid>, std::collections::TryReserveError> {
         self.residents.try_vm_live_pids()
+    }
+
+    /// Terminal bound for the calling VM's opaque process iterator.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn vm_process_iterator_limit(&self) -> u32 {
+        self.residents.process_limit()
+    }
+
+    /// Scan a cursor already validated against the calling VM's terminal bound.
+    ///
+    /// # Errors
+    /// Returns scratch admission refusal before producing a destination page.
+    #[doc(hidden)]
+    pub fn try_vm_process_iterator_pids(
+        &self,
+        cursor: u32,
+    ) -> Result<Vec<Pid>, std::collections::TryReserveError> {
+        self.residents.try_vm_process_iterator_pids(cursor)
     }
 
     /// Return the current VM's wire-visible node atom.
@@ -2938,6 +2973,17 @@ mod selected_atom_intern_tests {
         }
 
         fn try_vm_live_pids(&self) -> Result<Vec<Pid>, std::collections::TryReserveError> {
+            Ok(Vec::new())
+        }
+
+        fn process_limit(&self) -> u32 {
+            crate::ProcessTable::DEFAULT_MAX_PROCESSES
+        }
+
+        fn try_vm_process_iterator_pids(
+            &self,
+            _cursor: u32,
+        ) -> Result<Vec<Pid>, std::collections::TryReserveError> {
             Ok(Vec::new())
         }
 

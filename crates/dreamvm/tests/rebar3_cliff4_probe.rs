@@ -27,14 +27,12 @@
 //! The probe documents which step fails first and why.  Until all three
 //! pass the probe prints a clear per-step diagnosis.
 //!
-//! ## Does NOT boot the full kernel
+//! ## File server prerequisite
 //!
-//! `beam_lib:chunks/2` uses `file:open(F, [read, raw, binary])` which returns
-//! a `#file_descriptor{module=prim_file}` resource (not a Pid).  The `raw`
-//! flag in the mode list bypasses `file_server_2` entirely.  No kernel boot
-//! is needed for this probe.  `file:write_file/2` is intercepted as a Rust
-//! BIF; `file:consult/1` is also intercepted as a Rust BIF.  So none of
-//! the three steps require `file_server_2`.
+//! The raw `beam_lib` read bypasses `file_server_2`. The ordinary OTP
+//! `file:write_file/2` and `file:consult/1` wrappers use that server, so this
+//! probe starts the genuine `file_server:start/0` before its driver. A full
+//! kernel boot is unnecessary.
 //!
 //! ## OTP sources
 //!
@@ -53,9 +51,10 @@ use std::process::Command;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
+use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_sched::SchedulerExitReason;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
+use dreamvm_sched::{BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts};
 use erly_etf::Term as EtfTerm;
 
 // ---------------------------------------------------------------------------
@@ -300,7 +299,8 @@ step3_term_to_binary_compressed() ->
 /// - `file:consult/1` is intercepted as a Rust BIF.
 /// - `term_to_binary/2` is a Rust BIF.
 ///
-/// None of the three require `file_server_2` or the OTP kernel application.
+/// The ordinary file wrappers require `file_server_2`; only that server is
+/// started, without the full OTP kernel application.
 ///
 /// ## Cliff map
 ///
@@ -334,12 +334,31 @@ fn rebar3_cliff4_post_compile() {
 
     let probe_bytes = compile_to_beam(&erlc, &probe_erl, "rebar3_cliff4_probe", &dir);
 
-    // Set up the scheduler with OTP code path (no kernel boot needed).
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime for selected file operations");
+    let _runtime = runtime.handle().enter();
+
+    // Start the real file server used by ordinary OTP file wrappers.
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }
     sched.code_path_mut().add_pathz(dir.clone());
+
+    let file_server = BootScript {
+        name: "rebar3_cliff4_file_server".into(),
+        version: "1.0".into(),
+        instructions: vec![BootInstruction::Apply(ApplyEntry {
+            module: erly_symbols::Atom::known("file_server"),
+            function: erly_symbols::Atom::known("start"),
+            args: vec![],
+        })],
+    };
+    BootExecutor::new(&mut sched)
+        .run(&file_server)
+        .expect("start the ordinary OTP file server");
 
     // Load the probe module.
     let repr = dreamvm_loader::parse_beam(&probe_bytes).expect("parse rebar3_cliff4_probe.beam");

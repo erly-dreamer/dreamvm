@@ -1,5 +1,17 @@
 # dreamvm-bif-erlang
 
+Selected `erts_internal:processes_next/1` admits a Small cursor between zero
+and the calling VM's canonical process limit. Zero snapshots the complete
+all-home LiveSet; the returned terminal cursor ends traversal without a second
+snapshot. Forged valid intermediate cursors address the suffix of existing
+stable publication shards, with shard starts scaled into that same range. No
+vector rank, continuation registry or copied live-set authority is introduced.
+The loaded `erlang:processes_next/1` wrapper owns public per-PID traversal and
+error framing. OTP `bif.c::erts_internal_processes_next_1` and
+`erl_ptab.c::erts_ptab_processes_next` define Small/range checks; the public
+iterator is opaque and guarantees continuously live processes, not identical
+physical page boundaries across emulator implementations.
+
 The selected local spawn-request parser retains the original argument and
 option roles. It returns bare badarg for invalid MFA inputs and bare badopt
 for improper options. Proper invalid options retain the last reply mode and

@@ -4248,6 +4248,55 @@ fn bif_processes_selected<'call>(
 // erts_internal:processes_next/1
 // ---------------------------------------------------------------------------
 
+/// Scan the calling VM's opaque integer process-table cursor.
+/// The initial page includes every canonical live PID across all scheduler homes.
+/// Page boundaries are emulator-dependent; the terminal cursor returns `none`.
+/// OTP: `bif.c::erts_internal_processes_next_1`, `erl_ptab.c::erts_ptab_processes_next`.
+#[bif(
+    module = "erts_internal",
+    name = "processes_next",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_processes_next_1_selected<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let limit = process.vm_process_iterator_limit();
+    let cursor = match args.with_term_ref(0, |value| value.as_small()) {
+        Ok(Some(value)) if value >= 0 && value <= i64::from(limit) => value as u32,
+        Ok(_) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
+        Err(_) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+    };
+    if cursor == limit {
+        return match call.return_atom(args, Atom::known("none")) {
+            Ok(outcome) => outcome,
+            Err(rejection) => selected_process_observation_install_failure(call, rejection),
+        };
+    }
+    let pids = match process.try_vm_process_iterator_pids(cursor) {
+        Ok(pids) => pids,
+        Err(_) => return selected_process_observation_raise(call, ExceptionSpec::SystemLimit),
+    };
+    call.charge_extra_reductions(u32::try_from(pids.len()).unwrap_or(u32::MAX).max(1));
+    match call.return_built(args, &[], move |builder| {
+        let index = builder.signed_integer(i64::from(limit))?;
+        let mut list = builder.nil()?;
+        for pid in pids.into_iter().rev() {
+            let pid = builder.pid(pid)?;
+            list = builder.cons(pid, list)?;
+        }
+        let result = builder.tuple(&[index, list])?;
+        builder.select(result)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_process_observation_install_failure(call, rejection),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // erlang:processes_iterator/0 + erlang:processes_next/1 (OTP 28+)
 // ---------------------------------------------------------------------------

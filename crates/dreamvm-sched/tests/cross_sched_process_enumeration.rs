@@ -140,11 +140,32 @@ fn enumeration_bifs_include_a_sibling_owned_resident() {
         panic!("processes_next/1 must return a batch tuple, got {batch:?}");
     };
     assert_eq!(parts.len(), 2);
-    assert!(matches!(parts[0], Term::SmallInteger(1) | Term::Integer(1)));
+    let terminal = run_call(
+        &mut schedulers[0],
+        &placement,
+        "iterator_limit",
+        "erlang",
+        "system_info",
+        vec![Term::Atom(erly_symbols::Atom::known("process_limit"))],
+    );
+    assert_eq!(
+        parts[0], terminal,
+        "the opaque cursor ends at the canonical VM limit"
+    );
     assert!(
         list_contains_pid(&parts[1], &sibling_pid),
         "the iterator batch must include the sibling-owned resident"
     );
+
+    let end = run_call(
+        &mut schedulers[0],
+        &placement,
+        "iterator_end",
+        "erts_internal",
+        "processes_next",
+        vec![terminal],
+    );
+    assert_eq!(end, Term::Atom(erly_symbols::Atom::known("none")));
 
     let count = run_call(
         &mut schedulers[0],

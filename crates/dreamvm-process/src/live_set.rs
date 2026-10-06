@@ -2174,9 +2174,28 @@ impl LiveSet {
     ///
     /// Panics if a stored local address was not minted by this VM.
     pub fn try_snapshot(&self) -> Result<Vec<Pid>, std::collections::TryReserveError> {
+        self.try_snapshot_from_shard(0)
+    }
+
+    // Integer process iterator pages address stable publication buckets, never
+    // positions in a fluctuating PID vector. The initial page scans all homes.
+    pub(crate) fn try_iterator_snapshot(
+        &self,
+        cursor: u32,
+        limit: u32,
+    ) -> Result<Vec<Pid>, std::collections::TryReserveError> {
+        let first_shard =
+            (u64::from(cursor) * NUM_SHARDS as u64).div_ceil(u64::from(limit)) as usize;
+        self.try_snapshot_from_shard(first_shard)
+    }
+
+    fn try_snapshot_from_shard(
+        &self,
+        first_shard: usize,
+    ) -> Result<Vec<Pid>, std::collections::TryReserveError> {
         let mut guards = Vec::new();
-        guards.try_reserve_exact(self.publication.shards.len())?;
-        for shard in &self.publication.shards {
+        guards.try_reserve_exact(self.publication.shards.len() - first_shard)?;
+        for shard in &self.publication.shards[first_shard..] {
             guards.push(
                 shard
                     .read()
