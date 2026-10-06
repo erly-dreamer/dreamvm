@@ -85449,28 +85449,28 @@ mod tests {
                     }
                     _ => panic!("refusal preserves the prepared carrier"),
                 }
-                owner
-                    .try_install_prepared_term_tail_build(
-                        &domain.lease,
-                        &[],
-                        plan,
-                        RegionSetFragmentInstallVHeapBase::default(),
-                    )
-                    .unwrap_or_else(|(_, rejection)| panic!("fitting writer: {rejection:?}"))
-                    .unwrap_or_else(|_| panic!("the reserved writer must fit"))
+                match owner.try_install_prepared_term_tail_build(
+                    &domain.lease,
+                    &[],
+                    plan,
+                    RegionSetFragmentInstallVHeapBase::default(),
+                ) {
+                    Ok(Ok(commit)) => commit,
+                    Ok(Err(_plan)) => panic!("the reserved writer must fit"),
+                    Err((_plan, rejection)) => panic!("fitting writer: {rejection:?}"),
+                }
             } else {
-                let plan = match owner
-                    .try_install_prepared_term_tail_build(
-                        &domain.lease,
-                        &[],
-                        plan,
-                        RegionSetFragmentInstallVHeapBase::default(),
-                    )
-                    .unwrap_or_else(|(_, rejection)| {
+                let plan = match owner.try_install_prepared_term_tail_build(
+                    &domain.lease,
+                    &[],
+                    plan,
+                    RegionSetFragmentInstallVHeapBase::default(),
+                ) {
+                    Ok(Err(plan)) => plan,
+                    Ok(Ok(_)) => panic!("a header-only owner has no writer tail capacity"),
+                    Err((_plan, rejection)) => {
                         panic!("writer capacity refusal: {rejection:?}")
-                    }) {
-                    Err(plan) => plan,
-                    Ok(_) => panic!("a header-only owner has no writer tail capacity"),
+                    }
                 };
                 assert_eq!(owner_projection_state(&owner), before);
                 match &plan.nodes[0] {
