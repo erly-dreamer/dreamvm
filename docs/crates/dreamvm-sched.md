@@ -1091,12 +1091,22 @@ boundary for the scan and a timeout terminal after that boundary. Pinned OTP
 `gen.erl` (`do_call/4`) and `gen_server.erl` (`mc_recv/5`, `mc_recv_tmo/4`)
 preserve queued reply precedence at timeout.
 
-Runtime assembly also installs the erased native-child spawner through one
-doc-hidden `Scheduler` method. The common process kernel delegates that
-capability into ProcessState; host runtime cannot acquire state or Store
-authority merely to configure it. Reinstalling replaces the prior value
-exactly as before, and no per-slot lookup, allocation, or resident state is
-added.
+Runtime assembly installs one immutable compiled Rust child factory
+capability through the doc-hidden `Scheduler` method. The original selected
+`dreamvm:spawn_native/2,3` call and argument roots remain in the task while
+postlease preparation supplies the complete detached initialization graph to
+the factory. The existing C3 child admission, initialization and link receipts
+produce one ready claim through a sole oneshot result seat. A source-free
+resident wake qualifies the original caller generation, IP and purpose.
+
+The same ready claim admits any required fiber startup release outside owner
+loans and stays armed across output recipe and destination retries. Scalar
+result and IP publication occur under its original startup terminal lock only
+after heap admission. Receipt destruction and notification occur postlease;
+cancellation aborts the worker and closes the same unpublished child claim.
+Factory resolution and initialization are never replayed after acceptance.
+The capability is installed once per VM and grants no raw state or Store
+access to host runtime.
 
 Unsafe-JIT execution uses the same lease-owned `ProcessBifCtx`. Inline
 fast-resume is conservatively disabled until exact Store selection can prove

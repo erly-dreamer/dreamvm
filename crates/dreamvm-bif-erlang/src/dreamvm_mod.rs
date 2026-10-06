@@ -550,8 +550,9 @@ pub fn bif_dreamvm_blocking_pool_info_0_selected<'call>(
 
 /// Start a registered Rust service with an arbitrary argument, using its type
 /// atom as its registration name. Returns `{ok, Pid}` after initialization or
-/// `{error, Reason}` if factory resolution, decoding or initialization fails.
-/// Non-atom type names raise `badarg`.
+/// `{error, Reason}` if admission or initialization fails. An existing name
+/// returns `{error, {already_started, Owner}}`. Unknown types raise
+/// `{unknown_native_type, Type, KnownTypes}`. Non-atom type names raise `badarg`.
 ///
 /// stability: experimental
 #[dreamvm_bif_macro::bif(
@@ -572,7 +573,9 @@ pub fn bif_spawn_native_2_selected<'call>(
 
 /// Start a registered Rust service with an arbitrary argument and an explicit
 /// registration name. Returns `{ok, Pid}` after initialization or `{error, Reason}`
-/// on failure. Non-atom type or registration names raise `badarg`.
+/// on admission or initialization failure. Unknown types raise
+/// `{unknown_native_type, Type, KnownTypes}`. Non-atom type or registration
+/// names raise `badarg`.
 ///
 /// stability: experimental
 #[dreamvm_bif_macro::bif(

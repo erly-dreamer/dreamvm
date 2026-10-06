@@ -58297,6 +58297,38 @@ impl ProcessKernel {
                 _ => unreachable!("same native spawn task purpose"),
             }
         })??;
+        // Resolve arbitrary factory runtime code while the original argument
+        // graph is still retained by the same task purpose.
+        let preparing = matches!(pending.phase, Phase::Preparation(_));
+        let existing_name = if preparing {
+            self.state
+                .whereis_name(&AtomIndex::pack(pending.request.name.clone(), 0, 0))
+        } else {
+            None
+        };
+        let factory_source = if preparing && existing_name.is_none() {
+            if let Some(factories) = environment.compiled_native_child_factories.get().cloned() {
+                let runtime = {
+                    let _caught = dreamvm_resources::CaughtDispatch::new();
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| factories.runtime()))
+                };
+                match runtime {
+                    Ok(runtime) => Some((factories, runtime)),
+                    Err(incident) => {
+                        self.with_beam_task_mut(pid, |task| {
+                            task.pending_resident_materialization
+                                .set(Some(Purpose::NativeSpawn(pending)))
+                        })
+                        .expect("native factory runtime panic restores its original task");
+                        return Some(Err(incident));
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let phase = std::mem::replace(&mut pending.phase, Phase::Ready);
         match phase {
             Phase::Published(outcome) => {
@@ -58304,19 +58336,14 @@ impl ProcessKernel {
                 return Some(pending.retire().map(|()| true));
             }
             Phase::Preparation(arguments) => {
-                if let Some(RegName::Pid(existing)) =
-                    self.state
-                        .whereis_name(&AtomIndex::pack(pending.request.name.clone(), 0, 0))
-                {
+                if let Some(existing) = existing_name {
                     // Name precedence is observed before factory side effects.
                     // ChildPlan admission still requalifies races at publication.
                     pending.phase = Phase::Complete(Err(Failure::AlreadyStarted {
                         arguments,
-                        pid: existing,
+                        owner: existing,
                     }));
-                } else if let Some(factories) =
-                    environment.compiled_native_child_factories.get().cloned()
-                {
+                } else if let Some((factories, runtime)) = factory_source {
                     let directory = self.state.pid_directory_handle();
                     let key = LocalPidKey::validated(self.state.identity_domain(), pid)
                         .expect("exact original native child requester");
@@ -58336,6 +58363,7 @@ impl ProcessKernel {
                     pending.start(NativeSpawnPreparation {
                         arguments,
                         factories,
+                        runtime,
                         spawner,
                         completion,
                     });
@@ -58367,24 +58395,40 @@ impl ProcessKernel {
         let mut selectable = false;
         if let Phase::Complete(outcome) = &pending.phase {
             if pending.output_plan.is_none() {
-                let recipe = crate::selected_native_spawn::prepare_native_spawn_output(
-                    outcome,
-                    pending.ready_failure.as_ref(),
-                    &pending.request,
-                    environment
-                        .bifs
-                        .process_bif_table
-                        .entry_view(
-                            pending
-                                .call
-                                .as_ref()
-                                .expect("original native call")
-                                .bif()
-                                .slot(),
+                let recipe = {
+                    let _caught = dreamvm_resources::CaughtDispatch::new();
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::selected_native_spawn::prepare_native_spawn_output(
+                            outcome,
+                            pending.ready_failure.as_ref(),
+                            &pending.request,
+                            environment
+                                .bifs
+                                .process_bif_table
+                                .entry_view(
+                                    pending
+                                        .call
+                                        .as_ref()
+                                        .expect("original native call")
+                                        .bif()
+                                        .slot(),
+                                )
+                                .expect("original registered native BIF")
+                                .arity as usize,
                         )
-                        .expect("original registered native BIF")
-                        .arity as usize,
-                );
+                    }))
+                };
+                let recipe = match recipe {
+                    Ok(recipe) => recipe,
+                    Err(incident) => {
+                        self.with_beam_task_mut(pid, |task| {
+                            task.pending_resident_materialization
+                                .set(Some(Purpose::NativeSpawn(pending)))
+                        })
+                        .expect("native output panic restores its original task");
+                        return Some(Err(incident));
+                    }
+                };
                 match recipe {
                     Ok(recipe) => {
                         let (owned, plan) = recipe.into_parts();

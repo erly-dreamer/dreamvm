@@ -15,7 +15,7 @@ pub(crate) enum NativeSpawnFailure {
     Unavailable(OwnedTerm),
     AlreadyStarted {
         arguments: OwnedTerm,
-        pid: dreamvm_term::Pid,
+        owner: dreamvm_process::RegName,
     },
 }
 
@@ -23,6 +23,7 @@ pub(crate) enum NativeSpawnFailure {
 pub(crate) struct NativeSpawnPreparation {
     pub(crate) arguments: OwnedTerm,
     pub(crate) factories: Arc<dyn SelectedNativeChildFactories>,
+    pub(crate) runtime: tokio::runtime::Handle,
     pub(crate) spawner: ResidentChildSpawner,
     pub(crate) completion: dreamvm_node_substrate::ResidentHostEffects,
 }
@@ -64,7 +65,7 @@ impl PendingResidentNativeSpawn {
         let type_name = self.request.type_name.clone();
         let name = self.request.name.clone();
         let resume_ip = self.resume_ip;
-        let runtime = source.factories.runtime();
+        let runtime = source.runtime.clone();
         let (sender, result) = tokio::sync::oneshot::channel();
         let worker = runtime.spawn(async move {
             let prepared = {
@@ -173,13 +174,13 @@ impl PendingResidentNativeSpawn {
             }
             NativeSpawnPhase::Complete(Err(NativeSpawnFailure::AlreadyStarted {
                 arguments,
-                pid,
+                owner,
             }))
             | NativeSpawnPhase::Published(Err(NativeSpawnFailure::AlreadyStarted {
                 arguments,
-                pid,
+                owner,
             })) => {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop((arguments, pid))))
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop((arguments, owner))))
                     .err()
             }
             phase => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(phase))).err(),
@@ -223,9 +224,14 @@ pub(crate) fn prepare_native_spawn_output<'source>(
         match outcome {
             Ok(claim) => NativeSpawnOutput::Success(claim.pid().clone()),
             Err(NativeSpawnFailure::Unavailable(_)) => NativeSpawnOutput::FailureAtom("notsup"),
-            Err(NativeSpawnFailure::AlreadyStarted { pid, .. }) => {
-                NativeSpawnOutput::AlreadyStarted(pid.clone())
-            }
+            Err(NativeSpawnFailure::AlreadyStarted { owner, .. }) => match owner {
+                dreamvm_process::RegName::Pid(pid) => {
+                    NativeSpawnOutput::AlreadyStarted(pid.clone())
+                }
+                dreamvm_process::RegName::Port(port) => {
+                    NativeSpawnOutput::AlreadyStartedPort(port.clone())
+                }
+            },
             Err(NativeSpawnFailure::Factory(failure)) => match &failure.kind {
                 crate::SelectedNativeChildFactoryRefusalKind::UnknownType { known } => {
                     NativeSpawnOutput::UnknownType {

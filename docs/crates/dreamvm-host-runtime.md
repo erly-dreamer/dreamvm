@@ -1012,10 +1012,14 @@ supervised task watchers before the old distribution identity can be reset.
 Static hosts keep their existing process-owned lifetime and do not expose that
 owner seam.
 
-BEAM-triggered native child registration remains unavailable until its
-separate generated-execution authority cut. The replaced owning-term native
-spawn host and its inactive producer are deleted. Rust-authored services and
-process homes continue to start through their `Node` and supervision APIs.
+BEAM-triggered compiled Rust child registration uses the VM-installed
+`SelectedNativeChildFactories` capability. `CompiledNativeChildRegistration`
+receives the complete canonical initialization graph outside owner loans and
+returns the existing `PlannedChild`. Its original admission, initialization,
+link and ready receipts remain authoritative. This is Rust host interoperability;
+it does not enable generated AOT or JIT execution. The replaced owning-term
+native spawn host remains deleted. Rust-authored services and process homes
+also start through their `Node` and supervision APIs.
 
 ## Ownership and lifecycle invariants
 
