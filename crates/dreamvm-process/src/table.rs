@@ -7283,6 +7283,233 @@ pub fn commit_prepared_resident_signal_delivery(
     }
 }
 
+/// Result of the sender's admitted link enqueue. Revocation returns the
+/// original prepared delivery before its entry or source commit is withdrawn.
+#[doc(hidden)]
+pub enum PreparedResidentLinkDeliveryCommit {
+    /// The ordinary destination qualification accepted or rejected the entry.
+    Settled(bool),
+    /// Terminal takeover refused the unchanged sender publication.
+    Revoked(PreparedResidentSignalDelivery),
+}
+
+/// Commit only a prepared link signal and its allocation-complete sender state
+/// under the original lifecycle permit. Arrival wake handling and rejected
+/// source retirement occur after the lexical loan. The borrowed sender commit
+/// must neither allocate nor destroy immutable owners or invoke host callbacks.
+/// Already queued target inheritance does not extend this sender admission.
+#[doc(hidden)]
+pub fn commit_prepared_resident_link_delivery_with<O: ResidentOwner>(
+    owner: &mut O,
+    delivery: PreparedResidentSignalDelivery,
+    permit: Option<&dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
+    sender_commit: impl FnOnce(&mut O),
+) -> std::thread::Result<PreparedResidentLinkDeliveryCommit> {
+    use PreparedResidentLinkDeliveryCommit as Outcome;
+    let PreparedResidentSignalDelivery { route, batch } = delivery;
+    assert!(
+        matches!(&batch, PreparedResidentDeliveryBatch::Signal(_)),
+        "the link publication boundary accepts only its prepared signal"
+    );
+    let mut sender_commit = Some(sender_commit);
+    let mut publish = |owner: &mut O| {
+        sender_commit
+            .take()
+            .expect("one accepted link commits its sender once")(owner);
+    };
+    let route = match route {
+        PreparedResidentDeliveryTarget::Routed(route) => route,
+        PreparedResidentDeliveryTarget::OwnerLocal(target) => {
+            let mut batch = Some(batch);
+            let mut enqueue = || {
+                let result = owner.commit_owner_local_arrival(
+                    &target,
+                    batch
+                        .take()
+                        .expect("one original local link")
+                        .into_owner_local(),
+                );
+                if matches!(&result, Ok(crate::OwnerLocalArrivalCommit::Accepted)) {
+                    publish(owner);
+                }
+                result
+            };
+            let committed = match permit {
+                Some(permit) => permit.with_publication(&mut enqueue),
+                None => Some(enqueue()),
+            };
+            return match committed {
+                None => Ok(Outcome::Revoked(PreparedResidentSignalDelivery {
+                    route: PreparedResidentDeliveryTarget::OwnerLocal(target),
+                    batch: batch.expect("revocation retains the original local link"),
+                })),
+                Some(Ok(crate::OwnerLocalArrivalCommit::Accepted)) => Ok(Outcome::Settled(true)),
+                Some(Ok(crate::OwnerLocalArrivalCommit::Rejected(batch))) => {
+                    let mut first = None;
+                    for entry in batch.into_entries() {
+                        retire_unpublished_selected_signal_entry(owner, entry, &mut first);
+                    }
+                    first.map_or(Ok(Outcome::Settled(false)), Err)
+                }
+                Some(Err(incident)) => Err(incident),
+            };
+        }
+    };
+    let SelectedOwnerExitPublicationRoute { producer, wake } = route;
+    let PreparedResidentDeliveryBatch::Signal(signal) = batch else {
+        unreachable!()
+    };
+    match wake {
+        SelectedOwnerExitWake::Local {
+            route,
+            action,
+            storage,
+        } => {
+            let mut commit = match producer.begin_prepared_resident_signal_commit(signal) {
+                Ok(commit) => Some(commit),
+                Err(signal) => {
+                    let mut first = None;
+                    if let Some(entry) = signal.into_uncommitted_entry() {
+                        retire_unpublished_selected_signal_entry(owner, entry, &mut first);
+                    }
+                    return first.map_or(Ok(Outcome::Settled(false)), Err);
+                }
+            };
+            let mut enqueue = || {
+                let claim = commit.take().expect("one prepared link enqueue").commit();
+                publish(owner);
+                claim
+            };
+            let committed = match permit {
+                Some(permit) => permit.with_publication(&mut enqueue),
+                None => Some(enqueue()),
+            };
+            let Some(claim) = committed else {
+                let signal = commit
+                    .take()
+                    .expect("revocation retains its enqueue")
+                    .into_uncommitted_signal();
+                drop(commit);
+                return Ok(Outcome::Revoked(PreparedResidentSignalDelivery {
+                    route: PreparedResidentDeliveryTarget::Routed(
+                        SelectedOwnerExitPublicationRoute {
+                            producer,
+                            wake: SelectedOwnerExitWake::Local {
+                                route,
+                                action,
+                                storage,
+                            },
+                        },
+                    ),
+                    batch: PreparedResidentDeliveryBatch::Signal(signal),
+                }));
+            };
+            qualify_selected_local_arrival(owner, route, action, storage, claim)?;
+            Ok(Outcome::Settled(true))
+        }
+        SelectedOwnerExitWake::Routed {
+            home,
+            route,
+            action,
+            storage,
+            batch,
+        } => {
+            let Some(sender) = owner
+                .state()
+                .cross_sched
+                .as_ref()
+                .and_then(|outbox| outbox.arrival_sender(home))
+            else {
+                drop(batch);
+                let mut first = None;
+                if let Some(entry) = signal.into_uncommitted_entry() {
+                    retire_unpublished_selected_signal_entry(owner, entry, &mut first);
+                }
+                return first.map_or(Ok(Outcome::Settled(false)), Err);
+            };
+            let mut notice_commit = match sender.begin_prepared_commit(batch) {
+                Ok(commit) => Some(commit),
+                Err(batch) => {
+                    drop(batch);
+                    let mut first = None;
+                    if let Some(entry) = signal.into_uncommitted_entry() {
+                        retire_unpublished_selected_signal_entry(owner, entry, &mut first);
+                    }
+                    return first.map_or(Ok(Outcome::Settled(false)), Err);
+                }
+            };
+            let mut commit = match producer.begin_prepared_resident_signal_commit(signal) {
+                Ok(commit) => Some(commit),
+                Err(signal) => {
+                    drop(notice_commit.take());
+                    let mut first = None;
+                    if let Some(entry) = signal.into_uncommitted_entry() {
+                        retire_unpublished_selected_signal_entry(owner, entry, &mut first);
+                    }
+                    return first.map_or(Ok(Outcome::Settled(false)), Err);
+                }
+            };
+            let mut enqueue = || {
+                let claim = commit.take().expect("one prepared link enqueue").commit();
+                publish(owner);
+                claim
+            };
+            let committed = match permit {
+                Some(permit) => permit.with_publication(&mut enqueue),
+                None => Some(enqueue()),
+            };
+            let Some(claim) = committed else {
+                let signal = commit
+                    .take()
+                    .expect("revocation retains its enqueue")
+                    .into_uncommitted_signal();
+                drop(commit);
+                let batch = notice_commit
+                    .take()
+                    .expect("the original notice remains reserved")
+                    .into_uncommitted_batch();
+                return Ok(Outcome::Revoked(PreparedResidentSignalDelivery {
+                    route: PreparedResidentDeliveryTarget::Routed(
+                        SelectedOwnerExitPublicationRoute {
+                            producer,
+                            wake: SelectedOwnerExitWake::Routed {
+                                home,
+                                route,
+                                action,
+                                storage,
+                                batch,
+                            },
+                        },
+                    ),
+                    batch: PreparedResidentDeliveryBatch::Signal(signal),
+                }));
+            };
+            if let Some(notice) = claim.and_then(|claim| claim.into_notice(route, action, storage))
+            {
+                let mut notice_commit = notice_commit
+                    .take()
+                    .expect("the paired notice retains its slot");
+                notice_commit.try_push_prepared(notice).unwrap_or_else(|_| {
+                    panic!("one prepared arrival notice retains one exact slot")
+                });
+                notice_commit.commit();
+            } else {
+                drop(notice_commit.take());
+            }
+            if let Some(outbox) = owner.state().cross_sched.as_ref() {
+                outbox.record_activity();
+            }
+            let incident = owner
+                .state()
+                .cross_sched
+                .as_ref()
+                .and_then(|outbox| outbox.finish_prepared_arrival_notice(home));
+            contain_selected_routed_wake_incident(owner, incident);
+            Ok(Outcome::Settled(true))
+        }
+    }
+}
+
 fn contain_selected_routed_wake_incident(
     owner: &mut impl ResidentOwner,
     incident: Option<Box<dyn std::any::Any + Send>>,

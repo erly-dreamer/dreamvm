@@ -2931,6 +2931,13 @@ impl<T> PreparedOwnedBatch<T> {
         self.entries.len()
     }
 
+    /// Withdraw the last unpublished entry while retaining its admitted seal.
+    /// No destination has adopted this batch and no payload is destroyed.
+    #[doc(hidden)]
+    pub fn pop_prepared(&mut self) -> Option<T> {
+        self.entries.pop()
+    }
+
     /// Whether this batch currently retains no entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -3779,6 +3786,16 @@ impl<T> PreparedSendCommit<'_, T> {
             return Err(entry);
         };
         batch.try_push_prepared(entry)
+    }
+
+    /// Release receiver admission and return the exact unpublished batch.
+    /// Payload custody leaves the destination lock before an outer abort.
+    #[doc(hidden)]
+    pub fn into_uncommitted_batch(mut self) -> PreparedOwnedBatch<T> {
+        drop(self.queue.take());
+        self.batch
+            .take()
+            .expect("one uncommitted send retains its original batch")
     }
 
     /// Publish the prepared batch and release receiver admission.

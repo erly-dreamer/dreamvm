@@ -9736,6 +9736,27 @@ pub(crate) struct PreparedResidentSignalCommit<'producer> {
 }
 
 impl PreparedResidentSignalCommit<'_> {
+    /// Restore the original allocation-complete signal after a revoked loan.
+    /// The arrival lock is released before returning its unchanged source.
+    pub(crate) fn into_uncommitted_signal(mut self) -> PreparedResidentSignalBatch {
+        drop(self.staged.take());
+        let mut batch = self
+            .batch
+            .take()
+            .expect("an uncommitted signal retains its batch");
+        let entry = batch
+            .pop_prepared()
+            .expect("one signal occupies one reserved entry");
+        assert!(
+            batch.is_empty(),
+            "one signal has no additional source entries"
+        );
+        PreparedResidentSignalBatch {
+            entry: Some(entry),
+            batch,
+        }
+    }
+
     /// Publish the signal before consuming its wake claim into the notice.
     pub(crate) fn commit(mut self) -> Option<ArrivalWakeClaim> {
         let batch = self.batch.take()?;

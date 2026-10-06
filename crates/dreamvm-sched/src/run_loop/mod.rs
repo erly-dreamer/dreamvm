@@ -1385,7 +1385,7 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::RootlessTrace(pending) => {
-            match active_kernel.settle_running_selected_rootless_trace(pending) {
+            match active_kernel.settle_running_selected_rootless_trace(task, heap_scope, pending) {
                 RunningResidentMaterialization::Installed => {
                     PendingResidentMaterializationAttempt::Installed
                 }

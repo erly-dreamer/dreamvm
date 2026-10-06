@@ -2267,12 +2267,12 @@ enum PreparedSelectedCallerRelationship {
 #[allow(clippy::large_enum_variant)]
 enum PreparedSelectedCallerLinkRoute {
     Local {
-        delivery: dreamvm_process::PreparedResidentSignalDelivery,
-        fallback: dreamvm_process::PreparedResidentSignalDelivery,
+        delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
+        fallback: Option<dreamvm_process::PreparedResidentSignalDelivery>,
         inheritance: Option<dreamvm_trace::registry::SelectedLinkTraceInheritance>,
     },
     Remote(dreamvm_process::PreparedSelectedDistLinkAdmission),
-    Immediate(dreamvm_process::PreparedResidentSignalDelivery),
+    Immediate(Option<dreamvm_process::PreparedResidentSignalDelivery>),
 }
 
 /// Ordered trace sources retained by one committed spawn or prepared relationship.
@@ -2284,6 +2284,12 @@ pub(crate) struct PendingSelectedRootlessTrace {
     next: usize,
     complete: bool,
     relationship: Option<PreparedSelectedCallerRelationship>,
+    // These are original call metadata and canonical atom identity only. The
+    // input words remain in the interpreter's existing inventoried holder.
+    relationship_call: Option<dreamvm_interp::ResidentProcessBifCall>,
+    relationship_result: Option<dreamvm_term::AtomIndex>,
+    relationship_settled: bool,
+    relationship_revoked: bool,
     route_sources: Vec<dreamvm_trace::registry::SelectedProcTraceRoute>,
     retired: bool,
     terminal_incident: Option<crate::host_attachment::HostPanic>,
@@ -2307,6 +2313,13 @@ impl PendingSelectedRootlessTrace {
         retain_first_panic(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(std::mem::take(&mut self.route_sources))
+            })),
+            &mut first,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(self.relationship_call.take());
+                drop(self.relationship_result.take());
             })),
             &mut first,
         );
@@ -36206,6 +36219,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 next: 0,
                                 complete: false,
                                 relationship: None,
+                                relationship_call: None,
+                                relationship_result: None,
+                                relationship_settled: false,
+                                relationship_revoked: false,
                                 route_sources: Vec::new(),
                                 retired: false,
                                 terminal_incident: None,
@@ -36242,6 +36259,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         next: 0,
                         complete: false,
                         relationship: None,
+                        relationship_call: None,
+                        relationship_result: None,
+                        relationship_settled: false,
+                        relationship_revoked: false,
                         route_sources: Vec::new(),
                         retired: false,
                         terminal_incident: None,
@@ -36668,6 +36689,38 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task.interp
             .charge_reductions(u32::try_from(trace.work_charged).unwrap_or(u32::MAX));
         trace.work_charged = 0;
+        if lifecycle.is_some() && !matches!(&prepared, Prepared::Exception(_)) {
+            let result = self
+                .context
+                .state
+                .atom_table()
+                .intern("true")
+                .map_err(|_| Failure::TerminalInstall)?;
+            task.interp
+                .prepare_direct_process_bif_return_atom(heap_scope, &call, &result)?;
+            assert!(task.pending_resident_materialization.is_none());
+            task.pending_resident_materialization.set(Some(
+                crate::task::PendingResidentMaterialization::RootlessTrace(
+                    PendingSelectedRootlessTrace {
+                        lifecycle: lifecycle.take(),
+                        cohorts: [Some(trace), None, None],
+                        next: 0,
+                        complete: false,
+                        relationship: Some(prepared),
+                        relationship_call: Some(call),
+                        relationship_result: Some(result),
+                        relationship_settled: false,
+                        relationship_revoked: false,
+                        route_sources: std::mem::take(&mut routes),
+                        retired: false,
+                        terminal_incident: None,
+                    },
+                ),
+            ));
+            // No result or continuation is visible until the original sender
+            // enqueue and source-clear commit succeeds under its permit.
+            return Ok(RunningSelectedProcessBifSettlement::Continue);
+        }
         let prepared = match prepared {
             Prepared::Exception(spec) => {
                 let settlement = self.settle_running_direct_process_bif(
@@ -36714,6 +36767,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         next: 0,
                         complete: false,
                         relationship: Some(prepared),
+                        relationship_call: None,
+                        relationship_result: None,
+                        relationship_settled: false,
+                        relationship_revoked: false,
                         route_sources: std::mem::take(&mut routes),
                         retired: false,
                         terminal_incident: None,
@@ -36764,6 +36821,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn settle_running_selected_rootless_trace(
         &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         mut pending: PendingSelectedRootlessTrace,
     ) -> RunningResidentMaterialization<
         PendingSelectedRootlessTrace,
@@ -36771,6 +36830,56 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     > {
         if !pending.complete {
             return RunningResidentMaterialization::Retry(pending);
+        }
+        if pending.relationship_revoked {
+            // Immediate owns the terminal. The original call/input holder is
+            // conserved; postlease advancement retires unpublished sources.
+            return RunningResidentMaterialization::Retry(pending);
+        }
+        if pending.relationship_call.is_some() && !pending.relationship_settled {
+            let observer = self.process().pid.clone();
+            let vm = self.vm_registries;
+            let mut sessions = vm.map(|vm| {
+                vm.trace
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            });
+            let committed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.commit_running_selected_link_with_call(
+                    task,
+                    heap_scope,
+                    pending
+                        .relationship
+                        .as_mut()
+                        .expect("the original sender relationship"),
+                    &observer,
+                    sessions.as_deref_mut(),
+                    pending.lifecycle.as_ref(),
+                    &mut pending.relationship_call,
+                    pending
+                        .relationship_result
+                        .as_ref()
+                        .expect("the admitted true return"),
+                )
+            }))
+            .and_then(|result| result);
+            drop(sessions);
+            match committed {
+                Ok(true) => pending.relationship_settled = true,
+                Ok(false) => pending.relationship_revoked = true,
+                Err(incident) => {
+                    pending.terminal_incident = Some(incident);
+                    pending.relationship_settled = true;
+                }
+            }
+            return RunningResidentMaterialization::Retry(pending);
+        }
+        if pending.relationship_settled {
+            if !pending.retired {
+                return RunningResidentMaterialization::Retry(pending);
+            }
+            debug_assert!(pending.relationship.is_none());
+            return RunningResidentMaterialization::Installed;
         }
         if let Some(relationship) = pending.relationship.take() {
             let observer = self.process().pid.clone();
@@ -36800,6 +36909,155 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         // Postlease advancement has already retired every callback/source cohort.
         debug_assert!(pending.cohorts.iter().all(Option::is_none));
         RunningResidentMaterialization::Installed
+    }
+
+    /// Publish the original local sender under one accepted lifecycle loan.
+    /// The prepared carrier retains every unused entry until postlease cleanup.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the original call and prepared sender sources share one exact publication loan"
+    )]
+    fn commit_running_selected_link_with_call(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        prepared: &mut PreparedSelectedCallerRelationship,
+        observer: &DreamPid,
+        mut sessions: Option<&mut dreamvm_trace::registry::SessionMap>,
+        permit: Option<&dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
+        call: &mut Option<dreamvm_interp::ResidentProcessBifCall>,
+        result: &dreamvm_term::AtomIndex,
+    ) -> std::thread::Result<bool> {
+        use PreparedSelectedCallerRelationship as Prepared;
+        use dreamvm_process::PreparedResidentLinkDeliveryCommit as Outcome;
+        let mut finish = || {
+            task.interp
+                .finish_direct_process_bif_return_atom(
+                    heap_scope,
+                    call.take()
+                        .expect("the accepted sender owns its original call"),
+                    result,
+                )
+                .expect("the original destination and atom were prepared before publication");
+        };
+        match prepared {
+            Prepared::Noop | Prepared::Priority { .. } => {
+                let mut commit = || {
+                    if let Prepared::Priority { target, priority } = prepared {
+                        self.process_mut()
+                            .commit_selected_process_link_options(target.clone(), *priority);
+                    }
+                    finish();
+                };
+                Ok(match permit {
+                    Some(permit) => permit.with_publication(&mut commit).is_some(),
+                    None => {
+                        commit();
+                        true
+                    }
+                })
+            }
+            Prepared::Link {
+                target,
+                priority,
+                route,
+            } => {
+                let parent_target = target.clone();
+                let parent_priority = *priority;
+                let mut parent_commit = |owner: &mut ResidentCallbackContext<'_, '_>| {
+                    use dreamvm_process::ResidentOwner;
+                    owner
+                        .with_resident_mut(observer, |process| {
+                            process.commit_selected_process_link_options(
+                                parent_target.clone(),
+                                parent_priority,
+                            );
+                        })
+                        .expect("the admitted sender remains its current owner");
+                    finish();
+                };
+                match route {
+                    PreparedSelectedCallerLinkRoute::Local {
+                        delivery,
+                        fallback,
+                        inheritance,
+                    } => {
+                        let source = inheritance.as_ref();
+                        let committed =
+                            dreamvm_process::commit_prepared_resident_link_delivery_with(
+                                &mut self.context,
+                                delivery
+                                    .take()
+                                    .expect("the original target entry is unpublished"),
+                                permit,
+                                |owner| {
+                                    if let Some(source) = source {
+                                        let flags = sessions
+                                            .as_deref_mut()
+                                            .expect("the original source sessions remain qualified")
+                                            .commit_selected_link_trace_source(observer, source);
+                                        use dreamvm_process::ResidentOwner;
+                                        owner
+                                            .with_resident_mut(observer, |process| {
+                                                process.flags.trace_flags = flags;
+                                            })
+                                            .expect(
+                                                "the original sender retains its current owner",
+                                            );
+                                    }
+                                    parent_commit(owner);
+                                },
+                            )?;
+                        match committed {
+                            Outcome::Revoked(original) => {
+                                *delivery = Some(original);
+                                Ok(false)
+                            }
+                            Outcome::Settled(true) => Ok(true),
+                            Outcome::Settled(false) => {
+                                let committed =
+                                    dreamvm_process::commit_prepared_resident_link_delivery_with(
+                                        &mut self.context,
+                                        fallback
+                                            .take()
+                                            .expect("the exact target-loss fallback remains owned"),
+                                        permit,
+                                        parent_commit,
+                                    )?;
+                                match committed {
+                                    Outcome::Revoked(original) => { *fallback = Some(original); Ok(false) }
+                                    Outcome::Settled(true) => Ok(true),
+                                    Outcome::Settled(false) => Err(Box::new(dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall)),
+                                }
+                            }
+                        }
+                    }
+                    PreparedSelectedCallerLinkRoute::Immediate(delivery) => {
+                        match dreamvm_process::commit_prepared_resident_link_delivery_with(
+                            &mut self.context,
+                            delivery
+                                .take()
+                                .expect("the original immediate entry remains owned"),
+                            permit,
+                            parent_commit,
+                        )? {
+                            Outcome::Revoked(original) => {
+                                *delivery = Some(original);
+                                Ok(false)
+                            }
+                            Outcome::Settled(true) => Ok(true),
+                            Outcome::Settled(false) => Err(Box::new(
+                                dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall,
+                            )),
+                        }
+                    }
+                    PreparedSelectedCallerLinkRoute::Remote(_) => {
+                        unreachable!("local admitted sender has no remote route")
+                    }
+                }
+            }
+            _ => unreachable!("only the original local link uses this publication boundary"),
+        }
     }
 
     fn commit_running_selected_relationship(
@@ -36855,7 +37113,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     PreparedSelectedCallerLinkRoute::Immediate(delivery) => {
                         dreamvm_process::commit_prepared_resident_signal_delivery(
                             &mut self.context,
-                            delivery,
+                            delivery.expect("an uncommitted immediate link retains its delivery"),
                         )?;
                     }
                     PreparedSelectedCallerLinkRoute::Local {
@@ -36865,7 +37123,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     } => {
                         if dreamvm_process::commit_prepared_resident_signal_delivery(
                             &mut self.context,
-                            delivery,
+                            delivery.expect("an uncommitted legacy link retains its delivery"),
                         )? {
                             if let Some(inheritance) = inheritance.as_ref() {
                                 let flags = sessions
@@ -36876,7 +37134,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         } else {
                             dreamvm_process::commit_prepared_resident_signal_delivery(
                                 &mut self.context,
-                                fallback,
+                                fallback.expect("an uncommitted legacy link retains its fallback"),
                             )?;
                         }
                     }
@@ -37020,8 +37278,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 target,
                 priority,
                 route: PreparedSelectedCallerLinkRoute::Local {
-                    delivery,
-                    fallback,
+                    delivery: Some(delivery),
+                    fallback: Some(fallback),
                     inheritance,
                 },
             });
@@ -37037,7 +37295,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return Ok(Prepared::Link {
                 target,
                 priority,
-                route: PreparedSelectedCallerLinkRoute::Immediate(delivery),
+                route: PreparedSelectedCallerLinkRoute::Immediate(Some(delivery)),
             });
         }
         let target_node = erly_symbols::NodeName::parse(target.node_atom().as_str())
@@ -55275,6 +55533,17 @@ impl ProcessKernel {
             }
         }
         pending.complete = pending.next == pending.cohorts.len();
+        if pending.complete
+            && (pending.relationship_settled || pending.relationship_revoked)
+            && !pending.retired
+        {
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(pending.relationship.take());
+                })),
+                &mut first,
+            );
+        }
         if pending.complete && pending.relationship.is_none() && !pending.retired {
             let sources = std::mem::take(&mut pending.route_sources);
             retain_first_panic(
