@@ -81457,6 +81457,25 @@ mod tests {
             },
         )
         .unwrap();
+        let seed = PreparedTermBuildPlan::build(0, |builder, _| {
+            let binary = builder.binary(OwnedBinaryBytes::from_vec(vec![0x61; 128]))?;
+            builder.select_result(binary)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build_with_transient_pins(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            0,
+            0,
+        )
+        .unwrap();
+        let seed = fitting_owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                seed,
+            )
+            .unwrap();
         let binary_plan = PreparedTermBuildCohortPlan::build(1, |builder, roots| {
             let binary = builder.binary(OwnedBinaryBytes::from_vec(vec![0x73; 128]))?;
             let existing = builder.existing(roots.get(0).unwrap())?;
@@ -81470,7 +81489,7 @@ mod tests {
             1,
         )
         .unwrap();
-        let pin = ExecutionWord::small(47).unwrap();
+        let pin = seed.exported_root;
         let before = fitting_owner.root_scan_identity(&domain.lease).unwrap();
         let retained = match fitting_owner.try_install_prepared_term_tail_build(
             &domain.lease,
@@ -81491,7 +81510,7 @@ mod tests {
             &[pin],
             retained,
             RegionSetFragmentInstallVHeapBase {
-                young_binary_words: 0,
+                young_binary_words: seed.replacement_young_binary_words,
                 old_binary_words: 0,
             },
         ) {

@@ -1976,6 +1976,10 @@ impl OwnedUncaughtException {
 
 /// Errors produced by the interpreter.
 #[derive(Debug, Error)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "move-only settlement receipts remain inline without a new allocation failure"
+)]
 pub enum InterpError {
     /// The instruction pointer moved out of bounds.
     #[error("instruction pointer out of range: ip={ip} module={module}")]
