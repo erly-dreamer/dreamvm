@@ -184,6 +184,29 @@ fn dream_run(otp_ebins: &[PathBuf], fixtures_dir: &Path) -> String {
         .expect("tokio runtime for httpd_cgi_diff");
     let _guard = runtime.handle().enter();
 
+    // The script driver inherits its group leader at admission. Bootstrap
+    // the shipped init relay and kernel I/O before publishing the driver,
+    // matching embedded application startup and OTP's initial init process.
+    let io_bootstrap = BootScript {
+        name: "httpd_cgi_kernel_io".into(),
+        version: "1.0".into(),
+        instructions: vec![
+            BootInstruction::Apply(ApplyEntry {
+                module: atom("dreamvm_user_io"),
+                function: atom("ensure_init_relay"),
+                args: vec![],
+            }),
+            BootInstruction::Apply(ApplyEntry {
+                module: atom("dreamvm_user_io"),
+                function: atom("ensure_kernel_io_no_user"),
+                args: vec![],
+            }),
+        ],
+    };
+    BootExecutor::new(&mut sched)
+        .run(&io_bootstrap)
+        .expect("canonical init relay and kernel I/O bootstrap");
+
     let outcome = BootExecutor::new(&mut sched)
         .with_apply_slot_budget(100_000_000)
         .run(&script);
