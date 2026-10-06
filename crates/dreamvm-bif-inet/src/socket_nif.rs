@@ -2482,6 +2482,8 @@ fn try_write_now(wr: &Arc<Mutex<Option<ModernWriteHalf>>>, data: &[u8], flags: i
 }
 
 fn selected_try_write_now(wr: &SelectedWriter, data: &[u8], flags: i32) -> WriteNow {
+    use std::os::fd::AsRawFd;
+
     match wr {
         SelectedWriter::Owned(wr) => try_write_now(wr, data, flags),
         SelectedWriter::Datagram(socket) => try_write_fd(socket.as_fd().as_raw_fd(), data, flags),
