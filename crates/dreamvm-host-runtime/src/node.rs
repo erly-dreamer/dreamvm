@@ -5451,7 +5451,6 @@ fn selected_eval_outcome(completion: SelectedEvalCompletion) -> Result<OwnedTerm
     }
 }
 
-#[cfg(feature = "beam")]
 // Diagnostic-only bounded role projection, never a full stacktrace document.
 fn first_exception_function(source: &OwnedTerm) -> Option<(Atom, Atom)> {
     use dreamvm_term::OwnedTermRolePath;
