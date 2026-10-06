@@ -7637,7 +7637,7 @@ fn run_erl_shim_flags_scaled(
                                 sib.park_for_process_capacity(wait);
                             }
 
-                            RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait => {
+                            RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait | RunResult::TraceLifecycleWait => {
                                 sib.park_for_io_public(10);
                             }
                             RunResult::Drained => {
@@ -10517,7 +10517,8 @@ where
                     }
 
                     dreamvm_sched::RunResult::ResidentActionWait(_)
-                    | dreamvm_sched::RunResult::ProfileDeliveryWait => {
+                    | dreamvm_sched::RunResult::ProfileDeliveryWait
+                    | dreamvm_sched::RunResult::TraceLifecycleWait => {
                         scheduler.park_for_io_public(10);
                         break;
                     }
@@ -10559,7 +10560,9 @@ fn observe_serve_run_result(
 
         RunResult::ResidentActionWait(_) => ServeRunObservation::ResidentActionWait,
 
-        RunResult::ProfileDeliveryWait => ServeRunObservation::ProfileDeliveryWait,
+        RunResult::ProfileDeliveryWait | RunResult::TraceLifecycleWait => {
+            ServeRunObservation::ProfileDeliveryWait
+        }
         RunResult::Drained => ServeRunObservation::Drained,
         RunResult::NodeTerminated(reason) => {
             daemon_enote!("dreamvm daemon: node terminated: {reason:?}");
@@ -11103,7 +11106,9 @@ async fn drive_scheduler_until_signal(
                         break;
                     }
 
-                    RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait => {
+                    RunResult::ResidentActionWait(_)
+                    | RunResult::ProfileDeliveryWait
+                    | RunResult::TraceLifecycleWait => {
                         scheduler.park_for_io_public(10);
                         break;
                     }
@@ -11227,7 +11232,9 @@ async fn drive_scheduler_until_signal(
                                 sib.park_for_process_capacity(wait);
                             }
 
-                            RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait => {
+                            RunResult::ResidentActionWait(_)
+                            | RunResult::ProfileDeliveryWait
+                            | RunResult::TraceLifecycleWait => {
                                 sib.park_for_io_public(10);
                             }
                             // Drained: no runnable work. Park briefly waiting for
@@ -11566,7 +11573,9 @@ fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Opt
                     scheduler.park_for_process_capacity(wait);
                 }
 
-                RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait => {
+                RunResult::ResidentActionWait(_)
+                | RunResult::ProfileDeliveryWait
+                | RunResult::TraceLifecycleWait => {
                     scheduler.park_for_io_public(10);
                     break;
                 }
@@ -11606,7 +11615,8 @@ fn finish_cli_init_stop(scheduler: &mut Scheduler) {
             }
             dreamvm_sched::RunResult::Drained
             | dreamvm_sched::RunResult::ResidentActionWait(_)
-            | dreamvm_sched::RunResult::ProfileDeliveryWait => scheduler.park_for_io_public(1),
+            | dreamvm_sched::RunResult::ProfileDeliveryWait
+            | dreamvm_sched::RunResult::TraceLifecycleWait => scheduler.park_for_io_public(1),
             _ => {}
         }
     }
@@ -12212,7 +12222,9 @@ fn finish_on_demand_dist(
                         scheduler.park_for_process_capacity(wait);
                     }
 
-                    RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait => {
+                    RunResult::ResidentActionWait(_)
+                    | RunResult::ProfileDeliveryWait
+                    | RunResult::TraceLifecycleWait => {
                         scheduler.park_for_io_public(10);
                     }
                     RunResult::Drained => std::thread::yield_now(),
@@ -12279,7 +12291,8 @@ fn stop_on_demand_dist(
                         }
 
                         dreamvm_sched::RunResult::ResidentActionWait(_)
-                        | dreamvm_sched::RunResult::ProfileDeliveryWait => {
+                        | dreamvm_sched::RunResult::ProfileDeliveryWait
+                        | dreamvm_sched::RunResult::TraceLifecycleWait => {
                             scheduler.park_for_io_public(10);
                         }
                         dreamvm_sched::RunResult::Drained => std::thread::yield_now(),

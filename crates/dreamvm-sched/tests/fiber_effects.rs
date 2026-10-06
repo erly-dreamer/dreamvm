@@ -3265,7 +3265,8 @@ fn fiber_foreign_owned_resource_build_terminates_without_replay() {
                     }
                     RunResult::Drained
                     | RunResult::ResidentActionWait(_)
-                    | RunResult::ProfileDeliveryWait => scheduler.park_for_io_public(1),
+                    | RunResult::ProfileDeliveryWait
+                    | RunResult::TraceLifecycleWait => scheduler.park_for_io_public(1),
                     RunResult::ProcessCapacityWait(wait) => {
                         scheduler.park_for_process_capacity(wait)
                     }

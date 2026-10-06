@@ -201,6 +201,7 @@ impl Scenario {
                 }
                 RunResult::ResidentActionWait(_)
                 | RunResult::ProfileDeliveryWait
+                | RunResult::TraceLifecycleWait
                 | RunResult::Drained => {
                     self.scheduler.park_for_io_public(10);
                 }

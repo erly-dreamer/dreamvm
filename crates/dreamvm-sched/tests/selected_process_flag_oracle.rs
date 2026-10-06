@@ -514,6 +514,7 @@ fn drive_to_exit(scheduler: &mut Scheduler, entry: &DreamPid) -> Value {
             }
             RunResult::ResidentActionWait(_)
             | RunResult::ProfileDeliveryWait
+            | RunResult::TraceLifecycleWait
             | RunResult::Drained => {
                 scheduler.park_for_io_public(10);
             }

@@ -4537,6 +4537,46 @@ impl ResidentStore {
         Ok(Some(self.lease_prevalidated(plan.address)))
     }
 
+    /// Select original admitted work without rotating or removing paused entries.
+    /// Every coordinate is requalified by the ordinary queued lease transaction.
+    #[cfg(feature = "beam")]
+    pub(crate) fn dequeue_trace_lifecycle_progress(
+        &mut self,
+    ) -> Result<Option<RunLease<'_>>, ResidentSeatError> {
+        self.require_home()?;
+        if self.recovery.is_some() {
+            return Err(ResidentSeatError::RecoveryPending);
+        }
+        for lane in [QueueLane::Max, QueueLane::High, QueueLane::Normal] {
+            let mut next = self.lanes[lane.index()].head;
+            while next != SlotId::NONE {
+                let Membership::Queued(gap) = self.arena[next.index()].membership else {
+                    return Err(ResidentSeatError::StaleDirectory);
+                };
+                if gap.lane != lane {
+                    return Err(ResidentSeatError::StaleDirectory);
+                }
+                self.prevalidate_gap(next, gap)?;
+                let address = self.current_address(next)?;
+                let body = self.arena[next.index()]
+                    .body
+                    .as_ref()
+                    .ok_or(ResidentSeatError::StaleDirectory)?;
+                let accepted = match &body.execution {
+                    ResidentExecution::Active(ActiveExecution::Beam(task)) => task
+                        .pending_resident_materialization.as_ref()
+                        .is_some_and(crate::task::PendingResidentMaterialization::needs_trace_lifecycle_progress),
+                    _ => false,
+                };
+                if accepted {
+                    return self.lease(address).map(Some);
+                }
+                next = gap.next;
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) fn lease(
         &mut self,
         address: ResidentAddress,

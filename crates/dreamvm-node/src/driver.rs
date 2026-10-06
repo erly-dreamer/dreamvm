@@ -2177,7 +2177,9 @@ where
                         return true;
                     }
 
-                    RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait => {
+                    RunResult::ResidentActionWait(_)
+                    | RunResult::ProfileDeliveryWait
+                    | RunResult::TraceLifecycleWait => {
                         scheduler.park_for_io_public(10);
                         return true;
                     }

@@ -250,6 +250,23 @@ impl TraceLifecycleControl {
     }
 }
 
+impl TraceLifecycleRequest {
+    /// Whether this exact control still needs an already admitted producer.
+    /// Stale, released and terminal requests grant no dispatch permission.
+    pub fn needs_accepted_progress(&self) -> bool {
+        let Some(owner) = self.owner.upgrade() else {
+            return false;
+        };
+        let state = owner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.generation == self.generation
+            && state.phase == Phase::Gathering
+            && state.admitted != 0
+    }
+}
+
 impl TraceLifecycleOwnerGrant {
     /// Acknowledge this original owner after restoring every lease and effect.
     /// No owner may pause while an earlier admitted producer could still need

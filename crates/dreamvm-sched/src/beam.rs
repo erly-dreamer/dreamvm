@@ -821,6 +821,10 @@ pub enum RunResult {
     /// A retained OTP system-profile event could not be published yet.
     /// Drive loops park briefly, then retry it before another BEAM slot.
     ProfileDeliveryWait,
+    /// Exact VM-wide trace control withholds ordinary process dispatch.
+    /// Runtime owners keep driving accepted control and terminal work and park
+    /// briefly between attempts through [`Scheduler::park_for_io_public`].
+    TraceLifecycleWait,
     /// The given process used its full reduction budget and was re-enqueued.
     ///
     /// The scheduler returned control to the caller; the process will run
@@ -6994,7 +6998,7 @@ impl Scheduler {
                 let result = self.run_one();
                 if matches!(
                     result,
-                    RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait
+                    RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait | RunResult::TraceLifecycleWait
                 ) {
                     self.park_for_io(10);
                     continue;
@@ -8121,7 +8125,7 @@ mod tests {
                             break;
                         }
                         RunResult::Yielded(ref owner) if owner == &pid => {}
-                        RunResult::ProfileDeliveryWait => {}
+                        RunResult::ProfileDeliveryWait | RunResult::TraceLifecycleWait => {}
                         other => panic!("cleanup halt must not execute add/2: {other:?}"),
                     }
                 }
@@ -8329,7 +8333,7 @@ mod tests {
                     match sched.run_one() {
                         RunResult::Yielded(ref owner) | RunResult::Waiting(ref owner)
                             if owner == &pid => {}
-                        RunResult::ProfileDeliveryWait => {}
+                        RunResult::ProfileDeliveryWait | RunResult::TraceLifecycleWait => {}
                         other => panic!("cleanup incident must not execute add/2: {other:?}"),
                     }
                     if !sched.kernel.resident_pids().contains(&pid) {
@@ -9793,7 +9797,7 @@ mod tests {
                     panic!("unexpected process-capacity wait: {wait:?}")
                 }
 
-                RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait => {}
+                RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait | RunResult::TraceLifecycleWait => {}
                 RunResult::Exited(pid, _, _) => exited.push(pid),
                 RunResult::Yielded(_) => {}
                 RunResult::Exception(_, err) => panic!("unexpected exception: {:?}", err),

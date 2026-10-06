@@ -2304,6 +2304,15 @@ pub(crate) struct PendingSelectedRootlessTrace {
 
 #[cfg(feature = "beam")]
 impl PendingSelectedRootlessTrace {
+    pub(crate) fn needs_trace_lifecycle_progress(&self) -> bool {
+        self.lifecycle.is_some()
+            || (self.complete
+                && self.retired
+                && self.relationship.is_none()
+                && self.relationship_call.is_none()
+                && self.terminal_incident.is_none())
+    }
+
     pub(crate) fn retire(mut self) -> std::thread::Result<()> {
         let mut first = self.terminal_incident.take();
         for cohort in &mut self.cohorts {
@@ -50781,7 +50790,14 @@ impl ProcessKernel {
         dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
-        self.drive_selected_beam(None, &Cell::new(false), dist_buf_busy_limit, run, |_, _| {})
+        self.drive_selected_beam(
+            None,
+            false,
+            &Cell::new(false),
+            dist_buf_busy_limit,
+            run,
+            |_, _| {},
+        )
     }
 
     #[cfg(feature = "beam")]
@@ -50792,7 +50808,33 @@ impl ProcessKernel {
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
         halt_cleanup: impl FnOnce(&mut Self, &DreamPid),
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
-        self.drive_selected_beam(None, restore_origin, dist_buf_busy_limit, run, halt_cleanup)
+        self.drive_selected_beam(
+            None,
+            false,
+            restore_origin,
+            dist_buf_busy_limit,
+            run,
+            halt_cleanup,
+        )
+    }
+
+    /// Progress only the original admitted publication at a lifecycle pause.
+    #[cfg(feature = "beam")]
+    pub(crate) fn drive_trace_lifecycle_beam_slot<R>(
+        &mut self,
+        restore_origin: &Cell<bool>,
+        dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
+        run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
+        halt_cleanup: impl FnOnce(&mut Self, &DreamPid),
+    ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
+        self.drive_selected_beam(
+            None,
+            true,
+            restore_origin,
+            dist_buf_busy_limit,
+            run,
+            halt_cleanup,
+        )
     }
 
     /// Continue a cleanup-only interruption of this exact selected owner.
@@ -50810,6 +50852,7 @@ impl ProcessKernel {
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
         self.drive_selected_beam(
             Some((pid, address)),
+            false,
             restore_origin,
             dist_buf_busy_limit,
             run,
@@ -50821,6 +50864,7 @@ impl ProcessKernel {
     fn drive_selected_beam<R>(
         &mut self,
         exact: Option<(&DreamPid, crate::resident_store::ResidentAddress)>,
+        trace_lifecycle_progress: bool,
         restore_origin: &Cell<bool>,
         dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
@@ -50895,6 +50939,7 @@ impl ProcessKernel {
                 }
                 residents.lease_pid(pid)?
             }
+            None if trace_lifecycle_progress => residents.dequeue_trace_lifecycle_progress()?,
             None => residents.dequeue()?,
         }) else {
             return Ok(None);

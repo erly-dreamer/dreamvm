@@ -4062,6 +4062,13 @@ impl Scheduler {
             thread_user_cpu_us,
         );
         let _capacity_release_wake_guard = self.process_capacity_release_wake_guard();
+        // This guard is declared before every slot loan, so all leases and
+        // source retirement restore before a notification invokes a waker.
+        struct RestoredLifecycleWake(std::sync::Arc<dreamvm_resources::trace_lifecycle::TraceLifecycleControl>);
+        impl Drop for RestoredLifecycleWake {
+            fn drop(&mut self) { self.0.flush_wake_after_restore(); }
+        }
+        let _trace_lifecycle_wake = RestoredLifecycleWake(std::sync::Arc::clone(&self.env.trace_lifecycle));
         let _vm_global_guard = if !outer_drive_loop {
             Some(self.install_vm_globals())
         } else {
@@ -4089,6 +4096,17 @@ impl Scheduler {
 
         loop {
             if same_slot.is_none() {
+                // Once prior publication permits drain, pause before ordinary
+                // arrival service as well as before opcodes. Queued inheritance
+                // remains in its original seat until control releases this home.
+                if let Some(request) = self.env.trace_lifecycle.request()
+                    && !request.needs_accepted_progress()
+                {
+                    if let Some(owner) = &mut self.trace_lifecycle_owner {
+                        let _ = owner.acknowledge(&request);
+                    }
+                    return RunResult::TraceLifecycleWait;
+                }
                 if !self.drain_selected_profile_events() {
                     return RunResult::ProfileDeliveryWait;
                 }
@@ -4404,6 +4422,17 @@ impl Scheduler {
                 continue;
             }
 
+            let trace_lifecycle_request = same_slot.is_none()
+                .then(|| self.env.trace_lifecycle.request()).flatten();
+            if let Some(request) = &trace_lifecycle_request
+                && !request.needs_accepted_progress()
+            {
+                if let Some(owner) = &mut self.trace_lifecycle_owner {
+                    let _ = owner.acknowledge(request);
+                }
+                return RunResult::TraceLifecycleWait;
+            }
+            let trace_lifecycle_progress = trace_lifecycle_request.is_some();
             let selected_system_monitor_sender = self.host_op_sender();
             let (kernel, slot) = self.split_beam_slot_driver();
 
@@ -5321,6 +5350,8 @@ impl Scheduler {
                         }
 
                         if let Some(pending) = task.pending_resident_materialization.take() {
+                            let lifecycle_completion = trace_lifecycle_progress
+                                && pending.needs_trace_lifecycle_progress();
                             let resume_start = slot_timing_on.then(std::time::Instant::now);
                             // Keep send, NIF initialization, and stateless BIF settlement
                             // out of the large general materialization frame. Each can
@@ -5365,7 +5396,12 @@ impl Scheduler {
                                 operand_materialization_elapsed += elapsed;
                             }
                             match attempt {
-                                PendingResidentMaterializationAttempt::Installed => continue,
+                                PendingResidentMaterializationAttempt::Installed => {
+                                    if lifecycle_completion {
+                                        finish_slot!(RunResult::Yielded(erl_pid));
+                                    }
+                                    continue;
+                                },
                                 PendingResidentMaterializationAttempt::MailboxAwaitStarted => {
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
@@ -9753,6 +9789,12 @@ impl Scheduler {
                     run_slice,
                     halt_cleanup,
                 ),
+                None if trace_lifecycle_progress => kernel.drive_trace_lifecycle_beam_slot(
+                    &restore_origin,
+                    &query_environment.dist_buf_busy_limit,
+                    run_slice,
+                    halt_cleanup,
+                ),
                 None => kernel.drive_next_beam_slot(
                     &restore_origin,
                     &query_environment.dist_buf_busy_limit,
@@ -9787,6 +9829,9 @@ impl Scheduler {
             let driven = match driven {
                 Ok(Some(result)) => result,
                 Ok(None) => {
+                    if trace_lifecycle_progress {
+                        return RunResult::TraceLifecycleWait;
+                    }
                     assert!(
                         resuming_slot.is_none(),
                         "cleanup retirement cannot change this owner-private resident's exact address or queued origin"
@@ -10431,6 +10476,7 @@ impl Scheduler {
             let inbox_notify = Arc::clone(&self.io.sched_inbox_notify);
             let socket_notify = Arc::clone(&self.io.socket_delivery_notify);
             let ingress_notify = self.kernel.external_ingress_notify();
+            let lifecycle = Arc::clone(&self.env.trace_lifecycle);
             tokio::task::block_in_place(|| {
                 handle.block_on(async move {
                     let sleep = tokio::time::sleep(std::time::Duration::from_millis(max_wait_ms));
@@ -10440,6 +10486,7 @@ impl Scheduler {
                         _ = inbox_notify.notified() => {}
                         _ = socket_notify.notified() => {}
                         _ = ingress_notify.notified() => {}
+                        _ = lifecycle.wake().notified() => {}
                         _ = &mut sleep => {}
                     }
                 });
@@ -10515,7 +10562,7 @@ impl Scheduler {
                     continue;
                 }
 
-                RunResult::ProfileDeliveryWait => {
+                RunResult::ProfileDeliveryWait | RunResult::TraceLifecycleWait => {
                     self.park_for_io(10);
                     continue;
                 }
@@ -10704,7 +10751,7 @@ impl Scheduler {
                     continue;
                 }
 
-                RunResult::ProfileDeliveryWait => {
+                RunResult::ProfileDeliveryWait | RunResult::TraceLifecycleWait => {
                     self.park_for_io(10);
                     continue;
                 }

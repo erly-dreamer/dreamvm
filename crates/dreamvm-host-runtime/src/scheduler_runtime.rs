@@ -1433,7 +1433,9 @@ fn park_for_process_capacity_if_needed(_result: &RunResult, _scheduler: &mut Sch
 fn park_for_resident_action_if_needed(result: &RunResult, scheduler: &mut Scheduler) -> bool {
     if !matches!(
         result,
-        RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait
+        RunResult::ResidentActionWait(_)
+            | RunResult::ProfileDeliveryWait
+            | RunResult::TraceLifecycleWait
     ) {
         return false;
     }

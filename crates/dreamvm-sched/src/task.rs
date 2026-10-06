@@ -145,6 +145,19 @@ pub(crate) enum PendingResidentMaterialization {
     ExceptionFrom(PendingResidentExceptionFromSequence),
 }
 
+impl PendingResidentMaterialization {
+    /// Original admitted publication only, never a new lifecycle admission.
+    pub(crate) fn needs_trace_lifecycle_progress(&self) -> bool {
+        match self {
+            Self::LocalSpawn(pending) => !matches!(pending.phase,
+                PendingResidentLocalSpawnPhase::LifecycleAdmission { .. }
+                    | PendingResidentLocalSpawnPhase::Ready),
+            Self::RootlessTrace(pending) => pending.needs_trace_lifecycle_progress(),
+            _ => false,
+        }
+    }
+}
+
 /// Cleanup-only phase of the original native build transaction.
 /// All sources are canonical owned roles or destination-neutral recipes;
 /// no resident execution word is retained here. Retrying exception preparation

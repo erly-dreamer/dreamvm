@@ -4537,3 +4537,14 @@ lexical cleanup closure; the selected halt record still owns terminal removal.
 The allocation-free port shutdown fallback stays in that postlease tail.
 Cleanup precedes physical resident close, and an unwound active scope retains
 its original incident ahead of cleanup incidents.
+
+During lifecycle Gathering, the restored owner keeps existing system and
+terminal lanes progressing and leases only queued original admitted spawn or
+relationship purposes (including their empty final cleanup). New admission and unrelated opcodes remain withheld.
+Successful publication restores the invoking slot before its next opcode;
+only the assembly-minted home grant acknowledges the admitted-zero boundary.
+The wait carries no PID snapshot or alternative membership. Existing bounded
+owner waits also observe the coordinator notification after restoration.
+After acknowledgement, ordinary arrival service is withheld along with
+opcodes. The dedicated exclusive visit and stronger terminal lane remain
+unjoined, so the public bulk trace mapper stays inactive.
