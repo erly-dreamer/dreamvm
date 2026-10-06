@@ -7650,6 +7650,12 @@ below; whether that alone accounts for this row is unproven.
 
 `lib/kernel/test/sendfile_SUITE.erl`
 
+The results below record the earlier Resource-handle socket implementation.
+Ordinary classic TCP birth now returns a canonical Port and uses the original
+socket scheduler for driver effects. That source change removes the recorded
+handle-shape cause; these corpus cases have not been rerun, so their recorded
+verdicts and descriptor-lifetime findings remain unchanged.
+
 - **`t_sendfile_arguments`** — ADDRESS. The case body passes; `end_per_testcase/2` fails it on file-descriptor
 accounting. The suite records the open-fd count in `init_per_testcase/2` and
 fails the case with `"Too many (or too few) fds open"` when `read_fd_info/0`
