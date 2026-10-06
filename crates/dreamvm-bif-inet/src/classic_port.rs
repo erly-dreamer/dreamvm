@@ -361,6 +361,60 @@ impl ClassicPortResource {
         }
     }
 
+    /// Replace the current port owner and exact active-delivery destination.
+    /// This does not pause, sweep, or rearm the reader.
+    #[doc(hidden)]
+    pub fn connect_owner(&self, owner: &Pid) -> bool {
+        if owner.local_parts(&self.identity_domain).is_none() {
+            return false;
+        }
+        match &self.resource {
+            ClassicResource::Listener(resource) => resource
+                .with_value(|state| {
+                    state.set_owner(owner.clone());
+                })
+                .is_ok(),
+            ClassicResource::Connected(resource) => {
+                let Ok(id) = resource.with_value(SocketState::delivery_id) else {
+                    return false;
+                };
+                let update = || {
+                    resource
+                        .with_value(|state| state.set_owner(owner.clone()))
+                        .is_ok()
+                };
+                match id {
+                    Some(id) => self.deliveries.connect_owner_with_provider(
+                        id,
+                        &self.port,
+                        owner.clone(),
+                        update,
+                    ),
+                    None => update(),
+                }
+            }
+            ClassicResource::Datagram(resource) => {
+                let Ok(id) = resource.with_value(UdpSocketState::delivery_id) else {
+                    return false;
+                };
+                let update = || {
+                    resource
+                        .with_value(|state| state.set_owner(owner.clone()))
+                        .is_ok()
+                };
+                match id {
+                    Some(id) => self.deliveries.connect_owner_with_provider(
+                        id,
+                        &self.port,
+                        owner.clone(),
+                        update,
+                    ),
+                    None => update(),
+                }
+            }
+        }
+    }
+
     /// Observe the driver name and current mode from the canonical resource.
     /// Closed or poisoned resources have no accessible metadata.
     #[must_use]

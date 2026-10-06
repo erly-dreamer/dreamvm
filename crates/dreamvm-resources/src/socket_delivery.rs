@@ -1056,7 +1056,7 @@ impl SocketDeliveryRegistry {
         }
     }
 
-    /// Reserve the original raw command caller, Port and same-VM Ref before IO.
+    /// Reserve the original raw command caller, Port and decoded ETF tag before IO.
     ///
     /// # Errors
     /// Returns storage refusal without publishing a notice.
@@ -1242,6 +1242,39 @@ impl SocketDeliveryRegistry {
             }
             None => false,
         }
+    }
+
+    /// Replace a canonical port's current delivery owner without changing its
+    /// active mode or consuming queued messages. The provider callback runs
+    /// only after the exact original registration is qualified.
+    #[doc(hidden)]
+    pub fn connect_owner_with_provider(
+        &self,
+        id: u64,
+        port: &dreamvm_term::Port,
+        new_owner: Pid,
+        update: impl FnOnce() -> bool,
+    ) -> bool {
+        if port.local_parts(&self.identity_domain).is_none() || !self.accepts_owner(&new_owner) {
+            return false;
+        }
+        let mut registry = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(row) = registry.sockets.get_mut(&id) else {
+            return false;
+        };
+        if !matches!(&row.socket, SocketIdentity::Port(candidate)
+            if candidate.local_parts(&self.identity_domain).is_some() && candidate == port)
+        {
+            return false;
+        }
+        if !update() {
+            return false;
+        }
+        row.owner = new_owner;
+        true
     }
 
     /// Pause one exact registration before a controlling-process mailbox sweep.

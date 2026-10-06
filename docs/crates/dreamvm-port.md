@@ -648,3 +648,12 @@ original port identity and both owner endpoints. Target service holds the graph
 loan through the same resource owner update and commits endpoint replacement
 before reader rearm. Other links survive. Refusal releases only its reservation;
 it does not reconnect the resource or recreate membership.
+
+Classic port_connect updates the original resource owner and its exact delivery
+registration without pausing readers, sweeping mailboxes, or changing active
+mode. Its prepared callback returns the original dormant token if the provider
+or registration refuses; the caller must admit result storage, commit the owner
+change, and only then publish its successful terminal. Graph link publication
+and bang Connected notices follow the successful owner update. Bang connect
+retains the existing distinction that it changes ownership without adding a
+link endpoint.

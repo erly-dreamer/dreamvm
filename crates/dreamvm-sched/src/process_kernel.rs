@@ -23904,7 +23904,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .unwrap_or(Failure::Publication);
                     return RunningResidentSendSettlement::Fatal(failure);
                 }
-                let profiled = prepared.is_some_and(|prepared| prepared.commit(port_table));
+                let profiled = match prepared {
+                    Some(prepared) => match prepared.commit(port_table) {
+                        Ok(profiled) => profiled,
+                        Err(prepared) => {
+                            // Bang returns its message even when the port no
+                            // longer accepts this owner signal. No Connected
+                            // acknowledgement or link effect is published.
+                            drop(prepared);
+                            false
+                        }
+                    },
+                    None => false,
+                };
                 for source in [command_data, return_message].into_iter().flatten() {
                     retain_first_panic(
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
@@ -43408,8 +43420,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         return Err(failure);
                     }
                 };
+                let profiled = match prepared.commit(port_table) {
+                    Ok(profiled) => profiled,
+                    Err(prepared) => {
+                        let request = task.interp.disarm_direct_port_call(armed);
+                        drop(prepared);
+                        return Ok(RunningSelectedPortSettlement::Retry { request });
+                    }
+                };
                 task.interp.finish_direct_port_return_word(armed, word);
-                let profiled = prepared.commit(port_table);
                 return Ok(if profiled {
                     RunningSelectedPortSettlement::ProfiledContinue {
                         resume_ip: task.interp.ip,

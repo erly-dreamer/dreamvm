@@ -595,7 +595,15 @@ impl PreparedPortInfoActivity {
 impl PreparedPortConnect {
     /// Replace the exact validated owner after the caller's terminal installs.
     /// Returns whether this callback captured a runnable-port profile edge.
-    pub fn commit(self, table: &mut PortTable) -> bool {
+    /// # Errors
+    /// Returns the original dormant token if the classic provider closed or
+    /// its exact delivery registration disappeared before owner publication.
+    pub fn commit(self, table: &mut PortTable) -> Result<bool, Self> {
+        if let Some(ClassicPortSeat::Live { resource, .. }) = table.classic_ports.get(&self.port_id)
+            && !resource.connect_owner(&self.new_owner)
+        {
+            return Err(self);
+        }
         let Self {
             port_id,
             port,
@@ -614,6 +622,11 @@ impl PreparedPortConnect {
             *owner = new_owner;
         } else if let Some((_, _, owner, _)) = table.ip_tracers.get_mut(&port_id) {
             *owner = new_owner;
+        } else if matches!(
+            table.classic_ports.get(&port_id),
+            Some(ClassicPortSeat::Live { .. })
+        ) {
+            // The same canonical resource owner committed above.
         } else {
             unreachable!("a prepared port connect retains one live table slot");
         }
@@ -634,7 +647,7 @@ impl PreparedPortConnect {
                     message: PortMessage::Connected,
                 });
         }
-        captured
+        Ok(captured)
     }
 }
 
@@ -5158,6 +5171,13 @@ impl PortTable {
             link.commit();
             return Ok(true);
         }
+        if let Some(ClassicPortSeat::Live { resource, .. }) = self.classic_ports.get(&port_id) {
+            if !resource.connect_owner(&new_owner) {
+                return Ok(false);
+            }
+            link.commit();
+            return Ok(true);
+        }
         Ok(false)
     }
 
@@ -7854,7 +7874,11 @@ mod tests {
             .prepare_port_connect(&port, second.clone())
             .expect("local identities")
             .expect("live port");
-        assert!(prepared.commit(&mut table));
+        assert!(
+            prepared
+                .commit(&mut table)
+                .unwrap_or_else(|_| panic!("live RAM owner commit"))
+        );
         assert_eq!(table.owner_snapshot(&port), Ok(Some(second.clone())));
         assert_eq!(
             table.linked_processes(&port).unwrap(),
@@ -7879,7 +7903,11 @@ mod tests {
             .prepare_port_bang_connect(&port, &second, first.clone())
             .expect("local identities")
             .expect("live old owner");
-        assert!(prepared.commit(&mut table));
+        assert!(
+            prepared
+                .commit(&mut table)
+                .unwrap_or_else(|_| panic!("live RAM owner commit"))
+        );
         assert_eq!(table.owner_snapshot(&port), Ok(Some(first.clone())));
         for expected in [true, false] {
             let edge = table
