@@ -69,13 +69,22 @@ bodies publish `BifRegistration` through macro inventory. The replaced static
 registry, raw operation modules, owning reply builder, and callback trap-send
 helpers are absent. Workers return semantic replies for construction on the
 resumed caller's heap.
-`prim_file:internal_get_nif_resource/1` consumes the full
-`{file_descriptor, Module, Data}` record. It retains the existing raw-file
-resource in `Data` as a process root and returns that same resource after
-checking its controlling identity. A malformed descriptor raises
-`function_clause`; malformed data raises a rooted `{badmatch, Data}`;
-a foreign controller raises `not_on_controlling_process`.
-Extraction permits a closed resource, as the pinned OTP provider does.
+Raw descriptors publish OTP's Data map with `handle` and `owner`, and
+readable descriptors also publish `r_buffer` and the exact `r_ahead_size`
+term. Each selected operation qualifies the current map owner, then projects
+source-free handle, buffer and numeric facts while its original descriptor
+and Data roots remain occupied. Decoding refusal retains those same roots;
+completed argument facts remain in the existing continuation until worker
+admission. The handle contains host-file lifetime and its original owner-death
+hook, not a second read capability or policy. Copied descriptors use their
+current Data fields. The shipped OTP `internal_get_nif_resource/1` wrapper
+owns resource extraction and controlling-process errors, including arbitrary
+handle terms and closed resources.
+Numeric projection reuses the canonical synchronous RegionSet number
+contract. Observed traversal work is debited, but that does not make the
+traversal resumable or the number library's final allocation independently
+fallible. Read-ahead terms are retained exactly at open, not numerically
+normalized before OTP's read operation inspects them.
 The scheduler-facing `duplicate_selected_sendfile_resource` operation locks
 the existing file resource and duplicates its live descriptor only after
 socket writer admission. A closed resource returns the host `EINVAL` error.

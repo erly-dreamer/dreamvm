@@ -33,7 +33,6 @@
 //! replies for construction on the resumed caller heap.
 
 use std::fs::File;
-use std::sync::Arc;
 
 use erly_symbols::Atom;
 
@@ -52,22 +51,22 @@ pub(crate) enum SelectedListTerminal {
 
 pub(crate) enum SelectedPositionedRequest {
     PreadOne {
-        handle: Arc<crate::handles::PrimFileHandle>,
+        handle: crate::handles::SelectedFileDescriptor,
         offset: SelectedPosition,
         size: SelectedPosition,
     },
     PreadMany {
-        handle: Arc<crate::handles::PrimFileHandle>,
+        handle: crate::handles::SelectedFileDescriptor,
         pairs: Vec<(SelectedPosition, SelectedPosition)>,
         terminal: Option<SelectedListTerminal>,
     },
     PwriteOne {
-        handle: Arc<crate::handles::PrimFileHandle>,
+        handle: crate::handles::SelectedFileDescriptor,
         offset: SelectedPosition,
         data: Vec<u8>,
     },
     PwriteMany {
-        handle: Arc<crate::handles::PrimFileHandle>,
+        handle: crate::handles::SelectedFileDescriptor,
         pairs: Vec<(SelectedPosition, Vec<u8>)>,
         terminal: Option<SelectedListTerminal>,
     },
@@ -122,13 +121,13 @@ pub(crate) fn run_selected_positioned(
 
     let (handle, empty, leading_terminal) = match &request {
         SelectedPositionedRequest::PreadOne { handle, .. }
-        | SelectedPositionedRequest::PwriteOne { handle, .. } => (Arc::clone(handle), None, None),
+        | SelectedPositionedRequest::PwriteOne { handle, .. } => (handle.clone(), None, None),
         SelectedPositionedRequest::PreadMany {
             handle,
             pairs,
             terminal,
         } => (
-            Arc::clone(handle),
+            handle.clone(),
             pairs
                 .is_empty()
                 .then(|| FileReply::ok_value(FileReply::list([]))),
@@ -139,7 +138,7 @@ pub(crate) fn run_selected_positioned(
             pairs,
             terminal,
         } => (
-            Arc::clone(handle),
+            handle.clone(),
             pairs.is_empty().then(FileReply::ok),
             pairs.is_empty().then_some(*terminal).flatten(),
         ),
@@ -157,7 +156,7 @@ pub(crate) fn run_selected_positioned(
         SelectedPositionedRequest::PwriteOne { .. } | SelectedPositionedRequest::PwriteMany { .. }
     ) {
         if let Err(error) = handle.wipe_positioned_read_buffer() {
-            return SelectedPositionedTerminal::Reply(crate::reply::selected_error_posix(error));
+            return SelectedPositionedTerminal::Reply(error.reply());
         }
     }
 

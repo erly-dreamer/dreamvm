@@ -48318,6 +48318,53 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .insert(nil_word)
     }
 
+    /// Inspect the exact retained native descriptor map without exporting words.
+    /// Observed scan and digit work is debited before fallible output admission.
+    #[doc(hidden)]
+    pub fn resident_yielding_owner_resource_map_fields(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        root: dreamvm_error::YieldingRootId,
+        caller: &dreamvm_term::Pid,
+        read_number: bool,
+    ) -> Result<
+        Option<dreamvm_term::RegionSetOwnerResourceMapFields>,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        let word = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .word(root)?;
+        let keys = [
+            erly_symbols::Atom::known("owner"),
+            erly_symbols::Atom::known("handle"),
+            erly_symbols::Atom::known("r_buffer"),
+            erly_symbols::Atom::known("r_ahead_size"),
+        ];
+        scope
+            .with_term_ref(word, |term| {
+                term.owner_resource_map_fields(
+                    caller,
+                    [&keys[0], &keys[1], &keys[2], &keys[3]],
+                    read_number,
+                    |work| {
+                        self.charge_resident_yielding_reductions(
+                            u32::try_from(work).unwrap_or(u32::MAX),
+                        )
+                    },
+                )
+            })
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|rejection| match rejection {
+                dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
+                    dreamvm_error::YieldingResumeFailure::Allocation
+                }
+                _ => dreamvm_error::YieldingResumeFailure::Projection,
+            })
+    }
+
     /// Project one retained yielding root as an opaque native resource.
     #[doc(hidden)]
     pub fn resident_yielding_resource_ref(

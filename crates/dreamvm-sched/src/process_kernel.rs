@@ -40286,7 +40286,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 // is durable. The file mutex is acquired only by the worker.
                 let future = Box::pin(async move {
                     use dreamvm_resources::sendfile_duplication::SelectedSendfileDuplicationFailure as Failure;
-                    let (source, caller, cancel, ack) = request.into_parts();
+                    let (source, _caller, cancel, ack) = request.into_parts();
                     let task = dreamvm_resources::native_trap::submit_blocking_with(
                         accounting,
                         cancel,
@@ -40295,10 +40295,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 return Err(Failure::Cancelled);
                             }
                             let result = dreamvm_bif_file::duplicate_selected_sendfile_resource(
-                                &source, &caller,
+                                &source,
                             ).map_err(|failure| match failure {
                                 dreamvm_bif_file::SelectedSendfileSourceFailure::InvalidResource => Failure::InvalidResource,
-                                dreamvm_bif_file::SelectedSendfileSourceFailure::NotController => Failure::NotController,
                                 dreamvm_bif_file::SelectedSendfileSourceFailure::Host(error) => Failure::Host(error),
                             });
                             if token.is_cancelled() {
@@ -48173,6 +48172,20 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         self.task
             .interp
             .resident_yielding_atom_identity(self.heap_scope, root)
+    }
+
+    fn owner_resource_map_fields(
+        &mut self,
+        root: dreamvm_error::YieldingRootId,
+        caller: &dreamvm_term::Pid,
+        read_number: bool,
+    ) -> Result<
+        Option<dreamvm_term::RegionSetOwnerResourceMapFields>,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        self.task
+            .interp
+            .resident_yielding_owner_resource_map_fields(self.heap_scope, root, caller, read_number)
     }
 
     fn resource_ref(

@@ -70,10 +70,10 @@
 //! synchronous.
 //!
 //! This crate owns no process-table state. It maps terms to typed filesystem
-//! results and back. Raw descriptors do retain the opening process's VM-scoped
-//! identity: every handle extraction rejects a sibling with
-//! `error:not_on_controlling_process`, and the shared resource-owner registry
-//! closes the host descriptor when that process exits.
+//! results and back. Raw descriptors publish OTP's Data map. Operations check
+//! that map's current owner and use its current handle and optional read buffer.
+//! The shared resource-owner registry closes the host descriptor when the
+//! original opening process exits.
 
 #![forbid(unsafe_code)]
 
@@ -116,7 +116,6 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         selected::prim_file_read_handle_info1_selected_shim as *const (),
         selected::prim_file_read_handle_info2_selected_shim as *const (),
         selected::prim_file_get_handle_selected_shim as *const (),
-        selected::prim_file_internal_get_nif_resource_selected_shim as *const (),
         selected::prim_file_set_cwd_selected_shim as *const (),
         selected::prim_file_delete_selected_shim as *const (),
         selected::prim_file_make_dir_selected_shim as *const (),

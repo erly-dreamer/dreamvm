@@ -9,7 +9,6 @@ use dreamvm_error::{
     FilenameWarning, PrimFileListDirReturnPlan, ResumeContext, ResumeDisposition, ResumeFailure,
     ResumeRecipe,
 };
-use dreamvm_term::ResourceRef;
 use dreamvm_term::{BuiltTerm, OwnedBinaryBytes, RegionSetTermBuildRejection, TermBuilder};
 use erly_symbols::Atom;
 use num_bigint::BigInt;
@@ -24,7 +23,6 @@ pub(crate) enum FileReply {
     Atom(Atom),
     Integer(BigInt),
     Binary(Vec<u8>),
-    Resource(ResourceRef),
     Tuple(Vec<Self>),
     List(Vec<Self>),
 }
@@ -40,10 +38,6 @@ impl FileReply {
 
     pub(crate) fn binary(bytes: Vec<u8>) -> Self {
         Self::Binary(bytes)
-    }
-
-    pub(crate) fn resource(resource: ResourceRef) -> Self {
-        Self::Resource(resource)
     }
 
     pub(crate) fn tuple(fields: impl IntoIterator<Item = Self>) -> Self {
@@ -92,7 +86,6 @@ impl FileReply {
             Self::Atom(atom) => builder.atom(atom),
             Self::Integer(value) => builder.bigint(value),
             Self::Binary(bytes) => builder.binary(OwnedBinaryBytes::from_vec(bytes)),
-            Self::Resource(resource) => builder.resource(resource),
             Self::Tuple(fields) => {
                 let mut built = Vec::new();
                 built
@@ -116,6 +109,12 @@ impl FileReply {
 }
 
 pub(crate) enum FileTrapTerminal {
+    OpenDescriptor {
+        handle: dreamvm_term::ResourceRef,
+        owner: dreamvm_term::Pid,
+        buffer: Option<dreamvm_term::ResourceRef>,
+        read_ahead: dreamvm_term::OwnedTerm,
+    },
     Return(FileReply),
     LoaderFileError {
         reply: FileReply,
@@ -176,6 +175,40 @@ impl ResumeRecipe for FileResumeRecipe {
         context: &mut ResumeContext<'_>,
     ) -> Result<ResumeDisposition, ResumeFailure> {
         match self.terminal {
+            FileTrapTerminal::OpenDescriptor {
+                handle,
+                owner,
+                buffer,
+                read_ahead,
+            } => context.return_owned_term_build(read_ahead, move |builder, roots| {
+                let handle = builder.resource(handle)?;
+                let owner = builder.pid(owner)?;
+                let data = if let Some(buffer) = buffer {
+                    let ahead = builder.existing(
+                        roots
+                            .get(0)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let buffer = builder.resource(buffer)?;
+                    builder.ordered_atom_map(&[
+                        (Atom::known("handle"), handle),
+                        (Atom::known("owner"), owner),
+                        (Atom::known("r_ahead_size"), ahead),
+                        (Atom::known("r_buffer"), buffer),
+                    ])?
+                } else {
+                    builder.ordered_atom_map(&[
+                        (Atom::known("handle"), handle),
+                        (Atom::known("owner"), owner),
+                    ])?
+                };
+                let tag = builder.atom(Atom::known("file_descriptor"))?;
+                let module = builder.atom(Atom::known("prim_file"))?;
+                let fd = builder.tuple(&[tag, module, data])?;
+                let ok = builder.atom(Atom::known("ok"))?;
+                let result = builder.tuple(&[ok, fd])?;
+                builder.select_result(result)
+            }),
             FileTrapTerminal::Return(reply) => context.return_term(|builder, roots| {
                 debug_assert!(roots.is_empty());
                 let result = reply.build(builder)?;

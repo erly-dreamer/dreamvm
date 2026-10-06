@@ -29,119 +29,6 @@ use crate::trap::{FileReply, FileTrapTerminal, file_resume_recipe};
 const BYTE_SLICE: usize = 64 * 1024;
 const LIST_SLICE: usize = 256;
 
-struct SendfileResourceSeed(Pid);
-
-impl YieldingBifSeed for SendfileResourceSeed {
-    fn root_seed_count(&self) -> usize {
-        1
-    }
-
-    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
-        (index == 0).then_some(YieldingRootSeed::Argument(0))
-    }
-
-    fn bind(
-        self: Box<Self>,
-        roots: &[YieldingRootId],
-        snapshots: &[dreamvm_error::YieldingMapSnapshotId],
-    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
-        let [data] = roots else {
-            return Err(YieldingResumeFailure::InvalidRoot);
-        };
-        if !snapshots.is_empty() {
-            return Err(YieldingResumeFailure::InvalidRoot);
-        }
-        Ok(Box::new(SendfileResourceContinuation {
-            caller: self.0,
-            data: *data,
-            resource: None,
-        }))
-    }
-}
-
-struct SendfileResourceContinuation {
-    caller: Pid,
-    data: YieldingRootId,
-    resource: Option<YieldingRootId>,
-}
-
-impl YieldingBifContinuation for SendfileResourceContinuation {
-    fn resume(
-        &mut self,
-        context: &mut YieldingResumeContext<'_>,
-    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        let data = if let Some(data) = self.resource {
-            data
-        } else {
-            // get_fd_data matches the record shape, not its module field.
-            // DREAM's existing raw-file DATA is the actual file resource.
-            if context.tuple_arity(self.data)? != Some(3) {
-                return finish_function_clause(context);
-            }
-            let tag = context.retain_tuple_element(self.data, 0)?;
-            let valid = context
-                .atom_identity(tag)?
-                .is_some_and(|atom| atom.as_str() == "file_descriptor");
-            context.release_root(tag)?;
-            if !valid {
-                return finish_function_clause(context);
-            }
-            let data = context.retain_tuple_element(self.data, 2)?;
-            self.resource = Some(data);
-            data
-        };
-        let reference = context.resource_ref(data)?;
-        let handle = reference
-            .as_ref()
-            .map_or(Err(SelectedHandleFailure::FunctionClause), |reference| {
-                selected_handle_from_resource(reference, Some(&self.caller))
-            });
-        match handle {
-            Ok(_) => context.return_root(data)?,
-            Err(SelectedHandleFailure::NotController) => {
-                return handle_failure(context, SelectedHandleFailure::NotController);
-            }
-            Err(SelectedHandleFailure::FunctionClause) => {
-                context.raise_error(&[data], |builder, roots| {
-                    let data = builder.existing(
-                        roots
-                            .get(0)
-                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                    )?;
-                    let tag = builder.atom(Atom::known("badmatch"))?;
-                    let reason = builder.tuple(&[tag, data])?;
-                    builder.select_result(reason)
-                })?;
-            }
-        }
-        Ok(YieldingBifStep::Complete { reductions: 1 })
-    }
-}
-
-/// Return a full raw descriptor's existing resource under its controlling identity.
-/// Closed resources remain extractable; sendfile validates closure when admitted.
-#[dreamvm_bif_macro::bif(
-    module = "prim_file",
-    name = "internal_get_nif_resource",
-    arity = 1,
-    cost = 1,
-    charge_owner = "continuation",
-    wants_process = true
-)]
-pub fn prim_file_internal_get_nif_resource_selected<'call>(
-    caller: &Pid,
-    call: &mut NativeCall<'call>,
-    _: BifArgs<'call>,
-    process: &mut ProcessBifContext<'_>,
-) -> NativeOutcome<'call> {
-    if process.current_pid() != Some(caller) {
-        return call
-            .raise(ExceptionSpec::RustPanic)
-            .expect("file caller terminal");
-    }
-    NativeOutcome::YieldingBifStart(YieldingBifStart::new(SendfileResourceSeed(caller.clone())))
-}
-
 struct ListDirSeed {
     caller: Pid,
     invalid_name: crate::reply::InvalidName,
@@ -1807,6 +1694,7 @@ impl YieldingBifSeed for PositionedSeed {
             operation: self.operation,
             owner: self.owner,
             roots: roots.to_vec().into_boxed_slice(),
+            descriptor: DescriptorDecoder::new(roots[0], false),
             handle: None,
             byte_collector,
             scalar_bytes: None,
@@ -1951,7 +1839,8 @@ struct PositionedContinuation {
     operation: Operation,
     owner: Option<Pid>,
     roots: Box<[YieldingRootId]>,
-    handle: Option<std::sync::Arc<crate::handles::PrimFileHandle>>,
+    descriptor: DescriptorDecoder,
+    handle: Option<crate::handles::SelectedFileDescriptor>,
     byte_collector: Option<ByteCollector>,
     scalar_bytes: Option<Vec<u8>>,
     pread_pairs: Vec<(SelectedPosition, SelectedPosition)>,
@@ -1980,35 +1869,145 @@ fn position(
     Ok(value)
 }
 
-fn descriptor(
-    context: &mut YieldingResumeContext<'_>,
+// The original FD and retained Data seats stay
+// in the existing slab until decoding or exception publication commits.
+struct DescriptorDecoder {
     root: YieldingRootId,
-    owner: Option<&Pid>,
-) -> Result<
-    Result<std::sync::Arc<crate::handles::PrimFileHandle>, SelectedHandleFailure>,
-    YieldingResumeFailure,
-> {
-    if context.tuple_arity(root)? != Some(3) {
-        context.release_root(root)?;
-        return Ok(Err(SelectedHandleFailure::FunctionClause));
+    data: Option<YieldingRootId>,
+    valid_tag: Option<bool>,
+    read_number: bool,
+    released: bool,
+}
+
+enum DescriptorDecoded {
+    Handle(crate::handles::SelectedFileDescriptor),
+    Terminal(YieldingBifStep),
+}
+
+impl DescriptorDecoder {
+    fn new(root: YieldingRootId, read_number: bool) -> Self {
+        Self {
+            root,
+            data: None,
+            valid_tag: None,
+            read_number,
+            released: false,
+        }
     }
-    let tag = context.retain_tuple_element(root, 0)?;
-    let data = context.retain_tuple_element(root, 2)?;
-    let valid = context
-        .atom_identity(tag)?
-        .is_some_and(|atom| atom.as_str() == "file_descriptor");
-    let reference = if valid {
-        context.resource_ref(data)?
-    } else {
-        None
-    };
-    context.release_root(tag)?;
-    context.release_root(data)?;
-    context.release_root(root)?;
-    let Some(reference) = reference else {
-        return Ok(Err(SelectedHandleFailure::FunctionClause));
-    };
-    Ok(selected_handle_from_resource(&reference, owner))
+
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        owner: &Pid,
+    ) -> Result<DescriptorDecoded, YieldingResumeFailure> {
+        if self.valid_tag.is_none() {
+            if context.tuple_arity(self.root)? != Some(3) {
+                return finish_function_clause(context).map(DescriptorDecoded::Terminal);
+            }
+            let tag = context.retain_tuple_element(self.root, 0)?;
+            let valid = context
+                .atom_identity(tag)
+                .map(|atom| atom.is_some_and(|atom| atom.as_str() == "file_descriptor"));
+            let released = context.release_root(tag);
+            self.valid_tag = Some(valid?);
+            released?;
+        }
+        if self.valid_tag != Some(true) {
+            return finish_function_clause(context).map(DescriptorDecoded::Terminal);
+        }
+        let data = match self.data {
+            Some(data) => data,
+            None => {
+                let data = context.retain_tuple_element(self.root, 2)?;
+                self.data = Some(data);
+                data
+            }
+        };
+        let fields = context.owner_resource_map_fields(data, owner, self.read_number)?;
+        let Some(fields) = fields else {
+            return self.badmatch(context, data);
+        };
+        if fields.owner_matches.is_none() {
+            return self.badmatch(context, data);
+        }
+        if fields.owner_matches != Some(true) {
+            return handle_failure(context, SelectedHandleFailure::NotController)
+                .map(DescriptorDecoded::Terminal);
+        }
+        if self.read_number && !fields.buffer_present {
+            return finish_reply(context, FileReply::error_named("ebadf"))
+                .map(DescriptorDecoded::Terminal);
+        }
+        if self.read_number && fields.number.is_none() {
+            return self.badmatch(context, data);
+        }
+        if !fields.resource_present {
+            return self.badmatch(context, data);
+        }
+        let Some(reference) = fields.resource else {
+            return finish_reply(context, FileReply::error_named("badarg"))
+                .map(DescriptorDecoded::Terminal);
+        };
+        let handle = match selected_handle_from_resource(&reference, None) {
+            Ok(handle) => handle,
+            Err(_) => {
+                return finish_reply(context, FileReply::error_named("badarg"))
+                    .map(DescriptorDecoded::Terminal);
+            }
+        };
+        let buffer = fields.buffer.and_then(|reference| {
+            std::sync::Arc::downcast::<dreamvm_resources::prim_buffer::PrimBufferResource>(
+                reference.clone_any_arc(),
+            )
+            .ok()
+        });
+        Ok(DescriptorDecoded::Handle(
+            crate::handles::SelectedFileDescriptor {
+                handle,
+                read_state: crate::handles::SelectedReadState {
+                    ahead: fields.number.flatten(),
+                    buffer_present: fields.buffer_present,
+                    buffer,
+                },
+            },
+        ))
+    }
+
+    fn release(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<(), YieldingResumeFailure> {
+        if self.released {
+            return Ok(());
+        }
+        if let Some(data) = self.data {
+            context.release_root(data)?;
+            self.data = None;
+        }
+        context.release_root(self.root)?;
+        self.released = true;
+        Ok(())
+    }
+
+    fn badmatch(
+        &self,
+        context: &mut YieldingResumeContext<'_>,
+        data: YieldingRootId,
+    ) -> Result<DescriptorDecoded, YieldingResumeFailure> {
+        context.raise_error(&[data], |builder, roots| {
+            let tag = builder.atom(Atom::known("badmatch"))?;
+            let data = builder.existing(
+                roots
+                    .get(0)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let reason = builder.tuple(&[tag, data])?;
+            builder.select_result(reason)
+        })?;
+        Ok(DescriptorDecoded::Terminal(YieldingBifStep::Complete {
+            reductions: 1,
+        }))
+    }
 }
 
 fn finish_reply(
@@ -2072,10 +2071,15 @@ impl PositionedContinuation {
         if self.handle.is_some() {
             return Ok(None);
         }
-        match descriptor(context, self.roots[0], self.owner.as_ref())? {
-            Ok(handle) => self.handle = Some(handle),
-            Err(failure) => return Ok(Some(handle_failure(context, failure)?)),
+        let owner = self
+            .owner
+            .as_ref()
+            .ok_or(YieldingResumeFailure::InvalidRoot)?;
+        match self.descriptor.resume(context, owner)? {
+            DescriptorDecoded::Handle(handle) => self.handle = Some(handle),
+            DescriptorDecoded::Terminal(step) => return Ok(Some(step)),
         }
+        self.descriptor.release(context)?;
         Ok(None)
     }
 
@@ -2927,6 +2931,7 @@ impl YieldingBifSeed for OpenSeed {
             modes: *modes,
             flags: Default::default(),
             seen_mode: false,
+            pending_head: None,
         }))
     }
 }
@@ -2938,6 +2943,7 @@ struct OpenContinuation {
     modes: YieldingRootId,
     flags: crate::handles::SelectedOpenModes,
     seen_mode: bool,
+    pending_head: Option<YieldingRootId>,
 }
 
 impl YieldingBifContinuation for OpenContinuation {
@@ -2959,50 +2965,93 @@ impl YieldingBifContinuation for OpenContinuation {
         }
         let mut proper = None;
         for _ in 0..LIST_SLICE {
-            match context.pop_list_root(self.modes)? {
-                YieldingListCell::Nil => {
-                    proper = Some(true);
-                    break;
-                }
-                YieldingListCell::Improper => {
-                    if !self.seen_mode {
-                        return finish_reply(context, FileReply::error_named("badarg"));
+            if self.pending_head.is_none() {
+                match context.pop_list_root(self.modes)? {
+                    YieldingListCell::Nil => {
+                        proper = Some(true);
+                        break;
                     }
-                    proper = Some(false);
-                    break;
-                }
-                YieldingListCell::Cons { head } => {
-                    self.seen_mode = true;
-                    if let Some(atom) = context.atom_identity(head)? {
-                        match atom.as_str() {
-                            "read_ahead" => {
-                                self.flags.read_ahead = Some(RegionSetNumber::Small(64 * 1024))
-                            }
-                            "read" => self.flags.read = true,
-                            "write" => self.flags.write = true,
-                            "append" => self.flags.append = true,
-                            "exclusive" => self.flags.exclusive = true,
-                            "sync" => self.flags.sync = true,
-                            "directory" => self.flags.directory = true,
-                            "skip_type_check" => self.flags.skip_type_check = true,
-                            _ => {}
+                    YieldingListCell::Improper => {
+                        if !self.seen_mode {
+                            return finish_reply(context, FileReply::error_named("badarg"));
                         }
+                        proper = Some(false);
+                        break;
                     }
-                    if context.tuple_arity(head)? == Some(2) {
-                        let tag = context.retain_tuple_element(head, 0)?;
-                        let value = context.retain_tuple_element(head, 1)?;
-                        if context
-                            .atom_identity(tag)?
-                            .is_some_and(|atom| atom.as_str() == "read_ahead")
-                        {
-                            self.flags.read_ahead = context.number(value)?;
-                        }
-                        context.release_root(tag)?;
-                        context.release_root(value)?;
+                    YieldingListCell::Cons { head } => {
+                        self.seen_mode = true;
+                        self.pending_head = Some(head);
                     }
-                    context.release_root(head)?;
                 }
             }
+            let head = self
+                .pending_head
+                .ok_or(YieldingResumeFailure::InvalidRoot)?;
+            if let Some(atom) = context.atom_identity(head)? {
+                match atom.as_str() {
+                    "read_ahead" => {
+                        self.flags
+                            .displaced_ahead
+                            .try_reserve(1)
+                            .map_err(|_| YieldingResumeFailure::Allocation)?;
+                        self.flags.displaced_ahead.push(std::mem::replace(
+                            &mut self.flags.read_ahead_source,
+                            dreamvm_term::OwnedTerm::portable_small(64 * 1024)
+                                .expect("read ahead immediate"),
+                        ));
+                    }
+                    "read" => {
+                        self.flags.read = true;
+                        self.flags.data_readable = true;
+                        self.flags.data_read_selected = true;
+                    }
+                    "write" => {
+                        self.flags.write = true;
+                        if !self.flags.data_read_selected {
+                            self.flags.data_readable = false;
+                        }
+                    }
+                    "append" => self.flags.append = true,
+                    "exclusive" => self.flags.exclusive = true,
+                    "sync" => self.flags.sync = true,
+                    "directory" => self.flags.directory = true,
+                    "skip_type_check" => self.flags.skip_type_check = true,
+                    _ => {}
+                }
+            }
+            if context.tuple_arity(head)? == Some(2) {
+                let tag = context.retain_tuple_element(head, 0)?;
+                let is_ahead = context.atom_identity(tag);
+                let released = context.release_root(tag);
+                let is_ahead = is_ahead?.is_some_and(|atom| atom.as_str() == "read_ahead");
+                released?;
+                if is_ahead {
+                    self.flags
+                        .displaced_ahead
+                        .try_reserve(1)
+                        .map_err(|_| YieldingResumeFailure::Allocation)?;
+                    let value = context.retain_tuple_element(head, 1)?;
+                    // Keep the original mode head if detach refuses, and release
+                    // the temporary value seat after its exact source is restored.
+                    let result = (|| {
+                        let mut owned = context.take_owned_roots(&[value])?;
+                        let source = owned.pop().ok_or(YieldingResumeFailure::InvalidRoot)?;
+                        Ok::<_, YieldingResumeFailure>(source)
+                    })();
+                    let source = match result {
+                        Ok(result) => result,
+                        Err(error) => {
+                            context.release_root(value)?;
+                            return Err(error);
+                        }
+                    };
+                    self.flags
+                        .displaced_ahead
+                        .push(std::mem::replace(&mut self.flags.read_ahead_source, source));
+                }
+            }
+            context.release_root(head)?;
+            self.pending_head = None;
         }
         let Some(proper) = proper else {
             return Ok(YieldingBifStep::Yielded { reductions: 1 });
@@ -3127,7 +3176,18 @@ impl YieldingBifSeed for HandleSeed {
         Ok(Box::new(HandleContinuation {
             operation: self.operation,
             owner: self.owner,
-            descriptor: Some(roots[0]),
+            prepared_bytes: None,
+            prepared_seek: None,
+            prepared_size: None,
+            prepared_range: None,
+            prepared_advice: None,
+            descriptor: DescriptorDecoder::new(
+                roots[0],
+                matches!(
+                    self.operation,
+                    HandleOperation::Read | HandleOperation::ReadLine
+                ),
+            ),
             handle: None,
             bytes: matches!(self.operation, HandleOperation::Write)
                 .then(|| ByteCollector::new(roots[1])),
@@ -3160,13 +3220,18 @@ impl YieldingBifSeed for HandleSeed {
 struct HandleContinuation {
     operation: HandleOperation,
     owner: Pid,
-    descriptor: Option<YieldingRootId>,
-    handle: Option<std::sync::Arc<crate::handles::PrimFileHandle>>,
+    descriptor: DescriptorDecoder,
+    handle: Option<crate::handles::SelectedFileDescriptor>,
     bytes: Option<ByteCollector>,
     size: Option<YieldingRootId>,
     metadata: Option<MetadataOptions>,
     range: Option<(YieldingRootId, YieldingRootId)>,
     advice: Option<YieldingRootId>,
+    prepared_bytes: Option<Option<Vec<u8>>>,
+    prepared_seek: Option<(crate::handles::SelectedSeekMark, Option<RegionSetNumber>)>,
+    prepared_size: Option<Option<RegionSetNumber>>,
+    prepared_range: Option<(Option<RegionSetNumber>, Option<RegionSetNumber>)>,
+    prepared_advice: Option<Option<Atom>>,
 }
 
 impl YieldingBifContinuation for HandleContinuation {
@@ -3180,34 +3245,33 @@ impl YieldingBifContinuation for HandleContinuation {
         {
             return Ok(step);
         }
-        if let Some(root) = self.descriptor.take() {
-            self.handle = Some(match descriptor(context, root, Some(&self.owner))? {
-                Ok(handle) => handle,
-                Err(_) if self.metadata.is_some() => {
-                    return finish_reply(context, FileReply::error_named("badarg"));
-                }
-                Err(error) => return handle_failure(context, error),
-            });
-        }
-        let bytes = if let Some(collector) = self.bytes.as_mut() {
-            match collector.resume(context)? {
-                ByteCollection::Pending => return Ok(YieldingBifStep::Yielded { reductions: 1 }),
-                ByteCollection::Invalid => {
-                    collector.release_pending(context)?;
-                    None
-                }
-                ByteCollection::Complete(bytes) => Some(bytes),
+        if self.handle.is_none() {
+            match self.descriptor.resume(context, &self.owner)? {
+                DescriptorDecoded::Handle(handle) => self.handle = Some(handle),
+                DescriptorDecoded::Terminal(step) => return Ok(step),
             }
-        } else {
-            Some(Vec::new())
-        };
-        let handle = self
-            .handle
-            .take()
-            .ok_or(YieldingResumeFailure::InvalidRoot)?;
-        let seek = if matches!(self.operation, HandleOperation::Position) {
+        }
+        self.descriptor.release(context)?;
+        if self.prepared_bytes.is_none() {
+            let bytes = if let Some(collector) = self.bytes.as_mut() {
+                match collector.resume(context)? {
+                    ByteCollection::Pending => {
+                        return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                    }
+                    ByteCollection::Invalid => {
+                        collector.release_pending(context)?;
+                        None
+                    }
+                    ByteCollection::Complete(bytes) => Some(bytes),
+                }
+            } else {
+                Some(Vec::new())
+            };
+            self.prepared_bytes = Some(bytes);
+        }
+        if self.prepared_seek.is_none() && matches!(self.operation, HandleOperation::Position) {
             use crate::handles::SelectedSeekMark;
-            let root = self.size.take().ok_or(YieldingResumeFailure::InvalidRoot)?;
+            let root = self.size.ok_or(YieldingResumeFailure::InvalidRoot)?;
             let mark = |atom: Option<Atom>| match atom.as_ref().map(Atom::as_str) {
                 Some("bof") => SelectedSeekMark::Bof,
                 Some("cur") => SelectedSeekMark::Cur,
@@ -3216,13 +3280,24 @@ impl YieldingBifContinuation for HandleContinuation {
             };
             let result = if context.tuple_arity(root)? == Some(2) {
                 let origin = context.retain_tuple_element(root, 0)?;
-                let offset = context.retain_tuple_element(root, 1)?;
-                let result = (
-                    mark(context.atom_identity(origin)?),
-                    context.number(offset)?,
-                );
-                context.release_root(origin)?;
-                context.release_root(offset)?;
+                let offset = match context.retain_tuple_element(root, 1) {
+                    Ok(offset) => offset,
+                    Err(error) => {
+                        context.release_root(origin)?;
+                        return Err(error);
+                    }
+                };
+                let result = (|| {
+                    Ok::<_, YieldingResumeFailure>((
+                        mark(context.atom_identity(origin)?),
+                        context.number(offset)?,
+                    ))
+                })();
+                let release_origin = context.release_root(origin);
+                let release_offset = context.release_root(offset);
+                let result = result?;
+                release_origin?;
+                release_offset?;
                 result
             } else if let Some(atom) = context.atom_identity(root)? {
                 match atom.as_str() {
@@ -3232,33 +3307,51 @@ impl YieldingBifContinuation for HandleContinuation {
             } else {
                 (SelectedSeekMark::Bof, context.number(root)?)
             };
+            self.prepared_seek = Some(result);
+        }
+        if self.prepared_size.is_none()
+            && !matches!(self.operation, HandleOperation::Position)
+            && let Some(root) = self.size
+        {
+            self.prepared_size = Some(context.number(root)?);
+        }
+        if self.prepared_range.is_none()
+            && let Some((offset, length)) = self.range
+        {
+            self.prepared_range = Some((context.number(offset)?, context.number(length)?));
+        }
+        if self.prepared_advice.is_none()
+            && let Some(root) = self.advice
+        {
+            self.prepared_advice = Some(context.atom_identity(root)?);
+        }
+        // All decoded facts are now retained. Root withdrawal cannot make a
+        // later allocation retry reconstruct an already consumed argument.
+        if let Some(root) = self.size {
             context.release_root(root)?;
-            Some(result)
-        } else {
-            None
-        };
-        let size = if let Some(root) = self.size.take() {
-            let size = context.number(root)?;
-            context.release_root(root)?;
-            size
-        } else {
-            None
-        };
-        let range = if let Some((offset, length)) = self.range.take() {
-            let range = (context.number(offset)?, context.number(length)?);
+            self.size = None;
+        }
+        if let Some((offset, length)) = self.range {
             context.release_root(offset)?;
             context.release_root(length)?;
-            Some(range)
-        } else {
-            None
-        };
-        let advice = if let Some(root) = self.advice.take() {
-            let advice = context.atom_identity(root)?;
+            self.range = None;
+        }
+        if let Some(root) = self.advice {
             context.release_root(root)?;
-            advice
-        } else {
-            None
-        };
+            self.advice = None;
+        }
+        let bytes = self
+            .prepared_bytes
+            .take()
+            .ok_or(YieldingResumeFailure::InvalidRoot)?;
+        let seek = self.prepared_seek.take();
+        let size = self.prepared_size.take().flatten();
+        let range = self.prepared_range.take();
+        let advice = self.prepared_advice.take().flatten();
+        let handle = self
+            .handle
+            .take()
+            .ok_or(YieldingResumeFailure::InvalidRoot)?;
         let request = match self.operation {
             HandleOperation::Allocate => {
                 let (offset, length) = range.ok_or(YieldingResumeFailure::InvalidRoot)?;

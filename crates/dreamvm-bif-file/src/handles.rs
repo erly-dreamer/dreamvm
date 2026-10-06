@@ -2,25 +2,12 @@
 //!
 //! ## Design
 //!
-//! OTP's `prim_file:open/2` returns `#file_descriptor{module=prim_file,
-//! data=#{handle=>NifRef, owner=>Pid}}`. The `data` field is a NIF resource
-//! (an Erlang reference pointing at a C `efile_data_t`). DREAM has no NIF
-//! boundary for file ops; instead, `prim_file:open/2` is a BIF that opens a
-//! real `std::fs::File` and wraps it in a `PrimFileHandle` resource.
-//!
-//! The returned term shape is:
-//! ```text
-//! {ok, {file_descriptor, prim_file, <Resource>}}
-//! ```
-//! where `<Resource>` is the canonical resource handle. The 3-element
-//! `{file_descriptor, prim_file, Data}` tuple is what OTP's `is_record(X,
-//! file_descriptor)` guard checks (tuple of size 3, element 1 =
-//! `file_descriptor`).
-//!
-//! `prim_file:write/2` and `prim_file:close/1` extract the resource from
-//! position 3 of the tuple. The internal layout is DREAM-private; the
-//! interpreted `file` module only observes `element(2, Fd) =:= prim_file` and
-//! element(3) opaquely.
+//! Raw descriptors use OTP's `{file_descriptor, prim_file, Data}` record.
+//! `Data` is a map containing the exact host-file resource and controlling
+//! PID. Readable descriptors also contain the canonical byte-buffer resource
+//! and the original read-ahead term. Each call inspects its current Data map;
+//! copying or replacing these fields does not consult hidden handle policy.
+//! The host-file resource keeps the opening process's owner-death hook.
 //!
 //! ## Modes
 //!
@@ -69,36 +56,18 @@ use dreamvm_term::{ErasedResource, Pid, RegionSetNumber, ResourceRef};
 
 /// A DREAM-native file handle wrapping a `std::fs::File`.
 ///
-/// Stored as a resident resource inside the `data` field of a DREAM
+/// Stored in the `handle` entry of the descriptor Data map of a DREAM
 /// `#file_descriptor{module=prim_file}` tuple.
 pub(crate) struct PrimFileHandle {
     state: Arc<PrimFileState>,
-    /// Whether OTP's `build_fd_data/5` installs the sequential-read buffer.
-    ///
-    /// `prim_file:read/2` and `read_line/1` reject a descriptor without that
-    /// buffer before inspecting any later argument or entering the NIF.
-    /// Positioned reads deliberately do not consult this capability because
-    /// OTP sends them directly through `get_fd_data/1` and lets the syscall
-    /// report an incompatible host access mode.
-    sequential_readable: bool,
-    read_state: Mutex<SelectedReadState>,
-    /// VM-provenance-bearing pid of the process which opened the descriptor.
-    /// `None` exists only for detached native tests without a BEAM slot.
-    controller: Option<Pid>,
     /// Keeps the weak owner-down registration live as long as the descriptor.
     _owner_hook: Option<Resource<PrimFileOwnerHook>>,
 }
 
 impl PrimFileHandle {
     /// Create a handle and bind it to the opening BEAM process, when present.
-    fn new(
-        file: File,
-        sequential_readable: bool,
-        read_ahead: Option<RegionSetNumber>,
-        owner: Option<ResourceOwner>,
-    ) -> Option<Arc<Self>> {
+    fn new(file: File, owner: Option<ResourceOwner>) -> Option<Arc<Self>> {
         let state = Arc::new(PrimFileState::new(file));
-        let controller = owner.as_ref().map(ResourceOwner::pid);
         let owner_hook = if let Some(owner) = owner {
             let hook = Resource::new_unregistered(PrimFileOwnerHook {
                 state: Arc::clone(&state),
@@ -110,12 +79,6 @@ impl PrimFileHandle {
         };
         Some(Arc::new(Self {
             state,
-            sequential_readable,
-            read_state: Mutex::new(SelectedReadState {
-                ahead: read_ahead,
-                buffer: dreamvm_resources::prim_buffer::PrimBufferResource::new(),
-            }),
-            controller,
             _owner_hook: owner_hook,
         }))
     }
@@ -132,37 +95,6 @@ impl PrimFileHandle {
     /// sendfile task without duplicating the extraction/downcast logic.
     pub(crate) fn file_ref(&self) -> &PendingCloseMutex {
         &self.state.file
-    }
-
-    /// OTP positioned writes wipe cached reads without rewinding the file.
-    /// Call only while holding the descriptor lock, preserving lock order.
-    pub(crate) fn wipe_positioned_read_buffer(&self) -> Result<(), PosixError> {
-        self.read_state
-            .lock()
-            .expect("PrimFileHandle read buffer mutex poisoned")
-            .buffer
-            .clear()
-            .map_err(|_| PosixError::Enomem)
-    }
-
-    pub(crate) fn read_buffer_resource(&self) -> ResourceRef {
-        Arc::clone(
-            &self
-                .read_state
-                .lock()
-                .expect("file read state lock poisoned")
-                .buffer,
-        )
-        .into_resource_ref()
-    }
-
-    /// Report whether sequential reads are admitted by OTP's descriptor map.
-    pub(crate) fn sequential_readable(&self) -> bool {
-        self.sequential_readable
-    }
-
-    fn force_close(&self) -> bool {
-        self.state.force_close()
     }
 }
 
@@ -309,8 +241,6 @@ pub(crate) enum SelectedHandleFailure {
 pub enum SelectedSendfileSourceFailure {
     /// The resource is not a raw file owned by this provider.
     InvalidResource,
-    /// The caller differs from the file's controlling process.
-    NotController,
     /// The descriptor is closed or the host refuses duplication.
     Host(std::io::Error),
 }
@@ -324,7 +254,7 @@ pub enum SelectedSendfileSourceFailure {
 ///
 /// # Errors
 ///
-/// Returns a typed resource/controller refusal, or the host duplication error.
+/// Returns a typed resource refusal, or the host duplication error.
 /// A closed source returns `EINVAL`, matching OTP's `prim_file` dyncall.
 ///
 /// # Panics
@@ -332,19 +262,9 @@ pub enum SelectedSendfileSourceFailure {
 /// Panics if the retained source file mutex is poisoned.
 pub fn duplicate_selected_sendfile_resource(
     reference: &ResourceRef,
-    caller: &Pid,
 ) -> Result<std::os::fd::OwnedFd, SelectedSendfileSourceFailure> {
-    let handle =
-        selected_handle_from_resource(reference, Some(caller)).map_err(
-            |failure| match failure {
-                SelectedHandleFailure::FunctionClause => {
-                    SelectedSendfileSourceFailure::InvalidResource
-                }
-                SelectedHandleFailure::NotController => {
-                    SelectedSendfileSourceFailure::NotController
-                }
-            },
-        )?;
+    let handle = selected_handle_from_resource(reference, None)
+        .map_err(|_| SelectedSendfileSourceFailure::InvalidResource)?;
     let file = handle
         .file_ref()
         .lock()
@@ -367,27 +287,22 @@ pub fn duplicate_selected_sendfile_resource(
 /// state after a later resume.
 pub(crate) fn selected_handle_from_resource(
     reference: &ResourceRef,
-    owner: Option<&Pid>,
+    _owner: Option<&Pid>,
 ) -> Result<Arc<PrimFileHandle>, SelectedHandleFailure> {
     if reference.type_name() != std::any::type_name::<PrimFileHandle>() {
         return Err(SelectedHandleFailure::FunctionClause);
     }
     let handle = Arc::downcast::<PrimFileHandle>(reference.clone_any_arc())
         .map_err(|_| SelectedHandleFailure::FunctionClause)?;
-    match (handle.controller.as_ref(), owner) {
-        (None, _) => Ok(handle),
-        (Some(expected), Some(actual))
-            if expected.exact_local_identity_key() == actual.exact_local_identity_key() =>
-        {
-            Ok(handle)
-        }
-        (Some(_), _) => Err(SelectedHandleFailure::NotController),
-    }
+    Ok(handle)
 }
 
 /// Flags translated from the rooted open-mode list.
 pub(crate) struct SelectedOpenModes {
-    pub(crate) read_ahead: Option<RegionSetNumber>,
+    pub(crate) read_ahead_source: dreamvm_term::OwnedTerm,
+    pub(crate) displaced_ahead: Vec<dreamvm_term::OwnedTerm>,
+    pub(crate) data_readable: bool,
+    pub(crate) data_read_selected: bool,
     pub(crate) read: bool,
     pub(crate) write: bool,
     pub(crate) append: bool,
@@ -400,7 +315,10 @@ pub(crate) struct SelectedOpenModes {
 impl Default for SelectedOpenModes {
     fn default() -> Self {
         Self {
-            read_ahead: Some(RegionSetNumber::Small(0)),
+            read_ahead_source: dreamvm_term::OwnedTerm::portable_small(0).expect("zero immediate"),
+            displaced_ahead: Vec::new(),
+            data_readable: true,
+            data_read_selected: false,
             read: false,
             write: false,
             append: false,
@@ -412,9 +330,87 @@ impl Default for SelectedOpenModes {
     }
 }
 
-struct SelectedReadState {
-    ahead: Option<RegionSetNumber>,
-    buffer: Arc<dreamvm_resources::prim_buffer::PrimBufferResource>,
+/// Source-free facts decoded from this operation's current descriptor Data.
+#[derive(Clone)]
+pub(crate) struct SelectedFileDescriptor {
+    pub(crate) handle: Arc<PrimFileHandle>,
+    pub(crate) read_state: SelectedReadState,
+}
+
+#[derive(Clone)]
+pub(crate) struct SelectedReadState {
+    pub(crate) ahead: Option<RegionSetNumber>,
+    pub(crate) buffer_present: bool,
+    pub(crate) buffer: Option<Arc<dreamvm_resources::prim_buffer::PrimBufferResource>>,
+}
+
+pub(crate) enum SelectedCacheFailure {
+    Badarg,
+    Posix(PosixError),
+}
+
+impl SelectedCacheFailure {
+    pub(crate) fn reply(self) -> crate::trap::FileReply {
+        match self {
+            Self::Badarg => crate::trap::FileReply::error_named("badarg"),
+            Self::Posix(error) => crate::reply::selected_error_posix(error),
+        }
+    }
+}
+
+enum DescriptorBufferGuard<'a> {
+    Absent(Vec<u8>),
+    Present(dreamvm_resources::prim_buffer::PrimBufferContiguous<'a>),
+}
+
+impl std::ops::Deref for DescriptorBufferGuard<'_> {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Absent(bytes) => bytes,
+            Self::Present(bytes) => bytes,
+        }
+    }
+}
+impl std::ops::DerefMut for DescriptorBufferGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Absent(bytes) => bytes,
+            Self::Present(bytes) => bytes,
+        }
+    }
+}
+impl SelectedReadState {
+    fn buffer_guard(&self) -> Result<DescriptorBufferGuard<'_>, SelectedCacheFailure> {
+        match (&self.buffer, self.buffer_present) {
+            (Some(buffer), _) => buffer
+                .contiguous()
+                .map(DescriptorBufferGuard::Present)
+                .map_err(|_| SelectedCacheFailure::Posix(PosixError::Enomem)),
+            (None, true) => Err(SelectedCacheFailure::Badarg),
+            (None, false) => Ok(DescriptorBufferGuard::Absent(Vec::new())),
+        }
+    }
+}
+impl std::ops::Deref for SelectedFileDescriptor {
+    type Target = PrimFileHandle;
+    fn deref(&self) -> &Self::Target {
+        &self.handle
+    }
+}
+impl SelectedFileDescriptor {
+    fn sequential_readable(&self) -> bool {
+        self.read_state.buffer_present
+    }
+    pub(crate) fn wipe_positioned_read_buffer(&self) -> Result<(), SelectedCacheFailure> {
+        match (&self.read_state.buffer, self.read_state.buffer_present) {
+            (Some(buffer), _) => buffer
+                .clear()
+                .map_err(|_| SelectedCacheFailure::Posix(PosixError::Enomem)),
+            (None, true) => Err(SelectedCacheFailure::Badarg),
+            (None, false) => Ok(()),
+        }
+    }
 }
 
 /// Open on the dirty worker with the exact captured controlling process.
@@ -426,7 +422,8 @@ pub(crate) fn selected_open(
     cancel: &dreamvm_resources::CancelToken,
 ) -> crate::trap::FileTrapTerminal {
     use crate::trap::{FileReply, FileTrapTerminal};
-    let sequential_readable = modes.read || !modes.write;
+    let caller = owner.pid();
+    let data_readable = modes.data_readable;
     let write = modes.write || modes.append || modes.exclusive;
     let read = modes.read || !write;
     let mut options = OpenOptions::new();
@@ -480,19 +477,24 @@ pub(crate) fn selected_open(
     if !proper_modes {
         return FileTrapTerminal::RaiseBuildFdDataFunctionClause;
     }
-    let Some(handle) =
-        PrimFileHandle::new(file, sequential_readable, modes.read_ahead, Some(owner))
-    else {
+    let Some(handle) = PrimFileHandle::new(file, Some(owner)) else {
         return FileTrapTerminal::Return(crate::reply::selected_error_posix(PosixError::Einval));
     };
     if cancel.is_cancelled() {
         return closed();
     }
-    FileTrapTerminal::Return(FileReply::ok_value(FileReply::tuple([
-        FileReply::atom("file_descriptor"),
-        FileReply::atom("prim_file"),
-        FileReply::resource(handle.into_resource_ref()),
-    ])))
+    FileTrapTerminal::OpenDescriptor {
+        handle: handle.into_resource_ref(),
+        owner: caller,
+        buffer: data_readable
+            .then(|| dreamvm_resources::prim_buffer::PrimBufferResource::new().into_resource_ref()),
+        read_ahead: if data_readable {
+            modes.read_ahead_source
+        } else {
+            drop(modes.read_ahead_source);
+            dreamvm_term::OwnedTerm::portable_small(0).expect("zero immediate")
+        },
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -505,29 +507,29 @@ pub(crate) enum SelectedSeekMark {
 
 pub(crate) enum SelectedHandleRequest {
     Position(
-        Arc<PrimFileHandle>,
+        SelectedFileDescriptor,
         SelectedSeekMark,
         Option<RegionSetNumber>,
     ),
-    Truncate(Arc<PrimFileHandle>),
-    Sync(Arc<PrimFileHandle>, bool),
+    Truncate(SelectedFileDescriptor),
+    Sync(SelectedFileDescriptor, bool),
     Allocate(
-        Arc<PrimFileHandle>,
+        SelectedFileDescriptor,
         Option<RegionSetNumber>,
         Option<RegionSetNumber>,
     ),
     Advise(
-        Arc<PrimFileHandle>,
+        SelectedFileDescriptor,
         Option<RegionSetNumber>,
         Option<RegionSetNumber>,
         Option<erly_symbols::Atom>,
     ),
-    Close(Arc<PrimFileHandle>),
-    Write(Arc<PrimFileHandle>, Option<Vec<u8>>),
-    Read(Arc<PrimFileHandle>, Option<RegionSetNumber>),
-    ReadLine(Arc<PrimFileHandle>),
-    ReadHandleInfo(Arc<PrimFileHandle>, erly_file::FileTimeFormat, bool),
-    GetHandle(Arc<PrimFileHandle>),
+    Close(SelectedFileDescriptor),
+    Write(SelectedFileDescriptor, Option<Vec<u8>>),
+    Read(SelectedFileDescriptor, Option<RegionSetNumber>),
+    ReadLine(SelectedFileDescriptor),
+    ReadHandleInfo(SelectedFileDescriptor, erly_file::FileTimeFormat, bool),
+    GetHandle(SelectedFileDescriptor),
 }
 
 /// Serialize native descriptor effects with close and the owner-down hook.
@@ -597,16 +599,13 @@ pub(crate) fn selected_handle_io(
             let Some(file) = guard.as_mut() else {
                 return FileTrapTerminal::Return(FileReply::error_named("einval"));
             };
-            let state = handle
-                .read_state
-                .lock()
-                .expect("file read state lock poisoned");
+            let state = &handle.read_state;
             if token.is_cancelled() {
                 return FileTrapTerminal::Return(FileReply::error_named("closed"));
             }
-            let mut buffer = match state.buffer.contiguous() {
+            let mut buffer = match state.buffer_guard() {
                 Ok(buffer) => buffer,
-                Err(_) => return FileTrapTerminal::Return(FileReply::error_named("enomem")),
+                Err(error) => return FileTrapTerminal::Return(error.reply()),
             };
             if !buffer.is_empty() {
                 let offset = buffer.len() as i64;
@@ -655,7 +654,7 @@ pub(crate) fn selected_handle_io(
         SelectedHandleRequest::Close(handle) => {
             if token.is_cancelled() {
                 FileReply::error_named("closed")
-            } else if handle.force_close() {
+            } else if handle.state.force_close() {
                 FileReply::ok()
             } else {
                 crate::reply::selected_error_posix(PosixError::Einval)
@@ -663,16 +662,13 @@ pub(crate) fn selected_handle_io(
         }
         SelectedHandleRequest::Write(handle, bytes) => {
             let mut guard = handle.file_ref().lock().expect("file write lock poisoned");
-            let state = handle
-                .read_state
-                .lock()
-                .expect("file read state lock poisoned");
+            let state = &handle.read_state;
             if token.is_cancelled() {
                 return FileTrapTerminal::Return(FileReply::error_named("closed"));
             }
-            let mut buffer = match state.buffer.contiguous() {
+            let mut buffer = match state.buffer_guard() {
                 Ok(buffer) => buffer,
-                Err(_) => return FileTrapTerminal::Return(FileReply::error_named("enomem")),
+                Err(error) => return FileTrapTerminal::Return(error.reply()),
             };
             if !buffer.is_empty() {
                 use std::io::{Seek, SeekFrom};
@@ -716,7 +712,7 @@ pub(crate) fn selected_handle_io(
 }
 
 fn selected_read(
-    handle: &PrimFileHandle,
+    handle: &SelectedFileDescriptor,
     request: Option<Option<RegionSetNumber>>,
     cancel: &dreamvm_resources::CancelToken,
 ) -> crate::trap::FileTrapTerminal {
@@ -724,19 +720,16 @@ fn selected_read(
     use num_traits::ToPrimitive;
     let reply = |value| FileTrapTerminal::Return(value);
     let mut guard = handle.file_ref().lock().expect("file read lock poisoned");
-    let state = handle
-        .read_state
-        .lock()
-        .expect("file read state lock poisoned");
+    let state = &handle.read_state;
     if cancel.is_cancelled() {
         return reply(FileReply::error_named("closed"));
     }
     if !handle.sequential_readable() {
         return reply(FileReply::error_named("ebadf"));
     }
-    let mut buffer = match state.buffer.contiguous() {
+    let mut buffer = match state.buffer_guard() {
         Ok(buffer) => buffer,
-        Err(_) => return FileTrapTerminal::Return(FileReply::error_named("enomem")),
+        Err(error) => return FileTrapTerminal::Return(error.reply()),
     };
     let take = |buffer: &mut Vec<u8>, count: usize| -> Result<Vec<u8>, ()> {
         let mut bytes = Vec::new();
@@ -875,7 +868,7 @@ fn selected_read(
 }
 
 fn selected_seek(
-    handle: &PrimFileHandle,
+    handle: &SelectedFileDescriptor,
     mark: SelectedSeekMark,
     offset: Option<RegionSetNumber>,
     cancel: &dreamvm_resources::CancelToken,
@@ -885,16 +878,13 @@ fn selected_seek(
     use std::io::{Seek, SeekFrom};
     let reply = |value| FileTrapTerminal::Return(value);
     let mut guard = handle.file_ref().lock().expect("file seek lock poisoned");
-    let state = handle
-        .read_state
-        .lock()
-        .expect("file read state lock poisoned");
+    let state = &handle.read_state;
     if cancel.is_cancelled() {
         return reply(FileReply::error_named("closed"));
     }
-    let mut buffer = match state.buffer.contiguous() {
+    let mut buffer = match state.buffer_guard() {
         Ok(buffer) => buffer,
-        Err(_) => return FileTrapTerminal::Return(FileReply::error_named("enomem")),
+        Err(error) => return FileTrapTerminal::Return(error.reply()),
     };
     let offset = match offset {
         Some(RegionSetNumber::Small(value)) => Some(num_bigint::BigInt::from(value)),
@@ -1179,20 +1169,26 @@ mod selected_worker_tests {
         let mut file = tempfile::tempfile().expect("scratch descriptor");
         file.write_all(b"abcdef").expect("seed file");
         file.seek(SeekFrom::Start(4)).expect("seed position");
-        let handle = PrimFileHandle::new(file, true, Some(RegionSetNumber::Small(2)), None)
-            .expect("detached test handle");
+        let handle = SelectedFileDescriptor {
+            handle: PrimFileHandle::new(file, None).expect("detached test handle"),
+            read_state: SelectedReadState {
+                ahead: Some(RegionSetNumber::Small(2)),
+                buffer_present: true,
+                buffer: Some(dreamvm_resources::prim_buffer::PrimBufferResource::new()),
+            },
+        };
         handle
             .read_state
-            .lock()
-            .unwrap()
             .buffer
+            .as_ref()
+            .unwrap()
             .contiguous()
             .unwrap()
             .extend_from_slice(b"cd");
         let guard = handle.file_ref().lock().unwrap();
         let token = dreamvm_resources::CancelToken::new();
         let cancellation = dreamvm_resources::CancelOnDrop::new(token.clone());
-        let worker_handle = Arc::clone(&handle);
+        let worker_handle = handle.clone();
         let (ready, waiting) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             ready.send(()).unwrap();
@@ -1217,9 +1213,9 @@ mod selected_worker_tests {
         assert_eq!(
             handle
                 .read_state
-                .lock()
-                .unwrap()
                 .buffer
+                .as_ref()
+                .unwrap()
                 .contiguous()
                 .unwrap()
                 .as_slice(),

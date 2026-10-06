@@ -28,6 +28,7 @@ pub use persistent_map_store::{
     LexicalSocketScalar, OwnedTermContainerShape, OwnedTermContainerShapeProgress,
     OwnedTermExactCompareFailure, OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace,
     OwnedTermMapLookupFinishFailure, OwnedTermValueProjectionProgress,
+    RegionSetOwnerResourceMapFields,
 };
 mod persistent_term_store;
 mod portable_hash_stream;

@@ -318,20 +318,17 @@ impl YieldingBifContinuation for Continuation {
         let cancel = dreamvm_resources::CancelToken::new();
         let guard = dreamvm_resources::CancelOnDrop::new(cancel.clone());
         let future = Box::pin(async move {
-            let duplicate_caller = caller.clone();
             let result = socket
                 .transfer(
                     caller,
                     (offset, count),
                     move || {
-                        crate::handles::duplicate_selected_sendfile_resource(
-                            &source,
-                            &duplicate_caller,
+                        crate::handles::duplicate_selected_sendfile_resource(&source).map_err(
+                            |failure| match failure {
+                                crate::handles::SelectedSendfileSourceFailure::Host(error) => error,
+                                _ => std::io::Error::from(rustix::io::Errno::INVAL),
+                            },
                         )
-                        .map_err(|failure| match failure {
-                            crate::handles::SelectedSendfileSourceFailure::Host(error) => error,
-                            _ => std::io::Error::from(rustix::io::Errno::INVAL),
-                        })
                     },
                     (accounting, admission),
                     bytes,

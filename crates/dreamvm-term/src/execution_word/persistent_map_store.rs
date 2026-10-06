@@ -2080,6 +2080,13 @@ pub(super) enum SemanticResourceIdentity<'source> {
 }
 
 impl SemanticResourceIdentity<'_> {
+    fn clone_resource(self) -> ResourceRef {
+        match self {
+            Self::Fragment(resource) => resource.clone_resource(),
+            Self::Borrowed(resource) => resource.clone(),
+        }
+    }
+
     fn ptr_eq(self, other: Self) -> bool {
         match (self, other) {
             (Self::Fragment(left), Self::Fragment(right)) => left.ptr_eq(right),
@@ -2624,6 +2631,164 @@ where
 }
 
 type LexicalAtomMapScalar = (Option<Atom>, Option<i64>);
+
+/// Source-free native-resource descriptor fields read from one canonical map.
+#[doc(hidden)]
+pub struct RegionSetOwnerResourceMapFields {
+    /// Missing owner differs from an existing nonmatching or non-PID owner.
+    pub owner_matches: Option<bool>,
+    /// Whether the named resource field exists.
+    pub resource_present: bool,
+    /// Exact existing opaque resource identity, when the field is a resource.
+    pub resource: Option<ResourceRef>,
+    /// Whether the named optional buffer field exists.
+    pub buffer_present: bool,
+    /// Exact existing optional buffer resource identity.
+    pub buffer: Option<ResourceRef>,
+    /// Missing numeric field differs from an existing nonnumeric field.
+    pub number: Option<Option<super::region_set::RegionSetNumber>>,
+}
+
+pub(super) fn lexical_owner_resource_map_fields<Source>(
+    source: &Source,
+    expected: &crate::Pid,
+    keys: [&Atom; 4],
+    read_number: bool,
+    charge: &mut impl FnMut(usize),
+) -> Result<Option<RegionSetOwnerResourceMapFields>, PersistentMapRejection>
+where
+    Source: ExactMapKeySemanticSource,
+{
+    charge(8);
+    let SemanticValue::Object(map) = source.root_value()? else {
+        return Ok(None);
+    };
+    let SemanticObjectHeader::Map { pair_count, .. } = source.object_header(map)? else {
+        return Ok(None);
+    };
+    charge(
+        pair_count
+            .checked_mul(9)
+            .ok_or(PersistentMapRejection::CounterOverflow)?,
+    );
+    // All source-free output slots exist before an immutable owner is cloned.
+    let mut result = RegionSetOwnerResourceMapFields {
+        owner_matches: None,
+        resource_present: false,
+        resource: None,
+        buffer_present: false,
+        buffer: None,
+        number: None,
+    };
+    let mut resource_identity = None;
+    let mut buffer_identity = None;
+    let expected =
+        SemanticCanonicalIdentity::pid(expected, expected.node_atom(), expected.creation());
+    for pass in 0..3 {
+        if pass > 0 && result.owner_matches != Some(true) {
+            break;
+        }
+        if pass == 2 && (!read_number || !result.buffer_present) {
+            break;
+        }
+        for index in 0..pair_count {
+            let SemanticValue::Scalar(SemanticScalar::Atom(key)) =
+                source.object_field_value(map, index)?
+            else {
+                continue;
+            };
+            let Some(role) = keys.iter().position(|candidate| candidate.as_str() == key) else {
+                continue;
+            };
+            if match pass {
+                0 => role != 0,
+                1 => role == 0 || role == 3,
+                _ => role != 3,
+            } {
+                continue;
+            }
+            let value = source.object_field_value(
+                map,
+                pair_count
+                    .checked_add(index)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?,
+            )?;
+            match (role, value) {
+                (0, SemanticValue::Scalar(SemanticScalar::CanonicalIdentity(identity))) => {
+                    result.owner_matches =
+                        Some(identity.compare_same_family(&expected) == Ordering::Equal);
+                }
+                (0, SemanticValue::Scalar(SemanticScalar::LocalIdentity(identity))) => {
+                    result.owner_matches =
+                        Some(expected.compare_local(&identity) == Ordering::Equal);
+                }
+                (0, SemanticValue::Scalar(SemanticScalar::ExternalIdentity(identity))) => {
+                    result.owner_matches = Some(
+                        compare_external_to_canonical(&identity, &expected) == Ordering::Equal,
+                    );
+                }
+                (0, _) => result.owner_matches = Some(false),
+                (1, value) => {
+                    result.resource_present = true;
+                    if let SemanticValue::Scalar(SemanticScalar::Resource(resource)) = value {
+                        resource_identity = Some(resource);
+                    }
+                }
+                (2, value) => {
+                    result.buffer_present = true;
+                    if let SemanticValue::Scalar(SemanticScalar::Resource(resource)) = value {
+                        buffer_identity = Some(resource);
+                    }
+                }
+                (3, value) => {
+                    use super::region_set::RegionSetNumber;
+                    result.number = Some(match value {
+                        SemanticValue::Scalar(SemanticScalar::Small(value)) => {
+                            Some(RegionSetNumber::Small(value.value()))
+                        }
+                        SemanticValue::Scalar(SemanticScalar::Float(value)) => {
+                            Some(RegionSetNumber::Float(f64::from_bits(value.0)))
+                        }
+                        SemanticValue::Scalar(SemanticScalar::BigInt(value)) => {
+                            let digits_len = value
+                                .limb_count()
+                                .checked_mul(2)
+                                .ok_or(PersistentMapRejection::CounterOverflow)?;
+                            charge(digits_len);
+                            let mut digits = Vec::new();
+                            digits.try_reserve_exact(digits_len).map_err(|_| {
+                                PersistentMapRejection::Storage {
+                                    stage: "native-resource map numeric projection",
+                                }
+                            })?;
+                            for limb in 0..value.limb_count() {
+                                let limb = value
+                                    .limb(limb)
+                                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                                digits.push(limb as u32);
+                                digits.push((limb >> 32) as u32);
+                            }
+                            let sign = if value.negative() {
+                                NumBigIntSign::Minus
+                            } else {
+                                NumBigIntSign::Plus
+                            };
+                            Some(RegionSetNumber::BigInt(NumBigInt::from_slice(
+                                sign, &digits,
+                            )))
+                        }
+                        _ => None,
+                    });
+                }
+                _ => unreachable!("the requested map field role is in the fixed cohort"),
+            }
+        }
+    }
+    // All validation and fallible numeric storage precede either resource clone.
+    result.resource = resource_identity.map(SemanticResourceIdentity::clone_resource);
+    result.buffer = buffer_identity.map(SemanticResourceIdentity::clone_resource);
+    Ok(Some(result))
+}
 
 /// Project one atom-keyed map value into the scalar families needed by a
 /// bounded lexical admission parser.

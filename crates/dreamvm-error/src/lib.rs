@@ -3349,6 +3349,17 @@ pub trait YieldingResumeDestination {
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
+    /// Inspect the current owner/resource/buffer/read-ahead map roles.
+    fn owner_resource_map_fields(
+        &mut self,
+        root: YieldingRootId,
+        caller: &dreamvm_term::Pid,
+        read_number: bool,
+    ) -> Result<Option<dreamvm_term::RegionSetOwnerResourceMapFields>, YieldingResumeFailure> {
+        let _ = (root, caller, read_number);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Project one retained opaque resource handle into host-owned identity.
     fn resource_ref(
         &mut self,
@@ -4305,6 +4316,21 @@ impl<'resume> YieldingResumeContext<'resume> {
     ) -> Result<Option<erly_symbols::Atom>, YieldingResumeFailure> {
         self.require_active()?;
         self.destination.atom_identity(root)
+    }
+
+    /// Inspect native descriptor Data through its current retained map root.
+    ///
+    /// # Errors
+    /// Returns a destination refusal without withdrawing the original root.
+    pub fn owner_resource_map_fields(
+        &mut self,
+        root: YieldingRootId,
+        caller: &dreamvm_term::Pid,
+        read_number: bool,
+    ) -> Result<Option<dreamvm_term::RegionSetOwnerResourceMapFields>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .owner_resource_map_fields(root, caller, read_number)
     }
 
     /// Project one retained opaque resource handle.

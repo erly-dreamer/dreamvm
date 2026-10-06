@@ -11984,6 +11984,39 @@ impl RegionSetTermRef<'_> {
         lexical_otp_utf_sizing_role(&source).map_err(map_live_semantic_rejection)
     }
 
+    /// Read native-resource map fields under this exact lexical owner.
+    ///
+    /// Keys name owner, resource, optional buffer and numeric fields in that
+    /// order. The callback debits observed map and numeric work before source
+    /// traversal or fallible output storage. The source remains rooted while
+    /// each exact existing resource identity is cloned.
+    ///
+    /// # Errors
+    /// Returns a projection refusal for malformed storage or numeric capacity.
+    #[doc(hidden)]
+    pub fn owner_resource_map_fields(
+        &self,
+        expected: &crate::Pid,
+        keys: [&Atom; 4],
+        read_number: bool,
+        mut charge: impl FnMut(usize),
+    ) -> Result<
+        Option<super::super::persistent_map_store::RegionSetOwnerResourceMapFields>,
+        RegionSetTermProjectionRejection,
+    > {
+        let source = self
+            .semantic_source()
+            .map_err(map_live_semantic_rejection)?;
+        super::super::persistent_map_store::lexical_owner_resource_map_fields(
+            &source,
+            expected,
+            keys,
+            read_number,
+            &mut charge,
+        )
+        .map_err(map_live_semantic_rejection)
+    }
+
     /// Project one exact atom-keyed map value as an atom, a small integer, or
     /// another scalar family without exposing resident storage.
     ///

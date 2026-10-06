@@ -1264,6 +1264,10 @@ pub(super) struct JoinedFragmentResourceIdentity<'backing> {
 }
 
 impl JoinedFragmentResourceIdentity<'_> {
+    pub(super) fn clone_resource(self) -> ResourceRef {
+        self.owner.clone()
+    }
+
     pub(super) fn ptr_eq(self, other: Self) -> bool {
         self.owner.ptr_eq(other.owner)
     }
