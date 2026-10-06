@@ -6774,9 +6774,10 @@ impl<'a> ResidentOps<'a> {
     /// Whether the exact current resident has a signal awaiting owner service.
     ///
     /// This selected scalar observation exposes neither the signal nor any of
-    /// its resident roots. Stable producer ingress is folded by the scheduler
-    /// before dispatch; an in-slot self signal uses this check to leave
-    /// bytecode at the same instruction for the ProcessKernel service.
+    /// its resident roots. Include the exact accepted arrival-owner prefix as
+    /// well as folded inbox signals: an in-slot self publication is accepted
+    /// before scheduler folding. Leave bytecode at the same instruction for
+    /// the ProcessKernel service to fold and consume that prefix.
     #[doc(hidden)]
     #[must_use]
     pub fn exact_current_has_pending_signal(&self, pid: &Pid) -> bool {
@@ -6787,7 +6788,7 @@ impl<'a> ResidentOps<'a> {
             .current
             .expect("addresses_current qualifies the current resident");
         visit_process_by_key_owned(self.backend, current.key, |process| {
-            process.is_some_and(Process::has_pending_signals)
+            process.is_some_and(|process| process.pending_signal_len() != 0)
         })
     }
 
