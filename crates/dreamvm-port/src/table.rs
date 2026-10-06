@@ -565,6 +565,40 @@ pub struct PreparedPortUnlink<'table> {
     profile_activity: Option<Arc<crate::profile_activity::PortActivityToken>>,
 }
 
+// Capacity for one original Connected obligation across its target wait.
+// This is storage credit in the existing delivery FIFO, not live membership.
+struct PendingPortDeliveryCredit {
+    reserved: Arc<AtomicUsize>,
+    armed: bool,
+}
+
+impl PendingPortDeliveryCredit {
+    fn consume(mut self, table: &PortTable) {
+        assert!(
+            Arc::ptr_eq(&self.reserved, &table.pending_port_delivery_credits),
+            "original delivery credit belongs to this exact table queue"
+        );
+        self.armed = false;
+        let previous = self.reserved.fetch_sub(1, Ordering::AcqRel);
+        assert!(
+            previous > 0,
+            "one Connected consumes one admitted queue credit"
+        );
+    }
+}
+
+impl Drop for PendingPortDeliveryCredit {
+    fn drop(&mut self) {
+        if self.armed {
+            let previous = self.reserved.fetch_sub(1, Ordering::AcqRel);
+            assert!(
+                previous > 0,
+                "one canceled Connected releases one queue credit"
+            );
+        }
+    }
+}
+
 /// Allocation-complete selected port-owner replacement.
 #[doc(hidden)]
 #[must_use = "a prepared port connect must commit or release its reservation"]
@@ -574,6 +608,7 @@ pub struct PreparedPortConnect {
     old_owner: DreamPid,
     new_owner: DreamPid,
     deliver_connected: bool,
+    delivery_credit: Option<PendingPortDeliveryCredit>,
     link: Option<crate::port_id::PreparedSelectedPortLink>,
     target_source: Option<dreamvm_bif_inet::PreparedClassicTargetConnect>,
     target_profiled: Option<bool>,
@@ -715,6 +750,10 @@ impl PreparedPortConnect {
             .target_profiled
             .expect("original target accepted before caller publication");
         if self.deliver_connected {
+            self.delivery_credit
+                .take()
+                .expect("original bang retains its queue credit")
+                .consume(table);
             debug_assert!(
                 table.pending_port_deliveries.len() < table.pending_port_deliveries.capacity()
             );
@@ -758,6 +797,7 @@ impl PreparedPortConnect {
             old_owner,
             new_owner,
             deliver_connected,
+            delivery_credit,
             link,
             target_source: _,
             target_profiled,
@@ -789,6 +829,9 @@ impl PreparedPortConnect {
             link.commit();
         }
         if deliver_connected {
+            delivery_credit
+                .expect("original bang retains its queue credit")
+                .consume(table);
             debug_assert!(
                 table.pending_port_deliveries.len() < table.pending_port_deliveries.capacity()
             );
@@ -1976,6 +2019,8 @@ pub struct PortTable {
     pending_monitor_downs: VecDeque<PortMonitorDown>,
     /// Selected host-owned deliveries staged before destination construction.
     pending_port_deliveries: VecDeque<SelectedPortDelivery>,
+    /// Outstanding original Connected capacity, never pending live membership.
+    pending_port_delivery_credits: Arc<AtomicUsize>,
     /// Selected unit-test fault at the exact reserve-before-close boundary.
     #[cfg(any(test, feature = "fault-inject"))]
     fail_next_monitor_down_reservation: bool,
@@ -2499,6 +2544,7 @@ impl PortTable {
             pending_monitor_downs: VecDeque::new(),
 
             pending_port_deliveries: VecDeque::new(),
+            pending_port_delivery_credits: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "fault-inject"))]
             fail_next_monitor_down_reservation: false,
             #[cfg(any(test, feature = "fault-inject"))]
@@ -4138,9 +4184,7 @@ impl PortTable {
         let links = self.id_gen.selected_port_links(id)?;
         let down_count = self.monitored_by.get(&id).map_or(0, Vec::len);
         self.reserve_selected_monitor_downs(down_count)?;
-        self.pending_port_deliveries
-            .try_reserve(1)
-            .map_err(|_| PortIdentityError::Storage)?;
+        self.reserve_pending_port_delivery_capacity(1)?;
         let profile_activity = self
             .profile_activity
             .reserve(port.clone(), self.selected_profile_workers_for_port(id))
@@ -5450,11 +5494,28 @@ impl PortTable {
             old_owner,
             new_owner,
             deliver_connected: false,
+            delivery_credit: None,
             link: Some(link),
             target_source,
             target_profiled: None,
             profile_activity,
         }))
+    }
+
+    fn reserve_pending_port_delivery_capacity(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), PortIdentityError> {
+        // Concurrent cancellation can only reduce outstanding credits. New
+        // credit admission and every FIFO append stay on this table owner.
+        let required = self
+            .pending_port_delivery_credits
+            .load(Ordering::Acquire)
+            .checked_add(additional)
+            .ok_or(PortIdentityError::Storage)?;
+        self.pending_port_deliveries
+            .try_reserve(required)
+            .map_err(|_| PortIdentityError::Storage)
     }
 
     /// Prepare a bang-op ownership transfer and its old-owner acknowledgement.
@@ -5474,9 +5535,7 @@ impl PortTable {
         if &old_owner != connected {
             return Ok(None);
         }
-        self.pending_port_deliveries
-            .try_reserve(1)
-            .map_err(|_| PortIdentityError::Storage)?;
+        self.reserve_pending_port_delivery_capacity(1)?;
         let profile_activity = self
             .profile_activity
             .reserve(
@@ -5495,12 +5554,23 @@ impl PortTable {
         let link = self
             .id_gen
             .prepare_selected_port_link(port_id, port, &new_owner)?;
+        let reserved = self
+            .pending_port_delivery_credits
+            .fetch_add(1, Ordering::AcqRel);
+        debug_assert!(
+            self.pending_port_deliveries.len() + reserved < self.pending_port_deliveries.capacity()
+        );
+        let delivery_credit = PendingPortDeliveryCredit {
+            reserved: Arc::clone(&self.pending_port_delivery_credits),
+            armed: true,
+        };
         Ok(Some(PreparedPortConnect {
             port_id,
             port: port.clone(),
             old_owner,
             new_owner,
             deliver_connected: true,
+            delivery_credit: Some(delivery_credit),
             link: Some(link),
             target_source,
             target_profiled: None,
@@ -5542,9 +5612,7 @@ impl PortTable {
         if std::mem::take(&mut self.fail_next_port_delivery_reservation) {
             return Err(PortIdentityError::Storage);
         }
-        self.pending_port_deliveries
-            .try_reserve(additional)
-            .map_err(|_| PortIdentityError::Storage)?;
+        self.reserve_pending_port_delivery_capacity(additional)?;
 
         for (port_id, port) in &mut self.ports {
             let census = port.pending_message_count();
@@ -6659,6 +6727,72 @@ mod tests {
         };
         drop(delivery);
         assert!(!table.has_pending_messages());
+
+        let next_owner = make_pid(&table, 2);
+        let prepared = table
+            .prepare_port_bang_connect(&port, &owner, next_owner)
+            .expect("local original identities")
+            .expect("live original owner");
+        assert_eq!(
+            table.pending_port_delivery_credits.load(Ordering::Acquire),
+            1
+        );
+        let replies = table.pending_port_deliveries.capacity();
+        for _ in 0..replies {
+            table.write(&port, &[2]).expect("actual RAM callback reply");
+        }
+        {
+            let _guard = table
+                .guard_port_deliveries()
+                .expect("admit replies without spending Connected capacity");
+        }
+        assert!(table.pending_port_deliveries.capacity() > table.pending_port_deliveries.len());
+        let admitted_capacity = table.pending_port_deliveries.capacity();
+        let _ = prepared
+            .commit(&mut table)
+            .unwrap_or_else(|_| panic!("live original owner"));
+        assert_eq!(
+            table.pending_port_deliveries.capacity(),
+            admitted_capacity,
+            "accepted Connected appends without growth"
+        );
+        assert_eq!(
+            table.pending_port_delivery_credits.load(Ordering::Acquire),
+            0
+        );
+        let mut retired = Vec::new();
+        {
+            let mut guard = table
+                .guard_port_deliveries()
+                .expect("same original delivery queue");
+            for _ in 0..replies {
+                let reply = guard.commit_front().expect("actual earlier RAM reply");
+                assert!(matches!(reply.message, PortMessage::RamReply(_)));
+                retired.push(reply);
+            }
+            let connected = guard
+                .commit_front()
+                .expect("accepted Connected follows staged replies");
+            assert!(matches!(connected.message, PortMessage::Connected));
+            retired.push(connected);
+            assert!(guard.is_empty());
+        }
+        drop(retired);
+        let current_owner = table.owner_snapshot(&port).unwrap().unwrap();
+        let canceled = table
+            .prepare_port_bang_connect(&port, &current_owner, owner.clone())
+            .expect("local original identities")
+            .expect("live current owner");
+        assert_eq!(
+            table.pending_port_delivery_credits.load(Ordering::Acquire),
+            1
+        );
+        drop(canceled);
+        assert_eq!(
+            table.pending_port_delivery_credits.load(Ordering::Acquire),
+            0
+        );
+        assert!(table.pending_port_deliveries.is_empty());
 
         let closed = table
             .close_port(&port, &handle)

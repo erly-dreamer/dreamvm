@@ -684,3 +684,11 @@ owns all preparation and effect publication; transporting a typed call neither
 moves a Port nor creates another seat or membership source. Target effects must
 requalify the exact Live row, and original caller completion retains its own
 request and complete roots. The transport consumer remains unjoined.
+
+A pending bang Connected acknowledgement owns one capacity credit in the table's
+existing delivery FIFO. All delivery staging and close preparation include those
+outstanding credits before withdrawing host sources. Target completion consumes
+only the original credit immediately before allocation-free append; cancellation
+releases it without exposing a delivery. Credit admission and append remain on
+the original table owner, while guard-free cancellation may reduce the scalar
+outstanding count. This count has no Port membership or owner authority.
