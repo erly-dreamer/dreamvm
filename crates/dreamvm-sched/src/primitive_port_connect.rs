@@ -5,6 +5,10 @@ use dreamvm_resources::inet_control::{
     SelectedPrimitivePortConnectWait,
 };
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the admitted move-only source stays inline without a new fallible allocation"
+)]
 pub(crate) enum PrimitiveConnectCall {
     Bif(Option<dreamvm_interp::ResidentPortSettlementRequest>),
     Bang {

@@ -918,6 +918,10 @@ pub(crate) struct SelectedBeamBirthSource {
 
 /// The source remains available on effect-free target admission refusal.
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the admitted move-only source stays inline without a new fallible allocation"
+)]
 pub(crate) enum SelectedBeamBirthReply {
     Accepted(SelectedBeamBirthReceipt),
     Refused(SelectedBeamBirthSource),
@@ -1117,6 +1121,10 @@ impl ExactChildCleanup {
             && !self.drive_allowed()
     }
 }
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the admitted move-only source stays inline without a new fallible allocation"
+)]
 pub(crate) enum SpawnChildRequestKind {
     #[cfg(feature = "beam")]
     BeamBirthRelease {

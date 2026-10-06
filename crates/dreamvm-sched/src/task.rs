@@ -4325,6 +4325,7 @@ impl PendingResidentClassicBirth {
     /// provenance. A stale or duplicate result returns unchanged for postlease
     /// retirement; no ready future or callback source is dropped by this move.
     #[allow(dead_code, reason = "kernel classic birth completion is joined next")]
+    #[allow(clippy::result_large_err, reason = "refusal returns the original accepted source without allocation")]
     pub(crate) fn accept_completion(
         &mut self,
         resume_ip: usize,
@@ -4465,6 +4466,7 @@ pub(crate) struct PendingResidentLocalSpawn {
     pub(crate) phase: PendingResidentLocalSpawnPhase,
 }
 
+#[allow(clippy::large_enum_variant, reason = "the admitted move-only source stays inline without a new fallible allocation")]
 pub(crate) enum PendingResidentLocalSpawnPhase {
     LifecycleAdmission { home: usize },
     Enqueue {
@@ -4492,9 +4494,9 @@ impl PendingResidentLocalSpawn {
         let phase = std::mem::replace(&mut self.phase, PendingResidentLocalSpawnPhase::Ready);
         match phase {
             PendingResidentLocalSpawnPhase::Published { mut receipt, traces } => {
-                if let Some(traces) = traces {
-                    if let Err(incident) = traces.retire() { first = Some(incident); }
-                }
+                if let Some(traces) = traces
+                    && let Err(incident) = traces.retire()
+                { first = Some(incident); }
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let _ = receipt.try_release();
                     drop(receipt);

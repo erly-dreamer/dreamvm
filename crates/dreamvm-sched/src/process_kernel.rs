@@ -3887,6 +3887,10 @@ fn append_selected_introspect_port_links(
 }
 
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit original source and destination loans preserve the settlement boundary"
+)]
 fn prepare_selected_introspect_plan(
     parsed: dreamvm_interp::SelectedIntrospectParsedRequest,
     execution: dreamvm_interp::SelectedIntrospectExecutionSnapshot,
@@ -35357,6 +35361,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit original source and destination loans preserve the settlement boundary"
+    )]
     fn settle_running_selected_spawn_request_error_with_reference(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -35826,11 +35834,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         };
                         pending.phase = Phase::CompletedRefusal(source);
                     }
-                    Err(failure)
-                        if matches!(
-                            failure,
-                            Failure::HolderAllocation | Failure::RootInventory
-                        ) => {}
+                    Err(Failure::HolderAllocation | Failure::RootInventory) => {}
                     Err(failure) => {
                         task.pending_resident_materialization
                             .set(Some(Materialization::LocalSpawn(pending)));
@@ -35849,6 +35853,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         Ok(RunningSelectedProcessBifSettlement::LocalSpawn(pending))
     }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit original source and destination loans preserve the settlement boundary"
+    )]
     fn settle_running_selected_local_spawn_admission(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -36104,7 +36112,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     root_plan,
                     |lease, inventory| {
                         inventory
-                            .detach_direct_process_bif_argument(heap_scope, lease, &call, argument)
+                            .detach_direct_process_bif_argument(heap_scope, lease, call, argument)
                     },
                 )
                 .map_err(|_| ResidentStatelessBifFailure::RootInventory)??,
@@ -36536,7 +36544,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .expect("a leased local-spawn call retains its prepared return destination");
             };
             let mut revoked = false;
-            let published = if let Some(receipt) = remote.as_ref() {
+            if let Some(receipt) = remote.as_ref() {
                 match receipt.parent_publication_permit() {
                     Some(permit) => permit
                         .with_publication(|| commit_parent_result(parent.process_mut()))
@@ -36565,8 +36573,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 );
                 ordinary_refusal = admission.is_err() && !revoked;
                 admission.is_ok()
-            };
-            published
+            }
         };
         if ordinary_refusal {
             if let Some(reservation) = reply_reservation.take() {
@@ -42468,6 +42475,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         RunningResidentMaterialization::Retry(pending)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit original source and destination loans preserve the settlement boundary"
+    )]
     pub(crate) fn settle_running_direct_port_call(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -45228,6 +45239,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         RunningResidentMaterialization::Retry(pending)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit original source and destination loans preserve the settlement boundary"
+    )]
     fn settle_running_selected_port_exit_effect(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -70621,10 +70636,10 @@ impl ProcessKernel {
                     .expect("unaccepted primitive outcome restores original seat");
             }
         }
-        if let Some(outcome) = source {
-            if let Err(incident) = outcome.retire() {
-                crate::host_attachment::retire_panic_contained(incident);
-            }
+        if let Some(outcome) = source
+            && let Err(incident) = outcome.retire()
+        {
+            crate::host_attachment::retire_panic_contained(incident);
         }
     }
 
@@ -70655,12 +70670,11 @@ impl ProcessKernel {
             else {
                 return None;
             };
-            if let Some(request) = pending.request.as_ref() {
-                if task.interp.ip != request.resume_ip()
-                    || task.interp.direct_port_source_ready(request).is_err()
-                {
-                    return None;
-                }
+            if let Some(request) = pending.request.as_ref()
+                && (task.interp.ip != request.resume_ip()
+                    || task.interp.direct_port_source_ready(request).is_err())
+            {
+                return None;
             }
             match task.pending_resident_materialization.take() {
                 Some(Purpose::ClassicBirth(pending)) => Some(pending),

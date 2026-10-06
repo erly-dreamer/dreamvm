@@ -337,13 +337,13 @@ impl PendingResidentClassicDatagram {
                 retire!(drop(callback));
             }
         }
-        if let Some(request) = self.request.take() {
-            if let Err(payload) = request.retire() {
-                if incident.is_none() {
-                    incident = Some(payload);
-                } else {
-                    retire!(drop(payload));
-                }
+        if let Some(request) = self.request.take()
+            && let Err(payload) = request.retire()
+        {
+            if incident.is_none() {
+                incident = Some(payload);
+            } else {
+                retire!(drop(payload));
             }
         }
         retire!(drop(self.preparation.take()));
@@ -412,7 +412,7 @@ impl PendingResidentClassicDatagramSend {
         retire!(drop(self.seq_trace));
         retire!(drop(self.return_message));
         retire!(drop(self.preparation));
-        retire!(drop(self.request));
+        let _ = self.request;
         retire!(drop(self.deliveries));
         retire!(drop(self.home));
         retire!(drop(self.runtime));

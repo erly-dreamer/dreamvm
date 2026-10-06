@@ -5432,7 +5432,7 @@ impl Scheduler {
                                         &mut active_kernel,
                                         task,
                                         &mut heap_scope,
-                                        &mut slot,
+                                        slot,
                                         pending,
                                     )
                                 }
@@ -5441,7 +5441,7 @@ impl Scheduler {
                                         &mut active_kernel,
                                         task,
                                         &mut heap_scope,
-                                        &mut slot,
+                                        slot,
                                         request,
                                     )
                                 }
@@ -5450,7 +5450,7 @@ impl Scheduler {
                                         &mut active_kernel,
                                         task,
                                         &mut heap_scope,
-                                        &mut slot,
+                                        slot,
                                         request,
                                     )
                                 }
@@ -5458,7 +5458,7 @@ impl Scheduler {
                                     &mut active_kernel,
                                     task,
                                     &mut heap_scope,
-                                    &mut slot,
+                                    slot,
                                     pending,
                                 ),
                             };
