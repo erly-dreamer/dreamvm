@@ -358,7 +358,11 @@ impl ServiceSpec {
         }
     }
 
-    pub(crate) fn start(&self, runtime: &Handle) -> PlannedChild {
+    /// Prepare the existing move-only child plan on the supplied VM runtime.
+    /// This does not reserve a PID, register a name, or start the service.
+    /// The plan must enter the scheduler's canonical child admission protocol.
+    #[doc(hidden)]
+    pub fn start(&self, runtime: &Handle) -> PlannedChild {
         (self.source)(runtime, self.registration.clone(), self.pending_work_limits)
     }
 }

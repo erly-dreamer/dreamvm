@@ -4,7 +4,8 @@
 %% module deliberately reaches it through interpreted bytecode and the public
 %% dreamvm:spawn_native/2,3 BIFs rather than calling the Rust spawner seam.
 -module(native_spawn_contract).
--export([run/0, native_info_contract/1, native_info_undefined/1]).
+-export([run/0, native_info_contract/1, native_info_undefined/1,
+         native_graph_contract/1]).
 
 run() ->
     {ok, DefaultNamed} = dreamvm:spawn_native(typed_planner, 7),
@@ -54,3 +55,41 @@ native_page_contains(_, []) -> false.
 
 native_info_undefined(Pid) ->
     dreamvm:native_info(Pid) =:= undefined.
+
+
+%% The same canonical initialization graph crosses the selected factory and
+%% returns from both a live typed service and its exact initialization failure.
+native_graph_contract(Resource) ->
+    Caller = self(),
+    Callback = fun() -> {Resource, Caller} end,
+    Graph = #{resource => Resource, callback => Callback,
+              nested => [Resource, {Callback, Resource}], binary => <<0:4096>>},
+    Name = native_graph_live,
+    {ok, Pid} = dreamvm:spawn_native(native_graph_service, Graph, Name),
+    Ref = make_ref(),
+    Pid ! {'$gen_call', {self(), Ref}, get},
+    receive
+        {Ref, Returned} ->
+            true = Returned =:= Graph,
+            #{callback := ReturnedCallback} = Returned,
+            {Resource, Caller} = ReturnedCallback()
+    end,
+    FailureName = native_graph_failed,
+    {error, {rejected, Rejected}} =
+        dreamvm:spawn_native(native_graph_rejection, Graph, FailureName),
+    true = Rejected =:= Graph,
+    undefined = whereis(FailureName),
+    {error, {already_started, Pid}} =
+        dreamvm:spawn_native(native_graph_missing, Graph, Name),
+    true = try dreamvm:spawn_native(native_graph_missing, Graph, native_graph_unknown) of
+        _ -> false
+    catch
+        error:{unknown_native_type, native_graph_missing, Known} ->
+            native_graph_known(native_graph_service, Known) andalso
+            native_graph_known(native_graph_rejection, Known)
+    end,
+    true.
+
+native_graph_known(Type, [Type | _]) -> true;
+native_graph_known(Type, [_ | Rest]) -> native_graph_known(Type, Rest);
+native_graph_known(_, []) -> false.

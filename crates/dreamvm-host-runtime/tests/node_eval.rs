@@ -10,7 +10,6 @@
 // Host bodies prove Send and Sync through the canonical Fragment and resident
 // effect graph, matching the owning runtime crate's compiler recursion budget.
 #![recursion_limit = "256"]
-
 #![cfg(feature = "beam")]
 
 use std::sync::Arc;
@@ -708,4 +707,112 @@ fn accounting_statistics_observe_completed_gc_and_port_work() {
             error => panic!("statistics read the current VM's accounting owners: {error}"),
         });
     assert!(actual);
+}
+
+struct NativeGraphService {
+    graph: OwnedTerm,
+}
+impl dreamvm_host_runtime::TypedGenServer for NativeGraphService {
+    type Calls = dreamvm_host_runtime::NoMessage;
+    type Cast = dreamvm_host_runtime::NoMessage;
+    type Info = dreamvm_host_runtime::NoMessage;
+    fn handle_foreign_call(
+        &mut self,
+        _: OwnedTerm,
+        _: &mut dreamvm_host_runtime::ServiceContext<'_>,
+    ) -> dreamvm_host_runtime::TypedCallReply<OwnedTerm> {
+        dreamvm_host_runtime::TypedCallReply::Reply(self.graph.clone())
+    }
+}
+
+fn native_graph_service(
+    arguments: OwnedTerm,
+    name: erly_symbols::Atom,
+    runtime: &tokio::runtime::Handle,
+) -> Result<dreamvm_host_runtime::PlannedChild, dreamvm_sched::SelectedNativeChildFactoryRefusal> {
+    Ok(
+        dreamvm_host_runtime::ServiceSpec::typed(move || NativeGraphService {
+            graph: arguments.clone(),
+        })
+        .registered(name)
+        .start(runtime),
+    )
+}
+
+fn native_graph_rejection(
+    arguments: OwnedTerm,
+    name: erly_symbols::Atom,
+    runtime: &tokio::runtime::Handle,
+) -> Result<dreamvm_host_runtime::PlannedChild, dreamvm_sched::SelectedNativeChildFactoryRefusal> {
+    Ok(dreamvm_host_runtime::ServiceSpec::typed(move || {
+        Err::<NativeGraphService, _>((erly_symbols::Atom::known("rejected"), arguments.clone()))
+    })
+    .registered(name)
+    .start(runtime))
+}
+
+inventory::submit! {
+    dreamvm_host_runtime::CompiledNativeChildRegistration {
+        name: "native_graph_service",
+        prepare: native_graph_service,
+    }
+}
+inventory::submit! {
+    dreamvm_host_runtime::CompiledNativeChildRegistration {
+        name: "native_graph_rejection",
+        prepare: native_graph_rejection,
+    }
+}
+
+static NATIVE_GRAPH_RESOURCES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+struct NativeGraphResource {
+    drops: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl dreamvm_resources::NifResource for NativeGraphResource {
+    const RESOURCE_NAME: &'static str = "native_graph_initialization";
+    fn live_count() -> &'static std::sync::atomic::AtomicUsize {
+        &NATIVE_GRAPH_RESOURCES
+    }
+}
+impl Drop for NativeGraphResource {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn native_spawn_preserves_resource_fun_graph_and_exact_init_failure() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("native factory runtime");
+    let scheduler = scheduler();
+    dreamvm_host_runtime::install_compiled_native_child_factories(&scheduler, runtime.handle());
+    let vm = SchedulerRuntime::spawn_with_handle(scheduler, runtime.handle().clone())
+        .expect("existing scheduler runtime starts");
+    let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let resource = dreamvm_resources::Resource::new_unregistered(NativeGraphResource {
+        drops: Arc::clone(&drops),
+    });
+    let observed: bool = vm
+        .node()
+        .eval_blocking(
+            "native_spawn_contract",
+            "native_graph_contract",
+            std::slice::from_ref(&resource),
+            Duration::from_secs(5),
+        )
+        .expect("real BEAM native initialization graph and rejection contract");
+    assert!(observed);
+    assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0);
+    drop(vm);
+    drop(runtime);
+    drop(resource);
+    assert_eq!(
+        drops.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the same shared resource retires after native child and failure sources"
+    );
 }
