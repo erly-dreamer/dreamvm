@@ -21,6 +21,7 @@ enum ClassicResource {
 #[doc(hidden)]
 pub struct ClassicPortResource {
     resource: ClassicResource,
+    membership: std::sync::Arc<dyn dreamvm_resources::port_membership::SelectedPortMembership>,
     route: crate::ClassicBirthRegistry,
     port: dreamvm_term::Port,
     identity_domain: dreamvm_term::VmIdentityDomain,
@@ -43,13 +44,17 @@ pub struct ClassicPortLocator {
     identity_domain: dreamvm_term::VmIdentityDomain,
     port: dreamvm_term::Port,
     resource: WeakClassicResource,
+    membership: std::sync::Arc<dyn dreamvm_resources::port_membership::SelectedPortMembership>,
 }
 
 impl ClassicPortLocator {
     /// Check the original VM identity without upgrading resource ownership.
     #[must_use]
     pub fn matches_port(&self, port: &dreamvm_term::Port) -> bool {
-        port.local_parts(&self.identity_domain).is_some() && &self.port == port
+        &self.port == port
+            && port
+                .local_parts(&self.identity_domain)
+                .is_some_and(|id| self.membership.is_live(id))
     }
 
     /// Resolve only the exact published identity while its backing survives.
@@ -97,6 +102,7 @@ impl ClassicPortResource {
             identity_domain,
             port,
             resource,
+            membership: std::sync::Arc::clone(&self.membership),
         }
     }
 
@@ -108,6 +114,7 @@ impl ClassicPortResource {
         route: crate::ClassicBirthRegistry,
         port: dreamvm_term::Port,
         identity_domain: dreamvm_term::VmIdentityDomain,
+        membership: std::sync::Arc<dyn dreamvm_resources::port_membership::SelectedPortMembership>,
         monitors: std::sync::Arc<crate::monitor::InetMonitorRegistry>,
         deliveries: std::sync::Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
     ) -> Option<Self> {
@@ -121,6 +128,7 @@ impl ClassicPortResource {
             )
         };
         Some(Self {
+            membership,
             route,
             port,
             identity_domain,
@@ -273,6 +281,13 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    struct LiveIndexInput;
+    impl dreamvm_resources::port_membership::SelectedPortMembership for LiveIndexInput {
+        fn is_live(&self, id: u64) -> bool {
+            id == 1
+        }
+    }
+
     #[test]
     fn canonical_close_removes_weak_lookup_while_backing_survives_vm_sealing() {
         let runtime = tokio::runtime::Runtime::new().expect("socket runtime");
@@ -311,6 +326,7 @@ mod tests {
             crate::ClassicBirthRegistry::Tcp(Arc::clone(&route)),
             port.clone(),
             domain.clone(),
+            Arc::new(LiveIndexInput),
             Arc::new(crate::InetMonitorRegistry::new_in_domain(domain.clone())),
             Arc::new(
                 dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(domain.clone()),
@@ -342,4 +358,140 @@ mod tests {
         assert!(resource.with_value(ListenerState::owner).is_err());
         assert!(canonical.as_resource_ref().ptr_eq(&external));
     }
+}
+
+/// Resolve only the current VM's derived weak locator. The canonical table
+/// remains the resource owner; this retained handle authorizes no membership.
+pub(crate) fn current_classic_resource(port: &dreamvm_term::Port) -> Option<ResourceRef> {
+    crate::tcp::snapshot_current_tcp_registry()
+        .and_then(|registry| registry.classic_resource(port))
+        .or_else(|| {
+            crate::udp::snapshot_current_udp_registry()
+                .and_then(|registry| registry.classic_resource(port))
+        })
+}
+
+/// Original socket input retained through provider qualification.
+#[doc(hidden)]
+pub enum SelectedSocketInput {
+    /// One current-VM socket backing and its unchanged published identity.
+    Live {
+        /// Retained original backing, without a descriptor or state copy.
+        resource: ResourceRef,
+        /// Exact canonical Port or existing native Resource identity.
+        identity: dreamvm_resources::socket_delivery::SocketIdentity,
+    },
+    /// The original Port remains available for the called wrapper's error law.
+    ClosedPort(dreamvm_term::Port),
+    /// No classic locator resolved. The canonical family observer must decide
+    /// live linked-driver dispatch versus the called wrapper's closed law.
+    UnresolvedPort(dreamvm_term::Port),
+}
+
+pub(crate) fn selected_socket_input(
+    value: dreamvm_bif_traits::TermRef<'_>,
+) -> Result<Option<SelectedSocketInput>, dreamvm_term::RegionSetTermProjectionRejection> {
+    if let Some(port) = value.as_port()? {
+        return Ok(Some(match current_classic_resource(&port) {
+            Some(resource) => SelectedSocketInput::Live {
+                resource,
+                identity: dreamvm_resources::socket_delivery::SocketIdentity::Port(port),
+            },
+            None => match current_classic_port_is_live(&port) {
+                Some(false) => SelectedSocketInput::ClosedPort(port),
+                Some(true) | None => SelectedSocketInput::UnresolvedPort(port),
+            },
+        }));
+    }
+    Ok(value
+        .retain_resource()?
+        .map(|resource| SelectedSocketInput::Live {
+            identity: dreamvm_resources::socket_delivery::SocketIdentity::Resource(
+                resource.clone(),
+            ),
+            resource,
+        }))
+}
+
+/// Resolve a retained lexical socket role through its same current VM route.
+/// The role stays occupied through retry and terminal publication.
+pub(crate) fn yielding_socket_resource(
+    context: &mut dreamvm_error::YieldingResumeContext<'_>,
+    root: dreamvm_error::YieldingRootId,
+) -> Result<Option<ResourceRef>, dreamvm_error::YieldingResumeFailure> {
+    if context.etf_term_class(root)? == dreamvm_term::LexicalTermClass::Port {
+        return match context.etf_identity(root)? {
+            Some(dreamvm_error::YieldingEtfIdentity::Port(port)) => {
+                Ok(current_classic_resource(&port))
+            }
+            _ => Err(dreamvm_error::YieldingResumeFailure::BackendInvariant),
+        };
+    }
+    context.resource_ref(root)
+}
+
+/// Recover the original published identity from the same admitted backing.
+/// Native and modern resources retain their original Resource identity.
+pub(crate) fn socket_identity(
+    resource: &ResourceRef,
+) -> dreamvm_resources::socket_delivery::SocketIdentity {
+    let port = Resource::<SocketState>::from_resource_ref(resource)
+        .ok()
+        .and_then(|state| {
+            state
+                .with_value(|state| state.classic_activity().map(|source| source.port().clone()))
+                .ok()
+                .flatten()
+        })
+        .or_else(|| {
+            Resource::<ListenerState>::from_resource_ref(resource)
+                .ok()
+                .and_then(|state| {
+                    state
+                        .with_value(|state| {
+                            state.classic_activity().map(|source| source.port().clone())
+                        })
+                        .ok()
+                        .flatten()
+                })
+        })
+        .or_else(|| {
+            Resource::<UdpSocketState>::from_resource_ref(resource)
+                .ok()
+                .and_then(|state| {
+                    state
+                        .with_value(|state| {
+                            state.classic_activity().map(|source| source.port().clone())
+                        })
+                        .ok()
+                        .flatten()
+                })
+        });
+    match port {
+        Some(port) => dreamvm_resources::socket_delivery::SocketIdentity::Port(port),
+        None => dreamvm_resources::socket_delivery::SocketIdentity::Resource(resource.clone()),
+    }
+}
+
+/// Project one socket operand in the currently installed provider VM.
+/// Resource callers retain their original API. Port lookup retains the exact
+/// original identity on a miss, so consumers can preserve wrapper error order.
+///
+/// # Errors
+/// Returns the lexical projection refusal without consuming the source role.
+#[doc(hidden)]
+pub fn project_selected_classic_socket(
+    value: dreamvm_bif_traits::TermRef<'_>,
+) -> Result<Option<SelectedSocketInput>, dreamvm_term::RegionSetTermProjectionRejection> {
+    selected_socket_input(value)
+}
+
+/// Read the original canonical live index, never infer death from weak absence.
+fn current_classic_port_is_live(port: &dreamvm_term::Port) -> Option<bool> {
+    crate::tcp::snapshot_current_tcp_registry()
+        .and_then(|registry| registry.classic_port_is_live(port))
+        .or_else(|| {
+            crate::udp::snapshot_current_udp_registry()
+                .and_then(|registry| registry.classic_port_is_live(port))
+        })
 }

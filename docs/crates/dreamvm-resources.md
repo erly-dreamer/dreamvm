@@ -1022,3 +1022,9 @@ of network wire statistics. Output counts accepted command envelopes once;
 input counts byte-output callbacks, not Erlang term-output callbacks. These
 scalar observations do not establish port membership or replace the table's
 original publication and close authority.
+
+Socket ownership transfer may borrow the original delivery registry's VM
+domain and the immutable activity source's Port. These scalar identity
+projections do not add membership or owner state. The provider retains the
+original domain through pause and mailbox classification, qualifying a Port
+carrier before comparing its wire identity.

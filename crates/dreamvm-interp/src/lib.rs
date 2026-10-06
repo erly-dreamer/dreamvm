@@ -8172,16 +8172,16 @@ pub fn prepare_classic_birth_recipe(
 ) -> Option<ResidentPortCallRecipe> {
     use dreamvm_bif_inet::{ClassicBirthFailure, ClassicBirthPlan};
     let parsed = match (module, function, arity) {
-        ("gen_tcp", "listen", 2) => ClassicBirthPlan::tcp_listen(args)
+        ("gen_tcp" | "inet_tcp", "listen", 2) => ClassicBirthPlan::tcp_listen(args)
             .map(Some)
             .map_err(ClassicBirthFailure::Raise),
-        ("gen_tcp", "connect", 3 | 4) => {
+        ("gen_tcp" | "inet_tcp", "connect", 3 | 4) => {
             ClassicBirthPlan::tcp_connect(args, arity).map_err(ClassicBirthFailure::Raise)
         }
         ("gen_udp", "open", 1 | 2) | ("inet_udp", "open", 1 | 2) => {
             ClassicBirthPlan::udp_open(args, arity, module == "inet_udp").map(Some)
         }
-        ("gen_tcp", "accept", 1 | 2) => {
+        ("gen_tcp" | "inet_tcp", "accept", 1 | 2) => {
             let listener = match args.with_term_ref(0, |value| value.as_port()) {
                 Ok(Ok(Some(port))) => port,
                 Ok(Ok(None)) => return None,
@@ -17922,15 +17922,6 @@ fn decode_selected_send_designator(
         Ok(SelectedSendDesignator::Process(
             SelectedSendTarget::RemoteRegistered { name, node },
         ))
-    })
-}
-
-fn decode_selected_resource_ref(
-    context: &dreamvm_process::ProcessTermContext<'_>,
-    word: ExecutionWord,
-) -> Result<dreamvm_term::ResourceRef, ()> {
-    with_selected_resident_term(context, word, |value| {
-        value.as_resource_ref().map_err(|_| ())?.ok_or(())
     })
 }
 
@@ -66399,9 +66390,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
         let terms = self.proc_ctx.as_deref().and_then(|ctx| ctx.term_context)?;
-        let socket = match decode_selected_resource_ref(terms, self.process.x_regs[0]) {
-            Ok(socket) => socket,
-            Err(()) => return None,
+        let arguments = self.process.x_regs.get(..arity as usize)?;
+        let backend = DirectProcessBifTermBackend {
+            arguments,
+            context: terms,
+        };
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
+        let socket = match args.with_term_ref(0, dreamvm_bif_inet::project_selected_classic_socket)
+        {
+            Ok(Ok(Some(dreamvm_bif_inet::SelectedClassicSocketInput::Live {
+                resource, ..
+            }))) => resource,
+            // The loaded wrapper retains invalid-input and other canonical
+            // driver boundaries when this provider has no backing.
+            _ => return None,
         };
         let new_owner = match decode_selected_pid(terms, self.process.x_regs[1]) {
             Ok(owner) => owner,
@@ -66781,9 +66784,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Option<Result<DispatchStep, InterpError>> {
         if !matches!(
             (module_name, func_name, arity),
-            ("gen_tcp", "listen", 2)
-                | ("gen_tcp", "connect", 3 | 4)
-                | ("gen_tcp", "accept", 1 | 2)
+            ("gen_tcp" | "inet_tcp", "listen", 2)
+                | ("gen_tcp" | "inet_tcp", "connect", 3 | 4)
+                | ("gen_tcp" | "inet_tcp", "accept", 1 | 2)
                 | ("gen_udp" | "inet_udp", "open", 1 | 2)
         ) {
             return None;
@@ -70479,6 +70482,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // no-op. A staged native higher-order callback installs its sentinel
         // and one-shot in-flight state here, immediately before body dispatch.
         before_body(self);
+
+        // Canonical classic handles are actual Port values. Their loaded OTP
+        // close wrappers own the zero-time receives, UDP pre-close skip and
+        // post-close EXIT drain. Resource handles keep their native provider.
+        // Preserve this funnel's autoload and same-IP trace gates above.
+        if arity == 1
+            && func_name == "close"
+            && matches!(
+                module_name,
+                "gen_tcp" | "gen_udp" | "inet_tcp" | "inet_udp" | "inet"
+            )
+            && self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.term_context)
+                .is_some_and(|terms| {
+                    with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                        value.as_port().map(|port| port.is_some()).map_err(|_| ())
+                    })
+                    .unwrap_or(false)
+                })
+        {
+            return FallThrough;
+        }
 
         // Some call_ext targets are statically-known plain BIFs with no
         // interpreter intercept ahead of them. `erlang:++/2` is the hot one:

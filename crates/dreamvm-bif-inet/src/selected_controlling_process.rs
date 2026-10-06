@@ -152,6 +152,7 @@ impl InetControlResource {
 
 struct InetControlSource {
     socket: ResourceRef,
+    identity: dreamvm_resources::socket_delivery::SocketIdentity,
     protocol: SelectedInetControlProtocol,
     resource: InetControlResource,
     registry: Arc<SocketDeliveryRegistry>,
@@ -177,6 +178,7 @@ impl InetControlReader {
 
 struct QuiescedInetControlSource {
     socket: ResourceRef,
+    identity: dreamvm_resources::socket_delivery::SocketIdentity,
     protocol: SelectedInetControlProtocol,
     resource: InetControlResource,
     registry: Arc<SocketDeliveryRegistry>,
@@ -197,6 +199,8 @@ impl Drop for QuiescedInetControlSource {
 
 struct PausedInetControlSource {
     socket: ResourceRef,
+    identity: dreamvm_resources::socket_delivery::SocketIdentity,
+    identity_domain: dreamvm_term::VmIdentityDomain,
     protocol: SelectedInetControlProtocol,
     resource: InetControlResource,
     reader: InetControlReader,
@@ -229,16 +233,27 @@ fn tuple_tag_is(
         .map(Option::unwrap_or_default)
 }
 
-fn tuple_resource_is(
+fn tuple_socket_identity_is(
     message: &RegionSetTermRef<'_>,
     index: usize,
-    socket: &ResourceRef,
+    socket: &dreamvm_resources::socket_delivery::SocketIdentity,
+    domain: &dreamvm_term::VmIdentityDomain,
 ) -> Result<bool, RegionSetTermProjectionRejection> {
     message
-        .with_tuple_element(index, |candidate| {
-            candidate
+        .with_tuple_element(index, |candidate| match socket {
+            dreamvm_resources::socket_delivery::SocketIdentity::Port(port) => {
+                let Some(original_id) = port.local_parts(domain) else {
+                    return Ok(false);
+                };
+                candidate.as_port().map(|candidate| {
+                    candidate.is_some_and(|candidate| {
+                        candidate.local_parts(domain) == Some(original_id) && candidate == *port
+                    })
+                })
+            }
+            dreamvm_resources::socket_delivery::SocketIdentity::Resource(resource) => candidate
                 .as_resource_ref()
-                .map(|candidate| candidate.is_some_and(|candidate| candidate.ptr_eq(socket)))
+                .map(|candidate| candidate.is_some_and(|candidate| candidate.ptr_eq(resource))),
         })?
         .transpose()
         .map(Option::unwrap_or_default)
@@ -246,9 +261,10 @@ fn tuple_resource_is(
 
 fn raw_data_message_is(
     message: &RegionSetTermRef<'_>,
-    socket: &ResourceRef,
+    socket: &dreamvm_resources::socket_delivery::SocketIdentity,
+    domain: &dreamvm_term::VmIdentityDomain,
 ) -> Result<bool, RegionSetTermProjectionRejection> {
-    if message.tuple_arity()? != Some(2) || !tuple_resource_is(message, 0, socket)? {
+    if message.tuple_arity()? != Some(2) || !tuple_socket_identity_is(message, 0, socket, domain)? {
         return Ok(false);
     }
     message
@@ -257,19 +273,24 @@ fn raw_data_message_is(
         .map(Option::unwrap_or_default)
 }
 
-fn classify_message(
+fn classify_identity_message(
     protocol: SelectedInetControlProtocol,
-    socket: &ResourceRef,
+    socket: &dreamvm_resources::socket_delivery::SocketIdentity,
+    domain: &dreamvm_term::VmIdentityDomain,
     message: &RegionSetTermRef<'_>,
 ) -> Result<SelectedInetMailboxDisposition, RegionSetTermProjectionRejection> {
     let (data_tag, data_arity, closed_tag) = match protocol {
         SelectedInetControlProtocol::Tcp => ("tcp", 3, "tcp_closed"),
         SelectedInetControlProtocol::Udp => ("udp", 5, "udp_closed"),
     };
-    if tuple_tag_is(message, data_arity, data_tag)? && tuple_resource_is(message, 1, socket)? {
+    if tuple_tag_is(message, data_arity, data_tag)?
+        && tuple_socket_identity_is(message, 1, socket, domain)?
+    {
         return Ok(SelectedInetMailboxDisposition::Forward);
     }
-    if tuple_tag_is(message, 2, closed_tag)? && tuple_resource_is(message, 1, socket)? {
+    if tuple_tag_is(message, 2, closed_tag)?
+        && tuple_socket_identity_is(message, 1, socket, domain)?
+    {
         return Ok(match protocol {
             SelectedInetControlProtocol::Tcp => {
                 SelectedInetMailboxDisposition::ForwardAndLatchClosed
@@ -279,10 +300,12 @@ fn classify_message(
     }
     if (protocol == SelectedInetControlProtocol::Udp
         && tuple_tag_is(message, 5, "sctp")?
-        && tuple_resource_is(message, 1, socket)?)
-        || raw_data_message_is(message, socket)?
-        || (tuple_tag_is(message, 4, "inet_async")? && tuple_resource_is(message, 1, socket)?)
-        || (tuple_tag_is(message, 3, "inet_reply")? && tuple_resource_is(message, 1, socket)?)
+        && tuple_socket_identity_is(message, 1, socket, domain)?)
+        || raw_data_message_is(message, socket, domain)?
+        || (tuple_tag_is(message, 4, "inet_async")?
+            && tuple_socket_identity_is(message, 1, socket, domain)?)
+        || (tuple_tag_is(message, 3, "inet_reply")?
+            && tuple_socket_identity_is(message, 1, socket, domain)?)
     {
         return Ok(SelectedInetMailboxDisposition::Forward);
     }
@@ -317,6 +340,7 @@ impl SelectedInetControlSource for InetControlSource {
         Box::pin(async move {
             let Self {
                 socket,
+                identity,
                 protocol,
                 resource,
                 registry,
@@ -357,6 +381,7 @@ impl SelectedInetControlSource for InetControlSource {
             reader.arm(ActiveMode::Passive);
             let quiesced = QuiescedInetControlSource {
                 socket,
+                identity,
                 protocol,
                 resource,
                 registry,
@@ -409,7 +434,7 @@ impl SelectedQuiescedInetControlSource for QuiescedInetControlSource {
         let registry_pause = match self.delivery_id {
             Some(id) => Some(
                 self.registry
-                    .pause_owner_transfer(id, &self.socket, &self.old_owner)
+                    .pause_owner_transfer(id, &self.identity, &self.old_owner)
                     .map_err(pause_error)?,
             ),
             None => None,
@@ -420,6 +445,8 @@ impl SelectedQuiescedInetControlSource for QuiescedInetControlSource {
         self.restore_on_drop = false;
         Ok(Box::new(PausedInetControlSource {
             socket: self.socket.clone(),
+            identity: self.identity.clone(),
+            identity_domain: self.registry.identity_domain().clone(),
             protocol: self.protocol,
             resource: self.resource.clone(),
             reader: self.reader.clone(),
@@ -451,7 +478,12 @@ impl SelectedPausedInetControlSource for PausedInetControlSource {
         &self,
         message: &RegionSetTermRef<'_>,
     ) -> Result<SelectedInetMailboxDisposition, RegionSetTermProjectionRejection> {
-        classify_message(self.protocol, &self.socket, message)
+        classify_identity_message(
+            self.protocol,
+            &self.identity,
+            &self.identity_domain,
+            message,
+        )
     }
 
     fn retarget(self: Box<Self>, new_owner: Pid) -> SelectedInetControlResult {
@@ -511,8 +543,10 @@ pub(crate) fn lookup(
     // retaining the called wrapper's grammar in `protocol`.
     if let Some(resource) = crate::tcp::lookup_socket(&socket) {
         let old_owner = resource.with_value(SocketState::owner).ok().flatten();
+        let identity = crate::classic_port::socket_identity(&socket);
         return SelectedInetControlLookup::Source(Box::new(InetControlSource {
             socket,
+            identity,
             protocol,
             resource: InetControlResource::TcpSocket(resource),
             registry,
@@ -521,8 +555,10 @@ pub(crate) fn lookup(
     }
     if let Some(resource) = crate::tcp::lookup_listener(&socket) {
         let old_owner = resource.with_value(ListenerState::owner).ok().flatten();
+        let identity = crate::classic_port::socket_identity(&socket);
         return SelectedInetControlLookup::Source(Box::new(InetControlSource {
             socket,
+            identity,
             protocol,
             resource: InetControlResource::TcpListener(resource),
             registry,
@@ -531,8 +567,10 @@ pub(crate) fn lookup(
     }
     if let Some(resource) = crate::udp::lookup_udp(&socket) {
         let old_owner = resource.with_value(UdpSocketState::owner).ok().flatten();
+        let identity = crate::classic_port::socket_identity(&socket);
         return SelectedInetControlLookup::Source(Box::new(InetControlSource {
             socket,
+            identity,
             protocol,
             resource: InetControlResource::Udp(resource),
             registry,
@@ -644,7 +682,16 @@ mod tests {
         socket: &ResourceRef,
         plan: PreparedTermBuildPlan,
     ) -> SelectedInetMailboxDisposition {
-        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        classify_identity_plan(protocol, &socket.into(), VmIdentityDomain::new(), plan)
+    }
+
+    fn classify_identity_plan(
+        protocol: SelectedInetControlProtocol,
+        socket: &dreamvm_resources::socket_delivery::SocketIdentity,
+        identity_domain: VmIdentityDomain,
+        plan: PreparedTermBuildPlan,
+    ) -> SelectedInetMailboxDisposition {
+        let runtime = VmIdentityRuntimeOwner::new(identity_domain.clone());
         let (owner, lease) = runtime.claim_term_domain_owner().expect("term domain");
         let domain = ResidentMessageDomain {
             _runtime: runtime,
@@ -671,7 +718,8 @@ mod tests {
         commit.into_parts().0.publish_into(&mut output);
         heap.with_term_scope(|mut scope| {
             scope.with_term_ref(output, |message| {
-                classify_message(protocol, socket, &message).expect("valid resident message")
+                classify_identity_message(protocol, socket, &identity_domain, &message)
+                    .expect("valid resident message")
             })
         })
         .expect("message lexical view")
@@ -983,6 +1031,39 @@ mod tests {
             ),
             SelectedInetMailboxDisposition::Keep
         );
+        for (same_vm, expected) in [
+            (true, SelectedInetMailboxDisposition::Forward),
+            (false, SelectedInetMailboxDisposition::Keep),
+        ] {
+            let domain = VmIdentityDomain::new();
+            let local = domain.mint_port(77).expect("local socket identity");
+            let expected_socket = if same_vm {
+                local.clone()
+            } else {
+                VmIdentityDomain::new()
+                    .mint_port(77)
+                    .expect("foreign equal-wire identity")
+            };
+            assert_eq!(local, expected_socket);
+            let candidate = local;
+            let plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+                let tag = builder.atom(erly_symbols::Atom::known("tcp"))?;
+                let socket = builder.port(candidate)?;
+                let payload = builder.nil()?;
+                let message = builder.tuple(&[tag, socket, payload])?;
+                builder.select_result(message)
+            })
+            .expect("canonical port message plan");
+            assert_eq!(
+                classify_identity_plan(
+                    SelectedInetControlProtocol::Tcp,
+                    &dreamvm_resources::socket_delivery::SocketIdentity::Port(expected_socket),
+                    domain.clone(),
+                    plan,
+                ),
+                expected
+            );
+        }
     }
 
     #[test]

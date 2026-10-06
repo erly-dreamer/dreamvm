@@ -819,6 +819,13 @@ struct PendingPassive {
 }
 
 impl SocketDeliveryRegistry {
+    /// Borrow the VM domain which qualified this registry's original rows.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn identity_domain(&self) -> &VmIdentityDomain {
+        &self.identity_domain
+    }
+
     /// Create an empty per-VM registry.
     pub fn new(identity_domain: VmIdentityDomain) -> Self {
         Self {

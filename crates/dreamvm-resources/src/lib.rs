@@ -259,3 +259,7 @@ pub use cross_sched::{
 /// Concrete port-operation activity sources drained only by their canonical table.
 #[doc(hidden)]
 pub mod port_profile;
+
+/// Read-only access to the canonical committed port index.
+#[doc(hidden)]
+pub mod port_membership;

@@ -2483,3 +2483,11 @@ classic birth failures qualify this same request before pinning arguments and
 installing the synthetic exception frame. Error publication consumes the call
 once; its immutable plan and rollback sources remain in the original task
 purpose until postlease retirement.
+
+Canonical classic Port close calls execute the loaded OTP gen_tcp, gen_udp,
+inet_tcp and inet_udp close bodies after the ordinary autoload and same-IP
+trace gates. Their original argument stays in the executing inventory through
+prim_inet close and its canonical self-signal service. OTP-29.0.5 inet:tcp_close
+removes one tcp_closed after close; inet:udp_close skips close when its first
+zero-time receive finds udp_closed. prim_inet:close_port removes one trapped
+EXIT after close. Native Resource close remains the selected provider path.

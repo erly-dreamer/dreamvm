@@ -512,9 +512,11 @@ impl YieldingBifContinuation for Query {
                 continue;
             }
             if self.snapshot.is_none() {
-                let resource = context
-                    .resource_ref(self.socket)?
-                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                let Some(resource) =
+                    crate::classic_port::yielding_socket_resource(context, self.socket)?
+                else {
+                    return self.error(context, work);
+                };
                 let Some(snapshot) = Snapshot::read(&resource) else {
                     return self.error(context, work);
                 };
@@ -545,9 +547,11 @@ impl YieldingBifContinuation for Query {
                 let outcome = match key {
                     Key::Name(name) => getopts_pair(name.as_str(), &state),
                     Key::Sctp { name, assoc } => {
-                        let resource = context
-                            .resource_ref(self.socket)?
-                            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                        let Some(resource) =
+                            crate::classic_port::yielding_socket_resource(context, self.socket)?
+                        else {
+                            return self.error(context, work);
+                        };
                         match crate::sctp::with_sctp_socket(&resource, |socket| {
                             crate::sctp_opts::read_selected_getopt(socket, name.as_str(), *assoc)
                         }) {
@@ -560,9 +564,11 @@ impl YieldingBifContinuation for Query {
                     Key::Raw {
                         level, name, bytes, ..
                     } => {
-                        let resource = context
-                            .resource_ref(self.socket)?
-                            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                        let Some(resource) =
+                            crate::classic_port::yielding_socket_resource(context, self.socket)?
+                        else {
+                            return self.error(context, work);
+                        };
                         match match read_raw(&resource, *level, *name, std::mem::take(bytes)) {
                             Ok(result) => result,
                             Err(error) => {
@@ -954,19 +960,24 @@ pub fn getopts_2<'call>(
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
     let classic = args.with_term_ref(0, |value| {
-        use dreamvm_term::{LexicalTermClass, RegionSetTermProjectionRejection};
-        if let Some(reference) = value.retain_resource()? {
-            return Ok::<_, RegionSetTermProjectionRejection>(Some(
-                crate::tcp::lookup_socket(&reference).is_some()
-                    || crate::tcp::lookup_listener(&reference).is_some()
-                    || crate::udp::lookup_udp(&reference).is_some()
-                    || crate::tcp::is_closed_handle_pub(&reference),
-            ));
-        }
-        // These forms have their own genuine port or module backend. This
-        // classic resource bridge does not replace that dispatch authority.
-        if value.class()? == LexicalTermClass::Port {
-            return Ok(None);
+        use dreamvm_term::RegionSetTermProjectionRejection;
+        match crate::classic_port::selected_socket_input(value)? {
+            Some(crate::classic_port::SelectedSocketInput::Live {
+                resource: reference,
+                ..
+            }) => {
+                return Ok::<_, RegionSetTermProjectionRejection>(Some(
+                    crate::tcp::lookup_socket(&reference).is_some()
+                        || crate::tcp::lookup_listener(&reference).is_some()
+                        || crate::udp::lookup_udp(&reference).is_some()
+                        || crate::tcp::is_closed_handle_pub(&reference),
+                ));
+            }
+            Some(crate::classic_port::SelectedSocketInput::ClosedPort(_)) => {
+                return Ok(Some(false));
+            }
+            Some(crate::classic_port::SelectedSocketInput::UnresolvedPort(_)) => return Ok(None),
+            None => {}
         }
         if value.tuple_arity()? == Some(3) {
             let tag = value

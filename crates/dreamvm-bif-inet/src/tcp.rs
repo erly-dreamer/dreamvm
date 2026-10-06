@@ -93,6 +93,10 @@ use crate::trap::{InetTrapAdmission, InetTrapAdmissionError, trap_io_build};
 // scheduler thread and register their completed sockets through that handle.
 /// Live TCP listeners and connected sockets owned by one VM.
 pub struct TcpRegistry {
+    classic_membership: std::sync::OnceLock<(
+        dreamvm_term::VmIdentityDomain,
+        Arc<dyn dreamvm_resources::port_membership::SelectedPortMembership>,
+    )>,
     classic_ports: StdMutex<
         HashMap<
             dreamvm_term::Port,
@@ -107,6 +111,32 @@ pub struct TcpRegistry {
 }
 
 impl TcpRegistry {
+    /// Install the original canonical live observer once during VM assembly.
+    ///
+    /// # Panics
+    /// Panics if the provider is rebound to another membership authority.
+    #[doc(hidden)]
+    pub fn bind_classic_membership(
+        &self,
+        domain: dreamvm_term::VmIdentityDomain,
+        membership: Arc<dyn dreamvm_resources::port_membership::SelectedPortMembership>,
+    ) {
+        assert!(
+            self.classic_membership.set((domain, membership)).is_ok(),
+            "one provider binds one original canonical membership index"
+        );
+    }
+
+    /// Classify an exact current-domain port using the original committed index.
+    /// A live weak miss belongs to another port backend, not a closed socket.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn classic_port_is_live(&self, port: &dreamvm_term::Port) -> Option<bool> {
+        let (domain, membership) = self.classic_membership.get()?;
+        let id = port.local_parts(domain)?;
+        Some(membership.is_live(id))
+    }
+
     /// Reserve only derived lookup capacity for the canonical pending seat.
     /// The original seat owns rollback; this row is not port membership.
     ///
@@ -209,6 +239,7 @@ impl TcpRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            classic_membership: std::sync::OnceLock::new(),
             classic_ports: StdMutex::new(HashMap::new()),
             listeners: StdMutex::new(HashMap::new()),
             sockets: StdMutex::new(HashMap::new()),
@@ -420,6 +451,24 @@ pub fn select_classic_sendfile_socket(
     is_closed_handle(reference).then_some(SelectedClassicSendfileSocket(
         SelectedClassicSendfileHandle::Closed,
     ))
+}
+
+/// Classify an already-qualified original socket input for file transfer.
+/// The caller retains its original socket root through terminal publication.
+#[doc(hidden)]
+#[must_use]
+pub fn select_classic_sendfile_input(
+    input: &crate::classic_port::SelectedSocketInput,
+) -> Option<SelectedClassicSendfileSocket> {
+    match input {
+        crate::classic_port::SelectedSocketInput::Live { resource, .. } => {
+            select_classic_sendfile_socket(resource)
+        }
+        crate::classic_port::SelectedSocketInput::ClosedPort(_) => Some(
+            SelectedClassicSendfileSocket(SelectedClassicSendfileHandle::Closed),
+        ),
+        crate::classic_port::SelectedSocketInput::UnresolvedPort(_) => None,
+    }
 }
 
 impl SelectedClassicSendfileSocket {
@@ -860,11 +909,41 @@ pub(crate) fn test_register_listener_on(
 }
 
 pub(crate) fn lookup_listener(rref: &dreamvm_term::ResourceRef) -> Option<Resource<ListenerState>> {
+    if !rref.is_closed() {
+        let resource = Resource::<ListenerState>::from_resource_ref(rref).ok();
+        if let Some(resource) = resource {
+            let port = resource
+                .with_value(|state| state.classic_activity().map(|source| source.port().clone()))
+                .ok()
+                .flatten();
+            if let Some(port) = port
+                && crate::classic_port::current_classic_resource(&port)
+                    .is_some_and(|current| current.ptr_eq(rref))
+            {
+                return Some(resource);
+            }
+        }
+    }
     let key = rref.as_ptr() as usize;
     current_or_standalone_tcp_registry().listener(key)
 }
 
 pub(crate) fn lookup_socket(rref: &dreamvm_term::ResourceRef) -> Option<Resource<SocketState>> {
+    if !rref.is_closed() {
+        let resource = Resource::<SocketState>::from_resource_ref(rref).ok();
+        if let Some(resource) = resource {
+            let port = resource
+                .with_value(|state| state.classic_activity().map(|source| source.port().clone()))
+                .ok()
+                .flatten();
+            if let Some(port) = port
+                && crate::classic_port::current_classic_resource(&port)
+                    .is_some_and(|current| current.ptr_eq(rref))
+            {
+                return Some(resource);
+            }
+        }
+    }
     let key = rref.as_ptr() as usize;
     current_or_standalone_tcp_registry().socket(key)
 }
@@ -1206,6 +1285,12 @@ fn selected_tcp_error<'call>(
         builder.select(result)
     })
     .unwrap_or_else(|failure| selected_tcp_raise(call, selected_tcp_install_exception(failure)))
+}
+
+fn selected_tcp_socket_input(
+    value: TermRef<'_>,
+) -> Result<Option<crate::classic_port::SelectedSocketInput>, ExceptionSpec> {
+    selected_tcp_projection(crate::classic_port::selected_socket_input(value))
 }
 
 fn selected_tcp_resource_arg(
@@ -2015,8 +2100,17 @@ fn selected_tcp_accept<'call>(
     args: BifArgs<'call>,
     timeout: Option<u64>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let resource = match args.with_term_ref(0, selected_tcp_resource_arg) {
-        Ok(Ok(Some(resource))) => resource,
+    let resource = match args.with_term_ref(0, selected_tcp_socket_input) {
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::Live {
+            resource,
+            identity: _identity,
+        }))) => resource,
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::UnresolvedPort(_)))) => {
+            return dreamvm_bif_traits::NativeOutcome::NotHandled;
+        }
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::ClosedPort(_port)))) => {
+            return selected_tcp_error(call, args, atom_closed());
+        }
         Ok(Ok(None)) => return selected_tcp_raise(call, ExceptionSpec::Badarg),
         Ok(Err(reason)) => return selected_tcp_raise(call, reason),
         Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
@@ -2894,8 +2988,17 @@ pub fn bif_send_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let resource = match args.with_term_ref(0, selected_tcp_resource_arg) {
-        Ok(Ok(Some(resource))) => resource,
+    let resource = match args.with_term_ref(0, selected_tcp_socket_input) {
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::Live {
+            resource,
+            identity: _identity,
+        }))) => resource,
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::UnresolvedPort(_)))) => {
+            return dreamvm_bif_traits::NativeOutcome::NotHandled;
+        }
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::ClosedPort(_port)))) => {
+            return selected_tcp_error(call, args, atom_closed());
+        }
         Ok(Ok(None)) => return selected_tcp_raise(call, ExceptionSpec::Badarg),
         Ok(Err(reason)) => return selected_tcp_raise(call, reason),
         Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
@@ -3265,8 +3368,17 @@ fn selected_tcp_recv<'call>(
     length: usize,
     timeout: Option<u64>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let resource = match args.with_term_ref(0, selected_tcp_resource_arg) {
-        Ok(Ok(Some(resource))) => resource,
+    let resource = match args.with_term_ref(0, selected_tcp_socket_input) {
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::Live {
+            resource,
+            identity: _identity,
+        }))) => resource,
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::UnresolvedPort(_)))) => {
+            return dreamvm_bif_traits::NativeOutcome::NotHandled;
+        }
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::ClosedPort(_port)))) => {
+            return selected_tcp_error(call, args, atom_closed());
+        }
         Ok(Ok(None)) => return selected_tcp_raise(call, ExceptionSpec::Badarg),
         Ok(Err(reason)) => return selected_tcp_raise(call, reason),
         Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
@@ -3416,6 +3528,12 @@ pub fn bif_close_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if matches!(
+        args.with_term_ref(0, |value| value.as_port()),
+        Ok(Ok(Some(_)))
+    ) {
+        return dreamvm_bif_traits::NativeOutcome::NotHandled;
+    }
     let resource = args.with_term_ref(0, |socket| match socket.with_resource(|_| ()) {
         Ok(Some(())) => socket.retain_resource(),
         Ok(None) => Ok(None),
@@ -3498,8 +3616,17 @@ pub fn bif_shutdown_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let resource = match args.with_term_ref(0, selected_tcp_resource_arg) {
-        Ok(Ok(Some(resource))) => resource,
+    let resource = match args.with_term_ref(0, selected_tcp_socket_input) {
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::Live {
+            resource,
+            identity: _identity,
+        }))) => resource,
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::UnresolvedPort(_)))) => {
+            return dreamvm_bif_traits::NativeOutcome::NotHandled;
+        }
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::ClosedPort(_port)))) => {
+            return selected_tcp_error(call, args, atom_closed());
+        }
         Ok(Ok(None)) => return selected_tcp_raise(call, ExceptionSpec::FunctionClause),
         Ok(Err(reason)) => return selected_tcp_raise(call, reason),
         Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
@@ -3540,6 +3667,12 @@ pub fn bif_inet_close_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if matches!(
+        args.with_term_ref(0, |value| value.as_port()),
+        Ok(Ok(Some(_)))
+    ) {
+        return dreamvm_bif_traits::NativeOutcome::NotHandled;
+    }
     let resource = match args.with_term_ref(0, selected_tcp_resource_arg) {
         Ok(Ok(Some(resource))) => resource,
         Ok(Ok(None)) => return selected_tcp_raise(call, ExceptionSpec::FunctionClause),
@@ -4112,9 +4245,12 @@ fn selected_tcp_setopt_active(
             } else if mode.is_active() {
                 let handle =
                     tokio::runtime::Handle::try_current().map_err(|_| atom_no_runtime())?;
-                let delivery =
-                    socket_delivery::register(owner.clone(), resource.clone(), SocketKind::Tcp)
-                        .ok_or(atom_einval())?;
+                let delivery = socket_delivery::register(
+                    owner.clone(),
+                    crate::classic_port::socket_identity(resource),
+                    SocketKind::Tcp,
+                )
+                .ok_or(atom_einval())?;
                 let (tx, rx) = std::sync::mpsc::channel();
                 if !socket_delivery::arm(delivery, mode, owner.clone(), Some(rx)) {
                     socket_delivery::deregister(delivery);
@@ -4127,7 +4263,11 @@ fn selected_tcp_setopt_active(
                 spawn_socket_reader(inner, tx, socket_delivery::waker(), &handle);
             }
             if notify_passive {
-                socket_delivery::notify_passive(owner, resource.clone(), SocketKind::Tcp);
+                socket_delivery::notify_passive(
+                    owner,
+                    crate::classic_port::socket_identity(resource),
+                    SocketKind::Tcp,
+                );
             }
         }
         return Ok(());
@@ -4142,7 +4282,11 @@ fn selected_tcp_setopt_active(
         .with_value(|state| state.set_listen_active(mode))
         .map_err(|_| atom_einval())?;
     if notify_passive && let Some(owner) = owner {
-        socket_delivery::notify_passive(owner, resource.clone(), SocketKind::Tcp);
+        socket_delivery::notify_passive(
+            owner,
+            crate::classic_port::socket_identity(resource),
+            SocketKind::Tcp,
+        );
     }
     Ok(())
 }
@@ -4268,8 +4412,17 @@ pub fn bif_setopts_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let resource = match args.with_term_ref(0, selected_tcp_resource_arg) {
-        Ok(Ok(Some(resource))) => resource,
+    let resource = match args.with_term_ref(0, selected_tcp_socket_input) {
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::Live {
+            resource,
+            identity: _identity,
+        }))) => resource,
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::UnresolvedPort(_)))) => {
+            return dreamvm_bif_traits::NativeOutcome::NotHandled;
+        }
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::ClosedPort(_port)))) => {
+            return selected_tcp_error(call, args, atom_einval());
+        }
         Ok(Ok(None)) => return selected_tcp_raise(call, ExceptionSpec::FunctionClause),
         Ok(Err(error)) => return selected_tcp_raise(call, error),
         Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
@@ -4553,8 +4706,17 @@ fn selected_tcp_endpoint<'call>(
     query: SelectedTcpEndpointQuery,
     shape: SelectedTcpEndpointShape,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let resource = match args.with_term_ref(0, selected_tcp_resource_arg) {
-        Ok(Ok(Some(resource))) => resource,
+    let resource = match args.with_term_ref(0, selected_tcp_socket_input) {
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::Live {
+            resource,
+            identity: _identity,
+        }))) => resource,
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::UnresolvedPort(_)))) => {
+            return dreamvm_bif_traits::NativeOutcome::NotHandled;
+        }
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::ClosedPort(_port)))) => {
+            return selected_tcp_error(call, args, atom_einval());
+        }
         Ok(Ok(None)) => return selected_tcp_raise(call, ExceptionSpec::Badarg),
         Ok(Err(reason)) => return selected_tcp_raise(call, reason),
         Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),

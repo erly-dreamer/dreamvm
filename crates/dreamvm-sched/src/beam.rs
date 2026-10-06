@@ -2114,6 +2114,10 @@ impl Scheduler {
             kernel.state().identity_domain().clone(),
             term_domain_owner,
         ));
+        env.tcp_registry.bind_classic_membership(
+            kernel.state().identity_domain().clone(), io.port_table.selected_port_membership());
+        env.udp_registry.bind_classic_membership(
+            kernel.state().identity_domain().clone(), io.port_table.selected_port_membership());
         kernel.state().pid_directory_handle().bind_trace_lifecycle(&env.trace_lifecycle);
         let mut trace_owners = env.trace_lifecycle.try_set_owners(1)
             .expect("primary assembly admits its trace control owner");

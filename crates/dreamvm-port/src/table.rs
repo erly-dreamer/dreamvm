@@ -251,6 +251,7 @@ pub struct PreparedClassicPortAdmission {
     owner: DreamPid,
     live_reservation: Option<SelectedPortLiveReservation>,
     staged_resource: Option<dreamvm_bif_inet::ClassicPortResource>,
+    membership: Arc<dyn dreamvm_resources::port_membership::SelectedPortMembership>,
     monitors: Arc<dreamvm_bif_inet::InetMonitorRegistry>,
     deliveries: Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
     activity_source: dreamvm_resources::port_profile::PortActivitySource,
@@ -288,6 +289,7 @@ impl PreparedClassicPortAdmission {
             activity_source,
             birth_activity,
             staged_resource,
+            membership,
         } = self;
         let mut first = None;
         macro_rules! retire {
@@ -306,6 +308,7 @@ impl PreparedClassicPortAdmission {
             };
         }
         retire!(staged_resource);
+        retire!(membership);
         retire!(birth_activity);
         retire!(activity_source);
         retire!(monitors);
@@ -1758,6 +1761,7 @@ pub struct PortTable {
     /// never outlive the port it names.
     owner_unlinked: HashSet<u64>,
     id_gen: PortIdGenerator,
+    membership: Arc<dyn dreamvm_resources::port_membership::SelectedPortMembership>,
     /// Pending owner-delivery messages across OS and linked-in ports.
     ///
     /// Reader tasks increment this after queueing an OS-port message; ram-file
@@ -2266,6 +2270,8 @@ impl PortTable {
         identity_domain: VmIdentityDomain,
     ) -> Self {
         let data_notify = Arc::new(Notify::new());
+        let membership: Arc<dyn dreamvm_resources::port_membership::SelectedPortMembership> =
+            Arc::new(id_gen.clone());
         Self {
             identity_domain,
             environment,
@@ -2282,6 +2288,7 @@ impl PortTable {
             )),
             port_data: HashMap::new(),
             owner_unlinked: HashSet::new(),
+            membership,
             id_gen,
             pending_messages: Arc::new(AtomicUsize::new(0)),
             data_notify,
@@ -2580,6 +2587,7 @@ impl PortTable {
             owner,
             live_reservation: Some(live_reservation),
             staged_resource: None,
+            membership: Arc::clone(&self.membership),
             monitors,
             deliveries,
         })
@@ -2641,6 +2649,7 @@ impl PortTable {
             route.clone(),
             admission.port.clone(),
             admission.identity_domain().clone(),
+            Arc::clone(&admission.membership),
             Arc::clone(&admission.monitors),
             Arc::clone(&admission.deliveries),
         )
@@ -2699,6 +2708,14 @@ impl PortTable {
         );
         live_reservation.commit(key);
         Ok(port)
+    }
+
+    /// Borrow the original canonical live index before any classic host effect.
+    #[doc(hidden)]
+    pub fn selected_port_membership(
+        &self,
+    ) -> Arc<dyn dreamvm_resources::port_membership::SelectedPortMembership> {
+        Arc::clone(&self.membership)
     }
 
     /// Borrow a weak provider locator from an exact canonical live seat.

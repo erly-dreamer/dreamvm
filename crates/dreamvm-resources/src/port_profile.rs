@@ -76,6 +76,13 @@ impl PortActivitySource {
         }
     }
 
+    /// Borrow the original canonical port retained by this source.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn port(&self) -> &Port {
+        &self.port
+    }
+
     /// Compare the original source custody without replacing its accounting.
     #[must_use]
     pub fn same_source(&self, other: &Self) -> bool {

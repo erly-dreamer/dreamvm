@@ -29,8 +29,8 @@ pub fn file_sendfile_5_selected<'call>(
             .raise(ExceptionSpec::RustPanic)
             .expect("file caller terminal");
     }
-    let reference = match args.with_term_ref(1, |socket| socket.retain_resource()) {
-        Ok(Ok(Some(reference))) => reference,
+    let input = match args.with_term_ref(1, dreamvm_bif_inet::project_selected_classic_socket) {
+        Ok(Ok(Some(input))) => input,
         Ok(Ok(None)) => return NativeOutcome::NotHandled,
         _ => {
             return call
@@ -38,7 +38,7 @@ pub fn file_sendfile_5_selected<'call>(
                 .expect("socket projection terminal");
         }
     };
-    let Some(socket) = dreamvm_bif_inet::select_classic_sendfile_socket(&reference) else {
+    let Some(socket) = dreamvm_bif_inet::select_classic_sendfile_input(&input) else {
         return NativeOutcome::NotHandled;
     };
     let raw = args.with_term_ref(

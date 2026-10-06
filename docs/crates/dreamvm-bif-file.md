@@ -659,3 +659,10 @@ partial writes advance only their successfully written prefix. Cancellation
 retires the async writer and leaves an in-flight read owning its own descriptor
 and buffer. It cannot perform a later socket write. Results remain semantic
 byte counts or errors until the resumed caller installs its reply.
+
+Classic sendfile projects the socket through the current provider VM's typed
+input qualifier. Its original socket root remains occupied through descriptor
+validation and terminal publication. A qualified closed Port preserves the
+existing file/controller and socket error order; an unfamiliar live linked
+port retains the shipped wrapper. No Resource identity is fabricated for a
+closed Port, and the transfer borrows the canonical socket's same backing.

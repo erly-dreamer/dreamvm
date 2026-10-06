@@ -738,6 +738,10 @@ impl UdpSocketState {
 
 /// Live UDP resources owned by one VM.
 pub struct UdpRegistry {
+    classic_membership: std::sync::OnceLock<(
+        dreamvm_term::VmIdentityDomain,
+        Arc<dyn dreamvm_resources::port_membership::SelectedPortMembership>,
+    )>,
     classic_ports: StdMutex<
         HashMap<
             dreamvm_term::Port,
@@ -751,6 +755,32 @@ pub struct UdpRegistry {
 }
 
 impl UdpRegistry {
+    /// Install the original canonical live observer once during VM assembly.
+    ///
+    /// # Panics
+    /// Panics if the provider is rebound to another membership authority.
+    #[doc(hidden)]
+    pub fn bind_classic_membership(
+        &self,
+        domain: dreamvm_term::VmIdentityDomain,
+        membership: Arc<dyn dreamvm_resources::port_membership::SelectedPortMembership>,
+    ) {
+        assert!(
+            self.classic_membership.set((domain, membership)).is_ok(),
+            "one provider binds one original canonical membership index"
+        );
+    }
+
+    /// Classify an exact current-domain port using the original committed index.
+    /// A live weak miss belongs to another port backend, not a closed socket.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn classic_port_is_live(&self, port: &dreamvm_term::Port) -> Option<bool> {
+        let (domain, membership) = self.classic_membership.get()?;
+        let id = port.local_parts(domain)?;
+        Some(membership.is_live(id))
+    }
+
     /// Reserve only derived lookup capacity for the canonical pending seat.
     /// The original seat owns rollback; this row is not port membership.
     ///
@@ -853,6 +883,7 @@ impl UdpRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            classic_membership: std::sync::OnceLock::new(),
             classic_ports: StdMutex::new(HashMap::new()),
             sockets: StdMutex::new(HashMap::new()),
         }
@@ -954,6 +985,21 @@ pub(crate) fn publish_selected_sctp_resource(resource: Resource<UdpSocketState>)
 }
 
 pub(crate) fn lookup_udp(rref: &dreamvm_term::ResourceRef) -> Option<Resource<UdpSocketState>> {
+    if !rref.is_closed() {
+        let resource = Resource::<UdpSocketState>::from_resource_ref(rref).ok();
+        if let Some(resource) = resource {
+            let port = resource
+                .with_value(|state| state.classic_activity().map(|source| source.port().clone()))
+                .ok()
+                .flatten();
+            if let Some(port) = port
+                && crate::classic_port::current_classic_resource(&port)
+                    .is_some_and(|current| current.ptr_eq(rref))
+            {
+                return Some(resource);
+            }
+        }
+    }
     let key = rref.as_ptr() as usize;
     current_or_standalone_udp_registry().get(key)
 }
@@ -2268,6 +2314,12 @@ pub fn bif_inet_udp_close_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if matches!(
+        args.with_term_ref(0, |value| value.as_port()),
+        Ok(Ok(Some(_)))
+    ) {
+        return dreamvm_bif_traits::NativeOutcome::NotHandled;
+    }
     let resource = args.with_term_ref(0, |socket| socket.retain_resource());
     let resource = match resource {
         Ok(Ok(resource)) => resource,
@@ -2303,6 +2355,12 @@ pub fn bif_udp_close_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if matches!(
+        args.with_term_ref(0, |value| value.as_port()),
+        Ok(Ok(Some(_)))
+    ) {
+        return dreamvm_bif_traits::NativeOutcome::NotHandled;
+    }
     let resource = args.with_term_ref(0, |socket| match socket.with_resource(|_| ()) {
         Ok(Some(())) => socket.retain_resource(),
         Ok(None) => Ok(None),
@@ -2526,8 +2584,17 @@ pub fn bif_udp_send_3_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let resource = match args.with_term_ref(0, |socket| socket.retain_resource()) {
-        Ok(Ok(Some(resource))) => resource,
+    let resource = match args.with_term_ref(0, crate::classic_port::selected_socket_input) {
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::Live {
+            resource,
+            identity: _identity,
+        }))) => resource,
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::UnresolvedPort(_)))) => {
+            return dreamvm_bif_traits::NativeOutcome::NotHandled;
+        }
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::ClosedPort(_port)))) => {
+            return selected_udp_error_terminal(call, args, atom_closed());
+        }
         Ok(Ok(None)) => return selected_udp_close_raise(call, ExceptionSpec::Badarg),
         Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
         | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
@@ -2556,8 +2623,49 @@ pub fn bif_udp_send_4_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let resource = match args.with_term_ref(0, |socket| socket.retain_resource()) {
-        Ok(Ok(Some(resource))) => resource,
+    let resource = match args.with_term_ref(0, crate::classic_port::selected_socket_input) {
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::Live {
+            resource,
+            identity: _identity,
+        }))) => resource,
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::UnresolvedPort(_)))) => {
+            return dreamvm_bif_traits::NativeOutcome::NotHandled;
+        }
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::ClosedPort(_port)))) => {
+            // gen_udp's two-field destination clause checks redundant PortZero
+            // before inet_db lookup. Other host forms delegate to send/5 with
+            // an empty ancillary list, whose lookup precedes address parsing.
+            let pair = match args.with_term_ref(1, |value| value.tuple_arity()) {
+                Ok(Ok(arity)) => arity == Some(2),
+                _ => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+            };
+            if pair {
+                match args.with_term_ref(2, |value| value.integer_sign_magnitude()) {
+                    Ok(Ok(dreamvm_bif_traits::TermIntegerSignMagnitude::Nonnegative(0))) => {}
+                    Ok(Ok(
+                        dreamvm_bif_traits::TermIntegerSignMagnitude::Nonnegative(_)
+                        | dreamvm_bif_traits::TermIntegerSignMagnitude::Negative(_)
+                        | dreamvm_bif_traits::TermIntegerSignMagnitude::PositiveOverflow
+                        | dreamvm_bif_traits::TermIntegerSignMagnitude::NegativeOverflow,
+                    )) => return selected_udp_error_terminal(call, args, atom_einval()),
+                    Ok(Ok(_)) => match args.with_term_ref(2, |value| value.class()) {
+                        Ok(Ok(
+                            dreamvm_term::LexicalTermClass::Nil
+                            | dreamvm_term::LexicalTermClass::ListCell,
+                        )) => {}
+                        Ok(Ok(_)) => {
+                            return selected_udp_close_raise(
+                                call,
+                                ExceptionSpec::ErrorName("if_clause"),
+                            );
+                        }
+                        _ => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+                    },
+                    _ => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+                }
+            }
+            return selected_udp_error_terminal(call, args, atom_closed());
+        }
         Ok(Ok(None)) => return selected_udp_close_raise(call, ExceptionSpec::Badarg),
         Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
         | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
@@ -2944,8 +3052,25 @@ pub fn bif_udp_recv_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let resource = match args.with_term_ref(0, |socket| socket.retain_resource()) {
-        Ok(Ok(Some(resource))) => resource,
+    let resource = match args.with_term_ref(0, crate::classic_port::selected_socket_input) {
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::Live {
+            resource,
+            identity: _identity,
+        }))) => resource,
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::UnresolvedPort(_)))) => {
+            return dreamvm_bif_traits::NativeOutcome::NotHandled;
+        }
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::ClosedPort(_port)))) => {
+            match args.with_term_ref(1, selected_udp_recv_length) {
+                Ok(Ok(SelectedUdpRecvLength::NotInteger)) => {
+                    return selected_udp_close_raise(call, ExceptionSpec::FunctionClause);
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(failure)) => return selected_udp_parse_raise(call, failure),
+                Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+            }
+            return selected_udp_error_terminal(call, args, atom_closed());
+        }
         Ok(Ok(None)) => return selected_udp_close_raise(call, ExceptionSpec::FunctionClause),
         Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
         | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
@@ -3255,8 +3380,17 @@ pub fn bif_udp_recv_3_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let resource = match args.with_term_ref(0, |socket| socket.retain_resource()) {
-        Ok(Ok(Some(resource))) => resource,
+    let resource = match args.with_term_ref(0, crate::classic_port::selected_socket_input) {
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::Live {
+            resource,
+            identity: _identity,
+        }))) => resource,
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::UnresolvedPort(_)))) => {
+            return dreamvm_bif_traits::NativeOutcome::NotHandled;
+        }
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::ClosedPort(_port)))) => {
+            return selected_udp_error_terminal(call, args, atom_closed());
+        }
         Ok(Ok(None)) => return selected_udp_close_raise(call, ExceptionSpec::FunctionClause),
         Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
         | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
@@ -3436,8 +3570,17 @@ pub fn bif_udp_connect_3_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let resource = match args.with_term_ref(0, |socket| socket.retain_resource()) {
-        Ok(Ok(Some(resource))) => resource,
+    let resource = match args.with_term_ref(0, crate::classic_port::selected_socket_input) {
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::Live {
+            resource,
+            identity: _identity,
+        }))) => resource,
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::UnresolvedPort(_)))) => {
+            return dreamvm_bif_traits::NativeOutcome::NotHandled;
+        }
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::ClosedPort(_port)))) => {
+            return selected_udp_error_terminal(call, args, atom_closed());
+        }
         Ok(Ok(None)) => return selected_udp_close_raise(call, ExceptionSpec::Badarg),
         Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
         | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
@@ -3687,8 +3830,17 @@ pub fn bif_udp_send_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let resource = match args.with_term_ref(0, |socket| socket.retain_resource()) {
-        Ok(Ok(Some(resource))) => resource,
+    let resource = match args.with_term_ref(0, crate::classic_port::selected_socket_input) {
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::Live {
+            resource,
+            identity: _identity,
+        }))) => resource,
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::UnresolvedPort(_)))) => {
+            return dreamvm_bif_traits::NativeOutcome::NotHandled;
+        }
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::ClosedPort(_port)))) => {
+            return selected_udp_error_terminal(call, args, atom_closed());
+        }
         Ok(Ok(None)) => return selected_udp_close_raise(call, ExceptionSpec::Badarg),
         Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
         | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
@@ -3854,8 +4006,24 @@ pub fn bif_udp_send_5_selected<'call>(
         Ok(Err(failure)) => return selected_udp_parse_raise(call, failure),
         Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
     };
-    let resource = match args.with_term_ref(0, |socket| socket.retain_resource()) {
-        Ok(Ok(Some(resource))) => resource,
+    let resource = match args.with_term_ref(0, crate::classic_port::selected_socket_input) {
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::Live {
+            resource,
+            identity: _identity,
+        }))) => resource,
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::UnresolvedPort(_)))) => {
+            return dreamvm_bif_traits::NativeOutcome::NotHandled;
+        }
+        Ok(Ok(Some(crate::classic_port::SelectedSocketInput::ClosedPort(_port)))) => {
+            match args.with_term_ref(3, |value| value.class()) {
+                Ok(Ok(
+                    dreamvm_term::LexicalTermClass::Nil | dreamvm_term::LexicalTermClass::ListCell,
+                )) => {}
+                Ok(Ok(_)) => return selected_udp_close_raise(call, ExceptionSpec::FunctionClause),
+                _ => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+            }
+            return selected_udp_error_terminal(call, args, atom_closed());
+        }
         Ok(Ok(None)) => return selected_udp_close_raise(call, ExceptionSpec::Badarg),
         Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
         | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
@@ -4134,7 +4302,7 @@ pub(crate) fn apply_selected_udp_setopt(
                             tokio::runtime::Handle::try_current().map_err(|_| atom_no_runtime())?;
                         let delivery = socket_delivery::register(
                             owner.clone(),
-                            resource.clone(),
+                            crate::classic_port::socket_identity(resource),
                             SocketKind::Udp,
                         )
                         .ok_or(atom_einval())?;
@@ -4150,7 +4318,11 @@ pub(crate) fn apply_selected_udp_setopt(
                         spawn_udp_reader(inner, tx, socket_delivery::waker(), &handle);
                     }
                     if notify_passive {
-                        socket_delivery::notify_passive(owner, resource.clone(), SocketKind::Udp);
+                        socket_delivery::notify_passive(
+                            owner,
+                            crate::classic_port::socket_identity(resource),
+                            SocketKind::Udp,
+                        );
                     }
                 }
             }

@@ -189,6 +189,12 @@ impl PortIdGenerator {
     }
 }
 
+impl dreamvm_resources::port_membership::SelectedPortMembership for PortIdGenerator {
+    fn is_live(&self, id: u64) -> bool {
+        self.selected_port_is_live(id)
+    }
+}
+
 impl Default for PortIdGenerator {
     fn default() -> Self {
         Self::new()

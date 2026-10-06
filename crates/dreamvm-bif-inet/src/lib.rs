@@ -90,7 +90,10 @@ pub use classic_birth::{
     ClassicLocatorAdmissionFailure, PreparedClassicBirth, PreparedClassicLocatorPublication,
 };
 #[doc(hidden)]
-pub use classic_port::{ClassicPortLocator, ClassicPortResource};
+pub use classic_port::{
+    ClassicPortLocator, ClassicPortResource, SelectedSocketInput as SelectedClassicSocketInput,
+    project_selected_classic_socket,
+};
 mod atoms;
 
 // Native `inet:getifaddrs/0` host-interface enumeration. Carries its own
@@ -210,4 +213,6 @@ pub use udp::close_owned_udp_for_owner_with_owned_reason;
 pub use trap::trap_io;
 
 #[doc(hidden)]
-pub use tcp::{SelectedClassicSendfileSocket, select_classic_sendfile_socket};
+pub use tcp::{
+    SelectedClassicSendfileSocket, select_classic_sendfile_input, select_classic_sendfile_socket,
+};

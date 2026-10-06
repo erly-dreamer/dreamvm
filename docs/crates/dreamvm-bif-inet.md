@@ -1661,3 +1661,20 @@ separate quantities. Active `deliver=port` readers count the emitted packet
 body before mailbox enqueue; term delivery adds no driver input bytes, matching
 OTP `io.c` and `inet_drv.c`. This TCP prefix does not supply complete UDP or
 passive port-delivery accounting and does not activate full classic port info.
+
+### Canonical classic operand projection
+
+Classic provider inputs retain their original Port or Resource identity through
+qualification. The current VM's derived weak locator resolves only the same
+canonical backing. Resource aliases to a classic backing also require that
+current locator and exact allocation identity; an activity source alone does
+not authorize a foreign VM's resource. A weak miss consults the original
+canonical live index. An absent port selects the called wrapper's closed
+result, while an unfamiliar live linked port keeps its genuine backend.
+
+Controlling-process quiescence and pause retain the original delivery identity
+and registry domain. Mailbox Port matching qualifies that domain before wire
+equality. Resource matching keeps its allocation identity. Active rearming and
+passive notices obtain the original Port from the same immutable activity
+source. Lower close providers decline Port inputs; the original scheduler
+request owns canonical table close and its result publication.
