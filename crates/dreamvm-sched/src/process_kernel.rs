@@ -43427,6 +43427,101 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         );
                     }
                 };
+                if let Some(home) = port_table.selected_port_home(&port)
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                {
+                    if task.pending_resident_materialization.try_admit().is_err() {
+                        return Ok(RunningSelectedPortSettlement::Retry {
+                            request: pending_request.take().restore_recipe(ResidentPortCallRecipe::CommandOwned {
+                                target_argument, data_argument, options_argument,
+                            }),
+                        });
+                    }
+                let argument = data_argument;
+                {
+            use crate::root_inventory::{
+                RunningResidentDirectPortDetachFailure as DetachFailure,
+                RunningResidentDirectPortDetachOutcome as DetachOutcome,
+            };
+            // A completed immutable source needs no further source work.
+            if !task
+                .interp
+                .direct_port_source_ready(pending_request.as_ref())?
+            {
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let progress = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        inventory.advance_resident_direct_port_source_detach(
+                            heap_scope,
+                            term_lease,
+                            pending_request.as_ref(),
+                            argument,
+                        )
+                    },
+                );
+                let retry = match progress {
+                    Ok(Ok(DetachOutcome::Retry { work_charged })) => {
+                        task.interp
+                            .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                        true
+                    }
+                    Ok(Ok(DetachOutcome::SourcesReady { work_charged })) => {
+                        task.interp
+                            .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                        false
+                    }
+                    Ok(Err(DetachFailure::Request(failure))) => {
+                        task.interp.cancel_direct_port_source();
+                        return Err(failure);
+                    }
+                    Ok(Err(DetachFailure::Source {
+                        failure,
+                        work_charged,
+                        retry_safe,
+                    })) => {
+                        task.interp
+                            .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                        if !retry_safe {
+                            let _ = failure;
+                            task.interp.cancel_direct_port_source();
+                            return Err(ResidentStatelessBifFailure::TerminalInstall);
+                        }
+                        true
+                    }
+                    Err(_) => true,
+                };
+                if retry {
+                    return Ok(RunningSelectedPortSettlement::Retry {
+                        request: pending_request.take().restore_recipe(ResidentPortCallRecipe::CommandOwned { target_argument, data_argument, options_argument }),
+                    });
+                }
+            }
+        }
+                    let data = task.interp.take_direct_port_source(pending_request.as_ref())?
+                        .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+                let completion = dreamvm_node_substrate::ResidentHostEffects::bind(
+                    self.classic_datagram_home.as_ref()
+                        .expect("production Port calls retain original caller ingress").clone(),
+                    self.process().pid.clone(), self.schedule_directory_generation(),
+                );
+                let request = pending_request.take();
+                let source = dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                    port: port.clone(), resume_ip: request.resume_ip(),
+                    call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall::CommandSource { data, policy, return_role: dreamvm_port::ResidentPortReturnRole::True }, completion: completion.into(),
+                };
+                return Ok(RunningSelectedPortSettlement::PortHome(
+                    crate::port_home_operation::PendingResidentPortHome {
+                        port, home, request: Some(request),
+                        phase: crate::port_home_operation::PortHomePhase::Admission(source),
+                    },
+                ));
+                }
                 if !port_table.is_port_open(&port).unwrap_or(false) {
                     return self.finish_running_selected_port_error(
                         task,
@@ -43729,6 +43824,36 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         port
                     }
                 };
+                if let Some(home) = port_table.selected_port_home(&port)
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                {
+                    if task.pending_resident_materialization.try_admit().is_err() {
+                        return Ok(RunningSelectedPortSettlement::Retry {
+                            request: pending_request.take().restore_recipe(ResidentPortCallRecipe::ControlOwned {
+                                target: dreamvm_interp::ResidentPortTarget::Port(port), operation, data_argument,
+                            }),
+                        });
+                    }
+                    let (data, _) = self.decode_running_selected_port_command(
+                        task, heap_scope, pending_request.as_ref(), data_argument, None,
+                    )?;
+                let completion = dreamvm_node_substrate::ResidentHostEffects::bind(
+                    self.classic_datagram_home.as_ref()
+                        .expect("production Port calls retain original caller ingress").clone(),
+                    self.process().pid.clone(), self.schedule_directory_generation(),
+                );
+                let request = pending_request.take();
+                let source = dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                    port: port.clone(), resume_ip: request.resume_ip(),
+                    call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall::Control { operation, data }, completion: completion.into(),
+                };
+                return Ok(RunningSelectedPortSettlement::PortHome(
+                    crate::port_home_operation::PendingResidentPortHome {
+                        port, home, request: Some(request),
+                        phase: crate::port_home_operation::PortHomePhase::Admission(source),
+                    },
+                ));
+                }
                 const INET_REQ_SUBSCRIBE_CONTROL: u32 = 0x03f1_a318;
                 if operation == INET_REQ_SUBSCRIBE_CONTROL {
                     let (data, _) = self.decode_running_selected_port_command(

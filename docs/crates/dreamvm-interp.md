@@ -2491,3 +2491,8 @@ prim_inet close and its canonical self-signal service. OTP-29.0.5 inet:tcp_close
 removes one tcp_closed after close; inet:udp_close skips close when its first
 zero-time receive finds udp_closed. prim_inet:close_port removes one trapped
 EXIT after close. Native Resource close remains the selected provider path.
+
+Public port command, close, connect, control and info run their pinned
+erlang.erl wrappers. Their private erts_internal calls retain the original
+selected request and use the immutable Port home for table effects; wrapper
+receives and sentinel-to-exception translation remain ordinary bytecode.
