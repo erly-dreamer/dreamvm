@@ -94,6 +94,26 @@ pub struct ClassicPortInfoSnapshot {
 }
 
 impl ClassicPortResource {
+    /// Observe the family module used by inet_db in this exact backing.
+    /// This borrows immutable birth metadata before publication loans.
+    #[must_use]
+    pub fn backend_module(&self) -> Option<&'static str> {
+        match &self.resource {
+            ClassicResource::Listener(resource) => resource
+                .with_value(ListenerState::classic_backend_module)
+                .ok()
+                .flatten(),
+            ClassicResource::Connected(resource) => resource
+                .with_value(SocketState::classic_backend_module)
+                .ok()
+                .flatten(),
+            ClassicResource::Datagram(resource) => resource
+                .with_value(UdpSocketState::classic_backend_module)
+                .ok()
+                .flatten(),
+        }
+    }
+
     /// Observe the same live backing's owner, driver counters, and output queue.
     /// Missing activity custody or inaccessible native state refuses the snapshot.
     #[must_use]

@@ -216,3 +216,8 @@ pub use trap::trap_io;
 pub use tcp::{
     SelectedClassicSendfileSocket, select_classic_sendfile_input, select_classic_sendfile_socket,
 };
+
+#[doc(hidden)]
+pub use udp::{
+    ClassicUdpCommandDisposition, PreparedClassicUdpCommand, prepare_classic_udp_command,
+};

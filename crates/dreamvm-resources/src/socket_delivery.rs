@@ -234,6 +234,15 @@ pub enum SocketMessage {
     /// This is queued independently of a reader registration so `{active, 0}`
     /// also works on a socket that has never been active.
     Passive,
+    /// One accepted ordinary output queue subscription reached zero.
+    EmptyOutQueue,
+    /// Exact raw classic command completion, addressed to its original caller.
+    InetReply {
+        /// Original same-VM caller reference.
+        reference: dreamvm_term::Ref,
+        /// Result of the accepted driver callback.
+        result: Result<(), erly_symbols::Atom>,
+    },
     /// A UDP datagram arrived (active-mode `gen_udp`).
     ///
     /// Carried separately from `Data` because the `{udp, S, IP, Port, Data}`
@@ -810,12 +819,93 @@ struct RegistryInner {
     next_id: u64,
     sockets: HashMap<u64, SocketRegistration>,
     pending_passive: VecDeque<PendingPassive>,
+    reserved_notices: usize,
 }
 
 struct PendingPassive {
     owner: Pid,
     socket: SocketIdentity,
     kind: SocketKind,
+    notice: PreparedSocketNoticeKind,
+}
+
+#[derive(Clone)]
+enum PreparedSocketNoticeKind {
+    Passive,
+    EmptyOut,
+    InetReply {
+        reference: dreamvm_term::Ref,
+        result: Option<Result<(), erly_symbols::Atom>>,
+    },
+}
+
+/// Original destination and reserved existing notice-queue seat.
+/// Cancellation releases the scalar credit without publishing a notice.
+#[doc(hidden)]
+pub struct PreparedSocketNotice {
+    registry: Arc<SocketDeliveryRegistry>,
+    pending: Option<PendingPassive>,
+}
+impl std::fmt::Debug for PreparedSocketNotice {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("PreparedSocketNotice")
+            .finish_non_exhaustive()
+    }
+}
+impl PreparedSocketNotice {
+    /// Fill the original raw command's typed result after its host effect.
+    pub fn commit_inet_reply(mut self, result: Result<(), erly_symbols::Atom>) {
+        let PreparedSocketNoticeKind::InetReply { result: slot, .. } = &mut self
+            .pending
+            .as_mut()
+            .expect("one original notice remains admitted")
+            .notice
+        else {
+            panic!("an inet reply fills only its original command credit");
+        };
+        assert!(slot.is_none());
+        *slot = Some(result);
+        self.commit();
+    }
+    /// Publish the original preadmitted notice without allocating under the queue lock.
+    pub fn commit(mut self) {
+        {
+            let mut reg = self
+                .registry
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let pending = self
+                .pending
+                .take()
+                .expect("one notice consumes its original credit");
+            assert!(!matches!(
+                &pending.notice,
+                PreparedSocketNoticeKind::InetReply { result: None, .. }
+            ));
+            assert!(reg.reserved_notices > 0);
+            reg.reserved_notices -= 1;
+            assert!(reg.pending_passive.len() < reg.pending_passive.capacity());
+            reg.pending_passive.push_back(pending);
+            self.registry
+                .pending_passive_count
+                .store(reg.pending_passive.len(), Ordering::Relaxed);
+        }
+        self.registry.waker().wake();
+    }
+}
+impl Drop for PreparedSocketNotice {
+    fn drop(&mut self) {
+        if self.pending.is_some() {
+            let mut reg = self
+                .registry
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(reg.reserved_notices > 0);
+            reg.reserved_notices -= 1;
+        }
+    }
 }
 
 impl SocketDeliveryRegistry {
@@ -834,6 +924,7 @@ impl SocketDeliveryRegistry {
                 next_id: 1,
                 sockets: HashMap::new(),
                 pending_passive: VecDeque::new(),
+                reserved_notices: 0,
             }),
             registered_count: AtomicUsize::new(0),
             pending_passive_count: AtomicUsize::new(0),
@@ -965,12 +1056,69 @@ impl SocketDeliveryRegistry {
         }
     }
 
-    /// Queue the passive notification produced when a numeric `{active, N}`
-    /// update leaves the accumulated count at zero.
+    /// Reserve the original raw command caller, Port and same-VM Ref before IO.
     ///
-    /// OTP sends this even for zero or negative updates on an already-passive
-    /// socket, so the queue is independent of the active reader registration.
-    /// Returns `false` without mutation when `owner` is not local to this VM.
+    /// # Errors
+    /// Returns storage refusal without publishing a notice.
+    #[doc(hidden)]
+    pub fn prepare_inet_reply_notice(
+        self: &Arc<Self>,
+        owner: Pid,
+        port: dreamvm_term::Port,
+        reference: dreamvm_term::Ref,
+    ) -> Result<PreparedSocketNotice, std::collections::TryReserveError> {
+        assert!(reference.local_parts(&self.identity_domain).is_some());
+        let mut notice = self.prepare_empty_out_notice(owner, port)?;
+        notice
+            .pending
+            .as_mut()
+            .expect("one admitted notice retains its source")
+            .notice = PreparedSocketNoticeKind::InetReply {
+            reference,
+            result: None,
+        };
+        Ok(notice)
+    }
+
+    /// Reserve one original caller and Port before subscribing to output.
+    /// The existing notice queue retains the credit across drains.
+    ///
+    /// # Errors
+    /// Returns storage refusal without subscribing or publishing a notice.
+    #[doc(hidden)]
+    pub fn prepare_empty_out_notice(
+        self: &Arc<Self>,
+        owner: Pid,
+        port: dreamvm_term::Port,
+    ) -> Result<PreparedSocketNotice, std::collections::TryReserveError> {
+        assert!(self.accepts_owner(&owner));
+        let socket = SocketIdentity::Port(port);
+        assert!(socket.accepts_domain(&self.identity_domain));
+        let mut reg = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let additional = reg
+            .reserved_notices
+            .checked_add(1)
+            .expect("notice reservations fit usize");
+        reg.pending_passive.try_reserve(additional)?;
+        reg.reserved_notices = additional;
+        drop(reg);
+        Ok(PreparedSocketNotice {
+            registry: self.clone(),
+            pending: Some(PendingPassive {
+                owner,
+                socket,
+                kind: SocketKind::Tcp,
+                notice: PreparedSocketNoticeKind::EmptyOut,
+            }),
+        })
+    }
+
+    /// Queue the notification when a numeric active update reaches zero.
+    /// This includes updates on a socket that is already passive.
+    /// Returns false without mutation for foreign VM identities.
     pub fn notify_passive(
         &self,
         owner: Pid,
@@ -986,10 +1134,16 @@ impl SocketDeliveryRegistry {
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let additional = reg
+                .reserved_notices
+                .checked_add(1)
+                .expect("notice population fits usize");
+            reg.pending_passive.reserve(additional);
             reg.pending_passive.push_back(PendingPassive {
                 owner,
                 socket,
                 kind,
+                notice: PreparedSocketNoticeKind::Passive,
             });
             self.pending_passive_count
                 .store(reg.pending_passive.len(), Ordering::Relaxed);
@@ -1045,11 +1199,17 @@ impl SocketDeliveryRegistry {
                 owner: registration.owner.clone(),
                 socket: registration.socket.clone(),
                 kind: SocketKind::Sctp,
+                notice: PreparedSocketNoticeKind::Passive,
             });
             (was_once, passive)
         };
         let emit_passive = passive.is_some();
         if let Some(passive) = passive {
+            let additional = reg
+                .reserved_notices
+                .checked_add(1)
+                .expect("notice population fits usize");
+            reg.pending_passive.reserve(additional);
             reg.pending_passive.push_back(passive);
             self.pending_passive_count
                 .store(reg.pending_passive.len(), Ordering::Relaxed);
@@ -1209,24 +1369,35 @@ impl SocketDeliveryRegistry {
             .iter()
             .map(|pending| owner_keep(&pending.owner))
             .collect();
-        let mut keep = VecDeque::new();
-        for (pending, chosen) in std::mem::take(&mut reg.pending_passive)
-            .into_iter()
-            .zip(selected)
-        {
+        // Retain the queue allocation promised to accepted subscription credits.
+        // The original population is visited once, preserving kept FIFO order.
+        for chosen in selected {
+            let pending = reg
+                .pending_passive
+                .pop_front()
+                .expect("one decision names one original notice");
             if chosen {
                 out.push(PendingDelivery {
                     owner: pending.owner,
                     socket: pending.socket,
                     kind: pending.kind,
-                    message: SocketMessage::Passive,
+                    message: match pending.notice {
+                        PreparedSocketNoticeKind::Passive => SocketMessage::Passive,
+                        PreparedSocketNoticeKind::EmptyOut => SocketMessage::EmptyOutQueue,
+                        PreparedSocketNoticeKind::InetReply { reference, result } => {
+                            SocketMessage::InetReply {
+                                reference,
+                                result: result
+                                    .expect("only a completed command publishes its notice"),
+                            }
+                        }
+                    },
                     emit_passive: false,
                 });
             } else {
-                keep.push_back(pending);
+                reg.pending_passive.push_back(pending);
             }
         }
-        reg.pending_passive = keep;
         self.pending_passive_count
             .store(reg.pending_passive.len(), Ordering::Relaxed);
 
@@ -1358,7 +1529,9 @@ impl SocketDeliveryRegistry {
                         s.finished = true;
                         break;
                     }
-                    SocketMessage::Passive => {
+                    notice @ (SocketMessage::Passive
+                    | SocketMessage::EmptyOutQueue
+                    | SocketMessage::InetReply { .. }) => {
                         // Reader tasks do not produce this control variant; it
                         // normally comes from `pending_passive` above. Handle it
                         // defensively if a producer ever sends it through `rx`.
@@ -1366,7 +1539,7 @@ impl SocketDeliveryRegistry {
                             owner: s.owner.clone(),
                             socket: s.socket.clone(),
                             kind: s.kind,
-                            message: SocketMessage::Passive,
+                            message: notice,
                             emit_passive: false,
                         });
                     }
@@ -1743,6 +1916,7 @@ impl DeferredMessageBuilder for SelectedDeferredSocketDataBuilder {
 pub struct SelectedDeferredSocketPassiveBuilder {
     socket: SocketIdentity,
     kind: SocketKind,
+    notice: PreparedSocketNoticeKind,
 }
 
 impl SelectedDeferredSocketPassiveBuilder {
@@ -1757,12 +1931,26 @@ impl SelectedDeferredSocketPassiveBuilder {
         reason = "destination preparation exposes refusal without mutating the retained delivery source"
     )]
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
-        if !matches!(delivery.message, SocketMessage::Passive) {
+        if !matches!(
+            delivery.message,
+            SocketMessage::Passive | SocketMessage::EmptyOutQueue | SocketMessage::InetReply { .. }
+        ) {
             return Err(());
         }
         Ok(Self {
             socket: delivery.socket.clone(),
             kind: delivery.kind,
+            notice: match &delivery.message {
+                SocketMessage::Passive => PreparedSocketNoticeKind::Passive,
+                SocketMessage::EmptyOutQueue => PreparedSocketNoticeKind::EmptyOut,
+                SocketMessage::InetReply { reference, result } => {
+                    PreparedSocketNoticeKind::InetReply {
+                        reference: reference.clone(),
+                        result: Some(result.clone()),
+                    }
+                }
+                _ => unreachable!("the notice shape was qualified above"),
+            },
         })
     }
 
@@ -1771,16 +1959,37 @@ impl SelectedDeferredSocketPassiveBuilder {
     ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
         let socket = self.socket.clone();
         let kind = self.kind;
+        let notice = self.notice.clone();
         let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
             if !roots.is_empty() {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
+            if let PreparedSocketNoticeKind::InetReply { reference, result } = notice {
+                let tag = builder.atom(erly_symbols::Atom::known("inet_reply"))?;
+                let socket = socket.build(builder)?;
+                let reply = match result.expect("a command notice retains its completed result") {
+                    Ok(()) => builder.atom(erly_symbols::Atom::known("ok"))?,
+                    Err(reason) => {
+                        let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                        let reason = builder.atom(reason)?;
+                        builder.tuple(&[error, reason])?
+                    }
+                };
+                let reference = builder.reference(reference)?;
+                let message = builder.tuple(&[tag, socket, reply, reference])?;
+                let messages = builder.tuple(&[message])?;
+                return builder.select_result(messages);
+            }
             let passive_tag = erly_symbols::Atom::from_utf8(
-                match kind {
-                    SocketKind::Tcp => "tcp_passive",
-                    SocketKind::Ssl => "ssl_passive",
-                    SocketKind::Udp => "udp_passive",
-                    SocketKind::Sctp => "sctp_passive",
+                if matches!(notice, PreparedSocketNoticeKind::EmptyOut) {
+                    "empty_out_q"
+                } else {
+                    match kind {
+                        SocketKind::Tcp => "tcp_passive",
+                        SocketKind::Ssl => "ssl_passive",
+                        SocketKind::Udp => "udp_passive",
+                        SocketKind::Sctp => "sctp_passive",
+                    }
                 }
                 .as_bytes(),
             )
@@ -3673,7 +3882,7 @@ mod tests {
 
     #[test]
     fn immediate_passive_notification_needs_no_reader_registration() {
-        let reg = test_registry();
+        let reg = Arc::new(test_registry());
         let owner = test_pid(&reg, 41);
         assert!(reg.notify_passive(owner.clone(), dummy_socket_term(), SocketKind::Udp));
 
@@ -3683,6 +3892,32 @@ mod tests {
         assert_eq!(delivered[0].kind, SocketKind::Udp);
         assert!(!delivered[0].emit_passive);
         assert!(reg.drain().is_empty(), "notification is delivered once");
+
+        let port = reg.identity_domain().mint_port(7).unwrap();
+        let reference = reg.identity_domain().mint_ref([3, 4, 5]).unwrap();
+        let empty = reg
+            .prepare_empty_out_notice(owner.clone(), port.clone())
+            .unwrap();
+        let reply = reg
+            .prepare_inet_reply_notice(owner.clone(), port.clone(), reference.clone())
+            .unwrap();
+        let cancelled = reg.prepare_empty_out_notice(owner.clone(), port).unwrap();
+        drop(cancelled);
+        // Drains and ordinary passive publication keep outstanding credits.
+        assert!(reg.notify_passive(owner.clone(), dummy_socket_term(), SocketKind::Udp));
+        assert_eq!(reg.drain().len(), 1);
+        assert!(reg.drain().is_empty());
+        empty.commit();
+        reply.commit_inet_reply(Err(erly_symbols::Atom::known("einval")));
+        let notices = reg.drain_where(|pid| pid == &owner);
+        assert_eq!(notices.len(), 2);
+        assert!(matches!(notices[0].message, SocketMessage::EmptyOutQueue));
+        assert!(
+            matches!(&notices[1].message, SocketMessage::InetReply { reference: found, result: Err(reason) }
+            if found == &reference && reason.as_str() == "einval")
+        );
+        assert_eq!(reg.inner.lock().unwrap().reserved_notices, 0);
+        assert!(reg.drain().is_empty());
     }
 
     #[test]

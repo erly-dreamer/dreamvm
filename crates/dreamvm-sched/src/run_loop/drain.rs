@@ -9972,7 +9972,7 @@ impl Scheduler {
                 continue;
             }
 
-            if matches!(&delivery.message, socket_delivery::SocketMessage::Passive) {
+            if matches!(&delivery.message, socket_delivery::SocketMessage::Passive | socket_delivery::SocketMessage::EmptyOutQueue | socket_delivery::SocketMessage::InetReply { .. }) {
                 let should_wake = self
                     .kernel
                     .with_resident(&owner, dreamvm_process::Process::wake_eligible)

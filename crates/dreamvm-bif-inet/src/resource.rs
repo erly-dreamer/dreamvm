@@ -699,6 +699,15 @@ pub struct ListenerState {
 }
 
 impl ListenerState {
+    pub(crate) fn classic_backend_module(&self) -> Option<&'static str> {
+        match Some(&self.local_addr) {
+            Some(Endpoint::Inet(std::net::SocketAddr::V4(_))) => Some("inet_tcp"),
+            Some(Endpoint::Inet(std::net::SocketAddr::V6(_))) => Some("inet6_tcp"),
+            Some(Endpoint::Unix(_)) => Some("local_tcp"),
+            None => None,
+        }
+    }
+
     pub(crate) fn with_classic_activity(
         mut self,
         source: dreamvm_resources::port_profile::PortActivitySource,
@@ -1232,12 +1241,131 @@ pub(crate) struct SocketInner {
 }
 
 // OTP inet_drv retains incremental floating histories. This scalar lock
-// contains no term owners or callbacks and serializes counter publication.
+// serializes counters and preadmitted output-empty associations. Notice
+// publication and wake callbacks run only after releasing this lock.
 #[derive(Debug, Default)]
 struct SocketStatsHistory {
     recv_avg: f64,
     recv_dvi: f64,
     send_avg: f64,
+    empty_out_first: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+    empty_out_batches: Option<Vec<OutputSubscriptionBatch>>,
+}
+
+// One preadmitted association batch, matching inet_drv's first subscriber
+// followed by insertion after that first seat. It is not a delivery queue.
+#[derive(Debug)]
+struct OutputSubscriptionBatch {
+    first: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+    rest: Vec<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+    next: Option<Vec<OutputSubscriptionBatch>>,
+}
+
+/// Allocation-complete subscriber custody before the scalar snapshot commits.
+#[derive(Debug)]
+pub(crate) struct PreparedOutputSubscriptions {
+    stats: Arc<SocketStats>,
+    batch: Option<Vec<OutputSubscriptionBatch>>,
+}
+
+impl PreparedOutputSubscriptions {
+    pub(crate) fn try_new(
+        stats: Arc<SocketStats>,
+        mut notices: Vec<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+    ) -> Result<
+        Self,
+        (
+            std::collections::TryReserveError,
+            Vec<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+        ),
+    > {
+        let mut batch = Vec::new();
+        if let Err(error) = batch.try_reserve_exact(1) {
+            return Err((error, notices));
+        }
+        let first = if notices.is_empty() {
+            None
+        } else {
+            Some(notices.remove(0))
+        };
+        batch.push(OutputSubscriptionBatch {
+            first,
+            rest: notices,
+            next: None,
+        });
+        Ok(Self {
+            stats,
+            batch: Some(batch),
+        })
+    }
+
+    /// Capture the exact quantity and install every duplicate subscription once.
+    /// A zero snapshot returns original unused credits for postloan cancellation.
+    pub(crate) fn commit(mut self) -> (u32, Option<Self>) {
+        let mut history = self
+            .stats
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pending = self
+            .stats
+            .pending_send
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if pending == 0 {
+            drop(history);
+            return (0, Some(self));
+        }
+        let mut batch = self
+            .batch
+            .take()
+            .expect("one subscription batch commits once");
+        if history.empty_out_first.is_none() {
+            history.empty_out_first = batch[0].first.take();
+        }
+        batch[0].next = history.empty_out_batches.take();
+        history.empty_out_batches = Some(batch);
+        drop(history);
+        (pending as u32, None)
+    }
+}
+
+fn publish_empty_out_notices(
+    first: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+    mut batches: Option<Vec<OutputSubscriptionBatch>>,
+) {
+    // Callback panics cannot strand later accepted subscription credits.
+    let mut incident = None;
+    let mut publish = |notice: dreamvm_resources::socket_delivery::PreparedSocketNotice| {
+        if let Err(payload) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notice.commit()))
+        {
+            if incident.is_none() {
+                incident = Some(payload);
+            } else {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)));
+            }
+        }
+    };
+    if let Some(first) = first {
+        publish(first);
+    }
+    while let Some(mut batch) = batches {
+        let mut node = batch
+            .pop()
+            .expect("one preadmitted batch owns one metadata node");
+        assert!(batch.is_empty());
+        batches = node.next.take();
+        while let Some(notice) = node.rest.pop() {
+            publish(notice);
+        }
+        if let Some(first) = node.first.take() {
+            publish(first);
+        }
+    }
+    drop(publish);
+    if let Some(incident) = incident {
+        std::panic::resume_unwind(incident);
+    }
 }
 
 /// Per-socket driver counters and the exact accepted ordinary send remainder.
@@ -1254,6 +1382,25 @@ pub(crate) struct SocketStats {
     pub(crate) send_oct: std::sync::atomic::AtomicU64,
     pub(crate) send_cnt: std::sync::atomic::AtomicU64,
     pub(crate) send_max: std::sync::atomic::AtomicU64,
+}
+
+impl Drop for SocketStats {
+    fn drop(&mut self) {
+        // Final socket custody cancels unused credits without recursive batch
+        // destruction. No history guard or queue publication is retained.
+        let history = self
+            .history
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let first = history.empty_out_first.take();
+        let mut batches = history.empty_out_batches.take();
+        drop(first);
+        while let Some(mut batch) = batches {
+            let mut node = batch.pop().expect("one preadmitted subscription node");
+            batches = node.next.take();
+            drop(node);
+        }
+    }
 }
 
 impl SocketStats {
@@ -1639,6 +1786,15 @@ pub struct SocketState {
 }
 
 impl SocketState {
+    pub(crate) fn classic_backend_module(&self) -> Option<&'static str> {
+        match self.inner.local_addr.as_ref() {
+            Some(Endpoint::Inet(std::net::SocketAddr::V4(_))) => Some("inet_tcp"),
+            Some(Endpoint::Inet(std::net::SocketAddr::V6(_))) => Some("inet6_tcp"),
+            Some(Endpoint::Unix(_)) => Some("local_tcp"),
+            None => None,
+        }
+    }
+
     pub(crate) fn with_classic_activity(
         mut self,
         source: dreamvm_resources::port_profile::PortActivitySource,
@@ -2983,27 +3139,51 @@ impl PendingSocketSend {
             bytes <= self.remaining,
             "one write drains only its admitted buffer"
         );
-        let _history = self
+        let mut history = self
             .stats
             .history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.remaining -= bytes;
-        self.stats
+        let previous = self
+            .stats
             .pending_send
             .fetch_sub(bytes, std::sync::atomic::Ordering::SeqCst);
+        let notices = if previous == bytes {
+            (
+                history.empty_out_first.take(),
+                history.empty_out_batches.take(),
+            )
+        } else {
+            (None, None)
+        };
+        drop(history);
+        publish_empty_out_notices(notices.0, notices.1);
     }
 }
 impl Drop for PendingSocketSend {
     fn drop(&mut self) {
-        let _history = self
+        let mut history = self
             .stats
             .history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.stats
+        let remaining = self.remaining;
+        let previous = self
+            .stats
             .pending_send
-            .fetch_sub(self.remaining, std::sync::atomic::Ordering::SeqCst);
+            .fetch_sub(remaining, std::sync::atomic::Ordering::SeqCst);
+        self.remaining = 0;
+        let notices = if previous == remaining {
+            (
+                history.empty_out_first.take(),
+                history.empty_out_batches.take(),
+            )
+        } else {
+            (None, None)
+        };
+        drop(history);
+        publish_empty_out_notices(notices.0, notices.1);
     }
 }
 
@@ -5686,6 +5866,52 @@ mod tests {
             stats.pending_send.load(std::sync::atomic::Ordering::SeqCst),
             0
         );
+        let registry = Arc::new(
+            dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(
+                dreamvm_term::VmIdentityDomain::new(),
+            ),
+        );
+        let owner = registry.identity_domain().mint_pid(1, 0).expect("owner");
+        let port = registry.identity_domain().mint_port(1).expect("port");
+        let notices = || {
+            (0..2)
+                .map(|_| {
+                    registry
+                        .prepare_empty_out_notice(owner.clone(), port.clone())
+                        .expect("notice capacity")
+                })
+                .collect()
+        };
+        let mut output = PendingSocketSend::admit(Arc::clone(&stats), 8).expect("ordinary output");
+        let prepared = PreparedOutputSubscriptions::try_new(Arc::clone(&stats), notices())
+            .expect("association capacity");
+        let (quantity, unused) = prepared.commit();
+        assert_eq!(quantity, 8);
+        assert!(unused.is_none());
+        output.written(3);
+        assert!(registry.drain().is_empty());
+        output.written(5);
+        let delivered = registry.drain();
+        assert_eq!(delivered.len(), 2);
+        assert!(delivered.iter().all(|delivery| matches!(
+            delivery.message,
+            dreamvm_resources::socket_delivery::SocketMessage::EmptyOutQueue
+        )));
+        drop(output);
+        assert!(registry.drain().is_empty());
+        let prepared = PreparedOutputSubscriptions::try_new(Arc::clone(&stats), notices())
+            .expect("zero associations");
+        let (quantity, unused) = prepared.commit();
+        assert_eq!(quantity, 0);
+        drop(unused.expect("zero snapshot preserves unused original credits"));
+        assert!(registry.drain().is_empty());
+        let output = PendingSocketSend::admit(Arc::clone(&stats), 7).expect("cancelled output");
+        let prepared = PreparedOutputSubscriptions::try_new(Arc::clone(&stats), notices())
+            .expect("cancellation associations");
+        assert_eq!(prepared.commit().0, 7);
+        drop(output);
+        assert_eq!(registry.drain().len(), 2);
+        assert_eq!(stats.pending_output_bytes(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

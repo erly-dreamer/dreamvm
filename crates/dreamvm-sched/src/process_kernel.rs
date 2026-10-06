@@ -43263,7 +43263,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .interp
                     .prepare_direct_port_atom_return(heap_scope, &atom)?;
                 let prepared = port_table
-                    .prepare_port_connect(&port, new_owner)
+                    .prepare_port_connect(&port, new_owner.clone())
                     .map_err(|error| match error {
                         dreamvm_port::PortIdentityError::Storage => {
                             ResidentStatelessBifFailure::TerminalInstall
@@ -43275,6 +43275,28 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                     })?
                     .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                // OTP io.c connects a new endpoint only if its target still
+                // accepts the link signal. Qualify the original directory after
+                // preparation, before publishing the caller or port changes.
+                let directory = self.context.state.pid_directory_handle();
+                match directory.resolve_route(&new_owner) {
+                    Ok(_) => {}
+                    Err(dreamvm_process::PidMigrationError::RoutesDisabled)
+                        if self.context.state.live_set_handle().contains(&new_owner) => {}
+                    Err(
+                        dreamvm_process::PidMigrationError::RoutesDisabled
+                        | dreamvm_process::PidMigrationError::ForeignPid
+                        | dreamvm_process::PidMigrationError::NotLive
+                        | dreamvm_process::PidMigrationError::StaleGeneration,
+                    ) => {
+                        return Err(ResidentStatelessBifFailure::Dispatch);
+                    }
+                    Err(_) => {
+                        return Ok(RunningSelectedPortSettlement::Retry {
+                            request: pending_request.take(),
+                        });
+                    }
+                }
                 let request = pending_request.take();
                 let armed = match task.interp.arm_direct_port_call(request) {
                     Ok(armed) => armed,

@@ -1028,3 +1028,11 @@ domain and the immutable activity source's Port. These scalar identity
 projections do not add membership or owner state. The provider retains the
 original domain through pause and mailbox classification, qualifying a Port
 carrier before comparing its wire identity.
+
+Classic output-empty and raw-command reply notices share the existing socket
+delivery notice FIFO. A move-only credit reserves capacity before its host
+effect and retains the original caller, canonical Port and optional Ref.
+Drains preserve that queue allocation; passive producers leave accepted
+credits intact. Queue publication only consumes preadmitted capacity, and the
+destination builds the exact typed tuple under its ordinary complete roots.
+Cancelled credits release their reservation without publishing.

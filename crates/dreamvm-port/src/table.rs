@@ -251,6 +251,8 @@ pub struct PreparedClassicPortAdmission {
     owner: DreamPid,
     live_reservation: Option<SelectedPortLiveReservation>,
     staged_resource: Option<dreamvm_bif_inet::ClassicPortResource>,
+    staged_backend_data: Option<OwnedTerm>,
+    retired_backend_data: Option<OwnedTerm>,
     membership: Arc<dyn dreamvm_resources::port_membership::SelectedPortMembership>,
     monitors: Arc<dreamvm_bif_inet::InetMonitorRegistry>,
     deliveries: Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
@@ -289,6 +291,8 @@ impl PreparedClassicPortAdmission {
             activity_source,
             birth_activity,
             staged_resource,
+            staged_backend_data,
+            retired_backend_data,
             membership,
         } = self;
         let mut first = None;
@@ -308,6 +312,8 @@ impl PreparedClassicPortAdmission {
             };
         }
         retire!(staged_resource);
+        retire!(staged_backend_data);
+        retire!(retired_backend_data);
         retire!(membership);
         retire!(birth_activity);
         retire!(activity_source);
@@ -2560,6 +2566,13 @@ impl PortTable {
         self.classic_ports
             .try_reserve(1)
             .map_err(|_| crate::ResidentPortOpenError::SystemLimit)?;
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_port_data_reservation) {
+            return Err(crate::ResidentPortOpenError::SystemLimit);
+        }
+        self.port_data
+            .try_reserve(1)
+            .map_err(|_| crate::ResidentPortOpenError::SystemLimit)?;
         let live_reservation = self.id_gen.reserve_selected_port_live()?;
         let port = self
             .identity_domain
@@ -2575,6 +2588,12 @@ impl PortTable {
         let birth_activity = activity_source
             .reserve()
             .map_err(|()| crate::ResidentPortOpenError::SystemLimit)?;
+        // An actual hidden row conserves this capacity across overlapping
+        // detached admissions and ordinary live port-data writes.
+        self.port_data.insert(
+            key,
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("undefined")),
+        );
         self.classic_ports.insert(
             key,
             ClassicPortSeat::Pending {
@@ -2591,6 +2610,8 @@ impl PortTable {
             owner,
             live_reservation: Some(live_reservation),
             staged_resource: None,
+            staged_backend_data: None,
+            retired_backend_data: None,
             membership: Arc::clone(&self.membership),
             monitors,
             deliveries,
@@ -2667,6 +2688,11 @@ impl PortTable {
         {
             return Err(PortIdentityError::NonLocalPort);
         }
+        let backend = classic
+            .backend_module()
+            .ok_or(PortIdentityError::NonLocalPort)?;
+        admission.staged_backend_data =
+            Some(OwnedTerm::portable_atom(erly_symbols::Atom::known(backend)));
         admission.staged_resource = Some(classic);
         Ok(())
     }
@@ -2694,6 +2720,17 @@ impl PortTable {
             admission.live_reservation.is_some(),
             "classic publication retains its exact live reservation"
         );
+        // The same table row is already admitted and still unpublished.
+        // Swapping retains the old scalar source for postlease retirement.
+        let data_slot = self
+            .port_data
+            .get_mut(&key)
+            .expect("classic admission retains its original port-data seat");
+        let backend = admission
+            .staged_backend_data
+            .as_mut()
+            .expect("classic publication retains its staged backend data");
+        std::mem::swap(data_slot, backend);
         let resource = admission
             .staged_resource
             .take()
@@ -2780,6 +2817,11 @@ impl PortTable {
         admission: &mut PreparedClassicPortAdmission,
     ) -> Result<(), PortIdentityError> {
         let key = self.original_classic_admission_key(admission)?;
+        assert!(
+            admission.retired_backend_data.is_none(),
+            "one original pending data seat retires once"
+        );
+        admission.retired_backend_data = self.port_data.remove(&key);
         self.classic_ports.remove(&key);
         drop(admission.live_reservation.take());
         Ok(())
@@ -5204,6 +5246,16 @@ impl PortTable {
         port: &DreamPort,
     ) -> Result<SelectedPortRemoval, PortIdentityError> {
         let port_id = self.require_local_port(port)?;
+        // Natural exit does not own an unpublished classic data reservation.
+        if matches!(
+            self.classic_ports.get(&port_id),
+            Some(ClassicPortSeat::Pending { .. })
+        ) {
+            return Ok(SelectedPortRemoval {
+                removed: false,
+                port_data: None,
+            });
+        }
         let down_count = self.monitored_by.get(&port_id).map_or(0, Vec::len);
         self.reserve_selected_monitor_downs(down_count)?;
         let port_data = self.port_data.remove(&port_id);
@@ -5902,16 +5954,43 @@ mod tests {
         let deliveries = Arc::new(
             dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(domain.clone()),
         );
+        table.fail_next_port_data_reservation = true;
+        assert!(matches!(
+            table.prepare_classic_port_admission(
+                make_pid(&table, 1),
+                Arc::clone(&monitors),
+                Arc::clone(&deliveries)
+            ),
+            Err(crate::ResidentPortOpenError::SystemLimit)
+        ));
+        assert!(table.classic_ports.is_empty());
+        assert!(table.port_data.is_empty());
+        let mut overlapping = table
+            .prepare_classic_port_admission(
+                make_pid(&table, 2),
+                Arc::clone(&monitors),
+                Arc::clone(&deliveries),
+            )
+            .expect("overlapping pending data seat");
         let mut admission = table
             .prepare_classic_port_admission(make_pid(&table, 1), monitors, deliveries)
             .expect("original pending seat");
-        assert_eq!(table.classic_ports.len(), 1);
+        assert_eq!(table.classic_ports.len(), 2);
         assert!(
             table
                 .classic_port_locator(admission.port())
                 .unwrap()
                 .is_none()
         );
+        assert_eq!(table.port_data.len(), 2);
+        assert!(
+            table
+                .selected_port_data_plan(admission.port())
+                .unwrap()
+                .is_none()
+        );
+        assert!(!table.remove_port(admission.port()).unwrap().removed);
+        assert_eq!(table.port_data.len(), 2);
         drop(runtime);
         assert!(table.classic_admission_key(&admission).is_err());
         let mut foreign = PortTable::new(domain);
@@ -5920,11 +5999,19 @@ mod tests {
                 .rollback_classic_port_admission(&mut admission)
                 .is_err()
         );
-        assert_eq!(table.classic_ports.len(), 1);
+        assert_eq!(table.classic_ports.len(), 2);
         table
             .rollback_classic_port_admission(&mut admission)
             .unwrap();
+        assert_eq!(table.classic_ports.len(), 1);
+        assert_eq!(table.port_data.len(), 1);
+        assert!(admission.retired_backend_data.is_some());
+        table
+            .rollback_classic_port_admission(&mut overlapping)
+            .unwrap();
         assert!(table.classic_ports.is_empty());
+        assert!(table.port_data.is_empty());
+        overlapping.retire().unwrap();
         assert!(admission.live_reservation.is_none());
         assert!(
             table

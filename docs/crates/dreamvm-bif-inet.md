@@ -1690,3 +1690,38 @@ equality. Resource matching keeps its allocation identity. Active rearming and
 passive notices obtain the original Port from the same immutable activity
 source. Lower close providers decline Port inputs; the original scheduler
 request owns canonical table close and its result publication.
+
+### Canonical UDP byte command
+
+Canonical Port sends use the loaded `gen_udp` and family wrappers, so
+`prim_inet` retains the socket-option encoder and the original reference
+protocol. The lower dormant callback owns the one original command byte
+vector and the same datagram resource. It borrows reference bytes for the
+upper VM-qualified ETF decoder; it creates no alternate identity parser.
+
+Driver payload preparation preserves that vector on storage refusal. Unknown
+encoded ancillary tags and excess controls remain accepted driver errors.
+The first admitted callback counts the complete original byte vector once,
+including its actual encoded reference. Host errors do not undo this count.
+Malformed caller encoding selects canonical port failure, while ordinary
+results retain the exact reference for the original caller's admitted
+`inet_reply` notice. Native Resource providers retain their existing path.
+
+The lower source is inactive until canonical table command admission,
+original-caller notice admission, port-data registration, and fatal-close
+settlement join. Its Linux ancillary syscall reuses the current safe host
+control surface; other hosts retain the existing unsupported-control boundary.
+
+Output-empty subscriptions are preadmitted associations in the existing
+SocketStats history. The snapshot and duplicate insertion share its scalar
+lock; zero transfers original notices out before queue publication and wake
+callbacks. Accepted ordinary output and cancellation use the same exact
+remainder transition; native sendfile stays outside that quantity. The first
+subscriber stays first and later subscribers retain the driver's insertion
+order. Zero-snapshot unused credits leave the loan for cancellation.
+
+Classic birth backend metadata is derived from the same resource's immutable
+local address family. TCP and UDP select their genuine inet, inet6, or local
+wrapper module before publication loans. This value initializes the canonical
+port-data slot used by `inet_db`; it is not a separate provider membership or
+a cached override of subsequent `port_set_data` writes.

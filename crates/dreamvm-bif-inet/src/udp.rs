@@ -610,6 +610,18 @@ pub struct UdpSocketState {
 }
 
 impl UdpSocketState {
+    pub(crate) fn classic_backend_module(&self) -> Option<&'static str> {
+        if matches!(self.inner.sock_handle.as_ref(), DatagramSocket::Sctp(_)) {
+            return None;
+        }
+        match self.inner.local_addr.as_ref() {
+            Some(Endpoint::Inet(SocketAddr::V4(_))) => Some("inet_udp"),
+            Some(Endpoint::Inet(SocketAddr::V6(_))) => Some("inet6_udp"),
+            Some(Endpoint::Unix(_)) => Some("local_udp"),
+            None => None,
+        }
+    }
+
     /// Install the original canonical port activity before exposing this state.
     pub(crate) fn with_classic_activity(
         mut self,
@@ -4876,4 +4888,399 @@ pub(crate) fn classic_udp_open_plan(
         options,
         boot_probe,
     })
+}
+
+/// Original UDP driver command bytes, dormant until canonical admission.
+/// The upper owner decodes the original local reference with the exact VM ETF
+/// authority and admits its caller reply before starting this callback.
+#[doc(hidden)]
+pub struct PreparedClassicUdpCommand {
+    inner: UdpInner,
+    command: Vec<u8>,
+    reference_end: Option<usize>,
+    payload: ClassicUdpPayloadState,
+}
+
+/// The accepted callback either replies to its original caller or fails its port.
+#[doc(hidden)]
+pub enum ClassicUdpCommandDisposition {
+    /// Preserve the original reference and driver reply for caller ingress.
+    Reply {
+        /// The exact decoded local reference from the original command.
+        reference: dreamvm_term::Ref,
+        /// The ordinary inet driver result.
+        result: Result<(), erly_symbols::Atom>,
+    },
+    /// Invalid caller encoding requires canonical driver failure and port close.
+    Fatal,
+}
+
+impl PreparedClassicUdpCommand {
+    /// Borrow the original encoded reference without creating another owner.
+    #[must_use]
+    pub fn reference_bytes(&self) -> Option<&[u8]> {
+        self.reference_end.and_then(|end| self.command.get(2..end))
+    }
+
+    /// Retire original byte custody on pre-effect refusal or cancellation.
+    #[must_use]
+    pub fn into_command(self) -> Vec<u8> {
+        self.command
+    }
+
+    /// Return the original callback source for pre-effect activity admission.
+    #[must_use]
+    pub fn activity_source(&self) -> Option<&dreamvm_resources::port_profile::PortActivitySource> {
+        self.inner.classic_activity.as_ref()
+    }
+}
+
+/// Resolve only the same backing already qualified by the canonical table.
+/// This constructor performs no host effect, counter change, or worker poll.
+///
+/// # Errors
+/// Returns the unchanged original command if the typed resource is unavailable.
+#[doc(hidden)]
+pub fn prepare_classic_udp_command(
+    resource: &dreamvm_term::ResourceRef,
+    command: Vec<u8>,
+) -> Result<PreparedClassicUdpCommand, Vec<u8>> {
+    let Some(socket) = lookup_udp(resource) else {
+        return Err(command);
+    };
+    let Ok(inner) = socket.with_value(UdpSocketState::clone_inner) else {
+        return Err(command);
+    };
+    if inner.classic_activity.is_none() {
+        return Err(command);
+    }
+    let reference_end = command.get(..2).and_then(|bytes| {
+        let length = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+        let end = length.checked_add(2)?;
+        (length != 0 && end <= command.len()).then_some(end)
+    });
+    Ok(PreparedClassicUdpCommand {
+        inner,
+        command,
+        reference_end,
+        payload: ClassicUdpPayloadState::Pending,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum ClassicUdpControl {
+    Tos(i32),
+    Ttl(i32),
+    TClass(i32),
+}
+
+struct ClassicUdpPayload {
+    destination: Endpoint,
+    controls: [Option<ClassicUdpControl>; 2],
+    body_start: usize,
+}
+
+enum ClassicUdpPayloadState {
+    Pending,
+    Ready(ClassicUdpPayload),
+    Rejected(erly_symbols::Atom),
+}
+
+impl PreparedClassicUdpCommand {
+    /// Qualify the driver payload while preserving the original command on refusal.
+    /// This allocates only an admitted Unix address, never an ancillary encoder.
+    ///
+    /// # Errors
+    /// Returns unit on Unix address storage refusal; all source bytes survive.
+    pub fn prepare_payload(&mut self) -> Result<(), ()> {
+        if !matches!(self.payload, ClassicUdpPayloadState::Pending) {
+            return Ok(());
+        }
+        let Some(reference_end) = self.reference_end else {
+            return Ok(());
+        };
+        let parsed = parse_classic_udp_payload(&self.inner, &self.command, reference_end)?;
+        self.payload = match parsed {
+            Ok(payload) => ClassicUdpPayloadState::Ready(payload),
+            Err(reason) => ClassicUdpPayloadState::Rejected(reason),
+        };
+        Ok(())
+    }
+
+    /// Start only after original caller reply and activity storage are admitted.
+    /// `reference` is the exact VM-qualified result of decoding reference_bytes;
+    /// None represents malformed caller encoding, never allocation refusal.
+    ///
+    /// # Errors
+    /// Returns this same source if payload preparation has not completed.
+    pub fn start_after_reference_decode(
+        self,
+        reference: Option<dreamvm_term::Ref>,
+    ) -> Result<
+        impl std::future::Future<Output = ClassicUdpCommandDisposition> + Send + 'static,
+        Self,
+    > {
+        if reference.is_some() && matches!(self.payload, ClassicUdpPayloadState::Pending) {
+            return Err(self);
+        }
+        Ok(async move {
+            // io.c accounts the ORIGINAL accepted vector, even when the
+            // driver subsequently fails caller decoding or rejects payload.
+            if let Some(source) = self.inner.classic_activity.as_ref() {
+                source.record_driver_output(self.command.len());
+            }
+            let Some(reference) = reference else {
+                return ClassicUdpCommandDisposition::Fatal;
+            };
+            let result = match self.payload {
+                ClassicUdpPayloadState::Rejected(reason) => Err(reason),
+                ClassicUdpPayloadState::Ready(payload) => {
+                    let mut command = self.command;
+                    drop(command.drain(..payload.body_start));
+                    run_classic_udp_payload(&self.inner, payload, command).await
+                }
+                ClassicUdpPayloadState::Pending => Err(atom_einval()),
+            };
+            ClassicUdpCommandDisposition::Reply { reference, result }
+        })
+    }
+}
+
+fn parse_classic_udp_payload(
+    inner: &UdpInner,
+    command: &[u8],
+    reference_end: usize,
+) -> Result<Result<ClassicUdpPayload, erly_symbols::Atom>, ()> {
+    let reject = || Ok(Err(atom_einval()));
+    let Some(bytes) = command.get(reference_end..) else {
+        return reject();
+    };
+    let Some(&tag) = bytes.first() else {
+        return reject();
+    };
+    let (destination, address_len) = match tag {
+        1 => {
+            let Some(raw) = bytes.get(..7) else {
+                return reject();
+            };
+            let port = u16::from_be_bytes([raw[1], raw[2]]);
+            (
+                Endpoint::Inet(SocketAddr::V4(std::net::SocketAddrV4::new(
+                    Ipv4Addr::new(raw[3], raw[4], raw[5], raw[6]),
+                    port,
+                ))),
+                7,
+            )
+        }
+        2 => {
+            let Some(raw) = bytes.get(..27) else {
+                return reject();
+            };
+            let port = u16::from_be_bytes([raw[1], raw[2]]);
+            let mut ip = [0_u8; 16];
+            ip.copy_from_slice(&raw[3..19]);
+            let flow = u32::from_be_bytes([raw[19], raw[20], raw[21], raw[22]]);
+            let scope = u32::from_be_bytes([raw[23], raw[24], raw[25], raw[26]]);
+            (
+                Endpoint::Inet(SocketAddr::V6(std::net::SocketAddrV6::new(
+                    Ipv6Addr::from(ip),
+                    port,
+                    flow,
+                    scope,
+                ))),
+                27,
+            )
+        }
+        3 | 4 => {
+            let Some(raw) = bytes.get(..3) else {
+                return reject();
+            };
+            let port = u16::from_be_bytes([raw[1], raw[2]]);
+            let ip = match inner.sock_handle.local_endpoint() {
+                Some(Endpoint::Inet(SocketAddr::V4(_))) => std::net::IpAddr::V4(if tag == 3 {
+                    Ipv4Addr::UNSPECIFIED
+                } else {
+                    Ipv4Addr::LOCALHOST
+                }),
+                Some(Endpoint::Inet(SocketAddr::V6(_))) => std::net::IpAddr::V6(if tag == 3 {
+                    Ipv6Addr::UNSPECIFIED
+                } else {
+                    Ipv6Addr::LOCALHOST
+                }),
+                _ => return reject(),
+            };
+            (Endpoint::Inet(SocketAddr::new(ip, port)), 3)
+        }
+        5 => {
+            let Some(&length) = bytes.get(1) else {
+                return reject();
+            };
+            let length = usize::from(length);
+            let Some(path) = bytes.get(2..2 + length) else {
+                return reject();
+            };
+            // Linux sockaddr_un has 108 path bytes. Filesystem paths also
+            // need a terminating NUL; abstract paths preserve all bytes.
+            if length + usize::from(path.first() != Some(&0)) > 108 {
+                return reject();
+            }
+            let mut owned = Vec::new();
+            owned.try_reserve_exact(length).map_err(|_| ())?;
+            owned.extend_from_slice(path);
+            (Endpoint::Unix(owned), 2 + length)
+        }
+        _ => return Ok(Err(erly_symbols::Atom::known("eafnosupport"))),
+    };
+    let Some(size) = bytes.get(address_len..address_len + 4) else {
+        return reject();
+    };
+    let ancillary_len = u32::from_be_bytes([size[0], size[1], size[2], size[3]]) as usize;
+    let Some(ancillary_end) = (address_len + 4).checked_add(ancillary_len) else {
+        return reject();
+    };
+    let Some(ancillary) = bytes.get(address_len + 4..ancillary_end) else {
+        return reject();
+    };
+    let mut controls = [None; 2];
+    if ancillary_len % 5 != 0 || ancillary_len / 5 > 2 {
+        return reject();
+    }
+    for (slot, raw) in controls.iter_mut().zip(ancillary.chunks_exact(5)) {
+        let value = i32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
+        *slot = Some(match raw[0] {
+            9 => ClassicUdpControl::Tos(value),
+            46 => ClassicUdpControl::Ttl(value),
+            41 => ClassicUdpControl::TClass(value),
+            _ => return reject(),
+        });
+    }
+    Ok(Ok(ClassicUdpPayload {
+        destination,
+        controls,
+        body_start: reference_end + ancillary_end,
+    }))
+}
+
+async fn run_classic_udp_payload(
+    inner: &UdpInner,
+    payload: ClassicUdpPayload,
+    command: Vec<u8>,
+) -> Result<(), erly_symbols::Atom> {
+    let _io = inner.lock_descriptor_io().await;
+    let guard = inner.socket.lock().await;
+    let Some(socket) = &*guard else {
+        return Err(atom_einval());
+    };
+    if inner.is_closed() {
+        return Err(atom_einval());
+    }
+    let result = if payload.controls[0].is_some() {
+        let destination = inner.connected_peer().unwrap_or(payload.destination);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        inner.stats.record_send(command.len());
+        send_classic_udp_controls(socket.as_ref(), &destination, &command, payload.controls).await
+    } else if inner.connected_peer().is_some() {
+        inner.stats.record_send(command.len());
+        match socket.as_ref() {
+            DatagramSocket::Inet(socket) => socket.send(&command).await,
+            DatagramSocket::Unix(socket) => socket.send(&command).await,
+            DatagramSocket::Sctp(_) => return Err(atom_einval()),
+        }
+    } else {
+        inner.stats.record_send(command.len());
+        socket.send_to(&command, &payload.destination).await
+    };
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) => Err(io_error_atom(&error)),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn send_classic_udp_controls(
+    socket: &DatagramSocket,
+    destination: &Endpoint,
+    bytes: &[u8],
+    controls: [Option<ClassicUdpControl>; 2],
+) -> std::io::Result<usize> {
+    let fd = match socket {
+        DatagramSocket::Inet(socket) => socket.as_raw_fd(),
+        DatagramSocket::Unix(socket) => socket.as_raw_fd(),
+        DatagramSocket::Sctp(_) => return Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+    };
+    let send = || {
+        use nix::sys::socket::{
+            ControlMessage, MsgFlags, SockaddrIn, SockaddrIn6, UnixAddr, sendmsg,
+        };
+        let dummy = 0_i32;
+        let tos = controls.map(|control| match control {
+            Some(ClassicUdpControl::Tos(value)) => value as u8,
+            _ => 0,
+        });
+        let mut native = std::array::from_fn::<_, 2, _>(|_| ControlMessage::Ipv4Ttl(&dummy));
+        let mut count = 0;
+        for (index, control) in controls.iter().enumerate() {
+            if let Some(control) = control {
+                native[count] = match control {
+                    ClassicUdpControl::Tos(_) => ControlMessage::Ipv4Tos(&tos[index]),
+                    ClassicUdpControl::Ttl(value) => ControlMessage::Ipv4Ttl(value),
+                    ClassicUdpControl::TClass(value) => ControlMessage::Ipv6TClass(value),
+                };
+                count += 1;
+            }
+        }
+        let iov = [IoSlice::new(bytes)];
+        match destination {
+            Endpoint::Inet(SocketAddr::V4(address)) => sendmsg(
+                fd,
+                &iov,
+                &native[..count],
+                MsgFlags::empty(),
+                Some(&SockaddrIn::from(*address)),
+            ),
+            Endpoint::Inet(SocketAddr::V6(address)) => sendmsg(
+                fd,
+                &iov,
+                &native[..count],
+                MsgFlags::empty(),
+                Some(&SockaddrIn6::from(*address)),
+            ),
+            Endpoint::Unix(path) => {
+                use std::os::unix::ffi::OsStrExt;
+                let address = if path.first() == Some(&0) {
+                    UnixAddr::new_abstract(&path[1..])
+                } else {
+                    let end = path
+                        .iter()
+                        .position(|byte| *byte == 0)
+                        .unwrap_or(path.len());
+                    UnixAddr::new(std::ffi::OsStr::from_bytes(&path[..end]))
+                }
+                .map_err(nix_io_error)?;
+                sendmsg(
+                    fd,
+                    &iov,
+                    &native[..count],
+                    MsgFlags::empty(),
+                    Some(&address),
+                )
+            }
+        }
+        .map_err(nix_io_error)
+    };
+    match socket {
+        DatagramSocket::Inet(socket) => socket.async_io(Interest::WRITABLE, send).await,
+        DatagramSocket::Unix(socket) => socket.async_io(Interest::WRITABLE, send).await,
+        DatagramSocket::Sctp(_) => Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+async fn send_classic_udp_controls(
+    _socket: &DatagramSocket,
+    _destination: &Endpoint,
+    _bytes: &[u8],
+    _controls: [Option<ClassicUdpControl>; 2],
+) -> std::io::Result<usize> {
+    Err(std::io::Error::from_raw_os_error(libc::EINVAL))
 }

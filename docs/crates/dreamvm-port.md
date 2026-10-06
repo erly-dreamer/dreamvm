@@ -622,3 +622,14 @@ PortIdGenerator before host effects. Lookup consults that committed index;
 private Pending seats and removed Live seats cannot resolve through retained
 external backing. Selected classic info reads the same resource's current
 owner, callback byte source and full-width queued TCP output remainder.
+
+Classic birth reserves its opaque data capacity with an actual unpublished
+`undefined` row in the same port-data map. Overlapping detached admissions
+therefore consume real seats rather than sharing a capacity estimate. Ordinary
+port-data access excludes pending ports, and natural exit does not withdraw
+that pending seat. Resource staging retains the actual family backend atom in
+the original admission. Publication swaps it into that same data slot before
+live membership, retaining the displaced source for postlease retirement.
+Rollback likewise withdraws the original pending data source into that token.
+Public `port_set_data` remains authoritative after publication; provider
+lookup observes its current value through loaded `inet_db` wrappers.
