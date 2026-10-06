@@ -34,10 +34,10 @@
 //!
 //! OTP exposes two socket surfaces. The classic API (`gen_tcp`, `gen_udp`,
 //! `inet`) predates the modern `socket` module and represents a socket as a
-//! port. DREAM represents a classic socket as a typed resource instead of a
-//! port, so wrapper entry points are intercepted and ordinary `gen_tcp`,
-//! `gen_udp`, and `inet` calls work, but user code that directly tests
-//! `is_port(Socket)` observes a different value.
+//! port. Ordinary classic socket births return canonical Port handles, so
+//! `is_port(Socket)` agrees with OTP. The port table owns their original typed
+//! socket backing. Rust-native Resource handles retain their typed provider
+//! operations; modern socket handles keep their separate protocol below.
 //!
 //! The modern `socket` module (backed by `prim_socket`) uses
 //! `{'$socket', Reference}` handles and a non-blocking select-message protocol

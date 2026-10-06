@@ -66834,12 +66834,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }))
     }
 
-    /// Prepare a classic birth through the original native lexical lender.
-    /// Inactive until the scheduler's seat/result/cancellation join is complete.
-    #[allow(
-        dead_code,
-        reason = "classic birth mapper activates with kernel settlement"
-    )]
+    /// Select the classic birth target before wrapper readiness and dispatch.
+    fn is_direct_classic_birth_target(module: &str, function: &str, arity: u32) -> bool {
+        matches!((module, function, arity),
+            ("gen_tcp" | "inet_tcp", "listen", 2)
+                | ("gen_tcp" | "inet_tcp", "connect", 3 | 4)
+                | ("gen_tcp" | "inet_tcp", "accept", 1 | 2)
+                | ("gen_udp" | "inet_udp", "open", 1 | 2))
+    }
+
+    /// Prepare canonical classic birth through the original lexical lender.
     fn try_intercept_direct_classic_birth(
         &mut self,
         module_name: &str,
@@ -66847,13 +66851,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         is_tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        if !matches!(
-            (module_name, func_name, arity),
-            ("gen_tcp" | "inet_tcp", "listen", 2)
-                | ("gen_tcp" | "inet_tcp", "connect", 3 | 4)
-                | ("gen_tcp" | "inet_tcp", "accept", 1 | 2)
-                | ("gen_udp" | "inet_udp", "open", 1 | 2)
-        ) {
+        if !Self::is_direct_classic_birth_target(module_name, func_name, arity) {
             return None;
         }
         let ctx = self.proc_ctx.as_deref()?;
@@ -70264,6 +70262,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // sockets whose owner handover flushes the caller's mailbox.
                 | "gen_tcp"
                 | "gen_udp"
+                | "inet_tcp"
+                | "inet_udp"
                 | "gen_sctp"
                 // remaining single-module arms.
                 | "persistent_term"
@@ -70293,6 +70293,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         use MfaDispatchOutcome::Handled;
         let is_tail = site.is_tail();
 
+        // This shared funnel has already qualified wrapper readiness, traced
+        // the original MFA and run the route-specific before_body exactly once.
+        if let Some(result) = self.try_intercept_direct_classic_birth(module_name, func_name, arity, is_tail) {
+            return Some(Handled(result));
+        }
         if let Some(result) = self.try_intercept_init_stop(module_name, func_name, arity, site) {
             return Some(Handled(result));
         }
@@ -70572,6 +70577,66 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return FallThrough;
         }
 
+        // The loaded classic UDP wrapper owns the exact ancillary encoder and
+        // caller-tagged port_command protocol. Native Resource sends retain
+        // their selected provider; canonical Ports use the sole table owner.
+        if module_name == "gen_udp" && func_name == "send" && matches!(arity, 2 | 3 | 4 | 5)
+            && self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context).is_some_and(|terms| {
+                with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                    value.as_port().map(|port| port.is_some()).map_err(|_| ())
+                }).unwrap_or(false)
+            })
+        {
+            return FallThrough;
+        }
+
+        // Canonical Port sends and owner handover retain the loaded wrappers:
+        // inet_db selects the backend, prim_inet emits the original driver
+        // command, and inet owns receive flushing plus port_connect/unlink.
+        // Native Resource sockets keep their selected provider unchanged.
+        let canonical_inet_wrapper = matches!(
+            (module_name, func_name, arity),
+            ("gen_tcp" | "inet_tcp", "send", 2)
+                | ("inet_tcp", "send", 3)
+                | ("gen_tcp" | "gen_udp" | "inet_tcp" | "inet_udp", "controlling_process", 2)
+        );
+        if canonical_inet_wrapper
+            && self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context).is_some_and(|terms| {
+                with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                    value.as_port().map(|port| port.is_some()).map_err(|_| ())
+                }).unwrap_or(false)
+            })
+        {
+            return FallThrough;
+        }
+
+        // Canonical option and statistic calls use the pinned driver codec
+        // and original Port Home FIFO. Resource providers retain their native
+        // selected path. This follows the same readiness and trace gates.
+        if matches!((module_name, func_name, arity),
+            ("inet", "setopts" | "getopts", 2)
+            | ("prim_inet", "getopts", 2)
+            | ("inet", "getstat", 1 | 2))
+            && self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context).is_some_and(|terms| {
+                with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                    value.as_port().map(|port| port.is_some()).map_err(|_| ())
+                }).unwrap_or(false)
+            })
+        {
+            return FallThrough;
+        }
+
+        // Canonical shutdown uses the loaded backend wrapper and its raw
+        // original Home control callback. Native Resource sockets retain their
+        // selected provider after this same readiness and trace boundary.
+        if arity == 2 && func_name == "shutdown" && matches!(module_name, "gen_tcp" | "inet_tcp")
+            && self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context).is_some_and(|terms| {
+                with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                    value.as_port().map(|port| port.is_some()).map_err(|_| ())
+                }).unwrap_or(false)
+            })
+        { return FallThrough; }
+
         // Some call_ext targets are statically-known plain BIFs with no
         // interpreter intercept ahead of them. `erlang:++/2` is the hot one:
         // OTP emits ordinary list append as `call_ext erlang:++/2`, and the
@@ -70800,6 +70865,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     process_bif_target_requires_wrapper(table, idx, module_name)
                 })
         };
+        // Direct inet_tcp aliases have no static native slot. They still
+        // require the same genuine wrapper load before canonical birth.
+        let requires_wrapper = requires_wrapper
+            || Self::is_direct_classic_birth_target(module_name, function_name, arity);
         if !requires_wrapper {
             return None;
         }

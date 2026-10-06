@@ -2496,3 +2496,20 @@ Public port command, close, connect, control and info run their pinned
 erlang.erl wrappers. Their private erts_internal calls retain the original
 selected request and use the immutable Port home for table effects; wrapper
 receives and sentinel-to-exception translation remain ordinary bytecode.
+
+Classic TCP listen/connect and UDP open enter the canonical port request from
+the shared MFA funnel, after genuine wrapper readiness, same-IP call tracing
+and route-specific entry preparation. Direct inet_tcp and inet_udp aliases
+use the same qualification. Classic Port accept retains its original table
+identity; native Resource accept remains with its typed provider. Canonical
+Port UDP sends run the loaded OTP ancillary and caller-tag encoder before
+the existing port command purpose. Dynamic apply and external fun calls use
+this same funnel. No alternate classic birth registry is published.
+
+Canonical TCP send, shutdown and TCP/UDP controlling_process use the loaded
+OTP wrappers after the same readiness and tracing gates. The wrappers retain
+inet_db backend selection, caller-tagged command publication, receive flush,
+and port_connect/unlink ordering on the original Port Home. Canonical
+inet:setopts, inet/prim_inet:getopts and inet:getstat use the loaded codecs and
+that same Home control callback. Raw driver words reach the pinned enum
+decoder unchanged. Native Resource inputs retain their selected providers.

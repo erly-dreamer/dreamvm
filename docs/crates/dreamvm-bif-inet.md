@@ -43,20 +43,20 @@ argument; validated names contribute recursive parser frames before the
 ordinary bounded caller stack. Allocation refusal retains the same parser
 progress and never takes a second statistics snapshot.
 
-The dormant classic birth API parses listen, connect, accept and UDP-open
+The classic birth API parses listen, connect, accept and UDP-open
 arguments before host effects. Its owned future retains the original caller,
 accounting and delivery routes, and returns the same unpublished resource
 allocation without inserting a provider registry row. The upper selected port
-consumer must admit its canonical pending seat before polling that future,
-retain the candidate through destination refusal, and withdraw cancellation
+consumer admits its canonical pending seat before polling that future,
+retains the candidate through destination refusal, and withdraws cancellation
 sources through its existing postlease retirement receipt. Reader activation
 and passive notification are separate from resource construction and run after
 canonical seat and caller-result publication, outside heap, table and lifecycle
 loans. The admitted canonical Port identity enters the same delivery custody
 before the host effect and remains the active-message and passive-notice
 identity; the original resource handle remains the exact backing for table
-publication. This lower API alone does not switch the existing resource-returning
-providers to canonical Port results.
+publication. Ordinary BEAM TCP and UDP births use this canonical Port boundary;
+Rust-native Resource providers keep their explicit typed-handle operations.
 
 Canonical classic backing construction also retains the original table activity
 source. Reader work reserves its original profile edges only after retaining
@@ -130,13 +130,15 @@ Each `Vm` installs its own `TcpRegistry`, `UdpRegistry`, and
 never found through another VM's registry. Production socket creation captures
 the calling process as the initial owner.
 
-Classic inet sockets are DREAM resources. Connected TCP streams are split into
+Ordinary classic inet sockets are canonical Ports with table-owned typed
+backing. Rust-native callers use explicit Resource handles. Connected TCP streams are split into
 independent owned read and write halves so a pending receive cannot prevent a
 concurrent send. Active-mode reader tasks send typed deliveries through
 `dreamvm-resources`; the scheduler builds the final BEAM message in the owning
-process's region. The delivery registry retains the socket's `ResourceRef`
-directly across reader and scheduler turns, so registration does not create a
-second owning socket term. Active `{packet, http}` charlist fields retain parsed bytes
+process's region. Ordinary deliveries retain the canonical Port identity;
+native Resource deliveries retain their explicit typed handle across reader
+and scheduler turns. Neither path creates a second owning socket term.
+Active `{packet, http}` charlist fields retain parsed bytes
 behind an arrival-positioned inbox placeholder and build at most 256 cons cells
 per owner turn. The placeholder also owns the immediately-following passive
 notification when an active-N budget reaches zero. Binary and `http_bin`
