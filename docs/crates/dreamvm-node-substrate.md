@@ -449,3 +449,10 @@ Accepted Write outcomes retain their original writer admission, suspension and
 return role, so caller capacity refusal cannot issue the write again. The
 original head may retain its connect token and target Wait while resident signal
 service continues; it never queues the acknowledgement behind its own cutoff.
+
+The original Port-home command source also retains classic caller-tag ETF decode
+progress. This is the same source preparation used by selected UDP commands,
+without a scheduler or table loan. A retry preserves its original iodata owner,
+decode session and return role at the existing Home FIFO head. The scheduler
+resolves decoder publication effects and opens the original callback only after
+reply notice, payload and activity admission.

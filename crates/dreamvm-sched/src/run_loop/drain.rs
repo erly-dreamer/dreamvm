@@ -4447,6 +4447,136 @@ impl Scheduler {
         Ok((result, incident))
     }
 
+    /// Qualify driver capability before original iodata traversal, then retain
+    /// the same UDP preparation at the original Home FIFO head until admitted.
+    #[allow(clippy::result_large_err, reason = "retry preserves the original command source without allocation")]
+    fn settle_original_home_port_command(
+        &mut self,
+        port: &DreamPort,
+        caller: &DreamPid,
+        call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
+    ) -> Result<
+        (dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
+         Option<Box<dyn std::any::Any + Send>>),
+        dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
+    > {
+        use dreamvm_node_substrate::selected_port_home::{
+            SelectedPortHomeCall as Call, SelectedPortHomeResult as ResultSource,
+            SelectedPortHomeTerminal, ClassicDatagramPreparation,
+            ClassicDatagramPreparationProgress as Progress,
+        };
+        use dreamvm_port::{ResidentPortCallError as Error, ResidentPortSettlementPlan as Plan};
+        let terminal = |result: Result<Plan, Error>| ResultSource::Call(result.map(|plan| {
+            SelectedPortHomeTerminal::try_new(plan)
+                .unwrap_or_else(|_| unreachable!("a completed command has no deferred table effect"))
+        }));
+        let retire_source = |result, source: OwnedTerm| {
+            let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))).err();
+            (result, incident)
+        };
+        let (mut preparation, return_role, source) = match call {
+            Call::CommandSource { data, policy, return_role } => {
+                if !self.io.port_table.is_port_open(port).unwrap_or(false) {
+                    return Ok(retire_source(terminal(Err(Error::Badarg)), data));
+                }
+                if policy.force {
+                    return Ok(retire_source(terminal(Err(Error::Notsup)), data));
+                }
+                // Cloning retains the same immutable source capability; decode
+                // refusal never consumes the original head's retry source.
+                let decoded = match dreamvm_port::decode_owned_port_iodata(data.clone()) {
+                    Ok(decoded) => decoded,
+                    Err(Error::SystemLimit) => return Err(Call::CommandSource { data, policy, return_role }),
+                    Err(error) => return Ok(retire_source(terminal(Err(error)), data)),
+                };
+                match self.io.port_table.classic_datagram_delivery_route(port) {
+                    Ok(Some(_)) => {
+                        let command = match self.io.port_table.prepare_classic_datagram_command_owned(port, decoded) {
+                            Ok(command) => command,
+                            Err(_) => return Ok(retire_source(terminal(Err(Error::Badarg)), data)),
+                        };
+                        (ClassicDatagramPreparation::new(command, self.io.port_table.identity_domain().clone()), return_role, data)
+                    }
+                    Ok(None) => {
+                        // TCP's raw driver callback is the next joined consumer;
+                        // do not misroute its canonical seat through the OS writer.
+                        if self.io.port_table.classic_port_locator(port).ok().flatten().is_some() {
+                            return Err(Call::CommandSource { data, policy, return_role });
+                        }
+                        let result = dreamvm_port::invoke_resident_port_call(
+                            dreamvm_port::ResidentPortCall::Command {
+                                port: port.clone(), data: decoded, policy, return_role,
+                            }, &mut self.io.port_table, None,
+                        );
+                        if matches!(&result, Err(Error::SystemLimit)) {
+                            return Err(Call::CommandSource { data, policy, return_role });
+                        }
+                        return Ok(retire_source(terminal(result), data));
+                    }
+                    Err(_) => return Ok(retire_source(terminal(Err(Error::Badarg)), data)),
+                }
+            }
+            Call::DatagramPreparing { preparation, return_role, source } => (preparation, return_role, source),
+            call => return Err(call),
+        };
+        macro_rules! retry { ($preparation:expr) => { Call::DatagramPreparing { preparation: $preparation, return_role, source } }; }
+        match preparation.advance(64) {
+            Progress::Pending { .. } | Progress::Retry { .. } => return Err(retry!(preparation)),
+            Progress::Effect { .. } => {
+                use dreamvm_etf::{SelectedEtfDecodeEffect as Effect, SelectedEtfDecodeEffectResolution as Resolution};
+                let resolution = match preparation.effect().expect("one original pending decode effect") {
+                    Effect::Atom { atom, .. } => {
+                        if self.atom_table().intern(atom.as_str()).is_err() { return Err(retry!(preparation)); }
+                        Resolution::Accepted
+                    }
+                    Effect::Export { module, function, arity, .. } => {
+                        if let Some(exports) = self.kernel.state().export_lookup() {
+                            exports.stage_etf_export_entries(&[(module.clone(), function.clone(), *arity)]);
+                        }
+                        Resolution::Accepted
+                    }
+                    Effect::RecoverMagic { .. } => Resolution::Recovered(None),
+                };
+                preparation.resolve_effect(resolution);
+                return Err(retry!(preparation));
+            }
+            Progress::Ready { .. } => {}
+        }
+        if preparation.prepare_payload().is_err() { return Err(retry!(preparation)); }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return Err(retry!(preparation)); };
+        let activity = match preparation.activity_source().expect("canonical UDP has original profile source").reserve() {
+            Ok(activity) => activity,
+            Err(()) => return Err(retry!(preparation)),
+        };
+        let deliveries = match self.io.port_table.classic_datagram_delivery_route(port) {
+            Ok(Some(deliveries)) => deliveries,
+            _ => return Ok(retire_source(terminal(Err(Error::Badarg)), source)),
+        };
+        let notice = if let Some(tag) = preparation.caller_tag() {
+            match deliveries.prepare_inet_reply_notice(caller.clone(), port.clone(), Arc::clone(tag)) {
+                Ok(notice) => Some(notice),
+                Err(_) => return Err(retry!(preparation)),
+            }
+        } else { None };
+        let result = match return_role {
+            dreamvm_port::ResidentPortReturnRole::True => Plan::Bool(true),
+            dreamvm_port::ResidentPortReturnRole::False => Plan::Bool(false),
+            dreamvm_port::ResidentPortReturnRole::Argument(ordinal) => Plan::Argument(ordinal),
+            dreamvm_port::ResidentPortReturnRole::Atom => unreachable!("raw UDP has no lower fixed-atom return"),
+        };
+        let callback = crate::classic_datagram::prepare_classic_datagram_callback(
+            preparation, notice, activity, &runtime, self.host_op_sender(), port.clone(),
+        );
+        let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback.commit())).err();
+        let (result, later) = retire_source(terminal(Ok(result)), source);
+        let incident = match (incident, later) {
+            (None, later) => later,
+            (Some(first), None) => Some(first),
+            (Some(first), Some(later)) => { crate::host_attachment::retire_panic_contained(later); Some(first) }
+        };
+        Ok((result, incident))
+    }
+
     fn apply_original_home_port_request(
         &mut self,
         request: dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
@@ -4458,6 +4588,26 @@ impl Scheduler {
             port, resume_ip, call, completion,
         } = request;
         let call = match call {
+            call @ (SelectedPortHomeCall::CommandSource { .. } | SelectedPortHomeCall::DatagramPreparing { .. }) => {
+                match self.settle_original_home_port_command(&port, completion.pid(), call) {
+                    Err(call) => {
+                        self.kernel.retain_pending_port_home(
+                            dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                                port, resume_ip, call, completion,
+                            });
+                        self.arm_selected_native_continuation_retry();
+                    }
+                    Ok((result, incident)) => {
+                        let result = SelectedPortHomeCompletion { port, resume_ip, result, incident };
+                        if let Err(rejected) = completion.send_recovering(
+                            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result)) {
+                            rejected.into_op().reject_process_gone();
+                        }
+                        drop(completion);
+                    }
+                }
+                return;
+            }
             SelectedPortHomeCall::Control { operation, data } => {
                 let (result, incident) = match self.settle_original_home_port_control(
                     &port, completion.pid(), operation, data,

@@ -3585,10 +3585,10 @@ fn selected_port_info_value<'build>(
 
 #[cfg(feature = "beam")]
 fn selected_port_info_term_plan(
-    snapshot: Option<dreamvm_port::ResidentPortInfoSnapshot>,
+    snapshot: Option<&dreamvm_port::ResidentPortInfoSnapshot>,
     item: Option<dreamvm_port::ResidentPortInfoItem>,
-    registered_name: Option<dreamvm_term::AtomIndex>,
-    monitored_by: Vec<DreamPid>,
+    registered_name: Option<&dreamvm_term::AtomIndex>,
+    monitored_by: &[DreamPid],
 ) -> Result<PreparedTermBuildPlan, dreamvm_interp::ResidentStatelessBifFailure> {
     use dreamvm_interp::ResidentStatelessBifFailure;
     use dreamvm_port::ResidentPortInfoItem;
@@ -3597,19 +3597,14 @@ fn selected_port_info_term_plan(
         if !roots.is_empty() {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
-        let Some(snapshot) = snapshot.as_ref() else {
+        let Some(snapshot) = snapshot else {
             let undefined = builder.atom(erly_symbols::Atom::known("undefined"))?;
             return builder.select_result(undefined);
         };
 
         if let Some(item) = item {
-            let value = selected_port_info_value(
-                builder,
-                snapshot,
-                registered_name.as_ref(),
-                &monitored_by,
-                item,
-            )?;
+            let value =
+                selected_port_info_value(builder, snapshot, registered_name, monitored_by, item)?;
             if matches!(item, ResidentPortInfoItem::RegisteredName) && registered_name.is_none() {
                 return builder.select_result(value);
             }
@@ -3637,7 +3632,7 @@ fn selected_port_info_term_plan(
         pairs
             .try_reserve_exact(8)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        if let Some(name) = registered_name.as_ref() {
+        if let Some(name) = registered_name {
             let key = builder.atom(erly_symbols::Atom::known("registered_name"))?;
             let name = builder.atom(name.atom().clone())?;
             pairs.push(builder.tuple(&[key, name])?);
@@ -3661,13 +3656,8 @@ fn selected_port_info_term_plan(
                 ResidentPortInfoItem::OsPid => "os_pid",
                 _ => unreachable!("the default selected port-info cohort is fixed"),
             }))?;
-            let value = selected_port_info_value(
-                builder,
-                snapshot,
-                registered_name.as_ref(),
-                &monitored_by,
-                item,
-            )?;
+            let value =
+                selected_port_info_value(builder, snapshot, registered_name, monitored_by, item)?;
             pairs.push(builder.tuple(&[key, value])?);
         }
         let list = selected_introspect_list(builder, &pairs)?;
@@ -42215,6 +42205,377 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Publish one retained classic failure using its original call frame.
     /// Error atoms are values; raised failures retain the selected rich frame.
+    pub(crate) fn settle_running_port_home(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        mut pending: crate::port_home_operation::PendingResidentPortHome,
+    ) -> RunningResidentMaterialization<
+        crate::port_home_operation::PendingResidentPortHome,
+        dreamvm_interp::ResidentStatelessBifFailure,
+    > {
+        use crate::port_home_operation::PortHomePhase as Phase;
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        use dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult as ResultSource;
+        use dreamvm_port::{
+            ResidentPortBuildPlan as Build, ResidentPortSettlementPlan as Plan,
+            SelectedPortWriteOutcome as Write,
+        };
+        use dreamvm_resources::native_trap::SelectedTrapAdmission as Admission;
+        if !pending.validates(&task.interp) {
+            task.pending_resident_materialization.set(Some(
+                crate::task::PendingResidentMaterialization::PortHome(pending),
+            ));
+            return RunningResidentMaterialization::Fatal(Failure::StaleRequest);
+        }
+        let Phase::Completed(completion) = &pending.phase else {
+            return RunningResidentMaterialization::Retry(pending);
+        };
+        if completion.incident.is_some() {
+            return RunningResidentMaterialization::Retry(pending);
+        }
+        enum Terminal {
+            Word(dreamvm_term::ExecutionWord),
+            Build(RunningResidentStatelessBuild),
+            Exception(dreamvm_error::ResidentException, bool),
+            Trap,
+        }
+        let outcome = (|| -> Result<(Terminal, bool), Failure> {
+            let request = pending.request.as_ref().ok_or(Failure::StaleRequest)?;
+            let atom_table = self.context.state.arc_atom_table();
+            let fixed_atom = |task: &mut crate::Task<crate::LatencyPolicy>,
+                              scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+                              atom: &erly_symbols::Atom| {
+                let atom = atom_table
+                    .intern(atom.as_str())
+                    .map_err(|_| Failure::TerminalInstall)?;
+                task.interp
+                    .prepare_direct_port_atom_return(scope, &atom)
+                    .map(Terminal::Word)
+            };
+            let failure = match &completion.result {
+                ResultSource::Call(Err(error)) => Some(match error {
+                    dreamvm_port::ResidentPortCallError::Badarg => {
+                        dreamvm_bif_traits::ExceptionSpec::Badarg
+                    }
+                    dreamvm_port::ResidentPortCallError::Notsup => {
+                        dreamvm_bif_traits::ExceptionSpec::ErrorName("notsup")
+                    }
+                    dreamvm_port::ResidentPortCallError::SystemLimit => {
+                        dreamvm_bif_traits::ExceptionSpec::SystemLimit
+                    }
+                }),
+                ResultSource::Call(Ok(source))
+                    if matches!(
+                        source.plan(),
+                        Plan::Write {
+                            outcome: Write::Command(Admission::Immediate(
+                                dreamvm_port::PortWriteCompletion::Error
+                            )),
+                            ..
+                        }
+                    ) =>
+                {
+                    Some(dreamvm_bif_traits::ExceptionSpec::Badarg)
+                }
+                ResultSource::Control {
+                    result: Err(error), ..
+                } => Some(match error {
+                    dreamvm_port::ResidentPortControlError::Badarg => {
+                        dreamvm_bif_traits::ExceptionSpec::Badarg
+                    }
+                    dreamvm_port::ResidentPortControlError::SystemLimit => {
+                        dreamvm_bif_traits::ExceptionSpec::SystemLimit
+                    }
+                }),
+                _ => None,
+            };
+            if let Some(spec) = failure {
+                let (module, function, arity) =
+                    task.interp.direct_port_exception_origin(request)?;
+                // erl_bif_port.c returns these private callback sentinels.
+                // The loaded erlang wrapper owns their public exceptions.
+                if module.as_str() == "erts_internal"
+                    && matches!(function.as_str(), "port_command" | "port_connect" | "port_close" | "port_control" | "port_info")
+                {
+                    let sentinel = match spec {
+                        dreamvm_bif_traits::ExceptionSpec::Badarg => Some("badarg"),
+                        dreamvm_bif_traits::ExceptionSpec::ErrorName("notsup") => Some("notsup"),
+                        _ => None,
+                    };
+                    if let Some(sentinel) = sentinel {
+                        return Ok((fixed_atom(task, heap_scope, &erly_symbols::Atom::known(sentinel))?, false));
+                    }
+                }
+                let mut selected = Vec::new();
+                selected
+                    .try_reserve_exact(arity)
+                    .map_err(|_| Failure::TerminalInstall)?;
+                for index in 0..arity {
+                    selected.push(
+                        task.interp
+                            .prepare_direct_port_argument_pin(request, index)?
+                            .pin(heap_scope)?,
+                    );
+                }
+                let (exception, incident) = self.build_running_selected_exception(
+                    task, heap_scope, spec, None, selected, module, function, arity, false, false,
+                )?;
+                return Ok((Terminal::Exception(exception, incident), false));
+            }
+            let mut charge_info = false;
+            let terminal = match &completion.result {
+                ResultSource::Control {
+                    result: Ok(bytes),
+                    binary_reply,
+                } => {
+                    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                        let value = if *binary_reply {
+                            let mut copy = Vec::new();
+                            copy.try_reserve_exact(bytes.len())
+                                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                            copy.extend_from_slice(bytes);
+                            builder.binary(OwnedBinaryBytes::from_vec(copy))?
+                        } else {
+                            let mut list = builder.nil()?;
+                            for byte in bytes.iter().rev() {
+                                let head = builder.small(i64::from(*byte))?;
+                                list = builder.cons(head, list)?;
+                            }
+                            list
+                        };
+                        builder.select_result(value)
+                    })
+                    .map_err(|_| Failure::TerminalInstall)?;
+                    Terminal::Build(self.build_running_resident_stateless_term(
+                        task,
+                        heap_scope,
+                        plan,
+                        Vec::new(),
+                    )?)
+                }
+                ResultSource::Call(Ok(source)) => match source.plan() {
+                    Plan::Bool(value) => fixed_atom(
+                        task,
+                        heap_scope,
+                        &erly_symbols::Atom::known(if *value { "true" } else { "false" }),
+                    )?,
+                    Plan::Atom(atom) => fixed_atom(task, heap_scope, atom)?,
+                    Plan::Argument(index) => Terminal::Word(
+                        task.interp
+                            .prepare_direct_port_argument_return(request, usize::from(*index))?,
+                    ),
+                    Plan::Port(port) => {
+                        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                            let value = builder.port(port.clone())?;
+                            builder.select_result(value)
+                        })
+                        .map_err(|_| Failure::TerminalInstall)?;
+                        Terminal::Build(self.build_running_resident_stateless_term(
+                            task,
+                            heap_scope,
+                            plan,
+                            Vec::new(),
+                        )?)
+                    }
+                    Plan::Ref(reference) => {
+                        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                            let value = builder.reference(reference.clone())?;
+                            builder.select_result(value)
+                        })
+                        .map_err(|_| Failure::TerminalInstall)?;
+                        Terminal::Build(self.build_running_resident_stateless_term(
+                            task,
+                            heap_scope,
+                            plan,
+                            Vec::new(),
+                        )?)
+                    }
+                    Plan::Build(Build::Ports(ports)) => {
+                        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                            let mut list = builder.nil()?;
+                            for port in ports.iter().rev() {
+                                let port = builder.port(port.clone())?;
+                                list = builder.cons(port, list)?;
+                            }
+                            builder.select_result(list)
+                        })
+                        .map_err(|_| Failure::TerminalInstall)?;
+                        Terminal::Build(self.build_running_resident_stateless_term(
+                            task,
+                            heap_scope,
+                            plan,
+                            Vec::new(),
+                        )?)
+                    }
+                    Plan::Build(Build::Info {
+                        snapshot,
+                        item,
+                        registered_name,
+                        monitored_by,
+                    }) => {
+                        charge_info = snapshot.is_some();
+                        let plan = selected_port_info_term_plan(
+                            snapshot.as_ref(),
+                            *item,
+                            registered_name.as_ref(),
+                            monitored_by,
+                        )?;
+                        Terminal::Build(self.build_running_resident_stateless_term(
+                            task,
+                            heap_scope,
+                            plan,
+                            Vec::new(),
+                        )?)
+                    }
+                    Plan::Build(Build::Data(dreamvm_port::SelectedPortDataSnapshot::Undefined)) => {
+                        fixed_atom(task, heap_scope, &erly_symbols::Atom::known("undefined"))?
+                    }
+                    Plan::Build(Build::Data(dreamvm_port::SelectedPortDataSnapshot::Value(
+                        value,
+                    ))) => {
+                        // The original immutable graph remains in this exact holder.
+                        // Failed scratch cannot finalize any of its retained manifests.
+                        Terminal::Build(self.build_running_owned_value(
+                            task,
+                            heap_scope,
+                            value.clone(),
+                        )?)
+                    }
+                    Plan::Write {
+                        outcome:
+                            Write::Command(Admission::Trap(_)) | Write::Return(Admission::Trap(_)),
+                        ..
+                    } => Terminal::Trap,
+                    Plan::Write {
+                        outcome: Write::Return(Admission::Immediate(value)),
+                        ..
+                    } => match value {
+                        dreamvm_port::SelectedPortWriteReturn::Atom(atom) => {
+                            fixed_atom(task, heap_scope, atom)?
+                        }
+                        dreamvm_port::SelectedPortWriteReturn::Owned(value) => Terminal::Build(
+                            self.build_running_owned_value(task, heap_scope, value.clone())?,
+                        ),
+                    },
+                    Plan::Write {
+                        outcome:
+                            Write::Command(Admission::Immediate(
+                                dreamvm_port::PortWriteCompletion::Success,
+                            )),
+                        return_role,
+                        ..
+                    } => match return_role {
+                        dreamvm_port::ResidentPortReturnRole::True => {
+                            fixed_atom(task, heap_scope, &erly_symbols::Atom::known("true"))?
+                        }
+                        dreamvm_port::ResidentPortReturnRole::False => {
+                            fixed_atom(task, heap_scope, &erly_symbols::Atom::known("false"))?
+                        }
+                        dreamvm_port::ResidentPortReturnRole::Argument(index) => {
+                            Terminal::Word(task.interp.prepare_direct_port_argument_return(
+                                request,
+                                usize::from(*index),
+                            )?)
+                        }
+                        dreamvm_port::ResidentPortReturnRole::Atom => {
+                            return Err(Failure::Dispatch);
+                        }
+                    },
+                    Plan::Write {
+                        outcome:
+                            Write::Command(Admission::Immediate(
+                                dreamvm_port::PortWriteCompletion::Error,
+                            )),
+                        ..
+                    } => return Err(Failure::Dispatch),
+                    Plan::Effect(_) => return Err(Failure::Dispatch),
+                },
+                ResultSource::IncidentOnly => return Err(Failure::Dispatch),
+                ResultSource::Call(Err(_)) | ResultSource::Control { result: Err(_), .. } => {
+                    unreachable!("failed terminals prepared above")
+                }
+            };
+            Ok((terminal, charge_info))
+        })();
+        let (terminal, charge_info) = match outcome {
+            Ok(prepared) => prepared,
+            Err(Failure::RootInventory | Failure::TerminalInstall) => {
+                return RunningResidentMaterialization::Retry(pending);
+            }
+            Err(failure) => {
+                task.pending_resident_materialization.set(Some(
+                    crate::task::PendingResidentMaterialization::PortHome(pending),
+                ));
+                return RunningResidentMaterialization::Fatal(failure);
+            }
+        };
+        let request = pending
+            .request
+            .take()
+            .expect("prepared Home terminal retains original request");
+        let armed = match task.interp.arm_direct_port_call(request) {
+            Ok(armed) => armed,
+            Err((failure, request)) => {
+                pending.request = Some(request);
+                task.pending_resident_materialization.set(Some(
+                    crate::task::PendingResidentMaterialization::PortHome(pending),
+                ));
+                return RunningResidentMaterialization::Fatal(failure);
+            }
+        };
+        match terminal {
+            Terminal::Word(word) => task.interp.finish_direct_port_return_word(armed, word),
+            Terminal::Build(build) => {
+                task.interp
+                    .finish_direct_port_return_build(armed, build.built);
+                report_running_resident_stateless_build_retirement(
+                    build.retirement_incident,
+                    "port-home-return",
+                );
+            }
+            Terminal::Exception(exception, incident) => {
+                task.interp.finish_direct_port_exception(armed, exception);
+                report_running_resident_stateless_build_retirement(incident, "port-home-error");
+            }
+            Terminal::Trap => {
+                let Phase::Completed(completion) = &mut pending.phase else {
+                    unreachable!("one original completion");
+                };
+                let ResultSource::Call(Ok(source)) = &mut completion.result else {
+                    unreachable!("one original writer");
+                };
+                let (outcome, suspended, return_role) =
+                    source.take_write().expect("prepared exact writer");
+                let (future, command) = match outcome {
+                    Write::Command(Admission::Trap(future)) => (future, true),
+                    Write::Return(Admission::Trap(future)) => (future, false),
+                    _ => unreachable!("prepared writer owns its original trap"),
+                };
+                let pid = self.process().pid.clone();
+                if let Err(future) = self.install_pending_direct_process_bif_trap(&pid, future) {
+                    source.restore_write(
+                        if command {
+                            Write::Command(Admission::Trap(future))
+                        } else {
+                            Write::Return(Admission::Trap(future))
+                        },
+                        suspended,
+                        return_role,
+                    );
+                    pending.request = Some(task.interp.disarm_direct_port_call(armed));
+                    return RunningResidentMaterialization::Retry(pending);
+                }
+                task.interp.finish_direct_port_trap(armed);
+            }
+        }
+        if charge_info {
+            task.interp.charge_resident_stateless_bif_cost(40);
+        }
+        // Original completion and sources stay seated until postlease retirement.
+        RunningResidentMaterialization::Retry(pending)
+    }
+
     fn settle_running_classic_birth_failure(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -44459,8 +44820,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 registered_name,
                 monitored_by,
             }) => {
-                let plan =
-                    selected_port_info_term_plan(snapshot, item, registered_name, monitored_by)?;
+                let plan = selected_port_info_term_plan(
+                    snapshot.as_ref(),
+                    item,
+                    registered_name.as_ref(),
+                    &monitored_by,
+                )?;
                 PreparedPortTerminal::Build(self.build_running_resident_stateless_term(
                     task,
                     heap_scope,
@@ -45053,7 +45418,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .take()
             .expect("one original bang callback source")
             .expect("qualified successful callback source");
-        let callback = preparation.prepare_callback(
+        let callback = crate::classic_datagram::prepare_classic_datagram_callback(
+            preparation,
             notice,
             activity,
             &pending.runtime,
@@ -45233,7 +45599,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .preparation
             .take()
             .expect("one original callback source");
-        let callback = preparation.prepare_callback(
+        let callback = crate::classic_datagram::prepare_classic_datagram_callback(
+            preparation,
             notice,
             activity,
             &pending.runtime,
@@ -70509,7 +70876,21 @@ impl ProcessKernel {
             }
         })??;
         if pending.request.is_none() {
-            return Some(pending.retire_after_lease().map(|()| true));
+            let trapped = self
+                .with_resident(pid, |process| process.pending_trap.is_some())
+                .unwrap_or(false);
+            return Some(pending.retire_after_lease().map(|()| !trapped));
+        }
+        if let Phase::Completed(completion) = &pending.phase {
+            if completion.incident.is_some() {
+                return Some(pending.retire_after_lease().map(|()| false));
+            }
+            self.with_beam_task_mut(pid, |task| {
+                task.pending_resident_materialization
+                    .set(Some(Purpose::PortHome(pending)));
+            })
+            .expect("the failed preparation retains its original completed source");
+            return Some(Ok(true));
         }
         let home = pending.home;
         let phase = std::mem::replace(&mut pending.phase, Phase::Running);

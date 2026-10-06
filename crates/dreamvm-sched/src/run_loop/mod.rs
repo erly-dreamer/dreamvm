@@ -1390,8 +1390,11 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::PortHome(pending) => {
-            // The source crosses Home ingress only after this exact lease ends.
-            PendingResidentMaterializationAttempt::PortHomePostlease(pending)
+            match active_kernel.settle_running_port_home(task, heap_scope, pending) {
+                RunningResidentMaterialization::Retry(pending) => PendingResidentMaterializationAttempt::PortHomePostlease(pending),
+                RunningResidentMaterialization::Fatal(failure) => PendingResidentMaterializationAttempt::Fatal(InterpError::StatelessBifDispatchFailed(failure)),
+                RunningResidentMaterialization::Installed => unreachable!("original Home source retires postlease"),
+            }
         }
         PendingResidentMaterialization::ClassicDatagram(pending) => {
             match active_kernel.settle_running_classic_datagram(task, heap_scope, pending) {
