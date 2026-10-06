@@ -754,3 +754,17 @@ tail writer with no local source roots. Its exact seven-word window retains
 the new descriptor's writer epoch. Every capacity miss preserves the prepared
 plan for complete-root admission and the ordinary moving transaction. Existing
 writer aliases and nonempty active constructions retain their existing paths.
+
+Whole-byte resident binary slice reads use the existing publication-qualified
+local reader. Direct starts, binary windows, paired lease records, generations
+and writer epochs remain checked for the selected value; unrelated cold
+records are not walked. Inline decoding, unaligned copies and match-context
+window normalization retain their existing behavior. Moving transactions keep
+their complete source validation.
+
+The occupied cold record span includes inter-record padding and excludes
+initial alignment padding, vacant reserve, descriptor slots and direct
+regions. Its checked scalar projection reads only the first and last records.
+The process heap uses new occupied words since successful collection to
+request ordinary complete-root reclamation without changing BEAM heap sizes
+or semantic allocation profiling.

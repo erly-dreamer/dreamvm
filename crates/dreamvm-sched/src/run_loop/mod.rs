@@ -561,6 +561,7 @@ pub(crate) struct RunningGcSnapshot {
     /// limit. Read here so the `will_gc` prediction can mirror the later
     /// boundary decision without re-borrowing the process.
     binary_vheap_full: bool,
+    cold_allocation_pressure: bool,
     /// Old-generation occupancy, read alongside `heap_before_gc` so the
     /// fresh-heap reservation test below can be settled before the collection
     /// rather than inside the `proc` borrow.
@@ -630,6 +631,7 @@ impl Default for RunningGcSnapshot {
             heap_before_gc: 0,
             young_limit: usize::MAX,
             binary_vheap_full: false,
+            cold_allocation_pressure: false,
             old_before_gc: 0,
             has_collected: false,
             minor_escalates: false,
@@ -8458,6 +8460,7 @@ impl Scheduler {
                                 binary_vheap_full: selected_heap_observation.bin_vheap
                                     > selected_heap_observation.bin_vheap_size,
 
+                                cold_allocation_pressure: selected_heap_observation.cold_allocation_pressure,
                                 old_before_gc: selected_heap_observation.old_len,
                                 has_collected: selected_heap_observation.has_collected,
 
@@ -8514,7 +8517,7 @@ impl Scheduler {
                     // it does not request collection on an allocation-free slot.
                     let will_gc = should_collect_at_boundary(
                         predicted_heap_full,
-                        allocation_pressure,
+                        allocation_pressure || gc_snapshot.cold_allocation_pressure,
                         gc_snapshot.gc_request.is_some(),
                         heap_capacity_request.is_some(),
                         gc_snapshot.binary_vheap_full,
@@ -8696,7 +8699,7 @@ impl Scheduler {
                                 let observation = heap_scope.observation();
                                 let should_gc = should_collect_at_boundary(
                                     observation.young_len > observation.young_limit,
-                                    allocation_pressure,
+                                    allocation_pressure || observation.cold_allocation_pressure,
                                     explicit_gc.is_some(),
                                     heap_capacity_request.is_some(),
                                     observation.bin_vheap > observation.bin_vheap_size,

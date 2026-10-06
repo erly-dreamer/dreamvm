@@ -13350,11 +13350,11 @@ impl RegionSetTermRef<'_> {
         let reference = match decoded {
             DecodedExecutionWord::Direct(reference) => reference,
             DecodedExecutionWord::External(reference) => {
-                let source = LiveB5Source::open(self.owner)
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                source
-                    .validate_external(reference, RelocationWordLocation::Root(0))
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                self.with_published_source(|source| {
+                    source
+                        .validate_external(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                })?;
                 return self
                     .prepare_binary_match_source()?
                     .map(|source| source.copy_aligned_window(requested_start, requested_len))
@@ -13369,126 +13369,126 @@ impl RegionSetTermRef<'_> {
             | DecodedExecutionWord::Nil => return Ok(None),
         };
 
-        let source = LiveB5Source::open(self.owner)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        let (space, object_start, kind) = source
-            .direct_coordinate(reference, RelocationWordLocation::Root(0))
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        if kind != DirectKind::Boxed {
-            return Ok(None);
-        }
-        let header = match source
-            .word(space, object_start)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-            .decode_control()
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-        {
-            ObjectStorageControl::Header(header) => header,
-            _ => return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
-        };
-        if !matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) {
-            return Ok(None);
-        }
-        let window = source
-            .validate_binary_window(space, object_start, header)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        if header.kind() != ObjectKind::Binary || !window.bit_len.is_multiple_of(8) {
-            return Ok(None);
-        }
-
-        let byte_len = usize::try_from(window.bit_len / 8)
-            .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
-        let len = requested_len.unwrap_or(byte_len);
-        let Some(requested_end) = requested_start.checked_add(len) else {
-            return Ok(None);
-        };
-        if requested_end > byte_len {
-            return Ok(None);
-        }
-
-        if let (Some(bit_start), Some(lease)) = (window.bit_start, window.lease) {
-            let one_based_slot = u32::try_from(lease.slot_index)
-                .ok()
-                .and_then(|slot| slot.checked_add(1))
-                .and_then(NonZeroU32::new)
-                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            let qualified = self
-                .owner
-                .descriptor_reference(one_based_slot)
+        self.with_published_source(|source| {
+            let (space, object_start, kind) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            if qualified.generation != lease.slot_generation
-                || qualified.kind != DescriptorRecordKind::ResidentBinaryLease
-            {
-                return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+            if kind != DirectKind::Boxed {
+                return Ok(None);
             }
-            let ResidentDescriptorView::BinaryLease(descriptor) = self
-                .owner
-                .project_descriptor(qualified)
+            let header = match source
+                .word(space, object_start)
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-            else {
-                return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                .decode_control()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            {
+                ObjectStorageControl::Header(header) => header,
+                _ => return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
             };
-            if descriptor.generation != lease.generation
-                || descriptor.retained_words() != lease.retained_words
-            {
+            if !matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) {
+                return Ok(None);
+            }
+            let window = source
+                .validate_binary_window(space, object_start, header)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if header.kind() != ObjectKind::Binary || !window.bit_len.is_multiple_of(8) {
+                return Ok(None);
+            }
+
+            let byte_len = usize::try_from(window.bit_len / 8)
+                .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+            let len = requested_len.unwrap_or(byte_len);
+            let Some(requested_end) = requested_start.checked_add(len) else {
+                return Ok(None);
+            };
+            if requested_end > byte_len {
+                return Ok(None);
+            }
+
+            if let (Some(bit_start), Some(lease)) = (window.bit_start, window.lease) {
+                let one_based_slot = u32::try_from(lease.slot_index)
+                    .ok()
+                    .and_then(|slot| slot.checked_add(1))
+                    .and_then(NonZeroU32::new)
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let qualified = self
+                    .owner
+                    .descriptor_reference_in_source(one_based_slot, Some(source))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                if qualified.generation != lease.slot_generation
+                    || qualified.kind != DescriptorRecordKind::ResidentBinaryLease
+                {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+                let ResidentDescriptorView::BinaryLease(descriptor) = self
+                    .owner
+                    .project_descriptor_in_source(qualified, Some(source))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                else {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                };
+                if descriptor.generation != lease.generation
+                    || descriptor.retained_words() != lease.retained_words
+                {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+                if !bit_start.is_multiple_of(8) {
+                    let requested_bit_start = u64::try_from(requested_start)
+                        .ok()
+                        .and_then(|start| start.checked_mul(8))
+                        .and_then(|start| bit_start.checked_add(start))
+                        .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+                    let requested_bits = u64::try_from(len)
+                        .ok()
+                        .and_then(|len| len.checked_mul(8))
+                        .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+                    let mut aligned = Vec::new();
+                    aligned
+                        .try_reserve_exact(len)
+                        .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                    aligned.resize(len, 0);
+                    copy_bits(
+                        &mut aligned,
+                        0,
+                        descriptor.owner.accessible_bytes(),
+                        requested_bit_start,
+                        requested_bits,
+                    );
+                    return Ok(Some(read(&aligned)));
+                }
+                let value_start = usize::try_from(bit_start / 8)
+                    .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                let backing_start = value_start
+                    .checked_add(requested_start)
+                    .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+                let backing_end = backing_start
+                    .checked_add(len)
+                    .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+                let bytes = descriptor
+                    .owner
+                    .accessible_bytes()
+                    .get(backing_start..backing_end)
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                return Ok(Some(read(bytes)));
+            }
+            if window.bit_start.is_some() || window.lease.is_some() || byte_len > 64 {
                 return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
             }
-            if !bit_start.is_multiple_of(8) {
-                let requested_bit_start = u64::try_from(requested_start)
-                    .ok()
-                    .and_then(|start| start.checked_mul(8))
-                    .and_then(|start| bit_start.checked_add(start))
-                    .ok_or(RegionSetTermProjectionRejection::Allocation)?;
-                let requested_bits = u64::try_from(len)
-                    .ok()
-                    .and_then(|len| len.checked_mul(8))
-                    .ok_or(RegionSetTermProjectionRejection::Allocation)?;
-                let mut aligned = Vec::new();
-                aligned
-                    .try_reserve_exact(len)
-                    .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
-                aligned.resize(len, 0);
-                copy_bits(
-                    &mut aligned,
-                    0,
-                    descriptor.owner.accessible_bytes(),
-                    requested_bit_start,
-                    requested_bits,
-                );
-                return Ok(Some(read(&aligned)));
-            }
-            let value_start = usize::try_from(bit_start / 8)
-                .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
-            let backing_start = value_start
-                .checked_add(requested_start)
-                .ok_or(RegionSetTermProjectionRejection::Allocation)?;
-            let backing_end = backing_start
-                .checked_add(len)
-                .ok_or(RegionSetTermProjectionRejection::Allocation)?;
-            let bytes = descriptor
-                .owner
-                .accessible_bytes()
-                .get(backing_start..backing_end)
-                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            return Ok(Some(read(bytes)));
-        }
-        if window.bit_start.is_some() || window.lease.is_some() || byte_len > 64 {
-            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
-        }
 
-        let mut inline = [0_u8; 64];
-        for (index, byte) in inline.iter_mut().take(byte_len).enumerate() {
-            let word_index = object_start
-                .checked_add(3)
-                .and_then(|data_start| data_start.checked_add(index / 8))
-                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            let word = source
-                .word(space, word_index)
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-                .raw();
-            *byte = (word >> (56 - (index % 8) * 8)) as u8;
-        }
-        Ok(Some(read(&inline[requested_start..requested_end])))
+            let mut inline = [0_u8; 64];
+            for (index, byte) in inline.iter_mut().take(byte_len).enumerate() {
+                let word_index = object_start
+                    .checked_add(3)
+                    .and_then(|data_start| data_start.checked_add(index / 8))
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let word = source
+                    .word(space, word_index)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                    .raw();
+                *byte = (word >> (56 - (index % 8) * 8)) as u8;
+            }
+            Ok(Some(read(&inline[requested_start..requested_end])))
+        })
     }
 
     /// Copy one whole-byte resident binary into host-owned bytes.
@@ -24047,6 +24047,38 @@ impl RegionSetOwner {
             .current_descriptor()
             .expect("a published RegionSet retains a valid canonical descriptor");
         (descriptor.young_len, descriptor.old_len)
+    }
+
+    /// Return occupied cold record storage in machine words.
+    ///
+    /// Vacant reserve, direct regions and descriptor slots are excluded.
+    /// Only the first and last records are projected; no directory walk occurs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the owner is closed or its published record extents are malformed.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn occupied_cold_record_words(&self) -> usize {
+        let source = LiveB5Source::open_region_set_detach(self)
+            .expect("a published RegionSet retains checked physical storage");
+        if source.descriptor.cold_len == 0 {
+            return 0;
+        }
+        let first = source
+            .record_pointer(0)
+            .expect("a published cold prefix retains its first record")
+            .1;
+        let record = source
+            .record_pointer(source.descriptor.cold_len - 1)
+            .expect("a published cold prefix retains its last record")
+            .1;
+        let bytes = record
+            .offset
+            .checked_add(record.kind.layout().size())
+            .and_then(|end| end.checked_sub(first.offset))
+            .expect("published cold record extents form an ordered occupied span");
+        bytes.div_ceil(size_of::<ExecutionWord>())
     }
 
     /// Return the exact occupied young direct-word extent.

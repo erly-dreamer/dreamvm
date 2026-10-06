@@ -677,3 +677,12 @@ backing and other carry-in owners. Detached output remains independently held
 after VM death and its later retirement closes the measured lifetime. These
 observations do not establish a population threshold, backlog envelope, or a
 post-collection shrink ratio.
+
+Cold record allocation pressure uses checked occupied record words, excluding
+vacant reserve, descriptor slot capacity and direct regions. The process heap
+retains the occupied-word baseline from its last successful collection. New
+record words above that baseline request the ordinary complete-root collection
+boundary when they exceed the existing young heap limit. Failed collection
+preserves the baseline; successful collection rebases to survivors, so fully
+live cold storage does not repeatedly request collection. Relocation alone
+creates no debt, and BEAM heap sizes and semantic profiling remain unchanged.

@@ -3663,10 +3663,12 @@ fn run_element_pinned_otp() -> Option<String> {
     let fixture_stem = fixture.with_extension("");
     let eval = format!(
         "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
-         io:format(\"~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n\", \
+         io:format(\"~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n\", \
          [map_ops_test:element_result(1,{{first}}), \
           map_ops_test:element_result(2,{{left,{{nested,42}},right}}), \
           map_ops_test:element_result(4,{{a,b,c,last}}), \
+          map_ops_test:element_result(1,{{17}}), \
+          map_ops_test:element_result(1,{{[]}}), \
           map_ops_test:element_result(bad_index,not_a_tuple), \
           map_ops_test:element_result(1,not_a_tuple), \
           map_ops_test:element_result(0,{{a,b}}), \
@@ -6138,6 +6140,7 @@ fn pinned_validator_rejects_invalid_multi_pair_aliases() {
 #[derive(Debug, PartialEq, Eq)]
 enum Token {
     Small(i64),
+    Nil,
     BigInt { negative: bool, limbs: Vec<u64> },
     Atom(String),
     BeginTuple(usize),
@@ -6153,6 +6156,7 @@ impl OwnedTermVisitor for TokenVisitor {
     fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
         let token = match event {
             OwnedTermVisitEvent::Small(value) => Token::Small(value),
+            OwnedTermVisitEvent::Nil => Token::Nil,
             OwnedTermVisitEvent::BigInt { sign, limbs } => Token::BigInt {
                 negative: sign == dreamvm_term::FragmentBigIntSign::Negative,
                 limbs: limbs.into_vec(),
@@ -7410,6 +7414,16 @@ fn selected_element_matches_pinned_otp_for_positions_badarg_and_guard() {
         expected_ok(vec![Token::Atom("last".to_owned())]),
     );
 
+    for (value, expected) in [(integer(17), Token::Small(17)), (EtfTerm::Nil, Token::Nil)] {
+        assert_eq!(
+            scenario.run(
+                "element_result",
+                vec![integer(1), EtfTerm::Tuple(vec![value])]
+            ),
+            expected_ok(vec![expected]),
+        );
+    }
+
     let tuple_ab = || {
         vec![
             Token::BeginTuple(2),
@@ -7490,7 +7504,7 @@ fn selected_element_matches_pinned_otp_for_positions_badarg_and_guard() {
     };
     assert_eq!(
         output,
-        "{ok,first}\n{ok,{nested,42}}\n{ok,last}\n{error,badarg,{erlang,element,bad_index,not_a_tuple,erl_erts_errors}}\n{error,badarg,{erlang,element,1,not_a_tuple,erl_erts_errors}}\n{error,badarg,{erlang,element,0,{a,b},erl_erts_errors}}\n{error,badarg,{erlang,element,-1,{a,b},erl_erts_errors}}\n{error,badarg,{erlang,element,3,{a,b},erl_erts_errors}}\n{error,badarg,{erlang,element,1208925819614629174706176,{a,b},erl_erts_errors}}\nselected\nnot_element\n",
+        "{ok,first}\n{ok,{nested,42}}\n{ok,last}\n{ok,17}\n{ok,[]}\n{error,badarg,{erlang,element,bad_index,not_a_tuple,erl_erts_errors}}\n{error,badarg,{erlang,element,1,not_a_tuple,erl_erts_errors}}\n{error,badarg,{erlang,element,0,{a,b},erl_erts_errors}}\n{error,badarg,{erlang,element,-1,{a,b},erl_erts_errors}}\n{error,badarg,{erlang,element,3,{a,b},erl_erts_errors}}\n{error,badarg,{erlang,element,1208925819614629174706176,{a,b},erl_erts_errors}}\nselected\nnot_element\n",
     );
 }
 

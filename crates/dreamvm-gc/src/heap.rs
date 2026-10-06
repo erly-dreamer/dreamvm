@@ -1177,6 +1177,10 @@ pub struct RegionSetGcCommit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessHeapObservation {
     pub young_limit: usize,
+    /// Cold record words committed since the last successful collection.
+    pub cold_allocation_words: usize,
+    /// Whether new cold record storage exceeds the ordinary young limit.
+    pub cold_allocation_pressure: bool,
     pub old_limit: usize,
     pub young_len: usize,
     pub old_len: usize,
@@ -9107,10 +9111,11 @@ pub struct ProcessHeap {
     has_collected: bool,
     /// Cumulative semantic words committed by selected construction.
     committed_allocation_words: u64,
+    cold_collection_baseline_words: usize,
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: [(); 96] = [(); core::mem::size_of::<ProcessHeap>()];
+const _: [(); 104] = [(); core::mem::size_of::<ProcessHeap>()];
 
 struct MaxHeapSizeLimits {
     young: usize,
@@ -9346,8 +9351,12 @@ impl ProcessHeap {
 
     fn observe_fields(&self) -> ProcessHeapObservation {
         let (young_len, old_len) = self.region_set.generation_word_lens();
+        let cold_words = self.region_set.occupied_cold_record_words();
+        let cold_allocation_words = cold_words.saturating_sub(self.cold_collection_baseline_words);
         ProcessHeapObservation {
             young_limit: self.young_limit(),
+            cold_allocation_words,
+            cold_allocation_pressure: cold_allocation_words > self.young_limit(),
             old_limit: self.old_limit(),
             young_len,
             old_len,
@@ -9445,6 +9454,7 @@ impl ProcessHeap {
             max_minor_gcs: DEFAULT_MAX_MINOR_GCS,
             has_collected: false,
             committed_allocation_words: 0,
+            cold_collection_baseline_words: 0,
         })
     }
 
@@ -9511,6 +9521,7 @@ impl ProcessHeap {
             &mut words,
             excluded_roots,
         )?;
+        self.cold_collection_baseline_words = self.region_set.occupied_cold_record_words();
         self.has_collected = true;
         roots.publish_rewritten(&self.region_set, lease, &words);
         post_collection.run(&self.region_set, lease, yielding_map_capability, &words);

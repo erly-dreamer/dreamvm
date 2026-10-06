@@ -4381,3 +4381,12 @@ owner-scoped terminal and destination publication without creating a resident
 pin or semantic build. Other projected values keep their original pinned
 return, retry, inventory and source-retirement protocol. Fixed atom terminals
 for irreversible effects still validate their exact preprepared destination.
+
+Cold record allocation pressure uses checked occupied record words, excluding
+vacant reserve, descriptor slot capacity and direct regions. The process heap
+retains the occupied-word baseline from its last successful collection. New
+record words above that baseline request the ordinary complete-root collection
+boundary when they exceed the existing young heap limit. Failed collection
+preserves the baseline; successful collection rebases to survivors, so fully
+live cold storage does not repeatedly request collection. Relocation alone
+creates no debt, and BEAM heap sizes and semantic profiling remain unchanged.

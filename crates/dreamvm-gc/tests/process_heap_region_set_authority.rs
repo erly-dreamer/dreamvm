@@ -343,6 +343,47 @@ fn selected_collections_settle_all_five_binary_vheap_words_from_physical_totals(
         })
         .unwrap();
         let after = heap.observation();
+        assert_eq!(after.cold_allocation_words, 0);
+        assert!(!after.cold_allocation_pressure);
+        while !heap.observation().cold_allocation_pressure {
+            let plan = binary_term_build_plan(vec![0x6b; 65]);
+            heap.with_term_scope(|mut scope| {
+                scope
+                    .prepare_term_build(
+                        &lease,
+                        plan,
+                        TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([]))
+                            .unwrap(),
+                        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                        |admission| {
+                            admission.admit(root).unwrap();
+                            let mut roots = Rootset::with_capacity(1);
+                            roots.push(&mut root);
+                            Ok::<_, core::convert::Infallible>(roots)
+                        },
+                    )
+                    .unwrap()
+                    .build()
+            })
+            .unwrap();
+        }
+        let debt = heap.observation().cold_allocation_words;
+        assert!(debt > heap.observation().young_limit);
+        assert!(debt > 0);
+        let refused = heap.collect_with_region_root_inventory(&lease, kind, |_admission| {
+            Err::<(Rootset<'_>, ProcessRegionPostCollection<'_>), ()>(())
+        });
+        assert!(refused.is_err());
+        assert_eq!(heap.observation().cold_allocation_words, debt);
+        heap.collect_with_region_root_inventory(&lease, kind, |admission| {
+            admission.admit(root).unwrap();
+            let mut roots = Rootset::with_capacity(1);
+            roots.push(&mut root);
+            Ok::<_, core::convert::Infallible>((roots, ProcessRegionPostCollection::none()))
+        })
+        .unwrap();
+        assert_eq!(heap.observation().cold_allocation_words, 0);
+        assert!(!heap.observation().cold_allocation_pressure);
         assert_eq!(after.min_bin_vheap_size, 75_113);
         assert_eq!(after.bin_vheap_size, 75_113);
         match kind {
