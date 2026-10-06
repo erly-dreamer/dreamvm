@@ -2958,6 +2958,16 @@ pub enum InetStatsFunctionClauseKind {
     },
 }
 
+/// Closed source-defined option parser failure identity.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InetOptionsFunctionClauseKind {
+    /// The original options shape fails the prim_inet guard.
+    Argument,
+    /// The recursive encoder reaches its exact retained improper tail.
+    ImproperTail,
+}
+
 /// Scheduler-owned operations for one bounded yielding slice.
 ///
 /// The implementation joins the exact resident root slab, process heap,
@@ -3501,6 +3511,18 @@ pub trait YieldingResumeDestination {
         kind: InetStatsFunctionClauseKind,
     ) -> Result<(), YieldingResumeFailure> {
         let _ = (tail, kind);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Install a qualified classic options parser failure with its exact tail.
+    /// Validated encoder arities contain only source-defined 2 or 3.
+    fn install_inet_options_function_clause(
+        &mut self,
+        tail: YieldingRootId,
+        kind: InetOptionsFunctionClauseKind,
+        encoded_arities: &[u8],
+    ) -> Result<(), YieldingResumeFailure> {
+        let _ = (tail, kind, encoded_arities);
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
@@ -4774,6 +4796,34 @@ impl<'resume> YieldingResumeContext<'resume> {
         match self
             .destination
             .install_inet_stats_function_clause(tail, kind)
+        {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Raised;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
+    /// Raise the retained options parser failure without accepting a stack
+    /// or MFA from the producer. The destination qualifies inet:getopts/2.
+    ///
+    /// # Errors
+    /// Returns the typed destination refusal with this context active for retry.
+    pub fn raise_inet_options_function_clause(
+        &mut self,
+        tail: YieldingRootId,
+        kind: InetOptionsFunctionClauseKind,
+        encoded_arities: &[u8],
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self
+            .destination
+            .install_inet_options_function_clause(tail, kind, encoded_arities)
         {
             Ok(()) => {
                 self.terminal = YieldingResumeTerminal::Raised;

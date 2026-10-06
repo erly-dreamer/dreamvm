@@ -47825,6 +47825,36 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         }
     }
 
+    fn install_inet_options_function_clause(
+        &mut self,
+        tail: dreamvm_error::YieldingRootId,
+        kind: dreamvm_error::InetOptionsFunctionClauseKind,
+        encoded_arities: &[u8],
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        let plan = self
+            .task
+            .interp
+            .prepare_inet_options_function_clause_plan(kind, encoded_arities)?;
+        let metadata = dreamvm_error::ResidentExceptionInstallMetadata::function_clause_with_captured_stacktrace();
+        match kind {
+            dreamvm_error::InetOptionsFunctionClauseKind::Argument => {
+                let (_, arguments) = self
+                    .task
+                    .interp
+                    .resident_yielding_bif_origin()
+                    .ok_or(dreamvm_error::YieldingResumeFailure::BackendInvariant)?;
+                let socket = arguments
+                    .first()
+                    .ok_or(dreamvm_error::YieldingResumeFailure::BackendInvariant)?;
+                let roots = [*socket, tail];
+                self.install_exception_plan(plan, &roots, metadata)
+            }
+            dreamvm_error::InetOptionsFunctionClauseKind::ImproperTail => {
+                self.install_exception_plan(plan, &[tail], metadata)
+            }
+        }
+    }
+
     fn install_length_badarg(
         &mut self,
         original: dreamvm_error::YieldingRootId,

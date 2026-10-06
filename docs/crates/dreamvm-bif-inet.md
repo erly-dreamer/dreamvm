@@ -388,6 +388,13 @@ return `{error, einval}` (the driver propagates their `setsockopt` failure),
 while `multicast_ttl` and `multicast_loop` still answer `ok` because the driver
 deliberately does not propagate theirs. The `SOL_SOCKET` options (`recbuf`,
 `sndbuf`, `priority`, `broadcast`, `dontroute`, `reuseaddr`) apply normally.
+The selected `inet:getopts/2` continuation retains the socket and list
+cursor in its existing process root inventory. It validates the complete
+request before reading canonical descriptor and soft-option state, then
+installs each result entry with bounded progress. Raw queries borrow the
+current descriptor; fixed-layout SCTP queries use the same canonical socket.
+No process coordinates escape into the portable result recipe.
+
 `inet:getopts` omits any name the descriptor cannot answer rather than inventing
 a value, so a Unix-domain socket simply has no `tos`, `ttl`, `nodelay`, or
 multicast entries. That applies to a Unix-domain *listener* too: it reads its

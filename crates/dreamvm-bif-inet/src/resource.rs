@@ -790,6 +790,23 @@ impl ListenerState {
         *self.owner.lock().expect("listener owner mutex poisoned") = Some(pid);
     }
 
+    /// Read the same live descriptor used by accept and socket options.
+    pub(crate) fn kernel_opts(&self) -> Option<KernelOptSnapshot> {
+        self.inner.kind().map(|kind| read_kernel_opts(&kind))
+    }
+
+    /// Read a raw option while retaining the exact current listener descriptor.
+    pub(crate) fn raw_getopt_buffer(
+        &self,
+        level: i32,
+        name: i32,
+        bytes: Vec<u8>,
+    ) -> Option<std::io::Result<Vec<u8>>> {
+        self.inner
+            .kind()
+            .map(|kind| crate::raw_sockopt::raw_getsockopt_buffer(&kind, level, name, bytes))
+    }
+
     /// Clone the inner `ListenerCell` so the caller can drive accept or close
     /// outside a `Resource::with_value` closure boundary.
     pub(crate) fn clone_inner(&self) -> ListenerCell {
@@ -4246,6 +4263,66 @@ pub fn socket_set_nopush(fd: impl AsFd, val: bool) {
 )))]
 pub fn socket_set_nopush(_fd: impl AsFd, _val: bool) {}
 
+/// Scalar family-qualified multicast interface observation.
+#[derive(Clone, Copy)]
+pub(crate) enum MulticastInterface {
+    Ipv4([u8; 4]),
+    Ipv6(u32),
+    Unsupported,
+    Unavailable,
+}
+
+/// A one-shot read of every live kernel socket option `getopts` reports.
+///
+/// `getopts` cannot hold a borrowed listener / UDP fd across its per-key loop
+/// (the fd lives behind an `Arc<Mutex<..>>`), so it reads the whole live set
+/// once, via a single borrowed fd, with synchronous `getsockopt` syscalls,
+/// and answers each requested key from this snapshot. Connected TCP sockets use
+/// the same path so all three socket kinds report identical, OS-negotiated
+/// values rather than a cached default.
+#[derive(Clone, Copy)]
+pub(crate) struct KernelOptSnapshot {
+    pub recbuf: Option<usize>,
+    pub sndbuf: Option<usize>,
+    /// `TCP_NODELAY`. `None` when the read is not applicable to this socket's
+    /// family (an `AF_UNIX` descriptor answers `ENOPROTOOPT`), which OTP
+    /// reports by OMITTING the name from `getopts`.
+    pub nodelay: Option<bool>,
+    pub keepalive: Option<bool>,
+    pub reuseaddr: Option<bool>,
+    pub linger: Option<(bool, u32)>,
+    /// `IP_TOS`. `None` (and therefore omitted from `getopts`) when the read is
+    /// not applicable, again the `AF_UNIX` case, where OTP's `inet_fill_opts`
+    /// drops the name rather than reporting a value.
+    pub tos: Option<u32>,
+    pub priority: Option<i32>,
+    // Recognised-by-OTP kernel options DREAM does not otherwise model, read live
+    // so `getopts` returns the OTP value rather than `{error, einval}`. Each is
+    // `None` when the kernel read is not applicable to this socket's family
+    // (e.g. the IPv6-only options on an IPv4 socket): OTP OMITS such names from
+    // the `getopts` result, so DREAM omits them too. Each requested name uses this scalar observation.
+    pub reuseport: Option<bool>,
+    pub broadcast: Option<bool>,
+    pub dontroute: Option<bool>,
+    pub ttl: Option<u32>,
+    pub recvtos: Option<bool>,
+    pub recvttl: Option<bool>,
+    pub keepidle: Option<u32>,
+    pub keepintvl: Option<u32>,
+    pub keepcnt: Option<u32>,
+    pub only_v6: Option<bool>,
+    pub recvtclass: Option<bool>,
+    pub tclass: Option<u32>,
+    // IPv4 multicast controls. OTP's inet driver reads these through
+    // `IPPROTO_IP / IP_MULTICAST_{TTL,LOOP}` for every socket regardless of type
+    // or family (`inet_drv.c` `inet_fill_opts` has no family branch for these,
+    // unlike `multicast_if`), so `getopts` returns the live value even on a TCP
+    // or IPv6 socket, default TTL 1, loop on, rather than `{error, einval}`.
+    pub multicast_if: MulticastInterface,
+    pub multicast_ttl: Option<u32>,
+    pub multicast_loop: Option<bool>,
+}
+
 /// Read a c_int-valued `getsockopt(2)` option, mapping a kernel error (e.g.
 /// `ENOPROTOOPT` on the wrong socket family) to `None` so the caller omits the
 /// name -- matching OTP's `getopts`, which drops a name the driver cannot read.
@@ -4443,6 +4520,67 @@ where
             .finish_io_error(IoDirection::Write, error, IoErrorDelivery::PassiveCurrent)
             .0
     })
+}
+
+/// Read the full live kernel-option set off one borrowed fd.
+pub(crate) fn read_kernel_opts(fd: impl AsFd) -> KernelOptSnapshot {
+    let sock = socket2::SockRef::from(&fd);
+    KernelOptSnapshot {
+        recbuf: sock.recv_buffer_size().ok(),
+        sndbuf: sock.send_buffer_size().ok(),
+        nodelay: sock.nodelay().ok(),
+        keepalive: sock.keepalive().ok(),
+        reuseaddr: sock.reuse_address().ok(),
+        linger: match sock.linger() {
+            Ok(Some(dur)) => Some((true, dur.as_secs() as u32)),
+            Ok(None) => Some((false, 0)),
+            Err(_) => None,
+        },
+        tos: sock.tos().ok(),
+        priority: read_priority_opt(&fd),
+        reuseport: sock.reuse_port().ok(),
+        broadcast: sock.broadcast().ok(),
+        dontroute: read_int_opt(&fd, libc::SOL_SOCKET, libc::SO_DONTROUTE).map(|v| v != 0),
+        ttl: sock.ttl().ok(),
+        recvtos: sock.recv_tos().ok(),
+        recvttl: read_int_opt(&fd, libc::IPPROTO_IP, libc::IP_RECVTTL).map(|v| v != 0),
+        keepidle: sock.keepalive_time().ok().map(|d| d.as_secs() as u32),
+        keepintvl: sock.keepalive_interval().ok().map(|d| d.as_secs() as u32),
+        keepcnt: sock.keepalive_retries().ok(),
+        only_v6: sock.only_v6().ok(),
+        recvtclass: sock.recv_tclass_v6().ok(),
+        tclass: read_int_opt(&fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS).map(|v| v as u32),
+        // OTP reads IP_MULTICAST_{TTL,LOOP} at IPPROTO_IP for any socket; on Linux
+        // these succeed on TCP and IPv6 descriptors too, returning the IPv4
+        // defaults (TTL 1, loop on) the inet driver reports.
+        multicast_if: match sock.local_addr() {
+            Ok(address) if address.is_ipv4() => {
+                match crate::raw_sockopt::raw_getsockopt(
+                    &fd,
+                    libc::IPPROTO_IP,
+                    libc::IP_MULTICAST_IF,
+                    4,
+                ) {
+                    Ok(bytes) if bytes.len() == 4 => {
+                        MulticastInterface::Ipv4([bytes[0], bytes[1], bytes[2], bytes[3]])
+                    }
+                    _ => MulticastInterface::Unavailable,
+                }
+            }
+            Ok(address) if address.is_ipv6() => {
+                read_int_opt(&fd, libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_IF)
+                    .map_or(MulticastInterface::Unavailable, |index| {
+                        MulticastInterface::Ipv6(index as u32)
+                    })
+            }
+            Ok(_) => MulticastInterface::Unsupported,
+            Err(_) => MulticastInterface::Unavailable,
+        },
+        multicast_ttl: read_int_opt(&fd, libc::IPPROTO_IP, libc::IP_MULTICAST_TTL)
+            .map(|v| v as u32),
+        multicast_loop: read_int_opt(&fd, libc::IPPROTO_IP, libc::IP_MULTICAST_LOOP)
+            .map(|v| v != 0),
+    }
 }
 
 #[cfg(test)]

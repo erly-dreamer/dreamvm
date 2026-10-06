@@ -1,0 +1,984 @@
+//! Selected classic inet option queries over the canonical socket owners.
+use crate::resource::PacketMode;
+use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
+use dreamvm_error::{
+    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
+    YieldingMapSnapshotId, YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
+    YieldingRootSeed,
+};
+use dreamvm_resources::socket_delivery::ActiveMode;
+use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection, TermBuilder};
+use erly_symbols::Atom;
+
+// These portable output recipes contain no execution words or owner coordinates.
+pub(crate) enum Value {
+    Atom(Atom),
+    Integer(i64),
+    Tuple(Vec<Value>),
+    List(Vec<Value>),
+    Binary(Vec<u8>),
+    Nil,
+}
+impl Value {
+    pub(crate) fn atom(value: Atom) -> Self {
+        Self::Atom(value)
+    }
+    pub(crate) fn boolean(value: bool) -> Self {
+        Self::Atom(Atom::known(if value { "true" } else { "false" }))
+    }
+    pub(crate) fn tuple(value: Vec<Self>) -> Self {
+        Self::Tuple(value)
+    }
+    fn nil() -> Self {
+        Self::Nil
+    }
+    fn binary_bytes(&self) -> usize {
+        match self {
+            Self::Binary(bytes) => bytes.len(),
+            Self::Tuple(values) | Self::List(values) => values.iter().map(Self::binary_bytes).sum(),
+            _ => 0,
+        }
+    }
+    fn build<'a>(
+        &self,
+        builder: &mut TermBuilder<'a>,
+    ) -> Result<BuiltTerm<'a>, RegionSetTermBuildRejection> {
+        match self {
+            Self::Atom(value) => builder.atom(value.clone()),
+            Self::Integer(value) => builder.small(*value),
+            Self::Nil => builder.nil(),
+            Self::Binary(value) => {
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(value.len())
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                bytes.extend_from_slice(value);
+                builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))
+            }
+            Self::Tuple(values) => {
+                let mut fields = Vec::new();
+                fields
+                    .try_reserve_exact(values.len())
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                for value in values {
+                    fields.push(value.build(builder)?);
+                }
+                builder.tuple(&fields)
+            }
+            Self::List(values) => {
+                let mut list = builder.nil()?;
+                for value in values.iter().rev() {
+                    let head = value.build(builder)?;
+                    list = builder.cons(head, list)?;
+                }
+                Ok(list)
+            }
+        }
+    }
+}
+impl From<i64> for Value {
+    fn from(value: i64) -> Self {
+        Self::Integer(value)
+    }
+}
+enum GetoptOutcome {
+    Value(Value),
+    Omit,
+    Unknown,
+}
+struct GetoptState<'a> {
+    active: ActiveMode,
+    kernel: Option<&'a crate::resource::KernelOptSnapshot>,
+    send_timeout_ms: Option<u64>,
+    send_timeout_close: bool,
+    exit_on_close: bool,
+    soft_opts: &'a crate::resource::SoftOpts,
+    datagram: bool,
+}
+fn opt_bool(_name: &str, value: Option<bool>) -> GetoptOutcome {
+    value.map_or(GetoptOutcome::Omit, |v| {
+        GetoptOutcome::Value(Value::boolean(v))
+    })
+}
+fn opt_int(_name: &str, value: Option<u32>) -> GetoptOutcome {
+    value.map_or(GetoptOutcome::Omit, |v| {
+        GetoptOutcome::Value(Value::from(i64::from(v)))
+    })
+}
+fn active_mode_term(mode: ActiveMode) -> Value {
+    match mode {
+        ActiveMode::Passive => Value::boolean(false),
+        ActiveMode::True => Value::boolean(true),
+        ActiveMode::Once => Value::Atom(Atom::known("once")),
+        ActiveMode::Multi(n) => Value::from(i64::from(n)),
+    }
+}
+
+fn getopts_pair(name: &str, state: &GetoptState<'_>) -> GetoptOutcome {
+    let GetoptState {
+        active,
+        kernel,
+        send_timeout_ms,
+        send_timeout_close,
+        exit_on_close,
+        soft_opts,
+        datagram,
+    } = *state;
+
+    let value: Value = match name {
+        "active" => active_mode_term(active),
+        "mode" => {
+            if soft_opts.binary_mode {
+                Value::atom(crate::atoms::atom_binary())
+            } else {
+                Value::atom(crate::atoms::atom_list())
+            }
+        }
+        "nodelay" => match kernel.and_then(|k| k.nodelay) {
+            Some(on) => Value::boolean(on),
+            None => return GetoptOutcome::Omit,
+        },
+        "keepalive" => return opt_bool(name, kernel.and_then(|k| k.keepalive)),
+        "packet" => match &soft_opts.packet {
+            PacketMode::Size(n) => Value::from(*n as i64),
+            PacketMode::Named(s) => {
+                let a: erly_symbols::Atom = match s.parse() {
+                    Ok(a) => a,
+                    Err(_) => return GetoptOutcome::Unknown,
+                };
+                Value::atom(a)
+            }
+        },
+        "packet_size" => Value::from(soft_opts.packet_size as i64),
+        "buffer" => Value::from(soft_opts.buffer as i64),
+        "priority" => match kernel.and_then(|k| k.priority) {
+            Some(priority) => Value::from(priority as i64),
+            None => return GetoptOutcome::Omit,
+        },
+        "tos" => match kernel.and_then(|k| k.tos) {
+            Some(tos) => Value::from(tos as i64),
+            None => return GetoptOutcome::Omit,
+        },
+        "multicast_if" => match kernel.map(|k| k.multicast_if) {
+            Some(crate::resource::MulticastInterface::Ipv4(bytes)) => Value::Tuple(
+                bytes
+                    .into_iter()
+                    .map(|byte| Value::Integer(i64::from(byte)))
+                    .collect(),
+            ),
+            Some(crate::resource::MulticastInterface::Ipv6(index)) => {
+                Value::Integer(i64::from(index))
+            }
+            Some(crate::resource::MulticastInterface::Unsupported) => {
+                return GetoptOutcome::Unknown;
+            }
+            _ => return GetoptOutcome::Omit,
+        },
+        "multicast_ttl" => match kernel.and_then(|k| k.multicast_ttl) {
+            Some(ttl) => Value::from(ttl as i64),
+            None => return GetoptOutcome::Omit,
+        },
+        "multicast_loop" => match kernel.and_then(|k| k.multicast_loop) {
+            Some(on) => Value::boolean(on),
+            None => return GetoptOutcome::Omit,
+        },
+        "delay_send" | "send_timeout" | "send_timeout_close" | "high_watermark"
+        | "low_watermark" | "show_econnreset" | "read_ahead" | "user_timeout" | "nopush"
+            if datagram =>
+        {
+            return GetoptOutcome::Omit;
+        }
+        "read_packets" if !datagram => return GetoptOutcome::Omit,
+        "netns" => return GetoptOutcome::Omit,
+        "delay_send" => Value::boolean(soft_opts.delay_send),
+        "high_msgq_watermark" => Value::from(soft_opts.high_msgq_watermark as i64),
+        "low_msgq_watermark" => Value::from(soft_opts.low_msgq_watermark as i64),
+        "read_packets" => Value::from(soft_opts.read_packets as i64),
+        "show_econnreset" => Value::boolean(soft_opts.show_econnreset),
+        "read_ahead" => Value::boolean(soft_opts.read_ahead),
+        "user_timeout" => Value::from(soft_opts.user_timeout as i64),
+        "debug" => Value::boolean(soft_opts.debug),
+        "nopush" => Value::boolean(soft_opts.nopush),
+        "non_block_send" => Value::boolean(false),
+        "header" => Value::from(soft_opts.header as i64),
+        "deliver" => {
+            if soft_opts.deliver_term {
+                Value::atom(crate::atoms::atom_term())
+            } else {
+                Value::atom(crate::atoms::atom_port())
+            }
+        }
+        "high_watermark" => Value::from(soft_opts.high_watermark as i64),
+        "low_watermark" => Value::from(soft_opts.low_watermark as i64),
+        "reuseaddr" => return opt_bool(name, kernel.and_then(|k| k.reuseaddr)),
+        "linger" => {
+            let Some((onoff, secs)) = kernel.and_then(|k| k.linger) else {
+                return GetoptOutcome::Omit;
+            };
+            Value::tuple(vec![Value::boolean(onoff), Value::from(secs as i64)])
+        }
+        "recbuf" => {
+            return opt_int(
+                name,
+                kernel
+                    .and_then(|k| k.recbuf)
+                    .and_then(|v| u32::try_from(v).ok()),
+            );
+        }
+        "sndbuf" => {
+            return opt_int(
+                name,
+                kernel
+                    .and_then(|k| k.sndbuf)
+                    .and_then(|v| u32::try_from(v).ok()),
+            );
+        }
+        "send_timeout" => match send_timeout_ms {
+            Some(ms) => Value::from(ms as i64),
+            None => Value::atom(crate::atoms::atom_infinity()),
+        },
+        "send_timeout_close" => {
+            if send_timeout_close {
+                Value::atom(crate::atoms::atom_true())
+            } else {
+                Value::atom(crate::atoms::atom_false())
+            }
+        }
+        "exit_on_close" => {
+            if exit_on_close {
+                Value::atom(crate::atoms::atom_true())
+            } else {
+                Value::atom(crate::atoms::atom_false())
+            }
+        }
+        "reuseport" => return opt_bool(name, kernel.and_then(|k| k.reuseport)),
+        "broadcast" => return opt_bool(name, kernel.and_then(|k| k.broadcast)),
+        "dontroute" => return opt_bool(name, kernel.and_then(|k| k.dontroute)),
+        "recvtos" => return opt_bool(name, kernel.and_then(|k| k.recvtos)),
+        "recvttl" => return opt_bool(name, kernel.and_then(|k| k.recvttl)),
+        "recvtclass" => return opt_bool(name, kernel.and_then(|k| k.recvtclass)),
+        "ipv6_v6only" => return opt_bool(name, kernel.and_then(|k| k.only_v6)),
+        "ttl" => return opt_int(name, kernel.and_then(|k| k.ttl)),
+        "keepidle" => return opt_int(name, kernel.and_then(|k| k.keepidle)),
+        "keepintvl" => return opt_int(name, kernel.and_then(|k| k.keepintvl)),
+        "keepcnt" => return opt_int(name, kernel.and_then(|k| k.keepcnt)),
+        "tclass" => return opt_int(name, kernel.and_then(|k| k.tclass)),
+        "pktoptions" => Value::nil(),
+        _ => return GetoptOutcome::Unknown,
+    };
+
+    GetoptOutcome::Value(value)
+}
+
+struct Snapshot {
+    active: ActiveMode,
+    kernel: crate::resource::KernelOptSnapshot,
+    soft: crate::resource::SoftOpts,
+    datagram: bool,
+}
+impl Snapshot {
+    fn state(&self) -> GetoptState<'_> {
+        GetoptState {
+            active: self.active,
+            kernel: Some(&self.kernel),
+            send_timeout_ms: self.soft.send_timeout_ms,
+            send_timeout_close: self.soft.send_timeout_close,
+            exit_on_close: self.soft.exit_on_close,
+            soft_opts: &self.soft,
+            datagram: self.datagram,
+        }
+    }
+    fn read(resource: &dreamvm_term::ResourceRef) -> Option<Self> {
+        if let Some(socket) = crate::tcp::lookup_socket(resource) {
+            return socket
+                .with_value(|socket| {
+                    let inner = socket.clone_inner();
+                    let mut soft = socket.soft_opts();
+                    soft.send_timeout_ms = socket.send_timeout_ms();
+                    soft.send_timeout_close = socket.send_timeout_close();
+                    soft.exit_on_close = inner
+                        .exit_on_close
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    let active = socket
+                        .delivery_id()
+                        .and_then(dreamvm_resources::socket_delivery::active_mode)
+                        .unwrap_or(ActiveMode::Passive);
+                    Self {
+                        active,
+                        kernel: crate::resource::read_kernel_opts(&*inner.socket_fd),
+                        soft,
+                        datagram: false,
+                    }
+                })
+                .ok();
+        }
+        if let Some(listener) = crate::tcp::lookup_listener(resource) {
+            return listener
+                .with_value(|listener| {
+                    Some(Self {
+                        active: listener.listen_active(),
+                        kernel: listener.kernel_opts()?,
+                        soft: listener.soft_opts(),
+                        datagram: false,
+                    })
+                })
+                .ok()
+                .flatten();
+        }
+        let socket = crate::udp::lookup_udp(resource)?;
+        socket
+            .with_value(|socket| {
+                let inner = socket.clone_inner();
+                let mut soft = socket.soft_opts();
+                soft.binary_mode = inner.binary_mode.load(std::sync::atomic::Ordering::Acquire);
+                let active = socket
+                    .delivery_id()
+                    .and_then(dreamvm_resources::socket_delivery::active_mode)
+                    .unwrap_or(ActiveMode::Passive);
+                Self {
+                    active,
+                    kernel: crate::resource::read_kernel_opts(&*inner.sock_handle),
+                    soft,
+                    datagram: true,
+                }
+            })
+            .ok()
+    }
+}
+
+// One parsed entry and one result install are retained independently so a
+// destination refusal never repeats an already accepted output cons.
+struct Seed {
+    malformed: bool,
+}
+impl YieldingBifSeed for Seed {
+    fn root_seed_count(&self) -> usize {
+        3
+    }
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        match index {
+            0 => Some(YieldingRootSeed::Argument(0)),
+            1 => Some(YieldingRootSeed::Argument(1)),
+            2 => Some(YieldingRootSeed::Nil),
+            _ => None,
+        }
+    }
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        maps: &[YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [socket, cursor, output] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !maps.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(Query {
+            socket: *socket,
+            cursor: *cursor,
+            output: *output,
+            pending: None,
+            keys: Vec::new(),
+            snapshot: None,
+            next: None,
+            value: None,
+            validated: false,
+            prepared: 0,
+            build_charge: None,
+            malformed: self.malformed,
+            driver_rejected: false,
+            encoded_arities: Vec::new(),
+        }))
+    }
+}
+struct Query {
+    socket: YieldingRootId,
+    cursor: YieldingRootId,
+    output: YieldingRootId,
+    pending: Option<YieldingRootId>,
+    keys: Vec<Key>,
+    snapshot: Option<Snapshot>,
+    next: Option<usize>,
+    value: Option<Value>,
+    validated: bool,
+    prepared: usize,
+    build_charge: Option<usize>,
+    malformed: bool,
+    driver_rejected: bool,
+    encoded_arities: Vec<u8>,
+}
+impl Query {
+    fn error(
+        &self,
+        context: &mut YieldingResumeContext<'_>,
+        work: u32,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        context.return_term(&[], |builder, _| {
+            let error = builder.atom(Atom::known("error"))?;
+            let reason = builder.atom(Atom::known("einval"))?;
+            let pair = builder.tuple(&[error, reason])?;
+            builder.select_result(pair)
+        })?;
+        Ok(YieldingBifStep::Complete { reductions: work })
+    }
+}
+impl YieldingBifContinuation for Query {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.malformed {
+            context.raise_inet_options_function_clause(
+                self.cursor,
+                dreamvm_error::InetOptionsFunctionClauseKind::Argument,
+                &[],
+            )?;
+            return Ok(YieldingBifStep::Complete { reductions: 1 });
+        }
+        let mut work = 0;
+        while work < 64 {
+            if !self.validated {
+                if let Some(head) = self.pending {
+                    self.keys
+                        .try_reserve(1)
+                        .map_err(|_| YieldingResumeFailure::Build)?;
+                    self.encoded_arities
+                        .try_reserve(1)
+                        .map_err(|_| YieldingResumeFailure::Build)?;
+                    let arity = if context.tuple_arity(head)?.is_some() {
+                        3
+                    } else {
+                        2
+                    };
+                    let Some(key) = parse_key(context, head)? else {
+                        return self.error(context, work);
+                    };
+                    if matches!(&key, Key::Raw { size, .. } if *size > 65536) {
+                        self.driver_rejected = true;
+                    }
+                    self.keys.push(key);
+                    self.encoded_arities.push(arity);
+                    context.release_root(head)?;
+                    self.pending = None;
+                    work += 1;
+                    continue;
+                }
+                match context.pop_list_root(self.cursor)? {
+                    YieldingListCell::Cons { head } => self.pending = Some(head),
+                    YieldingListCell::Nil => self.validated = true,
+                    YieldingListCell::Improper => {
+                        context.raise_inet_options_function_clause(
+                            self.cursor,
+                            dreamvm_error::InetOptionsFunctionClauseKind::ImproperTail,
+                            &self.encoded_arities,
+                        )?;
+                        return Ok(YieldingBifStep::Complete { reductions: work });
+                    }
+                }
+                work += 1;
+                continue;
+            }
+            // Encoding the complete list precedes the driver's buffer limit.
+            // An improper suffix therefore still raises at enc_opts/1.
+            if self.driver_rejected {
+                return self.error(context, work);
+            }
+            if self.prepared < self.keys.len() {
+                if let Key::Raw {
+                    size,
+                    source,
+                    bytes,
+                    ..
+                } = &mut self.keys[self.prepared]
+                {
+                    if bytes.len() < *size {
+                        let len = (*size - bytes.len()).min((64 - work) as usize);
+                        bytes
+                            .try_reserve_exact(len)
+                            .map_err(|_| YieldingResumeFailure::Build)?;
+                        let mut chunk = [0; 64];
+                        if let Some(root) = *source {
+                            if !context.copy_binary_window(root, bytes.len(), &mut chunk[..len])? {
+                                return Err(YieldingResumeFailure::BackendInvariant);
+                            }
+                        }
+                        bytes.extend_from_slice(&chunk[..len]);
+                        work += len as u32;
+                        continue;
+                    }
+                }
+                self.prepared += 1;
+                work += 1;
+                continue;
+            }
+            if self.snapshot.is_none() {
+                let resource = context
+                    .resource_ref(self.socket)?
+                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                let Some(snapshot) = Snapshot::read(&resource) else {
+                    return self.error(context, work);
+                };
+                self.snapshot = Some(snapshot);
+                self.next = Some(self.keys.len());
+            }
+            let next = self.next.ok_or(YieldingResumeFailure::BackendInvariant)?;
+            if next == 0 {
+                context.return_term(&[self.output], |builder, roots| {
+                    let ok = builder.atom(Atom::known("ok"))?;
+                    let list = builder.existing(
+                        roots
+                            .get(0)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let pair = builder.tuple(&[ok, list])?;
+                    builder.select_result(pair)
+                })?;
+                return Ok(YieldingBifStep::Complete { reductions: work });
+            }
+            if self.value.is_none() {
+                let key = &mut self.keys[next - 1];
+                let state = self
+                    .snapshot
+                    .as_ref()
+                    .ok_or(YieldingResumeFailure::BackendInvariant)?
+                    .state();
+                let outcome = match key {
+                    Key::Name(name) => getopts_pair(name.as_str(), &state),
+                    Key::Sctp { name, assoc } => {
+                        let resource = context
+                            .resource_ref(self.socket)?
+                            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                        match crate::sctp::with_sctp_socket(&resource, |socket| {
+                            crate::sctp_opts::read_selected_getopt(socket, name.as_str(), *assoc)
+                        }) {
+                            Some(Ok(Some(value))) => GetoptOutcome::Value(value),
+                            Some(Ok(None)) => GetoptOutcome::Omit,
+                            Some(Err(error)) => return Err(error),
+                            None => return self.error(context, work),
+                        }
+                    }
+                    Key::Raw {
+                        level, name, bytes, ..
+                    } => {
+                        let resource = context
+                            .resource_ref(self.socket)?
+                            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                        match match read_raw(&resource, *level, *name, std::mem::take(bytes)) {
+                            Ok(result) => result,
+                            Err(error) => {
+                                self.prepared = self.prepared.min(next - 1);
+                                return Err(error);
+                            }
+                        } {
+                            Some(Some(bytes)) => GetoptOutcome::Value(Value::Tuple(vec![
+                                Value::Atom(Atom::known("raw")),
+                                Value::Integer(i64::from(*level)),
+                                Value::Integer(i64::from(*name)),
+                                Value::Binary(bytes),
+                            ])),
+                            Some(None) => GetoptOutcome::Omit,
+                            None => return self.error(context, work),
+                        }
+                    }
+                };
+                match outcome {
+                    GetoptOutcome::Unknown => return self.error(context, work),
+                    GetoptOutcome::Omit => {
+                        self.next = Some(next - 1);
+                        work += 1;
+                        continue;
+                    }
+                    GetoptOutcome::Value(value) => self.value = Some(value),
+                }
+            }
+            let value = self
+                .value
+                .as_ref()
+                .ok_or(YieldingResumeFailure::BackendInvariant)?;
+            let charge = self
+                .build_charge
+                .get_or_insert_with(|| value.binary_bytes());
+            if *charge != 0 {
+                let charged = (*charge).min((64 - work) as usize);
+                *charge -= charged;
+                work += charged as u32;
+                if *charge != 0 || work == 64 {
+                    continue;
+                }
+            }
+            let key = &self.keys[next - 1];
+            self.build_charge = None;
+            context.replace_root(self.output, &[self.output], |builder, roots| {
+                let tail = builder.existing(
+                    roots
+                        .get(0)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let pair = match key {
+                    Key::Name(name) | Key::Sctp { name, .. } => {
+                        let name = builder.atom(name.clone())?;
+                        let value = value.build(builder)?;
+                        builder.tuple(&[name, value])?
+                    }
+                    Key::Raw { .. } => value.build(builder)?,
+                };
+                let list = builder.cons(pair, tail)?;
+                builder.select_result(list)
+            })?;
+            self.value = None;
+            self.build_charge = None;
+            self.next = Some(next - 1);
+            work += 1;
+        }
+        Ok(YieldingBifStep::Yielded { reductions: work })
+    }
+}
+
+enum Key {
+    Name(Atom),
+    Raw {
+        level: i32,
+        name: i32,
+        size: usize,
+        source: Option<YieldingRootId>,
+        bytes: Vec<u8>,
+    },
+    Sctp {
+        name: Atom,
+        assoc: i32,
+    },
+}
+fn low_integer(
+    context: &mut YieldingResumeContext<'_>,
+    root: YieldingRootId,
+) -> Result<Option<(bool, u32)>, YieldingResumeFailure> {
+    use dreamvm_term::RegionSetIntegerSignMagnitude as Integer;
+    let (negative, low) = match context.integer_sign_magnitude(root)? {
+        Integer::Nonnegative(value) => (false, value as u32),
+        Integer::Negative(value) => (true, value as u32),
+        Integer::PositiveOverflow | Integer::NegativeOverflow => {
+            let negative = matches!(
+                context.integer_sign_magnitude(root)?,
+                Integer::NegativeOverflow
+            );
+            let mut limb = [0];
+            if context.copy_integer_limb_window(root, 0, &mut limb)? != Some(1) {
+                return Err(YieldingResumeFailure::BackendInvariant);
+            }
+            (negative, limb[0] as u32)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some((
+        negative,
+        if negative { low.wrapping_neg() } else { low },
+    )))
+}
+fn scalar_field(
+    context: &mut YieldingResumeContext<'_>,
+    tuple: YieldingRootId,
+    index: usize,
+) -> Result<Option<i32>, YieldingResumeFailure> {
+    let root = context.retain_tuple_element(tuple, index)?;
+    let result = low_integer(context, root).map(|value| value.map(|(_, low)| low as i32));
+    context.release_root(root)?;
+    result
+}
+
+fn parse_key(
+    context: &mut YieldingResumeContext<'_>,
+    root: YieldingRootId,
+) -> Result<Option<Key>, YieldingResumeFailure> {
+    if let Some(name) = context.atom_identity(root)? {
+        // No reads occur before the complete request list is validated.
+        if sctp_shape(name.as_str()).is_some() {
+            return Ok(Some(Key::Sctp { name, assoc: 0 }));
+        }
+        return parse_named(name);
+    }
+    if context.tuple_arity(root)? == Some(2) {
+        let tag = context.retain_tuple_element(root, 0)?;
+        let result = context.atom_identity(tag);
+        context.release_root(tag)?;
+        let Some(name) = result? else {
+            return Ok(None);
+        };
+        let value = context.retain_tuple_element(root, 1)?;
+        let result = parse_supplied(context, &name, value);
+        context.release_root(value)?;
+        return result;
+    }
+    if context.tuple_arity(root)? != Some(4) {
+        return Ok(None);
+    }
+    let tag = context.retain_tuple_element(root, 0)?;
+    let name = context.atom_identity(tag);
+    context.release_root(tag)?;
+    if !name?.is_some_and(|name| name.as_str() == "raw") {
+        return Ok(None);
+    }
+    let Some(level) = scalar_field(context, root, 1)? else {
+        return Ok(None);
+    };
+    let Some(name) = scalar_field(context, root, 2)? else {
+        return Ok(None);
+    };
+    let size_root = context.retain_tuple_element(root, 3)?;
+    let result = (|| {
+        if let dreamvm_term::RegionSetIntegerSignMagnitude::Nonnegative(size) =
+            context.integer_sign_magnitude(size_root)?
+        {
+            let Some(size) = u32::try_from(size).ok() else {
+                return Ok(None);
+            };
+            return Ok(Some(Key::Raw {
+                level,
+                name,
+                size: size as usize,
+                source: None,
+                bytes: Vec::new(),
+            }));
+        }
+        let Some(size) = context.binary_len(size_root)? else {
+            return Ok(None);
+        };
+        Ok(Some(Key::Raw {
+            level,
+            name,
+            size,
+            source: Some(size_root),
+            bytes: Vec::new(),
+        }))
+    })();
+    if !matches!(
+        &result,
+        Ok(Some(Key::Raw {
+            source: Some(_),
+            ..
+        }))
+    ) {
+        context.release_root(size_root)?;
+    }
+    result
+}
+fn read_raw(
+    resource: &dreamvm_term::ResourceRef,
+    level: i32,
+    name: i32,
+    bytes: Vec<u8>,
+) -> Result<Option<Option<Vec<u8>>>, YieldingResumeFailure> {
+    let result = if let Some(socket) = crate::tcp::lookup_socket(resource) {
+        socket
+            .with_value(|socket| {
+                crate::raw_sockopt::raw_getsockopt_buffer(
+                    &*socket.clone_inner().socket_fd,
+                    level,
+                    name,
+                    bytes,
+                )
+            })
+            .ok()
+    } else if let Some(listener) = crate::tcp::lookup_listener(resource) {
+        listener
+            .with_value(|listener| listener.raw_getopt_buffer(level, name, bytes))
+            .ok()
+            .flatten()
+    } else if let Some(socket) = crate::udp::lookup_udp(resource) {
+        socket
+            .with_value(|socket| {
+                crate::raw_sockopt::raw_getsockopt_buffer(
+                    &*socket.clone_inner().sock_handle,
+                    level,
+                    name,
+                    bytes,
+                )
+            })
+            .ok()
+    } else {
+        None
+    };
+    match result {
+        Some(Ok(bytes)) => Ok(Some(Some(bytes))),
+        Some(Err(error)) if error.kind() == std::io::ErrorKind::OutOfMemory => {
+            Err(YieldingResumeFailure::Build)
+        }
+        Some(Err(_)) => Ok(Some(None)),
+        None => Ok(None),
+    }
+}
+
+fn sctp_shape(name: &str) -> Option<(usize, Option<usize>)> {
+    Some(match name {
+        "sctp_nodelay"
+        | "sctp_disable_fragments"
+        | "sctp_i_want_mapped_v4_addr"
+        | "sctp_autoclose"
+        | "sctp_maxseg" => (0, None),
+        "sctp_initmsg" => (5, None),
+        "sctp_events" => (10, None),
+        "sctp_rtoinfo" => (5, Some(1)),
+        "sctp_associnfo" => (7, Some(1)),
+        "sctp_adaptation_layer" => (2, None),
+        "sctp_default_send_param" => (10, Some(9)),
+        "sctp_delayed_ack_time" => (3, Some(1)),
+        _ => return None,
+    })
+}
+fn is_undefined(
+    context: &mut YieldingResumeContext<'_>,
+    root: YieldingRootId,
+) -> Result<bool, YieldingResumeFailure> {
+    Ok(context
+        .atom_identity(root)?
+        .is_some_and(|atom| atom.as_str() == "undefined"))
+}
+fn parse_supplied(
+    context: &mut YieldingResumeContext<'_>,
+    name: &Atom,
+    root: YieldingRootId,
+) -> Result<Option<Key>, YieldingResumeFailure> {
+    let undefined = is_undefined(context, root)?;
+    let Some((arity, assoc_field)) = sctp_shape(name.as_str()) else {
+        return if undefined {
+            parse_named(name.clone())
+        } else {
+            Ok(None)
+        };
+    };
+    if undefined {
+        return Ok(Some(Key::Sctp {
+            name: name.clone(),
+            assoc: 0,
+        }));
+    }
+    if arity == 0 || context.tuple_arity(root)? != Some(arity) {
+        return Ok(None);
+    }
+    let mut assoc = 0;
+    // prim_inet:type_value_record starts at element 2. Record tag is not
+    // encoded. Non-request fields must be undefined for a GET operation.
+    for index in 1..arity {
+        let field = context.retain_tuple_element(root, index)?;
+        let result = (|| {
+            if Some(index) == assoc_field {
+                if is_undefined(context, field)? {
+                    Ok(Some(0))
+                } else {
+                    context
+                        .integer_sign_magnitude(field)
+                        .map(|value| match value {
+                            dreamvm_term::RegionSetIntegerSignMagnitude::Nonnegative(value) => {
+                                u32::try_from(value).ok().map(|value| value as i32)
+                            }
+                            _ => None,
+                        })
+                }
+            } else {
+                is_undefined(context, field).map(|valid| valid.then_some(0))
+            }
+        })();
+        context.release_root(field)?;
+        let Some(value) = result? else {
+            return Ok(None);
+        };
+        if Some(index) == assoc_field {
+            assoc = value;
+        }
+    }
+    Ok(Some(Key::Sctp {
+        name: name.clone(),
+        assoc,
+    }))
+}
+fn parse_named(name: Atom) -> Result<Option<Key>, YieldingResumeFailure> {
+    // Supplied undefined uses the same recognized ordinary query names.
+    const NAMES: &[&str] = &[
+        "active",
+        "mode",
+        "nodelay",
+        "keepalive",
+        "packet",
+        "packet_size",
+        "buffer",
+        "priority",
+        "tos",
+        "multicast_ttl",
+        "multicast_loop",
+        "multicast_if",
+        "delay_send",
+        "send_timeout",
+        "send_timeout_close",
+        "high_watermark",
+        "low_watermark",
+        "show_econnreset",
+        "read_ahead",
+        "user_timeout",
+        "nopush",
+        "read_packets",
+        "netns",
+        "high_msgq_watermark",
+        "low_msgq_watermark",
+        "debug",
+        "non_block_send",
+        "header",
+        "deliver",
+        "reuseaddr",
+        "linger",
+        "recbuf",
+        "sndbuf",
+        "exit_on_close",
+        "reuseport",
+        "broadcast",
+        "dontroute",
+        "recvtos",
+        "recvttl",
+        "recvtclass",
+        "ipv6_v6only",
+        "ttl",
+        "keepidle",
+        "keepintvl",
+        "keepcnt",
+        "tclass",
+        "pktoptions",
+    ];
+    Ok(NAMES.contains(&name.as_str()).then_some(Key::Name(name)))
+}
+
+/// Read requested classic socket options from the current canonical descriptor.
+#[dreamvm_bif_macro::bif(module = "inet", name = "getopts", arity = 2, cost = 5)]
+pub fn getopts_2<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let classic = args.with_term_ref(0, |value| {
+        let resource = value.retain_resource()?;
+        Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(resource.is_some_and(|resource| {
+            crate::tcp::lookup_socket(&resource).is_some()
+                || crate::tcp::lookup_listener(&resource).is_some()
+                || crate::udp::lookup_udp(&resource).is_some()
+                || crate::tcp::is_closed_handle_pub(&resource)
+        }))
+    });
+    match classic {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => return NativeOutcome::NotHandled,
+        _ => {
+            return call
+                .raise(dreamvm_bif_traits::ExceptionSpec::RustPanic)
+                .expect("query terminal available");
+        }
+    }
+    let malformed = match args.with_term_ref(1, |value| value.class()) {
+        Ok(Ok(dreamvm_term::LexicalTermClass::Nil | dreamvm_term::LexicalTermClass::ListCell)) => {
+            false
+        }
+        Ok(Ok(_)) => true,
+        _ => {
+            return call
+                .raise(dreamvm_bif_traits::ExceptionSpec::RustPanic)
+                .expect("query terminal available");
+        }
+    };
+    NativeOutcome::Yielding(YieldingBifStart::new(Box::new(Seed { malformed })))
+}

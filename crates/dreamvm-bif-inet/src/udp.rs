@@ -644,6 +644,14 @@ impl UdpSocketState {
         }
     }
 
+    /// Snapshot the existing driver-local option store for a selected query.
+    pub(crate) fn soft_opts(&self) -> crate::resource::SoftOpts {
+        self.soft_opts
+            .lock()
+            .expect("udp soft_opts poisoned")
+            .clone()
+    }
+
     /// Mutate the soft-option store under the lock.
     pub(crate) fn update_soft_opts(&self, f: impl FnOnce(&mut crate::resource::SoftOpts)) {
         let mut opts = self.soft_opts.lock().expect("udp soft_opts poisoned");

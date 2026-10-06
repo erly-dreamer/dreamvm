@@ -262,3 +262,178 @@ pub(crate) fn apply_selected_open_option(
 // ---------------------------------------------------------------------------
 // getopts
 // ---------------------------------------------------------------------------
+
+/// Read one validated fixed-layout SCTP query from the canonical descriptor.
+/// Kernel-unavailable values are omitted, as in sctp_get_opts.
+pub(crate) fn read_selected_getopt(
+    socket: &socket2::Socket,
+    name: &str,
+    assoc: i32,
+) -> Result<Option<crate::inet_getopts::Value>, dreamvm_error::YieldingResumeFailure> {
+    use crate::inet_getopts::Value;
+    let named = |name: &str| {
+        Value::Atom(
+            erly_symbols::Atom::from_utf8(name.as_bytes()).expect("static SCTP record atom"),
+        )
+    };
+    let pair = Some;
+    Ok(match name {
+        "sctp_nodelay" => selected_flag(socket, sys::SCTP_NODELAY, pair),
+        "sctp_disable_fragments" => selected_flag(socket, sys::SCTP_DISABLE_FRAGMENTS, pair),
+        "sctp_i_want_mapped_v4_addr" => {
+            selected_flag(socket, sys::SCTP_I_WANT_MAPPED_V4_ADDR, pair)
+        }
+        "sctp_autoclose" => selected_uint(socket, sys::SCTP_AUTOCLOSE, pair),
+        "sctp_maxseg" => selected_uint(socket, sys::SCTP_MAXSEG, pair),
+        "sctp_initmsg" => {
+            match sys::get_opt::<sys::InitMsg>(socket, sys::SCTP_INITMSG, &sys::InitMsg::default())
+            {
+                Ok(v) => pair(Value::tuple(vec![
+                    named("sctp_initmsg"),
+                    Value::from(v.num_ostreams as i64),
+                    Value::from(v.max_instreams as i64),
+                    Value::from(v.max_attempts as i64),
+                    Value::from(v.max_init_timeo as i64),
+                ])),
+                Err(_) => None,
+            }
+        }
+        "sctp_events" => match sys::get_opt::<sys::EventSubscribe>(
+            socket,
+            sys::SCTP_EVENTS,
+            &sys::EventSubscribe::default(),
+        ) {
+            Ok(v) => pair(Value::tuple(vec![
+                named("sctp_event_subscribe"),
+                Value::boolean(v.data_io != 0),
+                Value::boolean(v.association != 0),
+                Value::boolean(v.address != 0),
+                Value::boolean(v.send_failure != 0),
+                Value::boolean(v.peer_error != 0),
+                Value::boolean(v.shutdown != 0),
+                Value::boolean(v.partial_delivery != 0),
+                Value::boolean(v.adaptation_layer != 0),
+                // OTP always reports `authentication_event` as false: the
+                // Linux kernel does not implement it.
+                Value::boolean(false),
+            ])),
+            Err(_) => None,
+        },
+        "sctp_rtoinfo" => {
+            let request = sys::RtoInfo {
+                assoc_id: assoc,
+                ..Default::default()
+            };
+            match sys::get_opt::<sys::RtoInfo>(socket, sys::SCTP_RTOINFO, &request) {
+                Ok(v) => pair(Value::tuple(vec![
+                    named("sctp_rtoinfo"),
+                    Value::from(i64::from(v.assoc_id as u32)),
+                    Value::from(v.initial as i64),
+                    Value::from(v.max as i64),
+                    Value::from(v.min as i64),
+                ])),
+                Err(_) => None,
+            }
+        }
+        "sctp_associnfo" => {
+            let request = sys::AssocParams {
+                assoc_id: assoc,
+                ..Default::default()
+            };
+            match sys::get_opt::<sys::AssocParams>(socket, sys::SCTP_ASSOCINFO, &request) {
+                Ok(v) => pair(Value::tuple(vec![
+                    named("sctp_assocparams"),
+                    Value::from(i64::from(v.assoc_id as u32)),
+                    Value::from(v.asocmaxrxt as i64),
+                    Value::from(v.number_peer_destinations as i64),
+                    Value::from(v.peer_rwnd as i64),
+                    Value::from(v.local_rwnd as i64),
+                    Value::from(v.cookie_life as i64),
+                ])),
+                Err(_) => None,
+            }
+        }
+        "sctp_adaptation_layer" => match sys::get_opt::<sys::SetAdaptation>(
+            socket,
+            sys::SCTP_ADAPTATION_LAYER,
+            &sys::SetAdaptation::default(),
+        ) {
+            Ok(v) => pair(Value::tuple(vec![
+                named("sctp_setadaptation"),
+                Value::from(u32::from_be(v.adaptation_ind) as i64),
+            ])),
+            Err(_) => None,
+        },
+        "sctp_default_send_param" => {
+            let request = sys::SndRcvInfo {
+                assoc_id: assoc,
+                ..Default::default()
+            };
+            match sys::get_opt::<sys::SndRcvInfo>(socket, sys::SCTP_DEFAULT_SEND_PARAM, &request) {
+                Ok(v) => {
+                    let mut flags = Vec::new();
+                    flags
+                        .try_reserve_exact(4)
+                        .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+                    for (bit, name) in [
+                        (sys::SCTP_UNORDERED, "unordered"),
+                        (sys::SCTP_ADDR_OVER, "addr_over"),
+                        (sys::SCTP_ABORT, "abort"),
+                        (sys::SCTP_EOF, "eof"),
+                    ] {
+                        if v.flags & bit != 0 {
+                            flags.push(named(name));
+                        }
+                    }
+                    pair(Value::tuple(vec![
+                        named("sctp_sndrcvinfo"),
+                        Value::from(i64::from(v.stream)),
+                        Value::from(i64::from(v.ssn)),
+                        Value::List(flags),
+                        Value::from(i64::from(u32::from_be(v.ppid))),
+                        Value::from(i64::from(v.context)),
+                        Value::from(i64::from(v.timetolive)),
+                        Value::from(i64::from(v.tsn)),
+                        Value::from(i64::from(v.cumtsn)),
+                        Value::from(i64::from(v.assoc_id as u32)),
+                    ]))
+                }
+                Err(_) => None,
+            }
+        }
+        "sctp_delayed_ack_time" => {
+            let request = sys::AssocValue {
+                assoc_id: assoc,
+                ..Default::default()
+            };
+            match sys::get_opt::<sys::AssocValue>(socket, sys::SCTP_DELAYED_ACK_TIME, &request) {
+                Ok(v) => pair(Value::tuple(vec![
+                    named("sctp_assoc_value"),
+                    Value::from(i64::from(v.assoc_id as u32)),
+                    Value::from(v.assoc_value as i64),
+                ])),
+                Err(_) => None,
+            }
+        }
+        _ => None,
+    })
+}
+
+fn selected_flag(
+    socket: &socket2::Socket,
+    name: i32,
+    pair: impl FnOnce(crate::inet_getopts::Value) -> Option<crate::inet_getopts::Value>,
+) -> Option<crate::inet_getopts::Value> {
+    sys::get_int(socket, name)
+        .ok()
+        .and_then(|value| pair(crate::inet_getopts::Value::boolean(value != 0)))
+}
+fn selected_uint(
+    socket: &socket2::Socket,
+    name: i32,
+    pair: impl FnOnce(crate::inet_getopts::Value) -> Option<crate::inet_getopts::Value>,
+) -> Option<crate::inet_getopts::Value> {
+    sys::get_int(socket, name)
+        .ok()
+        .and_then(|value| pair(crate::inet_getopts::Value::from(i64::from(value))))
+}

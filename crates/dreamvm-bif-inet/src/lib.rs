@@ -123,6 +123,7 @@ pub(crate) mod socket_ioctl;
 // Intercepts the `prim_socket` public API (called cross-module from
 // `socket.erl`) so `socket:open/bind/connect/listen/accept/send/recv/...` works
 // natively, without the C `erl_nif` ABI.
+mod inet_getopts;
 mod inet_getstat;
 mod socket_nif;
 mod tcp;

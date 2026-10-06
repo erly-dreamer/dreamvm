@@ -49713,6 +49713,158 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         .map_err(|_| YieldingResumeFailure::Build)
     }
 
+    /// Prepare the exact prim_inet option parser stack at a qualified origin.
+    ///
+    /// # Errors
+    /// Returns a source-preserving build refusal or an invalid native origin.
+    #[doc(hidden)]
+    pub fn prepare_inet_options_function_clause_plan(
+        &self,
+        kind: dreamvm_error::InetOptionsFunctionClauseKind,
+        encoded_arities: &[u8],
+    ) -> Result<PreparedTermBuildPlan, dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::{InetOptionsFunctionClauseKind, YieldingResumeFailure};
+        let (bif, arguments) = self
+            .resident_yielding_bif_origin()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let entry = self
+            .bif_table
+            .as_deref()
+            .and_then(|table| table.entry_view(bif))
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        if entry.module != "inet"
+            || entry.function != "getopts"
+            || entry.arity != 2
+            || entry.visibility != dreamvm_bif_traits::BifVisibility::Public
+            || entry.native_impl != "dreamvm-bif-inet"
+            || usize::try_from(entry.arity).ok() != Some(arguments.len())
+        {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        }
+        let current = self
+            .dispatch_module
+            .as_ref()
+            .map(ExecutionModuleOwner::dispatch_borrow)
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let cap = dreamvm_bif_erlang::vm_registries::spawn_defaults_snapshot()
+            .backtrace_depth
+            .max(1);
+        // Only encoder frames retained by the configured trace bound are read.
+        // Earlier omitted frames cannot affect this source-defined prefix.
+        if encoded_arities
+            .iter()
+            .rev()
+            .take(cap.saturating_sub(1))
+            .any(|arity| !matches!(arity, 2 | 3))
+        {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        }
+        let (root_count, prefix_len) = match kind {
+            InetOptionsFunctionClauseKind::Argument => (2, 2.min(cap)),
+            InetOptionsFunctionClauseKind::ImproperTail => {
+                (1, encoded_arities.len().saturating_add(4).min(cap))
+            }
+        };
+        let omit_raise_site = matches!(
+            current.instructions.get(self.ip),
+            Some(
+                dreamvm_ir::Instruction::CallExtOnly { .. }
+                    | dreamvm_ir::Instruction::ApplyLast { .. }
+                    | dreamvm_ir::Instruction::CallFunLast { .. }
+                    | dreamvm_ir::Instruction::CallFun2Last { .. }
+            )
+        );
+        let frames = self
+            .resident_stacktrace_frames(&current, omit_raise_site, cap.saturating_sub(prefix_len))
+            .map_err(|_| YieldingResumeFailure::Build)?;
+        PreparedTermBuildPlan::build(root_count, move |builder, roots| {
+            let tail = builder.existing(
+                roots
+                    .get(0)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let mut stack = builder.nil()?;
+            for frame in frames.iter().rev() {
+                let module = builder.atom(frame.module.clone())?;
+                let function = builder.atom(frame.function.clone())?;
+                let arity = builder.small(frame.arity)?;
+                let mut location = builder.nil()?;
+                if let Some(file) = frame.file.as_ref() {
+                    let line_key = builder.atom(Atom::known("line"))?;
+                    let line = builder.small(i64::from(frame.line))?;
+                    let line_row = builder.tuple(&[line_key, line])?;
+                    location = builder.cons(line_row, location)?;
+                    let mut chars = builder.nil()?;
+                    for character in file.chars().rev() {
+                        let character = builder.small(i64::from(u32::from(character)))?;
+                        chars = builder.cons(character, chars)?;
+                    }
+                    let file_key = builder.atom(Atom::known("file"))?;
+                    let file_row = builder.tuple(&[file_key, chars])?;
+                    location = builder.cons(file_row, location)?;
+                }
+                let frame = builder.tuple(&[module, function, arity, location])?;
+                stack = builder.cons(frame, stack)?;
+            }
+            // enc_opts delegates tail-wise to its 2/3-argument encoder,
+            // which retains its continuation while the next list cell encodes.
+            for ordinal in (0..prefix_len).rev() {
+                let (module, name, arity) = match kind {
+                    InetOptionsFunctionClauseKind::Argument => {
+                        if ordinal == 0 {
+                            ("prim_inet", "getopts", 2)
+                        } else {
+                            ("inet", "getopts", 2)
+                        }
+                    }
+                    InetOptionsFunctionClauseKind::ImproperTail => {
+                        if ordinal == 0 {
+                            ("prim_inet", "enc_opts", 1)
+                        } else if ordinal <= encoded_arities.len() {
+                            (
+                                "prim_inet",
+                                "enc_opts",
+                                i64::from(encoded_arities[encoded_arities.len() - ordinal]),
+                            )
+                        } else if ordinal == encoded_arities.len().saturating_add(1) {
+                            ("prim_inet", "encode_opts", 1)
+                        } else if ordinal == encoded_arities.len().saturating_add(2) {
+                            ("prim_inet", "getopts", 2)
+                        } else {
+                            ("inet", "getopts", 2)
+                        }
+                    }
+                };
+                let module = builder.atom(Atom::known(module))?;
+                let function = builder.atom(Atom::known(name))?;
+                let args_or_arity = if ordinal == 0 {
+                    let nil = builder.nil()?;
+                    match kind {
+                        InetOptionsFunctionClauseKind::Argument => {
+                            let stats = builder.existing(
+                                roots
+                                    .get(1)
+                                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                            )?;
+                            let stats_args = builder.cons(stats, nil)?;
+                            builder.cons(tail, stats_args)?
+                        }
+                        InetOptionsFunctionClauseKind::ImproperTail => builder.cons(tail, nil)?,
+                    }
+                } else {
+                    builder.small(arity)?
+                };
+                let location = builder.nil()?;
+                let frame = builder.tuple(&[module, function, args_or_arity, location])?;
+                stack = builder.cons(frame, stack)?;
+            }
+            let reason = builder.atom(Atom::known("function_clause"))?;
+            let roles = builder.tuple(&[reason, stack])?;
+            builder.select_result(roles)
+        })
+        .map_err(|_| YieldingResumeFailure::Build)
+    }
+
     /// Select a scalar representation-key prefix before per-entry semantic
     /// root admission. A missing prefix leaves the ordinary step untouched.
     #[doc(hidden)]

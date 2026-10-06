@@ -921,8 +921,27 @@ pub(crate) fn sendfile_ordinal(
 ///
 /// Returns `Ok(Vec<u8>)` on success, `Err(io::Error::last_os_error())` on failure.
 pub fn raw_getsockopt(fd: impl AsFd, level: i32, optname: i32, size: usize) -> io::Result<Vec<u8>> {
-    let mut buf = vec![0u8; size];
-    let mut optlen = size as libc::socklen_t;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(size)
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    buf.resize(size, 0);
+    raw_getsockopt_buffer(fd, level, optname, buf)
+}
+
+/// Read a raw query using its supplied initialization bytes.
+///
+/// The caller retains the canonical descriptor and owns the initialized buffer.
+/// # Errors
+/// Returns the host query error or an invalid buffer length.
+pub(crate) fn raw_getsockopt_buffer(
+    fd: impl AsFd,
+    level: i32,
+    optname: i32,
+    mut buf: Vec<u8>,
+) -> io::Result<Vec<u8>> {
+    let size = buf.len();
+    let mut optlen = libc::socklen_t::try_from(size)
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     // SAFETY: same argument as raw_setsockopt. `buf` is a valid mutable
     // buffer of `size` bytes; the kernel writes at most `optlen` bytes and
     // updates `optlen` to the actual length written. No aliasing beyond call.
