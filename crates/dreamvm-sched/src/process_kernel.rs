@@ -45612,7 +45612,7 @@ impl RunningYieldingResumeDestination<'_, '_> {
         let pins = match self
             .task
             .interp
-            .pin_resident_yielding_map_snapshot_association(self.heap_scope, snapshot)
+            .pin_resident_yielding_map_snapshot_inputs(self.heap_scope, snapshot)
         {
             Ok(pins) => pins,
             Err(failure) => {
@@ -47185,71 +47185,22 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 dreamvm_error::YieldingMapSnapshotRole::Key
                     | dreamvm_error::YieldingMapSnapshotRole::Value
             ) {
-                let item_role = match prepared.role() {
-                    dreamvm_error::YieldingMapSnapshotRole::Key => prepared.entry().key_role(),
-                    dreamvm_error::YieldingMapSnapshotRole::Value => prepared.entry().value_role(),
-                    dreamvm_error::YieldingMapSnapshotRole::Association => unreachable!(),
-                }
-                .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
-                let item_local = self
-                    .task
-                    .interp
-                    .resident_yielding_map_snapshot_semantic_category_ordinal(
-                        snapshot, item_role,
+                let plan = PreparedTermBuildPlan::build(2, |builder, roots| {
+                    let item = builder.existing(
+                        roots
+                            .get(0)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                     )?;
-                let accumulator_local = self
-                    .task
-                    .interp
-                    .resident_yielding_root_category_ordinals(&[prepared.accumulator_root()])?[0];
-                let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
-                let root_plan = RootCountPlan::running(
-                    self.resident.process(),
-                    &self.task.interp,
-                    x_extent,
-                    y_extent,
-                );
-                let item_ordinal = root_plan
-                    .yielding_bif_complete_ordinal(item_local)
-                    .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?;
-                let accumulator_ordinal = root_plan
-                    .yielding_bif_complete_ordinal(accumulator_local)
-                    .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?;
-                let lexical_authority = self
-                    .task
-                    .interp
-                    .current_dispatch_literal_semantic_authority()
-                    .ok_or(dreamvm_error::YieldingResumeFailure::Projection)?;
-                let built = lexical_authority
-                    .consume(|capability| {
-                        self.resident.with_running_root_inventory(
-                            self.task,
-                            x_extent,
-                            y_extent,
-                            root_plan,
-                            |term_lease, inventory| {
-                                let mut retained_zero_roots = None;
-                                let built = self.heap_scope.install_resident_map_snapshot_cons(
-                                    term_lease,
-                                    item_ordinal,
-                                    accumulator_ordinal,
-                                    &capability,
-                                    |admission| {
-                                        let inventory = inventory.admit(admission)?;
-                                        let (roots, zero_roots, refresh) =
-                                            inventory.into_process_region_collection_parts();
-                                        retained_zero_roots = Some(zero_roots);
-                                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
-                                            (roots, refresh),
-                                        )
-                                    },
-                                );
-                                drop(retained_zero_roots);
-                                built
-                            },
-                        )
-                    })
-                    .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?
-                    .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+                    let accumulator = builder.existing(
+                        roots
+                            .get(1)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let output = builder.cons(item, accumulator)?;
+                    builder.select_result(output)
+                })
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+                let built = self.build_plan_with_lexical_yielding_map_refresh(plan, &prepared)?;
                 let has_more = prepared.has_more();
                 let snapshot = prepared.snapshot();
                 let checkpoint = prepared.checkpoint();

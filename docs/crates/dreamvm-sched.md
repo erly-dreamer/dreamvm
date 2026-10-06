@@ -4363,3 +4363,10 @@ close. A retained prepared close qualifies the installed task through its exact
 owner-exit claim, rather than ordinary live-directory admission. This narrow
 source-free withdrawal keeps execution words inventoried and preserves the sole
 completion destination for the existing shutdown journal.
+
+Resident map snapshot key and value publication qualifies only the retained
+item and accumulator for the existing nonmoving tail transaction. A fitting
+cons publishes without enumerating unrelated execution roots. Capacity misses
+retain the same prepared result and use the complete inventory with its
+postcollection semantic refresh. Association and immutable Store snapshot
+publication retain their existing paths and charges.

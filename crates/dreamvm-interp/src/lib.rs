@@ -13095,55 +13095,71 @@ mod selected_resident_yielding_snapshot_tests {
                 0,
                 NonZeroU64::new(3).unwrap(),
             );
-            let mut prepared = process
-                .prepare_resident_yielding_map_snapshot_step(snapshot, root(0))
-                .unwrap();
-            let pins = process
-                .pin_resident_yielding_map_snapshot_association(&mut scope, &prepared)
-                .unwrap();
-            let mut fields = [scope.nil(); 3];
-            for (pin, field) in pins.into_iter().zip(&mut fields) {
-                let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
-                    let value = builder.existing(roots.get(0).expect("one exact pin root"))?;
-                    builder.select_result(value)
-                })
-                .unwrap();
-                let built = match scope
-                    .try_term_tail_build(&lease, plan, vec![pin], |atom| {
-                        Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+            for (role, expected) in [
+                (
+                    dreamvm_error::YieldingMapSnapshotRole::Association,
+                    vec![
+                        proof.small(31).unwrap(),
+                        proof.small(47).unwrap(),
+                        proof.small(10).unwrap(),
+                    ],
+                ),
+                (
+                    dreamvm_error::YieldingMapSnapshotRole::Key,
+                    vec![proof.small(31).unwrap(), proof.small(10).unwrap()],
+                ),
+                (
+                    dreamvm_error::YieldingMapSnapshotRole::Value,
+                    vec![proof.small(47).unwrap(), proof.small(10).unwrap()],
+                ),
+            ] {
+                let slot = &mut process.yielding_bif.as_mut().unwrap().map_snapshots.slots[0];
+                slot.role = role;
+                slot.semantic_root_admission = None;
+                let mut prepared = process
+                    .prepare_resident_yielding_map_snapshot_step(snapshot, root(0))
+                    .unwrap();
+                let pins = process
+                    .pin_resident_yielding_map_snapshot_inputs(&mut scope, &prepared)
+                    .unwrap();
+                assert_eq!(pins.len(), expected.len());
+                let mut fields = vec![scope.nil(); expected.len()];
+                for (pin, field) in pins.into_iter().zip(&mut fields) {
+                    let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+                        let value = builder.existing(roots.get(0).expect("one exact pin root"))?;
+                        builder.select_result(value)
                     })
-                    .unwrap_or_else(|_| panic!("an exact immediate pin must qualify"))
-                {
-                    dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built) => built,
-                    _ => panic!("an existing immediate root needs no capacity"),
-                };
-                built.publish_into(field);
+                    .unwrap();
+                    let built = match scope
+                        .try_term_tail_build(&lease, plan, vec![pin], |atom| {
+                            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+                        })
+                        .unwrap_or_else(|_| panic!("an exact immediate pin must qualify"))
+                    {
+                        dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built) => built,
+                        _ => panic!("an existing immediate root needs no capacity"),
+                    };
+                    built.publish_into(field);
+                }
+                assert_eq!(fields, expected);
+                prepared.position += 1;
+                assert!(matches!(
+                    process.pin_resident_yielding_map_snapshot_inputs(&mut scope, &prepared),
+                    Err(YieldingResumeFailure::InvalidRoot)
+                ));
+                prepared.position -= 1;
+                let slot = &mut process.yielding_bif.as_mut().unwrap().map_snapshots.slots[0];
+                slot.semantic_root_admission = Some(slot.semantic_roots.len());
+                assert!(matches!(
+                    process.pin_resident_yielding_map_snapshot_inputs(&mut scope, &prepared),
+                    Err(YieldingResumeFailure::InvalidRoot)
+                ));
+                let slot = &process.yielding_bif.as_ref().unwrap().map_snapshots.slots[0];
+                assert_eq!(slot.position, 0);
+                assert_eq!(slot.checkpoint, prepared.checkpoint);
+                assert_eq!(slot.ready_entry, Some(entry));
+                assert_eq!(slot.ready_has_more, Some(false));
             }
-            assert_eq!(
-                fields,
-                [
-                    proof.small(31).unwrap(),
-                    proof.small(47).unwrap(),
-                    proof.small(10).unwrap()
-                ]
-            );
-            prepared.position += 1;
-            assert!(matches!(
-                process.pin_resident_yielding_map_snapshot_association(&mut scope, &prepared),
-                Err(YieldingResumeFailure::InvalidRoot)
-            ));
-            prepared.position -= 1;
-            let slot = &mut process.yielding_bif.as_mut().unwrap().map_snapshots.slots[0];
-            slot.semantic_root_admission = Some(slot.semantic_roots.len());
-            assert!(matches!(
-                process.pin_resident_yielding_map_snapshot_association(&mut scope, &prepared),
-                Err(YieldingResumeFailure::InvalidRoot)
-            ));
-            let slot = &process.yielding_bif.as_ref().unwrap().map_snapshots.slots[0];
-            assert_eq!(slot.position, 0);
-            assert_eq!(slot.checkpoint, prepared.checkpoint);
-            assert_eq!(slot.ready_entry, Some(entry));
-            assert_eq!(slot.ready_has_more, Some(false));
         });
     }
 }
@@ -49154,44 +49170,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
     }
 
-    /// Translate one snapshot-local semantic role into the `YieldingBif`
-    /// category without exposing its resident word.
-    #[doc(hidden)]
-    pub fn resident_yielding_map_snapshot_semantic_category_ordinal(
-        &self,
-        snapshot: dreamvm_error::YieldingMapSnapshotId,
-        role: usize,
-    ) -> Result<usize, dreamvm_error::YieldingResumeFailure> {
-        let wrapper = self
-            .yielding_bif
-            .as_ref()
-            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
-        let snapshot_index = wrapper.map_snapshots.validate(snapshot)?;
-        let semantic_ordinal = role
-            .checked_sub(1)
-            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
-        let preceding = wrapper.map_snapshots.slots[..snapshot_index]
-            .iter()
-            .filter(|slot| slot.map.is_some())
-            .try_fold(0_usize, |total, slot| {
-                total.checked_add(slot.semantic_roots.len())
-            })
-            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
-        if semantic_ordinal
-            >= wrapper.map_snapshots.slots[snapshot_index]
-                .semantic_roots
-                .len()
-        {
-            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
-        }
-        wrapper
-            .roots
-            .root_count()
-            .checked_add(preceding)
-            .and_then(|value| value.checked_add(semantic_ordinal))
-            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)
-    }
-
     /// Reserve one snapshot-owned semantic-root placeholder.
     #[doc(hidden)]
     pub fn prepare_resident_yielding_map_snapshot_semantic_root(
@@ -50094,11 +50072,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         })
     }
 
-    /// Pin the exact ready association and accumulator for a nonmoving build.
+    /// Pin the exact ready snapshot inputs and accumulator for a nonmoving build.
     /// The ready snapshot remains unpublished until its existing result
     /// partition commits the result and cursor together.
     #[doc(hidden)]
-    pub fn pin_resident_yielding_map_snapshot_association(
+    pub fn pin_resident_yielding_map_snapshot_inputs(
         &self,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         prepared: &PreparedYieldingMapSnapshotStep,
@@ -50114,7 +50092,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || current.direction != prepared.direction
             || current.role != prepared.role
             || current.retire_scalar_key != prepared.retire_scalar_key
-            || current.role != dreamvm_error::YieldingMapSnapshotRole::Association
             || current.entry.base_checkpoint().is_some()
         {
             return Err(Failure::InvalidRoot);
@@ -50125,24 +50102,34 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if slot.semantic_root_admission.is_some() {
             return Err(Failure::InvalidRoot);
         }
-        let key = current
-            .entry
-            .key_role()
-            .and_then(|role| role.checked_sub(1))
-            .and_then(|index| slot.semantic_roots.get(index))
-            .copied()
-            .ok_or(Failure::InvalidRoot)?;
-        let value = current
-            .entry
-            .value_role()
-            .and_then(|role| role.checked_sub(1))
-            .and_then(|index| slot.semantic_roots.get(index))
-            .copied()
-            .ok_or(Failure::InvalidRoot)?;
+        let rooted = |role: Option<usize>| {
+            role.and_then(|role| role.checked_sub(1))
+                .and_then(|index| slot.semantic_roots.get(index))
+                .copied()
+                .ok_or(Failure::InvalidRoot)
+        };
         let accumulator = wrapper.roots.word(prepared.accumulator)?;
+        let inputs = match current.role {
+            dreamvm_error::YieldingMapSnapshotRole::Association => [
+                Some(rooted(current.entry.key_role())?),
+                Some(rooted(current.entry.value_role())?),
+                Some(accumulator),
+            ],
+            dreamvm_error::YieldingMapSnapshotRole::Key => [
+                Some(rooted(current.entry.key_role())?),
+                Some(accumulator),
+                None,
+            ],
+            dreamvm_error::YieldingMapSnapshotRole::Value => [
+                Some(rooted(current.entry.value_role())?),
+                Some(accumulator),
+                None,
+            ],
+        };
         let mut pins = Vec::new();
-        pins.try_reserve_exact(3).map_err(|_| Failure::Allocation)?;
-        for word in [key, value, accumulator] {
+        pins.try_reserve_exact(inputs.iter().flatten().count())
+            .map_err(|_| Failure::Allocation)?;
+        for word in inputs.into_iter().flatten() {
             let pin = scope
                 .with_term_ref(word, |value| {
                     dreamvm_gc::ProcessTermScope::pin_term_ref(&value)
