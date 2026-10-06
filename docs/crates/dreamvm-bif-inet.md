@@ -1810,3 +1810,13 @@ Canonical inet:gethostname/1 follows the loaded wrapper and original Port Home
 control callback. INET_REQ_GETHOSTNAME validates its empty request and returns
 the full bounded OS hostname or the syscall error, as in pinned inet_drv.c.
 It shares the existing prim_net syscall substrate without a fallback hostname.
+
+### Connected modern datagrams
+
+A successful modern message-oriented connect retains the original datagram
+resource and its kernel peer association. Ordinary send and recv use that same
+descriptor through the existing selected writer/read lifecycle, including
+queue admission, readiness, cancellation, and counters. Connected write-state
+observation reads the same descriptor's peer association; no stream-only state
+projection or separate connection owner replaces it. The local and inet
+datagram differential exercises connected send, receive, peername, and info.

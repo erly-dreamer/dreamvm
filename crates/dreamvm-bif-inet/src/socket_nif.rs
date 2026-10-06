@@ -2031,6 +2031,7 @@ fn arm_selected_recv_ready(slot: &Arc<Slot>, registration: Arc<SelectRegistratio
 
 enum SelectedWriter {
     Owned(Arc<Mutex<Option<ModernWriteHalf>>>),
+    Datagram(Arc<ModernDatagram>),
     Nonowning(socket_descriptor::Nonowning),
 }
 
@@ -2039,28 +2040,35 @@ fn arm_queued_send_ready_ref(
     registration: Arc<SelectRegistration>,
     wr: SelectedWriter,
 ) {
-    let wr = match wr {
-        SelectedWriter::Owned(wr) => wr,
+    if let SelectedWriter::Nonowning(descriptor) = &wr {
+        arm_ordinal_ready(socket_ref, registration, *descriptor, true, None);
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let readiness_socket = match wr {
         SelectedWriter::Nonowning(descriptor) => {
             arm_ordinal_ready(socket_ref, registration, descriptor, true, None);
             return;
         }
-    };
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    let readiness_socket = {
-        let write = wr.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match write.as_ref().map(|half| half.as_fd().try_clone_to_owned()) {
-            Some(Ok(socket)) => socket,
-            Some(Err(error)) => {
-                queue_select_notification(&registration, socket_ref, select_abort_reason(&error));
-                return;
+        SelectedWriter::Datagram(socket) => socket.as_fd().try_clone_to_owned(),
+        SelectedWriter::Owned(wr) => {
+            let write = wr.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match write.as_ref() {
+                Some(half) => half.as_fd().try_clone_to_owned(),
+                None => {
+                    queue_select_notification(&registration, socket_ref, select_closed());
+                    return;
+                }
             }
-            None => {
-                queue_select_notification(&registration, socket_ref, select_closed());
-                return;
-            }
+        }
+    };
+    let readiness_socket = match readiness_socket {
+        Ok(socket) => socket,
+        Err(error) => {
+            queue_select_notification(&registration, socket_ref, select_abort_reason(&error));
+            return;
         }
     };
     let readiness = match tokio::io::unix::AsyncFd::new(readiness_socket) {
@@ -2476,6 +2484,7 @@ fn try_write_now(wr: &Arc<Mutex<Option<ModernWriteHalf>>>, data: &[u8], flags: i
 fn selected_try_write_now(wr: &SelectedWriter, data: &[u8], flags: i32) -> WriteNow {
     match wr {
         SelectedWriter::Owned(wr) => try_write_now(wr, data, flags),
+        SelectedWriter::Datagram(socket) => try_write_fd(socket.as_fd().as_raw_fd(), data, flags),
         SelectedWriter::Nonowning(descriptor) => try_write_fd(descriptor.0, data, flags),
     }
 }
@@ -6996,6 +7005,9 @@ fn try_writev_now(
             };
             nix::sys::uio::writev(write.as_fd(), &slices).map_err(nix_io_error)
         }
+        SelectedWriter::Datagram(socket) => {
+            nix::sys::uio::writev(socket.as_fd(), &slices).map_err(nix_io_error)
+        }
         SelectedWriter::Nonowning(descriptor) => descriptor.writev(&slices),
     };
     Ok(match attempt {
@@ -7072,6 +7084,7 @@ pub fn bif_ps_nif_sendv_3_selected<'call>(
         let state = slot.state.lock().expect("socket slot poisoned");
         match &*state {
             SockState::Stream(stream) => SelectedWriter::Owned(Arc::clone(&stream.wr)),
+            SockState::Udp(socket) => SelectedWriter::Datagram(Arc::clone(socket)),
             SockState::Nonowning {
                 descriptor,
                 connecting: true,
@@ -7258,6 +7271,7 @@ pub fn bif_ps_nif_send_4_selected<'call>(
         let state = slot.state.lock().expect("socket slot poisoned");
         match &*state {
             SockState::Stream(stream) => SelectedWriter::Owned(Arc::clone(&stream.wr)),
+            SockState::Udp(socket) => SelectedWriter::Datagram(Arc::clone(socket)),
             SockState::Nonowning {
                 descriptor,
                 connecting: true,
@@ -8577,7 +8591,7 @@ pub fn bif_ps_nif_recv_4_selected<'call>(
         let state = slot.state.lock().expect("socket slot poisoned");
         match &*state {
             SockState::Stream(stream) => Some(Arc::clone(&stream.rd)),
-            SockState::Nonowning { .. } => None,
+            SockState::Nonowning { .. } | SockState::Udp(_) => None,
             SockState::Closed => return selected_open_result(call, args, "error", "closed"),
             _ => return selected_open_result(call, args, "error", "enotconn"),
         }
@@ -9546,7 +9560,10 @@ fn selected_info_states(slot: &Slot) -> (u8, u8) {
     if matches!(&*state, SockState::Connecting(_)) {
         write |= 8;
     }
-    if matches!(&*state, SockState::Stream(_)) {
+    if matches!(&*state, SockState::Stream(_))
+        || matches!(&*state, SockState::Udp(socket)
+            if socket2::SockRef::from(socket.as_ref()).peer_addr().is_ok())
+    {
         write |= 16;
     }
     if let SockState::Nonowning {
