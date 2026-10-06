@@ -1,3 +1,7 @@
+// Caller-created async bodies prove Send through the canonical Fragment and
+// resident effect graph, matching the owning host-runtime compiler budget.
+#![recursion_limit = "256"]
+
 //! Public-facade regressions for named-child group restart strategies.
 
 use std::sync::mpsc::{self, Receiver, Sender};
