@@ -4797,3 +4797,8 @@ existing scheduler owner-exit purpose. Their forced-terminal qualification and
 original reason survive external Port, name, ETS, and resource cleanup before
 relationship fanout and owner-hook publication. Native-only terminal driving
 keeps its existing direct completion law.
+
+Boot-time ERTS preloaded activation discards the parsed Line chunk before
+lowering, matching OTP's make_preload executable cohort. Installed ebin files
+may retain that chunk, but they are not the runtime's preloaded source origin.
+Ordinary module activation and later disk reload retain their own line metadata.

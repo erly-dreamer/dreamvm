@@ -3732,7 +3732,11 @@ impl Scheduler {
         portable
             .try_reserve_exact(modules.len())
             .map_err(|_| PortableModuleBatchActivationError::Storage)?;
-        for module in modules {
+        for mut module in modules {
+            // OTP's make_preload strips the Line chunk from the executable
+            // ERTS cohort. Installed ebin files still contain it; preserve the
+            // preloaded execution origin rather than their disk line metadata.
+            module.line_table = None;
             let module_name = module.name.clone();
             let module =
                 dreamvm_ir::lower(&module, self.env.bifs.bif_table.as_ref()).map_err(|source| {
