@@ -1138,10 +1138,10 @@ enum MetadataOperation {
 }
 
 #[cfg(unix)]
-struct MetadataSeed(MetadataOperation);
+struct MetadataWriteSeed(MetadataOperation);
 
 #[cfg(unix)]
-impl YieldingBifSeed for MetadataSeed {
+impl YieldingBifSeed for MetadataWriteSeed {
     fn root_seed_count(&self) -> usize {
         1
     }
@@ -1161,7 +1161,7 @@ impl YieldingBifSeed for MetadataSeed {
         }
         let mut path = PathCollector::new(*path);
         path.policy = PathPolicy::NativeEncoded;
-        Ok(Box::new(MetadataContinuation {
+        Ok(Box::new(MetadataWriteContinuation {
             operation: self.0,
             path,
         }))
@@ -1169,13 +1169,13 @@ impl YieldingBifSeed for MetadataSeed {
 }
 
 #[cfg(unix)]
-struct MetadataContinuation {
+struct MetadataWriteContinuation {
     operation: MetadataOperation,
     path: PathCollector,
 }
 
 #[cfg(unix)]
-impl YieldingBifContinuation for MetadataContinuation {
+impl YieldingBifContinuation for MetadataWriteContinuation {
     fn resume(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
@@ -1283,7 +1283,7 @@ fn start_metadata<'call>(
 ) -> NativeOutcome<'call> {
     match operation {
         Ok(Some(operation)) => {
-            NativeOutcome::YieldingBifStart(YieldingBifStart::new(MetadataSeed(operation)))
+            NativeOutcome::YieldingBifStart(YieldingBifStart::new(MetadataWriteSeed(operation)))
         }
         Ok(None) => call
             .raise(ExceptionSpec::Badarg)
