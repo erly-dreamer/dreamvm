@@ -2112,6 +2112,13 @@ and exact nil tail slot only after rechecking the current request owner,
 generation, IP, pending need and holder admission. Projection failure restores
 the same pending receipt; success marks it fulfilled before the existing bind.
 
+Store snapshot immediate publication rechecks the retained request, map,
+checkpoint, position, direction, role and pending admission before preparing
+a scalar cons plan. Its nonmoving pins name the same map and accumulator;
+capacity fallback retains the plan and publishes its selected checkpoint
+through the existing result partition. Semantic and noninline selections
+retain their existing root roles and import path.
+
 Yielding map snapshot descendant admission retains the exact map root ID,
 snapshot generation, pending semantic need and nil tail. Source role zero
 names the map; later roles name the already inventoried snapshot semantic

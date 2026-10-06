@@ -14554,6 +14554,153 @@ impl RegionSetTermRef<'_> {
         }
     }
 
+    /// Prepare a cons for an immediate Store key or value without importing
+    /// an immutable graph. Admitted roots are the exact map and accumulator.
+    /// Noninline selections retain the ordinary snapshot import path.
+    #[doc(hidden)]
+    pub fn prepare_persistent_map_inline_snapshot_plan(
+        &self,
+        checkpoint: RegionSetPersistentMapSnapshotCheckpoint,
+        role: RegionSetPersistentMapSnapshotRole,
+        mut charge: impl FnMut(usize),
+    ) -> Result<
+        Option<(
+            PreparedTermBuildPlan,
+            RegionSetPersistentMapSnapshotCheckpoint,
+        )>,
+        RegionSetTermProjectionRejection,
+    > {
+        if role == RegionSetPersistentMapSnapshotRole::Association {
+            return Ok(None);
+        }
+        // Qualification and decoding are charged even when selection refuses.
+        charge(8);
+        self.with_published_source(|source| {
+            let malformed = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
+            let DecodedExecutionWord::External(reference) =
+                self.word.decode().map_err(|_| malformed())?
+            else {
+                return Err(malformed());
+            };
+            if reference.kind() != ExternalKind::Boxed || reference.word_offset() != 0 {
+                return Err(malformed());
+            }
+            source
+                .validate_external(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| malformed())?;
+            let slot = NonZeroU32::new(reference.owner_slot()).ok_or_else(malformed)?;
+            let qualified = self
+                .owner
+                .descriptor_reference_in_source(slot, Some(source))
+                .map_err(|_| malformed())?;
+            let descriptor = self
+                .owner
+                .project_hamt_descriptor_in_source(qualified, Some(source))
+                .map_err(|_| malformed())?;
+            descriptor
+                .validate_vm(source.marker())
+                .map_err(|_| malformed())?;
+            let route_work = match checkpoint.inner {
+                PersistentMapSnapshotCheckpoint::Flat { .. } => 32,
+                PersistentMapSnapshotCheckpoint::Hamt(_) => {
+                    OtpHamtCursorCheckpoint::snapshot_route_work_bound()
+                }
+                // Ready Store entries retain normalized current-entry checkpoints.
+                PersistentMapSnapshotCheckpoint::Initial
+                | PersistentMapSnapshotCheckpoint::Complete { .. } => {
+                    return Err(malformed());
+                }
+            };
+            let selection = match descriptor.store.representation_snapshot_borrowed_entry(
+                checkpoint.inner,
+                PersistentMapSnapshotDirection::Forward,
+            ) {
+                Ok(selection) => selection,
+                Err(failure) => {
+                    let collision =
+                        if matches!(checkpoint.inner, PersistentMapSnapshotCheckpoint::Hamt(_)) {
+                            OtpHamtCursorCheckpoint::snapshot_collision_work_bound()
+                        } else {
+                            0
+                        };
+                    charge(route_work + collision);
+                    return Err(map_live_semantic_rejection(failure));
+                }
+            };
+            let PersistentMapSnapshotBorrowedSelection::Selected {
+                key,
+                value,
+                checkpoint: observed,
+                next_checkpoint,
+                ..
+            } = selection
+            else {
+                charge(route_work);
+                return Ok(None);
+            };
+            let collision_endpoint = |checkpoint| match checkpoint {
+                PersistentMapSnapshotCheckpoint::Hamt(checkpoint) => {
+                    checkpoint.snapshot_is_collision().map_err(|_| malformed())
+                }
+                _ => Ok(false),
+            };
+            let collision = match (
+                collision_endpoint(observed),
+                collision_endpoint(next_checkpoint),
+            ) {
+                (Ok(current), Ok(next)) => current || next,
+                _ => {
+                    charge(route_work + OtpHamtCursorCheckpoint::snapshot_collision_work_bound());
+                    return Err(malformed());
+                }
+            };
+            charge(
+                route_work
+                    + if collision {
+                        OtpHamtCursorCheckpoint::snapshot_collision_work_bound()
+                    } else {
+                        0
+                    },
+            );
+            if observed != checkpoint.inner {
+                return Err(malformed());
+            }
+            let selected = match role {
+                RegionSetPersistentMapSnapshotRole::Key => key,
+                RegionSetPersistentMapSnapshotRole::Value => value,
+                RegionSetPersistentMapSnapshotRole::Association => unreachable!(),
+            };
+            let Some(immediate) = selected.as_inline() else {
+                return Ok(None);
+            };
+            let plan = PreparedTermBuildPlan::build(2, |builder, roots| {
+                let item = if let Some(value) = immediate.as_small() {
+                    builder.small(value)?
+                } else if let Some(atom) = immediate.as_atom() {
+                    builder.atom(atom.clone())?
+                } else if immediate.is_nil() {
+                    builder.nil()?
+                } else {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                };
+                let accumulator = builder.existing(
+                    roots
+                        .get(1)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let output = builder.cons(item, accumulator)?;
+                builder.select_result(output)
+            })
+            .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+            Ok(Some((
+                plan,
+                RegionSetPersistentMapSnapshotCheckpoint {
+                    inner: next_checkpoint,
+                },
+            )))
+        })
+    }
+
     fn with_published_source<R>(
         &self,
         read: impl FnOnce(&LiveB5Source<'_>) -> Result<R, RegionSetTermProjectionRejection>,

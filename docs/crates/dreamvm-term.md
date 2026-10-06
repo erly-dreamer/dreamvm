@@ -126,6 +126,18 @@ Descendant admission does not replace either canonical root; a required holder
 rebind returns first. The memo is lexical only, and the next
 invocation rechecks role receipts and publication before requalification.
 
+A Store snapshot key or value can classify its selected root through the
+borrowed representation selector before importing any immutable graph. Only
+portable immediates produce a cons plan with admitted map and accumulator
+roles; noninline roots retain the canonical import transaction. The plan
+contains no execution coordinate or independent Store owner. Qualification
+is charged before source projection. Bounded selector probes are charged
+before plan allocation, including refusals. Flat selection visits at most its
+canonical small-map limit; HAMT selection uses its fixed route bound and adds
+the collision-sequence bound only when the selected or next entry names a
+collision. Refused selection uses the conservative full bound.
+The observed normalized checkpoint must equal the retained current entry.
+
 A resident map snapshot shares one lazy invocation-local reader across pending and
 source role qualification, Flat probing, and Hybrid schedule preparation. Every
 projection retains its slot, VM and version checks; no reader survives return.

@@ -4368,5 +4368,9 @@ Resident map snapshot key and value publication qualifies only the retained
 item and accumulator for the existing nonmoving tail transaction. A fitting
 cons publishes without enumerating unrelated execution roots. Capacity misses
 retain the same prepared result and use the complete inventory with its
-postcollection semantic refresh. Association and immutable Store snapshot
-publication retain their existing paths and charges.
+postcollection semantic refresh. Association and noninline Store snapshot
+publication retain their existing paths and charges. An immediate Store key
+or value is selected through the borrowed source before inventory admission.
+The same scalar plan and next checkpoint survive a tail miss through the
+canonical inventory fallback without reselection or another ready-work debit.
+The retained snapshot decides whether more logical output remains.

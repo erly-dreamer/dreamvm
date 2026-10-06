@@ -6419,6 +6419,26 @@ impl fmt::Display for OtpHamtResumeError {
 impl std::error::Error for OtpHamtResumeError {}
 
 impl OtpHamtCursorCheckpoint {
+    /// Conservative route probes for one borrowed representation selection.
+    pub(crate) const fn snapshot_route_work_bound() -> usize {
+        4 * ITER_STACK_CAPACITY * FANOUT
+    }
+
+    /// Conservative collision child-validation probes for that selection.
+    pub(crate) const fn snapshot_collision_work_bound() -> usize {
+        4 * COLLISION_SEQUENCE_STACK_CAPACITY
+            * COLLISION_SEQUENCE_FANOUT
+            * COLLISION_SEQUENCE_FANOUT
+    }
+
+    /// Decode an inert physical checkpoint without following any source edge.
+    pub(crate) fn snapshot_is_collision(&self) -> Result<bool, OtpHamtResumeError> {
+        Ok(matches!(
+            self.decode()?.kind,
+            CursorCheckpointKind::Collision
+        ))
+    }
+
     /// Canonical little-endian number limbs.
     ///
     /// The control word is the nonzero most-significant limb. Requiring exactly

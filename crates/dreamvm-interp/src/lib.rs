@@ -50092,7 +50092,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || current.direction != prepared.direction
             || current.role != prepared.role
             || current.retire_scalar_key != prepared.retire_scalar_key
-            || current.entry.base_checkpoint().is_some()
         {
             return Err(Failure::InvalidRoot);
         }
@@ -50109,22 +50108,33 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .ok_or(Failure::InvalidRoot)
         };
         let accumulator = wrapper.roots.word(prepared.accumulator)?;
-        let inputs = match current.role {
-            dreamvm_error::YieldingMapSnapshotRole::Association => [
-                Some(rooted(current.entry.key_role())?),
-                Some(rooted(current.entry.value_role())?),
-                Some(accumulator),
-            ],
-            dreamvm_error::YieldingMapSnapshotRole::Key => [
-                Some(rooted(current.entry.key_role())?),
+        let inputs = if current.entry.base_checkpoint().is_some() {
+            if current.role == dreamvm_error::YieldingMapSnapshotRole::Association {
+                return Err(Failure::InvalidRoot);
+            }
+            [
+                Some(wrapper.roots.word(prepared.map)?),
                 Some(accumulator),
                 None,
-            ],
-            dreamvm_error::YieldingMapSnapshotRole::Value => [
-                Some(rooted(current.entry.value_role())?),
-                Some(accumulator),
-                None,
-            ],
+            ]
+        } else {
+            match current.role {
+                dreamvm_error::YieldingMapSnapshotRole::Association => [
+                    Some(rooted(current.entry.key_role())?),
+                    Some(rooted(current.entry.value_role())?),
+                    Some(accumulator),
+                ],
+                dreamvm_error::YieldingMapSnapshotRole::Key => [
+                    Some(rooted(current.entry.key_role())?),
+                    Some(accumulator),
+                    None,
+                ],
+                dreamvm_error::YieldingMapSnapshotRole::Value => [
+                    Some(rooted(current.entry.value_role())?),
+                    Some(accumulator),
+                    None,
+                ],
+            }
         };
         let mut pins = Vec::new();
         pins.try_reserve_exact(inputs.iter().flatten().count())
@@ -50139,6 +50149,70 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             pins.push(pin);
         }
         Ok(pins)
+    }
+
+    /// Classify an exact retained Store step before the complete inventory.
+    /// Only portable immediate selections enter the rooted tail plan.
+    #[doc(hidden)]
+    pub fn prepare_resident_yielding_map_snapshot_inline_plan(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        prepared: &PreparedYieldingMapSnapshotStep,
+    ) -> Result<
+        Option<(
+            dreamvm_term::PreparedTermBuildPlan,
+            dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint,
+        )>,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        use dreamvm_error::YieldingResumeFailure as Failure;
+        let current = self
+            .prepare_resident_yielding_map_snapshot_step(prepared.snapshot, prepared.accumulator)?;
+        if current.map != prepared.map
+            || current.checkpoint != prepared.checkpoint
+            || current.entry != prepared.entry
+            || current.position != prepared.position
+            || current.has_more != prepared.has_more
+            || current.direction != prepared.direction
+            || current.role != prepared.role
+            || current.retire_scalar_key != prepared.retire_scalar_key
+        {
+            return Err(Failure::InvalidRoot);
+        }
+        let Some(checkpoint) = current.entry.base_checkpoint() else {
+            return Ok(None);
+        };
+        let role = match current.role {
+            dreamvm_error::YieldingMapSnapshotRole::Association => return Ok(None),
+            dreamvm_error::YieldingMapSnapshotRole::Key => {
+                dreamvm_term::RegionSetPersistentMapSnapshotRole::Key
+            }
+            dreamvm_error::YieldingMapSnapshotRole::Value => {
+                dreamvm_term::RegionSetPersistentMapSnapshotRole::Value
+            }
+        };
+        let wrapper = self.yielding_bif.as_ref().ok_or(Failure::InvalidRoot)?;
+        let index = wrapper.map_snapshots.validate(prepared.snapshot)?;
+        if wrapper.map_snapshots.slots[index]
+            .semantic_root_admission
+            .is_some()
+        {
+            return Err(Failure::InvalidRoot);
+        }
+        let map = wrapper.roots.word(prepared.map)?;
+        scope
+            .with_term_ref(map, |map| {
+                map.prepare_persistent_map_inline_snapshot_plan(checkpoint, role, |work| {
+                    self.charge_resident_yielding_reductions(
+                        u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
+                    );
+                })
+            })
+            .map_err(|_| Failure::Projection)?
+            .map_err(|failure| match failure {
+                dreamvm_term::RegionSetTermProjectionRejection::Allocation => Failure::Allocation,
+                _ => Failure::Projection,
+            })
     }
 
     /// Revalidate one precommit snapshot token and mint the mandatory

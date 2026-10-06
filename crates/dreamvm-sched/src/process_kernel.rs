@@ -47251,6 +47251,27 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             }
             return Ok(dreamvm_error::YieldingMapSnapshotStep::Advanced { has_more });
         }
+        if let Some((plan, next_checkpoint)) = self
+            .task
+            .interp
+            .prepare_resident_yielding_map_snapshot_inline_plan(self.heap_scope, &prepared)?
+        {
+            // The same prepared plan survives a tail-capacity miss through
+            // the canonical complete-inventory refresh. Do not select again.
+            let built = self.build_plan_with_lexical_yielding_map_refresh(plan, &prepared)?;
+            let snapshot = prepared.snapshot();
+            let has_more = prepared.has_more();
+            self.task
+                .interp
+                .resident_yielding_map_snapshot_result_partition(prepared, next_checkpoint)
+                .publish(built);
+            if !has_more {
+                self.task
+                    .interp
+                    .retire_resident_yielding_map_snapshot(snapshot);
+            }
+            return Ok(dreamvm_error::YieldingMapSnapshotStep::Advanced { has_more });
+        }
         let local = self
             .task
             .interp
