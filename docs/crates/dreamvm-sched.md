@@ -4254,7 +4254,13 @@ owner and root authority as process information. The prepared introspection
 completion owns the diagnostic bytes after all fallible result building and
 reply admission. After lease restoration it writes them once before committing
 the prepared reply; retries before completion cannot repeat output. Taskless
-records do not fabricate execution frames.
+records do not fabricate execution frames. RustHost process information folds
+its original arrival request at the same ordered boundary, then uses its exact
+attachment and complete native root inventory to build the reply. Process
+status, monitors, links, mailbox, and heap observations come from the canonical
+resident Process; native owners do not invent BEAM interpreter frames. Query
+source import and reply construction retain the original request on refusal,
+and publication occurs after the native owner lease is restored.
 
 PID trace-info admits its yielding reply waiter and complete root cohort before
 publishing the prepared ordered introspection request. Preparation or holder

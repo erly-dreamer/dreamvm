@@ -5,6 +5,9 @@ Rust-only process homes have their own pid, mailbox, and lifecycle inspection.
 BEAM callers can start runtime-installed compiled Rust service factories; see
 [Use Erlang and Rust](erlang-with-rust.md). Support for `sys:get_state/1` depends
 on the service protocol, not merely on having a Rust process PID.
+Ordinary `process_info/2` queries on these Rust services read their current
+resident status, monitors, links, mailbox, and heap state. Native services have
+no BEAM interpreter frames.
 
 This guide covers logging, inspecting processes from both sides, exposing
 service state, reading crashdumps, and health probes.
