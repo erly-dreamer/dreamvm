@@ -3745,6 +3745,16 @@ pub(crate) fn apply_selected_udp_setopt(
         .map_err(|_| atom_einval())?;
     match option {
         crate::tcp::SelectedInetSetOpt::Udp(option) => {
+            // inet_drv does not propagate kernel failures for these writes.
+            // AF_UNIX has no IP multicast TTL/loop state to update.
+            if matches!(&*inner.sock_handle, DatagramSocket::Unix(_))
+                && matches!(
+                    option,
+                    SelectedUdpSetOpt::MulticastTtl(_) | SelectedUdpSetOpt::MulticastLoop(_)
+                )
+            {
+                return Ok(());
+            }
             let sock = inner.sock_handle.as_inet().ok_or(atom_einval())?;
             match option {
                 SelectedUdpSetOpt::MulticastTtl(ttl) => {
@@ -3824,6 +3834,19 @@ pub(crate) fn apply_selected_udp_setopt(
             .map_err(|_| atom_einval());
         }
         crate::tcp::SelectedInetSetOpt::Kernel(kernel, soft) => {
+            // These IP-level options propagate the kernel's rejection in
+            // inet_drv. The shared best-effort setters cannot represent it.
+            if matches!(&*inner.sock_handle, DatagramSocket::Unix(_))
+                && matches!(
+                    kernel,
+                    crate::tcp::ConnectKernelOpt::Tos(_)
+                        | crate::tcp::ConnectKernelOpt::Ttl(_)
+                        | crate::tcp::ConnectKernelOpt::RecvTos(_)
+                        | crate::tcp::ConnectKernelOpt::RecvTtl(_)
+                )
+            {
+                return Err(atom_einval());
+            }
             let applied = kernel.apply(&*inner.sock_handle);
             if applied.is_err() && kernel.propagates_setopt_error() {
                 return Err(atom_einval());

@@ -1613,3 +1613,9 @@ writer and worker wait. Classic sendfile keeps its reply byte prefix separate
 from ordinary send statistics, matching `inet_drv` native sendfile accounting.
 File reads use the caller's retained canonical blocking accounting and credit;
 socket writes use the original Tokio half's readiness implementation.
+
+Classic Unix-domain datagram `inet:setopts/2` preserves the driver's IP-level
+error propagation: `tos`, `ttl`, `recvtos` and `recvttl` return `einval`.
+Multicast TTL and loop writes remain accepted without a Unix IP state change,
+as the pinned driver suppresses their kernel failures. Multicast interface
+and membership retain their existing family validation.
