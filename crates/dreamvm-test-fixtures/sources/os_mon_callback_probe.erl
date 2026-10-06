@@ -302,6 +302,10 @@ largest_process_across_schedulers() ->
     %% Finish the startup collection before requesting a fresh sample.
     {_, _, _} = memsup:get_memory_data(),
     WorstPid = wait_for_sibling_memory_candidate(1000),
+    CandidateBefore = process_info(WorstPid,
+                                  [current_function, status, reductions,
+                                   memory, message_queue_len]),
+    CandidateStarted = erlang:monotonic_time(millisecond),
     WorstPid ! {report, self()},
     WorstBytes = receive
         {sibling_memory_candidate, WorstPid, 2, Bytes} ->
@@ -309,7 +313,12 @@ largest_process_across_schedulers() ->
         {sibling_memory_candidate, WorstPid, SchedulerId, _Bytes} ->
             exit({wrong_sibling_scheduler, SchedulerId})
     after 10000 ->
-        exit(sibling_memory_candidate_timeout)
+        CandidateAfter = process_info(WorstPid,
+                                     [current_function, status, reductions,
+                                      memory, message_queue_len]),
+        exit({sibling_memory_candidate_timeout, WorstPid,
+              erlang:monotonic_time(millisecond) - CandidateStarted,
+              CandidateBefore, CandidateAfter})
     end,
     memsup ! time_to_collect,
     Deadline = erlang:monotonic_time(millisecond) + 20000,
