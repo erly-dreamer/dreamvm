@@ -1213,10 +1213,13 @@ mod tests {
     #[test]
     fn argon2_encoded_length_includes_c_terminator() {
         let length = argon2_encodedlen(2, 256, 1, 16, 32, 2);
-        assert_eq!(
-            length,
-            1 + 8 + 3 + 2 + 3 + 3 + 3 + 1 + 3 + 1 + 22 + 1 + 43 + 1
+        // The PHC text includes the separator after p=1, before the salt.
+        let phc = format!(
+            "$argon2id$v=19$m=256,t=2,p=1${}${}",
+            "A".repeat(22),
+            "A".repeat(43)
         );
+        assert_eq!(length as usize, phc.len() + 1);
         assert_eq!(
             argon2_error_message(ARGON2_VERIFY_MISMATCH),
             "The password does not match the supplied hash"
