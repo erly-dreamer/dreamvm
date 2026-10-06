@@ -12707,7 +12707,8 @@ impl RegionSetTermRef<'_> {
         &self,
         source: &LiveB5Source<'_>,
     ) -> Result<Option<PreparedResidentBinaryMatchSource>, RegionSetTermProjectionRejection> {
-        let mut source_word = self.word;
+        let source_word = self.word;
+        let mut context_window = None;
         let mut cursor = None;
         if let DecodedExecutionWord::External(reference) = source_word
             .decode()
@@ -12729,42 +12730,48 @@ impl RegionSetTermRef<'_> {
             else {
                 return Ok(None);
             };
-            source
-                .validate_match_context_source(context, RelocationWordLocation::Root(0))
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            source_word = context.source;
+            context_window = Some(
+                source
+                    .validated_match_context_window(context, RelocationWordLocation::Root(0))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?,
+            );
             cursor = Some((context.bit_position, context.bit_end));
         }
 
-        let DecodedExecutionWord::Direct(reference) = source_word
-            .decode()
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-        else {
-            return Ok(None);
-        };
-        let (space, object_start, kind) = source
-            .direct_coordinate(reference, RelocationWordLocation::Root(0))
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        if kind != DirectKind::Boxed {
-            return Ok(None);
-        }
-        let header = match source
-            .word(space, object_start)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-            .decode_control()
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-        {
-            ObjectStorageControl::Header(header)
-                if matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) =>
-            {
-                header
+        let (space, object_start, window) = if let Some(window) = context_window {
+            window
+        } else {
+            let DecodedExecutionWord::Direct(reference) = source_word
+                .decode()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            else {
+                return Ok(None);
+            };
+            let (space, object_start, kind) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if kind != DirectKind::Boxed {
+                return Ok(None);
             }
-            ObjectStorageControl::Header(_) => return Ok(None),
-            _ => return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
+            let header = match source
+                .word(space, object_start)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                .decode_control()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            {
+                ObjectStorageControl::Header(header)
+                    if matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) =>
+                {
+                    header
+                }
+                ObjectStorageControl::Header(_) => return Ok(None),
+                _ => return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
+            };
+            let window = source
+                .validate_binary_window(space, object_start, header)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            (space, object_start, window)
         };
-        let window = source
-            .validate_binary_window(space, object_start, header)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         let (bit_position, bit_end) = cursor.unwrap_or((0, window.bit_len));
         if bit_end > window.bit_len || bit_position > bit_end {
             return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
@@ -23027,6 +23034,17 @@ impl<'owner> LiveB5Source<'owner> {
         context: &ResidentMatchContextDescriptor,
         location: RelocationWordLocation,
     ) -> Result<(), B5RelocationRejection> {
+        self.validated_match_context_window(context, location)
+            .map(|_| ())
+    }
+
+    // Keep the checked coordinates and window within this immutable source.
+    // Preparation reuses this result instead of validating its source twice.
+    fn validated_match_context_window(
+        &self,
+        context: &ResidentMatchContextDescriptor,
+        location: RelocationWordLocation,
+    ) -> Result<(DirectSpace, usize, ValidatedBinaryWindow), B5RelocationRejection> {
         context
             .validate_cursor()
             .map_err(DescriptorPayloadRejection::MatchContext)?;
@@ -23067,7 +23085,7 @@ impl<'owner> LiveB5Source<'owner> {
             )
             .into());
         }
-        Ok(())
+        Ok((space, index, source))
     }
 
     fn rewrite_execution_word(
