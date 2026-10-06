@@ -6,6 +6,9 @@
 //! Callback replies separately prove that tracing does not disturb the native
 //! body's message handling.
 
+// Host bodies prove Send through the canonical Fragment and resident effect
+// graph, matching the owning runtime crate's compiler recursion budget.
+#![recursion_limit = "256"]
 #![cfg(feature = "beam")]
 
 mod common;

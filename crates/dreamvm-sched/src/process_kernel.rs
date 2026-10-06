@@ -52690,8 +52690,10 @@ impl Drop for PendingSelectedHostRelationship {
             | HostOp::Link { ack: None, .. }
             | HostOp::Unlink { ack: None, .. }
             | HostOp::CommitMonitor { .. }
-            | HostOp::CommitLink { .. }
-            | HostOp::ClassicDriverFailed { .. } => {}
+            | HostOp::CommitLink { .. } => {}
+            #[cfg(feature = "beam")]
+            HostOp::ClassicDriverFailed { .. } => {}
+            #[cfg(feature = "beam")]
             HostOp::SelectedPortHome(request) => {
                 if let Err(incident) = request.retire() {
                     crate::host_attachment::retire_panic_contained(incident);
@@ -71377,13 +71379,6 @@ impl ProcessKernel {
                         }
                         return;
                     }
-                    dreamvm_node_substrate::ResidentHostOp::ClassicBirthCompleted {
-                        result,
-                        ..
-                    } => {
-                        dreamvm_node_substrate::retire_classic_birth_result(result);
-                        return;
-                    }
                     dreamvm_node_substrate::ResidentHostOp::CompleteHostedExitOwned => {
                         if self.hosted_terminal_effect_matches(&subject, generation, false) {
                             self.apply_host_op(HostOp::CompleteHostedExitOwned { pid: subject });
@@ -71525,13 +71520,6 @@ impl ProcessKernel {
             return;
         };
         match op {
-            // Native-only kernels have no canonical classic Port producer.
-            HostOp::SelectedPortHome(request) => {
-                if let Err(incident) = request.retire() {
-                    crate::host_attachment::retire_panic_contained(incident);
-                }
-            }
-            HostOp::ClassicDriverFailed { .. } => {}
             HostOp::OffVmSendSource { from, dest, source } => {
                 self.accept_selected_off_vm_send(from, dest, source)
             }

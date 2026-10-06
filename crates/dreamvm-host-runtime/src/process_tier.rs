@@ -2556,6 +2556,20 @@ impl ProcessSpec<crate::home::AsyncTask> {
     /// Create a selected process whose Tokio body returns one rootless native
     /// exit source. The scheduler constructs the exact terminal reason under
     /// the process's resident heap authority.
+    ///
+    /// # Compiler recursion budget
+    ///
+    /// Some async bodies retain the runtime's concrete term and effect graph
+    /// across an await. If rustc reports `E0275` while evaluating `Send` or
+    /// `Sync` for that graph, add this attribute at your consumer crate's root:
+    ///
+    /// ```ignore
+    /// #![recursion_limit = "256"]
+    /// ```
+    ///
+    /// Dependency crate attributes do not set the consumer's recursion budget.
+    /// This adjustment is needed only for compositions that exceed rustc's
+    /// default budget; it does not change the body's `Send` requirement.
     pub fn async_task<F, Fut>(body: F) -> Self
     where
         F: FnOnce(AsyncCtx) -> Fut + Send + 'static,
