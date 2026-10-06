@@ -11384,11 +11384,12 @@ pub(crate) struct PreparedSelectedResidentTerminal {
 #[cfg(feature = "beam")]
 #[derive(Default)]
 struct PreparedClassicPortExitProgress {
-    ports: Option<Vec<dreamvm_term::Port>>,
+    ports: Option<Vec<(dreamvm_term::Port, Option<dreamvm_port::PortOwnerExitReceipt>)>>,
     next: usize,
     links_complete: bool,
     monitor_next: usize,
     pending_monitor: bool,
+    awaiting: Option<dreamvm_port::PortOwnerExitReceipt>,
     pending: Option<(usize, dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest)>,
 }
 
@@ -11708,9 +11709,18 @@ impl PreparedSelectedResidentTerminal {
         };
         if self.prepared.cleanup.classic_exit.ports.is_none() {
             let ports = table.linked_ports_for_owner(self.pid())?;
-            self.prepared.cleanup.classic_exit.ports = Some(ports);
+            let mut retained = Vec::new();
+            retained.try_reserve_exact(ports.len()).map_err(|_| dreamvm_port::PortIdentityError::Storage)?;
+            retained.extend(ports.into_iter().map(|port| (port, None)));
+            self.prepared.cleanup.classic_exit.ports = Some(retained);
         }
         for _ in 0..budget {
+            if let Some(receipt) = self.prepared.cleanup.classic_exit.awaiting.as_ref() {
+                if !receipt.is_settled() { return Ok(false); }
+                let receipt = self.prepared.cleanup.classic_exit.awaiting.take().expect("settled original receipt");
+                self.retain_preclose_panic(receipt.take_wake_incident());
+                self.prepared.cleanup.classic_exit.advance_cursor();
+            }
             if self.prepared.cleanup.classic_exit.pending.is_none() {
                 let progress = &self.prepared.cleanup.classic_exit;
                 let (port, monitor_ref, monitor_home) = if progress.links_complete {
@@ -11723,7 +11733,7 @@ impl PreparedSelectedResidentTerminal {
                         self.prepared.cleanup.classic_exit.links_complete = true;
                         continue;
                     };
-                    (port.clone(), None, None)
+                    (port.0.clone(), None, None)
                 };
                 self.prepared.cleanup.classic_exit.pending_monitor = monitor_ref.is_some();
                 let Some(home) = (match monitor_home {
@@ -11733,6 +11743,12 @@ impl PreparedSelectedResidentTerminal {
                     self.prepared.cleanup.classic_exit.advance_cursor();
                     continue;
                 };
+                let receipt = dreamvm_port::PortOwnerExitReceipt::new(Arc::clone(table.data_notify()));
+                if !self.prepared.cleanup.classic_exit.pending_monitor {
+                    let next = self.prepared.cleanup.classic_exit.next;
+                    self.prepared.cleanup.classic_exit.ports.as_mut().expect("saved original cohort")
+                        [next].1 = Some(receipt.clone());
+                }
                 let request = SelectedPortHomeRequest {
                     port: port.clone(),
                     resume_ip: 0,
@@ -11749,6 +11765,7 @@ impl PreparedSelectedResidentTerminal {
                     completion: SelectedPortHomeDestination::OwnerExit {
                         subject: self.pid().clone(),
                         domain: kernel.state().identity_domain().clone(),
+                        receipt: dreamvm_node_substrate::selected_port_home::SelectedPortOwnerExitCompletion(receipt),
                     },
                 };
                 self.prepared.cleanup.classic_exit.pending = Some((home, request));
@@ -11770,8 +11787,12 @@ impl PreparedSelectedResidentTerminal {
             }
             let (home, request) = self.prepared.cleanup.classic_exit.pending.take()
                 .expect("qualified exit ingress remains in its prepared terminal");
+            let receipt = match &request.completion {
+                SelectedPortHomeDestination::OwnerExit { receipt, .. } => receipt.0.clone(),
+                _ => unreachable!("owner cleanup retains its original completion"),
+            };
             match kernel.enqueue_selected_port_home(home, request) {
-                Ok(()) => self.prepared.cleanup.classic_exit.advance_cursor(),
+                Ok(()) => self.prepared.cleanup.classic_exit.awaiting = Some(receipt),
                 Err(request) => {
                     self.prepared.cleanup.classic_exit.pending = Some((home, request));
                     return Ok(false);
@@ -12903,6 +12924,24 @@ fn finish_prepared_resident_close(
     #[cfg(feature = "beam")]
     if let Some((_, request)) = cleanup.classic_exit.pending.take() {
         retain_first_panic(request.retire(), &mut first);
+    }
+    #[cfg(feature = "beam")]
+    if let Some(receipt) = cleanup.classic_exit.awaiting.take() {
+        retain_first_panic(receipt.take_wake_incident(), &mut first);
+    }
+    #[cfg(feature = "beam")]
+    if let Some(ports) = cleanup.classic_exit.ports.take() {
+        // Ordinary fanout paths withdrew these gates before physical close.
+        // Shutdown/adopted close consumes any remaining source only here,
+        // after the resident seat and all lexical loans have been restored.
+        for (_, receipt) in ports {
+            if let Some(receipt) = receipt {
+                retain_first_panic(receipt.take_wake_incident(), &mut first);
+                retain_first_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    receipt.release_downs();
+                })), &mut first);
+            }
+        }
     }
     #[cfg(feature = "beam")]
     if let Some(retirement) = cleanup.ets_clear_retirement.take() {
@@ -65312,6 +65351,8 @@ impl ProcessKernel {
             .close_state
             .take()
             .expect("final close consumes its admitted close state once");
+        #[cfg(feature = "beam")]
+        let port_down_gates = prepared.cleanup.classic_exit.ports.take();
         let owner_exit = prepared.cleanup.take_owner_exit();
         let _ = retry;
         let pid = prepared.pid.clone();
@@ -65371,6 +65412,16 @@ impl ProcessKernel {
             fibers,
             retirement,
         );
+        #[cfg(feature = "beam")]
+        if let Some(ports) = port_down_gates {
+            for (_, receipt) in ports {
+                if let Some(receipt) = receipt {
+                    retain_first_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        receipt.release_downs();
+                    })), &mut first);
+                }
+            }
+        }
         retain_first_panic(notification, &mut first);
         retain_first_panic(close, &mut first);
         if let Some(payload) = first {
@@ -65409,6 +65460,8 @@ impl ProcessKernel {
             .close_state
             .take()
             .expect("final close consumes its admitted close state once");
+        #[cfg(feature = "beam")]
+        let port_down_gates = prepared.cleanup.classic_exit.ports.take();
         let owner_exit = prepared.cleanup.take_owner_exit();
         let _ = retry;
         let pid = prepared.pid.clone();
@@ -65468,6 +65521,16 @@ impl ProcessKernel {
             fibers,
             retirement,
         );
+        #[cfg(feature = "beam")]
+        if let Some(ports) = port_down_gates {
+            for (_, receipt) in ports {
+                if let Some(receipt) = receipt {
+                    retain_first_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        receipt.release_downs();
+                    })), &mut first);
+                }
+            }
+        }
         retain_first_panic(notification, &mut first);
         retain_first_panic(close, &mut first);
         if let Some(payload) = first {

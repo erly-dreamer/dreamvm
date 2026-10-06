@@ -148,7 +148,7 @@ pub use table::{
     SelectedTracePortBatchError, SelectedTracePortCommit,
 };
 pub use table::{
-    PortDownObject, PortIdentityError, PortMonitor, PortMonitorDown, PortSnapshot, PortTable,
+    PortDownObject, PortIdentityError, PortMonitor, PortMonitorDown, PortOwnerExitReceipt, PortSnapshot, PortTable,
 };
 
 #[doc(hidden)]

@@ -113,7 +113,7 @@ impl Scheduler {
         let local_node = self.kernel.state().local_node().clone();
         loop {
             let mut downs = self.io.port_table.guard_monitor_downs();
-            let Some(front) = downs.front() else {
+            let Some(front) = downs.publishable_front() else {
                 break;
             };
             let observer = front.observer.clone();

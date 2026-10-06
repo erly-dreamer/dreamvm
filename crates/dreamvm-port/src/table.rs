@@ -2216,6 +2216,107 @@ pub enum PortDownObject {
     Name(AtomIndex),
 }
 
+/// Scalar retirement fence for one original owner-exit Home operation.
+/// It holds no reason, result, process word, or table authority.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct PortOwnerExitReceipt(Arc<PortOwnerExitReceiptState>);
+
+struct PortOwnerExitReceiptState {
+    settled: std::sync::atomic::AtomicU8,
+    released: std::sync::atomic::AtomicBool,
+    source_notify: Arc<Notify>,
+    target_notify: std::sync::Mutex<Option<Arc<Notify>>>,
+    wake_incident: std::sync::Mutex<Option<Box<dyn std::any::Any + Send>>>,
+}
+
+impl Drop for PortOwnerExitReceiptState {
+    fn drop(&mut self) {
+        // A withdrawn source can no longer absorb the observer incident. Never
+        // unwind from the acknowledgement token's destructor a second time.
+        if let Some(incident) = self.wake_incident.get_mut().unwrap_or_else(|e| e.into_inner()).take()
+            && let Err(replacement) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+        {
+            std::mem::forget(replacement);
+        }
+    }
+}
+
+impl std::fmt::Debug for PortOwnerExitReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PortOwnerExitReceipt").finish_non_exhaustive()
+    }
+}
+
+impl PortOwnerExitReceipt {
+    /// Admit the scalar fence before transferring the original Home request.
+    #[must_use]
+    pub fn new(source_notify: Arc<Notify>) -> Self {
+        Self(Arc::new(PortOwnerExitReceiptState {
+            settled: std::sync::atomic::AtomicU8::new(0),
+            released: std::sync::atomic::AtomicBool::new(false),
+            source_notify,
+            target_notify: std::sync::Mutex::new(None),
+            wake_incident: std::sync::Mutex::new(None),
+        }))
+    }
+
+    /// Bind the original target wake before its accepted close callback.
+    ///
+    /// # Panics
+    /// Panics if a retained operation is moved to a different table Home.
+    pub fn bind_target(&self, notify: &Arc<Notify>) {
+        let mut target = self.0.target_notify.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(previous) = target.as_ref() {
+            assert!(Arc::ptr_eq(previous, notify), "owner exit retains its original Home");
+        } else {
+            *target = Some(Arc::clone(notify));
+        }
+    }
+
+    /// Record effect completion or source withdrawal after all target loans.
+    pub fn settle(&self) {
+        if self.0.settled.compare_exchange(0, 1, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire).is_ok() {
+            if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.0.source_notify.notify_one();
+            })) {
+                *self.0.wake_incident.lock().unwrap_or_else(|e| e.into_inner()) = Some(incident);
+            }
+            // Publish completion only after retaining any wake incident. An
+            // early wake observes Pending and uses the existing terminal retry.
+            self.0.settled.store(2, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Withdraw the first wake incident into the original terminal off-lease.
+    ///
+    /// # Errors
+    /// Returns the original observer panic after effect acknowledgement.
+    pub fn take_wake_incident(&self) -> std::thread::Result<()> {
+        self.0.wake_incident.lock().unwrap_or_else(|e| e.into_inner())
+            .take().map_or(Ok(()), Err)
+    }
+
+    /// Whether the original target has completed its effect and retirement.
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        self.0.settled.load(std::sync::atomic::Ordering::Acquire) == 2
+    }
+
+    /// Release Port DOWN only after the original process fanout is committed.
+    pub fn release_downs(&self) {
+        self.0.released.store(true, std::sync::atomic::Ordering::Release);
+        let target = self.0.target_notify.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(target) = target { target.notify_one(); }
+    }
+
+    /// Whether process death publication has preceded this Port DOWN.
+    #[must_use]
+    pub fn downs_released(&self) -> bool {
+        self.0.released.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// A pending `port` monitor DOWN queued when a monitored port terminates,
 /// drained by the scheduler and delivered to `observer` as
 /// `{'DOWN', mref, port, object, reason}`.
@@ -2230,6 +2331,8 @@ pub struct PortMonitorDown {
 
     /// Immutable reason retained independently of the exiting owner's heap.
     pub reason: OwnedTerm,
+    /// Original owner-death publication fence, absent for ordinary close.
+    pub owner_exit_receipt: Option<PortOwnerExitReceipt>,
 }
 
 impl PortMonitorDown {
@@ -2512,6 +2615,13 @@ impl GuardedPortDeliveries<'_> {
 }
 
 impl GuardedPortMonitorDowns<'_> {
+    /// Borrow the FIFO front only after its original process death is published.
+    #[must_use]
+    pub fn publishable_front(&self) -> Option<&PortMonitorDown> {
+        self.front().filter(|down| down.owner_exit_receipt.as_ref()
+            .is_none_or(PortOwnerExitReceipt::downs_released))
+    }
+
     /// Inspect the exact FIFO front without withdrawing its owned reason.
     #[must_use]
     pub fn front(&self) -> Option<&PortMonitorDown> {
@@ -6069,6 +6179,7 @@ impl PortTable {
         Ok(PreparedPortMonitorNoproc {
             table: self,
             down: PortMonitorDown {
+                owner_exit_receipt: None,
                 observer,
                 mref,
                 object,
@@ -6265,6 +6376,7 @@ impl PortTable {
                 None => PortDownObject::Handle(port.clone()),
             };
             self.pending_monitor_downs.push_back(PortMonitorDown {
+                owner_exit_receipt: None,
                 observer: m.observer,
                 mref: m.mref,
                 object,
@@ -6285,6 +6397,23 @@ impl PortTable {
         self.pending_monitor_downs
             .try_reserve(additional)
             .map_err(|_| PortIdentityError::Storage)
+    }
+
+    /// Capture the original pending-DOWN suffix boundary before owner close.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn monitor_down_checkpoint(&self) -> usize { self.pending_monitor_downs.len() }
+
+    /// Fence only DOWNs appended by the same synchronous close callback.
+    ///
+    /// # Panics
+    /// Panics if the original FIFO checkpoint has been withdrawn concurrently.
+    #[doc(hidden)]
+    pub fn fence_owner_exit_downs(&mut self, checkpoint: usize, receipt: &PortOwnerExitReceipt) {
+        assert!(checkpoint <= self.pending_monitor_downs.len());
+        for down in self.pending_monitor_downs.iter_mut().skip(checkpoint) {
+            down.owner_exit_receipt = Some(receipt.clone());
+        }
     }
 
     /// Borrow the selected pending-DOWN FIFO without withdrawing a source.
@@ -6979,14 +7108,26 @@ mod tests {
                 },
             )
             .expect("local monitor identities");
+        let receipt = PortOwnerExitReceipt::new(Arc::clone(table.data_notify()));
+        receipt.bind_target(table.data_notify());
+        let checkpoint = table.monitor_down_checkpoint();
         table.close_port(&port, &handle).expect("local port");
+        table.fence_owner_exit_downs(checkpoint, &receipt);
+        receipt.settle();
+        assert!(receipt.is_settled());
+        assert_eq!(table.is_port_open(&port), Ok(false));
 
         {
             let guard = table.guard_monitor_downs();
             assert_eq!(guard.front().expect("queued DOWN").mref, mref);
+            assert!(guard.publishable_front().is_none(),
+                "target close acknowledgement cannot publish Port DOWN before process DOWN");
         }
+        assert!(table.guard_monitor_downs().publishable_front().is_none(),
+            "dropping the borrowing guard preserves the same publication gate");
+        receipt.release_downs();
         let mut guard = table.guard_monitor_downs();
-        assert_eq!(guard.front().expect("restored DOWN").mref, mref);
+        assert_eq!(guard.publishable_front().expect("released original DOWN").mref, mref);
         assert_eq!(guard.commit_front().expect("commit exact front").mref, mref);
         assert!(guard.is_empty());
     }
@@ -7273,6 +7414,7 @@ mod tests {
             )
             .expect("install live selected port monitor");
         table.pending_monitor_downs.push_back(PortMonitorDown {
+                owner_exit_receipt: None,
             observer,
             mref: make_ref(&table, 60),
             object: PortDownObject::Name(AtomIndex::pack(

@@ -407,12 +407,22 @@ impl SelectedPortHomeCall {
     }
 }
 
+/// Move-only acknowledgement of the original owner-exit operation.
+#[doc(hidden)]
+pub struct SelectedPortOwnerExitCompletion(
+    /// Scalar completion and original DOWN publication gate.
+    pub dreamvm_port::PortOwnerExitReceipt,
+);
+impl Drop for SelectedPortOwnerExitCompletion {
+    fn drop(&mut self) { self.0.settle(); }
+}
+
 /// Original recipient of a Port effect, or the actual dead link endpoint.
 /// Process exit signals need no live caller generation or reply capability.
 #[doc(hidden)]
 pub enum SelectedPortHomeDestination {
     Caller(ResidentHostEffects),
-    OwnerExit { subject: Pid, domain: VmIdentityDomain },
+    OwnerExit { subject: Pid, domain: VmIdentityDomain, receipt: SelectedPortOwnerExitCompletion },
 }
 
 impl From<ResidentHostEffects> for SelectedPortHomeDestination {
@@ -495,7 +505,7 @@ impl SelectedPortHomeRequest {
             && self.call.matches_port(&self.port)
             && match &self.completion {
                 SelectedPortHomeDestination::Caller(_) => true,
-                SelectedPortHomeDestination::OwnerExit { subject, domain } => {
+                SelectedPortHomeDestination::OwnerExit { subject, domain, .. } => {
                     subject.local_parts(domain).is_some()
                         && match &self.call {
                             SelectedPortHomeCall::Call(ResidentPortCall::Exit { .. }) => true,

@@ -725,3 +725,14 @@ process-death signals. A prepared broken-link close excludes the dying
 endpoint before upper fanout admission, then removes that endpoint only at
 accepted close. Refusal leaves the original graph and reason untouched.
 Connected ownership alone does not grant a link or process-death close.
+
+Owner-exit Home ingress acceptance does not acknowledge driver cleanup. The
+original prepared process terminal retains each scalar close receipt until the
+actual Home callback has withdrawn the canonical Port, unregistered its name,
+and retired its original reason. Ignored broken-link exits and withdrawn Home
+sources acknowledge the same receipt without repeating effects. Port monitor
+DOWNs remain in the existing FIFO behind that receipt's process-publication
+gate. Only committed process relationship fanout releases the gate, preserving
+process DOWN before the causally generated Port DOWN across scheduler homes.
+The receipt retains wake capabilities and scalar progress, never a second
+reason, result, membership row, or operation queue.

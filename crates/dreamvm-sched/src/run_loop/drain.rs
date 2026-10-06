@@ -2722,6 +2722,7 @@ impl Scheduler {
             CrossSchedSignal::PortMonitorDown(down) => {
                 let (target, mref, object, reason) = down.into_parts();
                 let down = dreamvm_port::PortMonitorDown {
+                owner_exit_receipt: None,
                     observer: target,
                     mref,
                     object: match object {
@@ -4913,6 +4914,9 @@ impl Scheduler {
             }
             panic!("admitted Port source must reach its original table Home");
         }
+        if let SelectedPortHomeDestination::OwnerExit { receipt, .. } = &request.completion {
+            receipt.0.bind_target(self.io.port_table.data_notify());
+        }
         if let SelectedPortHomeDestination::OwnerExit { subject, .. } = &request.completion
             && matches!(&request.call, SelectedPortHomeCall::Call(dreamvm_port::ResidentPortCall::Exit { .. }))
         {
@@ -5122,6 +5126,7 @@ impl Scheduler {
                 return;
             }
         };
+        let down_checkpoint = self.io.port_table.monitor_down_checkpoint();
         let executed = if matches!(&call, dreamvm_port::ResidentPortCall::SetData { .. }) {
             self.settle_original_home_port_data(call)
         } else {
@@ -5143,6 +5148,9 @@ impl Scheduler {
                 return;
             }
         };
+        if let SelectedPortHomeDestination::OwnerExit { receipt, .. } = &completion {
+            self.io.port_table.fence_owner_exit_downs(down_checkpoint, &receipt.0);
+        }
         let result = SelectedPortHomeCompletion { port, resume_ip, result, incident };
         if let Err(rejected) = completion.send_recovering(
             dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result))
@@ -14497,6 +14505,7 @@ mod selected_apply_route_fail_close_tests {
             .expect("fixture port identity");
         let reason_atom = Atom::known("routed_port_reason");
         let signal = restore_routed_port_monitor_down(dreamvm_port::PortMonitorDown {
+                owner_exit_receipt: None,
             observer: observer.clone(),
             mref: mref.clone(),
             object: dreamvm_port::PortDownObject::Handle(port.clone()),
