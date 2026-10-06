@@ -6040,13 +6040,10 @@ impl<'store> RunLease<'store> {
             .body
             .as_deref_mut()
             .expect("an armed lease owns its resident body");
+        let startup_child_kind = execution.startup_child_kind(process);
         let ResidentExecution::Active(ActiveExecution::Beam(execution)) = execution else {
             unreachable!("the execution kind was classified before projection")
         };
-        let startup_child_kind = process
-            .flags
-            .is_fiber
-            .then_some(crate::spawn_child::ChildExecutionKind::BeamFiber);
 
         Ok(heap.with_term_scope(|heap_scope| {
             run(ActiveBeamLeaseScope {
@@ -9402,6 +9399,21 @@ mod tests {
                 assert!(resident.startup_cleanup_matches());
             })
             .expect("ordinary BEAM projects without startup cleanup");
+
+        lease.body_mut().startup_cleanup = Some(ExactChildCleanup::new(
+            pid.clone(),
+            address.directory_generation(),
+            crate::spawn_child::ChildExecutionKind::BeamIntent,
+        ));
+        lease
+            .with_active_beam(|scope| {
+                let (_, _, _, resident) = scope.into_parts();
+                assert!(
+                    resident.startup_cleanup_matches(),
+                    "an activated ordinary BEAM retains its exact birth cleanup"
+                );
+            })
+            .expect("the activated birth retains its current resident authority");
 
         lease.body_mut().startup_cleanup = Some(ExactChildCleanup::new(
             pid.clone(),
