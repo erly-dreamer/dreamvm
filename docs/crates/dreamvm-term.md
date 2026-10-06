@@ -725,3 +725,9 @@ capacity is reserved from the already discovered node cohort before session
 publication and before replacing that cohort. Hybrid semantic schedules pair
 retirement binding capacity with schedule admission. Cancellation neither
 allocates nor resolves a source; each retained source retires independently.
+
+Empty active-writable initialization first tries the existing qualified vacant
+tail writer with no local source roots. Its exact seven-word window retains
+the new descriptor's writer epoch. Every capacity miss preserves the prepared
+plan for complete-root admission and the ordinary moving transaction. Existing
+writer aliases and nonempty active constructions retain their existing paths.

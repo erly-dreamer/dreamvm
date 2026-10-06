@@ -3088,7 +3088,10 @@ abort performs the same destination restoration before dropping the holder.
 
 Writable initialization is a separate rootless request. It freezes full X and
 initialized Y extents, retries only scratch or host allocation, and publishes
-X0 after the active accumulator is installed. Capacity rejection constructs a
+X0 after the active accumulator is installed. A fitting rootless tail build
+retains the active descriptor epoch without moving existing roots; a miss
+retains that exact prepared writer for complete inventory admission and the
+ordinary moving transaction. Capacity rejection constructs a
 catchable `system_limit` exception under a dedicated retry purpose. If that
 exception allocation rejects, the scheduler retains the original
 initialization request and retries exception construction without allocating a

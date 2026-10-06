@@ -26002,6 +26002,10 @@ impl RegionSetOwner {
                     node, TermBuildNode::Binary {
                         payload: Some(TermBuildBinaryPayload::Leased(descriptor)), ..
                     } if descriptor.writable_active
+                        && !(roots.is_empty() && plan.nodes.len() == 1
+                            && matches!(node, TermBuildNode::Binary {
+                                kind: ObjectKind::Binary, bit_start: 0, bit_len: 0, ..
+                            }))
                 )
             })
         {
@@ -26187,23 +26191,38 @@ impl RegionSetOwner {
                                 .map_err(|_| {
                                 RegionSetTermBuildRejection::OwnerStorageInvariant
                             })?;
-                            words.extend([
-                                ObjectStorageWord::header(*kind, 5)
-                                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
-                                ObjectStorageWord::from_raw(BINARY_WINDOW_LEASED),
-                                ObjectStorageWord::from_raw(*bit_len),
-                                ObjectStorageWord::from_raw(*bit_start),
-                                ObjectStorageWord::execution(reference),
-                                ObjectStorageWord::from_raw(
-                                    DescriptorSlotGeneration::INITIAL.get(),
-                                ),
-                            ]);
+                            let active_epoch = if binary.writable_active {
+                                binary.writable_epoch
+                            } else {
+                                0
+                            };
+                            words.push(
+                                ObjectStorageWord::header(
+                                    *kind,
+                                    if active_epoch == 0 { 5 } else { 6 },
+                                )
+                                .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                            );
+                            words.push(ObjectStorageWord::from_raw(if active_epoch == 0 {
+                                BINARY_WINDOW_LEASED
+                            } else {
+                                BINARY_WINDOW_ACTIVE_WRITABLE
+                            }));
+                            words.push(ObjectStorageWord::from_raw(*bit_len));
+                            words.push(ObjectStorageWord::from_raw(*bit_start));
+                            if active_epoch != 0 {
+                                words.push(ObjectStorageWord::from_raw(active_epoch));
+                            }
+                            words.push(ObjectStorageWord::execution(reference));
+                            words.push(ObjectStorageWord::from_raw(
+                                DescriptorSlotGeneration::INITIAL.get(),
+                            ));
                             Some(ResidentDescriptorInput::BinaryLease(
                                 ResidentBinaryLeaseDescriptor {
                                     owner: binary.owner.clone_exact(),
                                     writable_epoch: binary.writable_epoch,
                                     generation: binary.generation,
-                                    writable_active: false,
+                                    writable_active: binary.writable_active,
                                 },
                             ))
                         }
@@ -83618,110 +83637,212 @@ mod tests {
 
     #[test]
     fn active_writable_build_publishes_one_epoch_qualified_empty_lease() {
-        let domain = Domain::new();
-        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
-            assert!(roots.is_empty());
-            let writable = builder.active_writable_binary(257)?;
-            builder.select_result(writable)
-        })
-        .unwrap()
-        .prepare_same_vm_process_term_build(
-            |_atom| -> Result<AtomIndex, core::convert::Infallible> {
-                unreachable!("the writable plan contains no atoms")
-            },
-            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
-        )
-        .unwrap();
-        let commit = owner
-            .install_prepared_term_build(
-                &domain.lease,
-                Box::new([]),
-                RegionSetFragmentInstallVHeapBase::default(),
-                plan,
+        for fitting in [false, true] {
+            let domain = Domain::new();
+            let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            if fitting {
+                // Reserve real resident tail capacity through the existing stopped
+                // growth transaction, without inventing a descriptor or root.
+                let grown = owner
+                    .grow_stopped_inner(
+                        Some(&domain.lease),
+                        Box::new([]),
+                        B5Growth {
+                            young_capacity: 64,
+                            old_capacity: 0,
+                            cold_capacity: 4,
+                        },
+                        RelocationFaultSelector::default(),
+                    )
+                    .unwrap_or_else(|failure| {
+                        panic!("writer tail reserve: {:?}", failure.rejection)
+                    });
+                owner = grown.owner;
+            }
+            let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+                assert!(roots.is_empty());
+                let writable = builder.active_writable_binary(257)?;
+                builder.select_result(writable)
+            })
+            .unwrap()
+            .prepare_same_vm_process_term_build(
+                |_atom| -> Result<AtomIndex, core::convert::Infallible> {
+                    unreachable!("the writable plan contains no atoms")
+                },
+                TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
             )
             .unwrap();
-        let source = LiveB5Source::open(&owner).unwrap();
-        let DecodedExecutionWord::Direct(reference) = commit.exported_root.decode().unwrap() else {
-            panic!("an active writable root must be one direct binary window")
-        };
-        let (space, index, kind) = source
-            .direct_coordinate(reference, RelocationWordLocation::Root(0))
-            .unwrap();
-        assert_eq!(kind, DirectKind::Boxed);
-        let header = match source.word(space, index).unwrap().decode_control().unwrap() {
-            ObjectStorageControl::Header(header) => header,
-            _ => panic!("an active writable root starts with its object header"),
-        };
-        let window = source.validate_binary_window(space, index, header).unwrap();
-        assert_eq!(window.bit_len, 0);
-        assert_eq!(window.bit_start, Some(0));
-        assert_eq!(window.active_writable_epoch, Some(1));
-        let lease = window.lease.expect("the empty active value stays leased");
-        let (_, plan, record) = source.record_pointer(lease.slot_index).unwrap();
-        assert_eq!(plan.kind, DescriptorRecordKind::ResidentBinaryLease);
-        let descriptor = unsafe { &*record.cast::<ResidentBinaryLeaseDescriptor>().as_ptr() };
-        assert_eq!(descriptor.writable_epoch, 1);
-        assert!(descriptor.writable_active);
-        assert!(descriptor.owner.is_active_writable_storage());
-        assert_eq!(descriptor.owner.accessible_bytes(), &[] as &[u8]);
-        assert_eq!(descriptor.owner.retained_byte_charge(), 257);
-        owner
-            .with_owner_term_ref(commit.exported_root, |binary| {
-                assert_eq!(binary.bitstring_referenced_byte_size().unwrap(), Some(257));
-            })
-            .unwrap();
-
-        let assert_original_is_current = |owner: &RegionSetOwner| {
-            let source = LiveB5Source::open(owner).unwrap();
+            let before = owner_projection_state(&owner);
+            let before_identity = owner.owner_identity().unwrap();
+            let expected_backing = match &plan.nodes[0] {
+                TermBuildNode::Binary {
+                    payload: Some(TermBuildBinaryPayload::Leased(lease)),
+                    ..
+                } => lease.owner.root_identity(),
+                _ => panic!("the prepared writer retains its exact carrier"),
+            };
+            let commit = if fitting {
+                // Overflow rejects after staging but before publication, returning
+                // the same prepared owner and writer epoch for a genuine retry.
+                let (plan, rejection) = match owner.try_install_prepared_term_tail_build(
+                    &domain.lease,
+                    &[],
+                    plan,
+                    RegionSetFragmentInstallVHeapBase {
+                        young_binary_words: usize::MAX,
+                        old_binary_words: 0,
+                    },
+                ) {
+                    Err(failure) => failure,
+                    Ok(_) => panic!("the fresh carrier charge must overflow before publication"),
+                };
+                assert_eq!(rejection, RegionSetTermBuildRejection::Capacity);
+                assert_eq!(owner_projection_state(&owner), before);
+                match &plan.nodes[0] {
+                    TermBuildNode::Binary {
+                        payload: Some(TermBuildBinaryPayload::Leased(lease)),
+                        ..
+                    } => {
+                        assert_eq!(lease.owner.root_identity(), expected_backing);
+                        assert_eq!(lease.writable_epoch, 1);
+                        assert!(lease.writable_active);
+                    }
+                    _ => panic!("refusal preserves the prepared carrier"),
+                }
+                owner
+                    .try_install_prepared_term_tail_build(
+                        &domain.lease,
+                        &[],
+                        plan,
+                        RegionSetFragmentInstallVHeapBase::default(),
+                    )
+                    .unwrap_or_else(|(_, rejection)| panic!("fitting writer: {rejection:?}"))
+                    .unwrap_or_else(|_| panic!("the reserved writer must fit"))
+            } else {
+                let plan = match owner
+                    .try_install_prepared_term_tail_build(
+                        &domain.lease,
+                        &[],
+                        plan,
+                        RegionSetFragmentInstallVHeapBase::default(),
+                    )
+                    .unwrap_or_else(|(_, rejection)| {
+                        panic!("writer capacity refusal: {rejection:?}")
+                    }) {
+                    Err(plan) => plan,
+                    Ok(_) => panic!("a header-only owner has no writer tail capacity"),
+                };
+                assert_eq!(owner_projection_state(&owner), before);
+                match &plan.nodes[0] {
+                    TermBuildNode::Binary {
+                        payload: Some(TermBuildBinaryPayload::Leased(lease)),
+                        ..
+                    } => {
+                        assert_eq!(lease.owner.root_identity(), expected_backing);
+                        assert_eq!(lease.writable_epoch, 1);
+                    }
+                    _ => panic!("capacity refusal preserves the prepared carrier"),
+                }
+                owner
+                    .install_prepared_term_build(
+                        &domain.lease,
+                        Box::new([]),
+                        RegionSetFragmentInstallVHeapBase::default(),
+                        plan,
+                    )
+                    .unwrap()
+            };
+            assert_eq!(commit.replacement_young_binary_words, 257 / BEAM_WORD_BYTES);
+            assert_eq!(commit.replacement_old_binary_words, 0);
+            if fitting {
+                assert!(commit.rewritten_existing_roots.is_none());
+                assert_eq!(owner.owner_identity().unwrap(), before_identity);
+            }
+            let source = LiveB5Source::open(&owner).unwrap();
             let DecodedExecutionWord::Direct(reference) = commit.exported_root.decode().unwrap()
             else {
-                panic!("the retained active root must remain direct")
+                panic!("an active writable root must be one direct binary window")
             };
-            let (space, index, _) = source
+            let (space, index, kind) = source
                 .direct_coordinate(reference, RelocationWordLocation::Root(0))
                 .unwrap();
+            assert_eq!(kind, DirectKind::Boxed);
             let header = match source.word(space, index).unwrap().decode_control().unwrap() {
                 ObjectStorageControl::Header(header) => header,
-                _ => panic!("the retained active root must remain initialized"),
+                _ => panic!("an active writable root starts with its object header"),
             };
             let window = source.validate_binary_window(space, index, header).unwrap();
-            assert_eq!(window.active_writable_epoch, Some(1));
             assert_eq!(window.bit_len, 0);
-            let lease = window.lease.unwrap();
-            let (_, _, record) = source.record_pointer(lease.slot_index).unwrap();
+            assert_eq!(window.bit_start, Some(0));
+            assert_eq!(window.active_writable_epoch, Some(1));
+            let lease = window.lease.expect("the empty active value stays leased");
+            let (_, plan, record) = source.record_pointer(lease.slot_index).unwrap();
+            assert_eq!(plan.kind, DescriptorRecordKind::ResidentBinaryLease);
             let descriptor = unsafe { &*record.cast::<ResidentBinaryLeaseDescriptor>().as_ptr() };
             assert_eq!(descriptor.writable_epoch, 1);
             assert!(descriptor.writable_active);
+            assert!(descriptor.owner.is_active_writable_storage());
             assert_eq!(descriptor.owner.accessible_bytes(), &[] as &[u8]);
             assert_eq!(descriptor.owner.retained_byte_charge(), 257);
-        };
+            owner
+                .with_owner_term_ref(commit.exported_root, |binary| {
+                    assert_eq!(binary.bitstring_referenced_byte_size().unwrap(), Some(257));
+                })
+                .unwrap();
 
-        arm_active_writable_allocation_fault();
-        let allocation_rejection = match PreparedTermBuildPlan::build(0, |builder, _roots| {
-            let writable = builder.active_writable_binary(64)?;
-            builder.select_result(writable)
-        }) {
-            Ok(_) => panic!("the injected active-owner allocation fault must reject"),
-            Err(rejection) => rejection,
-        };
-        assert_eq!(
-            allocation_rejection,
-            RegionSetTermBuildRejection::Allocation
-        );
-        assert_original_is_current(&owner);
+            let assert_original_is_current = |owner: &RegionSetOwner| {
+                let source = LiveB5Source::open(owner).unwrap();
+                let DecodedExecutionWord::Direct(reference) =
+                    commit.exported_root.decode().unwrap()
+                else {
+                    panic!("the retained active root must remain direct")
+                };
+                let (space, index, _) = source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .unwrap();
+                let header = match source.word(space, index).unwrap().decode_control().unwrap() {
+                    ObjectStorageControl::Header(header) => header,
+                    _ => panic!("the retained active root must remain initialized"),
+                };
+                let window = source.validate_binary_window(space, index, header).unwrap();
+                assert_eq!(window.active_writable_epoch, Some(1));
+                assert_eq!(window.bit_len, 0);
+                let lease = window.lease.unwrap();
+                let (_, _, record) = source.record_pointer(lease.slot_index).unwrap();
+                let descriptor =
+                    unsafe { &*record.cast::<ResidentBinaryLeaseDescriptor>().as_ptr() };
+                assert_eq!(descriptor.writable_epoch, 1);
+                assert!(descriptor.writable_active);
+                assert_eq!(descriptor.owner.accessible_bytes(), &[] as &[u8]);
+                assert_eq!(descriptor.owner.retained_byte_charge(), 257);
+            };
 
-        arm_exact_box_overcapacity_fault();
-        let seal_rejection = match PreparedTermBuildPlan::build(0, |builder, _roots| {
-            let writable = builder.active_writable_binary(64)?;
-            builder.select_result(writable)
-        }) {
-            Ok(_) => panic!("the injected active plan seal fault must reject"),
-            Err(rejection) => rejection,
-        };
-        assert_eq!(seal_rejection, RegionSetTermBuildRejection::Allocation);
-        assert_original_is_current(&owner);
-        owner.close();
+            arm_active_writable_allocation_fault();
+            let allocation_rejection = match PreparedTermBuildPlan::build(0, |builder, _roots| {
+                let writable = builder.active_writable_binary(64)?;
+                builder.select_result(writable)
+            }) {
+                Ok(_) => panic!("the injected active-owner allocation fault must reject"),
+                Err(rejection) => rejection,
+            };
+            assert_eq!(
+                allocation_rejection,
+                RegionSetTermBuildRejection::Allocation
+            );
+            assert_original_is_current(&owner);
+
+            arm_exact_box_overcapacity_fault();
+            let seal_rejection = match PreparedTermBuildPlan::build(0, |builder, _roots| {
+                let writable = builder.active_writable_binary(64)?;
+                builder.select_result(writable)
+            }) {
+                Ok(_) => panic!("the injected active plan seal fault must reject"),
+                Err(rejection) => rejection,
+            };
+            assert_eq!(seal_rejection, RegionSetTermBuildRejection::Allocation);
+            assert_original_is_current(&owner);
+            owner.close();
+        }
     }
 
     fn install_placeholder_writer(

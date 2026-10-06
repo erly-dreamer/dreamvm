@@ -27970,11 +27970,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    /// Install one empty active-writable accumulator under complete roots.
+    /// Install one empty active-writable accumulator through the existing tail writer.
     ///
-    /// The request contains only frozen scalar geometry. X0 remains part of
-    /// the exact running inventory until the heap transaction commits, and
-    /// publication plus IP advance occur only after every fallible step.
+    /// The request contains only frozen scalar geometry. A fitting transaction
+    /// leaves all current roots unchanged. Its miss retains the prepared epoch
+    /// and admits the complete moving inventory. Publication plus IP advance
+    /// occur only after every fallible step.
     pub(crate) fn install_running_writable_initialization(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -28055,31 +28056,57 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let x_extent = request.x_extent();
         let y_extent = request.y_extent();
-        let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-        let root_map = match root_plan.terminal_term_build_root_map() {
-            Ok(root_map) => root_map,
-            Err(_) => {
-                return RunningWritableInitialization::Fatal(
-                    dreamvm_interp::InterpError::WritableInitializationFailed(
-                        Failure::RootInventory,
-                    ),
-                );
-            }
-        };
         let atom_table = self.context.state.arc_atom_table();
-        let installed = self
-            .with_running_root_inventory(
+        let installed = (|| {
+            let pending = match heap_scope.try_term_tail_build(
+                self.context.state.term_domain_lease(),
+                plan,
+                Vec::new(),
+                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+            ) {
+                Ok(dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built)) => {
+                    return Ok(built);
+                }
+                Ok(dreamvm_gc::ProcessRegionTermTailBuildAttempt::NeedsInventory(pending)) => {
+                    pending
+                }
+                Err(dreamvm_gc::ProcessRegionTermTailBuildFailure::Unprepared {
+                    failure, ..
+                }) => {
+                    return Err(match failure {
+                        PreparationFailure::RootScratchAllocationFailure
+                        | PreparationFailure::Pins(
+                            dreamvm_term::RegionSetPinnedTermBatchRejection::Allocation,
+                        )
+                        | PreparationFailure::Plan(
+                            dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
+                        ) => Failure::Allocation,
+                        _ => Failure::HeapInstall,
+                    });
+                }
+                Err(dreamvm_gc::ProcessRegionTermTailBuildFailure::Refused {
+                    rejection, ..
+                }) => {
+                    return Err(match rejection {
+                        dreamvm_term::RegionSetTermBuildRejection::Allocation => {
+                            Failure::Allocation
+                        }
+                        _ => Failure::HeapInstall,
+                    });
+                }
+            };
+            let root_plan =
+                RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+            self.with_running_root_inventory(
                 task,
                 x_extent,
                 y_extent,
                 root_plan,
                 |term_lease, inventory| {
                     let mut retained_zero_roots = None;
-                    let prepared = heap_scope.prepare_term_build(
+                    let prepared = heap_scope.prepare_term_tail_build_with_inventory(
                         term_lease,
-                        plan,
-                        root_map,
-                        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                        pending,
                         |admission| {
                             let inventory = inventory.admit(admission)?;
                             let (roots, zero_roots) = inventory.into_process_region_install_parts();
@@ -28089,20 +28116,31 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     );
                     let prepared = match prepared {
                         Ok(prepared) => prepared,
-                        Err(PreparationFailure::Inventory(_)) => {
+                        Err((
+                            _,
+                            dreamvm_gc::ProcessRegionTermTailInventoryFailure::Preparation(
+                                PreparationFailure::Inventory(_),
+                            ),
+                        )) => {
                             return Err(Failure::RootInventory);
                         }
-                        Err(PreparationFailure::RootScratchAllocationFailure) => {
+                        Err((
+                            _,
+                            dreamvm_gc::ProcessRegionTermTailInventoryFailure::Preparation(
+                                PreparationFailure::RootScratchAllocationFailure,
+                            ),
+                        )) => {
                             return Err(Failure::Allocation);
                         }
-                        Err(PreparationFailure::Plan(
-                            dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
+                        Err((
+                            _,
+                            dreamvm_gc::ProcessRegionTermTailInventoryFailure::Preparation(
+                                PreparationFailure::Plan(
+                                    dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
+                                ),
+                            ),
                         )) => return Err(Failure::Allocation),
-                        Err(PreparationFailure::Plan(_))
-                        | Err(PreparationFailure::TermDomain(_))
-                        | Err(PreparationFailure::Pins(_)) => {
-                            return Err(Failure::HeapInstall);
-                        }
+                        Err(_) => return Err(Failure::HeapInstall),
                     };
                     let retained_zero_roots = retained_zero_roots
                         .expect("writable initialization admitted its complete inventory");
@@ -28121,7 +28159,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 },
             )
             .map_err(|_| Failure::HeapInstall)
-            .and_then(core::convert::identity);
+            .and_then(core::convert::identity)
+        })();
 
         match installed {
             Ok(result) => {
