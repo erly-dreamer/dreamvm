@@ -84399,6 +84399,39 @@ mod tests {
                 );
             })
             .expect("observer is alive");
+
+        // A linked kill queued after unlink began is no longer an active
+        // linked exit. The real owner service discards it and cleans up both
+        // relationship seats without killing the non-trapping receiver.
+        let receiver = kernel.spawn_resident(SpawnOpts::default());
+        let peer = kernel.spawn_resident(SpawnOpts::default());
+        assert!(kernel.with_resident_ops(|residents| residents.link(&receiver, &peer)));
+        kernel
+            .with_resident_mut(&receiver, |process| {
+                assert!(!process.flags.trap_exit);
+                process.rare_mut().links_unlinking.insert(peer.clone(), 1);
+                process.push_signal(Signal::Exit {
+                    from: peer.clone(),
+                    reason: dreamvm_process::ExitReason::Kill,
+                    origin: dreamvm_process::ResidentSignalExitOrigin::LocalSource,
+                    link_exit: true,
+                    normal_kills: false,
+                    trace_token: None,
+                    priority: false,
+                });
+            })
+            .expect("the receiver is alive before owner service");
+        assert!(kernel.drain_native_process_signals(&receiver));
+        kernel
+            .with_resident(&receiver, |process| {
+                let rare = process
+                    .rare_opt()
+                    .expect("the link held relationship state");
+                assert!(!rare.links.contains(&peer));
+                assert!(!rare.links_unlinking.contains_key(&peer));
+                assert_eq!(process.inbox.message_len(), 0);
+            })
+            .expect("a severed-link kill leaves the receiver alive");
     }
 
     #[test]

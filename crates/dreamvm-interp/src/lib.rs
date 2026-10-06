@@ -81388,16 +81388,15 @@ mod tests {
     /// Unlink-before-kill BEAM-compat invariant: a link-propagated kill
     /// (`link_exit = true`, `reason = Kill`) whose `from` pid IS still in the
     /// receiver's link set but is currently being unlinked (an entry in
-    /// `links_unlinking`) must be DROPPED -- the non-trapping receiver survives,
+    /// `links_unlinking`) must be dropped. The non-trapping receiver survives,
     /// receives no `{'EXIT', ...}` message, and its stale link + in-flight
     /// `links_unlinking` bookkeeping are cleaned up (the peer is dead so no
     /// `UnlinkAck` will ever arrive).
     ///
-    /// This is the regression that surfaced while proving R2: a non-trapping
-    /// caller doing `spawn_link(P)`, `unlink(P)`, `exit(P, kill)` kept the link
-    /// active until the async ack drained, so the `kill` walked back over the
-    /// (logically severed) link and killed the caller -- which then cascaded
-    /// the kill onto every still-linked sibling. C BEAM discards it.
+    /// The interpreter hands the exact pending signal to scheduler service
+    /// before advancing the receive instruction. The scheduler's
+    /// `native_signal_drain_completes_the_unlink_id_handshake` proof checks
+    /// actual kill discard, receiver survival and relationship cleanup.
     ///
     /// OTP `handle_exit_signal` for `op == ERTS_SIG_Q_OP_EXIT_LINKED` looks the
     /// link up and, when `((ErtsILink *) lnk)->unlinking` is set, sets
@@ -81406,8 +81405,6 @@ mod tests {
     /// `ilnk->unlinking` WITHOUT deleting the link from the tree, so the link is
     /// present-but-unlinking at the instant the kill arrives.
     ///
-    /// Without the fix the receiver (non-trapping) terminates with an exit-class
-    /// `Exception`, so this test fails -- proving the bug, then the fix.
     #[test]
     fn link_exit_for_unlinking_link_is_dropped() {
         use dreamvm_bif_erlang::ProcessBifTable;
@@ -81451,7 +81448,16 @@ mod tests {
 
         process.ip = 0;
 
-        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        let caller_key = process_table
+            .local_pid_key(&caller_erl_pid)
+            .expect("the published receiver belongs to this exact process table");
+        let current = dreamvm_process::CurrentResident::new(&caller_erl_pid, &caller_key);
+        let mut ctx = ProcessBifCtx::for_test_with_current(
+            &mut process_table,
+            &process_bif_table,
+            &atom_table,
+            Some(current),
+        );
 
         let result = dispatch_loop::<LatencyPolicy>(
             &mut process,
@@ -81461,24 +81467,21 @@ mod tests {
             false,
         );
 
-        // The severed-link kill must be dropped: the non-trapping receiver
-        // survives and parks on its empty mailbox. It must NOT terminate.
+        // Signal policy belongs to the scheduler. The receive opcode hands
+        // off before observing the mailbox or advancing its instruction.
+        assert!(matches!(
+            result,
+            Err(InterpError::ResidentSignalServiceBoundary)
+        ));
+        assert_eq!(process.ip, 1, "the receive remains at its service entry");
         assert!(
-            matches!(result, Err(InterpError::WaitingForMessage { .. })),
-            "kill over a severed (unlinking) link must be dropped: receiver should \
-             park waiting, got {result:?}"
+            ctx.resident_ops
+                .exact_current_has_pending_signal(&caller_erl_pid)
         );
-
-        // The stale link is cleaned up (the peer is dead).
+        assert!(ctx.resident_ops.has_link(&caller_erl_pid, &sender));
         assert!(
-            !ctx.resident_ops.has_link(&caller_erl_pid, &sender),
-            "the dead peer's link must be removed after the dropped kill"
-        );
-        // The in-flight unlink bookkeeping is cleared (no ack will ever arrive).
-        assert!(
-            !ctx.resident_ops
-                .has_pending_unlink(&caller_erl_pid, &sender),
-            "the links_unlinking entry must be cleared once the peer is dead"
+            ctx.resident_ops
+                .has_pending_unlink(&caller_erl_pid, &sender)
         );
         drop(ctx);
         let resident = process_table
