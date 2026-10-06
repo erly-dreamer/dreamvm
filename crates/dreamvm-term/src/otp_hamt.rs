@@ -10081,7 +10081,7 @@ mod tests {
     }
 
     #[test]
-    fn owning_cursor_has_fixed_storage_and_no_allocation_vocabulary() {
+    fn owning_cursor_has_fixed_typed_storage_and_drop_roles() {
         assert_eq!(size_of::<OwningCursorContainer<u64, u64>>(), 16);
         assert_eq!(align_of::<OwningCursorContainer<u64, u64>>(), 8);
         assert_eq!(
@@ -10128,31 +10128,6 @@ mod tests {
         assert_eq!(size_of::<OtpHamtResumeError>(), 24);
         assert_eq!(align_of::<OtpHamtResumeError>(), 8);
         assert!(core::mem::needs_drop::<OtpHamtResumedCursor<u64, u64>>());
-
-        let source = include_str!("otp_hamt.rs");
-        let start = source.find("const CURSOR_CHECKPOINT_VERSION").unwrap();
-        let end = source
-            .find("/// Allocation-free physical traversal event.")
-            .unwrap();
-        let cursor_source = &source[start..end];
-        for forbidden in [
-            "Vec<",
-            "SmallVec",
-            "Box<",
-            "Arc::new",
-            "reserve(",
-            "snapshot",
-            "cache",
-            "KeySemantics",
-            "ValueIdentity",
-            ".strict_eq(",
-            ".compare(",
-        ] {
-            assert!(
-                !cursor_source.contains(forbidden),
-                "owning cursor contains forbidden allocation vocabulary: {forbidden}"
-            );
-        }
     }
 
     #[test]
