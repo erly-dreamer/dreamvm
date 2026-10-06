@@ -4,16 +4,11 @@
 //! file's bytes over a connected socket with the `sendfile(2)` zero-copy
 //! syscall. It reaches `prim_socket:sendfile/5` only after
 //! `prim_file:internal_get_nif_resource/1` hands over the file's NIF resource.
-//! Before this lane DREAM faulted in `prim_file:internal_get_nif_resource/1`
-//! (DREAM's raw `#file_descriptor{}` carries a `#Ref`, not the esock
-//! NIF-resource shape), so `socket:sendfile` crashed with a `badmatch` -- a hard
-//! gap that Phoenix/Plug static-file and large-download paths hit.
-//!
-//! The fix is cross-crate: `dreamvm-bif-file` intercepts
-//! `internal_get_nif_resource/1` and constructs an fd-handle defined in the
-//! lower `dreamvm-bif-inet` crate; `dreamvm-bif-inet` intercepts
-//! `prim_socket:sendfile/5`, reads the file fd from that handle, and runs
-//! `sendfile(2)` socket-side.
+//! The shipped OTP extraction wrapper reads the current descriptor Data map
+//! and qualifies its owner. DREAM retains that exact resource identity, then
+//! duplicates the live file only after socket writer admission. The selected
+//! socket operation owns duplication, transfer, cancellation and retirement;
+//! no compact descriptor or replacement file resource is constructed.
 //!
 //! The probes cover both public modes over a connected TCP socket. The ordinary
 //! deadline path exercises a whole-file transfer (`Offset=0, Count=0`), a

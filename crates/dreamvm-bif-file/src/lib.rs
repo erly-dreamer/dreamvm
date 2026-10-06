@@ -81,6 +81,7 @@ mod classic_sendfile_selected;
 mod encoding;
 mod errno;
 mod handles;
+mod ipread_selected;
 #[path = "ops_selected.rs"]
 mod ops;
 mod pread_pwrite;

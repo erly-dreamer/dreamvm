@@ -1701,8 +1701,12 @@ impl YieldingBifSeed for PositionedSeed {
             pread_pairs: Vec::new(),
             pwrite_pairs: Vec::new(),
             current_offset: None,
+            pending_head: None,
+            pending_size: None,
+            pending_bytes: None,
             list_terminal: None,
             finished: false,
+            admission_refused: false,
         }))
     }
 }
@@ -1846,8 +1850,12 @@ struct PositionedContinuation {
     pread_pairs: Vec<(SelectedPosition, SelectedPosition)>,
     pwrite_pairs: Vec<(SelectedPosition, Vec<u8>)>,
     current_offset: Option<YieldingRootId>,
+    pending_head: Option<YieldingRootId>,
+    pending_size: Option<YieldingRootId>,
+    pending_bytes: Option<Vec<u8>>,
     list_terminal: Option<SelectedListTerminal>,
     finished: bool,
+    admission_refused: bool,
 }
 
 fn position(
@@ -1865,7 +1873,6 @@ fn position(
         Some(RegionSetNumber::Float(_)) => SelectedPosition::Einval,
         None => SelectedPosition::Badarg,
     };
-    context.release_root(root)?;
     Ok(value)
 }
 
@@ -2107,40 +2114,90 @@ impl PositionedContinuation {
         }
     }
 
-    fn parse_pread_list(
+    fn retain_pair(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
-    ) -> Result<Option<YieldingBifStep>, YieldingResumeFailure> {
+    ) -> Result<bool, YieldingResumeFailure> {
         let cursor = self.roots[1];
-        for _ in 0..LIST_SLICE {
+        if self.pending_head.is_none() {
             match context.pop_list_root(cursor)? {
                 YieldingListCell::Nil => {
                     context.release_root(cursor)?;
                     self.finished = true;
-                    return Ok(None);
+                    return Ok(false);
                 }
                 YieldingListCell::Improper => {
                     context.release_root(cursor)?;
                     self.list_terminal = Some(SelectedListTerminal::FunctionClause);
                     self.finished = true;
-                    return Ok(None);
+                    return Ok(false);
                 }
-                YieldingListCell::Cons { head } => {
-                    if context.tuple_arity(head)? != Some(2) {
-                        context.release_root(head)?;
-                        context.release_root(cursor)?;
-                        self.list_terminal = Some(SelectedListTerminal::FunctionClause);
-                        self.finished = true;
-                        return Ok(None);
-                    }
-                    let offset = context.retain_tuple_element(head, 0)?;
-                    let size = context.retain_tuple_element(head, 1)?;
-                    context.release_root(head)?;
-                    let offset = position(context, offset)?;
-                    let size = position(context, size)?;
-                    self.pread_pairs.push((offset, size));
-                }
+                YieldingListCell::Cons { head } => self.pending_head = Some(head),
             }
+        }
+        let head = self
+            .pending_head
+            .ok_or(YieldingResumeFailure::InvalidRoot)?;
+        if context.tuple_arity(head)? != Some(2) {
+            context.release_root(head)?;
+            self.pending_head = None;
+            context.release_root(cursor)?;
+            self.list_terminal = Some(SelectedListTerminal::FunctionClause);
+            self.finished = true;
+            return Ok(false);
+        }
+        if self.current_offset.is_none() {
+            self.current_offset = Some(context.retain_tuple_element(head, 0)?);
+        }
+        if self.pending_size.is_none() {
+            self.pending_size = Some(context.retain_tuple_element(head, 1)?);
+        }
+        Ok(true)
+    }
+
+    fn release_pair(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<(), YieldingResumeFailure> {
+        if let Some(root) = self.current_offset {
+            context.release_root(root)?;
+            self.current_offset = None;
+        }
+        if let Some(root) = self.pending_size {
+            context.release_root(root)?;
+            self.pending_size = None;
+        }
+        if let Some(root) = self.pending_head {
+            context.release_root(root)?;
+            self.pending_head = None;
+        }
+        Ok(())
+    }
+
+    fn parse_pread_list(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<Option<YieldingBifStep>, YieldingResumeFailure> {
+        for _ in 0..LIST_SLICE {
+            self.pread_pairs
+                .try_reserve(1)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+            if !self.retain_pair(context)? {
+                return Ok(None);
+            }
+            let offset = position(
+                context,
+                self.current_offset
+                    .ok_or(YieldingResumeFailure::InvalidRoot)?,
+            )?;
+            let size = position(
+                context,
+                self.pending_size
+                    .ok_or(YieldingResumeFailure::InvalidRoot)?,
+            )?;
+            // No fallible allocation follows the decoded pair before it becomes durable.
+            self.pread_pairs.push((offset, size));
+            self.release_pair(context)?;
         }
         Ok(Some(YieldingBifStep::Yielded { reductions: 1 }))
     }
@@ -2149,60 +2206,54 @@ impl PositionedContinuation {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<Option<YieldingBifStep>, YieldingResumeFailure> {
-        if let Some(collector) = self.byte_collector.as_mut() {
-            return match collector.resume(context)? {
-                ByteCollection::Pending => Ok(Some(YieldingBifStep::Yielded { reductions: 1 })),
+        self.pwrite_pairs
+            .try_reserve(1)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        if self.pending_bytes.is_none() {
+            if self.byte_collector.is_none() {
+                if !self.retain_pair(context)? {
+                    return Ok(None);
+                }
+                let data = self
+                    .pending_size
+                    .ok_or(YieldingResumeFailure::InvalidRoot)?;
+                self.byte_collector = Some(ByteCollector::new(data));
+                self.pending_size = None;
+            }
+            let collector = self
+                .byte_collector
+                .as_mut()
+                .ok_or(YieldingResumeFailure::InvalidRoot)?;
+            match collector.resume(context)? {
+                ByteCollection::Pending => {
+                    return Ok(Some(YieldingBifStep::Yielded { reductions: 1 }));
+                }
                 ByteCollection::Invalid => {
                     collector.release_pending(context)?;
-                    if let Some(offset) = self.current_offset.take() {
-                        context.release_root(offset)?;
-                    }
-                    self.list_terminal = Some(SelectedListTerminal::Badarg);
-                    self.finished = true;
-                    Ok(None)
-                }
-                ByteCollection::Complete(bytes) => {
                     self.byte_collector = None;
-                    let root = self
-                        .current_offset
-                        .take()
-                        .ok_or(YieldingResumeFailure::BackendInvariant)?;
-                    let offset = position(context, root)?;
-                    self.pwrite_pairs.push((offset, bytes));
-                    Ok(Some(YieldingBifStep::Yielded { reductions: 1 }))
-                }
-            };
-        }
-
-        let cursor = self.roots[1];
-        match context.pop_list_root(cursor)? {
-            YieldingListCell::Nil => {
-                context.release_root(cursor)?;
-                self.finished = true;
-                Ok(None)
-            }
-            YieldingListCell::Improper => {
-                context.release_root(cursor)?;
-                self.list_terminal = Some(SelectedListTerminal::FunctionClause);
-                self.finished = true;
-                Ok(None)
-            }
-            YieldingListCell::Cons { head } => {
-                if context.tuple_arity(head)? != Some(2) {
-                    context.release_root(head)?;
-                    context.release_root(cursor)?;
-                    self.list_terminal = Some(SelectedListTerminal::FunctionClause);
+                    self.release_pair(context)?;
+                    self.list_terminal = Some(SelectedListTerminal::Badarg);
                     self.finished = true;
                     return Ok(None);
                 }
-                let offset = context.retain_tuple_element(head, 0)?;
-                let data = context.retain_tuple_element(head, 1)?;
-                context.release_root(head)?;
-                self.current_offset = Some(offset);
-                self.byte_collector = Some(ByteCollector::new(data));
-                Ok(Some(YieldingBifStep::Yielded { reductions: 1 }))
+                ByteCollection::Complete(bytes) => {
+                    self.pending_bytes = Some(bytes);
+                    self.byte_collector = None;
+                }
             }
         }
+        let offset = position(
+            context,
+            self.current_offset
+                .ok_or(YieldingResumeFailure::InvalidRoot)?,
+        )?;
+        let bytes = self
+            .pending_bytes
+            .take()
+            .ok_or(YieldingResumeFailure::InvalidRoot)?;
+        self.pwrite_pairs.push((offset, bytes));
+        self.release_pair(context)?;
+        Ok(Some(YieldingBifStep::Yielded { reductions: 1 }))
     }
 
     fn submit(
@@ -2220,6 +2271,7 @@ impl PositionedContinuation {
                 reductions: 1,
             }),
             Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
+                self.admission_refused = true;
                 context.raise_error(&[], |builder, roots| {
                     debug_assert!(roots.is_empty());
                     let reason = builder.atom(Atom::known("system_limit"))?;
@@ -2234,6 +2286,10 @@ impl PositionedContinuation {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.admission_refused {
+            context.raise_system_limit()?;
+            return Ok(YieldingBifStep::Complete { reductions: 1 });
+        }
         if self.operation == Operation::PwriteOne
             && let Some(step) = self.collect_scalar_bytes(context)?
         {

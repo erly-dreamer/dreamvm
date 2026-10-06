@@ -62,6 +62,13 @@ from `dreamvm-resources`. Sequential reads, seek, write and truncate borrow
 those same bytes. Positioned writes clear that cache before their syscall;
 generation refusal preserves the original cache and prevents the effect.
 
+The private `prim_file:ipread_s32bu_p32bu_nif/3` leaf retains the
+canonical resource and numeric roles through dirty-worker admission. OTP's
+wrapper owns descriptor Data and controller qualification. The worker holds
+the same pending-close guard across header and payload reads, preserving file
+position, unsigned big-endian header words, maximum-size and partial-EOF
+semantics. Numeric and allocation errors follow the pinned NIF contract.
+
 ## Native surface
 
 The ordinary crate build uses the canonical lexical term boundary. Native

@@ -1,6 +1,6 @@
 //! Public classic-socket bridge; nonclassic operands keep OTP's wrapper.
 
-use crate::handles::{SelectedHandleFailure, selected_handle_from_resource};
+use crate::handles::selected_handle_from_resource;
 use crate::trap::{FileReply, FileTrapTerminal, file_resume_recipe};
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 use dreamvm_error::{
@@ -217,6 +217,23 @@ impl Continuation {
         Ok(Some(YieldingBifStep::Yielded { reductions: 64 }))
     }
 }
+fn badmatch_data(
+    context: &mut YieldingResumeContext<'_>,
+    data: YieldingRootId,
+) -> Result<YieldingBifStep, YieldingResumeFailure> {
+    context.raise_error(&[data], |builder, roots| {
+        let value = builder.existing(
+            roots
+                .first()
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+        )?;
+        let tag = builder.atom(Atom::known("badmatch"))?;
+        let reason = builder.tuple(&[tag, value])?;
+        builder.select_result(reason)
+    })?;
+    Ok(YieldingBifStep::Complete { reductions: 1 })
+}
+
 impl YieldingBifContinuation for Continuation {
     fn resume(
         &mut self,
@@ -240,41 +257,29 @@ impl YieldingBifContinuation for Continuation {
                 data
             }
         };
-        let Some(source) = context.resource_ref(data)? else {
-            context.raise_error(&[data], |builder, roots| {
-                let value = builder.existing(
-                    roots
-                        .first()
-                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                )?;
-                let tag = builder.atom(Atom::known("badmatch"))?;
-                let reason = builder.tuple(&[tag, value])?;
+        let fields = context.owner_resource_map_fields(data, &self.caller, false)?;
+        if fields
+            .as_ref()
+            .is_none_or(|fields| fields.owner_matches.is_none())
+        {
+            return badmatch_data(context, data);
+        }
+        let fields = fields.ok_or(YieldingResumeFailure::BackendInvariant)?;
+        if fields.owner_matches != Some(true) {
+            context.raise_error(&[], |builder, _| {
+                let reason = builder.atom(Atom::known("not_on_controlling_process"))?;
                 builder.select_result(reason)
             })?;
             return Ok(YieldingBifStep::Complete { reductions: 1 });
+        }
+        if !fields.resource_present {
+            return badmatch_data(context, data);
+        }
+        let Some(source) = fields.resource else {
+            return reply(context, FileReply::error_named("badarg"));
         };
-        match selected_handle_from_resource(&source, Some(&self.caller)) {
-            Ok(_) => {}
-            Err(SelectedHandleFailure::NotController) => {
-                context.raise_error(&[], |builder, _| {
-                    let reason = builder.atom(Atom::known("not_on_controlling_process"))?;
-                    builder.select_result(reason)
-                })?;
-                return Ok(YieldingBifStep::Complete { reductions: 1 });
-            }
-            Err(SelectedHandleFailure::FunctionClause) => {
-                context.raise_error(&[data], |builder, roots| {
-                    let value = builder.existing(
-                        roots
-                            .first()
-                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                    )?;
-                    let tag = builder.atom(Atom::known("badmatch"))?;
-                    let reason = builder.tuple(&[tag, value])?;
-                    builder.select_result(reason)
-                })?;
-                return Ok(YieldingBifStep::Complete { reductions: 1 });
-            }
+        if selected_handle_from_resource(&source, None).is_err() {
+            return reply(context, FileReply::error_named("badarg"));
         }
         let socket = self
             .socket

@@ -1,11 +1,10 @@
-//! Raw `prim_file` descriptors remain confined to their opening process.
+//! Raw `prim_file` operations qualify the current descriptor Data owner.
 //!
-//! OTP stores `self()` beside the native handle and every descriptor operation
-//! reaches the handle through `get_fd_data/1`. A sibling which receives the
-//! opaque descriptor therefore raises `error:not_on_controlling_process`
-//! before any filesystem effect. DREAM must preserve that process boundary
-//! even when the operation traps to dirty I/O or the process migrates between
-//! schedulers.
+//! OTP stores `self()` beside the native handle. An unchanged descriptor
+//! received by a sibling raises `error:not_on_controlling_process` before
+//! filesystem effects. Copying Data and replacing its owner changes that
+//! qualification; its current handle and read buffer remain authoritative.
+//! The original resource's owner-death hook still belongs to its opener.
 //!
 //! The escript body is compiled to real BEAM bytecode by the pinned OTP toolchain
 //! and run unchanged on OTP and DREAM. The oracle covers the shared extraction
@@ -45,6 +44,12 @@ main([Dir]) ->
     lists:foreach(fun(_) -> erlang:yield() end, lists:seq(1, 20)),
     emit(owner_pwrite, call(fun() -> prim_file:pwrite(DFd, 0, <<"z">>) end)),
 
+    emit(arbitrary_handle, call(fun() ->
+        Data = element(3, SFd),
+        Copied = setelement(3, SFd, Data#{handle => arbitrary_handle}),
+        prim_file:internal_get_nif_resource(Copied)
+    end)),
+
     Parent = self(),
     spawn(fun() ->
         Cases = [
@@ -66,6 +71,18 @@ main([Dir]) ->
             {close, fun() -> prim_file:close(SFd) end}
         ],
         [emit(Tag, call(Fun)) || {Tag, Fun} <- Cases],
+        emit(copied_data, call(fun() ->
+            Data = element(3, SFd),
+            Copied = setelement(3, SFd, Data#{owner => self()}),
+            SameResource = prim_file:internal_get_nif_resource(Copied)
+                           =:= maps:get(handle, Data),
+            OtherHandle = maps:get(handle, element(3, DFd)),
+            Other = setelement(3, Copied,
+                               (element(3, Copied))#{handle => OtherHandle}),
+            {ok, Info} = prim_file:read_handle_info(Other),
+            {SameResource, prim_file:pread(Copied, 0, 1),
+             element(2, Info)}
+        end)),
         Parent ! sibling_done
     end),
     receive sibling_done -> ok after 5000 -> erlang:error(sibling_timeout) end,
@@ -123,7 +140,7 @@ fn prim_file_controller_matches_otp() {
 
     assert_eq!(
         expected.len(),
-        26,
+        28,
         "OTP controller oracle was incomplete:\n{otp}"
     );
     assert_result_lines_match(&actual, &expected, &dream, "prim_file controller");
