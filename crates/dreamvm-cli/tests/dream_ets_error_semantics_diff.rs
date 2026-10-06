@@ -58,7 +58,40 @@ navigation_case(Type) ->
     io:format("navigation_~s|~0p|~0p~n", [Type, Missing, NoNeighbor]),
     true = ets:delete(Table).
 
+give_away_case() ->
+    Parent = self(),
+    Table = ets:new(ets_give_away, [set]),
+    true = ets:insert(Table, {key, value}),
+    Gift = {<<0:1024>>, #{nested => [a | tail]}, fun() -> gift_value end},
+    Receiver = spawn(fun() ->
+        receive
+            {'ETS-TRANSFER', Received, From, {Bin, Map, Fun}} ->
+                Parent ! {given, Received =:= Table, From =:= Parent,
+                          ets:info(Received, owner) =:= self(),
+                          ets:lookup(Received, key) =:= [{key, value}],
+                          byte_size(Bin) =:= 128,
+                          Map =:= #{nested => [a | tail]},
+                          Fun() =:= gift_value},
+                true = ets:give_away(Received, Parent, returned)
+        end
+    end),
+    SelfRefusal = outcome(fun() -> ets:give_away(Table, self(), ignored) end),
+    InvalidRefusal = outcome(fun() -> ets:give_away(Table, invalid_pid, ignored) end),
+    true = ets:give_away(Table, Receiver, Gift),
+    Given = receive
+        {given, A, B, C, D, E, F, G} -> {A, B, C, D, E, F, G}
+    after 5000 -> timeout
+    end,
+    Returned = receive
+        {'ETS-TRANSFER', Table, Receiver, returned} ->
+            ets:info(Table, owner) =:= Parent
+    after 5000 -> timeout
+    end,
+    io:format("give_away|~0p~n", [{SelfRefusal, InvalidRefusal, Given, Returned}]),
+    true = ets:delete(Table).
+
 main(_) ->
+    give_away_case(),
     info_case("integer", 123),
     info_case("tuple", {bad, id}),
     info_case("binary", <<1>>),
@@ -98,6 +131,7 @@ fn ets_bounded_error_semantics_match_otp() {
     assert_eq!(
         otp,
         vec![
+            "give_away|{{error,badarg},{error,badarg},{true,true,true,true,true,true,true},true}",
             "info_integer|{{error,badarg},{error,badarg}}",
             "info_tuple|{{error,badarg},{error,badarg}}",
             "info_binary|{{error,badarg},{error,badarg}}",

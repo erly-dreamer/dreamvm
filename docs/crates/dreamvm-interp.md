@@ -2517,3 +2517,10 @@ decoder unchanged. Native Resource inputs retain their selected providers.
 Canonical Port inet:gethostname/1 follows the same loaded-wrapper readiness and
 trace gates as socket queries. Native Resource hostname inputs retain their
 selected provider; the original Port Home owns the raw hostname callback.
+
+The selected ETS `give_away/3` request retains the original table and recipient
+in its existing operation holder. Its gift enters the inventoried heir-data
+role and uses the same complete-root detachment transaction. Ownership commit
+retains the original transfer and captured recipient publisher in the admitted
+ETS retirement token, so terminal cleanup and ordinary completion share the
+same postlease notification source.

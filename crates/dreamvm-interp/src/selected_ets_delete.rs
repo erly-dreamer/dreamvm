@@ -448,6 +448,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                     counter_source: None,
                                     select_step: Some(step),
                                     select_publication: None,
+                                    owner_transfer: None,
+                                    transfer_publisher: None,
                                 },
                             ));
                     } else {
@@ -694,6 +696,8 @@ impl Publication {
                 counter_source: None,
                 select_step: Some(step),
                 select_publication: None,
+                owner_transfer: None,
+                transfer_publisher: None,
             },
         );
         let result = match outcome {

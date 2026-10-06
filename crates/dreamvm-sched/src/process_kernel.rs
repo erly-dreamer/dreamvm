@@ -14547,6 +14547,7 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
     beam_birth_routes: Option<&'scope Arc<[crate::spawn_child::SelectedBeamBirthRoute]>>,
 
     classic_datagram_home: Option<dreamvm_node_substrate::HostOpSender>,
+    host_op_router: Option<&'scope HostOpRouter>,
     query_sender: &'scope std::sync::mpsc::Sender<SubstrateQuery>,
 
     query_wake: &'scope Arc<tokio::sync::Notify>,
@@ -14632,6 +14633,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Resume one selected CPU continuation while its process remains
     /// withdrawn under this exact active resident lease.
+    /// Capture the exact recipient Home while the current resident is leased.
+    /// The captured sender remains usable by the original offlease terminal.
+    fn ets_transfer_sender(
+        &self,
+        recipient: &DreamPid,
+    ) -> Option<dreamvm_node_substrate::HostOpSender> {
+        let local = self.classic_datagram_home.as_ref()?;
+        let Some(router) = self.host_op_router else {
+            return Some(local.clone());
+        };
+        let home = self.context.state.coordination_owner_home(recipient)?;
+        if home == router.home {
+            Some(local.clone())
+        } else {
+            router.senders.get(home).cloned()
+        }
+    }
+
     pub(crate) fn resume_running_yielding_bif(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -15272,6 +15291,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             beam_birth_routes: _,
             dist_buf_busy_limit: _,
             classic_datagram_home: _,
+            host_op_router: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM root inventory owns its current resident")
@@ -15458,6 +15478,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             beam_birth_routes: _,
             dist_buf_busy_limit: _,
             classic_datagram_home: _,
+            host_op_router: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM prefix fold owns its current resident")
@@ -31357,6 +31378,44 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .interp
                     .finish_ets_insert_key_projection(&request, projection, tail)
                 {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err(failure) => abort(task, request, failure),
+                }
+            }
+            Action::QualifyGiveAway => {
+                let recipient = match task.interp.ets_give_away_recipient(&request) {
+                    Ok(recipient) => recipient.clone(),
+                    Err(failure) => return abort(task, request, failure),
+                };
+                let live = self.context.is_alive_observed(&recipient);
+                match task.interp.qualify_ets_give_away_recipient(&request, live) {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err(failure) => abort(task, request, failure),
+                }
+            }
+            Action::CommitGiveAway => {
+                let atom_table = self.context.state.arc_atom_table();
+                let true_atom = match atom_table.intern("true") {
+                    Ok(atom) => atom,
+                    Err(_) => return RunningResidentMaterialization::Retry(request),
+                };
+                let result = match heap_scope.atom(&true_atom) {
+                    Ok(result) => result,
+                    Err(_) => return RunningResidentMaterialization::Retry(request),
+                };
+                let recipient = match task.interp.ets_give_away_recipient(&request) {
+                    Ok(recipient) => recipient.clone(),
+                    Err(failure) => return abort(task, request, failure),
+                };
+                let publisher = self.ets_transfer_sender(&recipient).map(|sender| {
+                    Arc::new(crate::run_loop::helpers::SelectedEtsTransferPublisher { sender })
+                        as Arc<dyn dreamvm_ets::ResidentEtsOwnerTransferPublisher>
+                });
+                match task
+                    .interp
+                    .commit_ets_give_away(&request, result, publisher, |recipient| {
+                        self.context.is_alive_observed(recipient)
+                    }) {
                     Ok(()) => RunningResidentMaterialization::Installed,
                     Err(failure) => abort(task, request, failure),
                 }
@@ -49400,6 +49459,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             beam_birth_routes: _,
             dist_buf_busy_limit: _,
             classic_datagram_home: _,
+            host_op_router: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM hibernate inventory owns its current resident")
@@ -53641,7 +53701,7 @@ impl ProcessKernel {
             atom_table: _,
             host_op_tx: _,
             host_op_rx: _,
-            host_op_router: _,
+            host_op_router,
             bounded_tx: _,
             bounded_rx: _,
             external_ingress_active: _,
@@ -53738,6 +53798,7 @@ impl ProcessKernel {
                         beam_birth_routes: beam_birth_routes.as_ref(),
 
                         classic_datagram_home: Some(classic_datagram_home),
+                        host_op_router: host_op_router.as_ref(),
                         query_sender: query_tx,
 
                         query_wake: external_ingress_notify,
@@ -80316,6 +80377,7 @@ impl ProcessKernel {
                 query_router,
                 beam_birth_routes: None,
                 classic_datagram_home: None,
+                host_op_router: None,
                 query_sender,
                 query_wake,
                 context,
@@ -80379,6 +80441,7 @@ impl ProcessKernel {
                 query_router,
                 beam_birth_routes: None,
                 classic_datagram_home: None,
+                host_op_router: None,
                 query_sender,
                 query_wake,
                 context,

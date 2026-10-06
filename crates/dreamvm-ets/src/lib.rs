@@ -57,12 +57,13 @@ pub use selected_registry::{
     ResidentEtsFixationExitStep, ResidentEtsFixationObservation, ResidentEtsFixationRejection,
     ResidentEtsFixationSnapshot, ResidentEtsFixationTime, ResidentEtsHostTableInfo,
     ResidentEtsInfoItem, ResidentEtsInfoSnapshot, ResidentEtsInfoStatistics, ResidentEtsInfoValue,
-    ResidentEtsOwnerExitBatch, ResidentEtsOwnerTransfer, ResidentEtsPreparedClear,
-    ResidentEtsPreparedCreate, ResidentEtsPreparedFixation, ResidentEtsPreparedRename,
-    ResidentEtsPreparedSetOptions, ResidentEtsPublicHandle, ResidentEtsRawKeyCursor,
-    ResidentEtsRawKeyRejection, ResidentEtsRegistry, ResidentEtsRenameRejection,
-    ResidentEtsSetOptions, ResidentEtsSetOptionsRejection, ResidentEtsTable,
-    ResidentEtsTableLookup, ResidentEtsTid, ResidentEtsTidClass, ResidentEtsTryHostSnapshotFailure,
+    ResidentEtsOwnerExitBatch, ResidentEtsOwnerTransfer, ResidentEtsOwnerTransferPublisher,
+    ResidentEtsPreparedClear, ResidentEtsPreparedCreate, ResidentEtsPreparedFixation,
+    ResidentEtsPreparedGiveAway, ResidentEtsPreparedRename, ResidentEtsPreparedSetOptions,
+    ResidentEtsPublicHandle, ResidentEtsRawKeyCursor, ResidentEtsRawKeyRejection,
+    ResidentEtsRegistry, ResidentEtsRenameRejection, ResidentEtsSetOptions,
+    ResidentEtsSetOptionsRejection, ResidentEtsTable, ResidentEtsTableLookup, ResidentEtsTid,
+    ResidentEtsTidClass, ResidentEtsTryHostSnapshotFailure,
 };
 
 pub use selected_store::{

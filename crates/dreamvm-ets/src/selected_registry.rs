@@ -101,6 +101,58 @@ impl ResidentEtsOwnerTransfer {
     }
 }
 
+/// Captured original recipient ingress for an already accepted table transfer.
+/// Publication runs after resident and registry loans end, including source exit.
+#[doc(hidden)]
+pub trait ResidentEtsOwnerTransferPublisher: Send + Sync {
+    /// Publish or independently retire the exact accepted notification source.
+    ///
+    /// # Errors
+    /// Returns the first contained publication or retirement panic.
+    fn publish(&self, transfer: ResidentEtsOwnerTransfer) -> std::thread::Result<()>;
+}
+
+/// Original table, caller, recipient and gift retained before ownership changes.
+#[doc(hidden)]
+pub struct ResidentEtsPreparedGiveAway {
+    table: Arc<ResidentEtsTable>,
+    locator: Option<Atom>,
+    caller: Pid,
+    recipient: Pid,
+    handle: ResidentEtsPublicHandle,
+    gift: Option<OwnedTerm>,
+    committed: bool,
+}
+
+impl ResidentEtsPreparedGiveAway {
+    /// Original recipient whose canonical liveness must qualify the commit.
+    pub fn recipient(&self) -> &Pid {
+        &self.recipient
+    }
+    /// Whether the complete qualified gift graph has been detached.
+    pub fn has_gift(&self) -> bool {
+        self.gift.is_some()
+    }
+    /// Install the original detached gift without changing table ownership.
+    ///
+    /// # Errors
+    /// Returns the unchanged graph if this receipt already holds a gift.
+    pub fn install_gift(&mut self, gift: OwnedTerm) -> Result<(), OwnedTerm> {
+        if self.gift.is_some() || self.committed {
+            return Err(gift);
+        }
+        self.gift = Some(gift);
+        Ok(())
+    }
+    /// Retire the gift and table independently outside runtime loans.
+    pub fn retire(mut self) -> [std::thread::Result<()>; 2] {
+        [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.gift.take()))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.table))),
+        ]
+    }
+}
+
 /// Complete selected ETS directory settlement for one process exit.
 #[must_use = "owner-exit transfers and removed tables must be settled"]
 pub struct ResidentEtsOwnerExitBatch {
@@ -3244,6 +3296,93 @@ impl ResidentEtsRegistry {
         metadata.name = receipt.name.clone();
         *generation = next_generation;
         Ok(())
+    }
+
+    /// Retain one exact owner-transfer request before gift detachment.
+    #[doc(hidden)]
+    pub fn prepare_give_away(
+        &self,
+        table: Arc<ResidentEtsTable>,
+        locator: Option<Atom>,
+        caller: Pid,
+        recipient: Pid,
+    ) -> ResidentEtsPreparedGiveAway {
+        let handle = table.public_handle();
+        ResidentEtsPreparedGiveAway {
+            table,
+            locator,
+            caller,
+            recipient,
+            handle,
+            gift: None,
+            committed: false,
+        }
+    }
+
+    /// Move ownership and the original gift source through one directory claim.
+    /// The recipient liveness observation occurs under that same claim, so a
+    /// concurrent recipient exit subsequently settles the transferred table.
+    ///
+    /// # Errors
+    /// Returns missing-table, ownership or recipient refusal before mutation;
+    /// the original receipt retains its graph and identity on every refusal.
+    #[doc(hidden)]
+    pub fn commit_give_away(
+        &self,
+        receipt: &mut ResidentEtsPreparedGiveAway,
+        mut recipient_is_live: impl FnMut(&Pid) -> bool,
+    ) -> Result<ResidentEtsOwnerTransfer, ResidentEtsSetOptionsRejection> {
+        if receipt.committed || receipt.gift.is_none() {
+            return Err(ResidentEtsSetOptionsRejection::Invariant);
+        }
+        let tables = self.tables_mut();
+        let Some(table) = tables.get(&receipt.table.id()) else {
+            return Err(ResidentEtsSetOptionsRejection::Missing);
+        };
+        if !Arc::ptr_eq(table, &receipt.table) {
+            return Err(ResidentEtsSetOptionsRejection::Invariant);
+        }
+        let names = self
+            .names
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let references = self
+            .references
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut metadata = table
+            .metadata
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if references.get(table.tid.identity()) != Some(&table.id())
+            || (table.options.named_table && names.get(&metadata.name) != Some(&table.id()))
+        {
+            return Err(ResidentEtsSetOptionsRejection::Invariant);
+        }
+        if receipt
+            .locator
+            .as_ref()
+            .is_some_and(|name| *name != metadata.name)
+        {
+            return Err(ResidentEtsSetOptionsRejection::Missing);
+        }
+        if metadata.owner != receipt.caller
+            || receipt.recipient == receipt.caller
+            || receipt.recipient.local_parts(&self.vm).is_none()
+            || !recipient_is_live(&receipt.recipient)
+        {
+            return Err(ResidentEtsSetOptionsRejection::Access);
+        }
+        // Every field is admitted before the scalar ownership publication.
+        let transfer = ResidentEtsOwnerTransfer {
+            recipient: receipt.recipient.clone(),
+            handle: receipt.handle.clone(),
+            previous_owner: receipt.caller.clone(),
+            data: receipt.gift.take().expect("qualified gift"),
+        };
+        metadata.owner = receipt.recipient.clone();
+        receipt.committed = true;
+        Ok(transfer)
     }
 
     /// Retain validated options until the scheduler installs their `true` result.

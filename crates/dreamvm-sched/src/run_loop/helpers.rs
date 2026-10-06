@@ -326,6 +326,18 @@ pub(crate) fn queue_selected_ets_owner_transfer(
     }
 }
 
+pub(crate) struct SelectedEtsTransferPublisher {
+    pub(crate) sender: dreamvm_node_substrate::HostOpSender,
+}
+
+impl dreamvm_ets::ResidentEtsOwnerTransferPublisher for SelectedEtsTransferPublisher {
+    fn publish(&self, transfer: dreamvm_ets::ResidentEtsOwnerTransfer) -> std::thread::Result<()> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            queue_selected_ets_owner_transfer(&self.sender, transfer);
+        }))
+    }
+}
+
 /// Advance the rootless low-armed state for every active trace session.
 ///
 /// A session's configuration version invalidates a prior low edge after the

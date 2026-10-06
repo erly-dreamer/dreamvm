@@ -20,6 +20,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     counter_source: None,
                     select_step: None,
                     select_publication: None,
+                    owner_transfer: None,
+                    transfer_publisher: None,
                 },
             )
         });

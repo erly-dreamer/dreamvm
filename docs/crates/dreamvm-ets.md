@@ -312,3 +312,11 @@ compiler validates that spine in bounded steps; nested message patterns keep
 their general graph semantics. ETS object and table match-spec heads retain
 their separate dialect. OTP `erl_db_util.c` selects DCOMP_TRACE for all trace
 subjects and rejects other non-special root heads before publication.
+
+`give_away/3` validates the original table before recipient arguments, then
+moves its owner under the same canonical directory claim used by owner exit.
+The original handle, recipient and arbitrary gift remain in the admitted
+receipt until commit. The captured recipient ingress and transfer move into
+the caller's existing retirement token; ordinary completion and terminal
+cleanup publish `ETS-TRANSFER` after resident and registry loans end. Rows,
+heir metadata and table identity are preserved.

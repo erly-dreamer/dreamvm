@@ -69,6 +69,11 @@ round-trip to a busy owner process but not free. Table ownership, access rules,
 and concurrency options are OTP's, unchanged — DREAM implements ETS to match
 the pinned release, including its term-copying rules.
 
+The owner can hand a table to another live local process with
+`ets:give_away(Table, Recipient, Gift)`. The recipient becomes its owner and
+receives `{'ETS-TRANSFER', Table, PreviousOwner, Gift}`. The table keeps its
+contents and heir settings; the gift can be any BEAM value.
+
 A caveat worth planning around: a table dies with its owning process. If BEAM
 code owns the table, a Rust reader must handle the table disappearing during a
 restart.

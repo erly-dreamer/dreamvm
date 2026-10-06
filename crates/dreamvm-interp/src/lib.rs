@@ -3846,6 +3846,8 @@ pub enum ResidentEtsOperation {
     Rename,
     /// Change protection or heir metadata for the current table owner.
     SetOptions,
+    /// Transfer the exact table and arbitrary gift to another local process.
+    GiveAway,
     /// Change this caller's nested fixation count through canonical metadata.
     Fixation,
     DeleteTable,
@@ -3911,6 +3913,8 @@ pub struct ResidentEtsClearRetirementState {
     counter_source: Option<ResidentEtsCounterSourceRetirement>,
     select_step: Option<selected_ets_delete::RetiredStep>,
     select_publication: Option<selected_ets_delete::Publication>,
+    owner_transfer: Option<dreamvm_ets::ResidentEtsOwnerTransfer>,
+    transfer_publisher: Option<Arc<dyn dreamvm_ets::ResidentEtsOwnerTransferPublisher>>,
 }
 
 struct ResidentEtsPointRetirement {
@@ -3971,6 +3975,8 @@ impl ResidentEtsClearRetirementOwner {
             counter_source: None,
             select_step: None,
             select_publication: None,
+            owner_transfer: None,
+            transfer_publisher: None,
         });
         Ok(Self {
             storage,
@@ -3991,6 +3997,8 @@ impl ResidentEtsClearRetirementOwner {
             && self.counter_source.is_none()
             && self.select_step.is_none()
             && self.select_publication.is_none()
+            && self.owner_transfer.is_none()
+            && self.transfer_publisher.is_none()
     }
 
     fn fill(token: &mut Option<Self>, state: ResidentEtsClearRetirementState) -> Self {
@@ -4043,7 +4051,24 @@ impl ResidentEtsClearRetirementOwner {
         let mut point = self.point.take();
         let mut counter_source = self.counter_source.take();
         let mut pagination = self.pagination.take();
+        let transfer = self.owner_transfer.take();
+        let publisher = self.transfer_publisher.take();
+        let notification = match (publisher, transfer) {
+            (Some(publisher), Some(transfer)) => {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    publisher.publish(transfer)
+                })) {
+                    Ok(result) => result,
+                    Err(incident) => Err(incident),
+                }
+            }
+            (_, None) => Ok(()),
+            (None, Some(transfer)) => {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(transfer)))
+            }
+        };
         for result in [
+            notification,
             self.cancellation.take().map_or(
                 Ok(()),
                 selected_ets_cold_holder::CancellationSources::retire,
@@ -4267,6 +4292,10 @@ impl ResidentEtsSetOptionsSource {
 
 fn retire_resident_ets_source_stage(stage: ResidentEtsStage) -> std::thread::Result<()> {
     let results = match stage {
+        ResidentEtsStage::GiveAway { receipt, .. } => {
+            let [gift, table] = receipt.retire();
+            [gift, table, Ok(())]
+        }
         ResidentEtsStage::SetOptions { source, .. } => {
             let [gift, table] = source.retire();
             [gift, table, Ok(())]
@@ -4367,6 +4396,10 @@ enum ResidentEtsStage {
     SetOptions {
         source: ResidentEtsSetOptionsSource,
         phase: ResidentEtsSetOptionsPhase,
+    },
+    GiveAway {
+        receipt: dreamvm_ets::ResidentEtsPreparedGiveAway,
+        recipient_qualified: bool,
     },
     SetOptionsBuild {
         receipt: dreamvm_ets::ResidentEtsPreparedSetOptions,
@@ -4999,6 +5032,10 @@ pub enum ResidentEtsAction {
     ProjectHeirData,
     /// Detach the projected heir data into table-owned storage.
     DetachHeirData,
+    /// Qualify the original recipient before any gift graph detachment.
+    QualifyGiveAway,
+    /// Commit the original table transfer after its return and ingress exist.
+    CommitGiveAway,
     /// Allocate one unpublished table draft and exact handle shell.
     PrepareCreate,
     /// Build the anonymous tid result before directory publication.
@@ -20897,6 +20934,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         counter_source: None,
                         select_step: None,
                         select_publication: None,
+                        owner_transfer: None,
+                        transfer_publisher: None,
                     },
                 )
             });
@@ -20962,6 +21001,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         counter_source: None,
                         select_step: None,
                         select_publication: None,
+                        owner_transfer: None,
+                        transfer_publisher: None,
                     },
                 )
             });
@@ -20976,13 +21017,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         if matches!(
             holder.operation,
-            ResidentEtsOperation::Rename | ResidentEtsOperation::SetOptions
+            ResidentEtsOperation::Rename
+                | ResidentEtsOperation::SetOptions
+                | ResidentEtsOperation::GiveAway
         ) {
             if !matches!(
                 holder.stage,
                 ResidentEtsStage::RenameBuild { .. }
                     | ResidentEtsStage::SetOptions { .. }
                     | ResidentEtsStage::SetOptionsBuild { .. }
+                    | ResidentEtsStage::GiveAway { .. }
             ) {
                 return;
             }
@@ -21016,6 +21060,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         counter_source: None,
                         select_step: None,
                         select_publication: None,
+                        owner_transfer: None,
+                        transfer_publisher: None,
                     },
                 )
             });
@@ -21070,6 +21116,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         counter_source: None,
                         select_step: None,
                         select_publication: None,
+                        owner_transfer: None,
+                        transfer_publisher: None,
                     },
                 )
             });
@@ -21141,6 +21189,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             counter_source: None,
                             select_step: None,
                             select_publication: None,
+                            owner_transfer: None,
+                            transfer_publisher: None,
                         },
                     )
                 });
@@ -21168,6 +21218,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     counter_source: None,
                     select_step: None,
                     select_publication: None,
+                    owner_transfer: None,
+                    transfer_publisher: None,
                 },
             ));
         }
@@ -22276,6 +22328,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if !matches!(
             holder.stage,
             ResidentEtsStage::NewDetachHeirData { .. }
+                | ResidentEtsStage::GiveAway { .. }
                 | ResidentEtsStage::SetOptions {
                     phase: ResidentEtsSetOptionsPhase::DetachGift,
                     ..
@@ -22300,6 +22353,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err((failure, data));
         }
         let holder = self.resident_ets.as_mut().expect("validated holder");
+        if let ResidentEtsStage::GiveAway { receipt, .. } = &mut holder.stage {
+            if let Err(data) = receipt.install_gift(data) {
+                return Err((ResidentEtsFailure::StaleRequest, data));
+            }
+            holder.heir_data_root = None;
+            return Ok(());
+        }
         if let ResidentEtsStage::SetOptions { source, phase } = &mut holder.stage {
             if *phase != ResidentEtsSetOptionsPhase::DetachGift {
                 return Err((ResidentEtsFailure::StaleRequest, data));
@@ -22599,6 +22659,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 counter_source: None,
                 select_step: None,
                 select_publication: None,
+                owner_transfer: None,
+                transfer_publisher: None,
             },
         ));
         match outcome {
@@ -23156,6 +23218,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 ..
             } => Ok(ResidentEtsAction::DetachHeirData),
             ResidentEtsStage::SetOptions { .. } => Err(ResidentEtsFailure::StaleRequest),
+            ResidentEtsStage::GiveAway {
+                recipient_qualified: false,
+                ..
+            } => Ok(ResidentEtsAction::QualifyGiveAway),
+            ResidentEtsStage::GiveAway { receipt, .. } => Ok(if receipt.has_gift() {
+                ResidentEtsAction::CommitGiveAway
+            } else {
+                ResidentEtsAction::DetachHeirData
+            }),
             ResidentEtsStage::NewProjectHeirData { .. } => Ok(ResidentEtsAction::ProjectHeirData),
             ResidentEtsStage::NewDetachHeirData { .. } => Ok(ResidentEtsAction::DetachHeirData),
             ResidentEtsStage::NewPrepare { .. } => Ok(ResidentEtsAction::PrepareCreate),
@@ -24768,6 +24839,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 counter_source: None,
                                 select_step: None,
                                 select_publication: None,
+                                owner_transfer: None,
+                                transfer_publisher: None,
                             },
                         ));
                     return Ok(());
@@ -24848,6 +24921,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     }),
                     select_step: None,
                     select_publication: None,
+                    owner_transfer: None,
+                    transfer_publisher: None,
                 },
             ));
         }
@@ -27070,6 +27145,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 counter_source: None,
                 select_step: None,
                 select_publication: None,
+                owner_transfer: None,
+                transfer_publisher: None,
             },
         ));
         match outcome {
@@ -27118,6 +27195,109 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
             Err(dreamvm_ets::ResidentEtsClearRejection::Invariant) => {
                 Err(ResidentEtsFailure::Table)
+            }
+        }
+    }
+
+    /// Borrow the exact recipient before capturing its existing runtime ingress.
+    #[doc(hidden)]
+    pub fn ets_give_away_recipient(
+        &self,
+        request: &ResidentEtsRequest,
+    ) -> Result<&Pid, ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        match &self.resident_ets.as_ref().expect("validated holder").stage {
+            ResidentEtsStage::GiveAway { receipt, .. } => Ok(receipt.recipient()),
+            _ => Err(ResidentEtsFailure::StaleRequest),
+        }
+    }
+
+    /// Qualify the original recipient before detaching its arbitrary gift.
+    /// Table lookup and owner validation have already succeeded. Commit repeats
+    /// the liveness check to resolve an exit during bounded gift preparation.
+    ///
+    /// # Errors
+    /// Returns exact request or stage refusal without advancing another call.
+    #[doc(hidden)]
+    pub fn qualify_ets_give_away_recipient(
+        &mut self,
+        request: &ResidentEtsRequest,
+        recipient_is_live: bool,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        let ResidentEtsStage::GiveAway {
+            receipt,
+            recipient_qualified,
+        } = &mut holder.stage
+        else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        if *recipient_qualified {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        if receipt.recipient() != &self.pid
+            && receipt
+                .recipient()
+                .local_parts(holder.registry.identity_domain())
+                .is_some()
+            && recipient_is_live
+        {
+            *recipient_qualified = true;
+        } else {
+            self.withdraw_ets_clear_receipt();
+            self.resident_ets.as_mut().expect("validated holder").stage = ResidentEtsStage::Badarg;
+        }
+        Ok(())
+    }
+
+    /// Commit ownership with its admitted result and captured notification lane.
+    /// The same original retirement token delivers the gift even if the caller
+    /// exits before the ordinary next instruction.
+    ///
+    /// # Errors
+    /// Returns exact request or table invariant refusal without changing another
+    /// operation. User target/ownership refusal publishes the normal badarg stage.
+    #[doc(hidden)]
+    pub fn commit_ets_give_away(
+        &mut self,
+        request: &ResidentEtsRequest,
+        result: ProcessWord,
+        publisher: Option<Arc<dyn dreamvm_ets::ResidentEtsOwnerTransferPublisher>>,
+        recipient_is_live: impl FnMut(&Pid) -> bool,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        let ResidentEtsStage::GiveAway { receipt, .. } = &mut holder.stage else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        let outcome = if publisher.is_some() {
+            holder.registry.commit_give_away(receipt, recipient_is_live)
+        } else {
+            Err(dreamvm_ets::ResidentEtsSetOptionsRejection::Access)
+        };
+        // The empty slot is preadmitted before commit. Move its receipt first,
+        // then retain the captured publisher and accepted notification there.
+        self.withdraw_ets_clear_receipt();
+        let retirement = self
+            .pending_ets_clear_retirement
+            .as_mut()
+            .expect("withdrawn transfer receipt");
+        assert!(retirement.transfer_publisher.is_none());
+        retirement.transfer_publisher = publisher;
+        match outcome {
+            Ok(transfer) => {
+                retirement.owner_transfer = Some(transfer);
+                self.finish_ets_result_validated(result);
+                Ok(())
+            }
+            Err(dreamvm_ets::ResidentEtsSetOptionsRejection::Invariant) => {
+                Err(ResidentEtsFailure::Table)
+            }
+            Err(_) => {
+                self.resident_ets.as_mut().expect("validated holder").stage =
+                    ResidentEtsStage::Badarg;
+                Ok(())
             }
         }
     }
@@ -66965,6 +67145,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("update_counter", 4) => {
                     (ResidentEtsOperation::UpdateCounterDefault, "update_counter")
                 }
+                ("give_away", 3) => (ResidentEtsOperation::GiveAway, "give_away"),
                 ("insert", 2) => (ResidentEtsOperation::Insert, "insert"),
                 ("insert_new", 2) => (ResidentEtsOperation::InsertNew, "insert_new"),
                 ("foldl", 3) => (ResidentEtsOperation::FoldLeft, "foldl"),
@@ -67435,6 +67616,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let caller = &self.process.pid;
                     let allowed = self.process.ets_super_user
                         || match (operation, table.access()) {
+                            (ResidentEtsOperation::GiveAway, _) => table.owner() == *caller,
                             (ResidentEtsOperation::Info, _) => true,
                             (
                                 ResidentEtsOperation::Lookup
@@ -67607,6 +67789,53 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         };
                         source.locator = locator;
                         source.tuple = tuple;
+                        continue;
+                    }
+                    if operation == ResidentEtsOperation::GiveAway {
+                        let recipient = match with_selected_resident_term(
+                            terms,
+                            self.process.x_regs[1],
+                            |term| term.with_pid(Clone::clone).map_err(|_| ()),
+                        ) {
+                            Ok(Some(recipient)) => recipient,
+                            Ok(None) => {
+                                self.process
+                                    .resident_ets
+                                    .as_mut()
+                                    .expect("admitted holder")
+                                    .stage = ResidentEtsStage::Badarg;
+                                continue;
+                            }
+                            Err(_) => {
+                                return Some(Err(InterpError::EtsSettlementFailed(
+                                    ResidentEtsFailure::Projection,
+                                )));
+                            }
+                        };
+                        let locator = match with_selected_resident_term(
+                            terms,
+                            self.process.x_regs[0],
+                            |term| term.as_atom().map_err(|_| ()),
+                        ) {
+                            Ok(locator) => locator,
+                            Err(_) => {
+                                return Some(Err(InterpError::EtsSettlementFailed(
+                                    ResidentEtsFailure::Projection,
+                                )));
+                            }
+                        };
+                        let receipt = registry.prepare_give_away(
+                            table,
+                            locator,
+                            self.process.pid.clone(),
+                            recipient,
+                        );
+                        let holder = self.process.resident_ets.as_mut().expect("admitted holder");
+                        holder.heir_data_root = Some(self.process.x_regs[2]);
+                        holder.stage = ResidentEtsStage::GiveAway {
+                            receipt,
+                            recipient_qualified: false,
+                        };
                         continue;
                     }
                     if operation == ResidentEtsOperation::Rename {
@@ -68943,6 +69172,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     | ResidentEtsStage::RenameBuild { .. }
                     | ResidentEtsStage::SetOptions { .. }
                     | ResidentEtsStage::SetOptionsBuild { .. }
+                    | ResidentEtsStage::GiveAway { .. }
                     | ResidentEtsStage::InfoBinaryStart { .. }
                     | ResidentEtsStage::InfoFixationStart { .. }
                     | ResidentEtsStage::InfoFixation { .. }

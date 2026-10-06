@@ -36,6 +36,17 @@ The exact atomic Slice 5b code cut and its selected B5 physical disposition
 are recorded in the
 [Slice 5b production cutover inventory](slice-5b-production-cutover-inventory.md).
 
+## Selected ETS ownership transfer
+
+The original `give_away/3` operation holder retains its table receipt and
+recipient identity. Its arbitrary gift occupies the existing inventoried
+heir-data root until complete-root detachment installs a canonical owned
+source. Ownership publication moves that source and the captured original
+recipient ingress into the preadmitted ETS retirement token. Ordinary return
+and caller termination consume the same token offlease, publishing the exact
+transfer notification before independently retiring source owners. This token
+contains no process-word root or second table authority.
+
 ## Scope and exhaustiveness
 
 A holder belongs here when it can retain a term across an expression,
