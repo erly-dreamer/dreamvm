@@ -4763,3 +4763,9 @@ lifecycle permit return to the same Running purpose before the first incident
 enters ordinary owner containment. Its existing postlease cancellation aborts
 the worker, rolls back unpublished membership and independently retires the
 original activity token and remaining sources, including secondary incidents.
+
+A non-trapping selected BEAM exit signal retains its selected or prepared
+terminal in the existing owner-exit retry purpose before physical close. The
+scheduler then completes original-Home port cleanup just as for a bytecode
+exit, including untrappable kill and its killed reason. Native-only terminal
+cleanup keeps its existing direct path.

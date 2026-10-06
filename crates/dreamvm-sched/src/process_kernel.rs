@@ -65496,6 +65496,25 @@ impl ProcessKernel {
         }
     }
 
+    /// Keep a BEAM signal-selected close in its existing owner-exit purpose
+    /// until the scheduler finishes external cleanup through the original Home.
+    fn retain_selected_signal_exit_for_scheduler(&mut self, pid: &DreamPid, reason: ExitReason) {
+        #[cfg(feature = "beam")]
+        match self.select_resident_exit(pid, reason)
+            .expect("the selected signal retains its exact terminal authority")
+        {
+            ResidentTerminalStart::Ready(selected) => {
+                self.park_selected_owner_exit_retry(selected, 0, dreamvm_timer::now_ms());
+            }
+            ResidentTerminalStart::Prepared(prepared) => {
+                self.park_prepared_selected_owner_exit_retry(prepared, 0, dreamvm_timer::now_ms());
+            }
+            ResidentTerminalStart::Missing | ResidentTerminalStart::Deferred => {}
+        }
+        #[cfg(not(feature = "beam"))]
+        self.exit_process(pid, reason);
+    }
+
     fn exit_process_from_port_signal(&mut self, pid: &DreamPid, reason: ExitReason) {
         match self
             .select_resident_exit_with_terminal_purpose(
@@ -73503,7 +73522,7 @@ impl ProcessKernel {
                     } else {
                         reason
                     };
-                    self.exit_process(resident_pid, reason);
+                    self.retain_selected_signal_exit_for_scheduler(resident_pid, reason);
                     SelectedSignalFoldService::Exited
                 }
             }
