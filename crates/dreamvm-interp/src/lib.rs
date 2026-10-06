@@ -78155,6 +78155,24 @@ mod tests {
     //   neither        -> ignored
     // -----------------------------------------------------------------------
 
+    // Direct unit calls still observe a genuine isolated VM registry. Runtime
+    // dispatch installs this context through the scheduler's ordinary slot.
+    fn dispatch_test_net_kernel(
+        function: &str,
+        arity: u32,
+        init_args: Option<&InitArgs>,
+    ) -> Option<erly_symbols::Atom> {
+        struct RegistryRestore(Option<Arc<dreamvm_bif_erlang::VmRegistries>>);
+        impl Drop for RegistryRestore {
+            fn drop(&mut self) {
+                dreamvm_bif_erlang::restore_current_vm(self.0.take());
+            }
+        }
+        let _restore = RegistryRestore(dreamvm_bif_erlang::snapshot_current_vm());
+        dreamvm_bif_erlang::set_current_vm(Arc::new(dreamvm_bif_erlang::VmRegistries::new()));
+        dispatch_net_kernel(function, arity, init_args)
+    }
+
     #[test]
     fn net_kernel_longnames_returns_true_when_name_flag_present() {
         // -name foo@host.example.com -> long names.
@@ -78162,7 +78180,7 @@ mod tests {
             "-name".to_string(),
             vec!["foo@host.example.com".to_string()],
         )]);
-        let result = dispatch_net_kernel("longnames", 0, Some(&init_args)).expect("Some(...)");
+        let result = dispatch_test_net_kernel("longnames", 0, Some(&init_args)).expect("Some(...)");
         assert_eq!(result.as_str(), "true");
     }
 
@@ -78170,7 +78188,7 @@ mod tests {
     fn net_kernel_longnames_returns_false_when_sname_flag_present() {
         // -sname foo -> short names.
         let init_args = InitArgs::from_pairs(vec![("-sname".to_string(), vec!["foo".to_string()])]);
-        let result = dispatch_net_kernel("longnames", 0, Some(&init_args)).expect("Some(...)");
+        let result = dispatch_test_net_kernel("longnames", 0, Some(&init_args)).expect("Some(...)");
         assert_eq!(result.as_str(), "false");
     }
 
@@ -78187,7 +78205,7 @@ mod tests {
             ],
         ] {
             let init_args = InitArgs::from_pairs(pairs);
-            let result = dispatch_net_kernel("longnames", 0, Some(&init_args))
+            let result = dispatch_test_net_kernel("longnames", 0, Some(&init_args))
                 .expect("net_kernel:longnames/0 intercept");
             assert_eq!(result.as_str(), "false");
         }
@@ -78200,7 +78218,7 @@ mod tests {
             (dreamvm_config::NodeNameMode::Short, "false"),
         ] {
             let init_args = InitArgs::new().with_node_name_mode(Some(mode));
-            let result = dispatch_net_kernel("longnames", 0, Some(&init_args))
+            let result = dispatch_test_net_kernel("longnames", 0, Some(&init_args))
                 .expect("net_kernel:longnames/0 intercept");
             assert_eq!(result.as_str(), expected);
         }
@@ -78210,14 +78228,14 @@ mod tests {
     fn net_kernel_longnames_returns_ignored_when_neither_flag_present() {
         // No -name/-sname: non-distributed node.
         let init_args = InitArgs::new();
-        let result = dispatch_net_kernel("longnames", 0, Some(&init_args)).expect("Some(...)");
+        let result = dispatch_test_net_kernel("longnames", 0, Some(&init_args)).expect("Some(...)");
         assert_eq!(result.as_str(), "ignored");
     }
 
     #[test]
     fn net_kernel_longnames_returns_ignored_when_no_init_args() {
         // None init_args (unit-test paths with no CLI context).
-        let result = dispatch_net_kernel("longnames", 0, None).expect("Some(...)");
+        let result = dispatch_test_net_kernel("longnames", 0, None).expect("Some(...)");
         assert_eq!(result.as_str(), "ignored");
     }
 
@@ -78225,7 +78243,7 @@ mod tests {
     fn net_kernel_unknown_function_falls_through() {
         // Unrecognised function names return None so autoload + undef fires.
         let init_args = InitArgs::new();
-        let result = dispatch_net_kernel("get_state", 0, Some(&init_args));
+        let result = dispatch_test_net_kernel("get_state", 0, Some(&init_args));
         assert!(
             result.is_none(),
             "unrecognised net_kernel call must fall through"

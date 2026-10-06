@@ -112,6 +112,14 @@ fn logger_olp_uses_the_supervised_logger_and_lazy_timer() {
         PROBE_SRC,
     );
 
+    // Production scheduler hosts enter their Tokio context before driving
+    // asynchronous I/O traps. Keep that context alive through scheduler drop.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("build logger probe host runtime");
+    let _runtime_context = runtime.enter();
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
