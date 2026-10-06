@@ -42502,8 +42502,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PreparedSelectedProcessMonitor::SelfTarget => Ok(()),
             PreparedSelectedProcessMonitor::Immediate { origin, down } => {
                 self.commit_running_selected_process_monitor_origin(reference, origin);
-                dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, down)
-                    .map_err(|_| ())?;
+                let delivered =
+                    dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, down)
+                        .map_err(|_| ())?;
+                if delivered {
+                    // The immediate monitor result must be visible to a following
+                    // receive after 0, including an unnamed-node noconnection DOWN.
+                    self.context.residents.request_self_signal_drain();
+                }
                 Ok(())
             }
             PreparedSelectedProcessMonitor::Remote {
