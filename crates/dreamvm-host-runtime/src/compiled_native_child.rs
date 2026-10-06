@@ -1,4 +1,7 @@
 //! Compiled Rust factories using the existing service and child admission spine.
+//!
+//! Configured initialization deadlines use the same `SpawnError::InitTimeout`
+//! error as ordinary service starts; the BEAM caller receives its display text.
 
 use crate::gen_supervisor_host::PlannedChild;
 use crate::process_tier::InitAck;
@@ -142,7 +145,11 @@ async fn await_initialization(
                     "native child ended before acknowledging init",
                 ));
             }
-            Err(_) => return Err(SelectedNativeChildFailure::Timeout(duration)),
+            Err(_) => {
+                return Err(SelectedNativeChildFailure::Admission(Box::new(
+                    crate::SpawnError::InitTimeout { timeout: duration },
+                )));
+            }
         },
     };
     match ack {

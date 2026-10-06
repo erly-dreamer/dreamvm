@@ -253,9 +253,6 @@ pub(crate) fn prepare_native_spawn_output<'source>(
             Err(NativeSpawnFailure::Child(ChildFailure::Admission(error))) => {
                 native_admission_failure_output(error)
             }
-            Err(NativeSpawnFailure::Child(ChildFailure::Timeout(_))) => {
-                NativeSpawnOutput::FailureAtom("timeout")
-            }
             Err(NativeSpawnFailure::Child(ChildFailure::FactoryPanicked(message))) => {
                 NativeSpawnOutput::PanicReason(message.clone())
             }
