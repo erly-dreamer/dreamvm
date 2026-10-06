@@ -23,12 +23,19 @@ pub(crate) struct PortHomeBangCaller {
     pub(crate) resume_ip: usize,
 }
 
+pub(crate) struct PortHomeDemonitorQualifier {
+    pub(crate) generation: dreamvm_process::DirectoryGeneration,
+    pub(crate) reference: dreamvm_term::Ref,
+    pub(crate) options: dreamvm_port::ResidentPortDemonitorOptions,
+}
+
 pub(crate) struct PendingResidentPortHome {
     pub(crate) port: dreamvm_term::Port,
     pub(crate) home: usize,
     pub(crate) request: Option<dreamvm_interp::ResidentPortSettlementRequest>,
     pub(crate) bang: Option<PortHomeBangCaller>,
     pub(crate) phase: PortHomePhase,
+    pub(crate) demonitor_ack: Option<PortHomeDemonitorQualifier>,
 }
 
 impl PendingResidentPortHome {

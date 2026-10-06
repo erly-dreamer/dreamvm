@@ -252,6 +252,10 @@ pub enum SelectedPortHomeCall {
     Call(ResidentPortCall),
     /// Original malformed info item, checked only after observing the Port home.
     InfoInvalidItem,
+    /// Caller-minted original monitor identity, never reminted at its target.
+    Monitor { reference: dreamvm_term::Ref, registered_name: Option<dreamvm_term::AtomIndex> },
+    /// Removal of the exact caller-owned origin and target association.
+    Demonitor { reference: dreamvm_term::Ref, options: dreamvm_port::ResidentPortDemonitorOptions },
     /// Original bang command scalars; the caller retains its message result.
     BangConnect {
         connected: dreamvm_term::Pid,
@@ -294,7 +298,7 @@ pub enum SelectedPortHomeCall {
 impl SelectedPortHomeCall {
     fn matches_port(&self, port: &Port) -> bool {
         match self {
-            Self::InfoInvalidItem | Self::Bang { .. } => true,
+            Self::InfoInvalidItem | Self::Bang { .. } | Self::Monitor { .. } | Self::Demonitor { .. } => true,
             Self::Control { .. }
             | Self::CommandSource { .. }
             | Self::BangCommandSource { .. }
@@ -327,7 +331,7 @@ impl SelectedPortHomeCall {
     pub fn retire(self) -> std::thread::Result<()> {
         match self {
             Self::Call(call) => call.retire(),
-            Self::InfoInvalidItem => Ok(()),
+            Self::InfoInvalidItem | Self::Monitor { .. } | Self::Demonitor { .. } => Ok(()),
             Self::Bang { data, .. } => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data))),
             Self::BangConnect { .. } => Ok(()),
             Self::CommandSource { data, .. } | Self::BangCommandSource { data, .. } => {
@@ -493,7 +497,11 @@ impl SelectedPortHomeRequest {
                 SelectedPortHomeDestination::Caller(_) => true,
                 SelectedPortHomeDestination::OwnerExit { subject, domain } => {
                     subject.local_parts(domain).is_some()
-                        && matches!(&self.call, SelectedPortHomeCall::Call(ResidentPortCall::Exit { .. }))
+                        && match &self.call {
+                            SelectedPortHomeCall::Call(ResidentPortCall::Exit { .. }) => true,
+                            SelectedPortHomeCall::Demonitor { reference, .. } => reference.local_parts(domain).is_some(),
+                            _ => false,
+                        }
                 }
             }
         {
@@ -624,6 +632,12 @@ pub enum SelectedPortHomeResult {
     Call(Result<SelectedPortHomeTerminal, ResidentPortCallError>),
     /// A contained callback incident has no invented operation result.
     IncidentOnly,
+    /// Target removal acknowledgment; caller owns final origin/mailbox removal.
+    Demonitor {
+        reference: dreamvm_term::Ref,
+        options: dreamvm_port::ResidentPortDemonitorOptions,
+        was_active: bool,
+    },
     Control {
         result: Result<Vec<u8>, ResidentPortControlError>,
         /// The original driver control flag determines binary versus byte list.
@@ -642,7 +656,7 @@ impl SelectedPortHomeResult {
             Self::Control {
                 result: Ok(bytes), ..
             } => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(bytes))),
-            Self::Call(Err(_)) | Self::Control { result: Err(_), .. } | Self::IncidentOnly => {
+            Self::Call(Err(_)) | Self::Control { result: Err(_), .. } | Self::IncidentOnly | Self::Demonitor { .. } => {
                 Ok(())
             }
         }

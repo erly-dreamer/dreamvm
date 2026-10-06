@@ -3188,6 +3188,11 @@ impl PortTable {
             .selected_port_links(self.require_local_port(port)?)
     }
 
+    /// Original table placement used while admitting a monitor origin.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn original_home(&self) -> usize { self.home }
+
     /// Route an exact committed Port to its original table across siblings.
     /// This lookup neither lends its row nor changes membership or ownership.
     #[doc(hidden)]
@@ -6070,6 +6075,39 @@ impl PortTable {
             monitor_position,
             pending_down_position,
         })
+    }
+
+    /// Qualify both halves of an original Home demonitor before preparing
+    /// removal. Another observer's reference never names this caller's entry.
+    ///
+    /// # Errors
+    /// Returns the original domain refusal before changing monitor state.
+    #[doc(hidden)]
+    pub fn prepare_port_demonitor_for_observer(
+        &mut self,
+        port: &DreamPort,
+        observer: &DreamPid,
+        mref: &DreamRef,
+        flush: bool,
+    ) -> Result<PreparedPortDemonitor<'_>, PortIdentityError> {
+        self.require_local_pid(observer)?;
+        let mut prepared = self.prepare_port_demonitor(Some(port), mref, flush)?;
+        if let (Some(id), Some(position)) = (prepared.port_id, prepared.monitor_position) {
+            if prepared.table.monitored_by.get(&id)
+                .and_then(|monitors| monitors.get(position))
+                .is_none_or(|monitor| &monitor.observer != observer)
+            {
+                prepared.monitor_position = None;
+            }
+        }
+        if let Some(position) = prepared.pending_down_position {
+            if prepared.table.pending_monitor_downs.get(position)
+                .is_none_or(|down| &down.observer != observer)
+            {
+                prepared.pending_down_position = None;
+            }
+        }
+        Ok(prepared)
     }
 
     /// Whether one queued selected port-monitor DOWN has this exact ref.

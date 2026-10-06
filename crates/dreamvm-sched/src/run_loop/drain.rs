@@ -2555,6 +2555,10 @@ impl Scheduler {
             }
         };
         match signal {
+            CrossSchedSignal::SelectedPortDemonitorAck(ack) => {
+                self.kernel.accept_port_demonitor_ack(ack);
+                Ok(None)
+            }
             CrossSchedSignal::SelectedTimerInfo {
                 target,
                 timer_ref,
@@ -2923,6 +2927,7 @@ impl Scheduler {
             | CrossSchedSignal::Demonitor { .. }
             | CrossSchedSignal::MonitorDown { .. }
             | CrossSchedSignal::PortMonitorDown(..)
+            | CrossSchedSignal::SelectedPortDemonitorAck(..)
             | CrossSchedSignal::Exit { .. }
             | CrossSchedSignal::GroupLeader { .. } => {
                 unreachable!("selected deliveries settle before the control switch")
@@ -4801,6 +4806,66 @@ impl Scheduler {
         Ok((terminal(plan), incident))
     }
 
+    #[allow(clippy::result_large_err, reason = "admission refusal returns the unchanged original monitor")]
+    fn settle_original_home_port_monitor(
+        &mut self,
+        port: &DreamPort,
+        caller: &DreamPid,
+        call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
+    ) -> Result<(dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
+        Option<Box<dyn std::any::Any + Send>>),
+        dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall> {
+        use dreamvm_node_substrate::selected_port_home::{SelectedPortHomeCall as Call,
+            SelectedPortHomeResult as ResultSource, SelectedPortHomeTerminal};
+        use dreamvm_port::{PortIdentityError as Error, ResidentPortSettlementPlan as Plan};
+        match call {
+            Call::Monitor { reference, registered_name } => {
+                let live = self.io.port_table.selected_port_home(port)
+                    .expect("original monitor has its exact domain").is_some();
+                if live {
+                    let target = match self.io.port_table.prepare_port_monitor(port, caller, &reference) {
+                        Ok(Some(target)) => target,
+                        Ok(None) => unreachable!("canonical Live membership retains its original home seat"),
+                        Err(Error::Storage) => return Err(Call::Monitor { reference, registered_name }),
+                        Err(failure) => panic!("original monitor carries exact VM identities: {failure:?}"),
+                    };
+                    target.commit(dreamvm_port::PortMonitor {
+                        mref: reference.clone(), observer: caller.clone(), name: registered_name,
+                    });
+                } else {
+                    let object = match &registered_name {
+                        Some(name) => dreamvm_port::PortDownObject::Name(name.clone()),
+                        None => dreamvm_port::PortDownObject::Handle(port.clone()),
+                    };
+                    let pending = match self.io.port_table.prepare_port_monitor_noproc(
+                        caller.clone(), reference.clone(), object,
+                    ) {
+                        Ok(pending) => pending,
+                        Err(Error::Storage) => return Err(Call::Monitor { reference, registered_name }),
+                        Err(failure) => panic!("original absent monitor carries exact VM identities: {failure:?}"),
+                    };
+                    pending.commit();
+                }
+                let terminal = SelectedPortHomeTerminal::try_new(Plan::Ref(reference))
+                    .unwrap_or_else(|_| unreachable!("monitor acknowledgment has no callback effect"));
+                Ok((ResultSource::Call(Ok(terminal)), None))
+            }
+            Call::Demonitor { reference, options } => {
+                let prepared = match self.io.port_table.prepare_port_demonitor_for_observer(
+                    port, caller, &reference, options.flush,
+                ) {
+                    Ok(prepared) => prepared,
+                    Err(Error::Storage) => return Err(Call::Demonitor { reference, options }),
+                    Err(failure) => panic!("original demonitor carries exact VM identities: {failure:?}"),
+                };
+                let was_active = prepared.was_active();
+                let incident = prepared.commit().and_then(|down| down.retire().err());
+                Ok((ResultSource::Demonitor { reference, options, was_active }, incident))
+            }
+            call => Err(call),
+        }
+    }
+
     fn apply_original_home_port_request(
         &mut self,
         request: dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
@@ -4814,7 +4879,9 @@ impl Scheduler {
             }
             panic!("admitted Port source must reach its original table Home");
         }
-        if let SelectedPortHomeDestination::OwnerExit { subject, .. } = &request.completion {
+        if let SelectedPortHomeDestination::OwnerExit { subject, .. } = &request.completion
+            && matches!(&request.call, SelectedPortHomeCall::Call(dreamvm_port::ResidentPortCall::Exit { .. }))
+        {
             let linked = self.io.port_table.classic_port_linked_to(&request.port, subject);
             let normal = matches!(&request.call,
                 SelectedPortHomeCall::Call(dreamvm_port::ResidentPortCall::Exit { reason, .. })
@@ -4838,6 +4905,65 @@ impl Scheduler {
             port, resume_ip, call, completion,
         } = request;
         let call = match call {
+            call @ (SelectedPortHomeCall::Monitor { .. } | SelectedPortHomeCall::Demonitor { .. }) => {
+                let ack_batch = if matches!(&call, SelectedPortHomeCall::Demonitor { .. })
+                    && matches!(&completion, SelectedPortHomeDestination::Caller(_))
+                {
+                    match dreamvm_resources::cross_sched::PreparedOwnedBatch::try_with_capacity(1) {
+                        Ok(batch) => Some(batch),
+                        Err(_) => {
+                            self.kernel.retain_pending_port_home(
+                                dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                                    port, resume_ip, call, completion,
+                                });
+                            self.arm_selected_native_continuation_retry();
+                            return;
+                        }
+                    }
+                } else { None };
+                match self.settle_original_home_port_monitor(&port, completion.pid(), call) {
+                    Err(call) => {
+                        self.kernel.retain_pending_port_home(
+                            dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                                port, resume_ip, call, completion,
+                            });
+                        self.arm_selected_native_continuation_retry();
+                    }
+                    Ok((result, incident)) => {
+                        if let (Some(mut batch),
+                            dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult::Demonitor {
+                                reference, options, was_active,
+                            }) = (ack_batch, &result)
+                        {
+                            let caller = completion.pid().clone();
+                            let ack = CrossSchedSignal::SelectedPortDemonitorAck(
+                                dreamvm_resources::cross_sched::SelectedPortDemonitorAck::new(
+                                    caller.clone(), port, reference.clone(), resume_ip,
+                                    options.flush, options.info, *was_active, incident,
+                                ));
+                            batch.push_prepared(ack);
+                            if self.kernel.contains_resident(&caller) {
+                                if let Err(batch) = self.io.sched_inbox_tx.commit_prepared(batch) {
+                                    drop(batch);
+                                }
+                                self.io.sched_inbox_notify.notify_one();
+                            } else if let Some(home) = self.kernel.state().coordination_owner_home(&caller) {
+                                if let Err(batch) = self.kernel.state().route_prepared_control_to_home(home, batch) {
+                                    drop(batch);
+                                }
+                            } else { drop(batch); }
+                            return;
+                        }
+                        let result = SelectedPortHomeCompletion { port, resume_ip, result, incident };
+                        if let Err(rejected) = completion.send_recovering(
+                            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result))
+                        {
+                            rejected.into_op().reject_process_gone();
+                        }
+                    }
+                }
+                return;
+            }
             call @ (SelectedPortHomeCall::InfoInvalidItem
                 | SelectedPortHomeCall::Call(dreamvm_port::ResidentPortCall::Info { .. }
                     | dreamvm_port::ResidentPortCall::GetData { .. }

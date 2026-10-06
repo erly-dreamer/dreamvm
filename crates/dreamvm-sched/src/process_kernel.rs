@@ -11386,7 +11386,18 @@ pub(crate) struct PreparedSelectedResidentTerminal {
 struct PreparedClassicPortExitProgress {
     ports: Option<Vec<dreamvm_term::Port>>,
     next: usize,
+    links_complete: bool,
+    monitor_next: usize,
+    pending_monitor: bool,
     pending: Option<(usize, dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest)>,
+}
+
+#[cfg(feature = "beam")]
+impl PreparedClassicPortExitProgress {
+    fn advance_cursor(&mut self) {
+        if self.pending_monitor { self.monitor_next += 1; }
+        else { self.next += 1; }
+    }
 }
 
 /// One cold, guard-free global-table cleanup purpose in the existing terminal.
@@ -11702,21 +11713,39 @@ impl PreparedSelectedResidentTerminal {
         for _ in 0..budget {
             if self.prepared.cleanup.classic_exit.pending.is_none() {
                 let progress = &self.prepared.cleanup.classic_exit;
-                let Some(port) = progress.ports.as_ref().and_then(|ports| ports.get(progress.next)) else {
-                    return Ok(true);
+                let (port, monitor_ref, monitor_home) = if progress.links_complete {
+                    let Some((reference, target)) = self.port_monitors_out().get(progress.monitor_next) else {
+                        return Ok(true);
+                    };
+                    (target.port.clone(), Some(reference.clone()), Some(target.home))
+                } else {
+                    let Some(port) = progress.ports.as_ref().and_then(|ports| ports.get(progress.next)) else {
+                        self.prepared.cleanup.classic_exit.links_complete = true;
+                        continue;
+                    };
+                    (port.clone(), None, None)
                 };
-                let port = port.clone();
-                let Some(home) = table.selected_port_home(&port)? else {
-                    self.prepared.cleanup.classic_exit.next += 1;
+                self.prepared.cleanup.classic_exit.pending_monitor = monitor_ref.is_some();
+                let Some(home) = (match monitor_home {
+                    Some(home) => Some(home),
+                    None => table.selected_port_home(&port)?,
+                }) else {
+                    self.prepared.cleanup.classic_exit.advance_cursor();
                     continue;
                 };
                 let request = SelectedPortHomeRequest {
                     port: port.clone(),
                     resume_ip: 0,
-                    call: SelectedPortHomeCall::Call(dreamvm_port::ResidentPortCall::Exit {
-                        port,
-                        reason: self.reason().clone(),
-                    }),
+                    call: match monitor_ref {
+                        Some(reference) => SelectedPortHomeCall::Demonitor {
+                            reference,
+                            options: dreamvm_port::ResidentPortDemonitorOptions { flush: true, info: false },
+                        },
+                        None => SelectedPortHomeCall::Call(dreamvm_port::ResidentPortCall::Exit {
+                            port,
+                            reason: self.reason().clone(),
+                        }),
+                    },
                     completion: SelectedPortHomeDestination::OwnerExit {
                         subject: self.pid().clone(),
                         domain: kernel.state().identity_domain().clone(),
@@ -11726,21 +11755,23 @@ impl PreparedSelectedResidentTerminal {
             }
             let (home, request) = self.prepared.cleanup.classic_exit.pending.as_ref()
                 .expect("original exit ingress remains in its prepared terminal");
+            if !self.prepared.cleanup.classic_exit.pending_monitor {
             match table.selected_port_home(&request.port)? {
                 None => {
                     let (_, request) = self.prepared.cleanup.classic_exit.pending.take()
                         .expect("the exact retired Port keeps its refused source");
                     self.retain_preclose_panic(request.retire());
-                    self.prepared.cleanup.classic_exit.next += 1;
+                    self.prepared.cleanup.classic_exit.advance_cursor();
                     continue;
                 }
                 Some(current_home) => assert_eq!(*home, current_home,
                     "a published Port retains its original table home"),
             }
+            }
             let (home, request) = self.prepared.cleanup.classic_exit.pending.take()
                 .expect("qualified exit ingress remains in its prepared terminal");
             match kernel.enqueue_selected_port_home(home, request) {
-                Ok(()) => self.prepared.cleanup.classic_exit.next += 1,
+                Ok(()) => self.prepared.cleanup.classic_exit.advance_cursor(),
                 Err(request) => {
                     self.prepared.cleanup.classic_exit.pending = Some((home, request));
                     return Ok(false);
@@ -23534,7 +23565,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
             return RunningResidentSendSettlement::PortHome(
                 crate::port_home_operation::PendingResidentPortHome {
-                    port, home, request: None,
+                    port, home, request: None, demonitor_ack: None,
                     bang: Some(crate::port_home_operation::PortHomeBangCaller {
                         request: Some(request), containment: Some(containment),
                         sources: [None, return_message], resume_ip,
@@ -42575,6 +42606,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             let mut charge_info = false;
             let terminal = match &completion.result {
+                ResultSource::Demonitor { options, was_active, .. } => fixed_atom(
+                    task, heap_scope,
+                    &erly_symbols::Atom::known(if !options.info || *was_active { "true" } else { "false" }),
+                )?,
                 ResultSource::Control {
                     result: Ok(bytes),
                     binary_reply,
@@ -42760,6 +42795,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return RunningResidentMaterialization::Fatal(failure);
             }
         };
+        let demonitor = match &pending.phase {
+            Phase::Completed(completion) => match &completion.result {
+                ResultSource::Demonitor { reference, options, .. } => Some((reference.clone(), *options)),
+                _ => None,
+            },
+            _ => None,
+        };
         let request = pending
             .request
             .take()
@@ -42774,6 +42816,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return RunningResidentMaterialization::Fatal(failure);
             }
         };
+        if let Some((reference, options)) = demonitor {
+            self.process_mut().take_selected_port_monitor_origin(&reference);
+            if options.flush {
+                self.with_resident_ops(heap_scope, |residents| {
+                    residents.remove_exact_current_delivered_monitor_down(&reference)
+                });
+            }
+        }
         match terminal {
             Terminal::Word(word) => task.interp.finish_direct_port_return_word(armed, word),
             Terminal::Build(build) => {
@@ -43133,7 +43183,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             | ResidentPortCallRecipe::Connect { target, .. }
             | ResidentPortCallRecipe::Info { target, .. }
             | ResidentPortCallRecipe::GetData { target }
-            | ResidentPortCallRecipe::SetData { target, .. } => Some(target),
+            | ResidentPortCallRecipe::SetData { target, .. }
+            | ResidentPortCallRecipe::Monitor { target } => Some(target),
             _ => None,
         };
         let home_port = match home_target {
@@ -43148,10 +43199,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             None => match &recipe {
                 ResidentPortCallRecipe::Unlink { port }
                 | ResidentPortCallRecipe::Exit { port, .. } => Some(port.clone()),
+                ResidentPortCallRecipe::Demonitor { reference, .. } =>
+                    self.process().selected_port_monitor_origin(reference).map(|origin| origin.port),
                 _ => None,
             },
         };
         let original_home = match &recipe {
+            ResidentPortCallRecipe::Demonitor { reference, .. } => self.process()
+                .selected_port_monitor_origin(reference).map(|origin| (origin.port, origin.home)),
             ResidentPortCallRecipe::BoundCommand { port, home, .. } => Some((port.clone(), *home)),
             _ => match home_port {
             Some(port) => port_table.selected_port_home(&port)
@@ -43296,9 +43351,37 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
                     SelectedPortHomeCall::Call(ResidentPortCall::Exit { port: port.clone(), reason })
                 }
+                ResidentPortCallRecipe::Monitor { target } => {
+                    let reference = self.services.mint_ref();
+                    let registered_name = match target {
+                        dreamvm_interp::ResidentPortTarget::Registered(name) =>
+                            Some(dreamvm_term::AtomIndex::pack(name, 0, 0)),
+                        dreamvm_interp::ResidentPortTarget::Port(_) => None,
+                    };
+                    // The same Task seat is already admitted. Publish the
+                    // origin before enqueue so owner-exit cleanup follows the
+                    // accepted target registration in the original Home FIFO.
+                    self.process_mut().prepare_port_monitor_origin(reference.clone())
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?
+                        .commit(dreamvm_process::PortMonitorOut {
+                            home, port: port.clone(), name: registered_name.clone(),
+                        });
+                    SelectedPortHomeCall::Monitor { reference, registered_name }
+                }
+                ResidentPortCallRecipe::Demonitor { reference, options } =>
+                    SelectedPortHomeCall::Demonitor { reference, options },
                 ResidentPortCallRecipe::Unlink { .. } =>
                     SelectedPortHomeCall::Call(ResidentPortCall::Unlink { port: port.clone() }),
                 _ => unreachable!("only qualified scalar or detached-source recipes bind a Port home"),
+            };
+            let demonitor_ack = match &call {
+                SelectedPortHomeCall::Demonitor { reference, options } =>
+                    Some(crate::port_home_operation::PortHomeDemonitorQualifier {
+                        generation: self.schedule_directory_generation(),
+                        reference: reference.clone(), options: *options,
+                    }),
+                _ => None,
             };
             let completion = dreamvm_node_substrate::ResidentHostEffects::bind(
                 self.classic_datagram_home.as_ref()
@@ -43313,7 +43396,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
             return Ok(RunningSelectedPortSettlement::PortHome(
                 crate::port_home_operation::PendingResidentPortHome {
-                    port, home, request: Some(request),
+                    port, home, request: Some(request), demonitor_ack,
                     bang: None,
                     phase: crate::port_home_operation::PortHomePhase::Admission(source),
                 },
@@ -43972,7 +44055,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 };
                 return Ok(RunningSelectedPortSettlement::PortHome(
                     crate::port_home_operation::PendingResidentPortHome {
-                        port, home, request: Some(request),
+                        port, home, request: Some(request), demonitor_ack: None,
                         bang: None,
                     phase: crate::port_home_operation::PortHomePhase::Admission(source),
                     },
@@ -44990,6 +45073,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             name: registered_name.clone(),
                         });
                         origin.commit(dreamvm_process::PortMonitorOut {
+                            home: port_table.original_home(),
                             port,
                             name: registered_name,
                         });
@@ -71776,6 +71860,44 @@ impl ProcessKernel {
 
     /// Transfer the sole executed result to the original parked Port home call.
     /// Rejected sources retire only after the exact resident lease is restored.
+    #[cfg(feature = "beam")]
+    pub(crate) fn accept_port_demonitor_ack(
+        &mut self,
+        ack: dreamvm_resources::cross_sched::SelectedPortDemonitorAck,
+    ) {
+        let (caller, port, reference, resume_ip, flush, info, was_active, incident) = ack.into_parts();
+        let current = self.state.pid_directory_handle().directory_generation(&caller);
+        let generation = current.and_then(|current| {
+            if port.local_parts(self.state.identity_domain()).is_none()
+                || reference.local_parts(self.state.identity_domain()).is_none()
+            { return None; }
+            self.with_beam_task(&caller, |task| {
+                let Some(crate::task::PendingResidentMaterialization::PortHome(pending)) =
+                    task.pending_resident_materialization.as_ref() else { return None; };
+                let qualifier = pending.demonitor_ack.as_ref()?;
+                (qualifier.generation == current && qualifier.reference == reference
+                    && qualifier.options.flush == flush && qualifier.options.info == info
+                    && pending.port == port && task.interp.ip == resume_ip
+                    && pending.validates(&task.interp)
+                    && matches!(pending.phase, crate::port_home_operation::PortHomePhase::Running))
+                    .then_some(qualifier.generation)
+            }).flatten()
+        });
+        let Some(generation) = generation else {
+            if let Some(incident) = incident {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return;
+        };
+        self.accept_port_home_completion(caller, generation,
+            dreamvm_node_substrate::selected_port_home::SelectedPortHomeCompletion {
+                port, resume_ip, incident,
+                result: dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult::Demonitor {
+                    reference, options: dreamvm_port::ResidentPortDemonitorOptions { flush, info }, was_active,
+                },
+            });
+    }
+
     #[cfg(feature = "beam")]
     pub(crate) fn accept_port_home_completion(
         &mut self,

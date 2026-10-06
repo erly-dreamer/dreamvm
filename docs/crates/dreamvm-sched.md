@@ -4733,3 +4733,20 @@ the same receipt only after ordered mailbox source admission or exact
 recipient absence. Canonical close and its monitor DOWN publication wait
 for that acknowledgement. Capacity refusal retains the original queue
 credit and receipt; later retries cannot emit another closed notice.
+
+Port monitors mint their reference at the original caller and retain that exact
+reference through target-home registration and acknowledgment. The origin
+entry is admitted before enqueue so caller exit can remove an accepted target
+registration through the same Home FIFO. Demonitor acknowledges target removal
+before the caller removes its original entry and selectively flushes delivered
+DOWN messages. Destination build refusal never repeats target registration or
+removal. All membership and observer checks use the original VM identities.
+
+Demonitor acknowledgment uses the same original scheduler-control FIFO as
+accepted port-monitor DOWNs. One batch slot is admitted before target removal;
+closed ingress retires its unchanged acknowledgment after transport loans end.
+The caller keeps its original directory generation, reference and options in
+the same cold purpose and requalifies them before final removal and flush.
+Earlier DOWN build refusal restores that FIFO head ahead of the acknowledgment.
+The origin's original table placement remains available after Port retirement,
+so demonitor and owner-exit cleanup can withdraw target-side pending DOWNs.

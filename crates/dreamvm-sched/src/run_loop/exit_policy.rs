@@ -746,12 +746,6 @@ impl Scheduler {
                     }
                     self.io.eval_runners.retain(|_, runner| runner != &pid);
                 }
-                for (reference, target) in prepared.port_monitors_out() {
-                    let _ = self
-                        .io
-                        .port_table
-                        .remove_port_monitor(&target.port, reference);
-                }
                 self.cleanup_owned_ets_tables(&pid);
                 self.cleanup_owned_resources(&pid);
             }));
@@ -909,12 +903,6 @@ impl Scheduler {
                         self.io.apply_result_routes.remove(&key);
                     }
                     self.io.eval_runners.retain(|_, runner| runner != &pid);
-                }
-                for (reference, target) in prepared.port_monitors_out() {
-                    let _ = self
-                        .io
-                        .port_table
-                        .remove_port_monitor(&target.port, reference);
                 }
                 self.cleanup_owned_ets_tables(&pid);
                 self.cleanup_owned_resources(&pid);

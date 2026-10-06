@@ -903,6 +903,52 @@ impl CrossSchedMonitorObject {
     }
 }
 
+/// Original Port demonitor acknowledgment, ordered behind accepted DOWNs in
+/// the same scheduler-control FIFO. No process heap or numeric generation is
+/// carried; the caller requalifies its retained original reference and request.
+#[doc(hidden)]
+pub struct SelectedPortDemonitorAck {
+    target: Pid,
+    port: Port,
+    reference: Ref,
+    resume_ip: usize,
+    flush: bool,
+    info: bool,
+    was_active: bool,
+    incident: Option<Box<dyn std::any::Any + Send>>,
+}
+impl std::fmt::Debug for SelectedPortDemonitorAck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SelectedPortDemonitorAck")
+            .field("target", &self.target).field("port", &self.port)
+            .field("reference", &self.reference).finish_non_exhaustive()
+    }
+}
+impl SelectedPortDemonitorAck {
+    /// Retain exact original protocol identities and the first contained incident.
+    #[allow(clippy::too_many_arguments, reason = "the exact scalar protocol roles stay in one move-only acknowledgment")]
+    pub fn new(target: Pid, port: Port, reference: Ref, resume_ip: usize,
+        flush: bool, info: bool, was_active: bool, incident: Option<Box<dyn std::any::Any + Send>>) -> Self {
+        Self { target, port, reference, resume_ip, flush, info, was_active, incident }
+    }
+    /// Actual caller used by the original control router.
+    #[must_use]
+    pub fn target(&self) -> &Pid { &self.target }
+    /// Consume the original scalar roles and incident into caller requalification.
+    #[allow(clippy::type_complexity, reason = "the consuming boundary returns the exact protocol roles without an additional owner")]
+    pub fn into_parts(mut self) -> (Pid, Port, Ref, usize, bool, bool, bool, Option<Box<dyn std::any::Any + Send>>) {
+        (self.target.clone(), self.port.clone(), self.reference.clone(), self.resume_ip,
+            self.flush, self.info, self.was_active, self.incident.take())
+    }
+}
+impl Drop for SelectedPortDemonitorAck {
+    fn drop(&mut self) {
+        if let Some(incident) = self.incident.take()
+            && let Err(secondary) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+        { std::mem::forget(secondary); }
+    }
+}
+
 /// A signal destined for a process owned by a (possibly different) scheduler.
 ///
 /// A one-scheduler VM keeps every local delivery on the direct resident-owner
@@ -921,6 +967,8 @@ impl CrossSchedMonitorObject {
 /// its destination owner before publication.
 #[derive(Debug)]
 pub enum CrossSchedSignal {
+    /// Final Port demonitor fence, behind earlier DOWN records on this FIFO.
+    SelectedPortDemonitorAck(SelectedPortDemonitorAck),
     /// Access one timer on its arming scheduler after the caller's synchronous
     /// BIF trap has been installed. The requester is an identity only: this
     /// control is routed by `arming_home`, never by the requester's PID.
@@ -1169,6 +1217,9 @@ impl CrossSchedSignal {
     #[doc(hidden)]
     pub fn assert_detached_root_contract(&self) {
         match self {
+            Self::SelectedPortDemonitorAck(ack) => {
+                let _: &SelectedPortDemonitorAck = ack;
+            }
             Self::SelectedTimerAccess {
                 requester,
                 arming_home,
@@ -1899,6 +1950,7 @@ impl CrossSchedSignal {
 
             CrossSchedSignal::AutoloadReady { target } => target,
             CrossSchedSignal::PortMonitorDown(down) => down.target(),
+            CrossSchedSignal::SelectedPortDemonitorAck(ack) => ack.target(),
         }
     }
 }

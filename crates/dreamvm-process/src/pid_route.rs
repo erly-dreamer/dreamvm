@@ -230,5 +230,6 @@ fn pid_target(signal: &CrossSchedSignal) -> Option<&Pid> {
 
         CrossSchedSignal::AutoloadReady { target } => Some(target),
         CrossSchedSignal::PortMonitorDown(down) => Some(down.target()),
+        CrossSchedSignal::SelectedPortDemonitorAck(ack) => Some(ack.target()),
     }
 }

@@ -3079,6 +3079,9 @@ impl AliasMonitorMode {
 /// `dreamvm_port::PortTable`'s `monitored_by` set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortMonitorOut {
+    /// Immutable original table home, retained after the Port closes so
+    /// demonitor can remove its pending target-side DOWN through that home.
+    pub home: usize,
     /// The monitored port.
     pub port: DreamPort,
     /// `Some(Name)` when the monitor was created by a registered port name: the
@@ -3129,7 +3132,8 @@ impl PortMonitorOut {
         reason = "This exhaustive ownership contract is checked by compilation, not execution."
     )]
     fn assert_gc_field_contract(&self) {
-        let Self { port, name } = self;
+        let Self { home, port, name } = self;
+        let _: &usize = home;
         let _: &DreamPort = port;
         let _: &Option<AtomIndex> = name;
     }
@@ -9859,6 +9863,7 @@ mod migration_tests {
             .expect("origin reservation")
             .expect("local monitor ref")
             .commit(PortMonitorOut {
+                home: 0,
                 port: port.clone(),
                 name: Some(name.clone()),
             });
@@ -9866,6 +9871,7 @@ mod migration_tests {
         assert_eq!(
             process.selected_port_monitor_origin(&monitor_ref),
             Some(PortMonitorOut {
+                home: 0,
                 port: port.clone(),
                 name: Some(name.clone()),
             })
@@ -9873,6 +9879,7 @@ mod migration_tests {
         assert_eq!(
             process.take_selected_port_monitor_origin(&monitor_ref),
             Some(PortMonitorOut {
+                home: 0,
                 port,
                 name: Some(name),
             })

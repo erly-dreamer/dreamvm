@@ -10937,6 +10937,25 @@ impl ProcessState {
         posted
     }
 
+    /// Commit an already admitted original control batch to its installed home.
+    /// The existing FIFO orders this fence after earlier accepted deliveries.
+    ///
+    /// # Errors
+    /// Returns the untouched batch if the installed home or receiver is gone.
+    #[doc(hidden)]
+    pub fn route_prepared_control_to_home(
+        &self,
+        home: usize,
+        batch: dreamvm_resources::cross_sched::PreparedOwnedBatch<CrossSchedSignal>,
+    ) -> Result<(), dreamvm_resources::cross_sched::PreparedOwnedBatch<CrossSchedSignal>> {
+        let Some(outbox) = &self.cross_sched else { return Err(batch); };
+        let Some(sender) = outbox.senders.get(home) else { return Err(batch); };
+        sender.commit_prepared(batch)?;
+        outbox.record_activity();
+        if let Some(wake) = &outbox.wake_home { wake(home); }
+        Ok(())
+    }
+
     /// Route one scheduler-owned control record to an exact home.
     #[doc(hidden)]
     pub fn route_control_to_home(&self, home: usize, signal: CrossSchedSignal) -> bool {
