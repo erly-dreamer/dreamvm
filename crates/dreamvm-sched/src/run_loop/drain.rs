@@ -4538,6 +4538,11 @@ impl Scheduler {
                         (ClassicDatagramPreparation::new(command, self.io.port_table.identity_domain().clone()), return_role, data)
                     }
                     Ok(None) => {
+                        // The original admitted actor attributes this callback,
+                        // even though its Home executes outside a resident slot.
+                        // Native trap admission must not take an off-VM fallback.
+                        let _attribution = super::ProcessSlotAttributionGuard::install(
+                            &self.async_bif_vm_state, caller.clone());
                         let result = dreamvm_port::invoke_resident_port_call(
                             dreamvm_port::ResidentPortCall::Command {
                                 port: port.clone(), data: decoded, policy, return_role,

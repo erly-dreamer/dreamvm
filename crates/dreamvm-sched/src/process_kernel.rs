@@ -42951,7 +42951,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ResidentPortSettlementPlan,
         };
 
-        let (request, recipe) = request.into_recipe();
+        let (request, mut recipe) = request.into_recipe();
         let mut pending_request = PendingSelectedPortRequest::new(request);
         // Host-backed operations require the caller runtime before detaching
         // sources or admitting any lower effect. Table-only recipes do not.
@@ -42991,10 +42991,30 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let original_home = match home_port {
             Some(port) => port_table.selected_port_home(&port)
+                    .or_else(|error| match error {
+                        dreamvm_port::PortIdentityError::Storage => Err(error),
+                        dreamvm_port::PortIdentityError::NonLocalPort
+                        | dreamvm_port::PortIdentityError::NonLocalPid
+                        | dreamvm_port::PortIdentityError::NonLocalRef => Ok(None),
+                    })
                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
                 .map(|home| (port, home)),
             None => None,
         };
+        // Once bound, a source-detach retry retains this exact Port rather
+        // than resolving a replacement registered-name target next slot.
+        if let Some((port, _)) = &original_home {
+            match &mut recipe {
+                ResidentPortCallRecipe::Close { target }
+                | ResidentPortCallRecipe::Connect { target, .. }
+                | ResidentPortCallRecipe::Info { target, .. }
+                | ResidentPortCallRecipe::GetData { target }
+                | ResidentPortCallRecipe::SetData { target, .. } => {
+                    *target = dreamvm_interp::ResidentPortTarget::Port(port.clone());
+                }
+                _ => {}
+            }
+        }
         if original_home.is_some()
             && task.pending_resident_materialization.try_admit().is_err()
         {
@@ -43428,6 +43448,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 };
                 if let Some(home) = port_table.selected_port_home(&port)
+                    .or_else(|error| match error {
+                        dreamvm_port::PortIdentityError::Storage => Err(error),
+                        dreamvm_port::PortIdentityError::NonLocalPort
+                        | dreamvm_port::PortIdentityError::NonLocalPid
+                        | dreamvm_port::PortIdentityError::NonLocalRef => Ok(None),
+                    })
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
                 {
                     if task.pending_resident_materialization.try_admit().is_err() {
@@ -43825,6 +43851,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 };
                 if let Some(home) = port_table.selected_port_home(&port)
+                    .or_else(|error| match error {
+                        dreamvm_port::PortIdentityError::Storage => Err(error),
+                        dreamvm_port::PortIdentityError::NonLocalPort
+                        | dreamvm_port::PortIdentityError::NonLocalPid
+                        | dreamvm_port::PortIdentityError::NonLocalRef => Ok(None),
+                    })
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
                 {
                     if task.pending_resident_materialization.try_admit().is_err() {

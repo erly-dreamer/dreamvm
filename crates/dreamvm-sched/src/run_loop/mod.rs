@@ -5754,7 +5754,11 @@ impl Scheduler {
                                 PendingResidentMaterializationAttempt::PortHomePostlease(pending) => {
                                     task.pending_resident_materialization.set(Some(
                                         PendingResidentMaterialization::PortHome(pending)));
-                                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                    active_kernel.process_mut().status = if active_kernel.process().pending_trap.is_some() {
+                                        ProcessStatus::TrapWaiting
+                                    } else {
+                                        ProcessStatus::Waiting
+                                    };
                                     selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::PortHome(erl_pid.clone())));
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
