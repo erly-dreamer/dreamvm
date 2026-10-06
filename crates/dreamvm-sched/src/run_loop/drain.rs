@@ -4154,12 +4154,6 @@ impl Scheduler {
         use dreamvm_node_substrate::selected_port_home::{
             SelectedPortHomeCall, SelectedPortHomeCompletion,
         };
-        if request.cancellation.is_cancelled() {
-            if let Err(incident) = request.retire() {
-                crate::host_attachment::retire_panic_contained(incident);
-            }
-            return;
-        }
         let dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
             port, resume_ip, call, completion, cancellation,
         } = request;
@@ -4199,7 +4193,7 @@ impl Scheduler {
         if let Err(rejected) = completion.send_recovering(
             dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result))
         {
-            rejected.reject_process_gone();
+            rejected.into_op().reject_process_gone();
         }
         // These capabilities contain no table or callback source. The sole
         // executed result has transferred or retired outside owner loans.
