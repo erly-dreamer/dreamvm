@@ -80,7 +80,10 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     // A ProcessHandle is an address rather than a retained join result. For a
     // short-lived process, the monitor either registers before exit and sees
     // `normal`, or arrives after reclamation and sees `noproc`.
-    let fiber_reason = fiber_call.wait_blocking()?.decode::<Atom>()?;
+    let fiber_exit = fiber_call.wait_blocking()?;
+    let fiber_reason = fiber_exit
+        .as_portable_atom()
+        .ok_or("fiber exit reason is not an atom")?;
     assert!(matches!(fiber_reason.as_str(), "normal" | "noproc"));
 
     let (fiber_waiting_tx, fiber_waiting_rx) = mpsc::channel();
@@ -147,7 +150,9 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
                         // A transient child restarts after this abnormal,
                         // non-shutdown exit. The linked result board observes
                         // the same lifecycle event independently.
-                        return Err(ExitReason::stop("job_worker_retired".to_owned()));
+                        return Err(SelectedNativeExitSource::stop(
+                            "job_worker_retired".to_owned(),
+                        ));
                     }
                     Some(_) => {}
                     None => return Ok(()),
@@ -198,13 +203,17 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
                             )
                             .await
                             .map_err(|error| {
-                                ExitReason::shutdown(format!("blocking worker failed: {error}"))
+                                SelectedNativeExitSource::shutdown(format!(
+                                    "blocking worker failed: {error}"
+                                ))
                             })?;
                         async_result_board
                             .send(JobProtocol::Completed(result.clone()))
                             .await
                             .map_err(|error| {
-                                ExitReason::shutdown(format!("result delivery failed: {error}"))
+                                SelectedNativeExitSource::shutdown(format!(
+                                    "result delivery failed: {error}"
+                                ))
                             })?;
                         let _ = ctx.reply(from, result);
                     }

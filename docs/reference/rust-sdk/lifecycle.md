@@ -176,8 +176,8 @@ a call when the application needs a lifecycle result.
 
 ```rust
 let reason = worker.wait().await?;
-match reason.decode::<Atom>() {
-    Ok(reason) if reason.as_str() == "normal" => {}
+match reason.as_portable_atom() {
+    Some(reason) if reason.as_str() == "normal" => {}
     _ => report_exit(reason),
 }
 ```
