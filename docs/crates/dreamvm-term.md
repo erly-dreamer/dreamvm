@@ -644,8 +644,11 @@ and different objects retain the existing semantic comparison.
 A fitting HAMT point append may carry the process holder's exact physical
 binary-vheap baseline when new origin children alias already qualified
 same-owner words. All existing spaces and records remain in place. The new
-HAMT Store must still prove zero external lease words, and vacant cold slots,
-typed record space and existing fault gates remain required. Without a
+HAMT Store must still prove zero external lease words. An empty Store has no
+lease-bearing roots. An exactly unchanged immutable Store already reachable
+through the current map also needs no new census when both settled generation
+usage totals are zero. Changed Stores and positive usage retain the census.
+Vacant cold slots, typed record space and existing fault gates remain required. Without a
 physical baseline, the existing immediate-only eligibility and reachable
 binary scan remain unchanged.
 

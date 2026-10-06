@@ -33458,6 +33458,13 @@ impl RegionSetOwner {
             // that could retain an external lease. Its order lineage retains
             // only scalar positions, so no census scratch is needed.
             && (replacement_store.is_empty()
+                // This exact unchanged Store is already reachable through the
+                // current map root. Settled zero usage in both generations
+                // proves its immutable lease contribution is zero as well.
+                || (Arc::ptr_eq(&replacement_store, &descriptor.store)
+                    && baseline.is_some_and(|base| {
+                        base.young_binary_words == 0 && base.old_binary_words == 0
+                    }))
                 || replacement_store
                     .external_lease_census()
                     .map_err(map_map_update_point_persistent_rejection)?
