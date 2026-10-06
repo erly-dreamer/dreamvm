@@ -4778,3 +4778,11 @@ generations remain refusals. The closing purpose still owns its saved Home
 receipts, and its existing owner-exit deadline participates in the scheduler
 next-deadline calculation; absence from live observations does not make that
 terminal cleanup quiescent.
+
+Owner-exit Port-DOWN fences release after process relationship ingress accepts
+its original fanout. Before direct mailbox insertion, a later causally gated
+local Port DOWN or routed Port DOWN drains the destination's already accepted
+arrival prefix through the existing root-qualified traced installer. Refusal
+keeps the original Port source in its existing FIFO; it cannot bypass an older
+process DOWN still awaiting destination installation. No interpreter execution
+or second message queue participates in this ordering join.

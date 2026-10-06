@@ -112,6 +112,16 @@ impl Scheduler {
     pub(super) fn flush_port_monitor_downs(&mut self) {
         let local_node = self.kernel.state().local_node().clone();
         loop {
+            let older_prefix_target = {
+                let downs = self.io.port_table.guard_monitor_downs();
+                let Some(front) = downs.publishable_front() else { break; };
+                front.owner_exit_receipt.as_ref().map(|_| front.observer.clone())
+            };
+            if let Some(observer) = older_prefix_target
+                && !self.drain_older_port_down_arrivals(&observer)
+            {
+                break;
+            }
             let mut downs = self.io.port_table.guard_monitor_downs();
             let Some(front) = downs.publishable_front() else {
                 break;

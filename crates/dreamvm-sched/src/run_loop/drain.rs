@@ -920,6 +920,38 @@ impl Scheduler {
     }
 
     /// Drive at most one exact-generation resident action under its owner.
+    /// Preserve an accepted process-DOWN prefix before a later direct Port DOWN.
+    /// The original Port source stays in its existing table/raw FIFO on refusal.
+    pub(super) fn drain_older_port_down_arrivals(&mut self, observer: &DreamPid) -> bool {
+        if !self.kernel.contains_resident(observer)
+            || !self.kernel.resident_has_staged_ingress(observer)
+        {
+            return true;
+        }
+        match self.kernel.drain_selected_resident_staging_with_tracer_context(
+            observer,
+            Some(&mut self.io.port_table),
+            &crate::selected_tracer_event::SelectedTracerEventContext::new(&self.env),
+            self.id.0,
+        ) {
+            crate::process_kernel::ResidentStagedDrainOutcome::Missing => true,
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained { retirement_incident } => {
+                if retirement_incident {
+                    tracing::error!(target: "dreamvm_sched::port_delivery",
+                        "older Port-DOWN arrival prefix contains a retirement incident");
+                }
+                true
+            }
+            crate::process_kernel::ResidentStagedDrainOutcome::Fatal(fatal) => {
+                self.kernel.finish_resident_staged_fatal(observer, fatal);
+                false
+            }
+            crate::process_kernel::ResidentStagedDrainOutcome::Parked
+            | crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
+            | crate::process_kernel::ResidentStagedDrainOutcome::IntrospectBoundary { .. } => false,
+        }
+    }
+
     pub(super) fn drain_resident_signal_wakeups(&mut self) {
         let frontier = self.kernel.pending_resident_action_len();
         for _ in 0..frontier {
@@ -2735,6 +2767,9 @@ impl Scheduler {
                     },
                     reason,
                 };
+                if !self.drain_older_port_down_arrivals(&down.observer) {
+                    return Err(restore_routed_port_monitor_down(down));
+                }
                 let prepared = dreamvm_port::prepare_selected_port_monitor_down_plan(
                     &down,
                     &self.kernel.state().local_node(),
@@ -14509,6 +14544,7 @@ mod selected_apply_route_fail_close_tests {
     #[test]
     fn routed_port_down_retry_moves_the_exact_owner_then_publishes_once() {
         let mut scheduler = scheduler();
+        scheduler.kernel.claim_resident_home().expect("the proof owns the exact resident home");
         let observer = scheduler.test_admit_resident(SpawnOpts::default());
         let mref = scheduler
             .vm_identity_domain()
@@ -14539,6 +14575,25 @@ mod selected_apply_route_fail_close_tests {
         );
         assert_eq!(reason.as_portable_atom(), Some(&reason_atom));
 
+        // The process owner fanout enters the original arrival producer before
+        // the Port-DOWN fence releases. Its mailbox word is not installed yet.
+        let process_owner = scheduler.test_admit_resident(SpawnOpts::default());
+        let process_ref = scheduler.vm_identity_domain().mint_ref([93, 0, 0]).unwrap();
+        scheduler.kernel.with_resident_ops(|ops| {
+            ops.monitor(&observer, &process_owner, process_ref.clone())
+        }).expect("the observer retains the actual process monitor origin");
+        let recipe = dreamvm_process::ResidentSignalPublicationRecipe::down(
+            process_ref.clone(),
+            dreamvm_process::MonitorObject::Pid(process_owner.clone()),
+            dreamvm_term::OwnedTermCohort::new(vec![OwnedTerm::portable_atom(Atom::known("boom"))]).unwrap(),
+        ).unwrap();
+        let delivery = scheduler.kernel.state().prepare_resident_delivery_route(&observer)
+            .unwrap().unwrap().prepare_signal_recipe(recipe)
+            .unwrap_or_else(|_| panic!("the earlier process DOWN is admitted before Port DOWN"));
+        assert!(scheduler.kernel.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+        }).unwrap());
+        assert!(scheduler.kernel.resident_has_staged_ingress(&observer));
         let signal = CrossSchedSignal::PortMonitorDown(
             dreamvm_resources::CrossSchedPortMonitorDown::new(target, restored_ref, object, reason),
         );
@@ -14548,9 +14603,16 @@ mod selected_apply_route_fail_close_tests {
                 .expect("the live destination accepts the restored source")
                 .is_none()
         );
+        assert!(scheduler.kernel.drain_native_process_signals(&observer));
         let messages = take_mailbox_messages(&mut scheduler, &observer);
-        assert_eq!(messages.len(), 1);
-        let erly_etf::Term::Tuple(fields) = &messages[0] else {
+        assert_eq!(messages.len(), 2);
+        let erly_etf::Term::Tuple(process_fields) = &messages[0] else {
+            panic!("the earlier process DOWN must retain its first mailbox position")
+        };
+        assert_eq!(process_fields[1], erly_etf::Term::Reference(process_ref.to_erly()));
+        assert!(matches!(&process_fields[2], erly_etf::Term::Atom(atom) if atom.as_str() == "process"));
+        assert_eq!(process_fields[3], erly_etf::Term::Pid(process_owner.to_erly()));
+        let erly_etf::Term::Tuple(fields) = &messages[1] else {
             panic!("port DOWN publication must produce one tuple")
         };
         assert_eq!(fields.len(), 5);
