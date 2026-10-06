@@ -255,6 +255,18 @@ run() ->
     true = is_list(RootInfo),
     ok = check_disk_info(RootInfo),
 
+    %% alarm_handler permits duplicate IDs and clears one occurrence. A killed
+    %% disksup cannot run terminate, so remove its existing disk alarms before
+    %% proving restart; post-restart shutdown still must clear its own alarms.
+    BeforeKillAlarms = alarm_handler:get_alarms(),
+    lists:foreach(
+        fun({{disk_almost_full, _} = Id, _}) -> alarm_handler:clear_alarm(Id);
+           (_) -> ok
+        end,
+        BeforeKillAlarms),
+    [] = [Id || {Id, _} <- alarm_handler:get_alarms(),
+                alarm_matches(disk_almost_full, Id)],
+
     %% A permanent worker is restarted and re-registered by os_mon_sup.
     exit(DiskSup, kill),
     NewDiskSup = wait_for_restart(disksup, DiskSup, 100),

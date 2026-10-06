@@ -1243,6 +1243,15 @@ initialization arguments, so registration imposes no extra graph whitelist.
 Their internal raw service initialization uses Nil. No legacy native spawning
 callback or alternate term carrier participates.
 
+Alarm handling follows OTP's ordinary `gen_event` protocol: setting an alarm
+can retain duplicate IDs, and clearing removes one occurrence. An untrappable
+kill skips the worker's terminate callback; a restarted worker does not inherit
+its predecessor's private alarm flags. Shutdown clears the current worker's
+tracked alarms, not unowned alarms left by a killed predecessor. The real
+restart fixture normalizes predecessor alarms before kill and preserves the
+subsequent worker's alarm and terminate checks. OTP's `alarm_handler.erl` and
+`disksup.erl` define these ownership and cleanup semantics.
+
 Callback contexts borrow the VM's original monitoring configuration, bounded
 blocking pool, runtime, and the hosted process's existing cancellation receiver.
 Disk jobs retain original reply capabilities or send selected semantic sources
