@@ -5161,6 +5161,7 @@ impl Scheduler {
                 .and_then(|pending| pending.owned_return_value.take());
 
                 let mut lexical_semantic_read_used = false;
+                let mut zero_charge_lexical_root_admissions = 0usize;
 
                 let mut selected_native_fiber_wait =
                     gc_retry_seat.as_ref().expect("an admitted GC seat")[0]
@@ -5983,15 +5984,22 @@ impl Scheduler {
                                 continue;
                             }
                         };
-                                // The scoped read loan has ended and this exact root
-                                // admission committed. Renew only after positive work,
-                                // preserving the remaining canonical reduction budget.
-                                if !allocation_retry
-                                    && task.interp.fcalls > 0
-                                    && task.interp.fcalls < pre_iteration_fcalls
-                                {
-                                    lexical_semantic_read_used = false;
-                                    continue;
+                                // The read loan ended and this exact root committed.
+                                // A zero-charge admission still binds a new semantic
+                                // role. Bound those transitions across this invocation
+                                // while preserving the canonical reduction budget.
+                                if !allocation_retry && task.interp.fcalls > 0 {
+                                    if task.interp.fcalls < pre_iteration_fcalls {
+                                        lexical_semantic_read_used = false;
+                                        continue;
+                                    }
+                                    if task.interp.fcalls == pre_iteration_fcalls
+                                        && zero_charge_lexical_root_admissions < 128
+                                    {
+                                        zero_charge_lexical_root_admissions += 1;
+                                        lexical_semantic_read_used = false;
+                                        continue;
+                                    }
                                 }
                                 let attempt = if allocation_retry {
                                     active_kernel

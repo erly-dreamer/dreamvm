@@ -4106,10 +4106,13 @@ need and original charged retry, while collection keeps visiting and refreshing
 the same session roots.
 
 A completed lexical semantic root admission may continue in the same run slot
-only when its ended scoped read loan spent positive canonical reductions and
-leaves budget remaining. Only that successful admission renews the local read
-allowance. Pending work, capacity service, allocation refusal and zero-spend
-steps keep the original nominated service boundary and unchanged budget.
+when its scoped read loan has ended, the exact new root role has committed,
+and canonical reduction budget remains. Positive charged work retains its
+existing renewal path. One run-slice invocation also permits at most 128
+successful zero-charge root admissions, counted across positive steps, before
+using the original nominated service boundary. Pending work, capacity service
+and allocation refusal keep their existing retry boundary. This renewal does
+not add reductions or change the semantic work budget.
 
 ### Nested scheduler installations
 
