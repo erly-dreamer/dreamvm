@@ -20,6 +20,14 @@
 //! ordinary interpreted call. DREAM hosts those modules rather than
 //! reimplementing their controller behavior.
 //!
+//! The executor does not create primordial I/O services implicitly. For a
+//! kernel application boot on a bare scheduler, first run a separate script
+//! applying `dreamvm_user_io:ensure_init_relay/0` and
+//! `dreamvm_user_io:ensure_kernel_io_no_user/0`. The subsequent driver inherits
+//! that group leader at admission, while kernel `user_sup` owns startup of
+//! `user`. A script without those services may have its own driver as group
+//! leader, for which OTP I/O correctly raises `calling_self`.
+//!
 //! Typed [`BootExecError`] variants are extracted from the driver's exit
 //! reason. Recognized BEAM failures retain detached, inspectable terms;
 //! interpreter failures and liveness bounds use diagnostic variants.

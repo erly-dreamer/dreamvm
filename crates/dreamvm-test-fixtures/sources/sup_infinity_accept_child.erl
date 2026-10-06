@@ -1,25 +1,8 @@
-%% Supervision-tree graceful-shutdown probe: an `:infinity`-shutdown child
-%% that traps exits and is parked inside `gen_tcp:accept` (a never-resolving
-%% async-I/O BIF trap) when the supervisor stops it.
-%%
-%% This is the minimal shrink of the ThousandIsland/Bandit
-%% `application:stop/1` hang: a `proc_lib`-style worker that opens a listen
-%% socket and loops on `gen_tcp:accept(Listen, infinity)`. No client ever
-%% connects, so the accept future never resolves. On supervisor shutdown the
-%% supervisor sends `exit(Pid, shutdown)`; because the child traps exits, this
-%% becomes an `{'EXIT', _, shutdown}` message it must observe. The child is
-%% trap-parked in `accept`, with no Erlang receive boundary to absorb the
-%% signal, so on a VM that does not interrupt the blocking BIF the child never
-%% terminates and the supervisor's `terminate_children` waits forever
-%% (`shutdown => infinity` => no kill fallback).
-%%
-%% On termination (the trapped `{'EXIT', _, shutdown}`) the worker reports
-%% `{terminated, self()}` to the registered `sup_infinity_collector` so the
-%% driver can assert the shutdown actually ran the teardown, not just unblocked.
-%%
-%% OTP 29.0.1: an exit signal aborts a process blocked in a BIF, so this
-%% terminates cleanly. DREAM models `accept` as a Rust-level trap, so the
-%% scheduler must abandon the trap on an observable exit signal to match.
+%% An infinity-shutdown supervisor child traps exits and blocks in accept.
+%% Pinned OTP prim_inet:accept0/3 receives only inet_async replies, so trapped
+%% shutdown does not unblock accept. A fatal kill releases the supervisor's
+%% wait. Readiness is emitted after the nonblocking EXIT check, immediately
+%% before accept, so the driver can synchronize the real parked boundary.
 -module(sup_infinity_accept_child).
 
 -export([start_link/0]).
@@ -41,11 +24,9 @@ loop(Listen) ->
         {'EXIT', _From, Reason} ->
             terminate(Listen, Reason)
     after 0 ->
-        %% Block in the async accept trap. With no incoming connection this
-        %% future never resolves; only an exit signal (which on OTP aborts the
-        %% BIF) can wake us. The interrupted accept returns `{error, closed}`,
-        %% sending us back to the top of the loop where the trapped
-        %% `{'EXIT', _, shutdown}` message is now waiting.
+        %% No other blocking step follows readiness before accept. A trapped
+        %% shutdown remains queued in the selective prim_inet accept receive.
+        sup_infinity_collector ! {accept_ready, self()},
         case gen_tcp:accept(Listen, infinity) of
             {ok, Sock} ->
                 gen_tcp:close(Sock),

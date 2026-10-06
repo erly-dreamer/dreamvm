@@ -177,6 +177,29 @@ fn inets_boot_httpd_httpc_roundtrip() {
     // Empirically a 100M cap completes well under one minute on this hardware.
     // The default 1M is intentionally tight to surface boot-time regressions
     // early; the 100x bump here is specific to the inets round-trip depth.
+    // The boot driver inherits its group leader when it is admitted. Prepare
+    // the shipped init relay and kernel I/O before starting the kernel script;
+    // kernel user_sup remains responsible for registering user.
+    let io_bootstrap = BootScript {
+        name: "inets_probe_kernel_io".into(),
+        version: "1.0".into(),
+        instructions: vec![
+            BootInstruction::Apply(ApplyEntry {
+                module: atom("dreamvm_user_io"),
+                function: atom("ensure_init_relay"),
+                args: vec![],
+            }),
+            BootInstruction::Apply(ApplyEntry {
+                module: atom("dreamvm_user_io"),
+                function: atom("ensure_kernel_io_no_user"),
+                args: vec![],
+            }),
+        ],
+    };
+    BootExecutor::new(&mut sched)
+        .run(&io_bootstrap)
+        .expect("canonical init relay and kernel I/O bootstrap");
+
     let outcome = BootExecutor::new(&mut sched)
         .with_apply_slot_budget(100_000_000)
         .run(&script);

@@ -93,6 +93,29 @@ fn inets_with_active_check() {
         .expect("tokio runtime");
     let _guard = runtime.handle().enter();
 
+    // The boot driver inherits its group leader when it is admitted. Prepare
+    // the shipped init relay and kernel I/O before starting the kernel script;
+    // kernel user_sup remains responsible for registering user.
+    let io_bootstrap = BootScript {
+        name: "inets_with_active_check_kernel_io".into(),
+        version: "1.0".into(),
+        instructions: vec![
+            BootInstruction::Apply(ApplyEntry {
+                module: atom("dreamvm_user_io"),
+                function: atom("ensure_init_relay"),
+                args: vec![],
+            }),
+            BootInstruction::Apply(ApplyEntry {
+                module: atom("dreamvm_user_io"),
+                function: atom("ensure_kernel_io_no_user"),
+                args: vec![],
+            }),
+        ],
+    };
+    BootExecutor::new(&mut sched)
+        .run(&io_bootstrap)
+        .expect("canonical init relay and kernel I/O bootstrap");
+
     let outcome = BootExecutor::new(&mut sched)
         .with_apply_slot_budget(50_000_000)
         .run(&script);

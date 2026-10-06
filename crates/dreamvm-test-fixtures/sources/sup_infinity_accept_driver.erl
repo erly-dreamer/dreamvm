@@ -1,19 +1,8 @@
-%% Driver for the supervision-tree graceful-shutdown probe (the minimal shrink
-%% of the ThousandIsland/Bandit `application:stop/1` hang).
-%%
-%% Starts the supervisor (whose single `:infinity`-shutdown child traps exits
-%% and parks in `gen_tcp:accept`), waits for the child to be parked, then stops
-%% the supervisor with `exit(SupPid, shutdown)` and blocks on the supervisor's
-%% own DOWN. On OTP this completes: the supervisor sends `exit(Child, shutdown)`,
-%% the child's blocked accept is aborted, the trapped `{'EXIT', _, shutdown}`
-%% runs `terminate/2` (reporting `{terminated, Child}` here), and the supervisor
-%% exits. On a VM that does not interrupt the trap-parked child, the supervisor
-%% hangs in `terminate_children` forever and this driver never returns.
-%%
-%% Returns `pass` once BOTH the child's terminate report arrives AND the
-%% supervisor's DOWN is observed -- proving the graceful teardown actually ran,
-%% not merely that the call unblocked. A timeout returns the failure atom so the
-%% Rust harness fails with a clear cause rather than wedging the test process.
+%% Synchronize an infinity child parked in accept before stopping its supervisor.
+%% The trapped shutdown remains queued and the supervisor remains alive.
+%% Explicitly killing the child then allows supervisor shutdown to complete.
+%% The queued EXIT and absence of a terminate report distinguish trapped
+%% signal delivery from fatal cancellation. Pinned OTP 29.0.5 proves this law.
 -module(sup_infinity_accept_driver).
 
 -export([run/0]).
@@ -30,31 +19,42 @@ run() ->
     [{acceptor, ChildPid, worker, _}] = supervisor:which_children(SupPid),
     true = is_pid(ChildPid),
 
-    %% The child opens its listen socket and blocks in `gen_tcp:accept` in
-    %% `init/0` synchronously before `start_link` returns, so by the time
-    %% `which_children` answers the child is already trap-parked in accept --
-    %% no explicit "wait until accepting" poll is needed.
+    receive {accept_ready, ChildPid} -> ok after 5000 -> error(child_not_ready) end,
+    wait_accept(ChildPid, 500),
 
-    %% Monitor the supervisor and stop it. `exit(SupPid, shutdown)` drives the
-    %% same OTP teardown path `application:stop` uses for a `start_permanent`
-    %% app: the supervisor traps it, runs `terminate_children`, sends
-    %% `exit(ChildPid, shutdown)`, and waits for the child to terminate.
+    %% Infinity shutdown has no supervisor kill fallback.
     Ref = monitor(process, SupPid),
     exit(SupPid, shutdown),
 
-    %% The child's terminate/2 must run (proves graceful teardown, not a kill):
-    %% on a VM that does not interrupt the trap-parked accept, this report never
-    %% arrives and the test times out.
-    receive
-        {terminated, ChildPid} -> ok
-    after 5000 ->
-        throw(child_terminate_never_ran)
-    end,
+    %% A trapped shutdown is queued while the real accept remains blocked.
+    %% The infinity child prevents supervisor completion until a fatal kill.
+    wait_shutdown(ChildPid, SupPid, 500),
+    true = is_process_alive(SupPid),
+    receive {terminated, ChildPid} -> error(unexpected_terminate) after 0 -> ok end,
+    exit(ChildPid, kill),
 
-    %% The supervisor must actually exit (proves the stop returned).
+    %% Fatal child termination lets the existing supervisor shutdown finish.
     receive
         {'DOWN', Ref, process, SupPid, _Reason} -> ok
     after 5000 ->
         throw(supervisor_never_terminated)
     end,
     pass.
+
+wait_accept(_, 0) -> error(child_not_parked);
+wait_accept(Pid, N) ->
+    case process_info(Pid, status) of
+        {status, waiting} -> ok;
+        _ -> timer:sleep(10), wait_accept(Pid, N - 1)
+    end.
+
+wait_shutdown(_, _, 0) -> error(shutdown_not_queued);
+wait_shutdown(Pid, SupPid, N) ->
+    case process_info(Pid, [status, messages]) of
+        [{status, waiting}, {messages, Messages}] ->
+            case lists:member({'EXIT', SupPid, shutdown}, Messages) of
+                true -> ok;
+                false -> timer:sleep(10), wait_shutdown(Pid, SupPid, N - 1)
+            end;
+        _ -> timer:sleep(10), wait_shutdown(Pid, SupPid, N - 1)
+    end.
