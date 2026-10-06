@@ -4,17 +4,14 @@
 //! test-server processes.
 //!
 //! The probe covers `os:timestamp/0`, `init:script_id/0`,
-//! `code:objfile_extension/0`, and formatted output through a `prim_file`
-//! device.
-//!
-//! It also calls `ct_logs:log_timestamp/1` in the logger process.
+//! `code:objfile_extension/0`, and formatted iodata written through a raw
+//! `prim_file` descriptor, including refusal by the process-based I/O API.
 //!
 //! ## OTP source citations
 //!
 //! - `kernel/src/os.erl:284` -- `os:timestamp/0` NIF stub
 //! - `erts/preloaded/src/init.erl:402` -- `init:script_id/0`
 //! - `kernel/src/code.erl:541-542` -- `code:objfile_extension/0`
-//! - `ct_logs.erl:85,780` -- timestamp macro and logger startup
 //!
 //! ## Skips cleanly when OTP is unavailable
 //!
@@ -57,18 +54,15 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
 ///
 /// Steps:
 /// - `os:timestamp/0` returns a valid timestamp triple.
-/// - `init:script_id/0` returns the script identifier and OTP release.
+/// - `init:script_id/0` returns the actual boot script name and version.
 /// - `code:objfile_extension/0` returns the charlist `".beam"`.
-/// - `io:format/3` writes through a `prim_file` device rather than stdout.
-/// - `ct_logs:log_timestamp/1` runs in the logger process.
+/// - A raw `prim_file` descriptor refuses `io:format/3` as OTP does.
+/// - Formatted iodata written with `prim_file:write/2` preserves its bytes.
 ///
 /// Run with:
 ///
 ///   cargo test -p dreamvm --test ct_util_probe common_test_runtime_smoke
 ///
-/// Or for a full dispatch trace:
-///
-///   DREAMVM_TRACE_DISPATCH=1 cargo test -p dreamvm --test ct_util_probe common_test_runtime_smoke -- --nocapture
 #[test]
 fn common_test_runtime_smoke() {
     let Ok(otp) = OtpInstallation::discover() else {
@@ -154,7 +148,7 @@ fn common_test_runtime_smoke() {
         panic!(
             "Common Test runtime smoke probe failed.\n\
              Steps: os:timestamp/0 / init:script_id/0 / code:objfile_extension/0 \
-             / io:format/3+prim_file / ct_logs:log_timestamp/1\n\
+             / raw prim_file formatted output\n\
              First failure:\n  {e}\n  {detail}"
         );
     }
