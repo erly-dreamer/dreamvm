@@ -42,12 +42,7 @@ struct BootReasonDisplay<'reason>(&'reason OwnedTerm);
 
 impl std::fmt::Display for BootReasonDisplay<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        {
-            match dreamvm_etf::owned_to_etf(self.0.clone()) {
-                Ok(term) => write!(formatter, "{term:?}"),
-                Err(_) => write!(formatter, "{:?}", self.0),
-            }
-        }
+        dreamvm_nif::format_owned_reason(self.0, formatter)
     }
 }
 
@@ -121,6 +116,9 @@ pub enum BootExecError {
     },
 
     /// `apply` raised an uncaught exception.
+    ///
+    /// Display renders its immutable caught reason with bounded BEAM term
+    /// notation, with explicit markers when unavailable or truncated.
     #[error(
         "boot script: apply {module}:{function}/{arity} failed: {}",
         boot_reason_display(reason)

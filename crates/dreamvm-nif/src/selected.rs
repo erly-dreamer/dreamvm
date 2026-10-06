@@ -54,6 +54,21 @@ impl std::fmt::Display for BeamException {
 
 impl std::error::Error for BeamException {}
 
+/// Write a bounded human-readable diagnostic over an immutable owned reason.
+///
+/// This uses the same limits and unavailable markers as [`BeamException`]'s
+/// display. It preserves the source and does not export resource identities.
+///
+/// # Errors
+/// Returns the destination formatter's error if writing the diagnostic fails.
+#[doc(hidden)]
+pub fn format_owned_reason(
+    reason: &OwnedTerm,
+    formatter: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    crate::exception_format::reason(reason, formatter)
+}
+
 /// Runtime helpers used by selected derive expansions.
 #[doc(hidden)]
 pub mod __private {

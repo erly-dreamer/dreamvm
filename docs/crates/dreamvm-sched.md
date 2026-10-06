@@ -3856,7 +3856,10 @@ Protocol decoding inspects only the tuple root, its fixed tag and scalar
 metadata roles through bounded canonical projections. The reason role keeps
 its exact immutable backing, including native resources and magic references;
 it is not serialized to classify a directive failure. Diagnostic formatting
-is separate from this protocol recognition.
+is separate from this protocol recognition. Boot reasons use the existing
+bounded canonical native-boundary formatter, preserving the original source
+without a whole-graph ETF conversion or Rust Debug fallback. Truncation and
+unavailable native values have explicit diagnostic markers.
 Missing driver wiring, interpreter crashes, drained-run-queue wedges, slot
 budgets, and spawn-loop watchdogs use separate diagnostic variants. Callers
 must not infer a failure class by parsing `Display` output.
