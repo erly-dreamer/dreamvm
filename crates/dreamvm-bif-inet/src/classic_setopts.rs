@@ -83,6 +83,27 @@ fn parse(id: u8, value: i32, cursor: &mut &[u8]) -> Result<Option<O>, ()> {
         11 => O::Udp(crate::udp::SelectedUdpSetOpt::MulticastIf(unsigned)),
         12 => O::Udp(crate::udp::SelectedUdpSetOpt::MulticastTtl(unsigned)),
         13 => O::Udp(crate::udp::SelectedUdpSetOpt::MulticastLoop(boolean)),
+        14 | 15 => {
+            let Some(index) = take_word(cursor) else { return Ok(None); };
+            let membership = match value {
+                1 => {
+                    let Some(group) = take_word(cursor) else { return Ok(None); };
+                    let Some(interface) = take_word(cursor) else { return Ok(None); };
+                    crate::udp::SelectedUdpMembership::V4 {
+                        group: std::net::Ipv4Addr::from(group.to_be_bytes()),
+                        interface: std::net::Ipv4Addr::from(interface.to_be_bytes()), index,
+                    }
+                }
+                2 => {
+                    if cursor.len() < 16 { return Ok(None); }
+                    let group = std::net::Ipv6Addr::from(<[u8;16]>::try_from(&cursor[..16]).expect("checked IPv6 membership"));
+                    *cursor = &cursor[16..];
+                    crate::udp::SelectedUdpMembership::V6 { group, index }
+                }
+                _ => return Ok(None),
+            };
+            O::Udp(crate::udp::SelectedUdpSetOpt::Membership { join: id == 14, membership })
+        }
         16 => kernel(K::Ipv6Only(boolean)), 17 | 18 => kernel(K::ReusePort(boolean)),
         19 => O::Action(A::Other),
         20 => soft(S::Buffer(unsigned.max(1))), 21 => soft(S::Header(unsigned)),
@@ -125,8 +146,25 @@ fn parse(id: u8, value: i32, cursor: &mut &[u8]) -> Result<Option<O>, ()> {
             kernel(K::Raw { level: value, optname: name as i32, value: bytes })
         }
         35 => O::Action(A::SendTimeoutClose(boolean)), 36 => soft(S::HighMsgqWatermark(unsigned)),
-        37 => soft(S::LowMsgqWatermark(unsigned)), 39 => soft(S::ShowEconnreset(boolean)),
+        37 => soft(S::LowMsgqWatermark(unsigned)),
+        38 => {
+            if value < 0 || cursor.len() < unsigned as usize { return Ok(None); }
+            let size = unsigned as usize;
+            let mut bytes = Vec::new(); bytes.try_reserve_exact(size).map_err(|_| ())?;
+            bytes.extend_from_slice(&cursor[..size]); *cursor = &cursor[size..];
+            soft(S::NetNamespace(Arc::from(bytes)))
+        }
+        39 => soft(S::ShowEconnreset(boolean)),
         40 => soft(S::LineDelimiter(unsigned as u8)), 41 => kernel(K::Tclass(unsigned)),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        42 => {
+            if value < 0 || cursor.len() < unsigned as usize || unsigned as usize > libc::IFNAMSIZ { return Ok(None); }
+            let size = unsigned as usize;
+            let mut bytes = Vec::new(); bytes.try_reserve_exact(libc::IFNAMSIZ).map_err(|_| ())?;
+            bytes.resize(libc::IFNAMSIZ, 0); bytes[..size].copy_from_slice(&cursor[..size]);
+            *cursor = &cursor[size..];
+            kernel(K::BindToDevice(bytes))
+        }
         43 => kernel(K::RecvTos(boolean)), 44 => kernel(K::RecvTclass(boolean)),
         46 => kernel(K::Ttl(unsigned)), 47 => kernel(K::RecvTtl(boolean)),
         48 => O::Kernel(K::NoPush(boolean), Some(S::Nopush(boolean))), 49 => soft(S::ReadAhead(boolean)),

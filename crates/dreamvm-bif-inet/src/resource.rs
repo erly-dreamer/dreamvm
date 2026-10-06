@@ -1524,6 +1524,8 @@ pub enum PacketMode {
 /// initial state for a `gen_tcp` socket.
 #[derive(Clone, Debug)]
 pub struct SoftOpts {
+    /// Original driver network namespace bytes, including any embedded NUL.
+    pub(crate) namespace: Option<std::sync::Arc<[u8]>>,
     /// `{mode, binary | list}` (and the bare `binary` / `list` aliases).
     /// `true` == binary. Default binary for `gen_tcp` (`inet:translate` adds
     /// `{mode, binary}` from a bare `binary`, `inet.erl:3130`). Honoured on both
@@ -1687,6 +1689,7 @@ pub struct SoftOpts {
 impl Default for SoftOpts {
     fn default() -> Self {
         SoftOpts {
+            namespace: None,
             // OTP's `gen_tcp` default is *list* mode: a socket opened without an
             // explicit `binary` / `{mode, binary}` option delivers byte-list
             // payloads. (`inet:getopts(L, [mode])` on a bare

@@ -1176,6 +1176,7 @@ pub(crate) enum ConnectKernelOpt {
     KeepInterval(u32),
     KeepCount(u32),
     UserTimeout(u32),
+    BindToDevice(Vec<u8>),
     Raw {
         level: i32,
         optname: i32,
@@ -1189,7 +1190,7 @@ impl ConnectKernelOpt {
     pub(crate) fn propagates_setopt_error(&self) -> bool {
         matches!(
             self,
-            Self::Priority(_)
+            Self::BindToDevice(_) | Self::Priority(_)
                 | Self::Tos(_)
                 | Self::Tclass(_)
                 | Self::Ttl(_)
@@ -1224,6 +1225,12 @@ impl ConnectKernelOpt {
             Self::KeepInterval(value) => socket_set_keepintvl(fd, *value),
             Self::KeepCount(value) => socket_set_keepcnt(fd, *value),
             Self::UserTimeout(value) => socket_set_user_timeout(fd, *value),
+            Self::BindToDevice(bytes) => {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                { crate::raw_sockopt::raw_setsockopt(fd, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, bytes)?; }
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                { return Err(std::io::Error::from(std::io::ErrorKind::Unsupported)); }
+            },
             Self::Raw {
                 level,
                 optname,
@@ -4571,6 +4578,7 @@ pub(crate) enum SetoptsEntry {
 /// the `SoftOpts` store; round-tripped by `getopts`. See [`crate::resource::SoftOpts`]
 /// for the per-field OTP citations and modeled behavior.
 pub(crate) enum SoftOptSet {
+    NetNamespace(std::sync::Arc<[u8]>),
     /// `{mode, binary|list}` / bare `binary` / bare `list`. `true` == binary.
     BinaryMode(bool),
     /// `{packet, _}` framing mode.
@@ -4627,6 +4635,7 @@ pub(crate) enum SoftOptSet {
 /// driver, where the same `inet_set_opts` code runs at open and at setopts.
 pub(crate) fn apply_soft_opt(so: &mut crate::resource::SoftOpts, set: &SoftOptSet) {
     match set {
+        SoftOptSet::NetNamespace(value) => so.namespace = Some(std::sync::Arc::clone(value)),
         SoftOptSet::BinaryMode(b) => so.binary_mode = *b,
         SoftOptSet::Packet(p) => so.packet = p.clone(),
         // Explicit `{buffer, N}` pins the value and sets the

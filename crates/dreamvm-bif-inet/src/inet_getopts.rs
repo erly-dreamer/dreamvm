@@ -1119,6 +1119,14 @@ pub(crate) fn classic_control_getopts(
             }
             continue;
         }
+        if id == 38 {
+            if let Some(bytes) = &snapshot.soft.namespace {
+                let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+                if reply.len() + 5 + end > LIMIT { return Err(Error::Driver("einval")); }
+                reply.push(id); reply.extend_from_slice(&(end as u32).to_be_bytes()); reply.extend_from_slice(&bytes[..end]);
+            }
+            continue;
+        }
         let name = match id {
             0 => "reuseaddr", 1 => "keepalive", 2 => "dontroute", 3 => "linger",
             4 => "broadcast", 6 => "sndbuf", 7 => "recbuf", 8 => "priority",
@@ -1137,6 +1145,16 @@ pub(crate) fn classic_control_getopts(
             53 => "keepintvl", 54 => "user_timeout", 99 => "debug",
             _ => return Err(Error::Driver("einval")),
         };
+        if id == 45 {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let Some(bytes) = classic_pktoptions(resource)? {
+                if reply.len() + 5 + bytes.len() > LIMIT { return Err(Error::Driver("einval")); }
+                reply.push(id); reply.extend_from_slice(&(bytes.len() as u32).to_be_bytes()); reply.extend_from_slice(&bytes);
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            return Err(Error::Driver("einval"));
+            continue;
+        }
         let outcome = if id == 40 {
             GetoptOutcome::Value(Value::Integer(i64::from(snapshot.soft.line_delimiter)))
         } else { getopts_pair(name, &snapshot.state()) };
@@ -1145,11 +1163,6 @@ pub(crate) fn classic_control_getopts(
             GetoptOutcome::Omit => continue,
             GetoptOutcome::Unknown => return Err(Error::Driver("einval")),
         };
-        if id == 45 {
-            reply.push(id);
-            reply.extend_from_slice(&0_u32.to_be_bytes());
-            continue;
-        }
         if id == 22 {
             let (mode, count) = match snapshot.active {
                 ActiveMode::Passive => (0_u32, None), ActiveMode::True => (1, None),
@@ -1199,4 +1212,61 @@ fn control_word(value: &Value, id: u8) -> Result<u32, crate::classic_control::Cl
         }),
         _ => Err(Error::Driver("einval")),
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn classic_pktoptions(resource: &dreamvm_term::ResourceRef)
+    -> Result<Option<Vec<u8>>, crate::classic_control::ClassicControlFailure>
+{
+    use crate::classic_control::ClassicControlFailure as Error;
+    use crate::resource::Endpoint;
+    let endpoint = if let Some(socket) = crate::tcp::lookup_socket(resource) {
+        socket.with_value(|state| state.clone_inner().local_addr.clone()).ok().flatten()
+    } else if let Some(listener) = crate::tcp::lookup_listener(resource) {
+        listener.with_value(|state| state.local_addr()).ok()
+    } else { crate::udp::try_udp_local_addr(resource) }.ok_or(Error::Driver("einval"))?;
+    let (level, name) = match endpoint {
+        Endpoint::Inet(address) if address.is_ipv4() => (libc::IPPROTO_IP, libc::IP_PKTOPTIONS),
+        Endpoint::Inet(_) => (libc::IPPROTO_IPV6, libc::IPV6_2292PKTOPTIONS),
+        Endpoint::Unix(_) => return Err(Error::Driver("einval")),
+    };
+    let align = std::mem::size_of::<usize>();
+    let header = std::mem::size_of::<libc::cmsghdr>();
+    let aligned = |size: usize| (size + align - 1) & !(align - 1);
+    let capacity = 2 * (aligned(header) + aligned(4));
+    let mut bytes = Vec::new(); bytes.try_reserve_exact(capacity).map_err(|_| Error::Storage)?;
+    bytes.resize(capacity, 0);
+    let Some(Some(bytes)) = read_raw(resource, level, name, bytes).map_err(|_| Error::Storage)? else { return Ok(None); };
+    let mut output = Vec::new(); output.try_reserve_exact(10).map_err(|_| Error::Storage)?;
+    let mut cursor = bytes.as_slice();
+    while cursor.len() >= header {
+        let length = usize::from_ne_bytes(cursor[..align].try_into().expect("native cmsghdr length"));
+        if length < aligned(header) || length > cursor.len() { return Err(Error::Driver("einval")); }
+        let level_offset = std::mem::offset_of!(libc::cmsghdr, cmsg_level);
+        let type_offset = std::mem::offset_of!(libc::cmsghdr, cmsg_type);
+        let level = i32::from_ne_bytes(cursor[level_offset..level_offset+4].try_into().expect("native cmsghdr level"));
+        let kind = i32::from_ne_bytes(cursor[type_offset..type_offset+4].try_into().expect("native cmsghdr type"));
+        let id = match (level, kind) {
+            (libc::IPPROTO_IP, libc::IP_TOS | libc::IP_RECVTOS) => Some(9),
+            (libc::IPPROTO_IP, libc::IP_TTL | libc::IP_RECVTTL) => Some(46),
+            (libc::IPPROTO_IPV6, libc::IPV6_TCLASS | libc::IPV6_RECVTCLASS) => Some(41),
+            _ => None,
+        };
+        if let Some(id) = id {
+            let payload = &cursor[aligned(header)..length];
+            let value = match payload.len() {
+                1 => u32::from(payload[0]),
+                2 => u32::from(u16::from_ne_bytes(payload.try_into().expect("native u16 cmsg"))),
+                4 => u32::from_ne_bytes(payload.try_into().expect("native u32 cmsg")),
+                8 => u64::from_ne_bytes(payload.try_into().expect("native u64 cmsg")) as u32,
+                _ => 0,
+            };
+            output.try_reserve(5).map_err(|_| Error::Storage)?;
+            output.push(id); output.extend_from_slice(&value.to_be_bytes());
+        }
+        let next = aligned(length);
+        if next >= cursor.len() { break; }
+        cursor = &cursor[next..];
+    }
+    Ok(Some(output))
 }
