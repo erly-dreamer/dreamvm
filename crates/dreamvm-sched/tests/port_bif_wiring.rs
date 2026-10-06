@@ -829,6 +829,13 @@ fn bang_operator_to_port_malformed_surfaces_badsig_exit_to_trapping_owner() {
 #[cfg(feature = "test-observability")]
 #[test]
 fn classic_port_original_home_serves_sibling_and_owner_exit() {
+    for parent_home in [0, 1] {
+        check_classic_port_original_home(parent_home);
+    }
+}
+
+#[cfg(feature = "test-observability")]
+fn check_classic_port_original_home(parent_home: usize) {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("the pinned OTP paths supply genuine inet wrappers");
     let runtime = tokio::runtime::Runtime::new().expect("socket callback runtime");
@@ -844,15 +851,17 @@ fn classic_port_original_home_serves_sibling_and_owner_exit() {
     let owner = primary
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("activate exact socket differential owner");
-    let set =
-        dreamvm_sched::SchedulerSet::build_with_home_of(primary, 2, std::sync::Arc::new(|_| 0));
+    let set = dreamvm_sched::SchedulerSet::build_with_home_of(
+        primary,
+        2,
+        std::sync::Arc::new(move |_| parent_home),
+    );
     let mut schedulers = set.into_schedulers();
-    let initial_sibling = schedulers[1].test_resident_pids();
-    let entry_function = schedulers[0]
+    let entry_function = schedulers[parent_home]
         .atom_table()
         .intern("run_home")
         .expect("intern original-home entry");
-    let entry = schedulers[0].spawn_activated_module(
+    let entry = schedulers[parent_home].spawn_activated_module(
         owner,
         EntryPoint {
             function: entry_function,
@@ -860,14 +869,17 @@ fn classic_port_original_home_serves_sibling_and_owner_exit() {
         },
         SpawnOpts::default(),
     );
-    assert!(schedulers[0].test_contains_resident(&entry));
-    assert!(!schedulers[1].test_contains_resident(&entry));
+    assert!(schedulers[parent_home].test_contains_resident(&entry));
+    assert!(!schedulers[1 - parent_home].test_contains_resident(&entry));
+    // Capture after spawning the parent, which is itself on Home 1 in the
+    // local case. Only the subsequent explicitly Home-1 child is new.
+    let initial_sibling = schedulers[1].test_resident_pids();
     // Observe target admission before the next caller slot can accept the
-    // spawn reply and send the sockets to the child, as in the existing
-    // cross-home spawn_request proof.
+    // spawn reply. The same fixture exercises routed commands with the
+    // parent on Home 0 and local commands with the parent on Home 1.
     let mut child = None;
     for _ in 0..20_000 {
-        match schedulers[0].run_one() {
+        match schedulers[parent_home].run_one() {
             RunResult::Exception(pid, error) if pid == entry => {
                 panic!(
                     "original-home setup raised: {:?}",
@@ -882,7 +894,9 @@ fn classic_port_original_home_serves_sibling_and_owner_exit() {
             }
             _ => {}
         }
-        let _ = schedulers[1].run_one();
+        if parent_home != 1 {
+            let _ = schedulers[1].run_one();
+        }
         child = schedulers[1]
             .test_resident_pids()
             .into_iter()
