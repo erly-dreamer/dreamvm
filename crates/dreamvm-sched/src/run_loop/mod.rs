@@ -1945,8 +1945,7 @@ impl BeamSlotDriver<'_> {
                     crate::host_attachment::retire_panic_contained(next);
                 }
             }
-            let retired =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port_data)));
+            let retired = port_data.retire();
             if let Err(next) = retired {
                 if incident.is_none() {
                     incident = Some(next);
@@ -1995,7 +1994,9 @@ impl BeamSlotDriver<'_> {
             .shutdown_close_ports_for_owner(&term_pid, |closed| {
                 let (port, _owner, port_data) = closed.into_parts();
                 let _ = active.services().unregister_port(&port);
-                drop(port_data);
+                if let Err(incident) = port_data.retire() {
+                    std::panic::resume_unwind(incident);
+                }
             })
             .expect("the active halt owner remains in the local identity domain");
         if let Some(incident) = incident {

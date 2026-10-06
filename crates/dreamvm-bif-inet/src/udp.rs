@@ -2153,7 +2153,7 @@ pub(crate) fn close_selected_udp_resource(resource: &dreamvm_term::ResourceRef) 
 /// its `Notified` after `notify_waiters` has already run still observes the
 /// close from the flag rather than parking on a descriptor no BEAM process can
 /// reach. See [`UdpInner::shutdown`] for why the wakeup is a broadcast.
-fn udp_socket_close(inner: &UdpInner) {
+pub(crate) fn udp_socket_close(inner: &UdpInner) {
     {
         let _state = inner
             .reconnect

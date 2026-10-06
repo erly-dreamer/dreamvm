@@ -198,7 +198,7 @@ pub use inbox::{
     ArrivalIngress, ArrivalOwnerClaim, ArrivalWakeClaim, ArrivalWakeNotice,
     GuardedResidentRootlessStagedPublication, GuardedResidentStagedDrain,
     GuardedResidentStagedFront, GuardedResidentStagedPublication, OwnerLocalArrivalCommit,
-    PreparedArrivalOwnerAction, PreparedOwnerLocalArrivalBatch,
+    PreparedArrivalOwnerAction, PreparedOwnerLocalArrivalBatch, PreparedOwnerLocalArrivalStorage,
     ResidentRootlessStagedFrontPreparation, ResidentStagedFrontPreparation,
     RoutedArrivalOwnerClaim,
 };

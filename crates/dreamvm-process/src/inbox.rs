@@ -8588,6 +8588,23 @@ impl PreparedArrivalOwnerClaimStorage {
 }
 
 /// Sole cold storage for an owner-local arrival frontier.
+/// Allocation-complete storage for an existing owner-local arrival purpose.
+/// It retains no signal, resident word, or alternate target membership.
+#[doc(hidden)]
+pub struct PreparedOwnerLocalArrivalStorage {
+    storage: PreparedArrivalOwnerClaimStorage,
+    state: OwnerLocalArrivalState,
+}
+
+impl PreparedOwnerLocalArrivalStorage {
+    pub(crate) fn try_new() -> Result<Self, ()> {
+        Ok(Self {
+            storage: PreparedArrivalOwnerClaimStorage::try_new()?,
+            state: OwnerLocalArrivalState::try_new()?,
+        })
+    }
+}
+
 struct OwnerLocalArrivalState(Box<[ArrivalIngressState; 1]>);
 
 impl OwnerLocalArrivalState {
@@ -8759,21 +8776,26 @@ impl ArrivalOwnerClaim {
         target: dreamvm_term::Pid,
         batch: PreparedOwnerLocalArrivalBatch,
     ) -> Result<Self, PreparedOwnerLocalArrivalBatch> {
-        let storage = match PreparedArrivalOwnerClaimStorage::try_new() {
-            Ok(storage) => storage,
+        let prepared = match PreparedOwnerLocalArrivalStorage::try_new() {
+            Ok(prepared) => prepared,
             Err(()) => return Err(batch),
         };
-        let mut state = match OwnerLocalArrivalState::try_new() {
-            Ok(state) => state,
-            Err(()) => return Err(batch),
-        };
+        Ok(Self::new_owner_local_prepared(target, batch, prepared))
+    }
+
+    pub(crate) fn new_owner_local_prepared(
+        target: dreamvm_term::Pid,
+        batch: PreparedOwnerLocalArrivalBatch,
+        prepared: PreparedOwnerLocalArrivalStorage,
+    ) -> Self {
+        let PreparedOwnerLocalArrivalStorage { storage, mut state } = prepared;
         let exact_target = target.clone();
         state.wake = ArrivalWakeState::OwnerClaimed(1);
         let mut owner = storage.install(ArrivalOwnerClaimKind::OwnerLocal { target, state });
         owner
             .append_owner_local(&exact_target, batch)
             .unwrap_or_else(|_| panic!("a fresh local arrival owner accepts its first batch"));
-        Ok(owner)
+        owner
     }
 
     pub(crate) fn append_owner_local(
@@ -9158,6 +9180,27 @@ pub enum OwnerLocalArrivalCommit {
 }
 
 impl PreparedOwnerLocalArrivalBatch {
+    /// Recover the original single Link signal after an owner-local refusal.
+    /// The admitted batch storage and source entry are retained unchanged.
+    pub(crate) fn into_single_signal(mut self) -> PreparedResidentSignalBatch {
+        assert_eq!(
+            (self.messages, self.signals, self.system_task_requests),
+            (0, 1, 0)
+        );
+        let entry = self
+            .batch
+            .pop_prepared()
+            .expect("one prepared Link retains one entry");
+        assert!(
+            self.batch.is_empty(),
+            "one Link has no additional arrival entries"
+        );
+        PreparedResidentSignalBatch {
+            entry: Some(entry),
+            batch: self.batch,
+        }
+    }
+
     pub(crate) fn from_batch(
         batch: PreparedOwnedBatch<StagedEntry>,
         messages: usize,

@@ -2275,6 +2275,13 @@ enum PreparedSelectedCallerLinkRoute {
     Immediate(Option<dreamvm_process::PreparedResidentSignalDelivery>),
 }
 
+#[cfg(feature = "beam")]
+enum SelectedCallerLinkPublication {
+    Committed,
+    Retry,
+    Revoked,
+}
+
 /// Ordered trace sources retained by one committed spawn or prepared relationship.
 /// No resident word or callback survives outside its existing task purpose.
 #[cfg(feature = "beam")]
@@ -5880,6 +5887,7 @@ impl ResidentCallbackContext<'_, '_> {
 /// could not produce them at all.
 impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
     type PreparedPostleaseReconcile = crate::resident_store::PreparedResidentReconcile;
+    type PreparedOwnerLocalArrival = crate::resident_store::PreparedPendingResident;
 
     fn state(&self) -> &ProcessState {
         self.state
@@ -6014,6 +6022,52 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
             .expect("an arrival owner claim retains its exact resident");
         assert!(installed, "one ingress generation installs one owner claim");
         self.residents.commit_pending(prepared);
+    }
+
+    fn prepare_owner_local_arrival(
+        &mut self,
+        target: &DreamPid,
+    ) -> Result<Option<crate::resident_store::PreparedPendingResident>, ()> {
+        match self
+            .residents
+            .prepare_pending_pid(target, crate::resident_store::PendingResidentKind::Action)
+        {
+            Ok(prepared) => Ok(Some(prepared)),
+            Err(crate::resident_store::ResidentSeatError::StaleDirectory) => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
+
+    fn commit_prepared_owner_local_arrival(
+        &mut self,
+        prepared: crate::resident_store::PreparedPendingResident,
+        batch: dreamvm_process::PreparedOwnerLocalArrivalBatch,
+        storage: &mut Option<dreamvm_process::PreparedOwnerLocalArrivalStorage>,
+    ) -> std::thread::Result<dreamvm_process::OwnerLocalArrivalCommit> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut batch = Some(batch);
+            let accepted = match self.write_exact_process_by_status(prepared.address(), |process| {
+                process.commit_owner_local_arrival_prepared(
+                    batch.take().expect("one exact prepared local arrival"),
+                    storage,
+                )
+            }) {
+                Ok(Ok(_)) => true,
+                Ok(Err(rejected)) => {
+                    batch = Some(rejected);
+                    false
+                }
+                Err(_) => false,
+            };
+            if accepted {
+                self.residents.commit_pending(prepared);
+                dreamvm_process::OwnerLocalArrivalCommit::Accepted
+            } else {
+                dreamvm_process::OwnerLocalArrivalCommit::Rejected(
+                    batch.expect("a refused prepared arrival retains its original batch"),
+                )
+            }
+        }))
     }
 
     fn commit_owner_local_arrival(
@@ -23592,10 +23646,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let (closed, profiled) = prepared.commit(&handle, &normal);
                 let _ = self.services.unregister_port(&port);
                 let (_closed_port, _owner, port_data) = closed.into_parts();
-                for source in [port_data, command_data, return_message]
-                    .into_iter()
-                    .flatten()
-                {
+                if port_data.is_some() {
+                    task.interp.retain_resident_code_mutation_retirement(
+                        dreamvm_interp::ResidentCodeMutationRetirement::PortSources(port_data),
+                    );
+                }
+                for source in [command_data, return_message].into_iter().flatten() {
                     retain_first_panic(
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
                         &mut containment.terminal.holder_drop_panic,
@@ -36865,8 +36921,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .and_then(|result| result);
             drop(sessions);
             match committed {
-                Ok(true) => pending.relationship_settled = true,
-                Ok(false) => pending.relationship_revoked = true,
+                Ok(SelectedCallerLinkPublication::Committed) => pending.relationship_settled = true,
+                Ok(SelectedCallerLinkPublication::Retry) => {}
+                Ok(SelectedCallerLinkPublication::Revoked) => pending.relationship_revoked = true,
                 Err(incident) => {
                     pending.terminal_incident = Some(incident);
                     pending.relationship_settled = true;
@@ -36927,7 +36984,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         permit: Option<&dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
         call: &mut Option<dreamvm_interp::ResidentProcessBifCall>,
         result: &dreamvm_term::AtomIndex,
-    ) -> std::thread::Result<bool> {
+    ) -> std::thread::Result<SelectedCallerLinkPublication> {
         use PreparedSelectedCallerRelationship as Prepared;
         use dreamvm_process::PreparedResidentLinkDeliveryCommit as Outcome;
         let mut finish = || {
@@ -36949,13 +37006,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                     finish();
                 };
-                Ok(match permit {
-                    Some(permit) => permit.with_publication(&mut commit).is_some(),
-                    None => {
-                        commit();
-                        true
-                    }
-                })
+                Ok(
+                    if match permit {
+                        Some(permit) => permit.with_publication(&mut commit).is_some(),
+                        None => {
+                            commit();
+                            true
+                        }
+                    } {
+                        SelectedCallerLinkPublication::Committed
+                    } else {
+                        SelectedCallerLinkPublication::Revoked
+                    },
+                )
             }
             Prepared::Link {
                 target,
@@ -37011,10 +37074,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         match committed {
                             Outcome::Revoked(original) => {
                                 *delivery = Some(original);
-                                Ok(false)
+                                Ok(SelectedCallerLinkPublication::Revoked)
                             }
-                            Outcome::Settled(true) => Ok(true),
-                            Outcome::Settled(false) => {
+                            Outcome::Settled => Ok(SelectedCallerLinkPublication::Committed),
+                            Outcome::Retry(original) => {
+                                *delivery = Some(original);
+                                Ok(SelectedCallerLinkPublication::Retry)
+                            }
+                            Outcome::Rejected(original) => {
+                                *delivery = Some(original);
                                 let committed =
                                     dreamvm_process::commit_prepared_resident_link_delivery_with(
                                         &mut self.context,
@@ -37025,9 +37093,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         parent_commit,
                                     )?;
                                 match committed {
-                                    Outcome::Revoked(original) => { *fallback = Some(original); Ok(false) }
-                                    Outcome::Settled(true) => Ok(true),
-                                    Outcome::Settled(false) => Err(Box::new(dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall)),
+                                    Outcome::Revoked(original) => {
+                                        *fallback = Some(original);
+                                        Ok(SelectedCallerLinkPublication::Revoked)
+                                    }
+                                    Outcome::Settled => {
+                                        Ok(SelectedCallerLinkPublication::Committed)
+                                    }
+                                    Outcome::Retry(original) => {
+                                        *fallback = Some(original);
+                                        Ok(SelectedCallerLinkPublication::Retry)
+                                    }
+                                    Outcome::Rejected(original) => {
+                                        *fallback = Some(original);
+                                        Err(Box::new(dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall))
+                                    }
                                 }
                             }
                         }
@@ -37043,12 +37123,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         )? {
                             Outcome::Revoked(original) => {
                                 *delivery = Some(original);
-                                Ok(false)
+                                Ok(SelectedCallerLinkPublication::Revoked)
                             }
-                            Outcome::Settled(true) => Ok(true),
-                            Outcome::Settled(false) => Err(Box::new(
-                                dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall,
-                            )),
+                            Outcome::Settled => Ok(SelectedCallerLinkPublication::Committed),
+                            Outcome::Retry(original) => {
+                                *delivery = Some(original);
+                                Ok(SelectedCallerLinkPublication::Retry)
+                            }
+                            Outcome::Rejected(original) => {
+                                *delivery = Some(original);
+                                Err(Box::new(
+                                    dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall,
+                                ))
+                            }
                         }
                     }
                     PreparedSelectedCallerLinkRoute::Remote(_) => {
@@ -43020,10 +43107,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 let (closed, reason, replaced_reason) = committed.into_parts();
                 let (_closed_port, _owner, port_data) = closed.into_parts();
-                retain_first_panic(
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port_data))),
-                    &mut containment.terminal.holder_drop_panic,
-                );
+                if port_data.is_some() {
+                    task.interp.retain_resident_code_mutation_retirement(
+                        dreamvm_interp::ResidentCodeMutationRetirement::PortSources(port_data),
+                    );
+                }
                 retain_first_panic(
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))),
                     &mut containment.terminal.holder_drop_panic,
@@ -43722,10 +43810,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         let (closed, reason, replaced_reason) = committed.into_parts();
         let (_closed_port, _owner, port_data) = closed.into_parts();
-        retain_first_panic(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port_data))),
-            &mut containment.terminal.holder_drop_panic,
-        );
+        if port_data.is_some() {
+            task.interp.retain_resident_code_mutation_retirement(
+                dreamvm_interp::ResidentCodeMutationRetirement::PortSources(port_data),
+            );
+        }
         retain_first_panic(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))),
             &mut containment.terminal.holder_drop_panic,
@@ -43924,10 +44013,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         let (closed, reason, replaced_reason) = committed.into_parts();
         let (_closed_port, _owner, port_data) = closed.into_parts();
-        retain_first_panic(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port_data))),
-            &mut containment.terminal.holder_drop_panic,
-        );
+        if port_data.is_some() {
+            task.interp.retain_resident_code_mutation_retirement(
+                dreamvm_interp::ResidentCodeMutationRetirement::PortSources(port_data),
+            );
+        }
         retain_first_panic(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))),
             &mut containment.terminal.holder_drop_panic,

@@ -63,8 +63,7 @@ impl Scheduler {
                     crate::host_attachment::retire_panic_contained(next);
                 }
             }
-            let retired =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port_data)));
+            let retired = port_data.retire();
             if let Err(next) = retired {
                 if incident.is_none() {
                     incident = Some(next);
@@ -603,7 +602,9 @@ impl Scheduler {
                         .shutdown_close_ports_for_owner(&pid, |closed| {
                             let (port, _, data) = closed.into_parts();
                             let _ = services.unregister_port(&port);
-                            drop(data);
+                            if let Err(incident) = data.retire() {
+                                std::panic::resume_unwind(incident);
+                            }
                         })
                         .expect("the original close keeps its exact local owner");
                     if let Some(incident) = retired {

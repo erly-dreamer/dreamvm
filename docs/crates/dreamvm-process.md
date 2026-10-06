@@ -2276,3 +2276,10 @@ commit under its original lifecycle permit. The commit runs only after exact
 PID and capacity publication succeeds. Lifecycle refusal is distinct from a
 stale private publication; neither invokes the borrowed commit or consumes its
 original sources. No source retirement or user callback runs in this loan.
+
+The local Link enqueue loan admits owner-local arrival claim storage and the
+exact owner Action before locking the lifecycle coordinator. Installation uses
+only those original extents; an existing claim leaves the unused storage with
+the caller. Every rejected delivery returns its original entry and batch to
+the sender's retained relationship. Its immutable source is retired after the
+registry, arrival, heap and lifecycle loans end.

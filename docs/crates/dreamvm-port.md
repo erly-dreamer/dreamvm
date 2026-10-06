@@ -189,6 +189,11 @@ canonical table. The resource is the existing socket allocation, not a
 second linked-driver socket. A published seat reads its current owner
 from that same resource, including ownership transfer. Pending rows are
 excluded from live counts and identity enumeration.
+Admission captures the exact VM delivery and monitor registries for close.
+The displaced port-data and socket resource share one typed retirement
+carrier. Direct lexical closes transfer that carrier to the interpreter's
+existing postlease barrier; active halt cleanup still needs its terminal
+handoff before classic seats become live.
 
 Each table also receives the VM's `VmIdentityDomain` at construction. This is
 the same handle held by ProcessState, the resident Store, and scheduler views. Public

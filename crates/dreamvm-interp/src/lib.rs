@@ -6759,6 +6759,8 @@ pub struct ResidentNifInitResultReceipt {
 #[allow(clippy::large_enum_variant)]
 pub enum ResidentCodeMutationRetirement {
     Stateless(StatelessRetirement),
+    /// Exact displaced port sources, retired after the resident lease.
+    PortSources(dreamvm_port::SelectedPortRetirement),
     TraceAdmission(Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>),
     TraceCleanup(ResidentTraceRetirement),
     MetaCallback(Box<dyn dreamvm_bif_traits::SelectedMetaTraceCallbackOwner>),
@@ -6781,6 +6783,7 @@ pub enum ResidentCodeMutationRetirement {
 #[doc(hidden)]
 pub struct ResidentTraceRetirement {
     stateless: Option<StatelessRetirement>,
+    port_sources: Option<dreamvm_port::SelectedPortRetirement>,
     admissions: [Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>; 2],
     source: Option<dreamvm_process::SelectedTraceChangeRequest>,
     incident: Option<Box<dyn std::any::Any + Send>>,
@@ -6803,6 +6806,7 @@ impl ResidentTraceRetirement {
     fn empty() -> Self {
         Self {
             stateless: None,
+            port_sources: None,
             admissions: [None, None],
             source: None,
             incident: None,
@@ -6827,6 +6831,13 @@ impl ResidentTraceRetirement {
                     "postlease barrier retires one stateless owner before another"
                 );
                 self.stateless = Some(owner);
+            }
+            ResidentCodeMutationRetirement::PortSources(sources) => {
+                assert!(
+                    self.port_sources.is_none(),
+                    "one port close retires before the next lexical operation"
+                );
+                self.port_sources = Some(sources);
             }
             ResidentCodeMutationRetirement::TraceAdmission(admission) => {
                 let slot = self
@@ -6914,6 +6925,9 @@ impl ResidentTraceRetirement {
                 if let Some(owner) = other.stateless {
                     self.absorb(ResidentCodeMutationRetirement::Stateless(owner));
                 }
+                if let Some(sources) = other.port_sources {
+                    self.absorb(ResidentCodeMutationRetirement::PortSources(sources));
+                }
                 for admission in other.admissions.into_iter().flatten() {
                     self.absorb(ResidentCodeMutationRetirement::TraceAdmission(admission));
                 }
@@ -6977,6 +6991,9 @@ impl ResidentTraceRetirement {
             .map(|admission| admission.map_or(Ok(()), |admission| admission.retire()))
             .chain(std::iter::once_with(|| {
                 self.stateless.map_or(Ok(()), |owner| owner.retire())
+            }))
+            .chain(std::iter::once_with(|| {
+                self.port_sources.map_or(Ok(()), |sources| sources.retire())
             }))
             .chain(std::iter::once_with(|| {
                 self.source.map_or(Ok(()), |source| source.retire())
@@ -7053,6 +7070,7 @@ impl ResidentCodeMutationRetirement {
             Self::MetaCallback(owner) => owner.retire(),
             Self::CallTraceHolder(holder) => holder.retire(),
             Self::Stateless(owner) => owner.retire(),
+            Self::PortSources(sources) => sources.retire(),
             Self::OwnedTracePatternState(state) => {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(state)))
             }

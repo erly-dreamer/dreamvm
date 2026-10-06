@@ -4986,6 +4986,34 @@ impl Process {
         Ok(true)
     }
 
+    /// Commit an owner-local arrival using already admitted claim storage.
+    /// An existing owner retains unused storage for retirement after publication.
+    #[doc(hidden)]
+    pub fn commit_owner_local_arrival_prepared(
+        &mut self,
+        batch: crate::PreparedOwnerLocalArrivalBatch,
+        prepared: &mut Option<crate::PreparedOwnerLocalArrivalStorage>,
+    ) -> Result<bool, crate::PreparedOwnerLocalArrivalBatch> {
+        if matches!(
+            self.status,
+            ProcessStatus::Exiting(_) | ProcessStatus::Exited
+        ) {
+            return Err(batch);
+        }
+        if let Some(owner) = self.arrival_owner.as_mut() {
+            owner.append_owner_local(&self.pid, batch)?;
+            return Ok(false);
+        }
+        self.arrival_owner = Some(crate::ArrivalOwnerClaim::new_owner_local_prepared(
+            self.pid.clone(),
+            batch,
+            prepared
+                .take()
+                .expect("a new local arrival claim has preadmitted storage"),
+        ));
+        Ok(true)
+    }
+
     /// Take the exact arrival claim into the current `RunLease` transaction.
     #[doc(hidden)]
     pub fn take_arrival_owner_claim(&mut self) -> Option<crate::ArrivalOwnerClaim> {

@@ -8,7 +8,7 @@ use dreamvm_term::{Pid, ResourceRef};
 /// Typed strong owner for a canonical classic port's existing socket resource.
 /// No socket state is copied and no provider registry is consulted.
 #[doc(hidden)]
-pub enum ClassicPortResource {
+enum ClassicResource {
     /// Existing TCP listener allocation.
     Listener(Resource<ListenerState>),
     /// Existing connected TCP allocation.
@@ -17,40 +17,122 @@ pub enum ClassicPortResource {
     Datagram(Resource<UdpSocketState>),
 }
 
+/// The original resource and its exact VM delivery and monitor routes.
+#[doc(hidden)]
+pub struct ClassicPortResource {
+    resource: ClassicResource,
+    monitors: std::sync::Arc<crate::monitor::InetMonitorRegistry>,
+    deliveries: std::sync::Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+}
+
 impl ClassicPortResource {
     /// Resolve the exact typed backing of a freshly prepared resource.
     /// This does not establish port membership or accept an arbitrary VM route.
     #[must_use]
-    pub fn from_resource_ref(reference: &ResourceRef) -> Option<Self> {
-        if let Ok(resource) = Resource::<SocketState>::from_resource_ref(reference) {
-            return Some(Self::Connected(resource));
-        }
-        if let Ok(resource) = Resource::<ListenerState>::from_resource_ref(reference) {
-            return Some(Self::Listener(resource));
-        }
-        Resource::<UdpSocketState>::from_resource_ref(reference)
-            .ok()
-            .map(Self::Datagram)
+    pub fn from_resource_ref(
+        reference: &ResourceRef,
+        monitors: std::sync::Arc<crate::monitor::InetMonitorRegistry>,
+        deliveries: std::sync::Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+    ) -> Option<Self> {
+        let resource = if let Ok(resource) = Resource::<SocketState>::from_resource_ref(reference) {
+            ClassicResource::Connected(resource)
+        } else if let Ok(resource) = Resource::<ListenerState>::from_resource_ref(reference) {
+            ClassicResource::Listener(resource)
+        } else {
+            ClassicResource::Datagram(
+                Resource::<UdpSocketState>::from_resource_ref(reference).ok()?,
+            )
+        };
+        Some(Self {
+            resource,
+            monitors,
+            deliveries,
+        })
     }
 
     /// Observe the current owner from the same state changed by transfer.
     /// Closed or poisoned resources have no accessible owner.
     #[must_use]
     pub fn owner(&self) -> Option<Pid> {
-        match self {
-            Self::Listener(resource) => resource.with_value(ListenerState::owner).ok().flatten(),
-            Self::Connected(resource) => resource.with_value(SocketState::owner).ok().flatten(),
-            Self::Datagram(resource) => resource.with_value(UdpSocketState::owner).ok().flatten(),
+        match &self.resource {
+            ClassicResource::Listener(resource) => {
+                resource.with_value(ListenerState::owner).ok().flatten()
+            }
+            ClassicResource::Connected(resource) => {
+                resource.with_value(SocketState::owner).ok().flatten()
+            }
+            ClassicResource::Datagram(resource) => {
+                resource.with_value(UdpSocketState::owner).ok().flatten()
+            }
         }
     }
 
     /// Borrow a source handle to the same allocation, without copying state.
     #[must_use]
     pub fn as_resource_ref(&self) -> ResourceRef {
-        match self {
-            Self::Listener(resource) => resource.as_resource_ref(),
-            Self::Connected(resource) => resource.as_resource_ref(),
-            Self::Datagram(resource) => resource.as_resource_ref(),
+        match &self.resource {
+            ClassicResource::Listener(resource) => resource.as_resource_ref(),
+            ClassicResource::Connected(resource) => resource.as_resource_ref(),
+            ClassicResource::Datagram(resource) => resource.as_resource_ref(),
+        }
+    }
+    /// Close the same host backing, then notify through its captured VM routes.
+    /// The resource allocation remains owned for later guard-free retirement.
+    ///
+    /// # Errors
+    /// Returns the first contained incident after attempting every close phase.
+    pub fn close_with_reason(&self, reason: &dreamvm_term::OwnedTerm) -> std::thread::Result<()> {
+        let mut incident = None;
+        let mut contain = |action: &mut dyn FnMut()| {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(action)) {
+                if incident.is_none() {
+                    incident = Some(payload);
+                } else if let Err(secondary) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+                {
+                    std::mem::forget(secondary);
+                }
+            }
+        };
+        match &self.resource {
+            ClassicResource::Connected(resource) => {
+                if let Ok((inner, delivery)) =
+                    resource.with_value(|state| (state.clone_inner(), state.delivery_id()))
+                {
+                    if let Some(id) = delivery {
+                        contain(&mut || self.deliveries.deregister(id));
+                    }
+                    contain(&mut || crate::resource::socket_close(&inner));
+                }
+            }
+            ClassicResource::Listener(resource) => {
+                if let Ok(inner) = resource.with_value(ListenerState::clone_inner) {
+                    contain(&mut || crate::resource::listener_close(&inner));
+                }
+            }
+            ClassicResource::Datagram(resource) => {
+                if let Ok((inner, delivery)) =
+                    resource.with_value(|state| (state.clone_inner(), state.delivery_id()))
+                {
+                    if let Some(id) = delivery {
+                        contain(&mut || self.deliveries.deregister(id));
+                    }
+                    contain(&mut || crate::udp::udp_socket_close(&inner));
+                }
+            }
+        }
+        let reference = self.as_resource_ref();
+        contain(&mut || crate::tcp::mark_closed(&reference));
+        contain(&mut || {
+            crate::tcp::notify_retained_socket_down(
+                &self.monitors,
+                reference.as_ptr() as usize,
+                reason,
+            )
+        });
+        match incident {
+            Some(incident) => Err(incident),
+            None => Ok(()),
         }
     }
 }

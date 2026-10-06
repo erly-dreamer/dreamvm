@@ -49,6 +49,9 @@ pub trait ResidentOwner {
     /// Owner-private allocation reservation for one exact resident action.
     type PreparedPostleaseReconcile;
 
+    /// Exact existing owner Action/target proof admitted before Link publication.
+    type PreparedOwnerLocalArrival;
+
     /// The resident-independent half of this owner.
     fn state(&self) -> &ProcessState;
 
@@ -120,6 +123,21 @@ pub trait ResidentOwner {
     /// The batch is allocation-complete before the target resident is
     /// withdrawn. Implementations must either commit it under the exact owner
     /// lease or retire it without publishing a partial arrival.
+    /// Admit the original target's owner action before entering a lifecycle loan.
+    fn prepare_owner_local_arrival(
+        &mut self,
+        target: &Pid,
+    ) -> Result<Option<Self::PreparedOwnerLocalArrival>, ()>;
+
+    /// Commit only into the exact preadmitted owner action and claim storage.
+    /// Refusal returns the batch unchanged; unused storage remains with caller.
+    fn commit_prepared_owner_local_arrival(
+        &mut self,
+        prepared: Self::PreparedOwnerLocalArrival,
+        batch: crate::PreparedOwnerLocalArrivalBatch,
+        storage: &mut Option<crate::PreparedOwnerLocalArrivalStorage>,
+    ) -> std::thread::Result<crate::OwnerLocalArrivalCommit>;
+
     fn commit_owner_local_arrival(
         &mut self,
         target: &Pid,

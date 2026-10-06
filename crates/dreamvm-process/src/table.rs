@@ -7288,7 +7288,11 @@ pub fn commit_prepared_resident_signal_delivery(
 #[doc(hidden)]
 pub enum PreparedResidentLinkDeliveryCommit {
     /// The ordinary destination qualification accepted or rejected the entry.
-    Settled(bool),
+    Settled,
+    /// Exact destination refusal retains the unpublished delivery for postlease retirement.
+    Rejected(PreparedResidentSignalDelivery),
+    /// Capacity refusal conserves the original entry without target-loss effects.
+    Retry(PreparedResidentSignalDelivery),
     /// Terminal takeover refused the unchanged sender publication.
     Revoked(PreparedResidentSignalDelivery),
 }
@@ -7320,14 +7324,42 @@ pub fn commit_prepared_resident_link_delivery_with<O: ResidentOwner>(
     let route = match route {
         PreparedResidentDeliveryTarget::Routed(route) => route,
         PreparedResidentDeliveryTarget::OwnerLocal(target) => {
+            let mut storage = match crate::PreparedOwnerLocalArrivalStorage::try_new() {
+                Ok(storage) => Some(storage),
+                Err(()) => {
+                    return Ok(Outcome::Retry(PreparedResidentSignalDelivery {
+                        route: PreparedResidentDeliveryTarget::OwnerLocal(target),
+                        batch,
+                    }));
+                }
+            };
+            let prepared = match owner.prepare_owner_local_arrival(&target) {
+                Ok(Some(prepared)) => prepared,
+                Ok(None) => {
+                    return Ok(Outcome::Rejected(PreparedResidentSignalDelivery {
+                        route: PreparedResidentDeliveryTarget::OwnerLocal(target),
+                        batch,
+                    }));
+                }
+                Err(()) => {
+                    return Ok(Outcome::Retry(PreparedResidentSignalDelivery {
+                        route: PreparedResidentDeliveryTarget::OwnerLocal(target),
+                        batch,
+                    }));
+                }
+            };
+            let mut prepared = Some(prepared);
             let mut batch = Some(batch);
             let mut enqueue = || {
-                let result = owner.commit_owner_local_arrival(
-                    &target,
+                let result = owner.commit_prepared_owner_local_arrival(
+                    prepared
+                        .take()
+                        .expect("the original target Action was admitted"),
                     batch
                         .take()
                         .expect("one original local link")
                         .into_owner_local(),
+                    &mut storage,
                 );
                 if matches!(&result, Ok(crate::OwnerLocalArrivalCommit::Accepted)) {
                     publish(owner);
@@ -7343,13 +7375,12 @@ pub fn commit_prepared_resident_link_delivery_with<O: ResidentOwner>(
                     route: PreparedResidentDeliveryTarget::OwnerLocal(target),
                     batch: batch.expect("revocation retains the original local link"),
                 })),
-                Some(Ok(crate::OwnerLocalArrivalCommit::Accepted)) => Ok(Outcome::Settled(true)),
+                Some(Ok(crate::OwnerLocalArrivalCommit::Accepted)) => Ok(Outcome::Settled),
                 Some(Ok(crate::OwnerLocalArrivalCommit::Rejected(batch))) => {
-                    let mut first = None;
-                    for entry in batch.into_entries() {
-                        retire_unpublished_selected_signal_entry(owner, entry, &mut first);
-                    }
-                    first.map_or(Ok(Outcome::Settled(false)), Err)
+                    Ok(Outcome::Rejected(PreparedResidentSignalDelivery {
+                        route: PreparedResidentDeliveryTarget::OwnerLocal(target),
+                        batch: PreparedResidentDeliveryBatch::Signal(batch.into_single_signal()),
+                    }))
                 }
                 Some(Err(incident)) => Err(incident),
             };
@@ -7368,11 +7399,19 @@ pub fn commit_prepared_resident_link_delivery_with<O: ResidentOwner>(
             let mut commit = match producer.begin_prepared_resident_signal_commit(signal) {
                 Ok(commit) => Some(commit),
                 Err(signal) => {
-                    let mut first = None;
-                    if let Some(entry) = signal.into_uncommitted_entry() {
-                        retire_unpublished_selected_signal_entry(owner, entry, &mut first);
-                    }
-                    return first.map_or(Ok(Outcome::Settled(false)), Err);
+                    return Ok(Outcome::Rejected(PreparedResidentSignalDelivery {
+                        route: PreparedResidentDeliveryTarget::Routed(
+                            SelectedOwnerExitPublicationRoute {
+                                producer: producer.clone(),
+                                wake: SelectedOwnerExitWake::Local {
+                                    route,
+                                    action,
+                                    storage,
+                                },
+                            },
+                        ),
+                        batch: PreparedResidentDeliveryBatch::Signal(signal),
+                    }));
                 }
             };
             let mut enqueue = || {
@@ -7405,7 +7444,7 @@ pub fn commit_prepared_resident_link_delivery_with<O: ResidentOwner>(
                 }));
             };
             qualify_selected_local_arrival(owner, route, action, storage, claim)?;
-            Ok(Outcome::Settled(true))
+            Ok(Outcome::Settled)
         }
         SelectedOwnerExitWake::Routed {
             home,
@@ -7420,33 +7459,64 @@ pub fn commit_prepared_resident_link_delivery_with<O: ResidentOwner>(
                 .as_ref()
                 .and_then(|outbox| outbox.arrival_sender(home))
             else {
-                drop(batch);
-                let mut first = None;
-                if let Some(entry) = signal.into_uncommitted_entry() {
-                    retire_unpublished_selected_signal_entry(owner, entry, &mut first);
-                }
-                return first.map_or(Ok(Outcome::Settled(false)), Err);
+                return Ok(Outcome::Rejected(PreparedResidentSignalDelivery {
+                    route: PreparedResidentDeliveryTarget::Routed(
+                        SelectedOwnerExitPublicationRoute {
+                            producer,
+                            wake: SelectedOwnerExitWake::Routed {
+                                home,
+                                route,
+                                action,
+                                storage,
+                                batch,
+                            },
+                        },
+                    ),
+                    batch: PreparedResidentDeliveryBatch::Signal(signal),
+                }));
             };
             let mut notice_commit = match sender.begin_prepared_commit(batch) {
                 Ok(commit) => Some(commit),
                 Err(batch) => {
-                    drop(batch);
-                    let mut first = None;
-                    if let Some(entry) = signal.into_uncommitted_entry() {
-                        retire_unpublished_selected_signal_entry(owner, entry, &mut first);
-                    }
-                    return first.map_or(Ok(Outcome::Settled(false)), Err);
+                    return Ok(Outcome::Rejected(PreparedResidentSignalDelivery {
+                        route: PreparedResidentDeliveryTarget::Routed(
+                            SelectedOwnerExitPublicationRoute {
+                                producer,
+                                wake: SelectedOwnerExitWake::Routed {
+                                    home,
+                                    route,
+                                    action,
+                                    storage,
+                                    batch,
+                                },
+                            },
+                        ),
+                        batch: PreparedResidentDeliveryBatch::Signal(signal),
+                    }));
                 }
             };
             let mut commit = match producer.begin_prepared_resident_signal_commit(signal) {
                 Ok(commit) => Some(commit),
                 Err(signal) => {
-                    drop(notice_commit.take());
-                    let mut first = None;
-                    if let Some(entry) = signal.into_uncommitted_entry() {
-                        retire_unpublished_selected_signal_entry(owner, entry, &mut first);
-                    }
-                    return first.map_or(Ok(Outcome::Settled(false)), Err);
+                    let batch = notice_commit
+                        .take()
+                        .expect("the original notice remains reserved")
+                        .into_uncommitted_batch();
+                    return Ok(Outcome::Rejected(PreparedResidentSignalDelivery {
+                        route: PreparedResidentDeliveryTarget::Routed(
+                            SelectedOwnerExitPublicationRoute {
+                                producer: producer.clone(),
+                                wake: SelectedOwnerExitWake::Routed {
+                                    home,
+                                    route,
+                                    action,
+                                    storage,
+                                    batch,
+                                },
+                            },
+                        ),
+                        batch: PreparedResidentDeliveryBatch::Signal(signal),
+                    }));
                 }
             };
             let mut enqueue = || {
@@ -7505,7 +7575,7 @@ pub fn commit_prepared_resident_link_delivery_with<O: ResidentOwner>(
                 .as_ref()
                 .and_then(|outbox| outbox.finish_prepared_arrival_notice(home));
             contain_selected_routed_wake_incident(owner, incident);
-            Ok(Outcome::Settled(true))
+            Ok(Outcome::Settled)
         }
     }
 }
@@ -11273,6 +11343,7 @@ impl std::ops::DerefMut for ProcessTable {
 /// the behaviour does not.
 impl crate::ResidentOwner for ProcessTable {
     type PreparedPostleaseReconcile = PreparedResidentPostleaseReconcile;
+    type PreparedOwnerLocalArrival = Pid;
 
     fn state(&self) -> &ProcessState {
         &self.state
@@ -11367,6 +11438,30 @@ impl crate::ResidentOwner for ProcessTable {
             .get_mut(&target)
             .expect("an arrival owner claim retains its exact resident");
         assert!(process.install_arrival_owner_claim(claim));
+    }
+
+    fn prepare_owner_local_arrival(&mut self, target: &Pid) -> Result<Option<Pid>, ()> {
+        Ok(self.get(target).map(|process| process.pid.clone()))
+    }
+
+    fn commit_prepared_owner_local_arrival(
+        &mut self,
+        target: Pid,
+        batch: crate::PreparedOwnerLocalArrivalBatch,
+        storage: &mut Option<crate::PreparedOwnerLocalArrivalStorage>,
+    ) -> std::thread::Result<crate::OwnerLocalArrivalCommit> {
+        let Some(process) = self.get_mut(&target) else {
+            return Ok(crate::OwnerLocalArrivalCommit::Rejected(batch));
+        };
+        match process.commit_owner_local_arrival_prepared(batch, storage) {
+            Ok(_) => {
+                if process.wake_eligible() {
+                    process.status = ProcessStatus::Runnable;
+                }
+                Ok(crate::OwnerLocalArrivalCommit::Accepted)
+            }
+            Err(batch) => Ok(crate::OwnerLocalArrivalCommit::Rejected(batch)),
+        }
     }
 
     fn commit_owner_local_arrival(

@@ -784,7 +784,10 @@ impl SocketDeliveryRegistry {
         }
     }
 
-    fn accepts_owner(&self, owner: &Pid) -> bool {
+    /// Whether this existing delivery registry belongs to the owner's VM.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn accepts_owner(&self, owner: &Pid) -> bool {
         owner.local_parts(&self.identity_domain).is_some()
     }
 

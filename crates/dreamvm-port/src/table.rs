@@ -248,6 +248,8 @@ pub struct PreparedClassicPortAdmission {
     port: DreamPort,
     owner: DreamPid,
     live_reservation: SelectedPortLiveReservation,
+    monitors: Arc<dreamvm_bif_inet::InetMonitorRegistry>,
+    deliveries: Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
 }
 
 impl PreparedClassicPortAdmission {
@@ -1250,21 +1252,80 @@ pub struct SelectedClosedPort {
     port: DreamPort,
     owner: DreamPid,
     port_data: Option<OwnedTerm>,
+    classic_resource: Option<dreamvm_bif_inet::ClassicPortResource>,
+}
+
+/// Immutable sources displaced by one completed canonical port close.
+/// This carrier has no execution coordinates or resumption authority.
+#[doc(hidden)]
+#[must_use = "displaced port sources must retire outside table and heap loans"]
+pub struct SelectedPortRetirement {
+    port_data: Option<OwnedTerm>,
+    classic_resource: Option<dreamvm_bif_inet::ClassicPortResource>,
+}
+
+impl SelectedPortRetirement {
+    /// Borrow the old opaque port-data source for inspection.
+    #[must_use]
+    pub fn as_ref(&self) -> Option<&OwnedTerm> {
+        self.port_data.as_ref()
+    }
+    /// Whether this carrier owns no displaced source.
+    #[must_use]
+    pub fn is_none(&self) -> bool {
+        self.port_data.is_none() && self.classic_resource.is_none()
+    }
+    /// Whether this carrier owns a displaced source.
+    #[must_use]
+    pub fn is_some(&self) -> bool {
+        !self.is_none()
+    }
+    /// Retire each source independently after restoring lexical authority.
+    ///
+    /// # Errors
+    /// Returns the first incident after attempting both source retirements.
+    pub fn retire(self) -> std::thread::Result<()> {
+        let Self {
+            port_data,
+            classic_resource,
+        } = self;
+        let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port_data)));
+        let second =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(classic_resource)));
+        match (first, second) {
+            (Err(first), Err(second)) => {
+                if let Err(secondary) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(second)))
+                {
+                    std::mem::forget(secondary);
+                }
+                Err(first)
+            }
+            (Err(first), Ok(())) => Err(first),
+            (Ok(()), result) => result,
+        }
+    }
 }
 
 impl SelectedClosedPort {
-    /// Split the committed identities from the source awaiting retirement.
-    pub fn into_parts(self) -> (DreamPort, DreamPid, Option<OwnedTerm>) {
-        (self.port, self.owner, self.port_data)
+    /// Split committed identities from all sources awaiting retirement.
+    pub fn into_parts(self) -> (DreamPort, DreamPid, SelectedPortRetirement) {
+        (
+            self.port,
+            self.owner,
+            SelectedPortRetirement {
+                port_data: self.port_data,
+                classic_resource: self.classic_resource,
+            },
+        )
     }
 
-    /// Retire the displaced opaque source outside port-table authority.
+    /// Retire displaced sources outside port-table and process-heap loans.
     ///
     /// # Errors
-    ///
-    /// Returns a contained panic payload if the displaced source's drop panics.
+    /// Returns the first contained source-drop incident after retiring all sources.
     pub fn retire_port_data(self) -> std::thread::Result<()> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.port_data)))
+        self.into_parts().2.retire()
     }
 }
 
@@ -1403,6 +1464,7 @@ impl PreparedPortOwnerClose<'_> {
                 port: port.id,
                 owner: port.owner_pid,
                 port_data,
+                classic_resource: None,
             });
         }
         for key in self.ram_ports.drain(..) {
@@ -1420,6 +1482,7 @@ impl PreparedPortOwnerClose<'_> {
                 port,
                 owner,
                 port_data,
+                classic_resource: None,
             });
         }
         for key in self.inet_ports.drain(..) {
@@ -1436,6 +1499,7 @@ impl PreparedPortOwnerClose<'_> {
                 port,
                 owner,
                 port_data,
+                classic_resource: None,
             });
         }
         for key in self.tracer_ports.drain(..) {
@@ -1452,6 +1516,7 @@ impl PreparedPortOwnerClose<'_> {
                 port,
                 owner,
                 port_data,
+                classic_resource: None,
             });
         }
         SelectedPortOwnerCloseCommit {
@@ -2320,7 +2385,14 @@ impl PortTable {
     pub fn prepare_classic_port_admission(
         &mut self,
         owner: DreamPid,
+        monitors: Arc<dreamvm_bif_inet::InetMonitorRegistry>,
+        deliveries: Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
     ) -> Result<PreparedClassicPortAdmission, crate::ResidentPortOpenError> {
+        if owner.local_parts(monitors.identity_domain()).is_none()
+            || !deliveries.accepts_owner(&owner)
+        {
+            return Err(crate::ResidentPortOpenError::Badarg);
+        }
         self.require_local_pid(&owner)
             .map_err(|_| crate::ResidentPortOpenError::Badarg)?;
         self.classic_ports
@@ -2346,6 +2418,8 @@ impl PortTable {
             port,
             owner,
             live_reservation,
+            monitors,
+            deliveries,
         })
     }
 
@@ -2385,8 +2459,11 @@ impl PortTable {
             PortIdentityError,
         ),
     > {
-        let Some(classic) = dreamvm_bif_inet::ClassicPortResource::from_resource_ref(&resource)
-        else {
+        let Some(classic) = dreamvm_bif_inet::ClassicPortResource::from_resource_ref(
+            &resource,
+            Arc::clone(&admission.monitors),
+            Arc::clone(&admission.deliveries),
+        ) else {
             return Err((admission, resource, PortIdentityError::NonLocalPort));
         };
         if classic.owner().as_ref() != Some(&admission.owner) {
@@ -4215,6 +4292,7 @@ impl PortTable {
                 port: id,
                 owner,
                 port_data,
+                classic_resource: None,
             };
         }
         if let Some((_driver, id, owner)) = self.inet_drivers.remove(&port_id) {
@@ -4224,6 +4302,7 @@ impl PortTable {
                 port: id,
                 owner,
                 port_data,
+                classic_resource: None,
             };
         }
         if let Some((_tracer, id, owner, _name)) = self.ip_tracers.remove(&port_id) {
@@ -4233,6 +4312,7 @@ impl PortTable {
                 port: id,
                 owner,
                 port_data,
+                classic_resource: None,
             };
         }
         let mut port = self
@@ -4247,6 +4327,7 @@ impl PortTable {
             port: port.id,
             owner: port.owner_pid,
             port_data,
+            classic_resource: None,
         }
     }
 
@@ -4407,6 +4488,7 @@ impl PortTable {
                     port: port.id,
                     owner: port.owner_pid,
                     port_data,
+                    classic_resource: None,
                 });
             }));
             PreparedPortOwnerClose::retain_first_incident(&mut incident, retired);
@@ -4429,6 +4511,7 @@ impl PortTable {
                     port,
                     owner: port_owner,
                     port_data,
+                    classic_resource: None,
                 });
             }));
             PreparedPortOwnerClose::retain_first_incident(&mut incident, retired);
@@ -4450,6 +4533,7 @@ impl PortTable {
                     port,
                     owner: port_owner,
                     port_data,
+                    classic_resource: None,
                 });
             }));
             PreparedPortOwnerClose::retain_first_incident(&mut incident, retired);
@@ -4471,6 +4555,7 @@ impl PortTable {
                     port,
                     owner: port_owner,
                     port_data,
+                    classic_resource: None,
                 });
             }));
             PreparedPortOwnerClose::retain_first_incident(&mut incident, retired);
