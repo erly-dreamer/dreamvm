@@ -1036,3 +1036,11 @@ Drains preserve that queue allocation; passive producers leave accepted
 credits intact. Queue publication only consumes preadmitted capacity, and the
 destination builds the exact typed tuple under its ordinary complete roots.
 Cancelled credits release their reservation without publishing.
+
+Selected classic controlling-process grants retain an optional purpose-specific
+owner-link credit from the original PortTable graph. The credit holds no socket
+or process word. Its commit loans that same graph while the paused provider
+updates its current owner, then adds the new endpoint and removes only the
+previous owner endpoint. Failed admission or provider mutation leaves the graph
+unchanged. Native resource grants retain their existing path without a port
+credit.

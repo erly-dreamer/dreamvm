@@ -93,7 +93,111 @@ pub struct ClassicPortInfoSnapshot {
     pub queue: u64,
 }
 
+/// Preadmitted driver reply and original output-empty associations.
+/// The caller installs its saved completion before committing this value.
+#[doc(hidden)]
+pub struct PreparedClassicOutputSubscriptions {
+    reply: Vec<u8>,
+    subscriptions: Option<crate::resource::PreparedOutputSubscriptions>,
+}
+
+impl PreparedClassicOutputSubscriptions {
+    /// Capture queue quantity and install duplicate associations once.
+    /// Unused zero-quantity credits retire here outside resident loans.
+    #[must_use]
+    pub fn commit(mut self) -> Vec<u8> {
+        let quantity = if let Some(subscriptions) = self.subscriptions.take() {
+            let (quantity, unused) = subscriptions.commit();
+            drop(unused);
+            quantity
+        } else {
+            0
+        };
+        if self.reply.first() == Some(&1) {
+            for field in self
+                .reply
+                .get_mut(1..)
+                .unwrap_or_default()
+                .chunks_exact_mut(5)
+            {
+                field[1..].copy_from_slice(&quantity.to_be_bytes());
+            }
+        }
+        self.reply
+    }
+}
+
 impl ClassicPortResource {
+    /// Prepare the private INET_REQ_SUBSCRIBE byte protocol from the loaded
+    /// prim_inet encoder. No mailbox, socket, or subscription is changed.
+    ///
+    /// # Errors
+    /// Allocation refusal leaves driver effects uncommitted.
+    #[doc(hidden)]
+    pub fn prepare_output_subscriptions(
+        &self,
+        caller: &Pid,
+        data: &[u8],
+    ) -> Result<PreparedClassicOutputSubscriptions, std::collections::TryReserveError> {
+        let mut reply = Vec::new();
+        // inet_ctl rejects oversized encoded replies before any subscription.
+        if data
+            .len()
+            .checked_mul(5)
+            .and_then(|len| len.checked_add(1))
+            .is_none_or(|len| len > 64 * 1024)
+        {
+            return Ok(PreparedClassicOutputSubscriptions {
+                reply,
+                subscriptions: None,
+            });
+        }
+        let valid_prefix = data.iter().take_while(|code| **code == 1).count();
+        if valid_prefix != data.len() {
+            // inet_subscribe saves a valid prefix before rejecting a later ID.
+            reply.try_reserve_exact(7)?;
+            reply.extend_from_slice(b"\0einval");
+        } else {
+            let capacity = data.len().checked_mul(5).and_then(|len| len.checked_add(1));
+            // try_reserve supplies the canonical capacity-overflow refusal.
+            reply.try_reserve_exact(capacity.unwrap_or(usize::MAX))?;
+            reply.push(1);
+            for _ in data {
+                reply.extend_from_slice(&[1, 0, 0, 0, 0]);
+            }
+        }
+        let stats = match &self.resource {
+            ClassicResource::Connected(resource) => resource
+                .with_value(|state| state.clone_inner().stats.clone())
+                .ok(),
+            ClassicResource::Listener(_) | ClassicResource::Datagram(_) => None,
+        };
+        let subscriptions = if let Some(stats) = stats.filter(|_| valid_prefix != 0) {
+            let mut notices = Vec::new();
+            notices.try_reserve_exact(valid_prefix)?;
+            for _ in 0..valid_prefix {
+                notices.push(
+                    self.deliveries
+                        .prepare_empty_out_notice(caller.clone(), self.port.clone())?,
+                );
+            }
+            Some(
+                crate::resource::PreparedOutputSubscriptions::try_new(stats, notices).map_err(
+                    |(error, notices)| {
+                        drop(notices);
+                        error
+                    },
+                )?,
+            )
+        } else {
+            None
+        };
+        Ok(PreparedClassicOutputSubscriptions {
+            reply,
+            subscriptions,
+        })
+    }
+
     /// Observe the family module used by inet_db in this exact backing.
     /// This borrows immutable birth metadata before publication loans.
     #[must_use]

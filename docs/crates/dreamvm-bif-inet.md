@@ -1725,3 +1725,24 @@ local address family. TCP and UDP select their genuine inet, inet6, or local
 wrapper module before publication loans. This value initializes the canonical
 port-data slot used by `inet_db`; it is not a separate provider membership or
 a cached override of subsequent `port_set_data` writes.
+
+Canonical classic INET_REQ_SUBSCRIBE uses the loaded prim_inet encoder and
+the original direct-port request. Reply and duplicate association capacity
+precede trap admission. The one-shot completion captures queue quantity and
+subscriber insertion together; its saved byte reply survives destination
+refusal without replay. Queue-zero notices retain the original caller and
+Port in the existing socket notice queue. Native sendfile is not ordinary
+queued output.
+
+Raw UDP caller framing follows inet_drv init_caller: an unsigned 16-bit tag
+length may be zero; a truncated prefix fails the driver. The tag is arbitrary
+ETF, retained as the original selected recipe in the existing reply notice.
+Invalid ETF suppresses the reply after the accepted callback rather than
+failing the port. This dormant callback still awaits its upper command and
+Port-home fatal-close join.
+
+The direct prim_inet:getopts query uses the same rooted option snapshot as
+inet:getopts. Its Port guard retains the primitive function-clause origin,
+and closed Ports validate option syntax before returning driver einval.
+This supplies the loaded close wrapper's linger query; its subscription
+control uses the separate original one-shot completion described above.

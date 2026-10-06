@@ -959,7 +959,28 @@ pub fn getopts_2<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
+    selected_getopts(call, args, false)
+}
+
+/// Serve the preloaded primitive query through the same canonical snapshot.
+/// Port argument guards retain prim_inet's original function-clause origin.
+#[dreamvm_bif_macro::bif(module = "prim_inet", name = "getopts", arity = 2, cost = 5)]
+pub fn prim_getopts_2<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    selected_getopts(call, args, true)
+}
+
+fn selected_getopts<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    primitive: bool,
+) -> NativeOutcome<'call> {
     let classic = args.with_term_ref(0, |value| {
+        if primitive {
+            return value.as_port().map(|port| Some(port.is_some()));
+        }
         use dreamvm_term::RegionSetTermProjectionRejection;
         match crate::classic_port::selected_socket_input(value)? {
             Some(crate::classic_port::SelectedSocketInput::Live {
@@ -974,7 +995,9 @@ pub fn getopts_2<'call>(
                 ));
             }
             Some(crate::classic_port::SelectedSocketInput::ClosedPort(_)) => {
-                return Ok(Some(false));
+                // A closed Port still satisfies the wrapper's is_port guard.
+                // The fully validated query returns the driver einval result.
+                return Ok(Some(true));
             }
             Some(crate::classic_port::SelectedSocketInput::UnresolvedPort(_)) => return Ok(None),
             None => {}

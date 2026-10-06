@@ -91,8 +91,8 @@ pub use classic_birth::{
 };
 #[doc(hidden)]
 pub use classic_port::{
-    ClassicPortLocator, ClassicPortResource, SelectedSocketInput as SelectedClassicSocketInput,
-    project_selected_classic_socket,
+    ClassicPortLocator, ClassicPortResource, PreparedClassicOutputSubscriptions,
+    SelectedSocketInput as SelectedClassicSocketInput, project_selected_classic_socket,
 };
 mod atoms;
 

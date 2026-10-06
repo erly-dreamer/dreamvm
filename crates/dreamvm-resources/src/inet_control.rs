@@ -135,12 +135,50 @@ pub trait SelectedQuiescedInetControlSource: Send {
     ) -> Result<Box<dyn SelectedPausedInetControlSource>, SelectedInetControlResult>;
 }
 
+/// One preadmitted canonical classic owner-link replacement.
+///
+/// The original port graph retains the only link membership authority.
+#[doc(hidden)]
+pub trait SelectedInetOwnerLinkTransfer: Send {
+    /// Commit the provider owner and its link replacement under the same graph
+    /// loan. A false provider result leaves the graph unchanged.
+    fn commit_with_owner(&mut self, set_owner: &mut dyn FnMut() -> bool) -> bool;
+}
+
+// The fallibly admitted one-element owner seat converts to a boxed array
+// without another allocation before entering the original grant.
+impl<T: SelectedInetOwnerLinkTransfer> SelectedInetOwnerLinkTransfer for [T; 1] {
+    fn commit_with_owner(&mut self, set_owner: &mut dyn FnMut() -> bool) -> bool {
+        self[0].commit_with_owner(set_owner)
+    }
+}
+
 /// Provider-owned socket after the active reader and registry are passive.
 ///
 /// Mailbox forwarding happens while this token is retained. Dropping it keeps
 /// the old owner and passive mode, matching OTP after a failed `port_connect`
 /// or a cancellation beyond the pause cutoff.
 pub trait SelectedPausedInetControlSource: Send {
+    /// Original canonical port, absent for native resource APIs.
+    fn canonical_port(&self) -> Option<&dreamvm_term::Port> {
+        None
+    }
+
+    /// Retarget with the original admitted canonical graph credit.
+    fn retarget_with_link(
+        self: Box<Self>,
+        new_owner: Pid,
+        transfer: Option<Box<dyn SelectedInetOwnerLinkTransfer>>,
+    ) -> SelectedInetControlResult {
+        if transfer.is_some() {
+            self.finish_passive(SelectedInetControlResult::Error(
+                SelectedInetControlError::Badarg,
+            ))
+        } else {
+            self.retarget(new_owner)
+        }
+    }
+
     /// Exact socket identity retained across the pause.
     fn socket(&self) -> &ResourceRef;
 
@@ -192,6 +230,7 @@ pub trait SelectedPausedInetControlSource: Send {
 pub struct SelectedInetControlGrant {
     source: Option<Box<dyn SelectedPausedInetControlSource>>,
     ack: Option<SelectedInetControlAck>,
+    owner_link: Option<Box<dyn SelectedInetOwnerLinkTransfer>>,
 }
 
 impl SelectedInetControlGrant {
@@ -203,7 +242,17 @@ impl SelectedInetControlGrant {
         Self {
             source: Some(source),
             ack: Some(ack),
+            owner_link: None,
         }
+    }
+
+    /// Retain the original preadmitted graph replacement in this grant.
+    pub fn with_owner_link(
+        mut self,
+        transfer: Option<Box<dyn SelectedInetOwnerLinkTransfer>>,
+    ) -> Self {
+        self.owner_link = transfer;
+        self
     }
 
     /// Commit the new owner while its ordered target signal is being served.
@@ -217,7 +266,7 @@ impl SelectedInetControlGrant {
             .source
             .take()
             .expect("one inet owner grant retains its passive source");
-        let result = source.retarget(new_owner);
+        let result = source.retarget_with_link(new_owner, self.owner_link.take());
         self.ack
             .take()
             .expect("one inet owner grant retains its caller completion")

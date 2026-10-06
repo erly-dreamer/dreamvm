@@ -4891,35 +4891,34 @@ pub(crate) fn classic_udp_open_plan(
 }
 
 /// Original UDP driver command bytes, dormant until canonical admission.
-/// The upper owner decodes the original local reference with the exact VM ETF
-/// authority and admits its caller reply before starting this callback.
+/// The upper owner retains the original caller tag through exact VM ETF
+/// decode and admits a reply only when that tag is valid. Invalid ETF suppresses
+/// the reply after the callback; truncated command framing fails the driver.
 #[doc(hidden)]
 pub struct PreparedClassicUdpCommand {
     inner: UdpInner,
     command: Vec<u8>,
-    reference_end: Option<usize>,
+    caller_tag_end: Option<usize>,
     payload: ClassicUdpPayloadState,
 }
 
 /// The accepted callback either replies to its original caller or fails its port.
 #[doc(hidden)]
 pub enum ClassicUdpCommandDisposition {
-    /// Preserve the original reference and driver reply for caller ingress.
+    /// Preserve the driver reply for its original admitted caller notice.
     Reply {
-        /// The exact decoded local reference from the original command.
-        reference: dreamvm_term::Ref,
         /// The ordinary inet driver result.
         result: Result<(), erly_symbols::Atom>,
     },
-    /// Invalid caller encoding requires canonical driver failure and port close.
+    /// Truncated caller-tag framing requires canonical driver failure and port close.
     Fatal,
 }
 
 impl PreparedClassicUdpCommand {
-    /// Borrow the original encoded reference without creating another owner.
+    /// Borrow the original caller tag without creating another owner.
     #[must_use]
-    pub fn reference_bytes(&self) -> Option<&[u8]> {
-        self.reference_end.and_then(|end| self.command.get(2..end))
+    pub fn caller_tag_bytes(&self) -> Option<&[u8]> {
+        self.caller_tag_end.and_then(|end| self.command.get(2..end))
     }
 
     /// Retire original byte custody on pre-effect refusal or cancellation.
@@ -4954,15 +4953,15 @@ pub fn prepare_classic_udp_command(
     if inner.classic_activity.is_none() {
         return Err(command);
     }
-    let reference_end = command.get(..2).and_then(|bytes| {
+    let caller_tag_end = command.get(..2).and_then(|bytes| {
         let length = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
         let end = length.checked_add(2)?;
-        (length != 0 && end <= command.len()).then_some(end)
+        (end <= command.len()).then_some(end)
     });
     Ok(PreparedClassicUdpCommand {
         inner,
         command,
-        reference_end,
+        caller_tag_end,
         payload: ClassicUdpPayloadState::Pending,
     })
 }
@@ -4996,10 +4995,10 @@ impl PreparedClassicUdpCommand {
         if !matches!(self.payload, ClassicUdpPayloadState::Pending) {
             return Ok(());
         }
-        let Some(reference_end) = self.reference_end else {
+        let Some(caller_tag_end) = self.caller_tag_end else {
             return Ok(());
         };
-        let parsed = parse_classic_udp_payload(&self.inner, &self.command, reference_end)?;
+        let parsed = parse_classic_udp_payload(&self.inner, &self.command, caller_tag_end)?;
         self.payload = match parsed {
             Ok(payload) => ClassicUdpPayloadState::Ready(payload),
             Err(reason) => ClassicUdpPayloadState::Rejected(reason),
@@ -5008,19 +5007,19 @@ impl PreparedClassicUdpCommand {
     }
 
     /// Start only after original caller reply and activity storage are admitted.
-    /// `reference` is the exact VM-qualified result of decoding reference_bytes;
-    /// None represents malformed caller encoding, never allocation refusal.
+    /// A malformed ETF tag suppresses its reply in the upper owner, but does
+    /// not reject this callback. Only truncated command framing is fatal.
     ///
     /// # Errors
     /// Returns this same source if payload preparation has not completed.
-    pub fn start_after_reference_decode(
+    pub fn start_after_caller_admission(
         self,
-        reference: Option<dreamvm_term::Ref>,
     ) -> Result<
         impl std::future::Future<Output = ClassicUdpCommandDisposition> + Send + 'static,
         Self,
     > {
-        if reference.is_some() && matches!(self.payload, ClassicUdpPayloadState::Pending) {
+        if self.caller_tag_end.is_some() && matches!(self.payload, ClassicUdpPayloadState::Pending)
+        {
             return Err(self);
         }
         Ok(async move {
@@ -5029,9 +5028,9 @@ impl PreparedClassicUdpCommand {
             if let Some(source) = self.inner.classic_activity.as_ref() {
                 source.record_driver_output(self.command.len());
             }
-            let Some(reference) = reference else {
+            if self.caller_tag_end.is_none() {
                 return ClassicUdpCommandDisposition::Fatal;
-            };
+            }
             let result = match self.payload {
                 ClassicUdpPayloadState::Rejected(reason) => Err(reason),
                 ClassicUdpPayloadState::Ready(payload) => {
@@ -5041,7 +5040,7 @@ impl PreparedClassicUdpCommand {
                 }
                 ClassicUdpPayloadState::Pending => Err(atom_einval()),
             };
-            ClassicUdpCommandDisposition::Reply { reference, result }
+            ClassicUdpCommandDisposition::Reply { result }
         })
     }
 }
@@ -5049,10 +5048,10 @@ impl PreparedClassicUdpCommand {
 fn parse_classic_udp_payload(
     inner: &UdpInner,
     command: &[u8],
-    reference_end: usize,
+    caller_tag_end: usize,
 ) -> Result<Result<ClassicUdpPayload, erly_symbols::Atom>, ()> {
     let reject = || Ok(Err(atom_einval()));
-    let Some(bytes) = command.get(reference_end..) else {
+    let Some(bytes) = command.get(caller_tag_end..) else {
         return reject();
     };
     let Some(&tag) = bytes.first() else {
@@ -5157,7 +5156,7 @@ fn parse_classic_udp_payload(
     Ok(Ok(ClassicUdpPayload {
         destination,
         controls,
-        body_start: reference_end + ancillary_end,
+        body_start: caller_tag_end + ancillary_end,
     }))
 }
 

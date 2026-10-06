@@ -16,6 +16,10 @@ borrow a process heap after its destination scope ends.
 
 ## Public contract
 
+Driver caller tags retain the original selected semantic recipe and lend it
+to the same destination build. No owning term graph or raw execution word
+passes between decode, callback completion, and mailbox publication.
+
 - `SelectedEtfEncodeStream` incrementally encodes a scoped resident value.
   Its bounded state can yield without retaining a heap coordinate.
   `new_external_size` uses the same semantic writer and validation with a

@@ -238,8 +238,8 @@ pub enum SocketMessage {
     EmptyOutQueue,
     /// Exact raw classic command completion, addressed to its original caller.
     InetReply {
-        /// Original same-VM caller reference.
-        reference: dreamvm_term::Ref,
+        /// Original ETF caller tag, retained as the selected semantic source.
+        tag: Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>,
         /// Result of the accepted driver callback.
         result: Result<(), erly_symbols::Atom>,
     },
@@ -834,7 +834,7 @@ enum PreparedSocketNoticeKind {
     Passive,
     EmptyOut,
     InetReply {
-        reference: dreamvm_term::Ref,
+        tag: Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>,
         result: Option<Result<(), erly_symbols::Atom>>,
     },
 }
@@ -1065,18 +1065,23 @@ impl SocketDeliveryRegistry {
         self: &Arc<Self>,
         owner: Pid,
         port: dreamvm_term::Port,
-        reference: dreamvm_term::Ref,
-    ) -> Result<PreparedSocketNotice, std::collections::TryReserveError> {
-        assert!(reference.local_parts(&self.identity_domain).is_some());
-        let mut notice = self.prepare_empty_out_notice(owner, port)?;
+        tag: Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>,
+    ) -> Result<
+        PreparedSocketNotice,
+        (
+            std::collections::TryReserveError,
+            Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>,
+        ),
+    > {
+        let mut notice = match self.prepare_empty_out_notice(owner, port) {
+            Ok(notice) => notice,
+            Err(error) => return Err((error, tag)),
+        };
         notice
             .pending
             .as_mut()
             .expect("one admitted notice retains its source")
-            .notice = PreparedSocketNoticeKind::InetReply {
-            reference,
-            result: None,
-        };
+            .notice = PreparedSocketNoticeKind::InetReply { tag, result: None };
         Ok(notice)
     }
 
@@ -1384,9 +1389,9 @@ impl SocketDeliveryRegistry {
                     message: match pending.notice {
                         PreparedSocketNoticeKind::Passive => SocketMessage::Passive,
                         PreparedSocketNoticeKind::EmptyOut => SocketMessage::EmptyOutQueue,
-                        PreparedSocketNoticeKind::InetReply { reference, result } => {
+                        PreparedSocketNoticeKind::InetReply { tag, result } => {
                             SocketMessage::InetReply {
-                                reference,
+                                tag,
                                 result: result
                                     .expect("only a completed command publishes its notice"),
                             }
@@ -1943,12 +1948,10 @@ impl SelectedDeferredSocketPassiveBuilder {
             notice: match &delivery.message {
                 SocketMessage::Passive => PreparedSocketNoticeKind::Passive,
                 SocketMessage::EmptyOutQueue => PreparedSocketNoticeKind::EmptyOut,
-                SocketMessage::InetReply { reference, result } => {
-                    PreparedSocketNoticeKind::InetReply {
-                        reference: reference.clone(),
-                        result: Some(result.clone()),
-                    }
-                }
+                SocketMessage::InetReply { tag, result } => PreparedSocketNoticeKind::InetReply {
+                    tag: Arc::clone(tag),
+                    result: Some(result.clone()),
+                },
                 _ => unreachable!("the notice shape was qualified above"),
             },
         })
@@ -1964,8 +1967,8 @@ impl SelectedDeferredSocketPassiveBuilder {
             if !roots.is_empty() {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
-            if let PreparedSocketNoticeKind::InetReply { reference, result } = notice {
-                let tag = builder.atom(erly_symbols::Atom::known("inet_reply"))?;
+            if let PreparedSocketNoticeKind::InetReply { tag, result } = notice {
+                let message_tag = builder.atom(erly_symbols::Atom::known("inet_reply"))?;
                 let socket = socket.build(builder)?;
                 let reply = match result.expect("a command notice retains its completed result") {
                     Ok(()) => builder.atom(erly_symbols::Atom::known("ok"))?,
@@ -1975,8 +1978,8 @@ impl SelectedDeferredSocketPassiveBuilder {
                         builder.tuple(&[error, reason])?
                     }
                 };
-                let reference = builder.reference(reference)?;
-                let message = builder.tuple(&[tag, socket, reply, reference])?;
+                let caller_tag = tag.stage_value(builder)?;
+                let message = builder.tuple(&[message_tag, socket, reply, caller_tag])?;
                 let messages = builder.tuple(&[message])?;
                 return builder.select_result(messages);
             }
@@ -3894,12 +3897,26 @@ mod tests {
         assert!(reg.drain().is_empty(), "notification is delivered once");
 
         let port = reg.identity_domain().mint_port(7).unwrap();
-        let reference = reg.identity_domain().mint_ref([3, 4, 5]).unwrap();
+        let mut decode = dreamvm_etf::SelectedEtfDecodeSession::new(
+            vec![131, 104, 2, 97, 7, 106].into_boxed_slice(),
+            dreamvm_etf::SelectedEtfDecodeOptions::new(false, false),
+            reg.identity_domain().clone(),
+            dreamvm_etf::SelectedEtfTermBuildLimits::new(usize::MAX, usize::MAX),
+        );
+        let caller_tag = loop {
+            match decode.resume(64) {
+                dreamvm_etf::SelectedEtfDecodeProgress::Pending { session, .. } => decode = session,
+                dreamvm_etf::SelectedEtfDecodeProgress::Ready { decoded, .. } => {
+                    break Arc::new(decoded.into_parts().0);
+                }
+                _ => panic!("scalar caller tag decodes without effects"),
+            }
+        };
         let empty = reg
             .prepare_empty_out_notice(owner.clone(), port.clone())
             .unwrap();
         let reply = reg
-            .prepare_inet_reply_notice(owner.clone(), port.clone(), reference.clone())
+            .prepare_inet_reply_notice(owner.clone(), port.clone(), caller_tag)
             .unwrap();
         let cancelled = reg.prepare_empty_out_notice(owner.clone(), port).unwrap();
         drop(cancelled);
@@ -3913,8 +3930,8 @@ mod tests {
         assert_eq!(notices.len(), 2);
         assert!(matches!(notices[0].message, SocketMessage::EmptyOutQueue));
         assert!(
-            matches!(&notices[1].message, SocketMessage::InetReply { reference: found, result: Err(reason) }
-            if found == &reference && reason.as_str() == "einval")
+            matches!(&notices[1].message, SocketMessage::InetReply { tag: _, result: Err(reason) }
+            if reason.as_str() == "einval")
         );
         assert_eq!(reg.inner.lock().unwrap().reserved_notices, 0);
         assert!(reg.drain().is_empty());

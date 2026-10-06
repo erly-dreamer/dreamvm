@@ -1650,8 +1650,8 @@ impl PreparedPortOwnerClose<'_> {
             let owner = resource
                 .owner()
                 .expect("prepared live classic owner remains accessible");
-            let close_incident = resource.close_with_reason(reason).err();
             self.table.drain_monitors_to_downs(key, &port, reason);
+            let close_incident = resource.close_with_reason(reason).err();
             self.closed.push(SelectedClosedPort {
                 port,
                 owner,
@@ -2348,6 +2348,46 @@ impl PortTable {
         self.fail_next_owner_port_close = true;
     }
 
+    /// Reserve one original classic controlling-process graph replacement.
+    ///
+    /// # Errors
+    /// Returns exact identity or storage refusal before any owner effect.
+    ///
+    /// # Panics
+    /// Panics if the admitted one-element seat loses its exact length.
+    #[doc(hidden)]
+    pub fn prepare_classic_owner_link_transfer(
+        &self,
+        port: &DreamPort,
+        old_owner: &DreamPid,
+        new_owner: &DreamPid,
+    ) -> Result<
+        Box<dyn dreamvm_resources::inet_control::SelectedInetOwnerLinkTransfer>,
+        PortIdentityError,
+    > {
+        let id = self.require_local_port(port)?;
+        self.require_local_pid(old_owner)?;
+        self.require_local_pid(new_owner)?;
+        let mut seat = Vec::new();
+        seat.try_reserve_exact(1)
+            .map_err(|_| PortIdentityError::Storage)?;
+        if seat.capacity() != 1 {
+            return Err(PortIdentityError::Storage);
+        }
+        let link = self
+            .id_gen
+            .prepare_selected_port_link(id, port, new_owner)?;
+        seat.push(crate::port_id::PreparedClassicOwnerLink {
+            link,
+            old_owner: old_owner.clone(),
+        });
+        let seat: Box<[crate::port_id::PreparedClassicOwnerLink; 1]> = seat
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("one admitted owner-link seat"));
+        Ok(seat)
+    }
+
     fn require_local_pid(&self, pid: &DreamPid) -> Result<(), PortIdentityError> {
         pid.local_parts(&self.identity_domain)
             .ok_or(PortIdentityError::NonLocalPid)?;
@@ -2749,6 +2789,40 @@ impl PortTable {
         );
         live_reservation.commit(key, &port, &admission.owner);
         Ok(port)
+    }
+
+    /// Prepare exact canonical classic output subscriptions for op24.
+    /// Pending rows and other driver families do not match this operation.
+    ///
+    /// # Errors
+    /// Foreign or dead identities refuse as badarg; capacity refusal preserves
+    /// the original request without driver effects.
+    #[doc(hidden)]
+    pub fn prepare_classic_output_subscriptions(
+        &self,
+        port: &DreamPort,
+        caller: &DreamPid,
+        data: &[u8],
+    ) -> Result<
+        Option<dreamvm_bif_inet::PreparedClassicOutputSubscriptions>,
+        crate::ResidentPortControlError,
+    > {
+        let key = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        if !self.port_exists(key) {
+            return Err(crate::ResidentPortControlError::Badarg);
+        }
+        match self.classic_ports.get(&key) {
+            Some(ClassicPortSeat::Live {
+                port: current,
+                resource,
+            }) if current == port => resource
+                .prepare_output_subscriptions(caller, data)
+                .map(Some)
+                .map_err(|_| crate::ResidentPortControlError::SystemLimit),
+            _ => Ok(None),
+        }
     }
 
     /// Borrow the original canonical live index before any classic host effect.
@@ -4080,6 +4154,33 @@ impl PortTable {
         Ok(crate::ResidentPortCommandAdmission::Write(write))
     }
 
+    /// Prepare the original canonical UDP command without a host effect.
+    /// This borrows only the table's same-resource Live seat. The caller must
+    /// decode and qualify the reference, admit its reply notice and activity,
+    /// and retain the original bytes across every pre-effect refusal.
+    ///
+    /// # Errors
+    /// Returns the original command with a scalar refusal before any effect.
+    #[doc(hidden)]
+    pub fn prepare_classic_datagram_command_owned(
+        &self,
+        port: &DreamPort,
+        data: Vec<u8>,
+    ) -> Result<
+        dreamvm_bif_inet::PreparedClassicUdpCommand,
+        (crate::ResidentPortCommandError, Vec<u8>),
+    > {
+        let id = match self.require_local_port(port) {
+            Ok(id) => id,
+            Err(_) => return Err((crate::ResidentPortCommandError::Badarg, data)),
+        };
+        let Some(ClassicPortSeat::Live { resource, .. }) = self.classic_ports.get(&id) else {
+            return Err((crate::ResidentPortCommandError::Badarg, data));
+        };
+        dreamvm_bif_inet::prepare_classic_udp_command(&resource.as_resource_ref(), data)
+            .map_err(|data| (crate::ResidentPortCommandError::Badarg, data))
+    }
+
     /// Prepare one selected command without queue, driver, or accounting work.
     ///
     /// OS workers wait on a private start latch until the lexical trap and
@@ -4659,8 +4760,8 @@ impl PortTable {
             else {
                 unreachable!("selected classic close retains a live seat");
             };
-            let close_incident = resource.close_with_reason(reason).err();
             self.drain_monitors_to_downs(port_id, &port, reason);
+            let close_incident = resource.close_with_reason(reason).err();
             return SelectedClosedPort {
                 port,
                 owner: prepared_owner,
@@ -4994,6 +5095,7 @@ impl PortTable {
             else {
                 unreachable!("the shutdown owner scan retains one live classic port");
             };
+            self.id_gen.retire_selected_port(key);
             let close_incident = resource
                 .close_with_reason(&normal_owned_down_reason())
                 .err();
@@ -7793,7 +7895,39 @@ mod tests {
             table.linked_processes(&port).unwrap(),
             vec![first.clone(), second.clone()]
         );
+        let third = make_pid(&table, 3);
+        let key = port.local_parts(&table.identity_domain).unwrap();
+        table
+            .id_gen
+            .prepare_selected_port_link(key, &port, &third)
+            .unwrap()
+            .commit();
+        let mut transfer = table
+            .prepare_classic_owner_link_transfer(&port, &first, &second)
+            .unwrap();
+        assert!(!transfer.commit_with_owner(&mut || false));
+        assert_eq!(table.owner_snapshot(&port), Ok(Some(first.clone())));
+        assert_eq!(
+            table.linked_processes(&port).unwrap(),
+            vec![first.clone(), second.clone(), third.clone()]
+        );
+        assert!(transfer.commit_with_owner(&mut || {
+            table.ram_files.get_mut(&key).unwrap().2 = second.clone();
+            true
+        }));
+        drop(transfer);
+        assert_eq!(table.owner_snapshot(&port), Ok(Some(second.clone())));
+        assert_eq!(
+            table.linked_processes(&port).unwrap(),
+            vec![second.clone(), third.clone()]
+        );
+        table
+            .id_gen
+            .prepare_selected_port_link(key, &port, &first)
+            .unwrap()
+            .commit();
         table.prepare_port_unlink(&port, &second).unwrap().commit();
+        table.prepare_port_unlink(&port, &third).unwrap().commit();
         assert_eq!(table.linked_processes(&port).unwrap(), vec![first.clone()]);
         let sibling = PortTable::with_vm_resources_and_id_generator(
             Arc::clone(&table.io_accounting),

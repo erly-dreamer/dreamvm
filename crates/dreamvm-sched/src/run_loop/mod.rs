@@ -1606,7 +1606,7 @@ fn settle_running_non_send_materialization<'scope>(
             unreachable!("selected send materialization uses its own small frame")
         }
         PendingResidentMaterialization::InetControl(pending) => {
-            match active_kernel.drive_running_selected_inet_control(task, heap_scope, pending) {
+            match active_kernel.drive_running_selected_inet_control(task, heap_scope, &slot.io.port_table, pending) {
                 crate::process_kernel::RunningResidentInetControlSettlement::Send(pending) => {
                     PendingResidentMaterializationAttempt::Retry(
                         PendingResidentMaterialization::Send(pending),

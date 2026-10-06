@@ -2280,7 +2280,13 @@ impl SelectedEtfTermBuildRecipe {
         })
     }
 
-    fn stage_value<'build>(
+    /// Stage this original semantic recipe into an existing canonical plan.
+    /// The recipe remains available on refusal and has no destination authority.
+    ///
+    /// # Errors
+    /// Returns the original destination builder's typed allocation or shape refusal.
+    #[doc(hidden)]
+    pub fn stage_value<'build>(
         &self,
         builder: &mut TermBuilder<'build>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {

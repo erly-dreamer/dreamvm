@@ -458,6 +458,13 @@ impl SelectedQuiescedInetControlSource for QuiescedInetControlSource {
 }
 
 impl SelectedPausedInetControlSource for PausedInetControlSource {
+    fn canonical_port(&self) -> Option<&dreamvm_term::Port> {
+        match &self.identity {
+            dreamvm_resources::socket_delivery::SocketIdentity::Port(port) => Some(port),
+            dreamvm_resources::socket_delivery::SocketIdentity::Resource(_) => None,
+        }
+    }
+
     fn socket(&self) -> &ResourceRef {
         &self.socket
     }
@@ -487,6 +494,16 @@ impl SelectedPausedInetControlSource for PausedInetControlSource {
     }
 
     fn retarget(self: Box<Self>, new_owner: Pid) -> SelectedInetControlResult {
+        self.retarget_with_link(new_owner, None)
+    }
+
+    fn retarget_with_link(
+        self: Box<Self>,
+        new_owner: Pid,
+        mut transfer: Option<
+            Box<dyn dreamvm_resources::inet_control::SelectedInetOwnerLinkTransfer>,
+        >,
+    ) -> SelectedInetControlResult {
         let Self {
             resource,
             reader,
@@ -496,10 +513,15 @@ impl SelectedPausedInetControlSource for PausedInetControlSource {
             protocol,
             ..
         } = *self;
+        let mut set_owner = |owner: &Pid| {
+            let mut update = || resource.set_owner(owner.clone()).is_ok();
+            match transfer.as_mut() {
+                Some(transfer) => transfer.commit_with_owner(&mut update),
+                None => update(),
+            }
+        };
         if let Some(pause) = registry_pause {
-            if let Err(error) = pause
-                .commit_with_owner(new_owner, |owner| resource.set_owner(owner.clone()).is_ok())
-            {
+            if let Err(error) = pause.commit_with_owner(new_owner, &mut set_owner) {
                 reader.arm(ActiveMode::Passive);
                 return match error {
                     SocketOwnerTransferPauseError::ProviderClosed => {
@@ -511,7 +533,7 @@ impl SelectedPausedInetControlSource for PausedInetControlSource {
                     other => pause_error(other),
                 };
             }
-        } else if resource.set_owner(new_owner).is_err() {
+        } else if !set_owner(&new_owner) {
             let _ = resource.set_owner(old_owner);
             return SelectedInetControlResult::Error(match protocol {
                 SelectedInetControlProtocol::Tcp => SelectedInetControlError::Closed,

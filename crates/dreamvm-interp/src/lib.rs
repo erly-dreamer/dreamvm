@@ -50385,7 +50385,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_deref()
             .and_then(|table| table.entry_view(bif))
             .ok_or(YieldingResumeFailure::BackendInvariant)?;
-        if entry.module != "inet"
+        if !matches!(entry.module, "inet" | "prim_inet")
             || entry.function != "getopts"
             || entry.arity != 2
             || entry.visibility != dreamvm_bif_traits::BifVisibility::Public
@@ -50394,6 +50394,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             return Err(YieldingResumeFailure::BackendInvariant);
         }
+        let wrapper_frames = usize::from(entry.module == "inet");
         let current = self
             .dispatch_module
             .as_ref()
@@ -50413,10 +50414,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(YieldingResumeFailure::BackendInvariant);
         }
         let (root_count, prefix_len) = match kind {
-            InetOptionsFunctionClauseKind::Argument => (2, 2.min(cap)),
-            InetOptionsFunctionClauseKind::ImproperTail => {
-                (1, encoded_arities.len().saturating_add(4).min(cap))
-            }
+            InetOptionsFunctionClauseKind::Argument => (2, (1 + wrapper_frames).min(cap)),
+            InetOptionsFunctionClauseKind::ImproperTail => (
+                1,
+                encoded_arities
+                    .len()
+                    .saturating_add(3 + wrapper_frames)
+                    .min(cap),
+            ),
         };
         let omit_raise_site = matches!(
             current.instructions.get(self.ip),

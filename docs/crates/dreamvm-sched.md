@@ -4609,3 +4609,11 @@ weak route and lifecycle through publication. A consumed request then selects
 postlease rollback and independent source retirement, releasing lifecycle last.
 Accept resolves only the exact canonical Live listener seat. Cold task admission
 refusal restores the original recipe without starting host work.
+
+Canonical classic INET_REQ_SUBSCRIBE uses the loaded prim_inet encoder and
+the original direct-port request. Reply and duplicate association capacity
+precede trap admission. The one-shot completion captures queue quantity and
+subscriber insertion together; its saved byte reply survives destination
+refusal without replay. Queue-zero notices retain the original caller and
+Port in the existing socket notice queue. Native sendfile is not ordinary
+queued output.

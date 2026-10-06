@@ -498,6 +498,33 @@ impl SelectedInetControlReply {
     }
 }
 
+/// Original callback bytes owned uniquely by the once-effect completion.
+#[cfg(feature = "beam")]
+struct SelectedInetSubscriptionResumeRecipe {
+    reply: Vec<u8>,
+}
+
+#[cfg(feature = "beam")]
+impl dreamvm_error::ResumeRecipe for SelectedInetSubscriptionResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            if !roots.is_empty() {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let mut list = builder.nil()?;
+            for byte in self.reply.iter().rev() {
+                let head = builder.small(i64::from(*byte))?;
+                list = builder.cons(head, list)?;
+            }
+            builder.select_result(list)
+        });
+        context.return_prepared_term_or_retry(self, plan)
+    }
+}
+
 /// Retain the checked reset outcome while all ordered owner fences settle.
 #[cfg(feature = "beam")]
 struct SelectedAllocatorResumeRecipe {
@@ -18988,6 +19015,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        port_table: &dreamvm_port::PortTable,
         mut pending: crate::task::PendingResidentInetControl,
     ) -> RunningResidentInetControlSettlement {
         use crate::task::{
@@ -19051,10 +19079,34 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return RunningResidentInetControlSettlement::Retry(pending);
                         }
                     };
+                    let owner_link = match pending.source.canonical_port() {
+                        Some(port) => match port_table.prepare_classic_owner_link_transfer(
+                            port,
+                            pending.source.old_owner(),
+                            &pending.new_owner,
+                        ) {
+                            Ok(transfer) => Some(transfer),
+                            Err(dreamvm_port::PortIdentityError::Storage) => {
+                                return RunningResidentInetControlSettlement::Retry(pending);
+                            }
+                            Err(_) => {
+                                self.install_running_inet_control_final_wait(pending.final_trap);
+                                let result = pending.source.finish_passive(
+                                    dreamvm_resources::inet_control::SelectedInetControlResult::Error(
+                                        dreamvm_resources::inet_control::SelectedInetControlError::Einval,
+                                    ),
+                                );
+                                pending.ack.complete(result);
+                                return RunningResidentInetControlSettlement::Wait;
+                            }
+                        },
+                        None => None,
+                    };
                     let grant = dreamvm_resources::inet_control::SelectedInetControlGrant::new(
                         pending.source,
                         pending.ack,
-                    );
+                    )
+                    .with_owner_link(owner_link);
                     let delivery = match route.prepare_inet_control_owner_grant(grant) {
                         Ok(delivery) => delivery,
                         Err((_route, grant)) => {
@@ -42712,6 +42764,55 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         port
                     }
                 };
+                const INET_REQ_SUBSCRIBE_CONTROL: u32 = 0x03f1_a318;
+                if operation == INET_REQ_SUBSCRIBE_CONTROL {
+                    let (data, _) = self.decode_running_selected_port_command(
+                        task,
+                        heap_scope,
+                        pending_request.as_ref(),
+                        data_argument,
+                        None,
+                    )?;
+                    let caller = self.process().pid.clone();
+                    let subscription = port_table
+                        .prepare_classic_output_subscriptions(&port, &caller, &data)
+                        .map_err(|failure| match failure {
+                            dreamvm_port::ResidentPortControlError::Badarg => {
+                                ResidentStatelessBifFailure::Dispatch
+                            }
+                            dreamvm_port::ResidentPortControlError::SystemLimit => {
+                                ResidentStatelessBifFailure::TerminalInstall
+                            }
+                        })?;
+                    if let Some(subscription) = subscription {
+                        // All response and association capacity precedes trap admission.
+                        // Its single future commits quantity once outside resident loans.
+                        let mut recipe =
+                            Box::new(SelectedInetSubscriptionResumeRecipe { reply: Vec::new() });
+                        let future: dreamvm_error::TrapFuture = Box::pin(async move {
+                            recipe.reply = subscription.commit();
+                            dreamvm_error::TrapCompletion::Resume(recipe)
+                        });
+                        let request = pending_request.take();
+                        let armed = match task.interp.arm_direct_port_call(request) {
+                            Ok(armed) => armed,
+                            Err((failure, request)) => {
+                                if let Err(payload) = request.retire() {
+                                    crate::host_attachment::retire_panic_contained(payload);
+                                }
+                                return Err(failure);
+                            }
+                        };
+                        if !self.install_pending_trap(&caller, future) {
+                            if let Err(payload) = task.interp.abort_direct_port_call(armed) {
+                                crate::host_attachment::retire_panic_contained(payload);
+                            }
+                            return Err(ResidentStatelessBifFailure::TerminalInstall);
+                        }
+                        task.interp.finish_direct_port_trap(armed);
+                        return Ok(RunningSelectedPortSettlement::TrapInstalled);
+                    }
+                }
                 if operation == INET_REQ_BIND_CONTROL {
                     let (data, _) = self.decode_running_selected_port_command(
                         task,

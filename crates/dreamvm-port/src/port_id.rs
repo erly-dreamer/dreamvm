@@ -338,6 +338,40 @@ impl PreparedSelectedPortLink {
         self.pending = false;
     }
 }
+pub(crate) struct PreparedClassicOwnerLink {
+    pub(crate) link: PreparedSelectedPortLink,
+    pub(crate) old_owner: dreamvm_term::Pid,
+}
+impl dreamvm_resources::inet_control::SelectedInetOwnerLinkTransfer for PreparedClassicOwnerLink {
+    fn commit_with_owner(&mut self, set_owner: &mut dyn FnMut() -> bool) -> bool {
+        let transfer = self;
+        let mut state = transfer
+            .link
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(row) = state
+            .ids
+            .get_mut(&transfer.link.id)
+            .filter(|row| row.port == transfer.link.port)
+        else {
+            return false;
+        };
+        if !set_owner() {
+            return false;
+        }
+        row.reserved_links -= 1;
+        if !row.links.contains(&transfer.link.target) {
+            row.links.push(transfer.link.target.clone());
+        }
+        if transfer.old_owner != transfer.link.target {
+            row.links.retain(|pid| pid != &transfer.old_owner);
+        }
+        transfer.link.pending = false;
+        true
+    }
+}
+
 impl Drop for PreparedSelectedPortLink {
     fn drop(&mut self) {
         if self.pending {

@@ -633,3 +633,18 @@ live membership, retaining the displaced source for postlease retirement.
 Rollback likewise withdraws the original pending data source into that token.
 Public `port_set_data` remains authoritative after publication; provider
 lookup observes its current value through loaded `inet_db` wrappers.
+
+Canonical classic INET_REQ_SUBSCRIBE uses the loaded prim_inet encoder and
+the original direct-port request. Reply and duplicate association capacity
+precede trap admission. The one-shot completion captures queue quantity and
+subscriber insertion together; its saved byte reply survives destination
+refusal without replay. Queue-zero notices retain the original caller and
+Port in the existing socket notice queue. Native sendfile is not ordinary
+queued output.
+
+Classic controlling-process link replacement reserves capacity in the original
+live graph before target signal admission. Its detached credit retains the
+original port identity and both owner endpoints. Target service holds the graph
+loan through the same resource owner update and commits endpoint replacement
+before reader rearm. Other links survive. Refusal releases only its reservation;
+it does not reconnect the resource or recreate membership.
