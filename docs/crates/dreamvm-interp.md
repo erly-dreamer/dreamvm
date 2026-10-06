@@ -4,6 +4,11 @@ with `info/2`. A missing valid table returns `undefined`; a live table retains
 its frozen ordinary metadata cohort until the caller's complete result plan
 is installed. The aggregate excludes the separate binary-info iterator.
 
+`BsGetPosition` publishes a qualified resident cursor directly when it fits
+the canonical small integer range. It reads the source before writing an
+aliased destination. Larger positions and activated operands retain the
+canonical selected build path; no context cursor is mutated.
+
 Layer: 7 (`crates/xtask/src/main.rs::layer_map`)
 
 UpdateRecord prepares its coordinate storage and checks update ordinals and

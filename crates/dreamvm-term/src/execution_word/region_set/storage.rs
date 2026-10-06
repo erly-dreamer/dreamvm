@@ -12538,6 +12538,123 @@ impl RegionSetTermRef<'_> {
         lexical_exact_f64(&source).map_err(map_live_semantic_rejection)
     }
 
+    /// Read the qualified source-relative match cursor without retaining or
+    /// freezing its backing. An ordinary binary or bitstring has position zero.
+    ///
+    /// # Errors
+    /// Returns a typed rejection when the context, source window, or backing
+    /// lease does not satisfy the current owner's projection contract.
+    #[doc(hidden)]
+    pub fn binary_match_position(&self) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
+        if self.source.is_none() {
+            let source = LiveB5Source::open_region_set_detach(self.owner)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            return self.binary_match_position_in_source(&source);
+        }
+        self.with_published_source(|source| self.binary_match_position_in_source(source))
+    }
+
+    fn binary_match_position_in_source(
+        &self,
+        source: &LiveB5Source<'_>,
+    ) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
+        let mut source_word = self.word;
+        let mut cursor = None;
+        if let DecodedExecutionWord::External(reference) = source_word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            source
+                .validate_external(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let one_based_slot = NonZeroU32::new(reference.owner_slot())
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let qualified = self
+                .owner
+                .descriptor_reference_in_source(one_based_slot, Some(source))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let ResidentDescriptorView::MatchContext(context) = self
+                .owner
+                .project_descriptor_in_source(qualified, Some(source))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            else {
+                return Ok(None);
+            };
+            source
+                .validate_match_context_source(context, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            source_word = context.source;
+            cursor = Some((context.bit_position, context.bit_end));
+        }
+
+        let DecodedExecutionWord::Direct(reference) = source_word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        else {
+            return Ok(None);
+        };
+        let (space, object_start, kind) = source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if kind != DirectKind::Boxed {
+            return Ok(None);
+        }
+        let header = match source
+            .word(space, object_start)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            .decode_control()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            ObjectStorageControl::Header(header)
+                if matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) =>
+            {
+                header
+            }
+            ObjectStorageControl::Header(_) => return Ok(None),
+            _ => return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
+        };
+        let window = source
+            .validate_binary_window(space, object_start, header)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let (bit_position, bit_end) = cursor.unwrap_or((0, window.bit_len));
+        if bit_end > window.bit_len || bit_position > bit_end {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        }
+        match (window.bit_start, window.lease) {
+            (Some(_), Some(lease)) => {
+                let one_based_slot = u32::try_from(lease.slot_index)
+                    .ok()
+                    .and_then(|slot| slot.checked_add(1))
+                    .and_then(NonZeroU32::new)
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let qualified = self
+                    .owner
+                    .descriptor_reference_in_source(one_based_slot, Some(source))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                if qualified.generation != lease.slot_generation
+                    || qualified.kind != DescriptorRecordKind::ResidentBinaryLease
+                {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+                let ResidentDescriptorView::BinaryLease(descriptor) = self
+                    .owner
+                    .project_descriptor_in_source(qualified, Some(source))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                else {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                };
+                if descriptor.generation != lease.generation
+                    || descriptor.retained_words() != lease.retained_words
+                {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+            }
+            (None, None) if window.bit_len <= BINARY_INLINE_BITS_LIMIT => {}
+            _ => return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
+        }
+        Ok(Some(bit_position))
+    }
+
     /// Capture only a match context's immutable backing and current cursor.
     /// Ordinary binary arguments retain their original identity.
     ///

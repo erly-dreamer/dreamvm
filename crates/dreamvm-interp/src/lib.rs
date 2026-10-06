@@ -75582,6 +75582,38 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
+        // Read before reserving or writing the destination, including ctx == dst.
+        if matches!(ctx, Operand::Register(_)) {
+            let terms = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.term_context)
+                .ok_or(InterpError::MissingLexicalTermLender)?;
+            let position = with_lexical_operand(
+                ctx,
+                self.process,
+                self.cur_module.activated_module(),
+                terms,
+                |term| match term {
+                    LexicalOperandRef::Resident(term) => term
+                        .binary_match_position()
+                        .map_err(|_| ResidentStatelessBifFailure::Dispatch.into()),
+                    LexicalOperandRef::Activated(_) => {
+                        unreachable!("register has resident authority")
+                    }
+                },
+            )?;
+            if let Some(value) = position
+                .and_then(|position| i64::try_from(position).ok())
+                .and_then(|position| terms.small_word(position).ok())
+            {
+                self.process.reserve_operand_destination(*dst)?;
+                self.process.write_process_word(*dst, value)?;
+                self.process.ip += 1;
+                return Ok(DispatchStep::Continue);
+            }
+        }
+
         {
             self.process.prepare_resident_binary_match(
                 core::slice::from_ref(ctx),
