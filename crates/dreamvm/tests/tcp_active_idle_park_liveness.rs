@@ -67,6 +67,12 @@ fn active_once_idle_owner_wakes_on_late_send() {
 
     let handle = std::thread::spawn(move || {
         let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+        // Socket calls and captured-function spawn use their genuine OTP wrappers.
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+            .expect("pinned OTP must be installed");
+        for ebin in otp.ebin_dirs().expect("pinned OTP code path") {
+            sched.code_path_mut().add_pathz(ebin);
+        }
         let module = lower_module(
             &sched,
             "tcp_active_idle_park_liveness",
