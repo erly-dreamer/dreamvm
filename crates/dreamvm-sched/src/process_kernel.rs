@@ -58386,12 +58386,11 @@ impl ProcessKernel {
             },
             phase => pending.phase = phase,
         }
-        if pending.ready_failure.is_none() {
-            if let Phase::Complete(Ok(claim)) = &mut pending.phase {
-                if let Err(error) = claim.prepare_selected_release() {
-                    pending.ready_failure = Some(error);
-                }
-            }
+        if pending.ready_failure.is_none()
+            && let Phase::Complete(Ok(claim)) = &mut pending.phase
+            && let Err(error) = claim.prepare_selected_release()
+        {
+            pending.ready_failure = Some(error);
         }
         let mut selectable = false;
         if let Phase::Complete(outcome) = &pending.phase {
