@@ -2658,53 +2658,50 @@ fn statistics_io_nested_shape_and_monotonicity_via_full_vm() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `erlang:system_flag(error_logger, silent)` accepts atoms and returns the
-/// previously-stored value.
-///
-/// OTP source: `bif.c::system_flag_2` `am_error_logger` arm.
+/// The retired error_logger flag matches pinned OTP's badopt rejection.
+/// Compare the actual error class, reason, arguments, and EEP-54 cause.
 #[test]
-fn system_flag_error_logger_round_trips() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.5 not installed");
-        return;
-    };
+fn system_flag_error_logger_rejection_matches_pinned_otp() {
+    let erl = erl_path().expect("pinned OTP must be installed");
+    let erlc = erlc_path().expect("pinned OTP compiler must be installed");
     let dir = unique_tmpdir("sys-flag-el");
-
     compile(
         &erlc,
         &dir,
         "sys_flag_error_logger",
         "-module(sys_flag_error_logger).\n\
          -export([run/0]).\n\
-         run() ->\n\
-             Old = erlang:system_flag(error_logger, silent),\n\
-             New = erlang:system_flag(error_logger, tty),\n\
-             erlang:system_flag(error_logger, Old),\n\
-             {Old, New}.\n",
+         run() -> term_to_binary([probe(V) || V <- [silent, tty, false, undefined]]).\n\
+         probe(V) ->\n\
+             try erlang:system_flag(error_logger, V) of\n\
+                 R -> {V, returned, R}\n\
+             catch Class:Reason:[{erlang, system_flag, Args, Info} | _] ->\n\
+                 [{error_info, ErrorInfo}] = Info,\n\
+                 {V, Class, Reason, Args, ErrorInfo}\n\
+             end.\n",
     );
-
+    let oracle_path = dir.join("error_logger_oracle.etf");
+    let eval = format!(
+        "ok = file:write_file(\"{}\", sys_flag_error_logger:run()), halt().",
+        oracle_path.display()
+    );
+    let otp = Command::new(erl)
+        .args(["+S", "1:1", "-noshell", "-pa"])
+        .arg(&dir)
+        .args(["-eval", &eval])
+        .output()
+        .expect("spawn pinned OTP error_logger oracle");
+    assert!(
+        otp.status.success(),
+        "OTP error_logger oracle failed: {}",
+        String::from_utf8_lossy(&otp.stderr)
+    );
+    let oracle = std::fs::read(oracle_path).expect("read error_logger oracle ETF");
     let value = drive_caller(&dir, "sys_flag_error_logger");
-    let Term::Tuple(elems) = &value else {
-        panic!("expected 2-tuple, got {value:?}");
+    let Term::Binary(dream) = value else {
+        panic!("expected error_logger ETF binary, got {value:?}");
     };
-    assert_eq!(elems.len(), 2);
-    let Term::Atom(old_a) = &elems[0] else {
-        panic!("old error_logger must be atom, got {:?}", elems[0]);
-    };
-    assert_eq!(
-        old_a.as_str(),
-        "false",
-        "initial error_logger must be 'false'"
-    );
-    let Term::Atom(new_a) = &elems[1] else {
-        panic!("new error_logger must be atom, got {:?}", elems[1]);
-    };
-    assert_eq!(
-        new_a.as_str(),
-        "silent",
-        "after set to silent, must return 'silent'"
-    );
-
+    assert_eq!(dream, oracle.as_slice());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
