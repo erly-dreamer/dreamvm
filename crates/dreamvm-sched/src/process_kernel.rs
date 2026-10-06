@@ -12352,6 +12352,7 @@ fn take_classic_port_retirement(
         Some(
             crate::task::PendingResidentMaterialization::ClassicBirth(_)
                 | crate::task::PendingResidentMaterialization::PrimitivePortConnect(_)
+                | crate::task::PendingResidentMaterialization::PortHome(_)
                 | crate::task::PendingResidentMaterialization::ClassicDatagram(_)
                 | crate::task::PendingResidentMaterialization::Send(
                     crate::task::PendingResidentSend::ClassicDatagram(_)
@@ -12376,6 +12377,9 @@ fn cancel_classic_birth_retirement(
             pending.cancel_and_retire(table)
         }
         Some(crate::task::PendingResidentMaterialization::PrimitivePortConnect(pending)) => {
+            pending.retire_after_lease()
+        }
+        Some(crate::task::PendingResidentMaterialization::PortHome(pending)) => {
             pending.retire_after_lease()
         }
         Some(crate::task::PendingResidentMaterialization::ClassicDatagram(pending)) => {
@@ -51551,6 +51555,11 @@ impl Drop for PendingSelectedHostRelationship {
             | HostOp::CommitMonitor { .. }
             | HostOp::CommitLink { .. }
             | HostOp::ClassicDatagramFailed { .. } => {}
+            HostOp::SelectedPortHome(request) => {
+                if let Err(incident) = request.retire() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
             _ => unreachable!("a retained host relationship has one classified variant"),
         }
     }
@@ -68710,6 +68719,18 @@ impl ProcessKernel {
             })));
     }
 
+    /// Preserve the sole original Port operation at the existing FIFO head.
+    #[cfg(feature = "beam")]
+    pub(crate) fn retain_pending_port_home(
+        &mut self,
+        request: dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
+    ) {
+        assert!(self.pending_selected_host_relationship.is_none());
+        self.pending_selected_host_relationship = Some(PendingSelectedHostRelationship(Some(
+            HostOp::SelectedPortHome(request),
+        )));
+    }
+
     /// Retain the original driver failure at the existing HostOp FIFO head.
     #[cfg(feature = "beam")]
     pub(crate) fn retain_pending_classic_datagram_failure(&mut self, port: dreamvm_term::Port) {
@@ -70860,6 +70881,68 @@ impl ProcessKernel {
                 .expect("the admitted worker retains its exact resident");
         }
         Some(Ok(nominate))
+    }
+
+    /// Transfer the sole executed result to the original parked Port home call.
+    /// Rejected sources retire only after the exact resident lease is restored.
+    #[cfg(feature = "beam")]
+    pub(crate) fn accept_port_home_completion(
+        &mut self,
+        caller: DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        completion: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCompletion,
+    ) {
+        let mut source = Some(completion);
+        if self
+            .state
+            .pid_directory_handle()
+            .directory_generation(&caller)
+            == Some(generation)
+            && self.residents.claim_current_thread().is_ok()
+            && let Ok(Some(mut lease)) = self.residents.lease_pid(&caller)
+        {
+            let accepted = lease
+                .with_active_beam(|scope| {
+                    let (task, _, _, resident) = scope.into_parts();
+                    if resident.process().status != ProcessStatus::TrapWaiting {
+                        return false;
+                    }
+                    let Some(crate::task::PendingResidentMaterialization::PortHome(pending)) =
+                        task.pending_resident_materialization.as_mut()
+                    else {
+                        return false;
+                    };
+                    let completion = source.as_ref().expect("one original home completion");
+                    if !pending.validates(&task.interp)
+                        || !matches!(
+                            pending.phase,
+                            crate::port_home_operation::PortHomePhase::Running
+                        )
+                        || pending.port != completion.port
+                        || task.interp.ip != completion.resume_ip
+                    {
+                        return false;
+                    }
+                    pending.phase = crate::port_home_operation::PortHomePhase::Completed(
+                        source.take().expect("one qualified home result"),
+                    );
+                    true
+                })
+                .unwrap_or(false);
+            if accepted {
+                lease.process_mut().status = ProcessStatus::Runnable;
+                let _ = lease.finish_queued(false);
+            } else {
+                lease
+                    .restore_origin()
+                    .expect("rejected result restores original seat");
+            }
+        }
+        if let Some(rejected) = source
+            && let Err(incident) = rejected.retire()
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
     }
 
     /// Transfer the sole host completion to the original parked birth purpose.

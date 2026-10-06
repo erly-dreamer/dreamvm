@@ -290,7 +290,12 @@ impl SelectedPortHomeCompletion {
     /// # Errors
     /// Returns the original contained terminal-source incident.
     pub fn retire(self) -> std::thread::Result<()> {
-        let Self { result, port, incident, .. } = self;
+        let Self {
+            result,
+            port,
+            incident,
+            ..
+        } = self;
         let mut first = incident;
         let result_incident = result.retire().err();
         let port_incident =

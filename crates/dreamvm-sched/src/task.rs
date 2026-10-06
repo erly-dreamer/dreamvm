@@ -130,6 +130,7 @@ pub(crate) enum PendingResidentMaterialization {
     ClassicBirth(PendingResidentClassicBirth),
     PrimitivePortConnect(crate::primitive_port_connect::PendingResidentPrimitivePortConnect),
     ClassicDatagram(crate::classic_datagram::PendingResidentClassicDatagram),
+    PortHome(crate::port_home_operation::PendingResidentPortHome),
     TracePatternSource(SelectedTracePatternSourceRequest),
     CallTrace(PendingResidentCallTrace),
     NameRegistry(PendingResidentNameRegistry),

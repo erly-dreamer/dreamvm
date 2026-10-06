@@ -4107,6 +4107,106 @@ impl Scheduler {
         }
     }
 
+    fn settle_original_home_port_data(
+        &mut self,
+        call: dreamvm_port::ResidentPortCall,
+    ) -> Result<(
+        dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
+        Option<Box<dyn std::any::Any + Send>>,
+    ), dreamvm_port::ResidentPortCall> {
+        use dreamvm_node_substrate::selected_port_home::{SelectedPortHomeResult, SelectedPortHomeTerminal};
+        use dreamvm_port::{ResidentPortCall, ResidentPortCallError, ResidentPortSettlementPlan};
+        let ResidentPortCall::SetData { port, source } = call else {
+            return Err(call);
+        };
+        enum Prepared {
+            Committed(dreamvm_port::SelectedPortDataUpdate),
+            Refused(dreamvm_port::PortIdentityError, dreamvm_term::OwnedTerm),
+            Missing(dreamvm_term::OwnedTerm),
+        }
+        let prepared = match self.io.port_table.prepare_port_data_owned(&port, source) {
+            Ok(dreamvm_port::SelectedPortDataPreparation::Prepared(prepared)) =>
+                Prepared::Committed(prepared.commit()),
+            Ok(dreamvm_port::SelectedPortDataPreparation::Missing(source)) => Prepared::Missing(source),
+            Err((error, source)) => Prepared::Refused(error, source),
+        };
+        // The borrowing preparation guard is gone before any opaque source retires.
+        let (result, incident) = match prepared {
+            Prepared::Committed(displaced) => {
+                let result = SelectedPortHomeTerminal::try_new(ResidentPortSettlementPlan::Bool(true))
+                    .unwrap_or_else(|_| unreachable!("a Boolean terminal has no deferred effect"));
+                (SelectedPortHomeResult::Call(Ok(result)), displaced.retire().err())
+            }
+            Prepared::Refused(dreamvm_port::PortIdentityError::Storage, source) =>
+                return Err(ResidentPortCall::SetData { port, source }),
+            Prepared::Refused(_, source) | Prepared::Missing(source) => {
+                let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))).err();
+                (SelectedPortHomeResult::Call(Err(ResidentPortCallError::Badarg)), incident)
+            }
+        };
+        Ok((result, incident))
+    }
+
+    fn apply_original_home_port_request(
+        &mut self,
+        request: dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
+    ) {
+        use dreamvm_node_substrate::selected_port_home::{
+            SelectedPortHomeCall, SelectedPortHomeCompletion,
+        };
+        if request.cancellation.is_cancelled() {
+            if let Err(incident) = request.retire() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return;
+        }
+        let dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+            port, resume_ip, call, completion, cancellation,
+        } = request;
+        let call = match call {
+            SelectedPortHomeCall::Call(call @ (dreamvm_port::ResidentPortCall::Close { .. }
+                | dreamvm_port::ResidentPortCall::Exit { .. }
+                | dreamvm_port::ResidentPortCall::SetData { .. })) => call,
+            call => {
+                self.kernel.retain_pending_port_home(
+                    dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                        port, resume_ip, call, completion, cancellation,
+                    });
+                // Other operation branches remain inactive until their original
+                // source and executed terminal joins are installed.
+                self.arm_selected_native_continuation_retry();
+                return;
+            }
+        };
+        let executed = if matches!(&call, dreamvm_port::ResidentPortCall::SetData { .. }) {
+            self.settle_original_home_port_data(call)
+        } else {
+            self.settle_original_home_port_exit(call)
+        };
+        let (result, incident) = match executed {
+            Ok(executed) => executed,
+            Err(call) => {
+                self.kernel.retain_pending_port_home(
+                    dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                        port, resume_ip, call: SelectedPortHomeCall::Call(call),
+                        completion, cancellation,
+                    });
+                self.arm_selected_native_continuation_retry();
+                return;
+            }
+        };
+        let result = SelectedPortHomeCompletion { port, resume_ip, result, incident };
+        if let Err(rejected) = completion.send_recovering(
+            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result))
+        {
+            rejected.reject_process_gone();
+        }
+        // These capabilities contain no table or callback source. The sole
+        // executed result has transferred or retired outside owner loans.
+        drop(completion);
+        drop(cancellation);
+    }
+
     fn apply_host_op(&mut self, op: HostOp) {
         let op = match op {
             HostOp::Resident {
@@ -4117,6 +4217,10 @@ impl Scheduler {
                 let op = match op {
                     dreamvm_node_substrate::ResidentHostOp::PrimitivePortConnectCompleted { resume_ip, port, outcome } => {
                         self.kernel.accept_primitive_port_connect_completion(subject, generation, resume_ip, port, outcome);
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(completion) => {
+                        self.kernel.accept_port_home_completion(subject, generation, completion);
                         return;
                     }
                     dreamvm_node_substrate::ResidentHostOp::ClassicBirthCompleted {
@@ -4266,6 +4370,7 @@ impl Scheduler {
             return;
         };
         match op {
+            HostOp::SelectedPortHome(request) => self.apply_original_home_port_request(request),
             HostOp::ClassicDatagramFailed { port } => self.apply_classic_datagram_failure(port),
             // Fire-and-forget send (OTP `!`). Local targets land in a mailbox +
             // wakeup; remote targets route onto the existing `pending_dist_sends`
