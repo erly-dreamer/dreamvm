@@ -779,3 +779,9 @@ canonical scalar digest after exact role, update generation, lease, publication
 and activated-VM qualification. It charges one semantic work unit and retains
 the ordinary completed receipt without requesting task capacity. Atoms and
 all compound roots retain the bounded generic semantic workspace.
+
+Map-update base candidate equality can complete resident Small and Nil keys
+against an exact inline Store key after the ordinary route, role, hash, receipt
+and source qualifications. No pending semantic or binding work is bypassed.
+The canonical inline comparator charges one unit and clears the completed
+candidate state; atoms and all graph candidates retain their existing path.

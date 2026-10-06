@@ -35536,6 +35536,47 @@ impl RegionSetOwner {
             } else {
                 None
             };
+            // The current route lends the exact retained base key. Only a
+            // never-started comparison can bypass descendant binding, and an
+            // inline candidate is required before a false scalar result is final.
+            if resident_roots.is_some()
+                && incoming_role.is_some()
+                && resident_candidate.is_none()
+                && workspace.pending_resident_root.is_none()
+                && workspace.pending_resident_role.is_none()
+                && !workspace.pending_resident_identity_capacity
+                && workspace.pending_root_binding.is_none()
+                && workspace.pending_binding_need.is_none()
+                && workspace.pending_binding_parent_role.is_none()
+                && workspace.pending_binding_task_target.is_none()
+                && workspace.pending_hybrid_schedule.is_none()
+                && workspace.semantic.is_clear()
+                && workspace.bindings.is_empty()
+                && let Some(root) = base_root
+                && root.as_inline().is_some()
+                && let PreparedLexicalSemanticOperandRef::Resident(incoming_word) = incoming
+                && matches!(
+                    incoming_word.decode(),
+                    Ok(DecodedExecutionWord::Small(_) | DecodedExecutionWord::Nil)
+                )
+            {
+                self.lexical_root_scan_identity(capability.vm())
+                    .map_err(|rejection| {
+                        workspace.clear();
+                        PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                                PreparedLexicalSemanticWorkspaceRejection::TermDomain(rejection),
+                            ),
+                            work_charged,
+                        }
+                    })?;
+                let equal = map_update_same_portable_word(incoming_word, root);
+                workspace.clear();
+                return Ok(PreparedMapUpdateCandidateSemanticProgress::Ready {
+                    work_charged: 1,
+                    equal,
+                });
+            }
             if let Some(root) = base_root {
                 if workspace.pending_binding_parent_role.is_some() {
                     workspace.clear();
@@ -76312,6 +76353,10 @@ mod tests {
                 core::iter::once(7)
                     .chain(100..133)
                     .map(|value| (persistent_small(value), persistent_small(value + 1)))
+                    .chain(core::iter::once((
+                        PersistentRoot::inline(PortableImmediate::nil()),
+                        persistent_small(90),
+                    )))
                     .collect(),
             )
             .unwrap(),
@@ -76395,8 +76440,8 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(class.unwrap(), LexicalTermClass::Map { pairs: 35 });
-        assert_eq!(bounded_len.unwrap(), 35);
+        assert_eq!(class.unwrap(), LexicalTermClass::Map { pairs: 36 });
+        assert_eq!(bounded_len.unwrap(), 36);
         assert!(matches!(
             generic_hash,
             Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
@@ -76634,6 +76679,107 @@ mod tests {
                 } if equal == expected
             ));
             assert!(workspace.is_clear());
+        }
+        // Exact base candidates use the same scalar equality without opening
+        // a semantic source. Force a distinct incoming scalar onto each route
+        // to exercise collision inequality as well as successful equality.
+        for (key, incoming_word, expected) in [
+            (persistent_small(7), ExecutionWord::small(7).unwrap(), true),
+            (persistent_small(7), ExecutionWord::nil(), false),
+            (
+                PersistentRoot::inline(PortableImmediate::nil()),
+                ExecutionWord::nil(),
+                true,
+            ),
+            (
+                PersistentRoot::inline(PortableImmediate::nil()),
+                ExecutionWord::small(7).unwrap(),
+                false,
+            ),
+        ] {
+            let route_hash = store.map_update_hash_for_test(&key).unwrap();
+            let candidate = usize::from(route_hash == hash);
+            let roots = [source, incoming_word];
+            let resident_roots = Some(PreparedMapUpdateResidentRootSet::new(&roots, &[]));
+            let mut scalar = PreparedMapUpdateCandidateSemanticWorkspace::new();
+            let result = owner
+                .start_or_resume_map_update_candidate_equality(
+                    &domain.lease,
+                    &receipt,
+                    source,
+                    31,
+                    0,
+                    route_hash,
+                    candidate,
+                    &mut scalar,
+                    resident_roots,
+                    &capability,
+                    PreparedLexicalSemanticOperandRef::Resident(incoming_word),
+                    Some(1),
+                    None,
+                    None,
+                    1,
+                )
+                .unwrap();
+            assert!(
+                matches!(result, PreparedMapUpdateCandidateSemanticProgress::Ready {
+                work_charged: 1, equal,
+            } if equal == expected)
+            );
+            assert!(scalar.is_clear());
+            assert_eq!(scalar.semantic.pair_tasks.capacity(), 0);
+            assert!(matches!(
+                owner.start_or_resume_map_update_candidate_equality(
+                    &domain.lease,
+                    &receipt,
+                    source,
+                    32,
+                    0,
+                    route_hash,
+                    candidate,
+                    &mut scalar,
+                    resident_roots,
+                    &capability,
+                    PreparedLexicalSemanticOperandRef::Resident(incoming_word),
+                    Some(1),
+                    None,
+                    None,
+                    1,
+                ),
+                Err(PreparedMapUpdateCandidateSemanticFailure {
+                    rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                        PreparedMapUpdateSemanticPlanRejection::RoleMismatch,
+                    ),
+                    work_charged: 0,
+                })
+            ));
+            assert!(scalar.is_clear());
+            assert!(matches!(
+                owner.start_or_resume_map_update_candidate_equality(
+                    &domain.lease,
+                    &receipt,
+                    ExecutionWord::nil(),
+                    31,
+                    0,
+                    route_hash,
+                    candidate,
+                    &mut scalar,
+                    None,
+                    &capability,
+                    PreparedLexicalSemanticOperandRef::Resident(incoming_word),
+                    None,
+                    None,
+                    None,
+                    1,
+                ),
+                Err(PreparedMapUpdateCandidateSemanticFailure {
+                    rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                        PreparedMapUpdateSemanticPlanRejection::SourceChanged,
+                    ),
+                    work_charged: 0,
+                })
+            ));
+            assert!(scalar.is_clear());
         }
         owner.close();
     }
