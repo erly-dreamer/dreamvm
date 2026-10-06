@@ -436,7 +436,10 @@ impl Scenario {
             "hibernated_target",
             vec![EtfTerm::Pid(ready_observer.to_erly())],
         );
-        self.drive_until_status(TARGET_HOME, &target, ProcessStatus::Hibernated);
+        // The selected hibernate collection parks in canonical Waiting. The
+        // process-info assertions below distinguish its retained hibernate
+        // continuation from an ordinary receive and prove no resume code ran.
+        self.drive_until_status(TARGET_HOME, &target, ProcessStatus::Waiting);
         let exits = self.drive_until_exits(std::slice::from_ref(&ready_observer));
         assert_eq!(
             exits.value(&ready_observer),
@@ -1528,7 +1531,7 @@ fn hibernated_and_suspended_targets_serve_without_running_user_code() {
     assert_eq!(
         hibernated.schedulers[TARGET_HOME]
             .test_with_resident(&target, |process| process.status.clone()),
-        Some(ProcessStatus::Hibernated),
+        Some(ProcessStatus::Waiting),
         "introspection does not dispatch a hibernated target's resume MFA"
     );
 
@@ -1563,11 +1566,20 @@ fn hibernated_and_suspended_targets_serve_without_running_user_code() {
         fields[2],
         &Value::tuple(vec![Value::atom("message_queue_len"), Value::Small(0),])
     );
+    // The reply captured suspension while the requester still held it. Its
+    // subsequent terminal releases that exact hold, as OTP's suspend-monitor
+    // demonitor does; the empty target then parks in its ordinary receive.
     assert_eq!(
-        suspended.schedulers[TARGET_HOME]
-            .test_with_resident(&target, |process| process.status.clone()),
-        Some(ProcessStatus::Suspended),
-        "introspection does not resume a suspended target"
+        suspended.schedulers[TARGET_HOME].test_with_resident(&target, |process| {
+            (
+                process.status.clone(),
+                process.suspend_count(),
+                process.has_suspend_hold(),
+                process.inbox.message_len(),
+            )
+        }),
+        Some((ProcessStatus::Waiting, 0, false, 0)),
+        "the suspender's terminal releases its hold without delivering user work"
     );
 }
 
