@@ -39,6 +39,17 @@ tcp_connected() ->
     %% accept/reject set: unknown name rejects; valid-but-unmodelled accepts
     p("tcp_set_bogus", fun() -> inet:setopts(C, [{some_bogus_opt, 1}]) end),
     p("tcp_set_reuseaddr", fun() -> inet:setopts(C, [{reuseaddr, true}]) end),
+    %% No ordinary output has been accepted on C. Exercise the real private
+    %% control byte protocol and duplicate zero-quantity subscriptions.
+    p("tcp_prim_close_controls", fun() ->
+        Live = {prim_inet:getopts(C, [linger]),
+                erlang:port_control(C, 16#03f1a318, [1, 1])},
+        Notice = receive {empty_out_q, C} -> unexpected after 0 -> none end,
+        ok = gen_tcp:close(C),
+        {Live, Notice, prim_inet:getopts(C, [linger]),
+         (try erlang:port_control(C, 16#03f1a318, [1])
+          catch Class:Reason -> {caught, Class, Reason} end)}
+    end),
     catch gen_tcp:close(C),
     catch gen_tcp:close(A),
     catch gen_tcp:close(L),
