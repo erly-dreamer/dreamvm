@@ -23937,7 +23937,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             | ResidentEtsStage::MissingOrderedInsert { .. }
             | ResidentEtsStage::BagCandidates { .. }
             | ResidentEtsStage::InsertSources { .. }
-            | ResidentEtsStage::Delete { .. } => Err(ResidentEtsFailure::StaleRequest),
+            | ResidentEtsStage::Delete { .. } => {
+                eprintln!(
+                    "ETS_START_STAGE_REFUSAL stage={:?} operation={:?} batch={:?}",
+                    core::mem::discriminant(&holder.stage),
+                    request.operation,
+                    holder.insert_batch.as_ref().map(|batch| (
+                        batch.next,
+                        batch.roots.len(),
+                        batch.cursor.is_some(),
+                        batch.inserting,
+                        batch.list_tail,
+                    )),
+                );
+                Err(ResidentEtsFailure::StaleRequest)
+            }
         }
     }
 
