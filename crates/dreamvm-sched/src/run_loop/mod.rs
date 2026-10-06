@@ -10113,19 +10113,20 @@ impl Scheduler {
             // until the exact running lease and resident borrow have ended.
             if let Some((pid, retirement)) = selected_ets_clear_retirement.borrow_mut().take() {
                 let (token, result) = retirement.retire_and_reuse();
-                let returned = match self
-                    .kernel
-                    .restore_selected_ets_retirement_token(&pid, token)
-                {
+                let returned = match self.kernel.restore_selected_ets_retirement_token(
+                    &pid,
+                    driven.prepared_terminal.as_ref(),
+                    token,
+                ) {
                     Ok(token) => token,
-                    Err((_error, token)) => {
+                    Err((error, token)) => {
                         // The token is empty and retains no user owner. It
                         // leaves this short lease through the typed return.
                         drop(token);
                         if let Err(incident) = result {
                             std::panic::resume_unwind(incident);
                         }
-                        panic!("ETS cleanup token membership restoration failed");
+                        panic!("ETS cleanup token membership restoration failed: {error:?}");
                     }
                 };
                 // A completed/closed holder does not need the empty admission.

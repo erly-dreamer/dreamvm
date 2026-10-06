@@ -4860,6 +4860,24 @@ impl ResidentStore {
         Ok(self.lease_prevalidated(address))
     }
 
+    /// Validate a Closing claim retained by the completed slot outside the Store.
+    #[cfg(feature = "beam")]
+    pub(crate) fn validate_completed_slot_closing(
+        &self,
+        pid: &Pid,
+        prepared: &crate::process_kernel::PreparedSelectedResidentTerminal,
+    ) -> Result<(), ResidentSeatError> {
+        self.require_home()?;
+        if self.recovery.is_some() {
+            return Err(ResidentSeatError::RecoveryPending);
+        }
+        if prepared.pid() != pid {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        let closing = prepared.closing_resident();
+        self.prevalidate_closing_installed(closing.address, closing, prepared.closing_owner_exit())
+    }
+
     /// Lease one parked selected resident whose directory is already closing.
     ///
     /// Ordinary PID lookup is intentionally unavailable after the close claim.

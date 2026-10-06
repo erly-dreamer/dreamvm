@@ -4447,6 +4447,11 @@ the out edge publishes. Only then does canonical containment select and close
 the resident. The incident itself grants no owner-exit authority, and aborted
 slot/FIFO retirement contains its payload destructor outside source guards.
 
+After ETS clear retirement, an empty reusable token returns only to the original
+ongoing operation. If the completed slot already owns its prepared Closing
+transaction outside the Store, that exact claim qualifies token retirement
+without a Live-directory lease; the slot retains physical-close ownership.
+
 Deferred hosted-exit completion qualifies the original installed closing
 address and owner-exit claim. It does not resolve a Live route after terminal
 selection withdrew publication. Callback sends, timer cancellation and watcher

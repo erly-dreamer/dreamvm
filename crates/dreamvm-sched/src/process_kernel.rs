@@ -62707,6 +62707,7 @@ impl ProcessKernel {
     pub(crate) fn restore_selected_ets_retirement_token(
         &mut self,
         pid: &DreamPid,
+        completed_terminal: Option<&PreparedSelectedResidentTerminal>,
         token: dreamvm_interp::ResidentEtsClearRetirementOwner,
     ) -> Result<
         Option<dreamvm_interp::ResidentEtsClearRetirementOwner>,
@@ -62718,6 +62719,17 @@ impl ProcessKernel {
         let mut token = Some(token);
         if let Err(error) = self.residents.claim_current_thread() {
             return Err((error, token));
+        }
+        // A completed slot may already own the prepared close outside the
+        // installed body. Qualify that original authority before Live lookup.
+        if let Some(prepared) = completed_terminal {
+            return match self
+                .residents
+                .validate_completed_slot_closing(pid, prepared)
+            {
+                Ok(()) => Ok(token),
+                Err(error) => Err((error, token)),
+            };
         }
         match self.residents.resident_has_pending_owner_exit(pid) {
             Ok(true) => return Ok(token),
