@@ -4942,8 +4942,10 @@ impl ResidentStore {
             .get(&key)
             .copied()
             .ok_or(ResidentSeatError::StaleDirectory)?;
-        let address = self.current_address(slot)?;
-        let body = self.arena[slot.index()]
+        let body = self
+            .arena
+            .get(slot.index())
+            .ok_or(ResidentSeatError::StaleDirectory)?
             .body
             .as_ref()
             .ok_or(ResidentSeatError::StaleDirectory)?;
@@ -4954,15 +4956,17 @@ impl ResidentStore {
             .deferred_owner_exit
             .as_ref()
             .ok_or(ResidentSeatError::StaleDirectory)?;
-        if prepared.closing_resident().address != address
-            || !prepared.closing_owner_exit().matches_resident_close(
-                &self.directory,
-                pid,
-                address.directory,
-            )
-        {
+        // The retained close withdrew Live routing. Its original claim, not
+        // current_address's ordinary route lookup, qualifies this completion.
+        let address = prepared.closing_resident().address;
+        if address.slot != slot || address.key != key {
             return Err(ResidentSeatError::StaleDirectory);
         }
+        self.prevalidate_closing_installed(
+            address,
+            prepared.closing_resident(),
+            prepared.closing_owner_exit(),
+        )?;
         Ok(address)
     }
 

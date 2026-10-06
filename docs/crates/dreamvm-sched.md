@@ -4447,6 +4447,11 @@ the out edge publishes. Only then does canonical containment select and close
 the resident. The incident itself grants no owner-exit authority, and aborted
 slot/FIFO retirement contains its payload destructor outside source guards.
 
+Deferred hosted-exit completion qualifies the original installed closing
+address and owner-exit claim. It does not resolve a Live route after terminal
+selection withdrew publication. Callback sends, timer cancellation and watcher
+completion use that same retained generation and close authority.
+
 Final embedded shutdown withdraws on-load coordinator completions before physical
 close. A retained prepared close qualifies the installed task through its exact
 owner-exit claim, rather than ordinary live-directory admission. This narrow
