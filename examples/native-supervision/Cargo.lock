@@ -323,6 +323,7 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-term",
+ "dreamvm-trace",
  "erly-symbols",
  "inventory",
  "loom",

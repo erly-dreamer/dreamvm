@@ -1843,10 +1843,12 @@ name = "dreamvm-node-substrate"
 version = "0.8.0-dev"
 dependencies = [
  "dreamvm-atom-table",
+ "dreamvm-bif-inet",
  "dreamvm-bif-traits",
  "dreamvm-etf",
  "dreamvm-messaging",
  "dreamvm-nif",
+ "dreamvm-port",
  "dreamvm-process",
  "dreamvm-resources",
  "dreamvm-term",
@@ -1915,6 +1917,7 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-term",
+ "dreamvm-trace",
  "erly-symbols",
  "inventory",
  "loom",
