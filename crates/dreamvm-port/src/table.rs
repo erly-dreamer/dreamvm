@@ -4914,6 +4914,23 @@ impl PortTable {
         }))
     }
 
+    /// Admit raw TCP shutdown at the exact original canonical Live row.
+    ///
+    /// # Errors
+    /// Storage or unjoined deferred-output refusal preserves the original call.
+    #[doc(hidden)]
+    pub fn prepare_classic_control_shutdown(&self, port: &DreamPort, operation: u32, data: &[u8])
+        -> Result<Option<dreamvm_bif_inet::PreparedClassicShutdownControl>, crate::ResidentPortControlError>
+    {
+        let key = self.require_local_port(port).map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        if !self.port_exists(key) { return Err(crate::ResidentPortControlError::Badarg); }
+        match self.classic_ports.get(&key) {
+            Some(ClassicPortSeat::Live { port: current, resource }) if current == port =>
+                resource.prepare_control_shutdown(operation, data).map_err(|()| crate::ResidentPortControlError::SystemLimit),
+            _ => Ok(None),
+        }
+    }
+
     /// Admit raw SETOPTS from the original canonical classic Live resource.
     #[doc(hidden)]
     pub fn prepare_classic_control_setopts(&self, port: &DreamPort, operation: u32, data: &[u8])

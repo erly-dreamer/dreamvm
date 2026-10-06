@@ -1782,3 +1782,10 @@ use native driver width and clamp query output to INT_MAX. UDP ignores stream
 fields and bounds its implicit receive buffer at the theoretical MTU. Stream
 multicast options use the original descriptor and existing audited option
 helpers, with the driver's family validation and host-error disposition.
+
+Raw classic SHUTDOWN preparation qualifies the original canonical connected
+resource before request-length validation, admits callback reply and profile
+activity before the host syscall, and preserves the immediate driver WR flag
+law on syscall error. Pending-output shutdown remains source-preserving refusal
+until its original zero-drain syscall and driver-failure publication are joined;
+canonical wrapper deferral is not part of this checkpoint.

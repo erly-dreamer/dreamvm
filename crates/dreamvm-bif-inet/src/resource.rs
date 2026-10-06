@@ -4201,6 +4201,15 @@ pub async fn socket_closed_signal(inner: &SocketInner) {
 /// OTP: `prim_inet:shutdown/2` maps `read`, `write`, and `read_write` to the
 /// platform `shutdown(2)` operation. We keep the Tokio halves in place so
 /// later reads or writes observe the OS-level half-close result.
+/// Original immediate driver shutdown law, including its error-only WR flag.
+pub(crate) fn socket_shutdown_driver_immediate(inner: &SocketInner, how: std::net::Shutdown) -> std::io::Result<()> {
+    let result = socket_shutdown(inner, how);
+    if result.is_err() && how != std::net::Shutdown::Read {
+        inner.io_terminal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shutdown_wr_done = true;
+    }
+    result
+}
+
 pub fn socket_shutdown(inner: &SocketInner, how: std::net::Shutdown) -> std::io::Result<()> {
     let result = socket2::SockRef::from(&*inner.socket_fd).shutdown(how);
 
