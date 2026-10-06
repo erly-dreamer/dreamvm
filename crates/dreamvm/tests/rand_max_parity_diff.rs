@@ -56,6 +56,10 @@ fn public_rand_max_handler_semantics_match_pinned_otp() {
     let expected = otp_result(&erl, &fixture_dir);
 
     let mut vm = Vm::new();
+    // The fixture calls genuine OTP rand and lists wrapper implementations.
+    vm.configure_code_path(dreamvm_code_server::CodePath::from_dirs(vec![
+        otp.app_ebin("stdlib").expect("pinned OTP stdlib code path"),
+    ]));
     vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("rand_max_parity"))
         .expect("rand_max_parity.beam must load");
     let actual = vm
