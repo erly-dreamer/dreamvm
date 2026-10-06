@@ -4530,3 +4530,10 @@ lock. Source clearing qualifies current membership, aggregate flags and
 nonwrapping revisions before enqueue. Explicitly destroyed sessions are
 ignored without changing already queued target inheritance. The accepted
 sender closure releases its SessionMap guard before arrival wake handling.
+
+Active BEAM halt runs external port, socket and ETS cleanup only after its
+original execution lease is restored. The existing slot driver supplies one
+lexical cleanup closure; the selected halt record still owns terminal removal.
+The allocation-free port shutdown fallback stays in that postlease tail.
+Cleanup precedes physical resident close, and an unwound active scope retains
+its original incident ahead of cleanup incidents.

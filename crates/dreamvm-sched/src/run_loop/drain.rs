@@ -12602,7 +12602,7 @@ mod selected_apply_route_fail_close_tests {
                         false
                     ))),
                     "http_link_fifo_probe",
-                ),
+                ).into(),
                 dreamvm_resources::socket_delivery::SocketKind::Tcp,
                 true,
             ),

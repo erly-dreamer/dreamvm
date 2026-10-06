@@ -50781,7 +50781,7 @@ impl ProcessKernel {
         dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
-        self.drive_selected_beam(None, &Cell::new(false), dist_buf_busy_limit, run)
+        self.drive_selected_beam(None, &Cell::new(false), dist_buf_busy_limit, run, |_, _| {})
     }
 
     #[cfg(feature = "beam")]
@@ -50790,8 +50790,9 @@ impl ProcessKernel {
         restore_origin: &Cell<bool>,
         dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
+        halt_cleanup: impl FnOnce(&mut Self, &DreamPid),
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
-        self.drive_selected_beam(None, restore_origin, dist_buf_busy_limit, run)
+        self.drive_selected_beam(None, restore_origin, dist_buf_busy_limit, run, halt_cleanup)
     }
 
     /// Continue a cleanup-only interruption of this exact selected owner.
@@ -50805,12 +50806,14 @@ impl ProcessKernel {
         restore_origin: &Cell<bool>,
         dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
+        halt_cleanup: impl FnOnce(&mut Self, &DreamPid),
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
         self.drive_selected_beam(
             Some((pid, address)),
             restore_origin,
             dist_buf_busy_limit,
             run,
+            halt_cleanup,
         )
     }
 
@@ -50821,6 +50824,7 @@ impl ProcessKernel {
         restore_origin: &Cell<bool>,
         dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
+        halt_cleanup: impl FnOnce(&mut Self, &DreamPid),
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
         let Self {
             state,
@@ -50966,7 +50970,7 @@ impl ProcessKernel {
                         halt.record.holder_drop_panic = first;
                         halt.record.absorb_holder_drop_panic = false;
                         lease.finish_parked();
-                        self.finish_selected_halt_terminal(halt);
+                        self.finish_beam_halt_after_lease(halt, halt_cleanup);
                         unreachable!("halt close resumes its retained first incident")
                     }
                     None => drop(lease),
@@ -50990,7 +50994,7 @@ impl ProcessKernel {
         let terminal = match terminal {
             Some(PreparedBeamTerminal::Halt(halt)) => {
                 lease.finish_parked();
-                self.finish_selected_halt_terminal(halt);
+                self.finish_beam_halt_after_lease(halt, halt_cleanup);
                 return Ok(Some(DrivenBeam {
                     value,
                     prepared_terminal: None,
@@ -60734,6 +60738,20 @@ impl ProcessKernel {
         }
     }
 
+    #[cfg(feature = "beam")]
+    fn finish_beam_halt_after_lease(
+        &mut self,
+        mut selected: SelectedResidentHalt,
+        cleanup: impl FnOnce(&mut Self, &DreamPid),
+    ) {
+        let pid = selected.pid.clone();
+        let cleaned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cleanup(self, &pid);
+        }));
+        retain_first_panic(cleaned, &mut selected.record.holder_drop_panic);
+        self.finish_selected_halt_terminal(selected);
+    }
+
     /// Physically close one selected resident after VM-terminal cleanup.
     ///
     /// A committed VM halt suppresses the ordinary owner-exit relationship
@@ -70394,7 +70412,7 @@ impl ProcessKernel {
         &mut self,
         pid: &DreamPid,
         parsed: dreamvm_resources::http_delivery::HttpParsed,
-        socket: dreamvm_term::ResourceRef,
+        socket: dreamvm_resources::socket_delivery::SocketIdentity,
         kind: dreamvm_resources::socket_delivery::SocketKind,
         emit_passive: bool,
     ) -> SelectedSocketDataAdmission {
@@ -79951,17 +79969,30 @@ mod tests {
                 assert!(matches!(scheduler.run_one(), crate::RunResult::Yielded(ref target) if target == &pid));
                 let directory = scheduler.kernel.state.pid_directory_handle();
                 assert!(directory.directory_generation(&pid).is_some());
+                let cleaned = Cell::new(false);
                 let original = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _ = scheduler.kernel.drive_next_beam(
+                    let _ = scheduler.kernel.drive_next_beam_slot(
+                        &Cell::new(false),
                         &environment.dist_buf_busy_limit,
                         |scope| {
                             let (_task, _heap, mut active) = scope.into_parts();
                             active.remove_halted().expect("select transient Halt");
                             std::panic::panic_any("active Halt scope incident");
                         },
+                        |kernel, target| {
+                            assert_eq!(target, &pid);
+                            assert!(!cleaned.replace(true), "halt cleanup runs once");
+                            let lease = kernel.residents.lease_pid(target).unwrap().expect(
+                                "cleanup borrows the restored seat before physical close",
+                            );
+                            assert_eq!(lease.address().directory_generation(), directory.directory_generation(target).unwrap());
+                            lease.finish_parked();
+                            std::panic::panic_any("postlease Halt cleanup incident");
+                        },
                     );
                 })).expect_err("selected Halt resumes the original scope incident");
                 assert_eq!(original.downcast_ref::<&str>(), Some(&"active Halt scope incident"));
+                assert!(cleaned.get());
                 assert!(directory.directory_generation(&pid).is_none());
                 assert_eq!(scheduler.kernel.pending_owner_exit_retry_len(), 0);
                 assert!(scheduler.kernel.resident_pid(&pid).is_none());
@@ -84828,7 +84859,8 @@ mod tests {
                 ResourceRef::from_erased(
                     Arc::new(EffectDropProbe(Arc::clone(&drops))),
                     "http_fifo_probe"
-                ),
+                )
+                .into(),
                 dreamvm_resources::socket_delivery::SocketKind::Tcp,
                 true,
             ),
@@ -84950,7 +84982,7 @@ mod tests {
                 kernel.install_selected_http_delivery(
                     &pid,
                     dreamvm_resources::http_delivery::HttpParsed::Error(vec![b'x'; 300]),
-                    socket,
+                    socket.into(),
                     dreamvm_resources::socket_delivery::SocketKind::Tcp,
                     true,
                 ),
@@ -85008,7 +85040,8 @@ mod tests {
                 ResourceRef::from_erased(
                     Arc::new(EffectDropProbe(Arc::clone(&drops))),
                     "http_cancel_socket_probe",
-                ),
+                )
+                .into(),
                 dreamvm_resources::socket_delivery::SocketKind::Tcp,
                 true,
             ),

@@ -1289,6 +1289,7 @@ fn encode_udp_port_peer(peer: &Endpoint) -> Vec<u8> {
 /// the destination has installed `{ok, Socket}`. Dropping the preparation
 /// retracts that private registration and releases the descriptor.
 struct PreparedSelectedUdpOpen {
+    identity: socket_delivery::SocketIdentity,
     deliveries: Arc<socket_delivery::SocketDeliveryRegistry>,
     resource: Option<Resource<UdpSocketState>>,
     socket: dreamvm_term::ResourceRef,
@@ -1336,7 +1337,7 @@ impl PreparedSelectedUdpOpen {
             && let Some(owner) = self.owner.take()
         {
             self.deliveries
-                .notify_passive(owner, self.socket.clone(), SocketKind::Udp);
+                .notify_passive(owner, self.identity.clone(), SocketKind::Udp);
         }
     }
 }
@@ -1367,6 +1368,7 @@ fn prepare_selected_udp_open(port: u16, options: OpenOpts) -> SelectedUdpOpenRes
         async_bif::owning_pid_attribution(),
         dreamvm_resources::io_accounting::current_or_standalone(),
         socket_delivery::current_or_fallback(),
+        None,
     )
 }
 
@@ -1376,6 +1378,7 @@ fn prepare_classic_udp_open(
     owner: Option<Pid>,
     accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     deliveries: Arc<socket_delivery::SocketDeliveryRegistry>,
+    identity: Option<socket_delivery::SocketIdentity>,
 ) -> SelectedUdpOpenResult {
     let handle = match tokio::runtime::Handle::try_current() {
         Ok(handle) => handle,
@@ -1415,10 +1418,11 @@ fn prepare_classic_udp_open(
         .store(receive_control, std::sync::atomic::Ordering::Release);
     let resource = Resource::new_unregistered(state);
     let socket = resource.as_resource_ref();
+    let identity = identity.unwrap_or_else(|| socket.clone().into());
     let delivery = if let (Some(owner), Some(mode)) = (owner.clone(), options.active)
         && mode.is_active()
     {
-        match deliveries.register(owner, socket.clone(), SocketKind::Udp) {
+        match deliveries.register(owner, identity.clone(), SocketKind::Udp) {
             Some(delivery) => Some(delivery),
             None => return SelectedUdpOpenResult::Raise(ExceptionSpec::Badarg),
         }
@@ -1426,6 +1430,7 @@ fn prepare_classic_udp_open(
         None
     };
     SelectedUdpOpenResult::Ready(PreparedSelectedUdpOpen {
+        identity,
         deliveries,
         resource: Some(resource),
         socket,
@@ -4463,6 +4468,7 @@ impl ClassicUdpBirthPlan {
             context.owner,
             context.accounting,
             context.deliveries,
+            context.identity,
         ) {
             SelectedUdpOpenResult::Ready(value) => Ok(ClassicUdpBirthReady(value)),
             SelectedUdpOpenResult::Error(value) => {

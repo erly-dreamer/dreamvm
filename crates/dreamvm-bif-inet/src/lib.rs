@@ -89,7 +89,7 @@ pub use classic_birth::{
     ClassicBirthContext, ClassicBirthFailure, ClassicBirthPlan, PreparedClassicBirth,
 };
 #[doc(hidden)]
-pub use classic_port::ClassicPortResource;
+pub use classic_port::{ClassicPortLocator, ClassicPortResource};
 mod atoms;
 
 // Native `inet:getifaddrs/0` host-interface enumeration. Carries its own

@@ -32,9 +32,10 @@
 use dreamvm_error::DeferredMessageBuilder;
 use dreamvm_error::{DeferredMessageBuildDisposition, PreparedDeferredMessageBuild};
 
+use crate::socket_delivery::SocketIdentity;
 use dreamvm_term::{
     BuiltTerm, ExecutionWord, OwnedBinaryBytes, PreparedTermBuildPlan, RegionSetTermBuildRejection,
-    ResourceRef, TermBuilder,
+    TermBuilder,
 };
 
 use crate::socket_delivery::SocketKind;
@@ -316,7 +317,7 @@ fn selected_http_payload<'build>(
 #[doc(hidden)]
 pub fn prepare_selected_http_bin_message_plan(
     parsed: &HttpParsed,
-    socket: &ResourceRef,
+    socket: &SocketIdentity,
     kind: SocketKind,
 ) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
     let parsed = parsed.clone();
@@ -345,7 +346,7 @@ pub fn prepare_selected_http_bin_message_plan(
                 "http"
             },
         )?;
-        let socket = builder.resource(socket)?;
+        let socket = socket.build(builder)?;
         let message = builder.tuple(&[tag, socket, payload])?;
         builder.select_result(message)
     })
@@ -355,7 +356,7 @@ pub fn prepare_selected_http_bin_message_plan(
 /// active-mode delivery when its counter reaches zero.
 #[doc(hidden)]
 pub fn prepare_selected_http_passive_plan(
-    socket: &ResourceRef,
+    socket: &SocketIdentity,
     kind: SocketKind,
 ) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
     let socket = socket.clone();
@@ -372,7 +373,7 @@ pub fn prepare_selected_http_passive_plan(
                 SocketKind::Sctp => "sctp_passive",
             },
         )?;
-        let socket = builder.resource(socket)?;
+        let socket = socket.build(builder)?;
         let message = builder.tuple(&[tag, socket])?;
         builder.select_result(message)
     })
@@ -385,7 +386,7 @@ pub fn prepare_selected_http_passive_plan(
 /// [`HTTP_CHARLIST_CELLS_PER_SLICE`] cons cells before yielding.
 pub struct SelectedDeferredHttpMessageBuilder {
     parsed: HttpParsed,
-    socket: ResourceRef,
+    socket: SocketIdentity,
     kind: SocketKind,
     emit_passive: bool,
     field: usize,
@@ -409,11 +410,11 @@ impl SelectedDeferredHttpMessageBuilder {
     )]
     pub fn try_new(
         parsed: HttpParsed,
-        socket: ResourceRef,
+        socket: SocketIdentity,
         kind: SocketKind,
         emit_passive: bool,
         nil: ExecutionWord,
-    ) -> Result<Self, (HttpParsed, ResourceRef)> {
+    ) -> Result<Self, (HttpParsed, SocketIdentity)> {
         let mut built = Vec::new();
         if built.try_reserve_exact(4).is_err() {
             return Err((parsed, socket));
@@ -532,7 +533,7 @@ impl SelectedDeferredHttpMessageBuilder {
                     "http"
                 },
             )?;
-            let socket = builder.resource(socket)?;
+            let socket = socket.build(builder)?;
             let data = builder.tuple(&[data_tag, socket, payload])?;
             let messages = if emit_passive {
                 let passive_tag = selected_http_atom(

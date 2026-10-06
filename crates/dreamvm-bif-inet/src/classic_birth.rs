@@ -2,13 +2,14 @@
 
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec};
 use dreamvm_resources::{io_accounting::IoAccounting, socket_delivery::SocketDeliveryRegistry};
-use dreamvm_term::{Pid, ResourceRef};
+use dreamvm_term::{Pid, Port, ResourceRef};
 use std::sync::Arc;
 
 /// Exact caller and VM host routes captured before admitting socket birth.
 #[doc(hidden)]
 pub struct ClassicBirthContext {
     pub(crate) owner: Option<Pid>,
+    pub(crate) identity: Option<dreamvm_resources::socket_delivery::SocketIdentity>,
     pub(crate) accounting: Arc<IoAccounting>,
     pub(crate) deliveries: Arc<SocketDeliveryRegistry>,
     pub(crate) handle: tokio::runtime::Handle,
@@ -22,6 +23,7 @@ impl ClassicBirthContext {
         let handle = tokio::runtime::Handle::try_current().map_err(|_| ExceptionSpec::NoRuntime)?;
         Ok(Self {
             owner: dreamvm_resources::async_bif::owning_pid_attribution(),
+            identity: None,
             accounting: dreamvm_resources::io_accounting::current_or_standalone(),
             deliveries: dreamvm_resources::socket_delivery::current_or_fallback(),
             handle,
@@ -165,12 +167,17 @@ impl ClassicBirthPlan {
         &self.context
     }
     /// Perform the host operation after port and lifecycle admission.
-    /// Poll in the original installed runtime context. The future owns no Port
-    /// identity or result words, and never inserts a strong provider registry row.
+    /// The exact admitted Port identity enters delivery custody before any host
+    /// effect. Poll in the original installed runtime context. The future owns
+    /// no port seat or result words and inserts no strong provider registry row.
     pub fn start(
-        self,
+        mut self,
+        port: Port,
     ) -> impl std::future::Future<Output = Result<PreparedClassicBirth, ClassicBirthFailure>> + Send
     {
+        self.context.identity = Some(dreamvm_resources::socket_delivery::SocketIdentity::Port(
+            port,
+        ));
         self.complete()
     }
 

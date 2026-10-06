@@ -2556,6 +2556,28 @@ impl PortTable {
         Ok(port)
     }
 
+    /// Borrow a weak provider locator from an exact canonical live seat.
+    /// Pending rows are never observable through this lookup.
+    ///
+    /// # Errors
+    /// Returns a typed refusal for a foreign port identity.
+    #[doc(hidden)]
+    pub fn classic_port_locator(
+        &self,
+        port: &DreamPort,
+    ) -> Result<Option<dreamvm_bif_inet::ClassicPortLocator>, PortIdentityError> {
+        let key = self.require_local_port(port)?;
+        Ok(match self.classic_ports.get(&key) {
+            Some(ClassicPortSeat::Live {
+                port: current,
+                resource,
+            }) if current == port => {
+                Some(resource.downgrade(current.clone(), self.identity_domain.clone()))
+            }
+            _ => None,
+        })
+    }
+
     /// Remove only the original unpublished seat at its owning scheduler.
     /// Host sources must be retained separately for guard-free retirement.
     ///

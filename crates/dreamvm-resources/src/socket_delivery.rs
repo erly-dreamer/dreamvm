@@ -84,6 +84,58 @@ use dreamvm_term::{Pid, VmIdentityDomain};
 
 use crate::http_delivery::HttpParsed;
 
+/// The exact socket identity published in an active delivery.
+/// Classic inet sockets use their canonical VM port; modern and native
+/// resource APIs retain the same resource identity they already publish.
+#[derive(Clone)]
+pub enum SocketIdentity {
+    /// Canonical classic socket port.
+    Port(dreamvm_term::Port),
+    /// Existing modern or native resource identity.
+    Resource(ResourceRef),
+}
+
+impl From<ResourceRef> for SocketIdentity {
+    fn from(resource: ResourceRef) -> Self {
+        Self::Resource(resource)
+    }
+}
+impl From<&ResourceRef> for SocketIdentity {
+    fn from(resource: &ResourceRef) -> Self {
+        Self::Resource(resource.clone())
+    }
+}
+impl From<&SocketIdentity> for SocketIdentity {
+    fn from(identity: &SocketIdentity) -> Self {
+        identity.clone()
+    }
+}
+
+impl SocketIdentity {
+    fn accepts_domain(&self, domain: &VmIdentityDomain) -> bool {
+        match self {
+            Self::Port(port) => port.local_parts(domain).is_some(),
+            Self::Resource(_) => true,
+        }
+    }
+    fn same_identity(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Port(left), Self::Port(right)) => left == right,
+            (Self::Resource(left), Self::Resource(right)) => left.ptr_eq(right),
+            _ => false,
+        }
+    }
+    pub(crate) fn build<'build>(
+        self,
+        builder: &mut TermBuilder<'build>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        match self {
+            Self::Port(port) => builder.port(port),
+            Self::Resource(resource) => builder.resource(resource),
+        }
+    }
+}
+
 /// Maximum list payload cells built by one selected socket-delivery slice.
 ///
 /// One byte becomes one cons cell and costs one reduction. The complete byte
@@ -541,9 +593,9 @@ impl ActiveMode {
 struct SocketRegistration {
     /// Controlling process: target of all active-mode messages.
     owner: Pid,
-    /// The socket term handle (`Repr::Resource`) that user code matches on as
+    /// The exact canonical socket identity that user code matches on as
     /// the `Socket` element of each message tuple.
-    socket: ResourceRef,
+    socket: SocketIdentity,
     /// TCP vs TLS: selects the atom family.
     kind: SocketKind,
     /// Current active-mode state.
@@ -579,7 +631,7 @@ pub enum SocketOwnerTransferPauseError {
 pub struct SocketOwnerTransferPause {
     registry: Arc<SocketDeliveryRegistry>,
     id: u64,
-    socket: ResourceRef,
+    socket: SocketIdentity,
     old_owner: Pid,
     prior_active: ActiveMode,
 }
@@ -620,7 +672,7 @@ impl SocketOwnerTransferPause {
             .sockets
             .get_mut(&self.id)
             .ok_or(SocketOwnerTransferPauseError::Missing)?;
-        if !registration.socket.ptr_eq(&self.socket) {
+        if !registration.socket.same_identity(&self.socket) {
             return Err(SocketOwnerTransferPauseError::SocketMismatch);
         }
         if registration.owner != self.old_owner {
@@ -643,7 +695,7 @@ pub struct PendingDelivery {
     pub owner: Pid,
     /// The socket term (`Socket` element of the tuple).
     /// Typed socket identity for selected destination-owned construction.
-    pub socket: ResourceRef,
+    pub socket: SocketIdentity,
     /// TCP or SSL atom family.
     pub kind: SocketKind,
     /// The payload to wrap.
@@ -762,7 +814,7 @@ struct RegistryInner {
 
 struct PendingPassive {
     owner: Pid,
-    socket: ResourceRef,
+    socket: SocketIdentity,
     kind: SocketKind,
 }
 
@@ -838,8 +890,14 @@ impl SocketDeliveryRegistry {
     /// the reader channel and the active mode when `setopts({active, _})` is
     /// issued. Returns `None` when `owner` is external or belongs to another
     /// VM identity domain.
-    pub fn register(&self, owner: Pid, socket: ResourceRef, kind: SocketKind) -> Option<u64> {
-        if !self.accepts_owner(&owner) {
+    pub fn register(
+        &self,
+        owner: Pid,
+        socket: impl Into<SocketIdentity>,
+        kind: SocketKind,
+    ) -> Option<u64> {
+        let socket = socket.into();
+        if !self.accepts_owner(&owner) || !socket.accepts_domain(&self.identity_domain) {
             return None;
         }
         let mut reg = self
@@ -906,8 +964,14 @@ impl SocketDeliveryRegistry {
     /// OTP sends this even for zero or negative updates on an already-passive
     /// socket, so the queue is independent of the active reader registration.
     /// Returns `false` without mutation when `owner` is not local to this VM.
-    pub fn notify_passive(&self, owner: Pid, socket: ResourceRef, kind: SocketKind) -> bool {
-        if !self.accepts_owner(&owner) {
+    pub fn notify_passive(
+        &self,
+        owner: Pid,
+        socket: impl Into<SocketIdentity>,
+        kind: SocketKind,
+    ) -> bool {
+        let socket = socket.into();
+        if !self.accepts_owner(&owner) || !socket.accepts_domain(&self.identity_domain) {
             return false;
         }
         {
@@ -1018,9 +1082,13 @@ impl SocketDeliveryRegistry {
     pub fn pause_owner_transfer(
         self: &Arc<Self>,
         id: u64,
-        socket: &ResourceRef,
+        socket: impl Into<SocketIdentity>,
         old_owner: &Pid,
     ) -> Result<SocketOwnerTransferPause, SocketOwnerTransferPauseError> {
+        let socket = socket.into();
+        if !socket.accepts_domain(&self.identity_domain) {
+            return Err(SocketOwnerTransferPauseError::SocketMismatch);
+        }
         let prior_active = {
             let mut registry = self
                 .inner
@@ -1030,7 +1098,7 @@ impl SocketDeliveryRegistry {
                 .sockets
                 .get_mut(&id)
                 .ok_or(SocketOwnerTransferPauseError::Missing)?;
-            if !registration.socket.ptr_eq(socket) {
+            if !registration.socket.same_identity(&socket) {
                 return Err(SocketOwnerTransferPauseError::SocketMismatch);
             }
             if &registration.owner != old_owner {
@@ -1386,7 +1454,7 @@ pub fn current_or_fallback() -> Arc<SocketDeliveryRegistry> {
 ///
 /// See [`SocketDeliveryRegistry::register`].
 #[cfg(not(loom))]
-pub fn register(owner: Pid, socket: ResourceRef, kind: SocketKind) -> Option<u64> {
+pub fn register(owner: Pid, socket: impl Into<SocketIdentity>, kind: SocketKind) -> Option<u64> {
     current_or_fallback().register(owner, socket, kind)
 }
 
@@ -1401,7 +1469,7 @@ pub fn arm(id: u64, active: ActiveMode, owner: Pid, rx: Option<Receiver<SocketMe
 /// Queue the immediate passive notification produced by a numeric active-count
 /// update reaching zero.
 #[cfg(not(loom))]
-pub fn notify_passive(owner: Pid, socket: ResourceRef, kind: SocketKind) -> bool {
+pub fn notify_passive(owner: Pid, socket: impl Into<SocketIdentity>, kind: SocketKind) -> bool {
     current_or_fallback().notify_passive(owner, socket, kind)
 }
 
@@ -1486,12 +1554,12 @@ pub fn drain() -> Vec<PendingDelivery> {
 /// Prepare one selected socket close or error notification.
 ///
 /// The terminal variant remains host-owned while this rootless recipe records
-/// canonical atom and resource values. The destination resolves and publishes
+/// canonical atom and socket identity values. The destination resolves and publishes
 /// the complete tuple under its own mailbox transaction.
 #[doc(hidden)]
 pub fn prepare_selected_socket_terminal_plan(
     message: &SocketMessage,
-    socket: &ResourceRef,
+    socket: &SocketIdentity,
     kind: SocketKind,
 ) -> Result<Option<PreparedTermBuildPlan>, RegionSetTermBuildRejection> {
     let (tag, reason) = match message {
@@ -1527,7 +1595,7 @@ pub fn prepare_selected_socket_terminal_plan(
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
         let tag = builder.atom(tag)?;
-        let socket = builder.resource(socket)?;
+        let socket = socket.build(builder)?;
         let message = if let Some(reason) = reason {
             let reason = builder.atom(reason)?;
             builder.tuple(&[tag, socket, reason])?
@@ -1549,7 +1617,7 @@ pub fn prepare_selected_socket_terminal_plan(
 #[doc(hidden)]
 pub struct SelectedDeferredSocketDataBuilder {
     data: Vec<u8>,
-    socket: ResourceRef,
+    socket: SocketIdentity,
     kind: SocketKind,
     emit_passive: bool,
 }
@@ -1609,7 +1677,7 @@ impl SelectedDeferredSocketDataBuilder {
             )
             .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let data_tag = builder.atom(data_tag)?;
-            let socket = builder.resource(socket)?;
+            let socket = socket.build(builder)?;
             let payload = builder.binary(OwnedBinaryBytes::from_vec(data))?;
             let data = builder.tuple(&[data_tag, socket, payload])?;
             let messages = if emit_passive {
@@ -1666,7 +1734,7 @@ impl DeferredMessageBuilder for SelectedDeferredSocketDataBuilder {
 /// transport-specific tuple under one complete inventory.
 #[doc(hidden)]
 pub struct SelectedDeferredSocketPassiveBuilder {
-    socket: ResourceRef,
+    socket: SocketIdentity,
     kind: SocketKind,
 }
 
@@ -1711,7 +1779,7 @@ impl SelectedDeferredSocketPassiveBuilder {
             )
             .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let passive_tag = builder.atom(passive_tag)?;
-            let socket = builder.resource(socket)?;
+            let socket = socket.build(builder)?;
             let passive = builder.tuple(&[passive_tag, socket])?;
             let messages = builder.tuple(&[passive])?;
             builder.select_result(messages)
@@ -1753,7 +1821,7 @@ pub struct SelectedDeferredSocketPortDataBuilder {
     data: Vec<u8>,
     list: bool,
     header: u32,
-    socket: ResourceRef,
+    socket: SocketIdentity,
     kind: SocketKind,
     emit_passive: bool,
     next_prefix: usize,
@@ -1847,7 +1915,7 @@ impl SelectedDeferredSocketPortDataBuilder {
             let data_tag = erly_symbols::Atom::from_utf8(b"data")
                 .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let data_tag = builder.atom(data_tag)?;
-            let socket = builder.resource(socket)?;
+            let socket = socket.build(builder)?;
             let data = builder.tuple(&[data_tag, payload])?;
             let port_data = builder.tuple(&[socket, data])?;
             let messages = if emit_passive {
@@ -1928,7 +1996,7 @@ pub struct SelectedDeferredSocketDatagramBuilder {
     data: Vec<u8>,
     ancillary: Vec<DatagramAncillary>,
     list: bool,
-    socket: ResourceRef,
+    socket: SocketIdentity,
     emit_passive: bool,
     next_byte: usize,
     current: ExecutionWord,
@@ -2110,7 +2178,7 @@ impl SelectedDeferredSocketDatagramBuilder {
             let udp = erly_symbols::Atom::from_utf8(b"udp")
                 .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let udp = builder.atom(udp)?;
-            let socket = builder.resource(socket)?;
+            let socket = socket.build(builder)?;
             let datagram = if ancillary.is_empty() {
                 builder.tuple(&[udp, socket, address, port, payload])?
             } else {
@@ -2328,7 +2396,7 @@ pub struct SelectedDeferredSocketSctpBuilder {
     from: std::net::SocketAddr,
     ancillary: Vec<SelectedOwnedSctpSndRcvInfo>,
     payload: SelectedOwnedSctpPayload,
-    socket: ResourceRef,
+    socket: SocketIdentity,
     emit_passive: bool,
     phase: SelectedSocketSctpBuildPhase,
     next_payload_or_cause: usize,
@@ -2931,7 +2999,7 @@ impl SelectedDeferredSocketSctpBuilder {
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
             )?;
             let tag = selected_socket_atom(builder, if error { "sctp_error" } else { "sctp" })?;
-            let socket = builder.resource(socket)?;
+            let socket = socket.build(builder)?;
             let address = selected_socket_ip(builder, from.ip())?;
             let port = builder.small(i64::from(from.port()))?;
             let body = builder.tuple(&[ancillary, payload])?;
@@ -3050,7 +3118,7 @@ impl DeferredMessageBuilder for SelectedDeferredSocketSctpBuilder {
 pub struct SelectedDeferredSocketFramedBuilder {
     data: Vec<u8>,
     header: u32,
-    socket: ResourceRef,
+    socket: SocketIdentity,
     kind: SocketKind,
     emit_passive: bool,
     next_prefix: usize,
@@ -3155,7 +3223,7 @@ impl SelectedDeferredSocketFramedBuilder {
             )
             .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let data_tag = builder.atom(data_tag)?;
-            let socket = builder.resource(socket)?;
+            let socket = socket.build(builder)?;
             let data = builder.tuple(&[data_tag, socket, payload])?;
             let messages = if emit_passive {
                 let passive_tag = erly_symbols::Atom::from_utf8(
@@ -3232,7 +3300,7 @@ impl DeferredMessageBuilder for SelectedDeferredSocketFramedBuilder {
 #[doc(hidden)]
 pub struct SelectedDeferredSocketListBuilder {
     data: Vec<u8>,
-    socket: ResourceRef,
+    socket: SocketIdentity,
     kind: SocketKind,
     emit_passive: bool,
     next_byte: usize,
@@ -3304,7 +3372,7 @@ impl SelectedDeferredSocketListBuilder {
             )
             .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let data_tag = builder.atom(data_tag)?;
-            let socket = builder.resource(socket)?;
+            let socket = socket.build(builder)?;
             let data = builder.tuple(&[data_tag, socket, list])?;
             let messages = if emit_passive {
                 let passive_tag = erly_symbols::Atom::from_utf8(
@@ -3910,6 +3978,52 @@ mod tests {
     }
 
     #[test]
+    fn canonical_port_delivery_rejects_equal_wire_foreign_identity() {
+        let domain = VmIdentityDomain::new();
+        let reg = Arc::new(SocketDeliveryRegistry::new(domain.clone()));
+        let owner = domain.mint_pid(23, 0).unwrap();
+        let port = domain.mint_port(7).unwrap();
+        let foreign = VmIdentityDomain::new().mint_port(7).unwrap();
+        assert_eq!(port, foreign, "wire equality does not qualify custody");
+        assert!(
+            reg.register(
+                owner.clone(),
+                SocketIdentity::Port(foreign.clone()),
+                SocketKind::Tcp
+            )
+            .is_none()
+        );
+        let id = reg
+            .register(
+                owner.clone(),
+                SocketIdentity::Port(port.clone()),
+                SocketKind::Tcp,
+            )
+            .unwrap();
+        assert!(matches!(
+            reg.pause_owner_transfer(id, SocketIdentity::Port(foreign.clone()), &owner),
+            Err(SocketOwnerTransferPauseError::SocketMismatch)
+        ));
+        assert!(!reg.notify_passive(
+            owner.clone(),
+            SocketIdentity::Port(foreign),
+            SocketKind::Tcp
+        ));
+        assert!(reg.notify_passive(
+            owner.clone(),
+            SocketIdentity::Port(port.clone()),
+            SocketKind::Tcp
+        ));
+        let delivery = reg.drain().pop().unwrap();
+        assert_eq!(delivery.owner, owner);
+        let SocketIdentity::Port(retained) = delivery.socket else {
+            panic!("canonical notice retains its Port")
+        };
+        assert!(retained.local_parts(&domain).is_some());
+        assert_eq!(retained, port);
+    }
+
+    #[test]
     fn retained_owner_survives_distribution_activation() {
         use dreamvm_term::{NodeIdentityReservation, NodeName};
 
@@ -4184,7 +4298,7 @@ mod tests {
         ) -> PendingDelivery {
             PendingDelivery {
                 owner: standalone_pid(900),
-                socket: dummy_socket_ref(),
+                socket: dummy_socket_ref().into(),
                 kind: SocketKind::Sctp,
                 message: SocketMessage::Sctp {
                     from,

@@ -46,7 +46,10 @@ retain the candidate through destination refusal, and withdraw cancellation
 sources through its existing postlease retirement receipt. Reader activation
 and passive notification are separate from resource construction and run after
 canonical seat and caller-result publication, outside heap, table and lifecycle
-loans. This lower API alone does not switch the existing resource-returning
+loans. The admitted canonical Port identity enters the same delivery custody
+before the host effect and remains the active-message and passive-notice
+identity; the original resource handle remains the exact backing for table
+publication. This lower API alone does not switch the existing resource-returning
 providers to canonical Port results.
 
 ## Responsibilities

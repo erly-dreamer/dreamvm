@@ -2,7 +2,7 @@
 
 use crate::resource::{ListenerState, SocketState};
 use crate::udp::UdpSocketState;
-use dreamvm_resources::Resource;
+use dreamvm_resources::{Resource, WeakResource};
 use dreamvm_term::{Pid, ResourceRef};
 
 /// Typed strong owner for a canonical classic port's existing socket resource.
@@ -25,7 +25,78 @@ pub struct ClassicPortResource {
     deliveries: std::sync::Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
 }
 
+#[derive(Clone)]
+enum WeakClassicResource {
+    Listener(WeakResource<ListenerState>),
+    Connected(WeakResource<SocketState>),
+    Datagram(WeakResource<UdpSocketState>),
+}
+
+/// Weak lookup of the original allocation published under one exact port.
+/// This is a provider locator, not live port membership or an owner route.
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct ClassicPortLocator {
+    identity_domain: dreamvm_term::VmIdentityDomain,
+    port: dreamvm_term::Port,
+    resource: WeakClassicResource,
+}
+
+impl ClassicPortLocator {
+    /// Check the original VM identity without upgrading resource ownership.
+    #[must_use]
+    pub fn matches_port(&self, port: &dreamvm_term::Port) -> bool {
+        port.local_parts(&self.identity_domain).is_some() && &self.port == port
+    }
+
+    /// Resolve only the exact published identity while its backing survives.
+    /// The canonical table and provider operation still qualify live state.
+    #[must_use]
+    pub fn resolve(&self, port: &dreamvm_term::Port) -> Option<ResourceRef> {
+        if !self.matches_port(port) {
+            return None;
+        }
+        match &self.resource {
+            WeakClassicResource::Listener(resource) => resource
+                .upgrade()
+                .map(|resource| resource.as_resource_ref()),
+            WeakClassicResource::Connected(resource) => resource
+                .upgrade()
+                .map(|resource| resource.as_resource_ref()),
+            WeakClassicResource::Datagram(resource) => resource
+                .upgrade()
+                .map(|resource| resource.as_resource_ref()),
+        }
+    }
+}
+
 impl ClassicPortResource {
+    /// Prepare a weak provider locator for this already qualified live seat.
+    /// The caller supplies the canonical port, not a resource-derived identity.
+    #[must_use]
+    pub fn downgrade(
+        &self,
+        port: dreamvm_term::Port,
+        identity_domain: dreamvm_term::VmIdentityDomain,
+    ) -> ClassicPortLocator {
+        let resource = match &self.resource {
+            ClassicResource::Listener(resource) => {
+                WeakClassicResource::Listener(resource.downgrade())
+            }
+            ClassicResource::Connected(resource) => {
+                WeakClassicResource::Connected(resource.downgrade())
+            }
+            ClassicResource::Datagram(resource) => {
+                WeakClassicResource::Datagram(resource.downgrade())
+            }
+        };
+        ClassicPortLocator {
+            identity_domain,
+            port,
+            resource,
+        }
+    }
+
     /// Resolve the exact typed backing of a freshly prepared resource.
     /// This does not establish port membership or accept an arbitrary VM route.
     #[must_use]

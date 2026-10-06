@@ -39,6 +39,13 @@ owns the wait, and the distribution FIFO owns the producer until frame
 installation or best-effort retirement. Receiver cancellation is visible before
 enqueue, so a retired issuing call cannot publish a new control operation.
 
+Socket delivery retains one typed `SocketIdentity` in its existing registration,
+passive notice, pending delivery and destination builder. Classic inet plans
+supply the exact canonical Port before host effects; modern and native resource
+APIs retain their original resource allocation. Port registration and owner
+transfer require the registry's exact VM identity domain. HTTP builders use the
+same custody and destination construction path.
+
 ## Shared byte buffers
 
 `prim_buffer` owns the canonical resource and byte state used by the selected

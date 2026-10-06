@@ -1909,16 +1909,16 @@ impl BeamSlotDriver<'_> {
 
     fn close_owned_ports(
         &mut self,
-        active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
+        kernel: &mut crate::process_kernel::ProcessKernel,
         pid: &DreamPid,
     ) -> Result<(), dreamvm_port::PortIdentityError> {
         let normal = OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
-        self.close_owned_ports_with_reason(active, pid, &normal)
+        self.close_owned_ports_with_reason(kernel, pid, &normal)
     }
 
     fn close_owned_ports_with_reason(
         &mut self,
-        active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
+        kernel: &mut crate::process_kernel::ProcessKernel,
         pid: &DreamPid,
         reason: &OwnedTerm,
     ) -> Result<(), dreamvm_port::PortIdentityError> {
@@ -1936,7 +1936,7 @@ impl BeamSlotDriver<'_> {
         for closed in closed_ports {
             let (port, _owner, port_data) = closed.into_parts();
             let unregistered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = active.services().unregister_port(&port);
+                let _ = kernel.services.unregister_port(&port);
             }));
             if let Err(next) = unregistered {
                 if incident.is_none() {
@@ -1981,10 +1981,10 @@ impl BeamSlotDriver<'_> {
     /// No BEAM process will run after `HaltCalled`, so monitor DOWN publication
     /// is suppressed. The port table instead removes one exact owner at a time
     /// and hands each displaced owner to the normal service/data retirement
-    /// tail before the halted resident is physically removed.
+    /// tail after its execution lease ends and before physical resident removal.
     fn shutdown_close_owned_ports(
         &mut self,
-        active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
+        kernel: &mut crate::process_kernel::ProcessKernel,
         pid: &DreamPid,
     ) {
         let term_pid = pid.clone();
@@ -1993,7 +1993,7 @@ impl BeamSlotDriver<'_> {
             .port_table
             .shutdown_close_ports_for_owner(&term_pid, |closed| {
                 let (port, _owner, port_data) = closed.into_parts();
-                let _ = active.services().unregister_port(&port);
+                let _ = kernel.services.unregister_port(&port);
                 if let Err(incident) = port_data.retire() {
                     std::panic::resume_unwind(incident);
                 }
@@ -2022,6 +2022,23 @@ impl BeamSlotDriver<'_> {
             );
         }
         self.env.prim_socket_registry.close_owned_by(&term_pid);
+    }
+
+    /// Close VM-owned external sources after the halting execution lease ends.
+    fn finish_halt_cleanup(&mut self, kernel: &mut crate::process_kernel::ProcessKernel, pid: &DreamPid) {
+        let port_close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.close_owned_ports(kernel, pid)
+        }));
+        match port_close {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => self.shutdown_close_owned_ports(kernel, pid),
+            Err(incident) => crate::host_attachment::retire_panic_contained(incident),
+        }
+        if let Some(incident) = self.io.port_table.shutdown_retire_monitor_downs() {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+        self.shutdown_retire_owned_ets_tables(pid);
+        self.cleanup_owned_resources(pid);
     }
 
     /// Retire selected ETS tables without heir publication after global halt.
@@ -4388,7 +4405,7 @@ impl Scheduler {
             }
 
             let selected_system_monitor_sender = self.host_op_sender();
-            let (kernel, mut slot) = self.split_beam_slot_driver();
+            let (kernel, slot) = self.split_beam_slot_driver();
 
             let selected_system_task_retry = std::cell::RefCell::new(None);
             let selected_nif_init_retry = std::cell::RefCell::new(None);
@@ -4418,7 +4435,13 @@ impl Scheduler {
             let resuming_incident = same_slot_incident.is_some();
             let restore_origin = std::cell::Cell::new(false);
             let next_same_slot = std::cell::RefCell::new(None);
+            let slot = std::cell::RefCell::new(slot);
+            let halt_cleanup = |kernel: &mut crate::process_kernel::ProcessKernel, pid: &DreamPid| {
+                slot.borrow_mut().finish_halt_cleanup(kernel, pid);
+            };
             let run_slice = |scope: crate::process_kernel::ActiveBeamKernelScope<'_>| {
+                let mut slot_guard = slot.borrow_mut();
+                let mut slot = &mut *slot_guard;
                 let (task, mut heap_scope, mut active_kernel) = scope.into_parts();
 
                 // Timer expiry can publish Store membership directly without
@@ -9640,38 +9663,16 @@ impl Scheduler {
                         // released, but resident removal is done via
                         // `remove_process_halted` which skips signal propagation.
 
-                        {
-                            let port_close =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    slot.close_owned_ports(&mut active_kernel, &erl_pid)
-                                }));
-                            match port_close {
-                                Ok(Ok(())) => {}
-                                Ok(Err(_)) => {
-                                    slot.shutdown_close_owned_ports(&mut active_kernel, &erl_pid);
-                                }
-                                Err(incident) => {
-                                    crate::host_attachment::retire_panic_contained(incident);
-                                }
-                            }
-                            if let Some(incident) =
-                                slot.io.port_table.shutdown_retire_monitor_downs()
-                            {
-                                crate::host_attachment::retire_panic_contained(incident);
-                            }
-                            slot.shutdown_retire_owned_ets_tables(&erl_pid);
-                            slot.cleanup_owned_resources(&erl_pid);
-                            active_kernel.remove_halted().expect(
-                                "active BEAM halt prevalidation must match its exact lease",
-                            );
-                        }
+                        active_kernel.remove_halted().expect(
+                            "active BEAM halt prevalidation must match its exact lease",
+                        );
                         // The VM stops here rather than draining. OTP's `erts_halt`
                         // flags the run queues ERTS_RUNQ_FLG_HALTING and schedules
                         // only ports from this point, so no other process gets
                         // another slot -- a busy loop cannot outlive the halt that
                         // was called on it. The epilogue armed the drain earlier
-                        // this slot; taking it now, after the owned-resource
-                        // cleanup just above, is what converts it to an exit.
+                        // this slot; taking it now, after recording the selected halt
+                        // terminal, is what converts it to an exit.
                         //
                         // Returning here skips the post-match autoload / code-
                         // operation hooks, which is what the run-queue-empty and
@@ -9750,11 +9751,13 @@ impl Scheduler {
                     &restore_origin,
                     &query_environment.dist_buf_busy_limit,
                     run_slice,
+                    halt_cleanup,
                 ),
                 None => kernel.drive_next_beam_slot(
                     &restore_origin,
                     &query_environment.dist_buf_busy_limit,
                     run_slice,
+                    halt_cleanup,
                 ),
             };
             if let Some(continuation) = next_same_slot.borrow_mut().take() {
