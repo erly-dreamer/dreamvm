@@ -13587,6 +13587,10 @@ mod tests {
                     .unwrap()
             );
         };
+        // Canonical signal publication borrows the owner-local resident. The
+        // direct fixture admissions above leave the scheduler movable until
+        // its first operation claims the current home thread.
+        sched.claim_test_resident_home();
         stage_exit(&mut sched, &signal_limited);
 
         sched.drain_taskless_process_work(&signal_limited);
