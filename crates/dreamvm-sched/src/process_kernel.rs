@@ -6922,6 +6922,8 @@ pub(crate) struct PreparedResidentTerminalCleanup {
     #[cfg(feature = "beam")]
     nif_init_retirement: Option<dreamvm_interp::ResidentCodeMutationRetirement>,
     #[cfg(feature = "beam")]
+    birth_plan_retirement: Option<crate::resident_store::ColdPendingPlan>,
+    #[cfg(feature = "beam")]
     ets_clear_retirement: Option<dreamvm_interp::ResidentEtsClearRetirementOwner>,
     #[cfg(feature = "beam")]
     ets_fixation_exit: Vec<PreparedEtsFixationExit>,
@@ -7020,6 +7022,8 @@ impl PreparedResidentTerminalCleanup {
             live_panic_retirement: None,
             #[cfg(feature = "beam")]
             nif_init_retirement: None,
+            #[cfg(feature = "beam")]
+            birth_plan_retirement: None,
             #[cfg(feature = "beam")]
             ets_clear_retirement: None,
             #[cfg(feature = "beam")]
@@ -10519,6 +10523,16 @@ fn advance_claimed_selected_owner_exit(
             );
         }
         selected.prepared.birth_seq_trace_installed = true;
+        if lease.execution_kind() == ResidentExecutionKind::PendingSpawn
+            && selected
+                .prepared
+                .reproject_selected_holder(lease, host_attachments, fibers)
+                .is_err()
+        {
+            return ClaimedSelectedOwnerExitAdvance::Rejected(
+                SelectedOwnerExitPrepareDisposition::Invariant,
+            );
+        }
     }
     let containment = containment
         || matches!(
@@ -12195,6 +12209,18 @@ impl PreparedResidentTerminal {
         };
         #[cfg(feature = "beam")]
         self.withdraw_nif_init_retirement(lease);
+        #[cfg(feature = "beam")]
+        let birth_plan = lease
+            .body()
+            .startup_cleanup
+            .as_ref()
+            .is_some_and(|cleanup| {
+                cleanup.matches(
+                    &self.pid,
+                    self.directory,
+                    crate::spawn_child::ChildExecutionKind::BeamIntent,
+                )
+            });
         let prior = lease.commit_selected_terminal_holder_reprojection(expected);
         let attachment_drop = match (host, attachment_drop) {
             (Some(host), None) => host.drop_contained(),
@@ -12206,6 +12232,17 @@ impl PreparedResidentTerminal {
             self.holder_drop_panic = attachment_drop.err();
         }
         if let Some(prior) = prior {
+            #[cfg(feature = "beam")]
+            let prior = if birth_plan {
+                let crate::resident_store::ResidentExecution::PendingSpawn(plan) = prior else {
+                    unreachable!("the gated birth terminal retains its original pending plan")
+                };
+                assert!(self.cleanup.birth_plan_retirement.is_none());
+                self.cleanup.birth_plan_retirement = Some(plan);
+                return Ok(());
+            } else {
+                prior
+            };
             let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(prior)));
             if self.holder_drop_panic.is_none() {
                 self.holder_drop_panic = dropped.err();
@@ -12385,6 +12422,13 @@ fn finish_prepared_resident_close(
     #[cfg(feature = "beam")]
     for retirement in cleanup.ets_fixation_exit.drain(..) {
         retain_first_panic(retirement.retire(), &mut first);
+    }
+    #[cfg(feature = "beam")]
+    if let Some(plan) = cleanup.birth_plan_retirement.take() {
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(plan))),
+            &mut first,
+        );
     }
     #[cfg(feature = "beam")]
     if let Some(retirement) = cleanup.nif_init_retirement.take() {
@@ -60097,6 +60141,26 @@ impl ProcessKernel {
                     .lease_pid(&pid)
                     .expect("holder settlement retains Store identity")
                     .expect("holder settlement retains its exact resident");
+                // A birth acknowledgement still needs the exact pending
+                // BEAM plan. Keep that holder until the reply gate opens,
+                // then import its final token before taskless reprojection.
+                if lease.beam_birth_reply_pending()
+                    || !install_pending_birth_terminal_token(
+                        &self.state,
+                        &self.host_attachments,
+                        &self.fibers,
+                        &mut lease,
+                    )
+                {
+                    lease.finish_parked();
+                    return Err(SelectedResidentTerminalPrepareFailure {
+                        terminal: selected,
+                        lower: None,
+                        forced_disposition: Some(SelectedOwnerExitPrepareDisposition::Retry),
+                        preselection_replacement,
+                    });
+                }
+                selected.prepared.birth_seq_trace_installed = true;
                 if selected
                     .prepared
                     .reproject_selected_holder(

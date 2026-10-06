@@ -4027,6 +4027,10 @@ cancellation phases. Parent link, monitor, alias and reply publication precede
 the move-only acknowledgement that installs the child's final sequential token
 and trace flags before opening the gate. The same gate withholds pre-entry
 terminal fanout, so a pending exit cannot publish DOWN before the spawn reply.
+Terminal preparation retains the original pending plan while this gate is
+closed. After acknowledgement, it imports the final token before taskless
+reprojection. The same admitted terminal cleanup retains the original plan
+backing until physical close, then retires it with independent containment.
 
 Private cancellation claims the existing startup close ticket without opening
 first-opcode eligibility. A published birth instead sends its acknowledgement
