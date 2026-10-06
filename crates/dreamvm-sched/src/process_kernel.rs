@@ -15,6 +15,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+#[cfg(all(test, feature = "beam"))]
+thread_local! {
+    pub(crate) static TEST_LOCAL_SPAWN_PARENT_TAKEOVER: std::cell::RefCell<Option<Arc<crate::environment::Environment>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static TEST_LOCAL_SPAWN_REVOKED_PROOFS: Cell<usize> = const { Cell::new(0) };
+}
+
 #[cfg(all(test, feature = "beam", feature = "fault-inject"))]
 thread_local! {
     static TEST_SCHEDULE_TRACE_PREPUBLICATION_REFUSAL: Cell<bool> = const { Cell::new(false) };
@@ -36007,6 +36013,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             receipt.prepare_acknowledgement(inherited.take(), child_flags);
         }
         let mut retired_associations = None;
+        #[cfg(test)]
+        let takeover_ip = TEST_LOCAL_SPAWN_PARENT_TAKEOVER.with(|armed| {
+            armed.borrow_mut().take().map(|environment| {
+                let ip = task.interp.ip;
+                environment.request_global_halt(39, crate::HaltKind::Immediate);
+                ip
+            })
+        });
         let mut ordinary_refusal = false;
         let published = {
             let mut commit_parent_result = |process: &mut dreamvm_process::Process| {
@@ -36129,6 +36143,48 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .inbox
                     .cancel_message_insertion(reservation)
                     .expect("unpublished spawn reply retains its reservation");
+            }
+            #[cfg(test)]
+            if let Some(ip) = takeover_ip {
+                assert_eq!(task.interp.ip, ip, "revocation advances no instruction");
+                let call = call_owner
+                    .as_ref()
+                    .expect("revocation retains its original call");
+                let nil = heap_scope.nil();
+                for (index, expected) in [(0, "trace_spawn_link_events"), (1, "worker")] {
+                    let pin = task
+                        .interp
+                        .pin_direct_process_bif_argument(call, heap_scope, index)
+                        .expect("original source role remains qualified");
+                    let atom = heap_scope
+                        .with_pinned_term_ref_pair(&pin, nil, |value, _| {
+                            value
+                                .as_atom()
+                                .expect("valid atom source")
+                                .expect("original atom argument")
+                        })
+                        .expect("original input root belongs to the current owner");
+                    assert_eq!(atom.as_str(), expected);
+                }
+                let pin = task
+                    .interp
+                    .pin_direct_process_bif_argument(call, heap_scope, 2)
+                    .expect("original argument list remains qualified");
+                assert!(
+                    heap_scope
+                        .with_pinned_term_ref_pair(&pin, nil, |value, _| value.is_nil())
+                        .expect("original list root belongs to the current owner")
+                );
+                let process = parent.process_mut();
+                assert!(process.rare_opt().is_none_or(|rare| rare.links.is_empty()
+                    && rare.monitors_out.is_empty()
+                    && rare.alias_monitors_out.is_empty()));
+                assert_eq!(
+                    process.inbox.message_len(),
+                    0,
+                    "no unpublished reply enters the mailbox"
+                );
+                TEST_LOCAL_SPAWN_REVOKED_PROOFS.with(|count| count.set(count.get() + 1));
             }
             if remote_publication {
                 monitor_tag = remote_monitor_tag.take();

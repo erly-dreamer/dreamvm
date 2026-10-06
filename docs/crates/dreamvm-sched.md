@@ -4503,3 +4503,11 @@ the original interpreter call and input holder remain intact while the same
 LocalSpawn seat retains prepared immutable sources for guard-free retirement.
 Cross-home refusal retains its BeforeReply receipt and original permit for the
 existing startup-close compensation, without sending final ACK.
+
+The prepared parent return publishes scalar destination words and moves its
+materialized stateless holder into the holder's preadmitted cleanup backing.
+The existing slot retirement seat retains immutable sources and module loans;
+combining cleanup uses fixed inline storage. No finalizer or storage admission
+runs inside the lifecycle publication loan. Private publication failure keeps
+its ordinary terminal-install outcome, while only lifecycle takeover enters
+the unpublished-source retirement phase.

@@ -7949,6 +7949,54 @@ mod tests {
     }
 
     #[test]
+    fn same_home_spawn_parent_takeover_preserves_original_call_and_sources() {
+        std::thread::Builder::new()
+            .name("same-home-spawn-takeover".into())
+            .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+            .spawn(|| {
+                let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+                sched.kernel.claim_resident_home().expect("exact local Store home");
+                let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("trace_spawn_link_events"))
+                    .expect("committed real linked-spawn fixture");
+                let module = dreamvm_ir::lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+                    .expect("lower existing fixture with canonical providers");
+                let module = sched.activate_portable_module(Arc::new(module)).expect("activate existing fixture");
+                let run = sched.atom_table().intern("run").expect("existing entry name");
+                let parent = sched.spawn_activated_module(module, EntryPoint { function: run, args: vec![] }, SpawnOpts::default());
+                let original_residents = sched.resident_pids();
+                crate::process_kernel::TEST_LOCAL_SPAWN_REVOKED_PROOFS.with(|count| count.set(0));
+                crate::process_kernel::TEST_LOCAL_SPAWN_PARENT_TAKEOVER.with(|armed| {
+                    assert!(armed.borrow_mut().replace(sched.arc_environment()).is_none());
+                });
+                let mut halted = false;
+                for _ in 0..64 {
+                    if let RunResult::HaltRequested(code) = sched.run_one() {
+                        assert_eq!(code, 39);
+                        halted = true;
+                        break;
+                    }
+                }
+                assert!(halted, "the actual producer reaches terminal takeover");
+                crate::process_kernel::TEST_LOCAL_SPAWN_PARENT_TAKEOVER.with(|armed| assert!(armed.borrow().is_none()));
+                crate::process_kernel::TEST_LOCAL_SPAWN_REVOKED_PROOFS.with(|count| assert_eq!(count.replace(0), 1));
+                assert_eq!(sched.resident_pids(), original_residents, "private child and its admission roll back before any child opcode");
+                // The restored postlease driver retires prepared sources without
+                // consuming the original call or publishing its terminal result.
+                let pending = sched.kernel.with_beam_task_mut(&parent, |task| {
+                    match task.pending_resident_materialization.take() {
+                        Some(crate::task::PendingResidentMaterialization::LocalSpawn(pending)) => pending,
+                        _ => panic!("the original call remains in its same cold seat"),
+                    }
+                }).expect("the original parent remains retained");
+                assert!(pending.call.is_some());
+                assert!(matches!(pending.phase, crate::task::PendingResidentLocalSpawnPhase::Ready));
+                pending.retire().expect("guard-free original call retirement");
+                assert!(sched.kernel.with_beam_task(&parent, |task| task.pending_resident_materialization.is_none()).expect("same parent after cleanup"));
+                assert_eq!(sched.resident_pids(), original_residents);
+            }).expect("start exact real fixture thread").join().expect("revocation fixture completes");
+    }
+
+    #[test]
     fn cleanup_source_halt_finishes_the_invoking_slot_without_another_opcode() {
         std::thread::Builder::new()
             .name("cleanup-source-halt".into())
