@@ -10,7 +10,7 @@ use dreamvm_port::{
     ResidentPortCall, ResidentPortCallError, ResidentPortCommandPolicy, ResidentPortControlError,
     ResidentPortReturnRole, ResidentPortSettlementPlan,
 };
-use dreamvm_term::{OwnedTerm, Port};
+use dreamvm_term::{OwnedTerm, Pid, Port, VmIdentityDomain};
 
 use dreamvm_etf::{
     SelectedEtfDecodeEffect, SelectedEtfDecodeEffectRequest, SelectedEtfDecodeEffectResolution,
@@ -383,6 +383,56 @@ impl SelectedPortHomeCall {
     }
 }
 
+/// Original recipient of a Port effect, or the actual dead link endpoint.
+/// Process exit signals need no live caller generation or reply capability.
+#[doc(hidden)]
+pub enum SelectedPortHomeDestination {
+    Caller(ResidentHostEffects),
+    OwnerExit { subject: Pid, domain: VmIdentityDomain },
+}
+
+impl From<ResidentHostEffects> for SelectedPortHomeDestination {
+    fn from(caller: ResidentHostEffects) -> Self {
+        Self::Caller(caller)
+    }
+}
+
+impl SelectedPortHomeDestination {
+    #[must_use]
+    pub fn pid(&self) -> &Pid {
+        match self {
+            Self::Caller(caller) => caller.pid(),
+            Self::OwnerExit { subject, .. } => subject,
+        }
+    }
+
+    #[must_use]
+    pub fn identity_domain(&self) -> &VmIdentityDomain {
+        match self {
+            Self::Caller(caller) => caller.identity_domain(),
+            Self::OwnerExit { domain, .. } => domain,
+        }
+    }
+
+    /// Retire an executed exit terminal rather than replying to a dead actor.
+    /// The target invokes this only after restoring its original owner loans.
+    ///
+    /// # Errors
+    /// Returns the original operation when its live caller ingress refuses it.
+    pub fn send_recovering(
+        &self,
+        op: crate::ResidentHostOp,
+    ) -> Result<(), crate::host_op::ResidentHostOpRejected> {
+        match self {
+            Self::Caller(caller) => caller.send_recovering(op),
+            Self::OwnerExit { .. } => {
+                op.reject_process_gone();
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Move-only message for one original caller and one original Port-table home.
 /// The existing resident completion capability supplies exact caller generation.
 #[doc(hidden)]
@@ -391,7 +441,7 @@ pub struct SelectedPortHomeRequest {
     pub port: Port,
     pub resume_ip: usize,
     pub call: SelectedPortHomeCall,
-    pub completion: ResidentHostEffects,
+    pub completion: SelectedPortHomeDestination,
 }
 
 impl std::fmt::Debug for SelectedPortHomeRequest {
@@ -419,6 +469,13 @@ impl SelectedPortHomeRequest {
             .local_parts(self.completion.identity_domain())
             .is_some()
             && self.call.matches_port(&self.port)
+            && match &self.completion {
+                SelectedPortHomeDestination::Caller(_) => true,
+                SelectedPortHomeDestination::OwnerExit { subject, domain } => {
+                    subject.local_parts(domain).is_some()
+                        && matches!(&self.call, SelectedPortHomeCall::Call(ResidentPortCall::Exit { .. }))
+                }
+            }
         {
             Ok(self)
         } else {
