@@ -2143,12 +2143,14 @@ pub enum HostOp {
     /// The owner retains this same FIFO head while its target grant waits.
     /// The caller retains its interpreter request and argument roots.
     #[doc(hidden)]
+    #[cfg(feature = "beam")]
     SelectedPortHome(crate::selected_port_home::SelectedPortHomeRequest),
 
     /// Original classic driver terminal on its captured Port-table home.
     /// This source-free completion has no caller PID or result-slot authority.
     /// The scheduler qualifies the exact full Port before canonical close.
     #[doc(hidden)]
+    #[cfg(feature = "beam")]
     ClassicDriverFailed {
         port: dreamvm_term::Port,
         reason: Option<erly_symbols::Atom>,
@@ -2619,6 +2621,7 @@ pub enum ResidentHostOp {
     /// The scheduler qualifies original request IP and full Port, not current
     /// Live membership after an already accepted effect.
     #[doc(hidden)]
+    #[cfg(feature = "beam")]
     PortHomeCompleted(crate::selected_port_home::SelectedPortHomeCompletion),
 
     /// Complete the same original target-ordered primitive connect request.
@@ -2635,6 +2638,7 @@ pub enum ResidentHostOp {
     /// qualify the retained request IP and full Port before accepting this owner.
     /// The enclosing resident envelope supplies exact PID generation and lane.
     #[doc(hidden)]
+    #[cfg(feature = "beam")]
     ClassicBirthCompleted {
         /// Original selected call instruction, never an executable capability.
         resume_ip: usize,
@@ -2848,6 +2852,7 @@ impl ResidentHostOp {
     #[must_use]
     pub fn into_host_op(self, pid: Pid) -> HostOp {
         match self {
+            #[cfg(feature = "beam")]
             Self::PortHomeCompleted(completion) => {
                 if let Err(incident) = completion.retire() {
                     retire_primitive_connect_incident(incident);
@@ -2860,6 +2865,7 @@ impl ResidentHostOp {
                 }
                 panic!("primitive connect completion requires its original task terminal")
             }
+            #[cfg(feature = "beam")]
             Self::ClassicBirthCompleted { result, .. } => {
                 retire_classic_birth_result(result);
                 panic!("classic birth completion requires its original task terminal")
@@ -2991,6 +2997,7 @@ impl ResidentHostOp {
             ack.complete(Err(ProcessEffectError::ProcessGone));
         };
         match self {
+            #[cfg(feature = "beam")]
             Self::PortHomeCompleted(completion) => {
                 if let Err(incident) = completion.retire() {
                     retire_primitive_connect_incident(incident);
@@ -3001,6 +3008,7 @@ impl ResidentHostOp {
                     retire_primitive_connect_incident(incident);
                 }
             }
+            #[cfg(feature = "beam")]
             Self::ClassicBirthCompleted { result, .. } => retire_classic_birth_result(result),
             Self::ReplySource { source, .. } => retire_selected_node_reply_source(source),
 
@@ -3085,6 +3093,7 @@ fn retire_primitive_connect_incident(incident: Box<dyn std::any::Any + Send>) {
 /// Retire an unaccepted host result after resident and heap loans end.
 /// Every contained source remains owned by this one completion.
 #[doc(hidden)]
+#[cfg(feature = "beam")]
 pub fn retire_classic_birth_result(
     result: Result<dreamvm_bif_inet::PreparedClassicBirth, dreamvm_bif_inet::ClassicBirthFailure>,
 ) {

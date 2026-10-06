@@ -14,6 +14,10 @@ and native BIF implementations produce them.
 The host and callback boundaries are unconditional canonical consumers. No
 migration selector or alternate owning-term effect lane remains.
 
+The scheduler forwards its `beam` feature to this crate. Only that feature
+links the classic Port transport and its port and inet dependencies; native
+host operations remain available without those BEAM providers.
+
 Classic socket host completion uses the same exact-generation resident HostOp
 lane. The worker owns only the future and its completed host source; the original
 task retains call coordinates, canonical seat and lifecycle admission. Acceptance

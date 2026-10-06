@@ -122,6 +122,7 @@ mod host_op;
 mod native_callback;
 mod query;
 #[doc(hidden)]
+#[cfg(feature = "beam")]
 pub mod selected_port_home;
 
 use std::collections::HashMap;
@@ -155,13 +156,16 @@ pub use host_op::{
     SubstrateTimerOutcome, SupervisedHostTaskOutcome, SupervisedHostTaskRole,
 };
 
+#[cfg(feature = "beam")]
+#[doc(hidden)]
+pub use host_op::retire_classic_birth_result;
 #[doc(hidden)]
 pub use host_op::{
     SelectedBoundedHostOpSender, SelectedBoundedHostOpTryError, SelectedHostOpRejected,
     SelectedHostSendPreparation, SelectedHostSendSource, SelectedHostedExitAck,
     SelectedHostedExitBuildOutcome, SelectedHostedExitSource, SelectedIngressGate,
     SelectedNativeExitSource, SelectedNativeTimerDestination, SelectedOffVmCallRecipe,
-    SelectedOffVmCallRecipeSealFailure, SelectedOffVmCallSealFailure, retire_classic_birth_result,
+    SelectedOffVmCallRecipeSealFailure, SelectedOffVmCallSealFailure,
 };
 pub use native_callback::{
     NativeApplyPending, NativeCallbackError, NativeCallbackHandle, NativeCallbackReceiveError,

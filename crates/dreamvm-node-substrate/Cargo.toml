@@ -6,11 +6,16 @@ publish.workspace = true
 license.workspace = true
 description = "Typed host-operation bridge between erly node services and DREAM's scheduler"
 
+[features]
+default = []
+# Classic Port transport is consumed only by the BEAM scheduler.
+beam = ["dep:dreamvm-port", "dep:dreamvm-bif-inet"]
+
 [dependencies]
 # Original Port-home operations retain the existing typed call and settlement.
-dreamvm-port = { path = "../dreamvm-port" }
+dreamvm-port = { path = "../dreamvm-port", optional = true }
 # Typed classic socket completion uses the existing resident HostOp lane.
-dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
+dreamvm-bif-inet = { path = "../dreamvm-bif-inet", optional = true }
 dreamvm-term       = { path = "../dreamvm-term" }
 dreamvm-resources  = { path = "../dreamvm-resources" }
 dreamvm-etf        = { path = "../dreamvm-etf" }

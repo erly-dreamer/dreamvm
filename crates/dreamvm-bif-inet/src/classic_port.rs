@@ -694,100 +694,6 @@ impl ClassicPortResource {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-
-    struct LiveIndexInput;
-    impl dreamvm_resources::port_membership::SelectedPortMembership for LiveIndexInput {
-        fn is_live(&self, id: u64) -> bool {
-            id == 1
-        }
-        fn linked_ports(&self, _: &Pid) -> Result<Vec<dreamvm_term::Port>, ()> {
-            Ok(Vec::new())
-        }
-    }
-
-    #[test]
-    fn canonical_close_removes_weak_lookup_while_backing_survives_vm_sealing() {
-        let runtime = tokio::runtime::Runtime::new().expect("socket runtime");
-        let _entered = runtime.enter();
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let identity_owner = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
-        let port = domain.mint_port(1).expect("original port");
-        let owner = domain.mint_pid(1, 0).expect("original owner");
-        let route = Arc::new(crate::tcp::TcpRegistry::new());
-        route
-            .prepare_classic_locator(port.clone(), &domain)
-            .unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let address = listener.local_addr().unwrap();
-        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-        let source = dreamvm_resources::port_profile::PortActivitySource::new(
-            port.clone(),
-            dreamvm_resources::port_profile::PortProfileJournal::new(Arc::new(
-                tokio::sync::Notify::new(),
-            )),
-        );
-        let resource = Resource::new_unregistered(
-            ListenerState::new(
-                crate::resource::ListenerKind::Tcp(Arc::new(listener)),
-                crate::resource::Endpoint::Inet(address),
-                Some(owner.clone()),
-                crate::resource::SoftOpts::default(),
-                Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
-            )
-            .with_classic_activity(source),
-        );
-        let external = resource.as_resource_ref();
-        let canonical = ClassicPortResource::from_resource_ref(
-            &external,
-            crate::ClassicBirthRegistry::Tcp(Arc::clone(&route)),
-            port.clone(),
-            domain.clone(),
-            Arc::new(LiveIndexInput),
-            Arc::new(crate::InetMonitorRegistry::new_in_domain(domain.clone())),
-            Arc::new(
-                dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(domain.clone()),
-            ),
-        )
-        .expect("same canonical resource");
-        let locator = canonical.downgrade(port.clone(), domain.clone());
-        route
-            .with_prepared_classic_locator_publication(&port, &domain, |credit| {
-                credit.commit(locator)
-            })
-            .unwrap();
-        assert!(route.classic_resource(&port).unwrap().ptr_eq(&external));
-        // No process registry contains this minted PID. OTP's bang branch
-        // nevertheless accepts it without attempting a target link.
-        let absent = domain.mint_pid(99, 0).expect("valid absent local PID");
-        assert!(canonical.connect_bang_with_graph(&absent, &owner, |update| update()));
-        assert_eq!(canonical.owner(), Some(absent.clone()));
-        assert!(!canonical.connect_bang_with_graph(&owner, &owner, |update| update()));
-        assert_eq!(canonical.owner(), Some(absent));
-        let foreign = dreamvm_term::VmIdentityDomain::new();
-        let foreign_port = foreign.mint_port(1).unwrap();
-        assert_eq!(port, foreign_port);
-        drop(identity_owner);
-        assert!(
-            route
-                .remove_classic_locator(&foreign_port, &foreign)
-                .is_none()
-        );
-        canonical
-            .close_with_reason(&dreamvm_term::OwnedTerm::portable_atom(
-                erly_symbols::Atom::known("normal"),
-            ))
-            .unwrap();
-        assert!(route.remove_classic_locator(&port, &domain).is_none());
-        assert!(resource.with_value(ListenerState::owner).is_err());
-        assert!(canonical.as_resource_ref().ptr_eq(&external));
-    }
-}
-
 /// Resolve only the current VM's derived weak locator. The canonical table
 /// remains the resource owner; this retained handle authorizes no membership.
 pub(crate) fn current_classic_resource(port: &dreamvm_term::Port) -> Option<ResourceRef> {
@@ -922,4 +828,98 @@ fn current_classic_port_is_live(port: &dreamvm_term::Port) -> Option<bool> {
             crate::udp::snapshot_current_udp_registry()
                 .and_then(|registry| registry.classic_port_is_live(port))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    struct LiveIndexInput;
+    impl dreamvm_resources::port_membership::SelectedPortMembership for LiveIndexInput {
+        fn is_live(&self, id: u64) -> bool {
+            id == 1
+        }
+        fn linked_ports(&self, _: &Pid) -> Result<Vec<dreamvm_term::Port>, ()> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn canonical_close_removes_weak_lookup_while_backing_survives_vm_sealing() {
+        let runtime = tokio::runtime::Runtime::new().expect("socket runtime");
+        let _entered = runtime.enter();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let identity_owner = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+        let port = domain.mint_port(1).expect("original port");
+        let owner = domain.mint_pid(1, 0).expect("original owner");
+        let route = Arc::new(crate::tcp::TcpRegistry::new());
+        route
+            .prepare_classic_locator(port.clone(), &domain)
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let source = dreamvm_resources::port_profile::PortActivitySource::new(
+            port.clone(),
+            dreamvm_resources::port_profile::PortProfileJournal::new(Arc::new(
+                tokio::sync::Notify::new(),
+            )),
+        );
+        let resource = Resource::new_unregistered(
+            ListenerState::new(
+                crate::resource::ListenerKind::Tcp(Arc::new(listener)),
+                crate::resource::Endpoint::Inet(address),
+                Some(owner.clone()),
+                crate::resource::SoftOpts::default(),
+                Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+            )
+            .with_classic_activity(source),
+        );
+        let external = resource.as_resource_ref();
+        let canonical = ClassicPortResource::from_resource_ref(
+            &external,
+            crate::ClassicBirthRegistry::Tcp(Arc::clone(&route)),
+            port.clone(),
+            domain.clone(),
+            Arc::new(LiveIndexInput),
+            Arc::new(crate::InetMonitorRegistry::new_in_domain(domain.clone())),
+            Arc::new(
+                dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(domain.clone()),
+            ),
+        )
+        .expect("same canonical resource");
+        let locator = canonical.downgrade(port.clone(), domain.clone());
+        route
+            .with_prepared_classic_locator_publication(&port, &domain, |credit| {
+                credit.commit(locator)
+            })
+            .unwrap();
+        assert!(route.classic_resource(&port).unwrap().ptr_eq(&external));
+        // No process registry contains this minted PID. OTP's bang branch
+        // nevertheless accepts it without attempting a target link.
+        let absent = domain.mint_pid(99, 0).expect("valid absent local PID");
+        assert!(canonical.connect_bang_with_graph(&absent, &owner, |update| update()));
+        assert_eq!(canonical.owner(), Some(absent.clone()));
+        assert!(!canonical.connect_bang_with_graph(&owner, &owner, |update| update()));
+        assert_eq!(canonical.owner(), Some(absent));
+        let foreign = dreamvm_term::VmIdentityDomain::new();
+        let foreign_port = foreign.mint_port(1).unwrap();
+        assert_eq!(port, foreign_port);
+        drop(identity_owner);
+        assert!(
+            route
+                .remove_classic_locator(&foreign_port, &foreign)
+                .is_none()
+        );
+        canonical
+            .close_with_reason(&dreamvm_term::OwnedTerm::portable_atom(
+                erly_symbols::Atom::known("normal"),
+            ))
+            .unwrap();
+        assert!(route.remove_classic_locator(&port, &domain).is_none());
+        assert!(resource.with_value(ListenerState::owner).is_err());
+        assert!(canonical.as_resource_ref().ptr_eq(&external));
+    }
 }

@@ -10,6 +10,7 @@ description = "BEAM process scheduling, runtime coordination, and reduction acco
 default = ["beam"]
 native-processes = ["dep:dreamvm-gc", "dep:dreamvm-nif", "dep:dreamvm-messaging", "dep:erly-etf"]
 beam = [
+    "dreamvm-node-substrate/beam",
     "native-processes",
     "dep:core_affinity",
     "dep:crossbeam-deque",
