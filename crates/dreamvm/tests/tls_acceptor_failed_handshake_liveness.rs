@@ -19,15 +19,11 @@
 //!
 //! ## The two seams this covers
 //!
-//! **Trap completion.** A blocking-I/O BIF (`ssl:transport_accept`,
-//! `ssl:connect`) traps via `dreamvm_bif_inet::trap_io`, which spawns the I/O
-//! work as a tokio task and parks the calling process `TrapWaiting`. The
-//! producer stores its result and then pokes the socket-delivery waker
-//! (`dreamvm_resources::native_trap::store_and_wake`), which fans out to every
-//! scheduler's `socket_delivery_notify`; `do_park_until_next_timer` and
-//! `do_park_for_io` both keep that notify armed unconditionally, so a trap that
-//! resolves mid-park is noticed within one loop trip instead of waiting out a
-//! multi-second `transport_accept` / `recv` deadline.
+//! **OTP TLS and transport completion.** The scheduler loads the pinned OTP
+//! modules and starts kernel and ssl through their real application controller.
+//! OTP ssl owns TLS supervision and protocol state; selected inet operations
+//! provide the asynchronous transport substrate. The entered Tokio runtime
+//! drives those transport futures while the same scheduler services BEAM work.
 //!
 //! **Run termination.** The acceptor loop is deliberately written the way a
 //! naive one is: it loops on `{error, Reason}` instead of ending on `{error,
@@ -54,8 +50,13 @@ use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::DreamModule;
-use dreamvm_sched::{Scheduler, SpawnOpts};
+use dreamvm_sched::{
+    BootExecutor, Scheduler, SpawnOpts, kernel_app_keys_from_code_path, pack_app_descriptor_etf,
+};
+use dreamvm_test_toolchain::OtpInstallation;
+use erly_symbols::Atom;
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
 
 fn lower_module(_sched: &Scheduler, label: &str, bytes: &[u8]) -> DreamModule {
@@ -101,6 +102,10 @@ fn tls_acceptor_survives_failed_handshake() {
 
     let handle = std::thread::spawn(move || {
         let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+        let otp = OtpInstallation::discover().expect("pinned OTP installation");
+        for ebin in otp.ebin_dirs().expect("pinned OTP ebin directories") {
+            sched.code_path_mut().add_pathz(ebin);
+        }
         let module = lower_module(
             &sched,
             "tls_acceptor_failed_handshake_liveness",
@@ -110,8 +115,8 @@ fn tls_acceptor_survives_failed_handshake() {
             .activate_portable_module(Arc::new(module))
             .expect("portable test module activates");
 
-        // ssl:listen / connect spawn async trap tasks via Handle::try_current()
-        // inside the BIF body; an entered multi-thread runtime drives them.
+        // OTP ssl runs its real supervisors and selected inet transport futures.
+        // An entered multi-thread runtime drives the asynchronous substrate.
         //
         // worker_threads(2): the fixture drives exactly two TLS connections
         // (one failed handshake + one retry), so two tokio workers are enough
@@ -128,6 +133,44 @@ fn tls_acceptor_survives_failed_handshake() {
             .build()
             .expect("tokio runtime");
         let _guard = runtime.handle().enter();
+
+        let atom = |name: &str| Atom::from_utf8(name.as_bytes()).expect("boot atom");
+        let atoms = sched.arc_atom_table();
+        let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
+            .expect("kernel.app on the pinned OTP code path");
+        let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms)
+            .expect("validated kernel application descriptor");
+        let boot = BootScript {
+            name: "tls_acceptor_liveness".into(),
+            version: "1.0".into(),
+            instructions: vec![
+                BootInstruction::KernelProcess(KernelProcessEntry {
+                    name: atom("application_controller"),
+                    module: atom("application_controller"),
+                    function: atom("start"),
+                    args: vec![packed_kernel],
+                }),
+                BootInstruction::KernelProcess(KernelProcessEntry {
+                    name: atom("logger"),
+                    module: atom("logger_server"),
+                    function: atom("start_link"),
+                    args: vec![],
+                }),
+                BootInstruction::Apply(ApplyEntry {
+                    module: atom("application"),
+                    function: atom("ensure_all_started"),
+                    args: vec![erly_etf::Term::Atom(atom("kernel"))],
+                }),
+                BootInstruction::Apply(ApplyEntry {
+                    module: atom("application"),
+                    function: atom("ensure_all_started"),
+                    args: vec![erly_etf::Term::Atom(atom("ssl"))],
+                }),
+            ],
+        };
+        BootExecutor::new(&mut sched)
+            .run(&boot)
+            .expect("real kernel and ssl application services start");
 
         let run_fn = sched.atom_table().intern("run").expect("intern run");
         let entry_point = sched
