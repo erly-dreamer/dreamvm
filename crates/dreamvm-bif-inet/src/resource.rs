@@ -1268,7 +1268,7 @@ impl PreparedDeferredShutdown {
     fn finish(self) {
         let Some(source) = self.source.upgrade() else { return };
         let Ok(inner) = source.with_value(SocketState::clone_inner) else { return };
-        if inner.closed.load(std::sync::atomic::Ordering::Acquire) { return }
+        if !socket_driver_is_connected(&inner) { return }
         match socket2::SockRef::from(&*inner.socket_fd).shutdown(self.how) {
             Ok(()) => {
                 inner.io_terminal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shutdown_wr_done = true;
@@ -1284,7 +1284,14 @@ impl PreparedDeferredShutdown {
                     let mut terminal = inner.io_terminal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     terminal.read_closed = true; terminal.write_closed = true;
                     terminal.active_notice = None;
-                    if !active { terminal.delayed_read = Some(if shown_reset { TerminalReason::ConnectionReset } else { TerminalReason::Closed }); }
+                    if !active {
+                        // tcp_inet_output replies at the low watermark before
+                        // the subsequent zero-queue tcp_shutdown_async. There is
+                        // no blocking caller left to receive this shutdown error.
+                        let reason = if shown_reset { TerminalReason::ConnectionReset } else { TerminalReason::Closed };
+                        terminal.delayed_read = Some(reason);
+                        terminal.delayed_write = Some(reason);
+                    }
                 }
                 let _ = socket2::SockRef::from(&*inner.socket_fd).shutdown(std::net::Shutdown::Both);
                 inner.shutdown.notify_waiters();
@@ -1293,6 +1300,22 @@ impl PreparedDeferredShutdown {
             }
         }
     }
+}
+
+// inet_drv accepts a one-byte unknown direction while output is pending;
+// it installs no pending flag. With an empty queue the syscall rejects it.
+pub(crate) fn socket_shutdown_driver_invalid(inner: &SocketInner) -> std::io::Result<()> {
+    let history = inner.stats.history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pending = inner.stats.pending_send.load(std::sync::atomic::Ordering::SeqCst);
+    drop(history);
+    if pending != 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(libc::EINVAL)) }
+}
+
+/// Existing terminal state carries descriptor disconnect independently of
+/// explicit Resource close, whose notify may bypass delayed receive errors.
+pub(crate) fn socket_driver_is_connected(inner: &SocketInner) -> bool {
+    let terminal = inner.io_terminal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    !inner.closed.load(std::sync::atomic::Ordering::Acquire) && !(terminal.read_closed && terminal.write_closed)
 }
 
 /// Recheck the actual driver queue under its existing scalar lock before effect.
@@ -1313,10 +1336,10 @@ pub(crate) fn socket_shutdown_driver_or_defer(inner: &SocketInner, how: std::net
     Ok(())
 }
 
-// Finish the original deferred syscall before output-empty notifications.
+// OTP tcp_inet_output publishes output-empty subscribers before deferred shutdown.
 fn publish_output_drain(deferred: Option<PreparedDeferredShutdown>, first: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>, batches: Option<Vec<OutputSubscriptionBatch>>) {
-    let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { if let Some(deferred) = deferred { deferred.finish(); } })).err();
-    let later = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| publish_empty_out_notices(first, batches))).err();
+    let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| publish_empty_out_notices(first, batches))).err();
+    let later = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { if let Some(deferred) = deferred { deferred.finish(); } })).err();
     match (incident, later) {
         (Some(first), Some(later)) => { let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(later))); std::panic::resume_unwind(first); }
         (Some(incident), None) | (None, Some(incident)) => std::panic::resume_unwind(incident),
@@ -6019,6 +6042,18 @@ mod tests {
         drop(output);
         assert_eq!(registry.drain().len(), 2);
         assert_eq!(stats.pending_output_bytes(), 0);
+        let failure = registry.prepare_driver_failure_notice(owner.clone(), port.clone(), 1)
+            .expect("original failure capacity");
+        failure.commit_driver_failure(Some(erly_symbols::Atom::known("econnreset")), true, true);
+        assert!(registry.drain_where_with_driver_home(|_| true, Some(0)).is_empty(),
+            "ordinary recipient membership cannot steal another driver's Home");
+        let failure = registry.drain_where_with_driver_home(|_| false, Some(1));
+        assert_eq!(failure.len(), 1, "original Home service survives recipient absence");
+        assert!(matches!(&failure[0].message,
+            dreamvm_resources::socket_delivery::SocketMessage::DriverFailure {
+                home: 1, error: Some(reason), emit_closed: true, close_port: true,
+            } if reason.as_str() == "econnreset"));
+        assert!(registry.drain_where_with_driver_home(|_| true, Some(1)).is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

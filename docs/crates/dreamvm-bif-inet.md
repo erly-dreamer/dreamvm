@@ -1786,11 +1786,17 @@ helpers, with the driver's family validation and host-error disposition.
 Raw classic SHUTDOWN preparation qualifies the original canonical connected
 resource before request-length validation, admits callback reply and profile
 activity before the host syscall, and preserves the immediate driver WR flag
-law on syscall error. Pending-output shutdown retains its original weak resource
-and preadmitted failure notice in the existing statistics history. Zero-drain
-executes the original syscall outside that lock and uses the same socket notice
-FIFO to reach the immutable Port Home. The last-writer error and passive delayed
-terminal joins remain incomplete; canonical wrapper deferral stays inactive.
+law on syscall error. Pending ordinary output retains one original weak socket
+source and preadmitted failure notice in the same scalar history. The zero
+transition withdraws that source before releasing the history loan, executes
+output-empty notices before its deferred syscall, and preserves Write precedence
+across repeated pending shutdown requests. Driver failures use their immutable
+Port Home even after controlling-process death. Active error and closed notices
+precede canonical driver exit; passive descriptor-only failure retains its
+canonical Live seat and first-operation delayed errors. Accepted writer replies
+are preserved. Native sendfile does not contribute to this ordinary queue.
+This follows OTP inet_drv.c's TCP_REQ_SHUTDOWN, tcp_shutdown_async and
+tcp_shutdown_error paths; the deferred path does not remap EPIPE to reset.
 
 Raw classic option callbacks retain the original signed driver words for
 mode, delivery, active, packet, exit-on-close and send-timeout-close in

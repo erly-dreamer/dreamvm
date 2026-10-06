@@ -32,6 +32,9 @@ impl PreparedClassicShutdownCallback {
     pub fn execute(mut self) -> Vec<u8> {
         let result = match self.error.take() {
             Some(error) => Err(error),
+            None if self.how.is_none() => crate::resource::socket_shutdown_driver_invalid(
+                self.inner.as_ref().expect("connected original source"),
+            ).map_err(|error| crate::tcp::io_error_atom(&error)),
             None if self.deferred.is_some() => crate::resource::socket_shutdown_driver_or_defer(
                 self.inner.as_ref().expect("connected original source"), self.how.expect("validated shutdown direction"),
                 self.deferred.take().expect("one original deferred source"),
@@ -67,16 +70,17 @@ impl crate::classic_port::ClassicPortResource {
         // inet_drv checks connected state before the request length.
         let mut error = if self.driver_metadata().is_some_and(|(name, _)| name == "udp_inet") {
             Some(erly_symbols::Atom::known("einval"))
-        } else if inner.as_ref().is_none_or(|inner| inner.closed.load(std::sync::atomic::Ordering::Acquire)) {
+        } else if inner.as_ref().is_none_or(|inner| !crate::resource::socket_driver_is_connected(inner)) {
             Some(erly_symbols::Atom::known("enotconn"))
         } else { None };
         let how = match data {
             [0] => Some(std::net::Shutdown::Read),
             [1] => Some(std::net::Shutdown::Write),
             [2] => Some(std::net::Shutdown::Both),
+            [_] => None,
             _ => { if error.is_none() { error = Some(erly_symbols::Atom::known("einval")); } None }
         };
-        let deferred = if error.is_none() && how != Some(std::net::Shutdown::Read) {
+        let deferred = if error.is_none() && how.is_some() && how != Some(std::net::Shutdown::Read) {
             let socket = crate::tcp::lookup_socket(&resource).ok_or(())?;
             let notice = self.control_deliveries().prepare_driver_failure_notice(
                 self.owner().ok_or(())?, self.control_port().clone(), home,
