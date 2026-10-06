@@ -3660,7 +3660,8 @@ pub enum TermBuildPlanPreparationRejection<ResolveError> {
 /// owner, complete-inventory ordinal, or publication capability.
 #[doc(hidden)]
 #[must_use = "a prepared term build must install or retire"]
-struct PreparedTermBuildCohortOutputs {
+struct PreparedTermBuildCohortOutputs { values: Box<[usize]> }
+struct PreparedTermBuildCohortOutputScratch {
     values: Box<[usize]>,
     words: Option<Box<[ExecutionWord]>>,
 }
@@ -3672,6 +3673,12 @@ struct PreparedTermBuildCohortOutputs {
 pub struct PreparedTermBuildCohortPlan(PreparedTermBuildPlan);
 
 impl PreparedTermBuildCohortPlan {
+    /// Enter the existing canonical graph installer with cohort metadata intact.
+    /// Only cohort completion may consume the returned plan's result.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn into_transaction_plan(self) -> PreparedTermBuildPlan { self.0 }
+
     /// Build ordered results with the same branded builder and source roots.
     ///
     /// # Errors
@@ -3688,6 +3695,9 @@ impl PreparedTermBuildCohortPlan {
     }
 }
 
+/// Move-only semantic build plan against branded local source roles.
+#[doc(hidden)]
+#[must_use = "a prepared term build must install or retire"]
 pub struct PreparedTermBuildPlan {
     cohort_outputs: Option<PreparedTermBuildCohortOutputs>,
     values: Vec<TermBuildValue>,
@@ -3716,7 +3726,7 @@ struct TermBuildChargeView<'plan> {
 #[doc(hidden)]
 #[must_use = "a resolved term build must install or retire"]
 pub struct PreparedTermBuild {
-    cohort_outputs: Option<PreparedTermBuildCohortOutputs>,
+    cohort_outputs: Option<PreparedTermBuildCohortOutputScratch>,
     values: Box<[PreparedTermBuildValue]>,
     nodes: Vec<TermBuildNode>,
     root: usize,
@@ -4144,6 +4154,7 @@ pub struct RegionSetWritableAppendCommit {
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct RegionSetTermBuildCommit {
+    cohort_outputs: Option<Box<[ExecutionWord]>>,
     /// Rewritten complete preexisting roots when the owner was replaced.
     pub rewritten_existing_roots: Option<Box<[ExecutionWord]>>,
     /// Exact destination-owned result root.
@@ -4160,6 +4171,13 @@ pub struct RegionSetTermBuildCommit {
     pub replacement_old_binary_words: usize,
     /// A contained old owner panicked while retiring after publication.
     pub retirement_incident: bool,
+}
+
+impl RegionSetTermBuildCommit {
+    /// Transfer only the ordered output scratch of a cohort transaction.
+    /// Ordinary single-result commits return `None`.
+    #[doc(hidden)]
+    pub fn take_cohort_outputs(&mut self) -> Option<Box<[ExecutionWord]>> { self.cohort_outputs.take() }
 }
 
 /// Successful fused activated-literal import and enclosing term build.
@@ -17438,20 +17456,16 @@ impl<'build> TermBuilder<'build> {
             return Err(RegionSetTermBuildRejection::ResultSelection);
         }
         let mut indices = Vec::new();
-        let mut words = Vec::new();
         indices.try_reserve_exact(values.len()).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        words.try_reserve_exact(values.len()).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        if !has_exact_capacity(&indices, values.len()) || !has_exact_capacity(&words, values.len()) {
+        if !has_exact_capacity(&indices, values.len()) {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
         for value in values {
             indices.push(self.validate_value(*value)?);
-            words.push(ExecutionWord::nil());
         }
         let indices = finish_exact_box(indices, values.len()).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        let words = finish_exact_box(words, values.len()).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         self.root = Some(indices[0]);
-        self.cohort_outputs = Some(PreparedTermBuildCohortOutputs { values: indices, words: Some(words) });
+        self.cohort_outputs = Some(PreparedTermBuildCohortOutputs { values: indices });
         Ok(())
     }
 
@@ -17466,6 +17480,7 @@ impl<'build> TermBuilder<'build> {
         value: BuiltTerm<'build>,
     ) -> Result<(), RegionSetTermBuildRejection> {
         let value = self.validate_value(value)?;
+        if self.cohort_outputs.is_some() { return Err(RegionSetTermBuildRejection::ResultSelection); }
         if self.root.replace(value).is_some() {
             return Err(RegionSetTermBuildRejection::ResultSelection);
         }
@@ -19383,7 +19398,7 @@ impl PreparedTermBuildPlan {
         &self,
         mut resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
     ) -> Result<Option<ExecutionWord>, TermBuildPlanPreparationRejection<ResolveError>> {
-        if self.local_root_count != 0
+        if self.cohort_outputs.is_some() || self.local_root_count != 0
             || !self.nodes.is_empty()
             || self.direct_words != 0
             || self.allocation_words != 0
@@ -19422,6 +19437,7 @@ impl PreparedTermBuildPlan {
     #[doc(hidden)]
     #[must_use]
     pub fn is_bounded_cons_build(&self) -> bool {
+        if self.cohort_outputs.is_some() { return false; }
         !self.nodes.is_empty()
             && self.nodes.len() <= 64
             && self.local_root_count <= 65
@@ -19437,6 +19453,7 @@ impl PreparedTermBuildPlan {
     #[doc(hidden)]
     #[must_use]
     pub fn is_rootless_pid_build(&self) -> bool {
+        if self.cohort_outputs.is_some() { return false; }
         self.local_root_count == 0
             && matches!(self.nodes.as_slice(), [TermBuildNode::Pid { .. }])
             && matches!(self.values.get(self.root), Some(TermBuildValue::Node(0)))
@@ -20150,6 +20167,19 @@ impl PreparedTermBuildPlan {
             Ok(values) => values,
             Err(rejection) => return Err((self, rejection)),
         };
+        let mut cohort_words = None;
+        if let Some(outputs) = &self.cohort_outputs {
+            let mut words = Vec::new();
+            if words.try_reserve_exact(outputs.values.len()).is_err()
+                || !has_exact_capacity(&words, outputs.values.len()) {
+                return Err((self, TermBuildPlanPreparationRejection::Allocation));
+            }
+            words.resize(outputs.values.len(), ExecutionWord::nil());
+            cohort_words = match finish_exact_box(words, outputs.values.len()) {
+                Ok(words) => Some(words),
+                Err(_) => return Err((self, TermBuildPlanPreparationRejection::Allocation)),
+            };
+        }
         let Self {
             values: _,
             cohort_outputs,
@@ -20165,7 +20195,7 @@ impl PreparedTermBuildPlan {
             _thread_bound: _,
         } = self;
         Ok(PreparedTermBuild {
-            cohort_outputs,
+            cohort_outputs: cohort_outputs.map(|outputs| PreparedTermBuildCohortOutputScratch { values: outputs.values, words: cohort_words }),
             values,
             nodes,
             root,
@@ -21026,6 +21056,7 @@ impl OwnedTermImportBatchFaultSelector {
 }
 
 struct PreparedRegionSetTermBuild {
+    cohort_outputs: Option<Box<[ExecutionWord]>>,
     candidate: RegionSetOwner,
     existing_roots: Box<[ExecutionWord]>,
     exported_root: ExecutionWord,
@@ -24354,7 +24385,15 @@ impl RegionSetOwner {
         if plan.direct_words == 0 && plan.cold_descriptors == 0 {
             let exported_root =
                 resolve_immediate_term_build_value(&plan, plan.root, &existing_roots)?;
+            let cohort_outputs = if let Some(mut outputs) = plan.cohort_outputs.take() {
+                let mut words = outputs.words.take().ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                for (slot, value) in words.iter_mut().zip(outputs.values.iter().copied()) {
+                    *slot = resolve_immediate_term_build_value(&plan, value, &existing_roots)?;
+                }
+                Some(words)
+            } else { None };
             return Ok(RegionSetTermBuildCommit {
+                cohort_outputs,
                 rewritten_existing_roots: None,
                 exported_root,
                 constructed_objects: 0,
@@ -24426,6 +24465,7 @@ impl RegionSetOwner {
             "a validated direct term build publishes one handle",
         );
         Ok(RegionSetTermBuildCommit {
+            cohort_outputs: prepared.cohort_outputs,
             rewritten_existing_roots: Some(prepared.existing_roots),
             exported_root: prepared.exported_root,
             constructed_objects: prepared.constructed_objects,
@@ -25985,6 +26025,7 @@ impl RegionSetOwner {
                     .expect("one snapshot step publishes one result");
                 Ok(RegionSetPersistentMapSnapshotStep::Advanced {
                     commit: RegionSetTermBuildCommit {
+                        cohort_outputs: None,
                         rewritten_existing_roots: Some(success.existing_roots),
                         exported_root,
                         constructed_objects,
@@ -26084,6 +26125,7 @@ impl RegionSetOwner {
                 });
         }
         Some(RegionSetTermBuildCommit {
+            cohort_outputs: None,
             rewritten_existing_roots: None,
             exported_root: result,
             constructed_objects: 1,
@@ -26858,6 +26900,8 @@ impl RegionSetOwner {
             RelocationWordLocation::Root(roots.len()),
             &mut work,
         )?;
+        let cohort_outputs = resolve_term_build_cohort_outputs(plan, roots, &source,
+            source.base, &source.direct, descriptor.young_len, descriptor.cold_len, &mut work)?;
         let replacement_young_binary_words = binary_base
             .young_binary_words
             .checked_add(plan.young_binary_words)
@@ -26897,6 +26941,7 @@ impl RegionSetOwner {
         drop(source);
         self.commit_prepared_term_tail(tail);
         Ok(Some(RegionSetTermBuildCommit {
+            cohort_outputs,
             rewritten_existing_roots: None,
             exported_root,
             constructed_objects: plan.nodes.len(),
@@ -26915,6 +26960,7 @@ impl RegionSetOwner {
         plan: &PreparedTermBuild,
         binary_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
+        if plan.cohort_outputs.is_some() { return Ok(None); }
         let [TermBuildNode::Tuple { fields }] = plan.nodes.as_slice() else {
             return Ok(None);
         };
@@ -27019,6 +27065,7 @@ impl RegionSetOwner {
             records: Vec::new(),
         });
         Ok(Some(RegionSetTermBuildCommit {
+            cohort_outputs: None,
             rewritten_existing_roots: None,
             exported_root: result,
             constructed_objects: 1,
@@ -27826,6 +27873,7 @@ impl RegionSetOwner {
                 .expect("the complete bounded cons extent was reserved before publication");
         }
         RegionSetTermBuildCommit {
+            cohort_outputs: None,
             rewritten_existing_roots: None,
             exported_root: result,
             constructed_objects: count,
@@ -30347,6 +30395,7 @@ impl RegionSetOwner {
                     retirement_incident |= source.retire_contained();
                 }
                 Ok(Ok(RegionSetTermBuildCommit {
+                    cohort_outputs: None,
                     rewritten_existing_roots: None,
                     exported_root,
                     constructed_objects,
@@ -30771,6 +30820,7 @@ impl RegionSetOwner {
         drop(source);
         self.commit_prepared_term_tail(tail);
         Ok(Some(RegionSetTermBuildCommit {
+            cohort_outputs: None,
             rewritten_existing_roots: None,
             exported_root,
             constructed_objects: 1,
@@ -42180,13 +42230,16 @@ impl RegionSetOwner {
                 &mut work,
             )?
         };
+        let cohort_outputs = resolve_term_build_cohort_outputs(&mut plan, existing_roots, &source,
+            draft.base(), &destination, source.descriptor.young_len, source.descriptor.cold_len, &mut work)?;
         draft
             .validate_before_publication(Some(descriptor))
             .map_err(map_term_build_build_rejection)?;
         let candidate = draft.publish();
         let candidate_source =
             LiveB5Source::open(&candidate).map_err(map_term_build_relocation_rejection)?;
-        let reachability = trace_b5_reachability(&candidate_source, &[exported_root])
+        let output_roots = cohort_outputs.as_deref().unwrap_or(core::slice::from_ref(&exported_root));
+        let reachability = trace_b5_reachability(&candidate_source, output_roots)
             .map_err(map_term_build_relocation_rejection)?;
         for placement in plan.node_placements.iter().copied() {
             let reachable = match placement {
@@ -42233,6 +42286,7 @@ impl RegionSetOwner {
         }
         let active_writable_alias = plan.active_writable_alias.take();
         Ok(PreparedRegionSetTermBuild {
+            cohort_outputs,
             candidate,
             existing_roots: rewritten_existing_roots,
             exported_root,
@@ -50796,6 +50850,31 @@ fn map_term_build_fragment_rejection(
     clippy::too_many_arguments,
     reason = "value resolution keeps the sealed plan and exact relocation destination evidence explicit"
 )]
+#[allow(clippy::too_many_arguments, reason = "cohort outputs share the exact existing graph writer qualification")]
+fn resolve_term_build_cohort_outputs(
+    plan: &mut PreparedTermBuild, roots: &[ExecutionWord],
+    source: &LiveB5Source<'_>, destination_base: NonNull<u8>, destination: &DirectLayout,
+    first_direct_index: usize, first_descriptor_index: usize, work: &mut B5RelocationWork,
+) -> Result<Option<Box<[ExecutionWord]>>, RegionSetTermBuildRejection> {
+    let Some(mut outputs) = plan.cohort_outputs.take() else { return Ok(None); };
+    let mut words = outputs.words.take().ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+    let attempt = (|| {
+        for (ordinal, (slot, value)) in words.iter_mut().zip(outputs.values.iter().copied()).enumerate() {
+            *slot = resolve_term_build_value(plan, roots, &[], value, source, destination_base,
+                destination, first_direct_index, first_descriptor_index,
+                RelocationWordLocation::Root(roots.len() + ordinal), work)?;
+        }
+        Ok(())
+    })();
+    if let Err(failure) = attempt {
+        words.fill(ExecutionWord::nil());
+        outputs.words = Some(words);
+        plan.cohort_outputs = Some(outputs);
+        return Err(failure);
+    }
+    Ok(Some(words))
+}
+
 fn resolve_term_build_value(
     plan: &PreparedTermBuild,
     existing_roots: &[ExecutionWord],
