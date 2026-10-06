@@ -8160,6 +8160,60 @@ pub struct ResidentProcessBifCompletion {
     effect: Option<dreamvm_process::SelectedProcessBifEffect>,
 }
 
+/// Parse classic birth under the existing qualified native argument lender.
+/// No descriptor is opened and no provider registry is published here.
+/// Modern module socket forms retain ordinary dispatcher ownership.
+#[doc(hidden)]
+pub fn prepare_classic_birth_recipe(
+    module: &str,
+    function: &str,
+    arity: usize,
+    args: BifArgs<'_>,
+) -> Option<ResidentPortCallRecipe> {
+    use dreamvm_bif_inet::{ClassicBirthFailure, ClassicBirthPlan};
+    let parsed = match (module, function, arity) {
+        ("gen_tcp", "listen", 2) => ClassicBirthPlan::tcp_listen(args)
+            .map(Some)
+            .map_err(ClassicBirthFailure::Raise),
+        ("gen_tcp", "connect", 3 | 4) => {
+            ClassicBirthPlan::tcp_connect(args, arity).map_err(ClassicBirthFailure::Raise)
+        }
+        ("gen_udp", "open", 1 | 2) | ("inet_udp", "open", 1 | 2) => {
+            ClassicBirthPlan::udp_open(args, arity, module == "inet_udp").map(Some)
+        }
+        ("gen_tcp", "accept", 1 | 2) => {
+            let listener = match args.with_term_ref(0, |value| value.as_port()) {
+                Ok(Ok(Some(port))) => port,
+                Ok(Ok(None)) => return None,
+                _ => {
+                    return Some(ResidentPortCallRecipe::ClassicBirthFailure(
+                        ClassicBirthFailure::Raise(ExceptionSpec::RustPanic),
+                    ));
+                }
+            };
+            let timeout = if arity == 2 {
+                match ClassicBirthPlan::accept_timeout(args, 1) {
+                    Ok(timeout) => timeout,
+                    Err(error) => {
+                        return Some(ResidentPortCallRecipe::ClassicBirthFailure(
+                            ClassicBirthFailure::Raise(error),
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            return Some(ResidentPortCallRecipe::ClassicAccept { listener, timeout });
+        }
+        _ => return None,
+    };
+    match parsed {
+        Ok(Some(plan)) => Some(ResidentPortCallRecipe::ClassicBirth(plan)),
+        Ok(None) => None,
+        Err(failure) => Some(ResidentPortCallRecipe::ClassicBirthFailure(failure)),
+    }
+}
+
 /// Argument-owning roles which the scheduler materializes for one selected
 /// lexical port call.
 ///
@@ -8169,6 +8223,17 @@ pub struct ResidentProcessBifCompletion {
 #[doc(hidden)]
 #[must_use = "a resident port call recipe must settle or retire"]
 pub enum ResidentPortCallRecipe {
+    /// Parsed dormant classic socket birth. The original X-prefix remains rooted
+    /// until the scheduler admits its canonical seat and publishes the result.
+    ClassicBirth(dreamvm_bif_inet::ClassicBirthPlan),
+    /// Accept retains the canonical identity until the owning table supplies its
+    /// exact listener backing. Timeout syntax is already validated lexically.
+    ClassicAccept {
+        listener: dreamvm_term::Port,
+        timeout: Option<u64>,
+    },
+    /// Source-free parse failure, built by the original selected port terminal.
+    ClassicBirthFailure(dreamvm_bif_inet::ClassicBirthFailure),
     /// A fully decoded rootless terminal, with no port-table body.
     Immediate(dreamvm_port::ResidentPortSettlementPlan),
     /// A call whose complete input is already host-valued.
@@ -8412,6 +8477,13 @@ pub struct ArmedResidentPortSettlementRequest {
 }
 
 impl ResidentPortSettlementRequest {
+    /// Original instruction coordinate for an exact parked host completion.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn resume_ip(&self) -> usize {
+        self.resume_ip
+    }
+
     /// Split the purpose recipe from its private call coordinates.
     ///
     /// # Panics
@@ -66345,6 +66417,55 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }));
             }
         };
+        let request = match self.process.prepare_direct_port_call(
+            Register::X(0),
+            is_tail,
+            self.cur_module.owner().dispatch_borrow(),
+            arity as usize,
+            recipe,
+        ) {
+            Ok(request) => request,
+            Err(failure) => {
+                return Some(Err(InterpError::ResidentPortPrepublicationFailed {
+                    failure,
+                }));
+            }
+        };
+        Some(Err(InterpError::ResidentPortSettlementRequested {
+            request,
+        }))
+    }
+
+    /// Prepare a classic birth through the original native lexical lender.
+    /// Inactive until the scheduler's seat/result/cancellation join is complete.
+    #[allow(
+        dead_code,
+        reason = "classic birth mapper activates with kernel settlement"
+    )]
+    fn try_intercept_direct_classic_birth(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if !matches!(
+            (module_name, func_name, arity),
+            ("gen_tcp", "listen", 2)
+                | ("gen_tcp", "connect", 3 | 4)
+                | ("gen_tcp", "accept", 1 | 2)
+                | ("gen_udp" | "inet_udp", "open", 1 | 2)
+        ) {
+            return None;
+        }
+        let ctx = self.proc_ctx.as_deref()?;
+        ctx.port_table.as_ref()?;
+        let context = ctx.term_context?;
+        let arguments = self.process.x_regs.get(..arity as usize)?;
+        let backend = DirectProcessBifTermBackend { arguments, context };
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
+        let recipe = prepare_classic_birth_recipe(module_name, func_name, arity as usize, args)?;
         let request = match self.process.prepare_direct_port_call(
             Register::X(0),
             is_tail,

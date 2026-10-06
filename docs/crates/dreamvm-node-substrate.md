@@ -14,6 +14,13 @@ and native BIF implementations produce them.
 The host and callback boundaries are unconditional canonical consumers. No
 migration selector or alternate owning-term effect lane remains.
 
+Classic socket host completion uses the same exact-generation resident HostOp
+lane. The worker owns only the future and its completed host source; the original
+task retains call coordinates, canonical seat and lifecycle admission. Acceptance
+also qualifies that task's request IP and full Port. Stale or rejected completions
+retire outside resident and heap loans, never authorizing table rollback from a
+worker or resume recipe.
+
 ## Responsibilities
 
 - Implement `erly_node_substrate::NodeSubstrate` as `DreamSubstrateTx`.

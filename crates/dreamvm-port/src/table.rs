@@ -313,6 +313,12 @@ impl PreparedClassicPortAdmission {
         }
     }
 
+    /// Borrow the original VM qualification retained for exact cancellation.
+    #[must_use]
+    pub fn identity_domain(&self) -> &VmIdentityDomain {
+        self.monitors.identity_domain()
+    }
+
     /// Borrow the same source admitted before the original host effect.
     #[must_use]
     pub fn activity_source(&self) -> &dreamvm_resources::port_profile::PortActivitySource {

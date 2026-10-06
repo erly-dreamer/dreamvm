@@ -818,19 +818,25 @@ impl UdpRegistry {
     }
 
     /// Withdraw the derived row during original rollback or canonical close.
-    /// The returned weak source may retire after the caller releases its loans.
+    /// The original seat or captured close retains `admitted_domain` from
+    /// preeffect admission. This cleanup qualification remains valid after
+    /// sealing; it does not admit lookup, publication or a new host operation.
+    /// The returned weak source retires after the caller releases its loans.
     #[doc(hidden)]
     #[must_use]
     pub fn remove_classic_locator(
         &self,
         port: &dreamvm_term::Port,
+        admitted_domain: &dreamvm_term::VmIdentityDomain,
     ) -> Option<crate::ClassicPortLocator> {
         let mut rows = self
             .classic_ports
             .lock()
             .expect("classic locator registry poisoned");
         let (domain, _) = rows.get(port)?;
-        port.local_parts(domain)?;
+        if !domain.same_vm(admitted_domain) {
+            return None;
+        }
         rows.remove(port).and_then(|(_, locator)| locator)
     }
     /// Create an empty registry for one VM.
@@ -913,7 +919,7 @@ pub fn snapshot_current_udp_registry() -> Option<Arc<UdpRegistry>> {
 /// not construct a scheduler. Production async work must capture a typed
 /// resource or registry before leaving the scheduler thread; worker threads do
 /// not recover VM ownership from this fallback.
-fn current_or_standalone_udp_registry() -> Arc<UdpRegistry> {
+pub(crate) fn current_or_standalone_udp_registry() -> Arc<UdpRegistry> {
     CURRENT_UDP_REGISTRY.with(|current| {
         current
             .borrow()

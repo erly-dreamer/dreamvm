@@ -127,6 +127,7 @@ pub(crate) enum PendingResidentMaterialization {
     WritableInitialization(WritableInitializationRequest),
     DistSpawn(PendingResidentDistSpawn),
     LocalSpawn(PendingResidentLocalSpawn),
+    ClassicBirth(PendingResidentClassicBirth),
     TracePatternSource(SelectedTracePatternSourceRequest),
     CallTrace(PendingResidentCallTrace),
     NameRegistry(PendingResidentNameRegistry),
@@ -4195,6 +4196,152 @@ impl<P: SchedulingPolicy> Task<P> {
             outcome,
             retry_after_capacity_epoch: None,
         })
+    }
+}
+
+/// Original classic birth completion in the existing materialization seat.
+/// The original request keeps its rooted interpreter argument prefix. A worker
+/// owns the host future and publishes its sole result on the existing resident
+/// HostOp lane. Cancellation first aborts that worker outside loans, then rolls
+/// back the original table and weak row before retiring these sources.
+#[allow(dead_code, reason = "kernel classic birth settlement is joined next")]
+pub(crate) struct PendingResidentClassicBirth {
+    pub(crate) request: Option<dreamvm_interp::ResidentPortSettlementRequest>,
+    pub(crate) phase: PendingResidentClassicBirthPhase,
+}
+
+#[allow(dead_code, reason = "kernel classic birth settlement is joined next")]
+pub(crate) enum PendingResidentClassicBirthPhase {
+    Admission(dreamvm_bif_inet::ClassicBirthPlan),
+    /// Scalar temporary after moving all owners to postlease retirement.
+    Withdrawn,
+    Running {
+        admission: dreamvm_port::PreparedClassicPortAdmission,
+        lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
+        route: dreamvm_bif_inet::ClassicBirthRegistry,
+        worker: tokio::task::JoinHandle<()>,
+        cancellation: dreamvm_resources::cancel::CancelOnDrop,
+    },
+    Completed {
+        admission: dreamvm_port::PreparedClassicPortAdmission,
+        lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
+        route: dreamvm_bif_inet::ClassicBirthRegistry,
+        worker: tokio::task::JoinHandle<()>,
+        cancellation: dreamvm_resources::cancel::CancelOnDrop,
+        result: Result<dreamvm_bif_inet::PreparedClassicBirth,
+            dreamvm_bif_inet::ClassicBirthFailure>,
+    },
+}
+
+impl PendingResidentClassicBirth {
+    /// The caller has admitted the weak row, table seat, lifecycle and task
+    /// storage, and bound this exact caller's generation-qualified effect lane.
+    /// Framework boxing/spawning follows the ordinary trap admission law.
+    /// Install the returned purpose before draining host operations. Activate
+    /// the original admission's birth token once before starting this worker.
+    #[allow(dead_code, reason = "kernel classic birth settlement is joined next")]
+    pub(crate) fn start_admitted(
+        request: dreamvm_interp::ResidentPortSettlementRequest,
+        plan: dreamvm_bif_inet::ClassicBirthPlan,
+        admission: dreamvm_port::PreparedClassicPortAdmission,
+        lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
+        effects: dreamvm_node_substrate::ResidentHostEffects,
+    ) -> Self {
+        use futures_util::FutureExt;
+        use std::future::Future;
+        let route = plan.registry().clone();
+        let handle = plan.context().runtime_handle().clone();
+        let resume_ip = request.resume_ip();
+        let port = admission.port().clone();
+        let cancel = dreamvm_resources::cancel::CancelToken::new();
+        let cancellation = dreamvm_resources::cancel::CancelOnDrop::new(cancel.clone());
+        let mut future = Box::pin(plan.start(port.clone(), admission.activity_source().clone()));
+        let worker = handle.spawn(async move {
+            let result = std::panic::AssertUnwindSafe(std::future::poll_fn(move |context| {
+                if cancel.is_cancelled() {
+                    return std::task::Poll::Ready(Err(dreamvm_bif_inet::ClassicBirthFailure::Error(
+                        erly_symbols::Atom::known("closed"))));
+                }
+                future.as_mut().poll(context)
+            })).catch_unwind().await;
+            let result = match result {
+                Ok(result) => result,
+                Err(incident) => {
+                    if let Err(secondary) = std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| drop(incident)))
+                    { std::mem::forget(secondary); }
+                    Err(dreamvm_bif_inet::ClassicBirthFailure::Raise(
+                        dreamvm_bif_traits::ExceptionSpec::RustPanic))
+                }
+            };
+            let completion = dreamvm_node_substrate::ResidentHostOp::ClassicBirthCompleted {
+                resume_ip, port, result,
+            };
+            if let Err(rejected) = effects.send_recovering(completion) {
+                // This worker owns no resident or heap loan. Rejection returns
+                // the exact source, whose existing envelope contains retirement.
+                drop(rejected);
+            }
+        });
+        Self {
+            request: Some(request),
+            phase: PendingResidentClassicBirthPhase::Running {
+                admission, lifecycle, route, worker, cancellation,
+            },
+        }
+    }
+
+    /// Move the exact queued completion into its original task once. The
+    /// kernel first validates the live call/module/destination and admission
+    /// provenance. A stale or duplicate result returns unchanged for postlease
+    /// retirement; no ready future or callback source is dropped by this move.
+    #[allow(dead_code, reason = "kernel classic birth completion is joined next")]
+    pub(crate) fn accept_completion(
+        &mut self,
+        resume_ip: usize,
+        port: &dreamvm_term::Port,
+        result: Result<dreamvm_bif_inet::PreparedClassicBirth,
+            dreamvm_bif_inet::ClassicBirthFailure>,
+    ) -> Result<(), Result<dreamvm_bif_inet::PreparedClassicBirth,
+        dreamvm_bif_inet::ClassicBirthFailure>> {
+        if self.request.as_ref().is_none_or(|request| request.resume_ip() != resume_ip)
+            || !matches!(&self.phase, PendingResidentClassicBirthPhase::Running {
+                admission, .. } if admission.port() == port)
+        {
+            return Err(result);
+        }
+        let phase = std::mem::replace(&mut self.phase, PendingResidentClassicBirthPhase::Withdrawn);
+        let PendingResidentClassicBirthPhase::Running {
+            admission, lifecycle, route, worker, cancellation,
+        } = phase else { unreachable!("qualified classic completion remains running") };
+        self.phase = PendingResidentClassicBirthPhase::Completed {
+            admission, lifecycle, route, worker, cancellation, result,
+        };
+        Ok(())
+    }
+
+    /// Withdraw original cancellation/publication sources without destroying
+    /// them under a task loan. The caller retains this tuple through exact
+    /// rollback and independent guard-free retirement.
+    #[allow(dead_code, reason = "kernel classic birth cancellation is joined next")]
+    pub(crate) fn withdraw_sources(&mut self) -> (
+        Option<dreamvm_interp::ResidentPortSettlementRequest>, PendingResidentClassicBirthPhase,
+    ) {
+        (self.request.take(), std::mem::replace(
+            &mut self.phase, PendingResidentClassicBirthPhase::Withdrawn))
+    }
+
+    /// Stop an outstanding socket wait before postlease rollback. Atomic-only
+    /// cooperative cancellation cannot wake an infinite accept, so abort the
+    /// same original runtime task as well. Its source drops on the worker.
+    #[allow(dead_code, reason = "kernel classic birth cancellation is joined next")]
+    pub(crate) fn cancel_worker(&self) {
+        match &self.phase {
+            PendingResidentClassicBirthPhase::Running { worker, .. }
+            | PendingResidentClassicBirthPhase::Completed { worker, .. } => worker.abort(),
+            PendingResidentClassicBirthPhase::Admission(_)
+            | PendingResidentClassicBirthPhase::Withdrawn => {}
+        }
     }
 }
 

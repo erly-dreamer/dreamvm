@@ -31,6 +31,12 @@ impl ClassicBirthContext {
             handle,
         })
     }
+    /// Borrow the original runtime which owns the admitted host operation.
+    #[must_use]
+    pub fn runtime_handle(&self) -> &tokio::runtime::Handle {
+        &self.handle
+    }
+
     /// Borrow the exact delivery route used by this birth and its later reader.
     #[must_use]
     pub fn deliveries(&self) -> &Arc<SocketDeliveryRegistry> {
@@ -40,6 +46,7 @@ impl ClassicBirthContext {
 
 /// Source-free semantic failure of a parsed classic birth.
 #[doc(hidden)]
+#[derive(Debug)]
 pub enum ClassicBirthFailure {
     Error(erly_symbols::Atom),
     Raise(ExceptionSpec),
@@ -57,6 +64,15 @@ pub enum ClassicLocatorAdmissionFailure {
     Occupied,
 }
 
+/// Original existing provider route captured before any socket host effect.
+/// This route owns only derived weak lookup entries, not socket lifetime.
+#[doc(hidden)]
+#[derive(Clone)]
+pub enum ClassicBirthRegistry {
+    Tcp(Arc<crate::tcp::TcpRegistry>),
+    Udp(Arc<crate::udp::UdpRegistry>),
+}
+
 enum BirthPlan {
     Tcp(crate::tcp::ClassicTcpBirthPlan),
     Udp(crate::udp::ClassicUdpBirthPlan),
@@ -65,6 +81,7 @@ enum BirthPlan {
 #[doc(hidden)]
 pub struct ClassicBirthPlan {
     plan: BirthPlan,
+    registry: ClassicBirthRegistry,
     context: ClassicBirthContext,
 }
 
@@ -79,6 +96,14 @@ pub struct PreparedClassicBirth {
     prepared: PreparedBirth,
     deliveries: Arc<SocketDeliveryRegistry>,
 }
+impl std::fmt::Debug for PreparedClassicBirth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PreparedClassicBirth")
+            .finish_non_exhaustive()
+    }
+}
+
 impl PreparedClassicBirth {
     /// Borrow the same allocation that the canonical port seat will retain.
     ///
@@ -113,6 +138,7 @@ impl ClassicBirthPlan {
         let context = ClassicBirthContext::capture()?;
         Ok(Self {
             plan: BirthPlan::Tcp(plan),
+            registry: ClassicBirthRegistry::Tcp(crate::tcp::current_or_standalone_tcp_registry()),
             context,
         })
     }
@@ -127,6 +153,7 @@ impl ClassicBirthPlan {
         };
         Ok(Some(Self {
             plan: BirthPlan::Tcp(plan),
+            registry: ClassicBirthRegistry::Tcp(crate::tcp::current_or_standalone_tcp_registry()),
             context,
         }))
     }
@@ -142,6 +169,7 @@ impl ClassicBirthPlan {
         let (plan, context) = crate::tcp::classic_tcp_accept_plan(listener, timeout)?;
         Ok(Self {
             plan: BirthPlan::Tcp(plan),
+            registry: ClassicBirthRegistry::Tcp(crate::tcp::current_or_standalone_tcp_registry()),
             context,
         })
     }
@@ -172,9 +200,17 @@ impl ClassicBirthPlan {
         })?;
         Ok(Self {
             plan: BirthPlan::Udp(plan),
+            registry: ClassicBirthRegistry::Udp(crate::udp::current_or_standalone_udp_registry()),
             context,
         })
     }
+    /// Retain the original weak lookup route before admitting its empty row.
+    /// Cancellation and close use this same route, never later thread context.
+    #[must_use]
+    pub fn registry(&self) -> &ClassicBirthRegistry {
+        &self.registry
+    }
+
     /// Borrow captured routes for the canonical pending seat admission.
     #[must_use]
     pub fn context(&self) -> &ClassicBirthContext {

@@ -2594,6 +2594,19 @@ pub enum HostOp {
 
 #[derive(Debug)]
 pub enum ResidentHostOp {
+    /// Complete the original parked classic socket birth. The scheduler must
+    /// qualify the retained request IP and full Port before accepting this owner.
+    /// The enclosing resident envelope supplies exact PID generation and lane.
+    #[doc(hidden)]
+    ClassicBirthCompleted {
+        /// Original selected call instruction, never an executable capability.
+        resume_ip: usize,
+        /// Exact unpublished canonical seat identity.
+        port: dreamvm_term::Port,
+        /// Sole host completion source, with no table or rollback owner.
+        result:
+            Result<dreamvm_bif_inet::PreparedClassicBirth, dreamvm_bif_inet::ClassicBirthFailure>,
+    },
     /// Settle one destination-owned reply through the resident sender.
     ReplySource {
         /// Complete pid or alias reply target.
@@ -2798,6 +2811,10 @@ impl ResidentHostOp {
     #[must_use]
     pub fn into_host_op(self, pid: Pid) -> HostOp {
         match self {
+            Self::ClassicBirthCompleted { result, .. } => {
+                retire_classic_birth_result(result);
+                panic!("classic birth completion requires its original task terminal")
+            }
             Self::ReplySource { source, .. } => {
                 retire_selected_node_reply_source(source);
                 panic!("a selected reply source must enter its RustHost send terminal")
@@ -2925,6 +2942,7 @@ impl ResidentHostOp {
             ack.complete(Err(ProcessEffectError::ProcessGone));
         };
         match self {
+            Self::ClassicBirthCompleted { result, .. } => retire_classic_birth_result(result),
             Self::ReplySource { source, .. } => retire_selected_node_reply_source(source),
 
             Self::HostedCallbackSendSource { source, .. } | Self::SendSource { source, .. } => {
@@ -2994,6 +3012,20 @@ impl ResidentHostOp {
                 retire_selected_hosted_exit_source(source);
             }
         }
+    }
+}
+
+/// Retire an unaccepted host result after resident and heap loans end.
+/// Every contained source remains owned by this one completion.
+#[doc(hidden)]
+pub fn retire_classic_birth_result(
+    result: Result<dreamvm_bif_inet::PreparedClassicBirth, dreamvm_bif_inet::ClassicBirthFailure>,
+) {
+    if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(result)))
+        && let Err(secondary) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+    {
+        std::mem::forget(secondary);
     }
 }
 

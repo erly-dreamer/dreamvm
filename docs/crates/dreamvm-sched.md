@@ -1,5 +1,14 @@
 # dreamvm-sched
 
+Classic socket birth uses the existing materialization seat for the original
+port request, canonical admission, lifecycle permit and original worker or completed
+source. The admission alone retains the original birth activity token. Existing
+provider registry routes are captured before effects and remain derived weak
+lookups. Future boxing precedes polling under the ordinary trap substrate.
+This holder does not authorize dropping a pending seat: cancellation must roll
+back its exact table and lookup rows before retiring sources after all loans.
+The kernel settlement and cancellation joins remain required before activation.
+
 Local asynchronous spawn builds return Ref and optional reply in one heap
 transaction before publication. The existing caller inbox reservation
 precedes child admission; same-home execution cannot emit DOWN first.

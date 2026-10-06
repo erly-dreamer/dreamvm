@@ -1,5 +1,11 @@
 # dreamvm-interp
 
+Classic socket birth retains its parsed dormant plan in the original selected
+port recipe. Its request keeps the exact module, IP and destination coordinates;
+the original argument prefix remains in the ordinary interpreter inventory.
+The recipe is an inactive prerequisite until scheduler publication and
+postlease cancellation consume that same request.
+
 Local asynchronous spawn reply tags are pinned through the exact retained
 process-BIF call and rooted options role. The tag projection exposes no
 execution word outside the current process term scope.

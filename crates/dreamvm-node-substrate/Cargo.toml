@@ -7,6 +7,8 @@ license.workspace = true
 description = "Typed host-operation bridge between erly node services and DREAM's scheduler"
 
 [dependencies]
+# Typed classic socket completion uses the existing resident HostOp lane.
+dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
 dreamvm-term       = { path = "../dreamvm-term" }
 dreamvm-resources  = { path = "../dreamvm-resources" }
 dreamvm-etf        = { path = "../dreamvm-etf" }
