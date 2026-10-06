@@ -121,6 +121,8 @@ mod eval;
 mod host_op;
 mod native_callback;
 mod query;
+#[doc(hidden)]
+pub mod selected_port_home;
 
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;

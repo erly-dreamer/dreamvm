@@ -429,3 +429,16 @@ current policy generation, and the requested CPU or mask restoration. They
 use normal scheduler query ingress and produce typed application receipts;
 this protocol owns no independent binding state and does not wait for homes
 in the originating BIF. The service preserves realized state on OS refusal.
+
+The original Port-home operation carrier reuses dreamvm-port's typed call and
+settlement sources through an acyclic same-layer dependency. It retains the
+full Port, original call IP, existing exact-generation resident completion
+capability and cooperative cancellation token. No table, process word or
+separate result cell crosses the lane. Input qualification returns the complete
+source on refusal; withdrawn calls and stale results retire after owner loans.
+The same home-request source retains an owned connect token and its original
+target grant/wait through acknowledgement at the existing HostOp FIFO head.
+Target resident signals still progress while later HostOps are withheld. No
+self-completion is queued behind that blocked head.
+The carrier is dormant until both target effects and original task completion
+are joined. It does not authorize caller-local table settlement for sibling Ports.

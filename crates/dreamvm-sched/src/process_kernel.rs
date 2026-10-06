@@ -851,6 +851,7 @@ enum PreparedSelectedMailboxAwaitDemonitor {
 // Restore the complete paused send source on retry without another allocation.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningResidentSendSettlement {
+    PrimitivePortConnect(crate::primitive_port_connect::PendingResidentPrimitivePortConnect),
     Installed(crate::task::PendingResidentSendOutcome),
     Retry(crate::task::PendingResidentSend),
     Fatal(dreamvm_interp::SelectedSendFailure),
@@ -14284,6 +14285,9 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for RustlerNormalProcessEnv<'_, '_, '
                     self.failure = Some(failure);
                     return false;
                 }
+                RunningResidentSendSettlement::PrimitivePortConnect(_) => {
+                    unreachable!("a Rustler source has no original BEAM bang request")
+                }
                 RunningResidentSendSettlement::Installed(_) => {
                     self.failure = Some(dreamvm_interp::SelectedSendFailure::Publication);
                     return false;
@@ -23987,20 +23991,54 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 connected,
                 new_owner,
             } => {
-                let prepared =
-                    match port_table.prepare_port_bang_connect(&port, &connected, new_owner) {
-                        Ok(Some(prepared)) => Some(prepared),
-                        Ok(None) => None,
+                let prepared = match port_table.prepare_port_bang_connect(
+                    &port,
+                    &connected,
+                    new_owner.clone(),
+                ) {
+                    Ok(Some(prepared)) => Some(prepared),
+                    Ok(None) => None,
+                    Err(_) => {
+                        drop((ordinary, seq_trace, command_data, return_message));
+                        let failure = task
+                            .interp
+                            .abort_selected_send(&request)
+                            .err()
+                            .unwrap_or(Failure::Publication);
+                        return RunningResidentSendSettlement::Fatal(failure);
+                    }
+                };
+                let target_runtime = if prepared
+                    .as_ref()
+                    .is_some_and(|prepared| prepared.requires_target_service())
+                {
+                    match tokio::runtime::Handle::try_current() {
+                        Ok(runtime) => Some(runtime),
                         Err(_) => {
-                            drop((ordinary, seq_trace, command_data, return_message));
-                            let failure = task
-                                .interp
-                                .abort_selected_send(&request)
-                                .err()
-                                .unwrap_or(Failure::Publication);
-                            return RunningResidentSendSettlement::Fatal(failure);
+                            drop(prepared);
+                            return RunningResidentSendSettlement::Retry(
+                                PendingResidentSend::Prepared {
+                                    admission: None,
+                                    completion: PendingResidentSendCompletion::Beam(request),
+                                    ordinary,
+                                    seq_trace,
+                                    payload: PendingResidentSendPayload::Port {
+                                        port,
+                                        operation: dreamvm_port::ResidentPortBang::Connect {
+                                            connected,
+                                            new_owner,
+                                        },
+                                        policy,
+                                        command_data,
+                                        return_message,
+                                    },
+                                },
+                            );
                         }
-                    };
+                    }
+                } else {
+                    None
+                };
                 let mut containment =
                     match self.prepare_running_process_bif_postpublication_containment() {
                         Ok(containment) => containment,
@@ -24025,6 +24063,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .err()
                         .unwrap_or(Failure::Publication);
                     return RunningResidentSendSettlement::Fatal(failure);
+                }
+                if let Some(runtime) = target_runtime {
+                    let resume_ip = task.interp.ip;
+                    return RunningResidentSendSettlement::PrimitivePortConnect(
+                        crate::primitive_port_connect::PendingResidentPrimitivePortConnect::new(
+                            crate::primitive_port_connect::PrimitiveConnectCall::Bang {
+                                request: Some(request),
+                                containment: Some(containment),
+                                sources: [command_data, return_message],
+                            },
+                            prepared.expect("same prepared classic bang connect"),
+                            resume_ip,
+                            runtime,
+                        ),
+                    );
                 }
                 let profiled = match prepared {
                     Some(prepared) => match prepared.commit(port_table) {
@@ -41998,6 +42051,51 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let Phase::Completed(outcome) = &pending.phase else {
                 return Ok(());
             };
+            if let Call::Bang {
+                request,
+                containment,
+                ..
+            } = &mut pending.call
+            {
+                let original = request.as_ref().ok_or(Failure::StaleRequest)?;
+                let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
+                let result = task
+                    .interp
+                    .prepare_selected_send_completion(
+                        original,
+                        &terms,
+                        &self.context.state.arc_atom_table(),
+                    )
+                    .map_err(|_| Failure::StaleRequest)?;
+                if outcome.accepted {
+                    let prepared = pending.prepared.as_mut().ok_or(Failure::StaleRequest)?;
+                    prepared.finish_target_outcome(outcome);
+                    let _ = prepared.finish_target_publication(table);
+                }
+                let original = request.take().expect("same original bang completion");
+                let containment = containment.take().expect("same original bang containment");
+                match self.finish_selected_beam_send_after_publication(
+                    task,
+                    heap_scope,
+                    original,
+                    result,
+                    containment,
+                ) {
+                    RunningResidentSendSettlement::Installed(_) => {}
+                    RunningResidentSendSettlement::Fatal(_) => return Err(Failure::Dispatch),
+                    RunningResidentSendSettlement::Retry(_)
+                    | RunningResidentSendSettlement::PrimitivePortConnect(_) => {
+                        unreachable!("one accepted bang terminal does not prepare another send")
+                    }
+                }
+                let Phase::Completed(mut outcome) =
+                    std::mem::replace(&mut pending.phase, Phase::Running)
+                else {
+                    unreachable!("same completed bang outcome");
+                };
+                pending.phase = Phase::Published(outcome.incident.take());
+                return Ok(());
+            }
             let Call::Bif(Some(request)) = &pending.call else {
                 return Err(Failure::Dispatch);
             };

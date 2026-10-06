@@ -1064,6 +1064,8 @@ fn settle_running_pending_send<'scope>(
         &mut slot.io.port_table,
         pending,
     ) {
+        crate::process_kernel::RunningResidentSendSettlement::PrimitivePortConnect(pending) =>
+            PendingResidentMaterializationAttempt::PrimitiveConnectPostlease(pending),
         crate::process_kernel::RunningResidentSendSettlement::Installed(
             crate::task::PendingResidentSendOutcome::BeamContinue,
         )
@@ -7147,6 +7149,12 @@ impl Scheduler {
                                     )
                                 };
                                 match settlement {
+                            crate::process_kernel::RunningResidentSendSettlement::PrimitivePortConnect(pending) => {
+                                task.pending_resident_materialization.set(Some(PendingResidentMaterialization::PrimitivePortConnect(pending)));
+                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Primitive(erl_pid.clone())));
+                                finish_slot!(RunResult::Waiting(erl_pid));
+                            }
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::BeamContinue,
                             ) => continue,
@@ -7246,6 +7254,7 @@ impl Scheduler {
                                     )
                                 };
                                 match settlement {
+                            crate::process_kernel::RunningResidentSendSettlement::PrimitivePortConnect(_) => unreachable!("runtime debugger sends cannot prepare primitive bang connect"),
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::RuntimeDebuggerContinue,
                             ) => continue,

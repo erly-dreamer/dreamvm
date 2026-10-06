@@ -4652,3 +4652,23 @@ admitted at the caller's home. A concurrent close may leave the temporary
 upgrade as final Resource custody, so lookup, parsing and temporary retirement
 run outside resident and heap loans. Failure keeps the original request for
 its normal terminal, and cancellation uses the same birth retirement seat.
+
+Primitive classic port_connect retains its original BIF request or bang send
+request in the task's admitted materialization seat. The target grant travels
+through the existing ordered resident signal queue, carries the original Live
+graph credit and weak provider permission, and requires the serving target's
+exact Environment delivery lender. The original caller waits on its existing
+exact-generation HostOp lane. Completion additionally qualifies the same request
+IP, current source roots and full Port; stale outcomes retire after owner loans.
+The bang result is derived from its original current send roots after resumption,
+never from a word retained across the wait. Connected follows only accepted
+target service and bang adds no link endpoint.
+
+Owner/link commit precedes profile observation. A caught observer incident
+retains accepted state and the original journal's actual edge-publication marker
+in the same outcome. Origin result publication neither repeats that effect nor
+drops the final profile token under a resident lease. The original request,
+immutable sources, completion incident and token retire independently after the
+lease, retaining the first incident. Original Port-home routing must preserve
+operation ordering through target acknowledgement before this consumer can
+activate ordinary classic birth.

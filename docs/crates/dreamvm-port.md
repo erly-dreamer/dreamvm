@@ -664,8 +664,12 @@ the same prepared connect token for result or Connected publication. Target
 service requires the exact Environment delivery lender, verifies the original
 Live graph row, and temporarily upgrades the typed weak resource inside that
 loan. Its completion carries actual acceptance and profile capture so origin
-publication cannot replay the owner effect. Caller parking and target signal
-service must join this foundation before ordinary classic birth activates.
+publication cannot replay the owner effect. The target effect rechecks the original bang sender under the same graph and
+provider loan; BIF port_connect retains its arbitrary-caller semantics. Origin
+publication borrows its original token and never activates or replays the
+callback. The token survives until guard-free retirement, including its final
+profile completion. Ordinary classic birth remains inactive until original-home
+operation routing and all primitive consumer joins complete.
 
 The original selected Live index records the immutable table home together
 with its Port and link cohort. Birth reservation captures that home before
@@ -673,3 +677,10 @@ host effects, and publication exposes it only with the same canonical row.
 Foreign, sealed and unpublished identities have no live route. Removal also
 removes the route. This scalar does not lend a row or route an operation by
 itself; cross-home operation transport remains a separate required consumer.
+
+The node-substrate Port-home message reuses the existing selected call and
+settlement types through an acyclic same-layer edge. The original table still
+owns all preparation and effect publication; transporting a typed call neither
+moves a Port nor creates another seat or membership source. Target effects must
+requalify the exact Live row, and original caller completion retains its own
+request and complete roots. The transport consumer remains unjoined.

@@ -2206,6 +2206,7 @@ dependencies = [
  "dreamvm-loader",
  "dreamvm-messaging",
  "dreamvm-nif",
+ "dreamvm-port",
  "dreamvm-process",
  "dreamvm-resources",
  "dreamvm-rust-process",

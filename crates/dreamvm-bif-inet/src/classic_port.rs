@@ -57,6 +57,7 @@ impl PreparedClassicTargetConnect {
         &self,
         deliveries: &std::sync::Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
         new_owner: &Pid,
+        expected_owner: Option<&Pid>,
         graph_commit: impl FnOnce(&mut dyn FnMut() -> bool) -> bool,
     ) -> bool {
         if new_owner.local_parts(&self.identity_domain).is_none()
@@ -70,20 +71,42 @@ impl PreparedClassicTargetConnect {
         let mut update = || match &self.resource {
             WeakClassicResource::Listener(resource) => resource.upgrade().is_some_and(|resource| {
                 resource
-                    .with_value(|state| state.set_owner(new_owner.clone()))
-                    .is_ok()
+                    .with_value(|state| {
+                        if expected_owner.is_some_and(|owner| state.owner().as_ref() != Some(owner))
+                        {
+                            return false;
+                        }
+                        state.set_owner(new_owner.clone());
+                        true
+                    })
+                    .unwrap_or(false)
             }),
             WeakClassicResource::Connected(resource) => {
                 resource.upgrade().is_some_and(|resource| {
                     resource
-                        .with_value(|state| state.set_owner(new_owner.clone()))
-                        .is_ok()
+                        .with_value(|state| {
+                            if expected_owner
+                                .is_some_and(|owner| state.owner().as_ref() != Some(owner))
+                            {
+                                return false;
+                            }
+                            state.set_owner(new_owner.clone());
+                            true
+                        })
+                        .unwrap_or(false)
                 })
             }
             WeakClassicResource::Datagram(resource) => resource.upgrade().is_some_and(|resource| {
                 resource
-                    .with_value(|state| state.set_owner(new_owner.clone()))
-                    .is_ok()
+                    .with_value(|state| {
+                        if expected_owner.is_some_and(|owner| state.owner().as_ref() != Some(owner))
+                        {
+                            return false;
+                        }
+                        state.set_owner(new_owner.clone());
+                        true
+                    })
+                    .unwrap_or(false)
             }),
         };
         let commit = || graph_commit(&mut update);

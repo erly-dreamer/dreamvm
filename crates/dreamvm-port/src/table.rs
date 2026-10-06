@@ -599,6 +599,7 @@ struct PreparedPrimitivePortConnectEffect {
     link: crate::port_id::PreparedSelectedPortLink,
     target: DreamPid,
     add_link: bool,
+    expected_owner: Option<DreamPid>,
     activity: Arc<crate::profile_activity::PortActivityToken>,
 }
 impl dreamvm_resources::inet_control::SelectedPrimitivePortConnectEffect
@@ -613,9 +614,12 @@ impl dreamvm_resources::inet_control::SelectedPrimitivePortConnectEffect
             return dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome::default();
         }
         let link = &mut self.link;
-        if !self.source.commit_with_graph(deliveries, target, |update| {
-            link.commit_target_owner(self.add_link, update)
-        }) {
+        if !self.source.commit_with_graph(
+            deliveries,
+            target,
+            self.expected_owner.as_ref(),
+            |update| link.commit_target_owner(self.add_link, update),
+        ) {
             return dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome::default();
         }
         let activation =
@@ -679,6 +683,7 @@ impl PreparedPortConnect {
             link,
             target: self.new_owner.clone(),
             add_link: !self.deliver_connected,
+            expected_owner: self.deliver_connected.then(|| self.old_owner.clone()),
             activity: Arc::clone(&self.profile_activity),
         });
         let effect: Box<[PreparedPrimitivePortConnectEffect; 1]> = seat

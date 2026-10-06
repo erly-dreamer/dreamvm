@@ -7,6 +7,8 @@ license.workspace = true
 description = "Typed host-operation bridge between erly node services and DREAM's scheduler"
 
 [dependencies]
+# Original Port-home operations retain the existing typed call and settlement.
+dreamvm-port = { path = "../dreamvm-port" }
 # Typed classic socket completion uses the existing resident HostOp lane.
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
 dreamvm-term       = { path = "../dreamvm-term" }
