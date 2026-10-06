@@ -613,8 +613,10 @@ pub mod process {
     //! A preconstructed Rust value starts through [`ServiceStart::typed`] and
     //! [`Node::spawn_service_once`]. The anonymous
     //! [`Node::spawn_typed_gen_server`] method is the shortest form when no
-    //! registration or process policy is needed. BEAM-started native child
-    //! registration through `dreamvm:spawn_native/2,3` is unavailable.
+    //! registration or process policy is needed. BEAM callers can start compiled
+    //! Rust process factories installed by the runtime through
+    //! `dreamvm:spawn_native/2,3`; this does not enable BEAM-callable Rust
+    //! function, BIF, or Rustler registration.
     //!
     //! [`Atom`], [`NodeName`], [`Pid`], [`Port`], [`Ref`], and [`Mfa`] are the
     //! identity types the host API speaks. Use [`atom`] for a name fixed in the

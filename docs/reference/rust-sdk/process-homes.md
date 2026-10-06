@@ -81,8 +81,9 @@ Use raw `GenServer` instead when callbacks need `EtfTerm` values, gen-call
 envelopes, or system messages. It starts through the same `Node` API.
 
 The [native counter](../../../examples/native-counter) is a complete Rust-only
-typed service. BEAM-started Rust service registration awaits the selected
-resident binding.
+typed service. BEAM callers can start runtime-installed compiled Rust service
+factories with `dreamvm:spawn_native/2,3`; see
+[Use Erlang and Rust](../../guides/erlang-with-rust.md).
 
 ## Use an async process for async Rust
 

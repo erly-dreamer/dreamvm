@@ -407,8 +407,10 @@ also have blocking twins for ordinary threads.
 Keep ownership aligned with the tree's author. Rust-authored trees supervise
 Rust services, process homes, and nested Rust supervisors. Put BEAM `{M, F, A}`
 children under an Erlang or Elixir supervisor so OTP owns the `start_link`
-handshake. BEAM-started Rust service registration awaits the selected resident
-binding; the native-only supervisor examples cover Rust-authored trees today.
+handshake. Runtime-installed compiled Rust factories can also be started by
+BEAM callers with `dreamvm:spawn_native/2,3`. That call links the child to the
+caller and returns success after initialization and readiness. The native-only
+supervisor examples cover Rust-authored trees.
 
 ## Panic containment
 
