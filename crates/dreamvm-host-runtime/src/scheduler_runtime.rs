@@ -1191,8 +1191,12 @@ fn drain_for_shutdown(
         && scheduler.apply_kernel_shutdown_hooks_bounded(&mut timeout_ms, started, fallback_ms);
     let sibling_replies = request_sibling_shutdown(sibling_shutdown_handles, deadline);
     scheduler.begin_shutdown_drain();
+    #[cfg(feature = "beam")]
+    let drain_service = service.as_deref_mut();
+    #[cfg(not(feature = "beam"))]
+    let drain_service = service;
     let primary_drained = hooks_completed
-        && drive_until_terminal(scheduler, service.as_deref_mut(), runtime, deadline, true);
+        && drive_until_terminal(scheduler, drain_service, runtime, deadline, true);
     // Siblings are already in their ordinary shutdown service loop. Complete
     // the exact heart notification while they still drive; waiting for their
     // acknowledgements first would strand a heart owned by a sibling.
