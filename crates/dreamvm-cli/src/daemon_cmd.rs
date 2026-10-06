@@ -5786,8 +5786,8 @@ fn configure_code_path(
     // -eval '...'` with no `-pa`/`-boot`: such a run is shell=false yet still
     // needs kernel/stdlib so `io:format`/`-eval` resolve. (Empirically: without
     // this, `-noshell -eval 'io:format(...)'` resolved no `io` module and
-    // printed nothing.) A bare `dreamvm daemon` with no erl_flags keeps the
-    // old config-only behaviour.
+    // printed nothing.) A bare daemon admits only the mandatory I/O stdlib
+    // in addition to configured paths, rather than the full OTP library tree.
     // Resolve the runtime's OTP source independently from whether its ordinary
     // library dirs need appending to this invocation's code path. ERTS
     // preloaded modules are current before any BEAM admission even for a
@@ -5817,14 +5817,10 @@ fn configure_code_path(
         .map(Path::to_path_buf)
     {
         Some(OtpSource::OnDisk(root))
-    } else if needs_otp_libs {
-        // A shell, boot script, forwarded Erlang flags, or assembled
-        // application needs a runtime source when this executable carries no
-        // OTP archive and no existing kernel ebin identifies one. Reuse the
-        // resolver's actionable missing-source diagnostic.
-        Some(resolve_otp_source(args, bundle)?)
     } else {
-        None
+        // Every daemon starts the shipped I/O servers, whose pure BEAM
+        // lists/proplists/unicode dependencies require the selected stdlib.
+        Some(resolve_otp_source(args, bundle)?)
     };
     if let Some(otp_source) = otp_source {
         let ebins = match otp_source {
@@ -5863,6 +5859,16 @@ fn configure_code_path(
                 entries.push(ebin.clone());
             }
         }
+    }
+
+    // Mandatory kernel I/O uses pure BEAM stdlib even in a headless daemon.
+    // Keep configured precedence and leave optional OTP application paths alone.
+    let stdlib = otp_lib_ebins
+        .as_ref()
+        .and_then(|ebins| ebins.iter().find(|path| is_app_ebin(path, "stdlib")))
+        .ok_or_else(|| DaemonError::usage("the selected OTP source has no stdlib ebin"))?;
+    if !entries.contains(stdlib) {
+        entries.push(stdlib.clone());
     }
 
     // An Elixir runtime profile makes the language's applications available to
@@ -16493,7 +16499,7 @@ mod tests {
 
     #[cfg(feature = "embedded-otp")]
     #[test]
-    fn headless_otp_bundle_preloads_erts_without_installing_stdlib_paths() {
+    fn headless_otp_bundle_preloads_erts_and_admits_io_stdlib() {
         let otp = crate::embedded_otp::embedded_otp_zip()
             .expect("the embedded-otp feature supplies the pinned archive");
         let bundle = dreamvm_code_server::RuntimeBundle::otp(
@@ -16517,8 +16523,15 @@ mod tests {
                 .code_path()
                 .get_path()
                 .iter()
-                .any(|path| is_app_ebin(path, "kernel") || is_app_ebin(path, "stdlib")),
-            "headless preload selection must not install ordinary OTP library paths"
+                .any(|path| is_app_ebin(path, "kernel")),
+            "headless I/O does not require the full kernel application path"
+        );
+        assert!(
+            scheduler
+                .code_path()
+                .get_path()
+                .iter()
+                .any(|path| is_app_ebin(path, "stdlib"))
         );
         let erlang = erly_symbols::Atom::from_utf8(b"erlang").expect("static atom");
         let erlang_index = scheduler
@@ -16530,7 +16543,7 @@ mod tests {
         assert!(server.is_preloaded(&erlang));
         assert!(server.is_curr_loaded(&erlang));
         assert!(server.is_sticky(&erlang));
-        assert!(!server.is_flagged_sticky(&lists));
+        assert!(server.is_flagged_sticky(&lists));
         let callable = server
             .acquire_current_for_dispatch(&erlang)
             .expect("headless erlang wrapper is callable current");
@@ -16572,11 +16585,10 @@ mod tests {
         let path = scheduler.code_path();
         assert!(path.get_path().contains(&kernel));
         assert!(
-            !path
-                .get_path()
+            path.get_path()
                 .iter()
                 .any(|entry| is_app_ebin(entry, "stdlib")),
-            "preload source selection must not expand a headless configured code path"
+            "headless I/O requires the selected source's stdlib path"
         );
         drop(path);
         let erlang = erly_symbols::Atom::from_utf8(b"erlang").expect("static atom");
