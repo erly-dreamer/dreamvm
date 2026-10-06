@@ -44298,6 +44298,29 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         },
                     ));
                 }
+                // erl_bif_port.c looks up the live target before decoding
+                // control data. A closed canonical Port has no original Home;
+                // publish the private badarg sentinel through the same request,
+                // rather than treating a semantic refusal as builder failure.
+                match port_table.owner_snapshot(&port) {
+                    Ok(Some(_)) => {}
+                    Ok(None)
+                    | Err(
+                        dreamvm_port::PortIdentityError::NonLocalPort
+                        | dreamvm_port::PortIdentityError::NonLocalPid
+                        | dreamvm_port::PortIdentityError::NonLocalRef,
+                    ) => {
+                        return self.finish_running_selected_port_error(
+                            task,
+                            heap_scope,
+                            &mut pending_request,
+                            "badarg",
+                        );
+                    }
+                    Err(dreamvm_port::PortIdentityError::Storage) => {
+                        return Err(ResidentStatelessBifFailure::TerminalInstall);
+                    }
+                }
                 const INET_REQ_SUBSCRIBE_CONTROL: u32 = 0x03f1_a318;
                 if operation == INET_REQ_SUBSCRIBE_CONTROL {
                     let (data, _) = self.decode_running_selected_port_command(
