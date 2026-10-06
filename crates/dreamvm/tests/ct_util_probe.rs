@@ -124,12 +124,38 @@ fn common_test_runtime_smoke() {
     });
 
     if let Err(e) = outcome {
+        let detail = match &e {
+            dreamvm_sched::BootExecError::ApplyFailed { reason, .. } => {
+                let root = dreamvm_term::OwnedTermRolePath::root();
+                let first_frame = root.tuple_field(2).unwrap().cons_head().unwrap();
+                let roles = reason.clone().select_same_backing_roles(
+                    vec![
+                        root.tuple_field(0).unwrap(),
+                        root.tuple_field(1).unwrap(),
+                        first_frame.tuple_field(0).unwrap(),
+                        first_frame.tuple_field(1).unwrap(),
+                    ]
+                    .into_boxed_slice(),
+                );
+                match roles {
+                    Ok(roles) => format!(
+                        "class, reason, first-frame module/function: {:?}",
+                        roles
+                            .into_roles()
+                            .into_iter()
+                            .map(dreamvm_etf::owned_to_etf)
+                            .collect::<Vec<_>>()
+                    ),
+                    Err(failure) => format!("exception projection: {:?}", failure.rejection),
+                }
+            }
+            _ => e.to_string(),
+        };
         panic!(
             "Common Test runtime smoke probe failed.\n\
              Steps: os:timestamp/0 / init:script_id/0 / code:objfile_extension/0 \
              / io:format/3+prim_file / ct_logs:log_timestamp/1\n\
-             First failure:\n  {e}\n\n\
-             Hint: run with DREAMVM_TRACE_DISPATCH=1 for a full dispatch trace."
+             First failure:\n  {e}\n  {detail}"
         );
     }
 }
