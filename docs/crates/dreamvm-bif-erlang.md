@@ -1312,6 +1312,8 @@ OTP's file layout exactly:
 - `re`, `zlib_mod`, `prim_buffer`, and `prim_tty` implement stateful or
   host-facing runtime modules using explicit resources. `io_format` supplies
   VM-backed I/O leaves and the private no-TTY host sink.
+  The canonical byte state lives in `dreamvm-resources`; this crate owns its
+  lexical BIF admissions and result publication.
   Selected `prim_buffer:new/0` installs a typed buffer resource directly in
   the caller destination, and `size/1` reads its byte count from that resource.
   Selected `skip/2` prepares its fixed `ok` result before removing bytes.

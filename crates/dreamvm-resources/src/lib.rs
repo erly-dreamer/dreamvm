@@ -149,6 +149,8 @@ pub mod owner_grant_runtime;
 #[doc(hidden)]
 pub mod pg_service;
 #[doc(hidden)]
+pub mod prim_buffer;
+#[doc(hidden)]
 pub mod process_exit;
 mod resource;
 mod resource_ref;

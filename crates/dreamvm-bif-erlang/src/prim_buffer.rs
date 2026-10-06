@@ -24,11 +24,8 @@
 //!
 //! OTP's `wipe/1` is a BEAM function that calls `skip(Buf, size(Buf))`.
 
-use std::any::Any;
-
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
@@ -39,7 +36,7 @@ use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
     YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
-use dreamvm_term::{ErasedResource, ResourceRef};
+use dreamvm_term::ResourceRef;
 
 fn selected_raise<'call>(
     call: &mut NativeCall<'call>,
@@ -73,179 +70,7 @@ fn selected_access_error(rejection: BifArgAccessRejection) -> ExceptionSpec {
 // PrimBufferResource -- the backing growable byte buffer
 // ---------------------------------------------------------------------------
 
-/// A growable byte buffer, stored as a `Repr::Resource` term.
-///
-/// The Mutex protects the byte queue across scheduler threads.
-///
-/// `external_lock` mirrors OTP's `buffer_data_t.external_lock` atomic:
-/// an advisory mutex used by callers of `try_lock/1` and `unlock/1`,
-/// separate from the Mutex guarding the buffer bytes. `false` = unlocked,
-/// `true` = locked (OTP: `0` / `1`).
-struct PrimBufferResource {
-    selected: Mutex<SelectedBufferState>,
-    /// Advisory lock mirroring OTP's `external_lock` atomic.
-    /// `false` = unlocked, `true` = locked.
-    external_lock: AtomicBool,
-}
-
-impl PrimBufferResource {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            selected: Mutex::new(SelectedBufferState::default()),
-            external_lock: AtomicBool::new(false),
-        })
-    }
-
-    fn into_resource_ref(self: Arc<Self>) -> ResourceRef {
-        let erased: Arc<dyn ErasedResource> = self;
-        ResourceRef::from_erased(erased, std::any::type_name::<PrimBufferResource>())
-    }
-}
-
-struct SelectedBufferSegment {
-    backing: Arc<[u8]>,
-    offset: usize,
-}
-
-#[derive(Default)]
-struct SelectedBufferState {
-    queue: VecDeque<SelectedBufferSegment>,
-    accumulator: Vec<u8>,
-    len: usize,
-    generation: u64,
-}
-
-struct PreparedBufferAppend {
-    next_len: usize,
-    next_generation: u64,
-    flush_backing: Option<Arc<[u8]>>,
-    direct: bool,
-}
-
-impl SelectedBufferState {
-    fn prepare_flush(&mut self) -> Result<Option<Arc<[u8]>>, YieldingResumeFailure> {
-        if self.accumulator.is_empty() {
-            return Ok(None);
-        }
-        self.queue
-            .try_reserve(1)
-            .map_err(|_| YieldingResumeFailure::Allocation)?;
-        Ok(Some(Arc::from(self.accumulator.as_slice())))
-    }
-
-    fn commit_flush(&mut self, backing: Option<Arc<[u8]>>) {
-        if let Some(backing) = backing {
-            self.queue
-                .push_back(SelectedBufferSegment { backing, offset: 0 });
-            self.accumulator.clear();
-        }
-    }
-
-    fn segment(&self, index: usize) -> Option<&[u8]> {
-        if let Some(segment) = self.queue.get(index) {
-            Some(&segment.backing[segment.offset..])
-        } else if index == self.queue.len() && !self.accumulator.is_empty() {
-            Some(&self.accumulator)
-        } else {
-            None
-        }
-    }
-
-    /// Called after terminal admission. It changes only offsets and queue
-    /// nodes, so it cannot refuse a committed return.
-    fn discard_prefix(&mut self, mut count: usize) {
-        debug_assert!(count <= self.len);
-        self.len -= count;
-        while count != 0 {
-            if let Some(front) = self.queue.front_mut() {
-                let available = front.backing.len() - front.offset;
-                if count < available {
-                    front.offset += count;
-                    break;
-                }
-                count -= available;
-                self.queue.pop_front();
-            } else {
-                self.accumulator.drain(..count);
-                break;
-            }
-        }
-    }
-
-    fn prepare_append(
-        &mut self,
-        chunk: &[Arc<[u8]>],
-        chunk_len: usize,
-    ) -> Result<Option<PreparedBufferAppend>, YieldingResumeFailure> {
-        if chunk_len == 0 {
-            return Ok(None);
-        }
-        let next_len = self
-            .len
-            .checked_add(chunk_len)
-            .ok_or(YieldingResumeFailure::Build)?;
-        let next_generation = self
-            .generation
-            .checked_add(1)
-            .ok_or(YieldingResumeFailure::Build)?;
-        let flush = self.accumulator.len() + chunk_len >= 2048;
-        let direct = flush && chunk_len >= 1024;
-        let queue_growth = usize::from(flush && !self.accumulator.is_empty())
-            + if direct {
-                chunk.iter().filter(|item| !item.is_empty()).count()
-            } else {
-                0
-            };
-        self.queue
-            .try_reserve(queue_growth)
-            .map_err(|_| YieldingResumeFailure::Allocation)?;
-        if !direct {
-            self.accumulator
-                .try_reserve(chunk_len)
-                .map_err(|_| YieldingResumeFailure::Allocation)?;
-        }
-        let flush_backing = if flush { self.prepare_flush()? } else { None };
-        Ok(Some(PreparedBufferAppend {
-            next_len,
-            next_generation,
-            flush_backing,
-            direct,
-        }))
-    }
-
-    fn commit_append(&mut self, chunk: &[Arc<[u8]>], prepared: PreparedBufferAppend) {
-        self.commit_flush(prepared.flush_backing);
-        if prepared.direct {
-            for item in chunk.iter().filter(|item| !item.is_empty()) {
-                self.queue.push_back(SelectedBufferSegment {
-                    backing: Arc::clone(item),
-                    offset: 0,
-                });
-            }
-        } else {
-            for item in chunk {
-                self.accumulator.extend_from_slice(item);
-            }
-        }
-        self.len = prepared.next_len;
-        self.generation = prepared.next_generation;
-    }
-}
-
-impl ErasedResource for PrimBufferResource {
-    fn is_closed(&self) -> bool {
-        // Buffers hold no scarce resource to track; they are alive until GC.
-        false
-    }
-
-    fn force_close(&self) {
-        // No-op: plain memory, GC reclaims it.
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
+use dreamvm_resources::prim_buffer::PrimBufferResource;
 
 // ---------------------------------------------------------------------------
 // prim_buffer:new/0

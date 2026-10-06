@@ -39,6 +39,15 @@ owns the wait, and the distribution FIFO owns the producer until frame
 installation or best-effort retirement. Receiver cancellation is visible before
 enqueue, so a retired issuing call cannot publish a new control operation.
 
+## Shared byte buffers
+
+`prim_buffer` owns the canonical resource and byte state used by the selected
+`prim_buffer` providers. Segments, the small-write accumulator, and mutation
+generation live once in this sans-I/O owner. Its fallible contiguous guard
+provides a file-reader loan; preparation preserves all source segments on
+refusal. The guard retains the resource borrow and publishes its
+final byte count and mutation generation when the loan ends.
+
 ## Cross-scheduler coordination
 
 An ordered trace-info snapshot transports custom numeric weak indices separately
