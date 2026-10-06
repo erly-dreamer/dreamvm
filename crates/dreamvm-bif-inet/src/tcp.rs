@@ -1637,11 +1637,11 @@ fn selected_tcp_listen_option(
                     };
             }
             "delay_send" => config.soft.delay_send = selected_tcp_bool(value)?,
-            "exit_on_close" => config.soft.exit_on_close = selected_tcp_bool(value)?,
+            "exit_on_close" => config.soft.exit_on_close = i32::from(selected_tcp_bool(value)?),
             "show_econnreset" => config.soft.show_econnreset = selected_tcp_bool(value)?,
             "read_ahead" => config.soft.read_ahead = selected_tcp_bool(value)?,
             "debug" => config.soft.debug = selected_tcp_bool(value)?,
-            "send_timeout_close" => config.soft.send_timeout_close = selected_tcp_bool(value)?,
+            "send_timeout_close" => config.soft.send_timeout_close = i32::from(selected_tcp_bool(value)?),
             "send_timeout" => {
                 config.soft.send_timeout_ms = match value.as_small() {
                     Some(ms) => Some(u64::try_from(ms).map_err(|_| ExceptionSpec::ExitBadarg)?),
@@ -4113,8 +4113,8 @@ fn selected_inet_setopt(
                 None if atom_name == Some("infinity") => None,
                 _ => return Err(ExceptionSpec::ExitBadarg),
             }))),
-            "send_timeout_close" => Ok(Opt::Action(SetoptsEntry::SendTimeoutClose(boolean()?))),
-            "exit_on_close" => Ok(Opt::Action(SetoptsEntry::ExitOnClose(boolean()?))),
+            "send_timeout_close" => Ok(Opt::Action(SetoptsEntry::SendTimeoutClose(i32::from(boolean()?)))),
+            "exit_on_close" => Ok(Opt::Action(SetoptsEntry::ExitOnClose(i32::from(boolean()?)))),
             "buffer" => soft(SoftOptSet::Buffer(unsigned()?)),
             "packet_size" => soft(SoftOptSet::PacketSize(unsigned()?)),
             "header" => soft(SoftOptSet::Header(unsigned()?)),
@@ -4553,7 +4553,7 @@ pub(crate) enum SetoptsEntry {
     /// `{send_timeout, N | infinity}` -- `None` means infinity (no timeout).
     SendTimeout(Option<u64>),
     /// `{send_timeout_close, Bool}`.
-    SendTimeoutClose(bool),
+    SendTimeoutClose(i32),
     /// `{exit_on_close, Bool}` -- half-close policy.
     ///
     /// `true` (default): EOF on the read side closes the full socket.
@@ -4561,7 +4561,7 @@ pub(crate) enum SetoptsEntry {
     ///
     /// OTP: `INET_LOPT_EXITONCLOSE` in
     /// `erts/emulator/drivers/common/inet_drv.c:7009`.
-    ExitOnClose(bool),
+    ExitOnClose(i32),
     /// An inet-driver userspace option (`mode`, `packet`, `buffer`,
     /// `delay_send`, `packet_size`, and related framing controls). DREAM stores
     /// every value for `getopts` and applies the modeled receive behavior from

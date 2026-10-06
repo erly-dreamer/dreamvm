@@ -1789,3 +1789,9 @@ activity before the host syscall, and preserves the immediate driver WR flag
 law on syscall error. Pending-output shutdown remains source-preserving refusal
 until its original zero-drain syscall and driver-failure publication are joined;
 canonical wrapper deferral is not part of this checkpoint.
+
+Raw classic option callbacks retain the original signed driver words for
+mode, delivery, active, packet, exit-on-close and send-timeout-close in
+the existing socket sources. Reader and writer policies derive boolean
+receipts without normalizing the raw GETOPTS reply. Message-queue limits
+use the native driver size width and the pinned getter's INT_MAX clamp.

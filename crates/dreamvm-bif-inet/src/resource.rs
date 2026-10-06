@@ -1097,7 +1097,7 @@ pub(crate) struct SocketInner {
     /// `erts/emulator/drivers/common/inet_drv.c:1240`; set by
     /// `INET_LOPT_EXITONCLOSE` in `inet_set_opts` (line 7009); consulted in
     /// `tcp_recv_closed` (line 12713) and `tcp_recv_error` (line 12761).
-    pub(crate) exit_on_close: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) exit_on_close: Arc<std::sync::atomic::AtomicI32>,
     /// Whether a connection reset is reported as `econnreset` or as a close.
     ///
     /// OTP's inet driver defaults this option to false and applies the gate to
@@ -1627,7 +1627,7 @@ pub struct SoftOpts {
     /// OTP: `erts/preloaded/src/prim_inet.erl:1776`
     /// `type_opt_1(line_delimiter) -> byte`.
     pub line_delimiter: u8,
-    /// `{exit_on_close, Bool}` -- half-close policy.
+    /// Original driver word for `{exit_on_close, Bool}`, with nonzero true.
     ///
     /// A connected TCP socket keeps the *live* value in
     /// [`SocketInner::exit_on_close`], where the read-half FIN handler consults
@@ -1636,7 +1636,7 @@ pub struct SoftOpts {
     /// the option from its stored driver flag.
     ///
     /// OTP: `INET_LOPT_EXITONCLOSE`; default `true`.
-    pub exit_on_close: bool,
+    pub exit_on_close: i32,
     /// `{high_msgq_watermark, N}` -- the driver's *message-queue* high
     /// watermark, distinct from the send-queue `high_watermark`. Store-only:
     /// DREAM does not model the driver's busy-port flow control. Default 8192.
@@ -1686,8 +1686,8 @@ pub struct SoftOpts {
     /// it; this copy is the listen-time store each accepted socket inherits,
     /// and the value a listener's own `getopts` answers.
     pub send_timeout_ms: Option<u64>,
-    /// `{send_timeout_close, Bool}`, stored alongside [`Self::send_timeout_ms`].
-    pub send_timeout_close: bool,
+    /// Original driver word for `{send_timeout_close, Bool}`, with nonzero true.
+    pub send_timeout_close: i32,
 }
 
 impl Default for SoftOpts {
@@ -1715,7 +1715,7 @@ impl Default for SoftOpts {
             low_watermark: 4096,
             // OTP inet_drv.c `INET_LOPT_LINE_DELIM` default is 0x0a (`\n`).
             line_delimiter: b'\n',
-            exit_on_close: true,
+            exit_on_close: 1,
             high_msgq_watermark: 8192,
             low_msgq_watermark: 4096,
             read_packets: 5,
@@ -1725,7 +1725,7 @@ impl Default for SoftOpts {
             debug: false,
             nopush: false,
             send_timeout_ms: None,
-            send_timeout_close: false,
+            send_timeout_close: 0,
         }
     }
 }
@@ -1775,7 +1775,7 @@ pub struct SocketState {
     /// OTP: `inet:setopts({send_timeout_close, true})`. When true, the socket
     /// is closed (not just the BIF returning `{error, timeout}`) so the
     /// connection is definitively torn down after a send stall.
-    pub(crate) send_timeout_close: std::sync::Mutex<bool>,
+    pub(crate) send_timeout_close: std::sync::Mutex<i32>,
     /// Inet-driver userspace options rather than kernel `setsockopt` values.
     /// DREAM applies framing, mode, header, line-delimiter, and packet-size
     /// behavior from this state. Options without a Tokio equivalent, such as
@@ -1785,7 +1785,7 @@ pub struct SocketState {
     ///
     /// See [`SoftOpts`] for per-field OTP citations.
     pub(crate) soft_opts: std::sync::Mutex<SoftOpts>,
-    // NOTE: `exit_on_close` lives in `SocketInner` (an `Arc<AtomicBool>`)
+    // NOTE: `exit_on_close` lives in `SocketInner` (an `Arc<AtomicI32>`)
     // because `spawn_socket_reader` and `socket_recv` only receive a
     // `SocketInner` clone and need to check it at EOF time without a
     // separate channel back to `SocketState`.
@@ -1876,7 +1876,7 @@ impl SocketState {
                 local_addr,
                 // Default true: on EOF close fully, matching OTP `exitf = 1`.
                 // OTP: `inet_drv.c:10904` `desc->exitf = 1` in `tcp_inet_init`.
-                exit_on_close: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                exit_on_close: Arc::new(std::sync::atomic::AtomicI32::new(1)),
                 show_econnreset: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 io_terminal: Arc::new(std::sync::Mutex::new(IoTerminal::default())),
                 recv_buf: Arc::new(TokioMutex::new(Vec::new())),
@@ -1901,7 +1901,7 @@ impl SocketState {
             owner: std::sync::Mutex::new(owner),
             delivery_id: std::sync::Mutex::new(None),
             send_timeout_ms: std::sync::Mutex::new(None),
-            send_timeout_close: std::sync::Mutex::new(false),
+            send_timeout_close: std::sync::Mutex::new(0),
             soft_opts: std::sync::Mutex::new(SoftOpts::default()),
         }
     }
@@ -1983,6 +1983,11 @@ impl SocketState {
 
     /// Return whether the socket should be closed on send timeout.
     pub(crate) fn send_timeout_close(&self) -> bool {
+        self.send_timeout_close_word() != 0
+    }
+
+    /// Read the original driver word without normalizing its boolean policy.
+    pub(crate) fn send_timeout_close_word(&self) -> i32 {
         *self
             .send_timeout_close
             .lock()
@@ -1990,7 +1995,7 @@ impl SocketState {
     }
 
     /// Set the send_timeout_close flag.
-    pub(crate) fn set_send_timeout_close(&self, val: bool) {
+    pub(crate) fn set_send_timeout_close(&self, val: i32) {
         *self
             .send_timeout_close
             .lock()
@@ -2046,7 +2051,7 @@ impl SocketState {
     ///
     /// OTP: set via `INET_LOPT_EXITONCLOSE` in `inet_set_opts`
     /// (`erts/emulator/drivers/common/inet_drv.c:7009`).
-    pub(crate) fn set_exit_on_close(&self, val: bool) {
+    pub(crate) fn set_exit_on_close(&self, val: i32) {
         self.inner
             .exit_on_close
             .store(val, std::sync::atomic::Ordering::Relaxed);
@@ -2199,7 +2204,7 @@ impl SocketInner {
             };
             let exit_on_close = self
                 .exit_on_close
-                .load(std::sync::atomic::Ordering::Relaxed);
+                .load(std::sync::atomic::Ordering::Relaxed) != 0;
 
             match direction {
                 IoDirection::Read => {
@@ -2276,7 +2281,7 @@ impl SocketInner {
 
             let exit_on_close = self
                 .exit_on_close
-                .load(std::sync::atomic::Ordering::Relaxed);
+                .load(std::sync::atomic::Ordering::Relaxed) != 0;
             terminal.read_closed = exit_on_close;
             terminal.read_half_closed = false;
             terminal.packet_read_disabled = !exit_on_close;
@@ -2333,7 +2338,7 @@ impl SocketInner {
 
             let exit_on_close = self
                 .exit_on_close
-                .load(std::sync::atomic::Ordering::Relaxed);
+                .load(std::sync::atomic::Ordering::Relaxed) != 0;
             terminal.read_half_closed = true;
             terminal.delayed_write = Some(TerminalReason::Closed);
             if exit_on_close {
@@ -2552,7 +2557,7 @@ pub fn spawn_socket_reader(
                     waker.wake();
                     if inner
                         .exit_on_close
-                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .load(std::sync::atomic::Ordering::Relaxed) != 0
                     {
                         let _ = inner.write_half.lock().await.take();
                     }
@@ -2616,7 +2621,7 @@ pub fn spawn_socket_reader(
                         inner.finish_packet_too_large(IoErrorDelivery::ActiveReader);
                         let _ = publish_active_terminal(&inner, &tx);
                         waker.wake();
-                        if inner.exit_on_close.load(std::sync::atomic::Ordering::Relaxed) {
+                        if inner.exit_on_close.load(std::sync::atomic::Ordering::Relaxed) != 0 {
                             let _ = inner.write_half.lock().await.take();
                         }
                         break;
@@ -2654,7 +2659,7 @@ pub fn spawn_socket_reader(
                     // OTP's `desc_close_read` path (`inet_drv.c:12727`).
                     if inner
                         .exit_on_close
-                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .load(std::sync::atomic::Ordering::Relaxed) != 0
                     {
                         // Take and immediately drop the write half to close it.
                         let _ = inner.write_half.lock().await.take();
@@ -2679,7 +2684,7 @@ pub fn spawn_socket_reader(
                         waker.wake();
                         if inner
                             .exit_on_close
-                            .load(std::sync::atomic::Ordering::Relaxed)
+                            .load(std::sync::atomic::Ordering::Relaxed) != 0
                         {
                             let _ = inner.write_half.lock().await.take();
                         }
@@ -2713,7 +2718,7 @@ pub fn spawn_socket_reader(
                     waker.wake();
                     if inner
                         .exit_on_close
-                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .load(std::sync::atomic::Ordering::Relaxed) != 0
                     {
                         let _ = inner.write_half.lock().await.take();
                     }
@@ -3957,7 +3962,7 @@ pub async fn socket_recv_framed(
             *rh = None;
             if inner
                 .exit_on_close
-                .load(std::sync::atomic::Ordering::Relaxed)
+                .load(std::sync::atomic::Ordering::Relaxed) != 0
             {
                 let _ = inner.write_half.lock().await.take();
             }
@@ -4001,7 +4006,7 @@ pub async fn socket_recv_framed(
                 *rh = None;
                 if inner
                     .exit_on_close
-                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .load(std::sync::atomic::Ordering::Relaxed) != 0
                 {
                     let _ = inner.write_half.lock().await.take();
                 }
@@ -4061,7 +4066,7 @@ pub(crate) async fn socket_recv_http(
             *rh = None;
             if inner
                 .exit_on_close
-                .load(std::sync::atomic::Ordering::Relaxed)
+                .load(std::sync::atomic::Ordering::Relaxed) != 0
             {
                 let _ = inner.write_half.lock().await.take();
             }
@@ -4108,7 +4113,7 @@ pub(crate) async fn socket_recv_http(
                         *rh = None;
                         if inner
                             .exit_on_close
-                            .load(std::sync::atomic::Ordering::Relaxed)
+                            .load(std::sync::atomic::Ordering::Relaxed) != 0
                         {
                             let _ = inner.write_half.lock().await.take();
                         }
@@ -5076,7 +5081,7 @@ mod tests {
         let inner = loopback_inner().await;
         inner
             .exit_on_close
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+            .store(0, std::sync::atomic::Ordering::Relaxed);
 
         assert_eq!(
             inner
@@ -5128,7 +5133,7 @@ mod tests {
         let (inner, mut peer) = loopback_pair_inner().await;
         inner
             .exit_on_close
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+            .store(0, std::sync::atomic::Ordering::Relaxed);
 
         let current = inner.finish_packet_too_large(IoErrorDelivery::PassiveCurrent);
         #[cfg(unix)]
@@ -5616,7 +5621,7 @@ mod tests {
                 let inner = loopback_inner().await;
                 inner
                     .exit_on_close
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
                 inner
                     .show_econnreset
                     .store(show, std::sync::atomic::Ordering::Relaxed);
@@ -5694,7 +5699,7 @@ mod tests {
             let inner = loopback_inner().await;
             inner
                 .exit_on_close
-                .store(false, std::sync::atomic::Ordering::Relaxed);
+                .store(0, std::sync::atomic::Ordering::Relaxed);
             inner
                 .show_econnreset
                 .store(show, std::sync::atomic::Ordering::Relaxed);
@@ -5720,7 +5725,7 @@ mod tests {
         let inner = loopback_inner().await;
         inner
             .exit_on_close
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+            .store(0, std::sync::atomic::Ordering::Relaxed);
 
         let (read, terminal) = inner.finish_io_error(
             IoDirection::Read,

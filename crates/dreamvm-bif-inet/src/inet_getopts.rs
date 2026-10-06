@@ -284,8 +284,8 @@ impl Snapshot {
             active: self.active,
             kernel: Some(&self.kernel),
             send_timeout_ms: self.soft.send_timeout_ms,
-            send_timeout_close: self.soft.send_timeout_close,
-            exit_on_close: self.soft.exit_on_close,
+            send_timeout_close: self.soft.send_timeout_close != 0,
+            exit_on_close: self.soft.exit_on_close != 0,
             soft_opts: &self.soft,
             datagram: self.datagram,
         }
@@ -297,7 +297,7 @@ impl Snapshot {
                     let inner = socket.clone_inner();
                     let mut soft = socket.soft_opts();
                     soft.send_timeout_ms = socket.send_timeout_ms();
-                    soft.send_timeout_close = socket.send_timeout_close();
+                    soft.send_timeout_close = socket.send_timeout_close_word();
                     soft.exit_on_close = inner
                         .exit_on_close
                         .load(std::sync::atomic::Ordering::Acquire);
@@ -1127,6 +1127,11 @@ pub(crate) fn classic_control_getopts(
                 if reply.len() + 5 + end > LIMIT { return Err(Error::Driver("einval")); }
                 reply.push(id); reply.extend_from_slice(&(end as u32).to_be_bytes()); reply.extend_from_slice(&bytes[..end]);
             }
+            continue;
+        }
+        if id == 26 || (id == 35 && !snapshot.datagram) {
+            let word = if id == 26 { snapshot.soft.exit_on_close } else { snapshot.soft.send_timeout_close };
+            reply.push(id); reply.extend_from_slice(&word.to_be_bytes());
             continue;
         }
         if matches!(id, 24 | 25) {

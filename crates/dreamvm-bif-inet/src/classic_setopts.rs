@@ -147,7 +147,7 @@ fn parse(id: u8, value: i32, cursor: &mut &[u8]) -> Result<Option<O>, ()> {
             _ => crate::resource::PacketMode::DriverWord(value),
         })),
         24 => soft(S::DriverMode(value)), 25 => soft(S::DriverDeliver(value)),
-        26 => O::Action(A::ExitOnClose(boolean)), 27 => soft(S::HighWatermark(value.max(0) as u32)),
+        26 => O::Action(A::ExitOnClose(value)), 27 => soft(S::HighWatermark(value.max(0) as u32)),
         28 => soft(S::LowWatermark(value.max(0) as u32)),
         30 => O::Action(A::SendTimeout(if unsigned == u32::MAX { None } else { Some(u64::from(unsigned)) })),
         31 => soft(S::DelaySend(boolean)), 32 => soft(S::PacketSize(unsigned)), 33 => soft(S::ReadPackets(unsigned)),
@@ -160,7 +160,7 @@ fn parse(id: u8, value: i32, cursor: &mut &[u8]) -> Result<Option<O>, ()> {
             bytes.extend_from_slice(&cursor[..size]); *cursor = &cursor[size..];
             kernel(K::Raw { level: value, optname: name as i32, value: bytes })
         }
-        35 => O::Action(A::SendTimeoutClose(boolean)), 36 => soft(S::HighMsgqWatermark(value as usize)),
+        35 => O::Action(A::SendTimeoutClose(value)), 36 => soft(S::HighMsgqWatermark(value as usize)),
         37 => soft(S::LowMsgqWatermark(value as usize)),
         38 => {
             if value < 0 || cursor.len() < unsigned as usize { return Ok(None); }
