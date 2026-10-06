@@ -19,7 +19,14 @@ run() ->
     [{acceptor, ChildPid, worker, _}] = supervisor:which_children(SupPid),
     true = is_pid(ChildPid),
 
-    receive {accept_ready, ChildPid} -> ok after 5000 -> error(child_not_ready) end,
+    receive
+        {accept_ready, ChildPid} -> ok
+    after 5000 ->
+        %% Observe the original worker only; never issue a new blocking call.
+        error({child_not_ready, ChildPid,
+               process_info(ChildPid, [status, current_function, messages]),
+               process_info(SupPid, [status, current_function, messages])})
+    end,
     wait_accept(ChildPid, 500),
 
     %% Infinity shutdown has no supervisor kill fallback.

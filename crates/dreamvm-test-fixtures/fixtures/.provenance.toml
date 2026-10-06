@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-06T21:43:06Z"
-git_commit       = "c642121bbda7d13521a9331164f7fe4a54ffd2ae"
+generated_at     = "2026-10-06T23:24:58Z"
+git_commit       = "c7432f45d87c31b681f199ed8c4852ebdfd4c43e"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -394,7 +394,7 @@ subsys_timers = "30df41dabff485192f5b69f2b64d05e51abfcd23722015ec5449df8a739f0f9
 subsys_tls = "5124eb19ac3f95ebc17829f3af83e7a36b31f1bde7b7921cfdecd39bfc883b7f"
 subsys_zlib = "3a130bf9c8411830b26c26ab09320ca79ef431b1be012b0b091c87a84bf8f302"
 sup_infinity_accept_child = "223a659dca84c591f59ff34571683d0c91112eea44d0173193299bc2212fed19"
-sup_infinity_accept_driver = "e6a374f39090b29987e2bfa16a83fde89c834ce41f7722155272096853008909"
+sup_infinity_accept_driver = "6fa6924ff707572fc5131ae1881a16f602af0e820a701769201ad98368ced976"
 sup_infinity_accept_sup = "dba0c15bd8bf6deb79b8dd5310cb0264c65b226ef9d4409231ef08373f75cc0e"
 supervisor_bridge_driver = "3f2ad6b05f2784f5779ef1cf8a981ccb6b979c88062bf9b52fc9f2c8c629c425"
 sys_adv_driver = "cbc81a1ce9a3dca3881d8f9d59ceace6b5e220de1e7cda3ed54e48cb0dfe58a6"
