@@ -198,7 +198,7 @@ impl PreparedOwnedPortExit<'_> {
     /// The inactive close preparation releases its table loan before the
     /// arbitrary reason returns to the original operation head.
     #[doc(hidden)]
-    #[must_use]
+    #[must_use = "the original reason must return to its operation or retire after loans"]
     pub fn withdraw_original_reason(self) -> dreamvm_term::OwnedTerm {
         let Self {
             close,
