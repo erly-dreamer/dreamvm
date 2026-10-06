@@ -256,8 +256,9 @@ pub use pending_work_limits::{
 #[doc(hidden)]
 pub use pid_directory::{
     ExactRouteKey, FreshPidReservation, PendingSpawnActivation, PidActivationError, PidDirectory,
-    PidMigrationError, PidReserveError, PidRouteUpdateError, PreparedRuntimeInitialRoute,
-    ResidentCloseClaim, ResolvedPidRoute, ResolvedPidRouteSourcePhase, ResolvedPidRouteState,
+    PidLifecycleReserveFailure, PidMigrationError, PidReserveError, PidRouteUpdateError,
+    PreparedRuntimeInitialRoute, ResidentCloseClaim, ResolvedPidRoute, ResolvedPidRouteSourcePhase,
+    ResolvedPidRouteState,
 };
 #[cfg(feature = "test-observability")]
 #[doc(hidden)]

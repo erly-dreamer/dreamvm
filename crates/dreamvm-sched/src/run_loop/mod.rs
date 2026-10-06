@@ -2520,6 +2520,7 @@ impl Scheduler {
         let Self {
             kernel,
             env,
+            trace_lifecycle_owner: _,
             native_resource_domain: _,
             _native_resource_scheduler: _,
             slot_context_cache,

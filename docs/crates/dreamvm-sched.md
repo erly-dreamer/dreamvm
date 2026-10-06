@@ -7,7 +7,9 @@ Success replies carry the child's sequence sender and the retained label
 through the same result cohort. Their normal receive installs counters and
 emits receive tracing once; suppressed replies do neither. Error replies
 preserve the parent's token, while untraced success replies clear it.
-Alternate-home child admission is not joined at this checkpoint.
+Alternate-home birth retains the same admitted plan through the final target
+acknowledgement. Reply publication precedes child execution or terminal DOWN;
+active scope cleanup uses the canonical exact startup kind.
 Selected system information reports the current unblocked normal scheduler
 mode, serialized port execution, OS thread support, and the kernel polling
 reactor. The existing multi-scheduling block and unblock flags do not yet
@@ -78,6 +80,14 @@ Port reservation and route order remain unchanged, and explicit retirement
 consumes each callback source and the port batch outside resident guards.
 
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
+
+Environment owns the per-VM reversible lifecycle coordinator required by exact
+disable-all tracing. SchedulerSet mints and moves one opaque boundary grant into
+each actual scheduler, including offline owners. Topology stamps invalidate
+superseded primary assembly grants. Shutdown revokes exclusion before domain
+sealing. This producer prerequisite does not activate a snapshot-based bulk
+setter: typed close/native/port retries, safe owner pause, control-only target
+visits, and postlease completion must join before the mapper.
 
 Interactive boot completion transfers the admitted detached subscriber targets
 once to the registered BEAM init relay. The relay sends `{init, started}` in

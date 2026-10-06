@@ -11462,6 +11462,16 @@ impl RuntimePidPublication {
         self.reservation.try_publish()
     }
 
+    /// Move the exact published birth admission into its original completion.
+    /// Target acknowledgement, rather than first PID visibility, ends an
+    /// accepted cross-home birth's frozen-inheritance publication.
+    #[doc(hidden)]
+    pub fn take_published_lifecycle_permit(
+        &mut self,
+    ) -> Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit> {
+        self.reservation.take_published_lifecycle_permit()
+    }
+
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]
     pub fn corrupt_private_publication_for_test(&self) {

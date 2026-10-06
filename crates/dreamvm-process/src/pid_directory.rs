@@ -6,7 +6,11 @@
 //! minting remains available through the contained generator for source-erased
 //! host probes, but it cannot publish a process.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+use dreamvm_resources::trace_lifecycle::{
+    TraceLifecycleControl, TraceLifecyclePermit, TraceLifecycleRefusal,
+};
 
 use dreamvm_term::{Pid, VmIdentityDomain};
 
@@ -33,6 +37,7 @@ pub struct PidDirectory {
     pid_gen: Arc<PidGenerator>,
     admission: Arc<ProcessAdmission>,
     live_set: SharedLiveSet,
+    trace_lifecycle: OnceLock<Arc<TraceLifecycleControl>>,
     #[cfg(feature = "test-observability")]
     migration_counters: PidMigrationCounters,
 }
@@ -61,6 +66,7 @@ impl PidDirectory {
         Arc::new(Self {
             seq_trace_generation: crate::SeqTraceResetGeneration::new(),
             live_set: new_shared(identity_domain.clone()),
+            trace_lifecycle: OnceLock::new(),
             identity_domain,
             pid_gen,
             admission: Arc::new(ProcessAdmission::new(process_limit)),
@@ -76,6 +82,7 @@ impl PidDirectory {
             pid_gen,
             admission,
             live_set,
+            trace_lifecycle,
             #[cfg(feature = "test-observability")]
             migration_counters,
         } = self;
@@ -84,6 +91,7 @@ impl PidDirectory {
         let _: &Arc<PidGenerator> = pid_gen;
         let _: &Arc<ProcessAdmission> = admission;
         let _: &SharedLiveSet = live_set;
+        let _: &OnceLock<Arc<TraceLifecycleControl>> = trace_lifecycle;
         #[cfg(feature = "test-observability")]
         let _: &PidMigrationCounters = migration_counters;
         let _: fn(&PidGenerator) = PidGenerator::assert_gc_field_contract;
@@ -128,6 +136,80 @@ impl PidDirectory {
     /// [`PidReserveError::IdentityExhausted`] after the final PID, or
     /// [`PidReserveError::Publication`] when the private cell cannot be reserved.
     pub fn reserve_fresh(self: &Arc<Self>) -> Result<FreshPidReservation, PidReserveError> {
+        let mut lifecycle = self.try_admit_lifecycle()?;
+        self.reserve_fresh_inner(&mut lifecycle)
+    }
+
+    /// Bind the same Environment coordinator before runtime publication begins.
+    /// A standalone process model without a VM Environment has no bulk control.
+    ///
+    /// # Panics
+    /// Panics if VM assembly tries to install a different lifecycle authority.
+    #[doc(hidden)]
+    pub fn bind_trace_lifecycle(&self, control: &Arc<TraceLifecycleControl>) {
+        if let Some(current) = self.trace_lifecycle.get() {
+            assert!(
+                Arc::ptr_eq(current, control),
+                "one VM has one lifecycle control"
+            );
+        } else if let Err(control) = self.trace_lifecycle.set(Arc::clone(control)) {
+            assert!(
+                Arc::ptr_eq(
+                    self.trace_lifecycle
+                        .get()
+                        .expect("concurrent binding installed"),
+                    &control
+                ),
+                "one VM has one lifecycle control"
+            );
+        }
+    }
+
+    fn try_admit_lifecycle(&self) -> Result<Option<TraceLifecyclePermit>, PidReserveError> {
+        self.trace_lifecycle
+            .get()
+            .map(|control| control.try_admit())
+            .transpose()
+            .map_err(PidReserveError::Lifecycle)
+    }
+
+    /// Continue the exact birth admitted before freezing its inherited sources.
+    /// A private target does not reacquire admission during Gathering.
+    ///
+    /// # Errors
+    /// Returns the original permit with the exact PID admission failure.
+    #[doc(hidden)]
+    pub fn reserve_fresh_with_lifecycle(
+        self: &Arc<Self>,
+        permit: TraceLifecyclePermit,
+    ) -> Result<FreshPidReservation, PidLifecycleReserveFailure> {
+        let mut lifecycle = Some(permit);
+        if !self.trace_lifecycle.get().is_some_and(|control| {
+            lifecycle
+                .as_ref()
+                .expect("original permit")
+                .belongs_to(control)
+        }) {
+            return Err(PidLifecycleReserveFailure {
+                error: PidReserveError::LifecycleAuthority,
+                permit: lifecycle.take().expect("unchanged original permit"),
+            });
+        }
+        match self.reserve_fresh_inner(&mut lifecycle) {
+            Ok(reservation) => Ok(reservation),
+            Err(error) => Err(PidLifecycleReserveFailure {
+                error,
+                permit: lifecycle
+                    .take()
+                    .expect("failed reserve retains its original permit"),
+            }),
+        }
+    }
+
+    fn reserve_fresh_inner(
+        self: &Arc<Self>,
+        lifecycle: &mut Option<TraceLifecyclePermit>,
+    ) -> Result<FreshPidReservation, PidReserveError> {
         let admission = self
             .admission
             .try_reserve()
@@ -149,6 +231,7 @@ impl PidDirectory {
             pid,
             admission: Some(admission),
             publication: Some(publication),
+            lifecycle: lifecycle.take(),
         })
     }
 
@@ -170,6 +253,7 @@ impl PidDirectory {
     ) -> Result<FreshPidReservation, PidReserveError> {
         pid.local_parts(&self.identity_domain)
             .ok_or(PidReserveError::ForeignPid)?;
+        let lifecycle = self.try_admit_lifecycle()?;
         let admission = self
             .admission
             .try_reserve()
@@ -183,6 +267,7 @@ impl PidDirectory {
             pid,
             admission: Some(admission),
             publication: Some(publication),
+            lifecycle,
         })
     }
 
@@ -1405,6 +1490,19 @@ pub enum PidReserveError {
     ForeignPid,
     /// The PID generation could not reserve its publication record.
     Publication,
+    /// An exact reversible lifecycle control conserves this original request.
+    Lifecycle(TraceLifecycleRefusal),
+    /// A supplied permit belongs to another VM's publication coordinator.
+    LifecycleAuthority,
+}
+
+/// Original already-admitted birth permit returned without source withdrawal.
+#[doc(hidden)]
+pub struct PidLifecycleReserveFailure {
+    /// Exact admission failure; Busy is never a process limit.
+    pub error: PidReserveError,
+    /// Same lexical birth admission, retained for retry or postlease retirement.
+    pub permit: TraceLifecyclePermit,
 }
 
 /// Failure to seed or update one exact PID-directory generation's route.
@@ -1529,6 +1627,7 @@ pub struct FreshPidReservation {
     pid: Pid,
     admission: Option<ProcessAdmissionReservation>,
     publication: Option<PreparedProcessPublication>,
+    lifecycle: Option<TraceLifecyclePermit>,
 }
 
 impl FreshPidReservation {
@@ -1574,20 +1673,39 @@ impl FreshPidReservation {
     /// attachment seats, then let this reservation remove the private cell and
     /// restore `+P`.
     pub(crate) fn try_publish(&mut self) -> bool {
-        if self.admission.is_none() {
-            return false;
-        }
-        let Some(publication) = self.publication.as_mut() else {
-            return false;
+        let admission = &mut self.admission;
+        let publication = &mut self.publication;
+        let mut publish = || {
+            if admission.is_none() {
+                return false;
+            }
+            let Some(publication) = publication.as_mut() else {
+                return false;
+            };
+            if !publication.try_publish() {
+                return false;
+            }
+            admission
+                .take()
+                .expect("publication retains its +P reservation")
+                .commit();
+            true
         };
-        if !publication.try_publish() {
-            return false;
+        match self.lifecycle.as_ref() {
+            Some(permit) => permit.with_publication(publish).unwrap_or(false),
+            None => publish(),
         }
-        let Some(admission) = self.admission.take() else {
-            return false;
-        };
-        admission.commit();
-        true
+    }
+
+    /// Transfer the same birth permit after PID publication into its existing
+    /// source/reply carrier. Cross-home birth retains it through target final
+    /// ACK token/flag publication, never through a child user opcode.
+    #[doc(hidden)]
+    pub fn take_published_lifecycle_permit(&mut self) -> Option<TraceLifecyclePermit> {
+        if self.admission.is_some() {
+            return None;
+        }
+        self.lifecycle.take()
     }
 
     /// Publish the prepared directory generation and transfer `+P` ownership
@@ -2188,6 +2306,9 @@ mod tests {
     #[test]
     fn abandoned_fresh_reservation_restores_admission_without_publication() {
         let directory = directory(1);
+        let control = Arc::new(TraceLifecycleControl::new(1));
+        let mut owners = control.try_set_owners(1).expect("actual standalone owner");
+        directory.bind_trace_lifecycle(&control);
         let first = directory.reserve_fresh().expect("first reservation");
         let first_pid = first.pid().clone();
 
@@ -2197,7 +2318,25 @@ mod tests {
             PidReserveError::ProcessLimit
         );
 
+        let control_reservation = control
+            .try_reserve()
+            .unwrap_or_else(|_| panic!("control request"));
+        let request = control.request().expect("exact pause coordinate");
+        assert_eq!(
+            directory.reserve_fresh().unwrap_err(),
+            PidReserveError::Lifecycle(TraceLifecycleRefusal::Busy)
+        );
+        assert!(
+            !owners[0].acknowledge(&request),
+            "the private original still owes publication or rollback"
+        );
         drop(first);
+        assert!(owners[0].acknowledge(&request));
+        let exclusive = control_reservation
+            .try_exclusive()
+            .unwrap_or_else(|_| panic!("rollback restored admission"));
+        assert!(!directory.live_set.contains(&first_pid));
+        exclusive.release();
         let replacement = directory
             .reserve_fresh()
             .expect("dropping the candidate restores its +P slot");

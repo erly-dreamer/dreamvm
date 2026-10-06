@@ -1296,6 +1296,8 @@ pub struct Scheduler {
     /// Sibling schedulers share this state. Mutable process state remains in
     /// each scheduler's process kernel.
     env: Arc<Environment>,
+    /// This actual scheduler's topology-minted safe-boundary authority.
+    trace_lifecycle_owner: Option<dreamvm_resources::trace_lifecycle::TraceLifecycleOwnerGrant>,
     /// Per-VM Rustler finalizer queue and this scheduler's lifecycle
     /// acknowledgement.
     native_resource_domain: Arc<dreamvm_resources::NativeResourceDomain>,
@@ -2104,6 +2106,10 @@ impl Scheduler {
             kernel.state().identity_domain().clone(),
             term_domain_owner,
         ));
+        kernel.state().pid_directory_handle().bind_trace_lifecycle(&env.trace_lifecycle);
+        let mut trace_owners = env.trace_lifecycle.try_set_owners(1)
+            .expect("primary assembly admits its trace control owner");
+        let trace_lifecycle_owner = trace_owners.pop();
         // OTP's trace_pattern takes effect through a code barrier, so already-
         // running code observes a new pattern at its next call. Install the
         // VM's code-generation bump as the post-publication barrier: the
@@ -2240,6 +2246,7 @@ impl Scheduler {
         let mut sched = Self {
             kernel,
             env,
+            trace_lifecycle_owner,
             native_resource_domain,
             _native_resource_scheduler: native_resource_scheduler,
             slot_context_cache,
@@ -2449,6 +2456,7 @@ impl Scheduler {
         let sched = Self {
             kernel,
             env,
+            trace_lifecycle_owner: None,
             native_resource_domain,
             _native_resource_scheduler: native_resource_scheduler,
             slot_context_cache,
@@ -2501,6 +2509,16 @@ impl Scheduler {
     pub fn arc_environment(&self) -> Arc<Environment> {
         Arc::clone(&self.env)
     }
+
+    pub(crate) fn install_trace_lifecycle_owner(
+        &mut self,
+        grant: dreamvm_resources::trace_lifecycle::TraceLifecycleOwnerGrant,
+    ) {
+        // Rewiring before the first accepted control supersedes the primary's
+        // assembly grant; the same control owner checks the topology stamp.
+        drop(self.trace_lifecycle_owner.replace(grant));
+    }
+
 
     /// Clone the shared static-placement override directory.
     ///

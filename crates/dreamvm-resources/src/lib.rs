@@ -158,6 +158,8 @@ pub mod resource_registry;
 pub mod runtime_metrics;
 pub mod sendfile_duplication;
 pub mod socket_delivery;
+#[doc(hidden)]
+pub mod trace_lifecycle;
 pub mod vm_services;
 pub mod vm_settings;
 

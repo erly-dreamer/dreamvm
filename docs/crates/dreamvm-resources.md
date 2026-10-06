@@ -50,6 +50,16 @@ final byte count and mutation generation when the loan ends.
 
 ## Cross-scheduler coordination
 
+The VM Environment owns one `trace_lifecycle` coordination handle for exact
+bulk trace exclusion. Its typed lexical permits carry no process or port
+identity. A reversible request rejects new lifecycle admission, drains existing
+permits, and accepts only topology-minted owner grants before exclusion. Each
+move-only grant belongs to its actual scheduler, with no numeric ACK API.
+Ordinary admission is restored by the same unique request; terminal takeover
+permanently revokes it. Scalar release marks wake debt only; an out-of-guard
+completion flushes it before parking. The bulk mapper remains closed until
+scheduler, native, and port publication consumers join.
+
 An ordered trace-info snapshot transports custom numeric weak indices separately
 from the legacy `default` marker. Its optional index represents the latter as
 `None`, so the first custom weak index `Some(0)` remains numeric through reply

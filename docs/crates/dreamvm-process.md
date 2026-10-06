@@ -13,6 +13,17 @@ heap authority.
 
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
+The joined PID directory borrows the Environment's one reversible lifecycle
+coordinator. Fresh admission obtains a typed permit before PID or `+P` effects;
+Busy is retained control work, not a process-limit error. An already accepted
+birth transfers its original permit through private publication without
+reacquiring admission. Cross-home completion retains that same permit until
+final target ACK metadata publication, before child opcode eligibility. Private
+rollback keeps its original PID/source and restores the permit. Directory
+publication serializes its bounded commit against terminal takeover. The bulk
+trace mapper remains closed until close, port/native publication, and paused
+owner control consumers join these exact source-preserving contracts.
+
 Owner terminal cleanup cancels an unpublished fiber gen-call monitor and its
 owned request together by caller, target, and reply reference. A flushed
 monitor instead retains the ordinary distributed demonitor publication.

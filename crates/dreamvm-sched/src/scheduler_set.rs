@@ -384,6 +384,11 @@ fn wire_scheduler_refs(
     publish_residency: bool,
     n: usize,
 ) -> Vec<Arc<tokio::sync::Notify>> {
+    let trace_owners = scheds[0].arc_environment().trace_lifecycle.try_set_owners(n)
+        .expect("scheduler assembly admits its complete trace control topology");
+    for (scheduler, grant) in scheds.iter_mut().zip(trace_owners) {
+        scheduler.install_trace_lifecycle_owner(grant);
+    }
     // Collect every endpoint before installation because each scheduler needs
     // the complete vector to address its siblings.
     let senders: Vec<CrossSchedSender<CrossSchedSignal>> = scheds

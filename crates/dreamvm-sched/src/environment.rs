@@ -874,6 +874,11 @@ pub struct Environment {
     /// is a no-op until N>1.
     pub halt_cell: SharedHaltCell,
 
+    /// One reversible lifecycle exclusion owned by this VM's trace control.
+    /// Publication callers borrow this same coordinator; it stores no process
+    /// or port membership. Bulk mutation stays closed until its consumers join.
+    pub(crate) trace_lifecycle: Arc<dreamvm_resources::trace_lifecycle::TraceLifecycleControl>,
+
     /// Sole owner of this VM's term-publication domain.
     ///
     /// The owner coordinates cold publication admission only. It never owns or
@@ -1010,6 +1015,9 @@ impl Environment {
     /// idempotently seals new term publication and scheduler-lease admission;
     /// existing scheduler leases drain without blocking this call.
     pub(crate) fn begin_vm_shutdown(&self) {
+        // Revoke reversible control before the existing domain seals. This
+        // scalar transition wakes no callback under the caller's authority.
+        self.trace_lifecycle.take_over_for_halt();
         let code_close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.code_server
                 .lock()
@@ -1223,6 +1231,7 @@ impl Environment {
             boot_mode: AtomicBootMode::new(BootMode::Interactive),
             dist_buf_busy_limit: AtomicU64::new(1_048_576),
             halt_cell: SharedHaltCell::new(),
+            trace_lifecycle: Arc::new(dreamvm_resources::trace_lifecycle::TraceLifecycleControl::new(1)),
 
             term_domain_owner,
             live_scheduler_owners: AtomicU32::new(1),
