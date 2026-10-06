@@ -6015,6 +6015,11 @@ impl Scheduler {
                             .accept_port_home_completion(subject, generation, completion);
                         return;
                     }
+                    dreamvm_node_substrate::ResidentHostOp::NativeChildReady { resume_ip } => {
+                        self.kernel
+                            .accept_selected_native_child_wake(subject, generation, resume_ip);
+                        return;
+                    }
                     dreamvm_node_substrate::ResidentHostOp::ClassicBirthCompleted {
                         resume_ip,
                         port,

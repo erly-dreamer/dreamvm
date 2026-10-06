@@ -28,13 +28,12 @@ pub(crate) enum NativeSpawnPhase {
     Preparation(OwnedTerm),
     /// One worker owns factory/init work; this receiver is its sole result seat.
     Running {
-        worker: tokio::task::JoinHandle<()>,
         result: tokio::sync::oneshot::Receiver<Result<ChildReadyClaim, NativeSpawnFailure>>,
     },
     /// Retain the existing ready claim across destination-capacity retries.
     Complete(Result<ChildReadyClaim, NativeSpawnFailure>),
     /// Destination accepted; original claim/source retires after all loans end.
-    Published(Option<ChildReadyClaim>),
+    Published(Result<ChildReadyClaim, NativeSpawnFailure>),
     /// Source-free placeholder while the original phase is withdrawn.
     Ready,
 }
@@ -45,6 +44,10 @@ pub(crate) struct PendingResidentNativeSpawn {
     pub(crate) generation: DirectoryGeneration,
     pub(crate) resume_ip: usize,
     pub(crate) phase: NativeSpawnPhase,
+    pub(crate) worker: Option<tokio::task::JoinHandle<()>>,
+    pub(crate) output_owned: Option<Vec<OwnedTerm>>,
+    pub(crate) output_plan: Option<dreamvm_term::PreparedTermBuildPlan>,
+    pub(crate) ready_failure: Option<crate::ChildReadyError>,
 }
 
 impl PendingResidentNativeSpawn {
@@ -137,40 +140,127 @@ impl PendingResidentNativeSpawn {
                 rejected.into_op().reject_process_gone();
             }
         });
-        self.phase = NativeSpawnPhase::Running { worker, result };
+        self.worker = Some(worker);
+        self.phase = NativeSpawnPhase::Running { result };
     }
 
     /// Withdraw only after all interpreter and process owner loans end.
     pub(crate) fn retire(mut self) -> std::thread::Result<()> {
-        let phase = std::mem::replace(&mut self.phase, NativeSpawnPhase::Ready);
-        if let NativeSpawnPhase::Running { worker, result } = phase {
+        let worker = self.worker.take();
+        if let Some(worker) = &worker {
             worker.abort();
-            // Abort before releasing its sole result receiver. Dropping a
-            // buffered claim closes the exact startup generation.
-            let retired =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop((result, worker))));
-            let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)));
-            return match (retired, call) {
-                (Err(first), Err(other)) => {
-                    crate::host_attachment::retire_panic_contained(other);
-                    Err(first)
-                }
-                (Err(first), _) | (_, Err(first)) => Err(first),
-                _ => Ok(()),
-            };
         }
-        let retired = match phase {
-            NativeSpawnPhase::Published(Some(claim)) => claim.retire_selected_publication(),
-            phase => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(phase))),
-        };
-        let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)));
-        match (retired, call) {
-            (Err(first), Err(other)) => {
-                crate::host_attachment::retire_panic_contained(other);
-                Err(first)
+        let phase = std::mem::replace(&mut self.phase, NativeSpawnPhase::Ready);
+        let mut first = match phase {
+            NativeSpawnPhase::Published(Ok(claim)) if self.ready_failure.is_none() => {
+                claim.retire_selected_publication().err()
             }
-            (Err(first), _) | (_, Err(first)) => Err(first),
-            _ => Ok(()),
+            phase => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(phase))).err(),
+        };
+        // Each original source retires independently after abort and outside loans.
+        for result in [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(worker))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(self.output_owned.take())
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(self.output_plan.take())
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self))),
+        ] {
+            if let Err(incident) = result {
+                if first.is_none() {
+                    first = Some(incident);
+                } else {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
         }
+        first.map_or(Ok(()), Err)
+    }
+}
+
+pub(crate) fn prepare_native_spawn_output(
+    outcome: &Result<ChildReadyClaim, NativeSpawnFailure>,
+    ready_failure: Option<&crate::ChildReadyError>,
+) -> Result<dreamvm_nif::SelectedEncodeRecipe, dreamvm_nif::SelectedEncodeFailure<NativeSpawnOutput>>
+{
+    use crate::SelectedNativeChildFailure as ChildFailure;
+    let output = if ready_failure.is_some() {
+        NativeSpawnOutput::FailureAtom("init_interrupted")
+    } else {
+        match outcome {
+            Ok(claim) => NativeSpawnOutput::Success(claim.pid().clone()),
+            Err(NativeSpawnFailure::Unavailable) => NativeSpawnOutput::FailureAtom("notsup"),
+            Err(NativeSpawnFailure::Factory(failure)) => {
+                NativeSpawnOutput::FailureAtom(match failure.kind {
+                    crate::SelectedNativeChildFactoryRefusalKind::UnknownType => {
+                        "unknown_native_type"
+                    }
+                    crate::SelectedNativeChildFactoryRefusalKind::Badarg => "badarg",
+                    crate::SelectedNativeChildFactoryRefusalKind::Storage => "system_limit",
+                })
+            }
+            Err(NativeSpawnFailure::Child(ChildFailure::Reason(reason))) => {
+                NativeSpawnOutput::FailureReason(reason.clone())
+            }
+            Err(NativeSpawnFailure::Child(ChildFailure::Admission(error))) => {
+                if let Some(crate::ChildAdmissionError::Name {
+                    existing: Some(dreamvm_process::RegName::Pid(pid)),
+                    ..
+                }) = error.downcast_ref::<crate::ChildAdmissionError>()
+                {
+                    NativeSpawnOutput::AlreadyStarted(pid.clone())
+                } else {
+                    NativeSpawnOutput::FailureAtom("system_limit")
+                }
+            }
+            Err(NativeSpawnFailure::Child(ChildFailure::Timeout(_))) => {
+                NativeSpawnOutput::FailureAtom("timeout")
+            }
+            Err(NativeSpawnFailure::Child(ChildFailure::FactoryPanicked(_))) => {
+                NativeSpawnOutput::FailureAtom("factory_panicked")
+            }
+            Err(NativeSpawnFailure::Child(ChildFailure::Interrupted | ChildFailure::Ready(_))) => {
+                NativeSpawnOutput::FailureAtom("init_interrupted")
+            }
+        }
+    };
+    dreamvm_nif::SelectedEncodeRecipe::try_from_owned(output)
+}
+
+pub(crate) enum NativeSpawnOutput {
+    Success(dreamvm_term::Pid),
+    FailureAtom(&'static str),
+    FailureReason(OwnedTerm),
+    AlreadyStarted(dreamvm_term::Pid),
+}
+impl dreamvm_nif::Encode for NativeSpawnOutput {
+    fn selected_owned_role_count(&self) -> usize {
+        usize::from(matches!(self, Self::FailureReason(_)))
+    }
+    fn encode_selected<'build>(
+        &self,
+        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        use dreamvm_nif::Encode;
+        let status = context.atom(erly_symbols::Atom::known(
+            if matches!(self, Self::Success(_)) {
+                "ok"
+            } else {
+                "error"
+            },
+        ))?;
+        let value = match self {
+            Self::Success(pid) => pid.encode_selected(context)?,
+            Self::FailureAtom(reason) => context.atom(erly_symbols::Atom::known(reason))?,
+            Self::FailureReason(reason) => reason.encode_selected(context)?,
+            Self::AlreadyStarted(pid) => {
+                let tag = context.atom(erly_symbols::Atom::known("already_started"))?;
+                let pid = pid.encode_selected(context)?;
+                context.tuple(&[tag, pid])?
+            }
+        };
+        context.tuple(&[status, value])
     }
 }

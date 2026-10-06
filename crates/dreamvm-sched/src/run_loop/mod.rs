@@ -184,6 +184,7 @@ enum PendingResidentMaterializationAttempt {
     },
     SpawnPostpublication(crate::process_kernel::PreparedRunningProcessBifContainment),
     ClassicBirthPostlease(crate::task::PendingResidentClassicBirth),
+    NativeSpawnPostlease(crate::selected_native_spawn::PendingResidentNativeSpawn),
     PortHomePostlease(crate::port_home_operation::PendingResidentPortHome),
     PrimitiveConnectPostlease(crate::primitive_port_connect::PendingResidentPrimitivePortConnect),
     ClassicDatagramPostlease(crate::classic_datagram::PendingResidentClassicDatagram),
@@ -1467,6 +1468,17 @@ fn settle_running_non_send_materialization<'scope>(
                 RunningResidentMaterialization::Installed => {
                     unreachable!("classic publication restores before source retirement")
                 }
+            }
+        }
+        PendingResidentMaterialization::NativeSpawn(pending) => {
+            match active_kernel.settle_running_selected_native_spawn(task, heap_scope, pending) {
+                Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::NativeSpawn(
+                    pending,
+                )) => PendingResidentMaterializationAttempt::NativeSpawnPostlease(pending),
+                Err(failure) => PendingResidentMaterializationAttempt::Fatal(
+                    InterpError::StatelessBifDispatchFailed(failure),
+                ),
+                _ => unreachable!("native spawn keeps original task until postlease"),
             }
         }
         PendingResidentMaterialization::LocalSpawn(pending) => {
@@ -5838,6 +5850,12 @@ impl Scheduler {
                                     selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::PortHome(erl_pid.clone())));
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
+                                PendingResidentMaterializationAttempt::NativeSpawnPostlease(pending) => {
+                                    task.pending_resident_materialization.set(Some(PendingResidentMaterialization::NativeSpawn(pending)));
+                                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                    selected_rootless_trace_callback.replace(Some(erl_pid.clone()));
+                                    finish_slot!(RunResult::Waiting(erl_pid));
+                                }
                                 PendingResidentMaterializationAttempt::ClassicBirthPostlease(pending) => {
                                     task.pending_resident_materialization.set(Some(
                                         PendingResidentMaterialization::ClassicBirth(pending)));
@@ -7597,6 +7615,12 @@ impl Scheduler {
                             Arc::clone(slot.code_service),
                         ) {
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Continue) => continue,
+                            Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::NativeSpawn(pending)) => {
+                                task.pending_resident_materialization.set(Some(PendingResidentMaterialization::NativeSpawn(pending)));
+                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                selected_rootless_trace_callback.replace(Some(erl_pid.clone()));
+                                finish_slot!(RunResult::Waiting(erl_pid));
+                            }
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::LocalSpawn(pending)) => {
                                 task.pending_resident_materialization.set(Some(PendingResidentMaterialization::LocalSpawn(pending)));
                                 selected_rootless_trace_callback.replace(Some(erl_pid.clone()));
@@ -10194,7 +10218,11 @@ impl Scheduler {
             if let Some(pid) = selected_rootless_trace_callback.borrow_mut().take() {
                 let completion = self
                     .kernel
-                    .advance_selected_local_spawn(&pid, &mut self.io.port_table);
+                    .advance_selected_native_spawn(&pid, self.env.as_ref())
+                    .or_else(|| {
+                        self.kernel
+                            .advance_selected_local_spawn(&pid, &mut self.io.port_table)
+                    });
                 match completion.or_else(|| {
                     self.kernel
                         .advance_selected_rootless_trace(&pid, &mut self.io.port_table)

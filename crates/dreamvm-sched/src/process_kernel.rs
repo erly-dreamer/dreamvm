@@ -3264,6 +3264,7 @@ pub(crate) enum RunningSelectedProcessBifSettlement {
     Continue,
     NameRegistry(crate::task::PendingResidentNameRegistry),
     LocalSpawn(crate::task::PendingResidentLocalSpawn),
+    NativeSpawn(crate::selected_native_spawn::PendingResidentNativeSpawn),
     TraceDelivered(crate::io::SelectedTraceDeliveredStartBatch),
     PostpublicationIncident(PreparedRunningProcessBifContainment),
     Trap {
@@ -12657,6 +12658,7 @@ impl PreparedResidentTerminal {
                             | crate::task::PendingResidentMaterialization::NameRegistry(_)
                             | crate::task::PendingResidentMaterialization::RootlessTrace(_)
                             | crate::task::PendingResidentMaterialization::LocalSpawn(_)
+                            | crate::task::PendingResidentMaterialization::NativeSpawn(_)
                             | crate::task::PendingResidentMaterialization::ClassicBirth(_)
                             | crate::task::PendingResidentMaterialization::PrimitivePortConnect(_)
                             | crate::task::PendingResidentMaterialization::ClassicDatagram(_)
@@ -13046,6 +13048,9 @@ fn finish_prepared_resident_close(
                 retain_first_panic(pending.retire(), &mut first)
             }
             crate::task::PendingResidentMaterialization::LocalSpawn(pending) => {
+                retain_first_panic(pending.retire(), &mut first)
+            }
+            crate::task::PendingResidentMaterialization::NativeSpawn(pending) => {
                 retain_first_panic(pending.retire(), &mut first)
             }
             _ => unreachable!("only trace callback holders enter terminal retirement"),
@@ -35792,6 +35797,127 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         )
     }
 
+    fn start_running_selected_native_spawn(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        request: dreamvm_process::SelectedNativeSpawnRequest,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        task.pending_resident_materialization
+            .try_admit()
+            .map_err(|_| Failure::HolderAllocation)?;
+        let (x, y) = task.interp.suspended_execution_root_extents();
+        let roots = RootCountPlan::running(self.process(), &task.interp, x, y);
+        let arguments = self
+            .with_running_root_inventory(task, x, y, roots, |lease, inventory| {
+                inventory.detach_direct_process_bif_argument(
+                    heap_scope,
+                    lease,
+                    &call,
+                    request.arguments_argument,
+                )
+            })
+            .map_err(|_| Failure::RootInventory)??;
+        Ok(RunningSelectedProcessBifSettlement::NativeSpawn(
+            crate::selected_native_spawn::PendingResidentNativeSpawn {
+                call: Some(call),
+                request,
+                generation: self.schedule_directory_generation(),
+                resume_ip: task.interp.ip,
+                phase: crate::selected_native_spawn::NativeSpawnPhase::Preparation(arguments),
+                worker: None,
+                output_owned: None,
+                output_plan: None,
+                ready_failure: None,
+            },
+        ))
+    }
+
+    pub(crate) fn settle_running_selected_native_spawn(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        mut pending: crate::selected_native_spawn::PendingResidentNativeSpawn,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use crate::selected_native_spawn::NativeSpawnPhase as Phase;
+        use crate::task::PendingResidentMaterialization as Purpose;
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        if pending.generation != self.schedule_directory_generation()
+            || task.interp.ip != pending.resume_ip
+        {
+            task.pending_resident_materialization
+                .set(Some(Purpose::NativeSpawn(pending)));
+            return Err(Failure::StaleRequest);
+        }
+        if !matches!(pending.phase, Phase::Complete(_)) || pending.output_plan.is_none() {
+            return Ok(RunningSelectedProcessBifSettlement::NativeSpawn(pending));
+        }
+        let built = match self.build_running_retained_owned_plan(
+            task,
+            heap_scope,
+            &mut pending.output_owned,
+            &mut pending.output_plan,
+        ) {
+            Ok(built) => built,
+            Err(Failure::HolderAllocation | Failure::RootInventory) => {
+                return Ok(RunningSelectedProcessBifSettlement::NativeSpawn(pending));
+            }
+            Err(failure) => {
+                task.pending_resident_materialization
+                    .set(Some(Purpose::NativeSpawn(pending)));
+                return Err(failure);
+            }
+        };
+        let outcome = std::mem::replace(&mut pending.phase, Phase::Ready);
+        let Phase::Complete(mut outcome) = outcome else {
+            unreachable!("qualified native result")
+        };
+        match &mut outcome {
+            Ok(claim) if pending.ready_failure.is_none() => {
+                let call = &mut pending.call;
+                if let Err(error) = claim.try_publish_rust_host_with(|| {
+                    task.interp
+                        .finish_direct_process_bif_return_build(
+                            call.take().expect("original native child call"),
+                            built.built,
+                        )
+                        .expect("native spawn retains its admitted destination and exact IP");
+                }) {
+                    pending.ready_failure = Some(error);
+                    pending.phase = Phase::Complete(outcome);
+                    // Successful heap admission has consumed only the output recipe.
+                    // The startup claim remains armed; prepare the error next offlease.
+                    report_running_resident_stateless_build_retirement(
+                        built.retirement_incident,
+                        "native-spawn",
+                    );
+                    return Ok(RunningSelectedProcessBifSettlement::NativeSpawn(pending));
+                }
+            }
+            _ => {
+                task.interp
+                    .finish_direct_process_bif_return_build(
+                        pending
+                            .call
+                            .take()
+                            .expect("original native child error call"),
+                        built.built,
+                    )
+                    .expect("native spawn error retains its admitted destination and exact IP");
+            }
+        }
+        report_running_resident_stateless_build_retirement(
+            built.retirement_incident,
+            "native-spawn",
+        );
+        pending.phase = Phase::Published(outcome);
+        Ok(RunningSelectedProcessBifSettlement::NativeSpawn(pending))
+    }
+
     fn start_running_selected_remote_spawn(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -41602,6 +41728,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Some(dreamvm_process::SelectedProcessBifEffect::StartTimer(request)),
             ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
                 return self.settle_running_selected_start_timer(task, heap_scope, call, request);
+            }
+            (
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                    retained_pins,
+                },
+                Some(dreamvm_process::SelectedProcessBifEffect::NativeSpawn(request)),
+            ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
+                return self.start_running_selected_native_spawn(task, heap_scope, call, request);
             }
             (
                 ResidentStatelessBifInvocation::Synchronous {
@@ -48117,6 +48252,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Err(ResidentStatelessBifFailure::Dispatch)
             }
             dreamvm_process::SelectedProcessBifEffect::NameRegistry(_) => {
+                Err(ResidentStatelessBifFailure::Dispatch)
+            }
+            dreamvm_process::SelectedProcessBifEffect::NativeSpawn(_) => {
                 Err(ResidentStatelessBifFailure::Dispatch)
             }
             dreamvm_process::SelectedProcessBifEffect::LocalSpawn(_) => {
@@ -58084,6 +58222,173 @@ impl ProcessKernel {
     /// The same cold task seat retains the final acknowledgement until the
     /// existing target lane accepts it or target teardown seals the lane.
     #[cfg(feature = "beam")]
+    pub(crate) fn advance_selected_native_spawn(
+        &mut self,
+        pid: &DreamPid,
+        environment: &crate::Environment,
+    ) -> Option<std::thread::Result<bool>> {
+        use crate::selected_native_spawn::{
+            NativeSpawnFailure as Failure, NativeSpawnPhase as Phase, NativeSpawnPreparation,
+        };
+        use crate::task::PendingResidentMaterialization as Purpose;
+        if self.resident_has_pending_owner_exit(pid) {
+            return Some(Ok(false));
+        }
+        let generation = self
+            .state
+            .pid_directory_handle()
+            .directory_generation(pid)?;
+        let mut pending = self.with_beam_task_mut(pid, |task| {
+            let Some(Purpose::NativeSpawn(pending)) =
+                task.pending_resident_materialization.as_ref()
+            else {
+                return None;
+            };
+            if pending.generation != generation
+                || (pending.call.is_some() && task.interp.ip != pending.resume_ip)
+            {
+                return None;
+            }
+            match task.pending_resident_materialization.take() {
+                Some(Purpose::NativeSpawn(pending)) => Some(pending),
+                _ => unreachable!("same native spawn task purpose"),
+            }
+        })??;
+        let phase = std::mem::replace(&mut pending.phase, Phase::Ready);
+        match phase {
+            Phase::Published(outcome) => {
+                pending.phase = Phase::Published(outcome);
+                return Some(pending.retire().map(|()| true));
+            }
+            Phase::Preparation(arguments) => {
+                if let Some(factories) = environment.compiled_native_child_factories.get().cloned()
+                {
+                    let directory = self.state.pid_directory_handle();
+                    let key = LocalPidKey::validated(self.state.identity_domain(), pid)
+                        .expect("exact original native child requester");
+                    let spawner = crate::ResidentChildSpawner::new(
+                        self.spawn_child_sender(),
+                        pid.clone(),
+                        key,
+                        generation,
+                        directory,
+                    );
+                    let completion = dreamvm_node_substrate::ResidentHostEffects::bind(
+                        self.host_op_sender_for_resident(pid)
+                            .expect("original requester ingress"),
+                        pid.clone(),
+                        generation,
+                    );
+                    pending.start(NativeSpawnPreparation {
+                        arguments,
+                        factories,
+                        spawner,
+                        completion,
+                    });
+                } else {
+                    // Keep the original graph through error publication and postlease retirement.
+                    pending.phase = Phase::Complete(Err(Failure::Factory(
+                        crate::SelectedNativeChildFactoryRefusal {
+                            arguments,
+                            kind: crate::SelectedNativeChildFactoryRefusalKind::UnknownType,
+                        },
+                    )));
+                }
+            }
+            Phase::Running { mut result } => match result.try_recv() {
+                Ok(outcome) => pending.phase = Phase::Complete(outcome),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    pending.phase = Phase::Running { result }
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    pending.phase = Phase::Complete(Err(Failure::Child(
+                        crate::SelectedNativeChildFailure::Interrupted,
+                    )))
+                }
+            },
+            phase => pending.phase = phase,
+        }
+        let mut selectable = false;
+        if let Phase::Complete(outcome) = &pending.phase {
+            if pending.output_plan.is_none() {
+                let recipe = crate::selected_native_spawn::prepare_native_spawn_output(
+                    outcome,
+                    pending.ready_failure.as_ref(),
+                );
+                match recipe {
+                    Ok(recipe) => {
+                        let (owned, plan) = recipe.into_parts();
+                        pending.output_owned = Some(owned);
+                        pending.output_plan = Some(plan);
+                    }
+                    Err(failure) => {
+                        // The original outcome retains every graph owner. Temporary recipe clones retire offlease.
+                        if let Err(incident) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(failure)))
+                        {
+                            self.with_beam_task_mut(pid, |task| {
+                                task.pending_resident_materialization
+                                    .set(Some(Purpose::NativeSpawn(pending)))
+                            });
+                            return Some(Err(incident));
+                        }
+                        selectable = true;
+                    }
+                }
+            }
+            selectable |= pending.output_plan.is_some();
+        }
+        self.with_beam_task_mut(pid, |task| {
+            task.pending_resident_materialization
+                .set(Some(Purpose::NativeSpawn(pending)))
+        })
+        .expect("native child purpose restores to its exact original task");
+        if !selectable {
+            let mut lease = self
+                .residents
+                .lease_pid(pid)
+                .expect("native requester seat")
+                .expect("live native requester");
+            lease.process_mut().status = ProcessStatus::TrapWaiting;
+            lease.finish_parked();
+        }
+        Some(Ok(selectable))
+    }
+
+    pub(crate) fn accept_selected_native_child_wake(
+        &mut self,
+        caller: DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        resume_ip: usize,
+    ) {
+        if self
+            .state
+            .pid_directory_handle()
+            .directory_generation(&caller)
+            != Some(generation)
+        {
+            return;
+        }
+        if let Ok(Some(mut lease)) = self.residents.lease_pid(&caller) {
+            let accepted = lease.with_active_beam(|scope| {
+                let (task, _heap, _roots, resident) = scope.into_parts();
+                if resident.process().status != ProcessStatus::TrapWaiting || task.interp.ip != resume_ip { return false; }
+                matches!(task.pending_resident_materialization.as_ref(),
+                    Some(crate::task::PendingResidentMaterialization::NativeSpawn(pending))
+                    if pending.generation == generation && pending.resume_ip == resume_ip
+                    && matches!(pending.phase, crate::selected_native_spawn::NativeSpawnPhase::Running { .. }))
+            }).unwrap_or(false);
+            if accepted {
+                lease.process_mut().status = ProcessStatus::Runnable;
+                let _ = lease.finish_queued(false);
+            } else {
+                lease
+                    .restore_origin()
+                    .expect("rejected source-free native wake restores original seat");
+            }
+        }
+    }
+
     pub(crate) fn advance_selected_local_spawn(
         &mut self,
         pid: &DreamPid,

@@ -84,6 +84,35 @@ impl std::fmt::Debug for Context<'_> {
     }
 }
 
+#[cfg(feature = "beam")]
+fn publish_monitor_worker_message(
+    effects: &dreamvm_node_substrate::ResidentHostEffects,
+    message: &EtfTerm,
+) {
+    use dreamvm_etf::SelectedEtfTermBuildRecipeFailure as Failure;
+    use dreamvm_node_substrate::SelectedNativeExitSource;
+    let source = match SelectedHostSendSource::from_etf(message, effects.identity_domain()) {
+        Ok(source) => source,
+        Err(error) => {
+            let reason = match error {
+                Failure::Allocation | Failure::Capacity => SelectedNativeExitSource::system_limit(),
+                Failure::Identity(_) | Failure::LocalIdentity(_) => {
+                    SelectedNativeExitSource::from_typed(erly_symbols::Atom::known("badarg"))
+                }
+            };
+            if let Err(source) = effects.send_selected_native_exit_source(reason) {
+                crate::retire_selected_native_exit_source(source);
+            }
+            return;
+        }
+    };
+    if let Err(source) =
+        effects.send_selected_host_source(SendDest::LocalPid(effects.pid().clone()), source)
+    {
+        crate::retire_selected_host_send_source(source);
+    }
+}
+
 impl<'a> Context<'a> {
     pub(crate) fn new(router: &'a ReplyRouter) -> Self {
         Self {
@@ -144,7 +173,11 @@ impl<'a> Context<'a> {
             tokio::select! {
                 biased;
                 _ = lifetime.changed() => {}
-                result = task => complete(result),
+                result = task => {
+                    if !*lifetime.borrow() && lifetime.has_changed().is_ok() {
+                        complete(result);
+                    }
+                },
             }
         });
         Ok(())
@@ -162,18 +195,19 @@ impl<'a> Context<'a> {
         OP: FnOnce(dreamvm_resources::cancel::CancelToken) -> T + Send + 'static,
         B: FnOnce(Option<T>) -> EtfTerm + Send + 'static,
     {
-        let host_op_tx = self.host_op_tx.clone();
-        let service_pid = self.service_pid.clone();
+        let effects = self
+            .host_op_tx
+            .capture_hosted_callback_effects(self.service_pid.clone())
+            .ok_or(dreamvm_resources::native_trap::BlockingSubmitError::Closed)?;
+        let lifetime = self
+            .runtime
+            .cancellation
+            .clone()
+            .ok_or(dreamvm_resources::native_trap::BlockingSubmitError::Closed)?;
         self.spawn_blocking_owned(service, op, move |result| {
             let message = build(result);
-            if let Ok(source) =
-                SelectedHostSendSource::from_etf(&message, host_op_tx.identity_domain())
-            {
-                let _ = host_op_tx.send_selected_host_source(
-                    service_pid.clone(),
-                    SendDest::LocalPid(service_pid),
-                    source,
-                );
+            if !*lifetime.borrow() && lifetime.has_changed().is_ok() {
+                publish_monitor_worker_message(&effects, &message);
             }
         })
     }
@@ -203,6 +237,12 @@ impl<'a> Context<'a> {
             let _ = fallback_to.reply(build(None));
             return Err(dreamvm_resources::native_trap::BlockingSubmitError::Closed);
         }
+        let Some(effects) = self
+            .host_op_tx
+            .capture_hosted_callback_effects(self.service_pid.clone())
+        else {
+            return Err(dreamvm_resources::native_trap::BlockingSubmitError::Closed);
+        };
         let cancel = dreamvm_resources::cancel::CancelToken::new();
         let task = match dreamvm_resources::native_trap::submit_blocking_with(
             Some(Arc::clone(&self.runtime.blocking_pool)),
@@ -222,7 +262,21 @@ impl<'a> Context<'a> {
                 biased;
                 _ = lifetime.changed() => {}
                 result = task => {
-                    let _ = fallback_to.reply(build(result));
+                    let reply = build(result);
+                    if !*lifetime.borrow() && lifetime.has_changed().is_ok() {
+                        match fallback_to.reply(reply) {
+                            Ok(()) | Err(ReplyError::VmStopped) => {}
+                            Err(ReplyError::TermConversion(_)) => {
+                                // This private callback publishes disk metric DTOs only,
+                                // with no identity-bearing reply value to requalify.
+                                if let Err(source) = effects.send_selected_native_exit_source(
+                                    dreamvm_node_substrate::SelectedNativeExitSource::system_limit(),
+                                ) {
+                                    crate::retire_selected_native_exit_source(source);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -246,9 +300,12 @@ impl<'a> Context<'a> {
         if *lifetime.borrow() {
             return Err(EffectError::VmStopped);
         }
-        let effects = self.host_op_tx.clone();
+        let effects = self
+            .host_op_tx
+            .capture_hosted_callback_effects(self.service_pid.clone())
+            .ok_or(EffectError::VmStopped)?;
         let pid = self.service_pid.clone();
-        let exit_route = effects.auxiliary_exit_route(&pid);
+        let exit_route = crate::supervise::HostExitRoute::auxiliary(effects.clone());
         crate::supervise::spawn_supervised(
             runtime,
             "memsup largest process",
@@ -259,6 +316,9 @@ impl<'a> Context<'a> {
                     _ = lifetime.changed() => return,
                     result = query.largest_process_memory() => result,
                 };
+                if *lifetime.borrow() || lifetime.has_changed().is_err() {
+                    return;
+                }
                 let worst = match result {
                     Ok(Some((worst_pid, bytes))) => {
                         let value = if let Ok(bytes) = i32::try_from(bytes) {
@@ -285,14 +345,8 @@ impl<'a> Context<'a> {
                     ]),
                 };
                 let message = EtfTerm::Tuple(vec![tag, worst]);
-                if let Ok(source) =
-                    SelectedHostSendSource::from_etf(&message, effects.identity_domain())
-                {
-                    let _ = effects.send_selected_host_source(
-                        pid.clone(),
-                        SendDest::LocalPid(pid),
-                        source,
-                    );
+                if !*lifetime.borrow() && lifetime.has_changed().is_ok() {
+                    publish_monitor_worker_message(&effects, &message);
                 }
             },
         );

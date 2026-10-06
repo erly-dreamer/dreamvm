@@ -127,6 +127,7 @@ pub(crate) enum PendingResidentMaterialization {
     WritableInitialization(WritableInitializationRequest),
     DistSpawn(PendingResidentDistSpawn),
     LocalSpawn(PendingResidentLocalSpawn),
+    NativeSpawn(crate::selected_native_spawn::PendingResidentNativeSpawn),
     ClassicBirth(PendingResidentClassicBirth),
     PrimitivePortConnect(crate::primitive_port_connect::PendingResidentPrimitivePortConnect),
     ClassicDatagram(crate::classic_datagram::PendingResidentClassicDatagram),
