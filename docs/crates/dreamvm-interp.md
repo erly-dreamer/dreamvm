@@ -122,6 +122,13 @@ mutable root visitor, retries and terminal retirement reach the retained call.
 terminal, including normal and tail-call replay. A missing startup seed is a
 typed dispatch refusal; the interpreter does not fabricate a boot filename.
 
+`init:script_id/0` returns the actual owning boot script header as two
+charlists through the same selected compatibility builder. Its immutable
+identity lives in `InitArgs`; helper BootExecutor scripts do not overwrite
+it. Before a boot script is loaded, the selected result is `[]`, matching
+OTP's initial init state. CLI boot loading and embedded application boot
+seed their own header before executing the script.
+
 `init:notify_when_started/1` retains its arbitrary authored target in the
 existing selected call argument roots. An armed gate admits bounded cohort
 detachment under the complete running inventory before preparing the answer

@@ -9034,6 +9034,14 @@ fn run_boot_script(
     let mut script = parse_boot_script(&bytes)
         .map_err(|e| DaemonError::load(format!("{}: {e}", path.display())))?;
 
+    let init_args = Arc::clone(&*scheduler.init_args());
+    scheduler.set_init_args(
+        init_args
+            .as_ref()
+            .clone()
+            .with_script_id(script.name.clone(), script.version.clone()),
+    );
+
     // Seed the collected `.app`, `sys.config`, and command-line environment
     // into `ac_tab` from WITHIN the boot script, immediately after the
     // `kernelProcess(application_controller)` directive creates the table. On

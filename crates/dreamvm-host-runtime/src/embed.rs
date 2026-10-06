@@ -1157,12 +1157,20 @@ fn boot_applications(
         }));
     }
 
+    let script = BootScript {
+        name: "embedded_applications".into(),
+        version: "1.0".into(),
+        instructions,
+    };
+    let init_args = std::sync::Arc::clone(&*scheduler.init_args());
+    scheduler.set_init_args(
+        init_args
+            .as_ref()
+            .clone()
+            .with_script_id(script.name.clone(), script.version.clone()),
+    );
     BootExecutor::new(scheduler)
-        .run(&BootScript {
-            name: "embedded_applications".into(),
-            version: "1.0".into(),
-            instructions,
-        })
+        .run(&script)
         .map_err(|source| BootError::from(BeamBootError::from_application_boot(source)))
 }
 

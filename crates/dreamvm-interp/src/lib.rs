@@ -427,6 +427,8 @@ pub struct InitArgs {
     /// The CLI resolves this before BEAM code runs so the BIF dispatch path
     /// never performs a synchronous filesystem query on a scheduler thread.
     script_name: Option<String>,
+    /// Actual boot header identity; absent before a boot script is loaded.
+    script_id: Option<Arc<(String, String)>>,
     /// Select the interactive Erlang shell path documented in
     /// `docs/design/observability/interactive-erl-shell.md`.
     ///
@@ -499,6 +501,7 @@ impl InitArgs {
             ordered_flags,
             plain_arguments: Vec::new(),
             script_name: None,
+            script_id: None,
             interactive_shell: false,
             node_name_mode: None,
 
@@ -528,6 +531,14 @@ impl InitArgs {
     /// Return the concrete `.boot` path prepared during runtime startup.
     pub fn script_name(&self) -> Option<&str> {
         self.script_name.as_deref()
+    }
+
+    /// Attach the actual boot script name and version returned by
+    /// `init:script_id/0`. Helper scripts must not replace this identity.
+    /// Before an owning boot script is loaded, the result is OTP's `[]`.
+    pub fn with_script_id(mut self, name: String, version: String) -> Self {
+        self.script_id = Some(Arc::new((name, version)));
+        self
     }
 
     /// Mark this `InitArgs` as describing an interactive-shell boot.
@@ -15425,6 +15436,7 @@ enum ResidentCompatibilityBuildAnswer {
     Atom(erly_symbols::Atom),
     SystemLogger(dreamvm_bif_erlang::vm_registries::SystemLoggerDestination),
     Charlist(String),
+    ScriptId(Option<Arc<(String, String)>>),
     StringList(Arc<[String]>),
     InitGetArguments(Vec<(erly_symbols::Atom, Vec<String>)>),
     FetchLoaded(Arc<selected_init_loaded::FetchLoaded>),
@@ -15720,6 +15732,14 @@ impl ResidentCompatibilityBuildAnswer {
                     }
                     dreamvm_bif_erlang::vm_registries::SystemLoggerDestination::Pid(pid) => {
                         builder.pid(pid.clone())?
+                    }
+                },
+                Self::ScriptId(identity) => match identity {
+                    None => builder.nil()?,
+                    Some(identity) => {
+                        let name = build_compatibility_charlist(builder, &identity.0)?;
+                        let version = build_compatibility_charlist(builder, &identity.1)?;
+                        builder.tuple(&[name, version])?
                     }
                 },
                 Self::Charlist(value) => build_compatibility_charlist(builder, value)?,
@@ -61263,6 +61283,37 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             domain,
                             func_name == "set_configfd",
                         )
+                        .and_then(|()| self.finish_resident_stateless_bif_replay()),
+                );
+            }
+            if func_name == "script_id" && arity == 0 {
+                let site = if is_tail {
+                    ResidentStatelessBifSite::CallExtOnly
+                } else {
+                    ResidentStatelessBifSite::CallExt
+                };
+                let owner = self.cur_module.owner().dispatch_borrow();
+                trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+                if self
+                    .process
+                    .selected_compatibility_build_replay_ready(site, is_tail, &owner)
+                {
+                    return Some(
+                        self.process
+                            .replay_selected_compatibility_build(site, is_tail, owner)
+                            .and_then(|()| self.finish_resident_stateless_bif_replay()),
+                    );
+                }
+                let identity = self
+                    .proc_ctx
+                    .as_deref()
+                    .and_then(|ctx| ctx.init_args.as_deref())
+                    .and_then(|args| args.script_id.as_ref())
+                    .map(Arc::clone);
+                let answer = ResidentCompatibilityBuildAnswer::ScriptId(identity);
+                return Some(
+                    self.process
+                        .prepare_selected_compatibility_build(site, is_tail, owner, answer)
                         .and_then(|()| self.finish_resident_stateless_bif_replay()),
                 );
             }
