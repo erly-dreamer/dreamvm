@@ -144,7 +144,15 @@ fn tls_acceptor_survives_failed_handshake() {
 
         let result = match sched.run_entry(&entry) {
             Ok(_value) => Ok(()),
-            Err(e) => Err(format!("{e:?}")),
+            Err(dreamvm_interp::InterpError::OwnedUncaughtException(exception)) => {
+                let (class, _, reason, stacktrace) = exception.into_parts();
+                Err(format!(
+                    "{class:?}: reason={:?}, stacktrace={:?}",
+                    dreamvm_etf::owned_to_etf(reason),
+                    dreamvm_etf::owned_to_etf(stacktrace),
+                ))
+            }
+            Err(error) => Err(format!("{error:?}")),
         };
         let _ = tx.send(result);
     });
