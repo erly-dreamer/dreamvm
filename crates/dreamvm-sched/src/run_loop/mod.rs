@@ -3316,6 +3316,22 @@ impl Scheduler {
                 );
             }
         };
+        // Host eval has no BEAM parent from which to inherit I/O routing.
+        // Use the same canonical registered leader as direct boot admission,
+        // before the private runner becomes visible. A missing I/O bootstrap
+        // retains the ordinary self-leader behavior.
+        let atom_table = self.kernel.state().arc_atom_table();
+        let resolve = |name: &str| {
+            atom_table
+                .intern(name)
+                .ok()
+                .and_then(|name| match self.kernel.services.whereis_name(&name) {
+                    Some(RegName::Pid(pid)) => Some(pid),
+                    _ => None,
+                })
+        };
+        let group_leader = resolve("user").or_else(|| resolve("init"));
+        process.prepare_boot_driver(None, group_leader);
         let pid = process.pid().clone();
         let placement = if let Some(home) = admission_home
             && crate::scheduler_set::home_index(

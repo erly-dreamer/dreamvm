@@ -2586,7 +2586,12 @@ owner, a scheduler-private postlease effect waits for the source RunLease,
 process heap, and root borrows to end. It then resolves the exact activated
 module generation, reserves a private child, imports all argument owners into
 the child's X prefix under its proven-empty process inventory, and publishes
-the child only after the import commits. The result route is one-shot and
+the child only after the import commits. Before publication, the private
+runner receives the canonical registered `user` group leader, or `init` while
+kernel I/O is still booting. This preserves host evaluation's standard I/O
+route instead of making the transient runner its own I/O target. With neither
+name registered, the existing self-leader default remains unchanged.
+The result route is one-shot and
 returns owned value, reason, and stacktrace roles without a resident-word or
 legacy term bridge. Deadline expiry wins before child publication or result
 delivery, removes the route, and kills a published runner without replay.
