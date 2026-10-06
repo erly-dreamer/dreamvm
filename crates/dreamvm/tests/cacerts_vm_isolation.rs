@@ -46,7 +46,7 @@ fn large_bundle() -> tempfile::NamedTempFile {
 }
 
 #[test]
-fn ca_load_and_cached_get_let_the_scheduler_run_other_processes() {
+fn ca_load_runs_siblings_and_cached_get_returns_the_complete_graph() {
     let vm = boot();
     let bundle = large_bundle();
     let path = bundle.path().to_string_lossy().into_owned();
@@ -63,10 +63,10 @@ fn ca_load_and_cached_get_let_the_scheduler_run_other_processes() {
     assert_eq!(loaded.as_str(), "ok");
     assert!(
         load_ticks > 0,
-        "cacerts_load/1 must park while filesystem and decode work runs"
+        "a sibling must run while cacerts_load/1 reads and decodes the bundle"
     );
 
-    let (count, get_ticks): (i64, i64) = vm
+    let (count, _get_ticks): (i64, i64) = vm
         .node()
         .eval_blocking(
             "cacerts_vm_isolation_probe",
@@ -76,16 +76,15 @@ fn ca_load_and_cached_get_let_the_scheduler_run_other_processes() {
         )
         .expect("read the cached CA bundle");
     assert_eq!(count, 1024);
-    assert!(
-        get_ticks > 0,
-        "cached cacerts_get/0 must park while certificate decoding runs"
-    );
+    // OTP pubkey_os_cacerts:get/0 returns the persistent certificate graph
+    // directly. A cache hit does not decode or park; the pinned OTP probe can
+    // return zero sibling ticks while still returning the complete graph.
 
     assert_eq!(vm.shutdown(), ShutdownOutcome::Drained);
 }
 
 #[test]
-fn cancelled_ca_load_does_not_publish_worker_output() {
+fn cancelled_ca_load_does_not_replace_the_cache() {
     let vm = boot();
     let bundle = large_bundle();
     let seed = fixture_path();
@@ -99,10 +98,10 @@ fn cancelled_ca_load_does_not_publish_worker_output() {
             &[seed, replacement],
             Duration::from_secs(20),
         )
-        .expect("kill a parked CA loader and read the surviving cache");
+        .expect("kill a CA loader and read the surviving cache");
     assert_eq!(
         count, 2,
-        "a cancelled worker must not replace the cache selected by its dead caller"
+        "a killed loader must not replace the cache selected by its dead caller"
     );
 
     assert_eq!(vm.shutdown(), ShutdownOutcome::Drained);

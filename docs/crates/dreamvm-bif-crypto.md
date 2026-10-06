@@ -474,15 +474,20 @@ their directness and baseline reduction charges are pinned by scheduler-class
 tests so a future change is deliberate rather than an inference from perceived
 algorithm cost.
 
-Under the selected term-heap boundary, parked RSA generation and PBKDF2 own
-only typed byte results, while CA-store work owns typed X.509 results and DER
-snapshots. A single-use completion recipe constructs each result after the
-scheduler rejoins the exact destination process. CA loads reserve their cache
-transaction before worker admission and publish only after the result commits.
-The transaction reservation does not outrank another operation's successful
-cache mutation. Low-level failures retain OTP's bare `error` reason, and
-cancellation or worker death retains the existing `rust_panic` exception. The native result boundary does not publish process-resident words from a
-worker or retain an alternate owning-term fallback.
+Parked RSA generation and PBKDF2 requests own only typed byte results. A
+single-use completion recipe constructs each result after the scheduler
+rejoins the exact destination process. Low-level failures retain OTP's bare
+`error` reason, and cancellation or worker death retains the existing
+`rust_panic` exception. The native result boundary does not publish
+process-resident words from a worker or retain an alternate owning-term
+fallback.
+
+CA-store work executes through OTP's BEAM wrappers and the VM's ordinary
+persistent-term authority. Loads read and decode certificates before storing
+the result; cache hits return that stored graph without decoding it again.
+There is no native CA worker, separate cache transaction, or cache-hit parking
+requirement. The real-BEAM VM tests retain load progress, complete cached
+results, cancellation, and VM isolation evidence.
 
 The crate forbids unsafe Rust. The optional OpenSSL crate contains its FFI
 behind its safe public API. Secret-bearing resources should avoid accidental
