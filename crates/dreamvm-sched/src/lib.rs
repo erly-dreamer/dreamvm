@@ -130,6 +130,10 @@ mod process_kernel;
 // runnable-lane authority.
 mod resident_store;
 
+#[cfg(feature = "beam")]
+mod compiled_native_child;
+#[cfg(feature = "beam")]
+mod selected_native_spawn;
 mod selected_timer_arm;
 #[cfg(feature = "beam")]
 mod selected_tracer_callback;
@@ -138,6 +142,13 @@ mod selected_tracer_event;
 #[cfg(feature = "beam")]
 mod selected_tracer_event_document;
 mod spawn_child;
+#[cfg(feature = "beam")]
+#[doc(hidden)]
+pub use compiled_native_child::{
+    SelectedNativeChildFactories, SelectedNativeChildFactoryRefusal,
+    SelectedNativeChildFactoryRefusalKind, SelectedNativeChildFailure,
+    SelectedNativeChildInitialization, SelectedNativeChildPlan,
+};
 
 #[cfg(feature = "beam")]
 #[doc(hidden)]

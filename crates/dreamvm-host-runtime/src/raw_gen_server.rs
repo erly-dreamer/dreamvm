@@ -71,6 +71,8 @@ pub use erly_genserver_core::{
 pub struct Context<'a> {
     host_op_tx: &'a RuntimeHostEffects,
     service_pid: &'a DreamPid,
+    #[cfg(feature = "beam")]
+    runtime: &'a RawServiceRuntime,
     _callback_scope: PhantomData<Rc<()>>,
 }
 
@@ -90,8 +92,211 @@ impl<'a> Context<'a> {
                 .service_pid
                 .as_ref()
                 .expect("raw callback context is bound before callbacks run"),
+            #[cfg(feature = "beam")]
+            runtime: &router.runtime,
             _callback_scope: PhantomData,
         }
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn os_monitor_state(&self) -> &dreamvm_resources::os_monitor::OsMonitorState {
+        &self.runtime.os_monitor
+    }
+
+    #[cfg(feature = "beam")]
+    fn spawn_blocking_owned<T, OP, C>(
+        &self,
+        service: &'static str,
+        op: OP,
+        complete: C,
+    ) -> Result<(), dreamvm_resources::native_trap::BlockingSubmitError>
+    where
+        T: Send + 'static,
+        OP: FnOnce(dreamvm_resources::cancel::CancelToken) -> T + Send + 'static,
+        C: FnOnce(Option<T>) + Send + 'static,
+    {
+        use dreamvm_resources::native_trap::BlockingSubmitError;
+        let runtime = self
+            .runtime
+            .handle
+            .as_ref()
+            .ok_or(BlockingSubmitError::Closed)?;
+        let mut lifetime = self
+            .runtime
+            .cancellation
+            .clone()
+            .ok_or(BlockingSubmitError::Closed)?;
+        if *lifetime.borrow() {
+            return Err(BlockingSubmitError::Closed);
+        }
+        let cancel = dreamvm_resources::cancel::CancelToken::new();
+        let task = dreamvm_resources::native_trap::submit_blocking_with(
+            Some(Arc::clone(&self.runtime.blocking_pool)),
+            cancel.clone(),
+            op,
+        )?;
+        let exit_route = self.host_op_tx.auxiliary_exit_route(self.service_pid);
+        crate::supervise::spawn_supervised(runtime, service, Some(exit_route), async move {
+            let _cancel_on_drop = dreamvm_resources::cancel::CancelOnDrop::new(cancel);
+            if *lifetime.borrow() {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = lifetime.changed() => {}
+                result = task => complete(result),
+            }
+        });
+        Ok(())
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn spawn_blocking_message<T, OP, B>(
+        &self,
+        service: &'static str,
+        op: OP,
+        build: B,
+    ) -> Result<(), dreamvm_resources::native_trap::BlockingSubmitError>
+    where
+        T: Send + 'static,
+        OP: FnOnce(dreamvm_resources::cancel::CancelToken) -> T + Send + 'static,
+        B: FnOnce(Option<T>) -> EtfTerm + Send + 'static,
+    {
+        let host_op_tx = self.host_op_tx.clone();
+        let service_pid = self.service_pid.clone();
+        self.spawn_blocking_owned(service, op, move |result| {
+            let message = build(result);
+            if let Ok(source) =
+                SelectedHostSendSource::from_etf(&message, host_op_tx.identity_domain())
+            {
+                let _ = host_op_tx.send_selected_host_source(
+                    service_pid.clone(),
+                    SendDest::LocalPid(service_pid),
+                    source,
+                );
+            }
+        })
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn spawn_blocking_reply<T, OP, B>(
+        &self,
+        service: &'static str,
+        reply_to: ReplyTo,
+        op: OP,
+        build: B,
+    ) -> Result<(), dreamvm_resources::native_trap::BlockingSubmitError>
+    where
+        T: Send + 'static,
+        OP: FnOnce(dreamvm_resources::cancel::CancelToken) -> T + Send + 'static,
+        B: FnOnce(Option<T>) -> EtfTerm + Send + 'static,
+    {
+        // Admission failure still consumes the original reply capability once.
+        let fallback_to = reply_to;
+        let runtime = self.runtime.handle.as_ref();
+        let lifetime = self.runtime.cancellation.clone();
+        let (Some(runtime), Some(mut lifetime)) = (runtime, lifetime) else {
+            let _ = fallback_to.reply(build(None));
+            return Err(dreamvm_resources::native_trap::BlockingSubmitError::Closed);
+        };
+        if *lifetime.borrow() {
+            let _ = fallback_to.reply(build(None));
+            return Err(dreamvm_resources::native_trap::BlockingSubmitError::Closed);
+        }
+        let cancel = dreamvm_resources::cancel::CancelToken::new();
+        let task = match dreamvm_resources::native_trap::submit_blocking_with(
+            Some(Arc::clone(&self.runtime.blocking_pool)),
+            cancel.clone(),
+            op,
+        ) {
+            Ok(task) => task,
+            Err(error) => {
+                let _ = fallback_to.reply(build(None));
+                return Err(error);
+            }
+        };
+        let exit_route = self.host_op_tx.auxiliary_exit_route(self.service_pid);
+        crate::supervise::spawn_supervised(runtime, service, Some(exit_route), async move {
+            let _cancel_on_drop = dreamvm_resources::cancel::CancelOnDrop::new(cancel);
+            tokio::select! {
+                biased;
+                _ = lifetime.changed() => {}
+                result = task => {
+                    let _ = fallback_to.reply(build(result));
+                }
+            }
+        });
+        Ok(())
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn request_largest_process_memory(
+        &mut self,
+        tag: EtfTerm,
+    ) -> Result<(), EffectError> {
+        let Some(query) = self.runtime.query.clone() else {
+            return Err(EffectError::VmStopped);
+        };
+        let Some(runtime) = self.runtime.handle.as_ref() else {
+            return Err(EffectError::VmStopped);
+        };
+        let Some(mut lifetime) = self.runtime.cancellation.clone() else {
+            return Err(EffectError::VmStopped);
+        };
+        if *lifetime.borrow() {
+            return Err(EffectError::VmStopped);
+        }
+        let effects = self.host_op_tx.clone();
+        let pid = self.service_pid.clone();
+        let exit_route = effects.auxiliary_exit_route(&pid);
+        crate::supervise::spawn_supervised(
+            runtime,
+            "memsup largest process",
+            Some(exit_route),
+            async move {
+                let result = tokio::select! {
+                    biased;
+                    _ = lifetime.changed() => return,
+                    result = query.largest_process_memory() => result,
+                };
+                let worst = match result {
+                    Ok(Some((worst_pid, bytes))) => {
+                        let value = if let Ok(bytes) = i32::try_from(bytes) {
+                            EtfTerm::Integer(bytes)
+                        } else {
+                            let encoded = (bytes as u64).to_le_bytes();
+                            let used = encoded
+                                .iter()
+                                .rposition(|byte| *byte != 0)
+                                .map_or(0, |i| i + 1);
+                            EtfTerm::BigInt(erly_etf::BigInt {
+                                sign: erly_etf::Sign::Positive,
+                                digits: encoded[..used].to_vec(),
+                            })
+                        };
+                        EtfTerm::Tuple(vec![EtfTerm::Pid(worst_pid.to_erly()), value])
+                    }
+                    Ok(None) => {
+                        EtfTerm::Tuple(vec![EtfTerm::Pid(pid.to_erly()), EtfTerm::Integer(0)])
+                    }
+                    Err(_) => EtfTerm::Tuple(vec![
+                        EtfTerm::Atom(erly_symbols::Atom::known("error")),
+                        EtfTerm::Atom(erly_symbols::Atom::known("scheduler_stopped")),
+                    ]),
+                };
+                let message = EtfTerm::Tuple(vec![tag, worst]);
+                if let Ok(source) =
+                    SelectedHostSendSource::from_etf(&message, effects.identity_domain())
+                {
+                    let _ = effects.send_selected_host_source(
+                        pid.clone(),
+                        SendDest::LocalPid(pid),
+                        source,
+                    );
+                }
+            },
+        );
+        Ok(())
     }
 
     /// This service's BEAM pid.
@@ -771,11 +976,23 @@ pub trait Hibernate: GenServer {
 }
 
 #[derive(Clone)]
+#[cfg(feature = "beam")]
+struct RawServiceRuntime {
+    handle: Option<Handle>,
+    query: Option<dreamvm_node_substrate::QueryHandle>,
+    blocking_pool: Arc<dreamvm_resources::blocking_pool::BlockingPoolAccounting>,
+    os_monitor: Arc<dreamvm_resources::os_monitor::OsMonitorState>,
+    cancellation: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+#[derive(Clone)]
 pub(crate) struct ReplyRouter {
     host_op_tx: RuntimeHostEffects,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
     service_pid: Option<DreamPid>,
+    #[cfg(feature = "beam")]
+    runtime: RawServiceRuntime,
 }
 
 impl ReplyRouter {
@@ -786,6 +1003,16 @@ impl ReplyRouter {
             pid_gen: sched.arc_pid_gen(),
             atom_table: sched.arc_atom_table(),
             service_pid: None,
+            #[cfg(feature = "beam")]
+            runtime: RawServiceRuntime {
+                handle: Some(runtime.clone()),
+                query: Some(dreamvm_node_substrate::QueryHandle::new(
+                    sched.substrate_query_sender(),
+                )),
+                blocking_pool: Arc::clone(&sched.vm_registries().blocking_pool),
+                os_monitor: Arc::clone(&sched.vm_registries().os_monitor),
+                cancellation: None,
+            },
         }
     }
 
@@ -799,7 +1026,20 @@ impl ReplyRouter {
             pid_gen: resident.pid_generator(),
             atom_table: resident.atom_table(),
             service_pid: None,
+            #[cfg(feature = "beam")]
+            runtime: RawServiceRuntime {
+                handle: Some(runtime.clone()),
+                query: Some(resident.query_handle()),
+                blocking_pool: resident.blocking_pool_accounting(),
+                os_monitor: resident.os_monitor_state(),
+                cancellation: None,
+            },
         }
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn bind_cancellation(&mut self, cancellation: tokio::sync::watch::Receiver<bool>) {
+        self.runtime.cancellation = Some(cancellation);
     }
 
     pub(crate) fn bind_pid(&mut self, pid: &ErlPid) {
@@ -865,6 +1105,14 @@ mod context_tests {
             pid_gen: Arc::new(PidGenerator::new()),
             atom_table: Arc::new(AtomTable::new(1_024)),
             service_pid: None,
+            #[cfg(feature = "beam")]
+            runtime: RawServiceRuntime {
+                handle: None,
+                query: None,
+                blocking_pool: Arc::default(),
+                os_monitor: Arc::default(),
+                cancellation: None,
+            },
         };
         router.bind_pid(&service_pid.to_erly());
         (router, rx, table)

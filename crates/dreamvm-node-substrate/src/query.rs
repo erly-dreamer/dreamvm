@@ -97,6 +97,77 @@ pub struct MemoryQueryAggregation {
     state: Mutex<MemoryQueryAggregationState>,
 }
 
+/// Scalar, identity-qualified largest-process result for one monitoring read.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct LargestProcessMemoryAggregation {
+    state: Mutex<LargestProcessMemoryState>,
+}
+
+#[derive(Debug)]
+struct LargestProcessMemoryState {
+    remaining: usize,
+    largest: Option<(DreamPid, usize)>,
+    reply: Option<QueryReply<Option<(DreamPid, usize)>>>,
+}
+
+impl LargestProcessMemoryAggregation {
+    /// Admit the original reply for all scheduler homes.
+    #[must_use]
+    pub fn new(count: usize, reply: QueryReply<Option<(DreamPid, usize)>>) -> Self {
+        assert!(count > 0, "a memory query has at least one home");
+        Self {
+            state: Mutex::new(LargestProcessMemoryState {
+                remaining: count,
+                largest: None,
+                reply: Some(reply),
+            }),
+        }
+    }
+
+    /// Add one home's exact largest live process; ties prefer the smaller PID.
+    pub fn contribute(&self, part: Option<(DreamPid, usize)>) {
+        let mut state = self.state.lock().expect("largest-process query poisoned");
+        if state.reply.is_none() || state.remaining == 0 {
+            return;
+        }
+        if let Some((pid, bytes)) = part {
+            let replace = state.largest.as_ref().is_none_or(|(current, size)| {
+                bytes > *size
+                    || (bytes == *size
+                        && (pid.id(), pid.serial()) < (current.id(), current.serial()))
+            });
+            if replace {
+                state.largest = Some((pid, bytes));
+            }
+        }
+        state.remaining -= 1;
+        let completed = if state.remaining == 0 {
+            state
+                .reply
+                .take()
+                .map(|reply| (reply, state.largest.take()))
+        } else {
+            None
+        };
+        drop(state);
+        if let Some((reply, largest)) = completed {
+            let _ = reply.send(largest);
+        }
+    }
+
+    /// Fail closed when one home cannot contribute; never publish a subtotal.
+    pub fn fail(&self) {
+        let reply = self
+            .state
+            .lock()
+            .expect("largest-process query poisoned")
+            .reply
+            .take();
+        drop(reply);
+    }
+}
+
 /// Shared completion state for a node-wide process-list query.
 ///
 /// This is public only because it travels in the public [`SubstrateQuery`]
@@ -557,6 +628,23 @@ impl QueryHandle {
         reply_rx.recv().map_err(|_| QueryError::SchedulerStopped)
     }
 
+    /// Read the largest live process using every scheduler's resident authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryError::SchedulerStopped`] if any home cannot answer.
+    /// A missing contribution never becomes an apparently valid local result.
+    #[doc(hidden)]
+    pub async fn largest_process_memory(&self) -> Result<Option<(DreamPid, usize)>, QueryError> {
+        let (reply, reply_rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(SubstrateQuery::LargestProcessMemory {
+                reply: reply.into(),
+            })
+            .map_err(|_| QueryError::SchedulerStopped)?;
+        reply_rx.await.map_err(|_| QueryError::SchedulerStopped)
+    }
+
     /// Read node-wide process memory totals.
     ///
     /// # Errors
@@ -848,6 +936,19 @@ pub enum SubstrateQuery {
         reply: QueryReply<Result<usize, AllocatorObservationFailure>>,
     },
 
+    /// Largest live process across every original scheduler home.
+    #[doc(hidden)]
+    LargestProcessMemory {
+        /// Original async or blocking query completion.
+        reply: QueryReply<Option<(DreamPid, usize)>>,
+    },
+    /// One scheduler's scalar contribution to the original memory read.
+    #[doc(hidden)]
+    LargestProcessMemoryPart {
+        /// Original all-home completion, failed if any home withdraws.
+        aggregation: Arc<LargestProcessMemoryAggregation>,
+    },
+
     /// Node-wide process-tier memory aggregates.
     Memory {
         /// The one-shot reply channel the scheduler fills with the aggregates.
@@ -890,6 +991,8 @@ impl SubstrateQuery {
             | Self::BreakInfoPart { .. }
             | Self::Registered { .. }
             | Self::Nodes { .. }
+            | Self::LargestProcessMemory { .. }
+            | Self::LargestProcessMemoryPart { .. }
             | Self::Memory { .. }
             | Self::MemoryPart { .. } => None,
         }

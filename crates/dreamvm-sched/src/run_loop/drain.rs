@@ -928,14 +928,18 @@ impl Scheduler {
         {
             return true;
         }
-        match self.kernel.drain_selected_resident_staging_with_tracer_context(
-            observer,
-            Some(&mut self.io.port_table),
-            &crate::selected_tracer_event::SelectedTracerEventContext::new(&self.env),
-            self.id.0,
-        ) {
+        match self
+            .kernel
+            .drain_selected_resident_staging_with_tracer_context(
+                observer,
+                Some(&mut self.io.port_table),
+                &crate::selected_tracer_event::SelectedTracerEventContext::new(&self.env),
+                self.id.0,
+            ) {
             crate::process_kernel::ResidentStagedDrainOutcome::Missing => true,
-            crate::process_kernel::ResidentStagedDrainOutcome::Drained { retirement_incident } => {
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained {
+                retirement_incident,
+            } => {
                 if retirement_incident {
                     tracing::error!(target: "dreamvm_sched::port_delivery",
                         "older Port-DOWN arrival prefix contains a retirement incident");
@@ -1712,7 +1716,10 @@ impl Scheduler {
                         dreamvm_process::Process::pending_selected_introspect_requires_resume,
                     )
                     .unwrap_or(false);
-            match self.kernel.complete_parked_selected_introspect(pid, Some(&self.io.port_table)) {
+            match self
+                .kernel
+                .complete_parked_selected_introspect(pid, Some(&self.io.port_table))
+            {
                 Ok(true) => {
                     if resume_target && !trap_parked_requester {
                         self.kernel.with_rescheduled_resident_mut(pid, |process| {
@@ -2097,7 +2104,7 @@ impl Scheduler {
                 Some(true),
                 &mut self.io.port_table,
                 &self.env.socket_delivery_registry,
-);
+            );
             // A selected owner exit can retain the resident while terminal
             // preparation retries. Terminal selection prevents bytecode
             // resumption; physical presence must not publish an ordinary wake.
@@ -2320,14 +2327,14 @@ impl Scheduler {
                 Some(true),
                 &mut self.io.port_table,
                 &self.env.socket_delivery_registry,
-);
+            );
         } else {
             self.kernel.drain_selected_process_signals_with_ports(
                 pid,
                 Some(false),
                 &mut self.io.port_table,
                 &self.env.socket_delivery_registry,
-);
+            );
         }
 
         if self
@@ -2754,7 +2761,7 @@ impl Scheduler {
             CrossSchedSignal::PortMonitorDown(down) => {
                 let (target, mref, object, reason) = down.into_parts();
                 let down = dreamvm_port::PortMonitorDown {
-                owner_exit_receipt: None,
+                    owner_exit_receipt: None,
                     observer: target,
                     mref,
                     object: match object {
@@ -3241,10 +3248,12 @@ impl Scheduler {
     /// Fold queued signals into the mailbox of a native process that has no
     /// interpreter loop of its own. Rust hosts and fibers share this path.
     fn drain_native_process_signals(&mut self, pid: &DreamPid) {
-        self.kernel
-            .drain_selected_process_signals_with_ports(pid, None, &mut self.io.port_table,
-                &self.env.socket_delivery_registry,
-);
+        self.kernel.drain_selected_process_signals_with_ports(
+            pid,
+            None,
+            &mut self.io.port_table,
+            &self.env.socket_delivery_registry,
+        );
 
         if self.kernel.resident_has_pending_relationship_trace(pid)
             || self
@@ -3448,11 +3457,17 @@ impl Scheduler {
             };
             match req.into_kind() {
                 crate::spawn_child::SpawnChildRequestKind::BeamBirthRelease {
-                    pid, generation, drive_gate, acknowledgement,
+                    pid,
+                    generation,
+                    drive_gate,
+                    acknowledgement,
                 } => {
                     let mut acknowledgement = Some(acknowledgement);
                     self.kernel.release_selected_beam_birth(
-                        &pid, generation, &drive_gate, &mut acknowledgement,
+                        &pid,
+                        generation,
+                        &drive_gate,
+                        &mut acknowledgement,
                     );
                     // Stale/missing target sources retire here, outside a lease.
                     drop(acknowledgement);
@@ -3464,7 +3479,9 @@ impl Scheduler {
                         drop(source);
                         continue;
                     }
-                    let result = self.kernel.admit_selected_beam_birth(source, cleanup.clone());
+                    let result = self
+                        .kernel
+                        .admit_selected_beam_birth(source, cleanup.clone());
                     // An abandoned accepted receipt closes that exact gated
                     // child through the existing startup cleanup lane.
                     let _ = reply.send(result);
@@ -3973,6 +3990,14 @@ impl Scheduler {
                     .with_resident_ops(|residents| residents.process_summary(&pid));
                 let _ = reply.send(summary);
             }
+            SubstrateQuery::LargestProcessMemory { reply } => {
+                self.kernel.fanout_largest_process_memory_query(
+                    SubstrateQuery::LargestProcessMemory { reply },
+                );
+            }
+            SubstrateQuery::LargestProcessMemoryPart { aggregation } => {
+                aggregation.contribute(self.kernel.largest_local_process_memory());
+            }
             SubstrateQuery::Memory { reply } => {
                 self.kernel
                     .fanout_memory_query(SubstrateQuery::Memory { reply });
@@ -4011,11 +4036,9 @@ impl Scheduler {
             return Err(call);
         };
         let (port, reason, is_close) = match call {
-            ResidentPortCall::Close { port } => (
-                port,
-                OwnedTerm::portable_atom(Atom::known("normal")),
-                true,
-            ),
+            ResidentPortCall::Close { port } => {
+                (port, OwnedTerm::portable_atom(Atom::known("normal")), true)
+            }
             ResidentPortCall::Exit { port, reason } => (port, reason, false),
             other => return Err(other),
         };
@@ -4023,21 +4046,27 @@ impl Scheduler {
             if is_close {
                 ResidentPortCall::Close { port: port.clone() }
             } else {
-                ResidentPortCall::Exit { port: port.clone(), reason }
+                ResidentPortCall::Exit {
+                    port: port.clone(),
+                    reason,
+                }
             }
         };
         let terminal = || {
-            SelectedPortHomeResult::Call(Ok(
-                SelectedPortHomeTerminal::try_new(ResidentPortSettlementPlan::Bool(true))
-                    .unwrap_or_else(|_| unreachable!("an executed close has no deferred effect")),
-            ))
+            SelectedPortHomeResult::Call(Ok(SelectedPortHomeTerminal::try_new(
+                ResidentPortSettlementPlan::Bool(true),
+            )
+            .unwrap_or_else(|_| unreachable!("an executed close has no deferred effect"))))
         };
         let mut prepared = match dreamvm_port::prepare_port_exit_owned(
-            port.clone(), reason, &mut self.io.port_table,
+            port.clone(),
+            reason,
+            &mut self.io.port_table,
         ) {
             Ok(dreamvm_port::SelectedPortExitPreparation::Live(prepared)) => prepared,
             Ok(dreamvm_port::SelectedPortExitPreparation::Missing(reason)) => {
-                let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))).err();
+                let incident =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))).err();
                 let result = if is_close {
                     SelectedPortHomeResult::Call(Err(ResidentPortCallError::Badarg))
                 } else {
@@ -4050,15 +4079,21 @@ impl Scheduler {
                 if error == dreamvm_port::PortIdentityError::Storage {
                     return Err(restore(reason));
                 }
-                let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))).err();
-                return Ok((SelectedPortHomeResult::Call(Err(ResidentPortCallError::Badarg)), incident));
+                let incident =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))).err();
+                return Ok((
+                    SelectedPortHomeResult::Call(Err(ResidentPortCallError::Badarg)),
+                    incident,
+                ));
             }
         };
         if let Some(subject) = broken_link {
             prepared.prepare_broken_link(subject);
         }
         let deliveries = match crate::process_kernel::prepare_selected_port_link_cohort(
-            self.kernel.state(), &prepared, &self.runtime_helper_pid,
+            self.kernel.state(),
+            &prepared,
+            &self.runtime_helper_pid,
         ) {
             Ok(deliveries) => deliveries,
             Err(()) => return Err(restore(prepared.withdraw_original_reason())),
@@ -4077,21 +4112,36 @@ impl Scheduler {
                 }
             };
         }
-        contain!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = self.kernel.services.unregister_port(&port);
-        })));
+        contain!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || {
+                let _ = self.kernel.services.unregister_port(&port);
+            }
+        )));
         for delivery in deliveries {
             contain!(self.kernel.commit_selected_natural_port_exit(delivery));
         }
-        contain!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))));
-        contain!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(replaced_reason))));
+        contain!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(reason)
+        )));
+        contain!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(replaced_reason)
+        )));
         Ok((terminal(), first))
     }
 
     /// Settle the original classic driver independently of its command caller.
     /// Reserve the complete link cohort before withdrawing the live driver.
-    fn apply_classic_driver_failure(&mut self, port: DreamPort, reason: Option<Atom>, emit_closed: bool, closed_receipt: Option<socket_delivery::ClosedSocketNoticeReceipt>) {
-        if !matches!(self.io.port_table.classic_driver_delivery_route(&port), Ok(Some(_))) {
+    fn apply_classic_driver_failure(
+        &mut self,
+        port: DreamPort,
+        reason: Option<Atom>,
+        emit_closed: bool,
+        closed_receipt: Option<socket_delivery::ClosedSocketNoticeReceipt>,
+    ) {
+        if !matches!(
+            self.io.port_table.classic_driver_delivery_route(&port),
+            Ok(Some(_))
+        ) {
             return;
         }
         if emit_closed {
@@ -4100,19 +4150,37 @@ impl Scheduler {
                     Ok(Some(owner)) => owner,
                     _ => return,
                 };
-                let deliveries = self.io.port_table.classic_driver_delivery_route(&port)
-                    .ok().flatten().expect("the same qualified driver route");
-                let (notice, receipt) = match deliveries.prepare_tcp_closed_notice(owner, port.clone()) {
-                    Ok(admitted) => admitted,
-                    Err(_) => {
-                        self.kernel.retain_pending_classic_driver_failure(port, reason, emit_closed, None);
-                        self.arm_selected_native_continuation_retry();
-                        return;
-                    }
-                };
+                let deliveries = self
+                    .io
+                    .port_table
+                    .classic_driver_delivery_route(&port)
+                    .ok()
+                    .flatten()
+                    .expect("the same qualified driver route");
+                let (notice, receipt) =
+                    match deliveries.prepare_tcp_closed_notice(owner, port.clone()) {
+                        Ok(admitted) => admitted,
+                        Err(_) => {
+                            self.kernel.retain_pending_classic_driver_failure(
+                                port,
+                                reason,
+                                emit_closed,
+                                None,
+                            );
+                            self.arm_selected_native_continuation_retry();
+                            return;
+                        }
+                    };
                 // Stage exact progress before the original queue commit can wake.
-                self.kernel.retain_pending_classic_driver_failure(port, reason, emit_closed, Some(receipt));
-                if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notice.commit())) {
+                self.kernel.retain_pending_classic_driver_failure(
+                    port,
+                    reason,
+                    emit_closed,
+                    Some(receipt),
+                );
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notice.commit()))
+                {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
                 self.arm_selected_native_continuation_retry();
@@ -4120,26 +4188,50 @@ impl Scheduler {
             }
             let receipt = closed_receipt.as_ref().expect("same queued closed notice");
             if !receipt.is_published() {
-                if matches!(self.kernel.state().prepare_resident_delivery_route(receipt.owner()), Ok(None))
-                    && let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.env.socket_delivery_registry.complete_missing_tcp_closed_notice(receipt))) {
+                if matches!(
+                    self.kernel
+                        .state()
+                        .prepare_resident_delivery_route(receipt.owner()),
+                    Ok(None)
+                ) && let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.env
+                            .socket_delivery_registry
+                            .complete_missing_tcp_closed_notice(receipt)
+                    }))
+                {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
                 if !receipt.is_published() {
-                    self.kernel.retain_pending_classic_driver_failure(port, reason, emit_closed, closed_receipt);
+                    self.kernel.retain_pending_classic_driver_failure(
+                        port,
+                        reason,
+                        emit_closed,
+                        closed_receipt,
+                    );
                     self.arm_selected_native_continuation_retry();
                     return;
                 }
             }
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            self.kernel.retain_pending_classic_driver_failure(port, reason, emit_closed, closed_receipt);
+            self.kernel.retain_pending_classic_driver_failure(
+                port,
+                reason,
+                emit_closed,
+                closed_receipt,
+            );
             self.arm_selected_native_continuation_retry();
             return;
         };
-        let Some(close_reason) = reason.clone() else { return; };
+        let Some(close_reason) = reason.clone() else {
+            return;
+        };
         let close_reason = OwnedTerm::portable_atom(close_reason);
         let prepared = match dreamvm_port::prepare_port_exit_owned(
-            port.clone(), close_reason, &mut self.io.port_table,
+            port.clone(),
+            close_reason,
+            &mut self.io.port_table,
         ) {
             Ok(dreamvm_port::SelectedPortExitPreparation::Live(prepared)) => prepared,
             Ok(missing @ dreamvm_port::SelectedPortExitPreparation::Missing(_)) => {
@@ -4150,23 +4242,39 @@ impl Scheduler {
             }
             Err(rejection) => {
                 let (_, source) = rejection.into_parts();
-                if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))) {
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)))
+                {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
-                self.kernel.retain_pending_classic_driver_failure(port, reason, emit_closed, closed_receipt);
+                self.kernel.retain_pending_classic_driver_failure(
+                    port,
+                    reason,
+                    emit_closed,
+                    closed_receipt,
+                );
                 self.arm_selected_native_continuation_retry();
                 return;
             }
         };
         let deliveries = match crate::process_kernel::prepare_selected_port_link_cohort(
-            self.kernel.state(), &prepared, &self.runtime_helper_pid,
+            self.kernel.state(),
+            &prepared,
+            &self.runtime_helper_pid,
         ) {
             Ok(deliveries) => deliveries,
             Err(()) => {
-                if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(prepared))) {
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(prepared)))
+                {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
-                self.kernel.retain_pending_classic_driver_failure(port, reason, emit_closed, closed_receipt);
+                self.kernel.retain_pending_classic_driver_failure(
+                    port,
+                    reason,
+                    emit_closed,
+                    closed_receipt,
+                );
                 self.arm_selected_native_continuation_retry();
                 return;
             }
@@ -4182,23 +4290,35 @@ impl Scheduler {
         if let Err(incident) = closed.retire_port_data() {
             crate::host_attachment::retire_panic_contained(incident);
         }
-        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))) {
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason)))
+        {
             crate::host_attachment::retire_panic_contained(incident);
         }
-        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(replaced_reason))) {
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(replaced_reason)))
+        {
             crate::host_attachment::retire_panic_contained(incident);
         }
     }
 
-    #[allow(clippy::result_large_err, reason = "refusal retains the original opaque data source without allocation")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the original opaque data source without allocation"
+    )]
     fn settle_original_home_port_data(
         &mut self,
         call: dreamvm_port::ResidentPortCall,
-    ) -> Result<(
-        dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
-        Option<Box<dyn std::any::Any + Send>>,
-    ), dreamvm_port::ResidentPortCall> {
-        use dreamvm_node_substrate::selected_port_home::{SelectedPortHomeResult, SelectedPortHomeTerminal};
+    ) -> Result<
+        (
+            dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
+            Option<Box<dyn std::any::Any + Send>>,
+        ),
+        dreamvm_port::ResidentPortCall,
+    > {
+        use dreamvm_node_substrate::selected_port_home::{
+            SelectedPortHomeResult, SelectedPortHomeTerminal,
+        };
         use dreamvm_port::{ResidentPortCall, ResidentPortCallError, ResidentPortSettlementPlan};
         let ResidentPortCall::SetData { port, source } = call else {
             return Err(call);
@@ -4209,52 +4329,96 @@ impl Scheduler {
             Missing(dreamvm_term::OwnedTerm),
         }
         let prepared = match self.io.port_table.prepare_port_data_owned(&port, source) {
-            Ok(dreamvm_port::SelectedPortDataPreparation::Prepared(prepared)) =>
-                Prepared::Committed(prepared.commit()),
-            Ok(dreamvm_port::SelectedPortDataPreparation::Missing(source)) => Prepared::Missing(source),
+            Ok(dreamvm_port::SelectedPortDataPreparation::Prepared(prepared)) => {
+                Prepared::Committed(prepared.commit())
+            }
+            Ok(dreamvm_port::SelectedPortDataPreparation::Missing(source)) => {
+                Prepared::Missing(source)
+            }
             Err((error, source)) => Prepared::Refused(error, source),
         };
         // The borrowing preparation guard is gone before any opaque source retires.
         let (result, incident) = match prepared {
             Prepared::Committed(displaced) => {
-                let result = SelectedPortHomeTerminal::try_new(ResidentPortSettlementPlan::Bool(true))
-                    .unwrap_or_else(|_| unreachable!("a Boolean terminal has no deferred effect"));
-                (SelectedPortHomeResult::Call(Ok(result)), displaced.retire().err())
+                let result =
+                    SelectedPortHomeTerminal::try_new(ResidentPortSettlementPlan::Bool(true))
+                        .unwrap_or_else(|_| {
+                            unreachable!("a Boolean terminal has no deferred effect")
+                        });
+                (
+                    SelectedPortHomeResult::Call(Ok(result)),
+                    displaced.retire().err(),
+                )
             }
-            Prepared::Refused(dreamvm_port::PortIdentityError::Storage, source) =>
-                return Err(ResidentPortCall::SetData { port, source }),
+            Prepared::Refused(dreamvm_port::PortIdentityError::Storage, source) => {
+                return Err(ResidentPortCall::SetData { port, source });
+            }
             Prepared::Refused(_, source) | Prepared::Missing(source) => {
-                let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))).err();
-                (SelectedPortHomeResult::Call(Err(ResidentPortCallError::Badarg)), incident)
+                let incident =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))).err();
+                (
+                    SelectedPortHomeResult::Call(Err(ResidentPortCallError::Badarg)),
+                    incident,
+                )
             }
         };
         Ok((result, incident))
     }
 
-    #[allow(clippy::result_large_err, reason = "refusal retains the original Home FIFO head")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the original Home FIFO head"
+    )]
     fn settle_original_home_port_connect(
         &mut self,
         port: &DreamPort,
         call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
-    ) -> Result<(dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
-        Option<Box<dyn std::any::Any + Send>>),
-        dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall> {
-        use dreamvm_node_substrate::selected_port_home::{SelectedPortHomeCall as Call,
-            SelectedPortHomeResult as ResultCall, SelectedPortHomeTerminal};
-        use dreamvm_resources::inet_control::{SelectedPrimitivePortConnectAck as Ack,
-            SelectedPrimitivePortConnectOutcome as Outcome};
+    ) -> Result<
+        (
+            dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
+            Option<Box<dyn std::any::Any + Send>>,
+        ),
+        dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
+    > {
+        use dreamvm_node_substrate::selected_port_home::{
+            SelectedPortHomeCall as Call, SelectedPortHomeResult as ResultCall,
+            SelectedPortHomeTerminal,
+        };
         use dreamvm_port::{ResidentPortCall, ResidentPortCallError, ResidentPortSettlementPlan};
+        use dreamvm_resources::inet_control::{
+            SelectedPrimitivePortConnectAck as Ack, SelectedPrimitivePortConnectOutcome as Outcome,
+        };
         use std::future::Future;
-        let terminal = || ResultCall::Call(Ok(SelectedPortHomeTerminal::try_new(
-            ResidentPortSettlementPlan::Bool(true)).unwrap_or_else(|_| unreachable!("executed connect has no deferred effect"))));
+        let terminal = || {
+            ResultCall::Call(Ok(SelectedPortHomeTerminal::try_new(
+                ResidentPortSettlementPlan::Bool(true),
+            )
+            .unwrap_or_else(|_| unreachable!("executed connect has no deferred effect"))))
+        };
         let call = match call {
-            Call::Call(ResidentPortCall::Connect { port: original, new_owner }) => {
-                let restore = || Call::Call(ResidentPortCall::Connect {port: original.clone(), new_owner: new_owner.clone()});
-                let mut prepared = match self.io.port_table.prepare_port_connect(&original, new_owner.clone()) {
+            Call::Call(ResidentPortCall::Connect {
+                port: original,
+                new_owner,
+            }) => {
+                let restore = || {
+                    Call::Call(ResidentPortCall::Connect {
+                        port: original.clone(),
+                        new_owner: new_owner.clone(),
+                    })
+                };
+                let mut prepared = match self
+                    .io
+                    .port_table
+                    .prepare_port_connect(&original, new_owner.clone())
+                {
                     Ok(Some(prepared)) => prepared,
-                    Ok(None) => return Ok((ResultCall::Call(Err(ResidentPortCallError::Badarg)), None)),
+                    Ok(None) => {
+                        return Ok((ResultCall::Call(Err(ResidentPortCallError::Badarg)), None));
+                    }
                     Err(dreamvm_port::PortIdentityError::Storage) => return Err(restore()),
-                    Err(_) => return Ok((ResultCall::Call(Err(ResidentPortCallError::Badarg)), None)),
+                    Err(_) => {
+                        return Ok((ResultCall::Call(Err(ResidentPortCallError::Badarg)), None));
+                    }
                 };
                 if !prepared.requires_target_service() {
                     match prepared.commit(&mut self.io.port_table) {
@@ -4269,14 +4433,28 @@ impl Scheduler {
                 let grant = match prepared.prepare_target_grant(ack) {
                     Ok(grant) => grant,
                     Err(ack) => {
-                        drop(ack); drop(wait); drop(prepared);
+                        drop(ack);
+                        drop(wait);
+                        drop(prepared);
                         return Err(restore());
                     }
                 };
-                Call::ConnectAwait { prepared, grant: Some(grant), wait, outcome: None, incident: None }
+                Call::ConnectAwait {
+                    prepared,
+                    grant: Some(grant),
+                    wait,
+                    outcome: None,
+                    incident: None,
+                }
             }
-            Call::BangConnect { connected, new_owner } => {
-                let restore = || Call::BangConnect { connected: connected.clone(), new_owner: new_owner.clone() };
+            Call::BangConnect {
+                connected,
+                new_owner,
+            } => {
+                let restore = || Call::BangConnect {
+                    connected: connected.clone(),
+                    new_owner: new_owner.clone(),
+                };
                 let owner = match self.io.port_table.owner_snapshot(port) {
                     Ok(Some(owner)) => owner,
                     Ok(None) => return Ok((terminal(), None)),
@@ -4285,71 +4463,134 @@ impl Scheduler {
                 if owner != connected {
                     let reason = OwnedTerm::portable_atom(Atom::known("badsig"));
                     let delivery = match self.kernel.state().prepare_resident_port_exit(
-                        &owner, &connected, port,
-                        dreamvm_process::PreparedResidentPortExitReason::Abnormal(&reason)) {
-                        dreamvm_process::PreparedResidentPortExit::Ready(delivery) => Some(delivery),
+                        &owner,
+                        &connected,
+                        port,
+                        dreamvm_process::PreparedResidentPortExitReason::Abnormal(&reason),
+                    ) {
+                        dreamvm_process::PreparedResidentPortExit::Ready(delivery) => {
+                            Some(delivery)
+                        }
                         dreamvm_process::PreparedResidentPortExit::Missing => None,
                         dreamvm_process::PreparedResidentPortExit::Retry => return Err(restore()),
                     };
-                    let incident = delivery.and_then(|delivery|
-                        self.kernel.commit_selected_natural_port_exit(delivery).err());
+                    let incident = delivery.and_then(|delivery| {
+                        self.kernel
+                            .commit_selected_natural_port_exit(delivery)
+                            .err()
+                    });
                     return Ok((terminal(), incident));
                 }
-                let mut prepared = match self.io.port_table.prepare_port_bang_connect(port, &connected, new_owner.clone()) {
+                let mut prepared = match self.io.port_table.prepare_port_bang_connect(
+                    port,
+                    &connected,
+                    new_owner.clone(),
+                ) {
                     Ok(Some(prepared)) => prepared,
                     Ok(None) => return Ok((terminal(), None)),
                     Err(dreamvm_port::PortIdentityError::Storage) => return Err(restore()),
                     Err(_) => return Ok((terminal(), None)),
                 };
                 let outcome = prepared.commit_bang_at_home(&mut self.io.port_table);
-                if outcome.accepted { prepared.finish_target_publication(&mut self.io.port_table); }
+                if outcome.accepted {
+                    prepared.finish_target_publication(&mut self.io.port_table);
+                }
                 let mut incident = outcome.incident;
-                if let Err(later) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(prepared))) {
-                    if incident.is_none() { incident = Some(later); }
-                    else { crate::host_attachment::retire_panic_contained(later); }
+                if let Err(later) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(prepared)))
+                {
+                    if incident.is_none() {
+                        incident = Some(later);
+                    } else {
+                        crate::host_attachment::retire_panic_contained(later);
+                    }
                 }
                 return Ok((terminal(), incident));
             }
             call => call,
         };
-        let Call::ConnectAwait { mut prepared, mut grant, mut wait, mut outcome, mut incident } = call else {
+        let Call::ConnectAwait {
+            mut prepared,
+            mut grant,
+            mut wait,
+            mut outcome,
+            mut incident,
+        } = call
+        else {
             return Err(call);
         };
         if let Some(original_grant) = grant.take() {
-            match self.kernel.state().prepare_resident_delivery_route(prepared.target()) {
+            match self
+                .kernel
+                .state()
+                .prepare_resident_delivery_route(prepared.target())
+            {
                 Err(_) => {
-                    return Err(Call::ConnectAwait { prepared, grant: Some(original_grant), wait, outcome, incident });
+                    return Err(Call::ConnectAwait {
+                        prepared,
+                        grant: Some(original_grant),
+                        wait,
+                        outcome,
+                        incident,
+                    });
                 }
                 Ok(None) => {
                     outcome = Some(Outcome::default());
                     drop(original_grant);
                 }
-                Ok(Some(route)) => match route.prepare_primitive_port_connect_grant(original_grant) {
+                Ok(Some(route)) => match route.prepare_primitive_port_connect_grant(original_grant)
+                {
                     Err((route, original_grant)) => {
                         drop(route);
-                        return Err(Call::ConnectAwait { prepared, grant: Some(original_grant), wait, outcome, incident });
+                        return Err(Call::ConnectAwait {
+                            prepared,
+                            grant: Some(original_grant),
+                            wait,
+                            outcome,
+                            incident,
+                        });
                     }
                     Ok(delivery) => {
-                        let publication = self.kernel.with_resident_owner(|owner|
-                            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery));
+                        let publication = self.kernel.with_resident_owner(|owner| {
+                            dreamvm_process::commit_prepared_resident_signal_delivery(
+                                owner, delivery,
+                            )
+                        });
                         if let Err(later) = publication {
-                            if incident.is_none() { incident = Some(later); }
-                            else { crate::host_attachment::retire_panic_contained(later); }
+                            if incident.is_none() {
+                                incident = Some(later);
+                            } else {
+                                crate::host_attachment::retire_panic_contained(later);
+                            }
                         }
                     }
-                }
+                },
             }
         }
         if outcome.is_none() {
             struct HomeConnectWake(Arc<tokio::sync::Notify>);
             impl std::task::Wake for HomeConnectWake {
-                fn wake(self: Arc<Self>) { self.0.notify_one(); }
-                fn wake_by_ref(self: &Arc<Self>) { self.0.notify_one(); }
+                fn wake(self: Arc<Self>) {
+                    self.0.notify_one();
+                }
+                fn wake_by_ref(self: &Arc<Self>) {
+                    self.0.notify_one();
+                }
             }
-            let waker = std::task::Waker::from(Arc::new(HomeConnectWake(Arc::clone(&self.io.sched_inbox_notify))));
+            let waker = std::task::Waker::from(Arc::new(HomeConnectWake(Arc::clone(
+                &self.io.sched_inbox_notify,
+            ))));
             let mut context = std::task::Context::from_waker(&waker);
             match std::pin::Pin::new(&mut wait).poll(&mut context) {
-                std::task::Poll::Pending => return Err(Call::ConnectAwait { prepared, grant, wait, outcome, incident }),
+                std::task::Poll::Pending => {
+                    return Err(Call::ConnectAwait {
+                        prepared,
+                        grant,
+                        wait,
+                        outcome,
+                        incident,
+                    });
+                }
                 std::task::Poll::Ready(result) => outcome = Some(result),
             }
         }
@@ -4359,18 +4600,40 @@ impl Scheduler {
             prepared.finish_target_outcome(result);
             prepared.finish_target_publication(&mut self.io.port_table);
         }
-        let sources = Call::ConnectAwait { prepared, grant, wait, outcome, incident: None };
+        let sources = Call::ConnectAwait {
+            prepared,
+            grant,
+            wait,
+            outcome,
+            incident: None,
+        };
         if let Err(later) = sources.retire() {
-            if incident.is_none() { incident = Some(later); }
-            else { crate::host_attachment::retire_panic_contained(later); }
+            if incident.is_none() {
+                incident = Some(later);
+            } else {
+                crate::host_attachment::retire_panic_contained(later);
+            }
         }
-        Ok((if accepted { terminal() } else { ResultCall::Call(Err(ResidentPortCallError::Badarg)) }, incident))
+        Ok((
+            if accepted {
+                terminal()
+            } else {
+                ResultCall::Call(Err(ResidentPortCallError::Badarg))
+            },
+            incident,
+        ))
     }
 
     /// Admit the complete byte reply before executing one original driver
     /// callback. Once accepted, destination refusal cannot replay this effect.
-    #[allow(clippy::result_large_err, reason = "retry returns the original control source without allocation")]
-    #[allow(clippy::type_complexity, reason = "the executed result and independent first incident remain separate from the original refused bytes")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "retry returns the original control source without allocation"
+    )]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the executed result and independent first incident remain separate from the original refused bytes"
+    )]
     fn settle_original_home_port_control(
         &mut self,
         port: &DreamPort,
@@ -4378,19 +4641,32 @@ impl Scheduler {
         operation: u32,
         data: Vec<u8>,
     ) -> Result<
-        (dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
-         Option<Box<dyn std::any::Any + Send>>),
+        (
+            dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
+            Option<Box<dyn std::any::Any + Send>>,
+        ),
         Vec<u8>,
     > {
         use dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult as ResultSource;
         use dreamvm_port::ResidentPortControlError as Error;
-        let terminal = |result, binary_reply| ResultSource::Control { result, binary_reply };
-        fn retain_incident(first: &mut Option<Box<dyn std::any::Any + Send>>, payload: Box<dyn std::any::Any + Send>) {
-            if first.is_none() { *first = Some(payload); }
-            else { crate::host_attachment::retire_panic_contained(payload); }
+        let terminal = |result, binary_reply| ResultSource::Control {
+            result,
+            binary_reply,
+        };
+        fn retain_incident(
+            first: &mut Option<Box<dyn std::any::Any + Send>>,
+            payload: Box<dyn std::any::Any + Send>,
+        ) {
+            if first.is_none() {
+                *first = Some(payload);
+            } else {
+                crate::host_attachment::retire_panic_contained(payload);
+            }
         }
         if operation == 0x03f1_a318 {
-            let prepared = match self.io.port_table
+            let prepared = match self
+                .io
+                .port_table
                 .prepare_classic_output_subscriptions(port, caller, &data)
             {
                 Ok(prepared) => prepared,
@@ -4400,29 +4676,43 @@ impl Scheduler {
             if let Some(prepared) = prepared {
                 // The response and duplicate notice credits are already admitted.
                 // No table/heap loan exists while quantity and notices commit.
-                return Ok(match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepared.commit())) {
-                    Ok(reply) => (terminal(Ok(reply), false), None),
-                    Err(incident) => (ResultSource::IncidentOnly, Some(incident)),
-                });
+                return Ok(
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        prepared.commit()
+                    })) {
+                        Ok(reply) => (terminal(Ok(reply), false), None),
+                        Err(incident) => (ResultSource::IncidentOnly, Some(incident)),
+                    },
+                );
             }
         }
         if operation == u32::from(b'p') {
-            let prepared = match self.io.port_table.prepare_ip_tracer_control(port, operation) {
+            let prepared = match self
+                .io
+                .port_table
+                .prepare_ip_tracer_control(port, operation)
+            {
                 Ok(prepared) => prepared,
                 Err(Error::SystemLimit) => return Err(data),
                 Err(Error::Badarg) => return Ok((terminal(Err(Error::Badarg), false), None)),
             };
             if let Some(prepared) = prepared {
                 let mut reply = Vec::new();
-                if reply.try_reserve_exact(prepared.reply_bytes().len()).is_err() {
+                if reply
+                    .try_reserve_exact(prepared.reply_bytes().len())
+                    .is_err()
+                {
                     return Err(data);
                 }
                 reply.extend_from_slice(prepared.reply_bytes());
                 let activity = prepared.into_profile_activity();
                 let mut incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let _ = activity.activate();
-                })).err();
-                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity))) {
+                }))
+                .err();
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity)))
+                {
                     retain_incident(&mut incident, payload);
                 }
                 return Ok((terminal(Ok(reply), true), incident));
@@ -4432,50 +4722,80 @@ impl Scheduler {
             // The fixed reply representation bounds every host errno encoding.
             // Destination storage exists before the one-shot host callback.
             let mut reply = Vec::new();
-            if reply.try_reserve_exact(32).is_err() { return Err(data); }
+            if reply.try_reserve_exact(32).is_err() {
+                return Err(data);
+            }
             let parsed_bind = if operation == 0x03f1_a306 {
                 match self.io.port_table.prepare_inet_bind_request(port, &data) {
                     Ok(parsed) => parsed,
                     Err(Error::SystemLimit) => return Err(data),
                     Err(Error::Badarg) => return Ok((terminal(Err(Error::Badarg), false), None)),
                 }
-            } else { None };
+            } else {
+                None
+            };
             let parsed_listen = if operation == 0x03f1_a31b {
                 match self.io.port_table.prepare_inet_listen_request(port, &data) {
                     Ok(parsed) => parsed,
                     Err(Error::SystemLimit) => return Err(data),
                     Err(Error::Badarg) => return Ok((terminal(Err(Error::Badarg), false), None)),
                 }
-            } else { None };
+            } else {
+                None
+            };
             if parsed_bind.is_some() || parsed_listen.is_some() {
-                let activity = match self.io.port_table.prepare_inet_driver_callback_activity(port) {
+                let activity = match self
+                    .io
+                    .port_table
+                    .prepare_inet_driver_callback_activity(port)
+                {
                     Ok(Some(activity)) => activity,
                     Err(Error::SystemLimit) => return Err(data),
-                    Ok(None) | Err(Error::Badarg) => return Ok((terminal(Err(Error::Badarg), false), None)),
+                    Ok(None) | Err(Error::Badarg) => {
+                        return Ok((terminal(Err(Error::Badarg), false), None));
+                    }
                 };
                 let activity = activity.into_profile_activity();
                 let mut incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let _ = activity.activate();
-                })).err();
+                }))
+                .err();
                 let executed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let saved = if let Some(bind) = parsed_bind {
                         let result = match bind {
                             Err(error) => Err(error),
-                            Ok(request) => match self.io.port_table.bind_inet_driver_after_admission(port, &request) {
-                                Ok(Some(dreamvm_bif_inet::InetDriverBindEffectResult::Finished(result))) => result,
-                                Ok(Some(dreamvm_bif_inet::InetDriverBindEffectResult::Stale)) | Ok(None) | Err(_) =>
-                                    Err(dreamvm_bif_inet::InetDriverBindError::BadPort),
+                            Ok(request) => match self
+                                .io
+                                .port_table
+                                .bind_inet_driver_after_admission(port, &request)
+                            {
+                                Ok(Some(
+                                    dreamvm_bif_inet::InetDriverBindEffectResult::Finished(result),
+                                )) => result,
+                                Ok(Some(dreamvm_bif_inet::InetDriverBindEffectResult::Stale))
+                                | Ok(None)
+                                | Err(_) => Err(dreamvm_bif_inet::InetDriverBindError::BadPort),
                             },
                         };
                         crate::process_kernel::SelectedInetControlReply::Bind(
-                            dreamvm_port::SelectedInetBindReply::from_result(result))
+                            dreamvm_port::SelectedInetBindReply::from_result(result),
+                        )
                     } else {
                         let result = match parsed_listen.expect("one parsed callback") {
                             Err(error) => Err(error),
-                            Ok(request) => match self.io.port_table.listen_inet_driver_after_admission(port, &request) {
-                                Ok(Some(dreamvm_bif_inet::InetDriverListenEffectResult::Finished(result))) => result,
-                                Ok(Some(dreamvm_bif_inet::InetDriverListenEffectResult::Stale)) | Ok(None) | Err(_) =>
-                                    Err(dreamvm_bif_inet::InetDriverListenError::BadPort),
+                            Ok(request) => match self
+                                .io
+                                .port_table
+                                .listen_inet_driver_after_admission(port, &request)
+                            {
+                                Ok(Some(
+                                    dreamvm_bif_inet::InetDriverListenEffectResult::Finished(
+                                        result,
+                                    ),
+                                )) => result,
+                                Ok(Some(dreamvm_bif_inet::InetDriverListenEffectResult::Stale))
+                                | Ok(None)
+                                | Err(_) => Err(dreamvm_bif_inet::InetDriverListenError::BadPort),
                             },
                         };
                         crate::process_kernel::SelectedInetControlReply::listen_result(result)
@@ -4489,43 +4809,81 @@ impl Scheduler {
                         ResultSource::IncidentOnly
                     }
                 };
-                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity))) {
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity)))
+                {
                     retain_incident(&mut incident, payload);
                 }
                 return Ok((result, incident));
             }
         }
-        let shutdown = match self.io.port_table.prepare_classic_control_shutdown(port, operation, &data) {
+        let shutdown = match self
+            .io
+            .port_table
+            .prepare_classic_control_shutdown(port, operation, &data)
+        {
             Ok(prepared) => prepared,
             Err(Error::SystemLimit) => return Err(data),
             Err(Error::Badarg) => return Ok((terminal(Err(Error::Badarg), false), None)),
         };
         if let Some(shutdown) = shutdown {
             let (callback, activity) = shutdown.into_parts();
-            let mut incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let _ = activity.activate(); })).err();
-            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback.execute())) {
-                Ok(reply) => terminal(Ok(reply), false),
-                Err(payload) => { retain_incident(&mut incident, payload); ResultSource::IncidentOnly },
-            };
-            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity))) { retain_incident(&mut incident, payload); }
+            let mut incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = activity.activate();
+            }))
+            .err();
+            let result =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback.execute()))
+                {
+                    Ok(reply) => terminal(Ok(reply), false),
+                    Err(payload) => {
+                        retain_incident(&mut incident, payload);
+                        ResultSource::IncidentOnly
+                    }
+                };
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity)))
+            {
+                retain_incident(&mut incident, payload);
+            }
             return Ok((result, incident));
         }
-        let setter = match self.io.port_table.prepare_classic_control_setopts(port, operation, &data) {
+        let setter = match self
+            .io
+            .port_table
+            .prepare_classic_control_setopts(port, operation, &data)
+        {
             Ok(prepared) => prepared,
             Err(Error::SystemLimit) => return Err(data),
             Err(Error::Badarg) => return Ok((terminal(Err(Error::Badarg), false), None)),
         };
         if let Some(setter) = setter {
             let (callback, activity) = setter.into_parts();
-            let mut incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let _ = activity.activate(); })).err();
-            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback.execute())) {
-                Ok(reply) => terminal(Ok(reply), false),
-                Err(payload) => { retain_incident(&mut incident, payload); ResultSource::IncidentOnly },
-            };
-            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity))) { retain_incident(&mut incident, payload); }
+            let mut incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = activity.activate();
+            }))
+            .err();
+            let result =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback.execute()))
+                {
+                    Ok(reply) => terminal(Ok(reply), false),
+                    Err(payload) => {
+                        retain_incident(&mut incident, payload);
+                        ResultSource::IncidentOnly
+                    }
+                };
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity)))
+            {
+                retain_incident(&mut incident, payload);
+            }
             return Ok((result, incident));
         }
-        let query = match self.io.port_table.prepare_classic_control_query(port, operation, &data) {
+        let query = match self
+            .io
+            .port_table
+            .prepare_classic_control_query(port, operation, &data)
+        {
             Ok(prepared) => prepared,
             Err(Error::SystemLimit) => return Err(data),
             Err(Error::Badarg) => return Ok((terminal(Err(Error::Badarg), false), None)),
@@ -4534,13 +4892,20 @@ impl Scheduler {
             let (reply, activity) = query.into_parts();
             let mut incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _ = activity.activate();
-            })).err();
-            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity))) {
+            }))
+            .err();
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity)))
+            {
                 retain_incident(&mut incident, payload);
             }
             return Ok((terminal(Ok(reply), false), incident));
         }
-        let prepared = match self.io.port_table.prepare_inet_driver_control(port, operation, &data) {
+        let prepared = match self
+            .io
+            .port_table
+            .prepare_inet_driver_control(port, operation, &data)
+        {
             Ok(prepared) => prepared,
             Err(Error::SystemLimit) => return Err(data),
             Err(Error::Badarg) => return Ok((terminal(Err(Error::Badarg), false), None)),
@@ -4549,7 +4914,10 @@ impl Scheduler {
             return Ok((terminal(Err(Error::Badarg), false), None));
         };
         let mut reply = Vec::new();
-        if reply.try_reserve_exact(prepared.reply_bytes().len()).is_err() {
+        if reply
+            .try_reserve_exact(prepared.reply_bytes().len())
+            .is_err()
+        {
             return Err(data);
         }
         reply.extend_from_slice(prepared.reply_bytes());
@@ -4567,17 +4935,24 @@ impl Scheduler {
         };
         // The borrowing effect guard is gone before observer or source retirement.
         if let Some(activity) = activity {
-            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let _ = activity.activate(); })) {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = activity.activate();
+            })) {
                 retain_incident(&mut incident, payload);
             }
-            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity))) {
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity)))
+            {
                 retain_incident(&mut incident, payload);
             }
         }
         Ok((result, incident))
     }
 
-    #[allow(clippy::result_large_err, reason = "retry retains the original bang source")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "retry retains the original bang source"
+    )]
     fn settle_original_home_port_bang(
         &mut self,
         port: &DreamPort,
@@ -4585,97 +4960,199 @@ impl Scheduler {
         operation: dreamvm_port::ResidentPortBang,
         data: Option<OwnedTerm>,
         policy: dreamvm_port::ResidentPortCommandPolicy,
-    ) -> Result<(
-        dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
-        Option<Box<dyn std::any::Any + Send>>,
-    ), dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall> {
-        use dreamvm_node_substrate::selected_port_home::{SelectedPortHomeCall as Call,
-            SelectedPortHomeResult as ResultSource, SelectedPortHomeTerminal};
+    ) -> Result<
+        (
+            dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
+            Option<Box<dyn std::any::Any + Send>>,
+        ),
+        dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
+    > {
+        use dreamvm_node_substrate::selected_port_home::{
+            SelectedPortHomeCall as Call, SelectedPortHomeResult as ResultSource,
+            SelectedPortHomeTerminal,
+        };
         use dreamvm_port::{ResidentPortBang as Bang, ResidentPortSettlementPlan as Plan};
-        fn retain_first_panic(result: std::thread::Result<()>, first: &mut Option<Box<dyn std::any::Any + Send>>) {
+        fn retain_first_panic(
+            result: std::thread::Result<()>,
+            first: &mut Option<Box<dyn std::any::Any + Send>>,
+        ) {
             if let Err(incident) = result {
-                if first.is_none() { *first = Some(incident); }
-                else { crate::host_attachment::retire_panic_contained(incident); }
+                if first.is_none() {
+                    *first = Some(incident);
+                } else {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
             }
         }
-        let terminal = || ResultSource::Call(Ok(SelectedPortHomeTerminal::try_new(Plan::Bool(true))
-            .unwrap_or_else(|_| unreachable!("bang callback marker has no deferred effect"))));
+        let terminal = || {
+            ResultSource::Call(Ok(SelectedPortHomeTerminal::try_new(Plan::Bool(true))
+                .unwrap_or_else(|_| {
+                    unreachable!("bang callback marker has no deferred effect")
+                })))
+        };
         let owner = match self.io.port_table.owner_snapshot(port) {
             Ok(Some(owner)) => owner,
-            Err(dreamvm_port::PortIdentityError::Storage) => return Err(Call::Bang {operation, data, policy}),
+            Err(dreamvm_port::PortIdentityError::Storage) => {
+                return Err(Call::Bang {
+                    operation,
+                    data,
+                    policy,
+                });
+            }
             Ok(None) | Err(_) => {
-                let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data))).err();
+                let incident =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data))).err();
                 return Ok((terminal(), incident));
             }
         };
         let connected = match &operation {
-            Bang::Command { connected } | Bang::Close { connected } | Bang::Connect { connected, .. } => Some(connected),
+            Bang::Command { connected }
+            | Bang::Close { connected }
+            | Bang::Connect { connected, .. } => Some(connected),
             Bang::BadSignal => None,
         };
         if connected != Some(&owner) {
             let reason = OwnedTerm::portable_atom(Atom::known("badsig"));
             let delivery = match self.kernel.state().prepare_resident_port_exit(
-                &owner, caller, port, dreamvm_process::PreparedResidentPortExitReason::Abnormal(&reason),
+                &owner,
+                caller,
+                port,
+                dreamvm_process::PreparedResidentPortExitReason::Abnormal(&reason),
             ) {
                 dreamvm_process::PreparedResidentPortExit::Ready(delivery) => Some(delivery),
                 dreamvm_process::PreparedResidentPortExit::Missing => None,
-                dreamvm_process::PreparedResidentPortExit::Retry => return Err(Call::Bang {operation, data, policy}),
+                dreamvm_process::PreparedResidentPortExit::Retry => {
+                    return Err(Call::Bang {
+                        operation,
+                        data,
+                        policy,
+                    });
+                }
             };
-            let mut incident = delivery.and_then(|delivery| self.kernel.commit_selected_natural_port_exit(delivery).err());
-            retain_first_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data))), &mut incident);
+            let mut incident = delivery.and_then(|delivery| {
+                self.kernel
+                    .commit_selected_natural_port_exit(delivery)
+                    .err()
+            });
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data))),
+                &mut incident,
+            );
             return Ok((terminal(), incident));
         }
         match operation {
             Bang::Command { .. } => {
-                let Some(data) = data else { return Ok((terminal(), None)); };
-                self.settle_original_home_port_command(port, caller, Call::BangCommandSource {
-                    data, policy, return_role: dreamvm_port::ResidentPortReturnRole::True,
-                })
+                let Some(data) = data else {
+                    return Ok((terminal(), None));
+                };
+                self.settle_original_home_port_command(
+                    port,
+                    caller,
+                    Call::BangCommandSource {
+                        data,
+                        policy,
+                        return_role: dreamvm_port::ResidentPortReturnRole::True,
+                    },
+                )
             }
-            Bang::Connect { connected, new_owner } => {
-                let mut executed = self.settle_original_home_port_connect(port, Call::BangConnect {connected, new_owner});
+            Bang::Connect {
+                connected,
+                new_owner,
+            } => {
+                let mut executed = self.settle_original_home_port_connect(
+                    port,
+                    Call::BangConnect {
+                        connected,
+                        new_owner,
+                    },
+                );
                 if let Ok((_, incident)) = &mut executed {
-                    retain_first_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data))), incident);
+                    retain_first_panic(
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data))),
+                        incident,
+                    );
                 }
                 executed
             }
             Bang::Close { connected } => {
                 let Ok(handle) = tokio::runtime::Handle::try_current() else {
-                    return Err(Call::Bang {operation: Bang::Close {connected}, data, policy});
+                    return Err(Call::Bang {
+                        operation: Bang::Close { connected },
+                        data,
+                        policy,
+                    });
                 };
                 let prepared = match self.io.port_table.prepare_port_bang_close(port, &connected) {
                     Ok(Some(prepared)) => prepared,
-                    _ => return Err(Call::Bang {operation: Bang::Close {connected}, data, policy}),
+                    _ => {
+                        return Err(Call::Bang {
+                            operation: Bang::Close { connected },
+                            data,
+                            policy,
+                        });
+                    }
                 };
                 let mut deliveries = Vec::new();
-                if deliveries.try_reserve_exact(prepared.links().len()).is_err() {
+                if deliveries
+                    .try_reserve_exact(prepared.links().len())
+                    .is_err()
+                {
                     drop(prepared);
-                    return Err(Call::Bang {operation: Bang::Close {connected}, data, policy});
+                    return Err(Call::Bang {
+                        operation: Bang::Close { connected },
+                        data,
+                        policy,
+                    });
                 }
                 for linked in prepared.links() {
-                    match self.kernel.state().prepare_resident_port_exit(linked, caller, port,
-                        dreamvm_process::PreparedResidentPortExitReason::Normal) {
-                        dreamvm_process::PreparedResidentPortExit::Ready(delivery) => deliveries.push(delivery),
-                        dreamvm_process::PreparedResidentPortExit::Missing => {},
+                    match self.kernel.state().prepare_resident_port_exit(
+                        linked,
+                        caller,
+                        port,
+                        dreamvm_process::PreparedResidentPortExitReason::Normal,
+                    ) {
+                        dreamvm_process::PreparedResidentPortExit::Ready(delivery) => {
+                            deliveries.push(delivery)
+                        }
+                        dreamvm_process::PreparedResidentPortExit::Missing => {}
                         dreamvm_process::PreparedResidentPortExit::Retry => {
                             drop(prepared);
-                            for delivery in deliveries { if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(delivery))) {
-                                crate::host_attachment::retire_panic_contained(incident);
-                            }}
-                            return Err(Call::Bang {operation: Bang::Close {connected}, data, policy});
+                            for delivery in deliveries {
+                                if let Err(incident) =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        drop(delivery)
+                                    }))
+                                {
+                                    crate::host_attachment::retire_panic_contained(incident);
+                                }
+                            }
+                            return Err(Call::Bang {
+                                operation: Bang::Close { connected },
+                                data,
+                                policy,
+                            });
                         }
                     }
                 }
                 let normal = OwnedTerm::portable_atom(Atom::known("normal"));
                 let (closed, _profiled) = prepared.commit(&handle, &normal);
                 let mut incident = closed.retire_port_data().err();
-                retain_first_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _ = self.kernel.services.unregister_port(port);
-                })), &mut incident);
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = self.kernel.services.unregister_port(port);
+                    })),
+                    &mut incident,
+                );
                 for delivery in deliveries {
-                    retain_first_panic(self.kernel.commit_selected_natural_port_exit(delivery), &mut incident);
+                    retain_first_panic(
+                        self.kernel.commit_selected_natural_port_exit(delivery),
+                        &mut incident,
+                    );
                 }
-                retain_first_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data))), &mut incident);
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data))),
+                    &mut incident,
+                );
                 Ok((terminal(), incident))
             }
             Bang::BadSignal => unreachable!("malformed bang selects badsig above"),
@@ -4684,42 +5161,71 @@ impl Scheduler {
 
     /// Qualify driver capability before original iodata traversal, then retain
     /// the same UDP preparation at the original Home FIFO head until admitted.
-    #[allow(clippy::result_large_err, reason = "retry preserves the original command source without allocation")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "retry preserves the original command source without allocation"
+    )]
     fn settle_original_home_port_command(
         &mut self,
         port: &DreamPort,
         caller: &DreamPid,
         call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
     ) -> Result<
-        (dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
-         Option<Box<dyn std::any::Any + Send>>),
+        (
+            dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
+            Option<Box<dyn std::any::Any + Send>>,
+        ),
         dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
     > {
         use dreamvm_node_substrate::selected_port_home::{
+            ClassicDatagramPreparation, ClassicDatagramPreparationProgress as Progress,
             SelectedPortHomeCall as Call, SelectedPortHomeResult as ResultSource,
-            SelectedPortHomeTerminal, ClassicDatagramPreparation,
-            ClassicDatagramPreparationProgress as Progress,
+            SelectedPortHomeTerminal,
         };
         use dreamvm_port::{ResidentPortCallError as Error, ResidentPortSettlementPlan as Plan};
-        let terminal = |result: Result<Plan, Error>| ResultSource::Call(result.map(|plan| {
-            SelectedPortHomeTerminal::try_new(plan)
-                .unwrap_or_else(|_| unreachable!("a completed command has no deferred table effect"))
-        }));
+        let terminal = |result: Result<Plan, Error>| {
+            ResultSource::Call(result.map(|plan| {
+                SelectedPortHomeTerminal::try_new(plan).unwrap_or_else(|_| {
+                    unreachable!("a completed command has no deferred table effect")
+                })
+            }))
+        };
         let retire_source = |result, source: OwnedTerm| {
-            let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))).err();
+            let incident =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))).err();
             (result, incident)
         };
         let (mut preparation, return_role, source) = match call {
             call @ (Call::CommandSource { .. } | Call::BangCommandSource { .. }) => {
                 let bang = matches!(&call, Call::BangCommandSource { .. });
                 let (data, policy, return_role) = match call {
-                    Call::CommandSource { data, policy, return_role }
-                    | Call::BangCommandSource { data, policy, return_role } => (data, policy, return_role),
+                    Call::CommandSource {
+                        data,
+                        policy,
+                        return_role,
+                    }
+                    | Call::BangCommandSource {
+                        data,
+                        policy,
+                        return_role,
+                    } => (data, policy, return_role),
                     _ => unreachable!("qualified original command source"),
                 };
-                let restore = |data| if bang {
-                    Call::BangCommandSource { data, policy, return_role }
-                } else { Call::CommandSource { data, policy, return_role } };
+                let restore = |data| {
+                    if bang {
+                        Call::BangCommandSource {
+                            data,
+                            policy,
+                            return_role,
+                        }
+                    } else {
+                        Call::CommandSource {
+                            data,
+                            policy,
+                            return_role,
+                        }
+                    }
+                };
 
                 if !self.io.port_table.is_port_open(port).unwrap_or(false) {
                     return Ok(retire_source(terminal(Err(Error::Badarg)), data));
@@ -4732,28 +5238,53 @@ impl Scheduler {
                 let decoded = match dreamvm_port::decode_owned_port_iodata(data.clone()) {
                     Ok(decoded) => decoded,
                     Err(Error::SystemLimit) => return Err(restore(data)),
-                    Err(_error) if bang => return self.settle_original_home_port_bang(
-                        port, caller, dreamvm_port::ResidentPortBang::BadSignal, Some(data), policy),
+                    Err(_error) if bang => {
+                        return self.settle_original_home_port_bang(
+                            port,
+                            caller,
+                            dreamvm_port::ResidentPortBang::BadSignal,
+                            Some(data),
+                            policy,
+                        );
+                    }
                     Err(error) => return Ok(retire_source(terminal(Err(error)), data)),
                 };
                 match self.io.port_table.classic_driver_delivery_route(port) {
                     Ok(Some(_)) => {
-                        let command = match self.io.port_table.prepare_classic_driver_command_owned(port, decoded) {
+                        let command = match self
+                            .io
+                            .port_table
+                            .prepare_classic_driver_command_owned(port, decoded)
+                        {
                             Ok(command) => command,
                             Err(_) => return Ok(retire_source(terminal(Err(Error::Badarg)), data)),
                         };
-                        (ClassicDatagramPreparation::new(command, self.io.port_table.identity_domain().clone()), return_role, data)
+                        (
+                            ClassicDatagramPreparation::new(
+                                command,
+                                self.io.port_table.identity_domain().clone(),
+                            ),
+                            return_role,
+                            data,
+                        )
                     }
                     Ok(None) => {
                         // The original admitted actor attributes this callback,
                         // even though its Home executes outside a resident slot.
                         // Native trap admission must not take an off-VM fallback.
                         let _attribution = super::ProcessSlotAttributionGuard::install(
-                            &self.async_bif_vm_state, caller.clone());
+                            &self.async_bif_vm_state,
+                            caller.clone(),
+                        );
                         let result = dreamvm_port::invoke_resident_port_call(
                             dreamvm_port::ResidentPortCall::Command {
-                                port: port.clone(), data: decoded, policy, return_role,
-                            }, &mut self.io.port_table, None,
+                                port: port.clone(),
+                                data: decoded,
+                                policy,
+                                return_role,
+                            },
+                            &mut self.io.port_table,
+                            None,
                         );
                         if matches!(&result, Err(Error::SystemLimit)) {
                             return Err(restore(data));
@@ -4763,22 +5294,51 @@ impl Scheduler {
                     Err(_) => return Ok(retire_source(terminal(Err(Error::Badarg)), data)),
                 }
             }
-            Call::DatagramPreparing { preparation, return_role, source } => (preparation, return_role, source),
+            Call::DatagramPreparing {
+                preparation,
+                return_role,
+                source,
+            } => (preparation, return_role, source),
             call => return Err(call),
         };
-        macro_rules! retry { ($preparation:expr) => { Call::DatagramPreparing { preparation: $preparation, return_role, source } }; }
+        macro_rules! retry {
+            ($preparation:expr) => {
+                Call::DatagramPreparing {
+                    preparation: $preparation,
+                    return_role,
+                    source,
+                }
+            };
+        }
         match preparation.advance(64) {
             Progress::Pending { .. } | Progress::Retry { .. } => return Err(retry!(preparation)),
             Progress::Effect { .. } => {
-                use dreamvm_etf::{SelectedEtfDecodeEffect as Effect, SelectedEtfDecodeEffectResolution as Resolution};
-                let resolution = match preparation.effect().expect("one original pending decode effect") {
+                use dreamvm_etf::{
+                    SelectedEtfDecodeEffect as Effect,
+                    SelectedEtfDecodeEffectResolution as Resolution,
+                };
+                let resolution = match preparation
+                    .effect()
+                    .expect("one original pending decode effect")
+                {
                     Effect::Atom { atom, .. } => {
-                        if self.atom_table().intern(atom.as_str()).is_err() { return Err(retry!(preparation)); }
+                        if self.atom_table().intern(atom.as_str()).is_err() {
+                            return Err(retry!(preparation));
+                        }
                         Resolution::Accepted
                     }
-                    Effect::Export { module, function, arity, .. } => {
+                    Effect::Export {
+                        module,
+                        function,
+                        arity,
+                        ..
+                    } => {
                         if let Some(exports) = self.kernel.state().export_lookup() {
-                            exports.stage_etf_export_entries(&[(module.clone(), function.clone(), *arity)]);
+                            exports.stage_etf_export_entries(&[(
+                                module.clone(),
+                                function.clone(),
+                                *arity,
+                            )]);
                         }
                         Resolution::Accepted
                     }
@@ -4789,9 +5349,17 @@ impl Scheduler {
             }
             Progress::Ready { .. } => {}
         }
-        if preparation.prepare_payload().is_err() { return Err(retry!(preparation)); }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return Err(retry!(preparation)); };
-        let activity = match preparation.activity_source().expect("canonical classic driver has original profile source").reserve() {
+        if preparation.prepare_payload().is_err() {
+            return Err(retry!(preparation));
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Err(retry!(preparation));
+        };
+        let activity = match preparation
+            .activity_source()
+            .expect("canonical classic driver has original profile source")
+            .reserve()
+        {
             Ok(activity) => activity,
             Err(()) => return Err(retry!(preparation)),
         };
@@ -4800,44 +5368,75 @@ impl Scheduler {
             _ => return Ok(retire_source(terminal(Err(Error::Badarg)), source)),
         };
         let notice = if let Some(tag) = preparation.caller_tag() {
-            match deliveries.prepare_inet_reply_notice(caller.clone(), port.clone(), Arc::clone(tag)) {
+            match deliveries.prepare_inet_reply_notice(
+                caller.clone(),
+                port.clone(),
+                Arc::clone(tag),
+            ) {
                 Ok(notice) => Some(notice),
                 Err(_) => return Err(retry!(preparation)),
             }
-        } else { None };
+        } else {
+            None
+        };
         let result = match return_role {
             dreamvm_port::ResidentPortReturnRole::True => Plan::Bool(true),
             dreamvm_port::ResidentPortReturnRole::False => Plan::Bool(false),
             dreamvm_port::ResidentPortReturnRole::Argument(ordinal) => Plan::Argument(ordinal),
-            dreamvm_port::ResidentPortReturnRole::Atom => unreachable!("raw classic driver has no lower fixed-atom return"),
+            dreamvm_port::ResidentPortReturnRole::Atom => {
+                unreachable!("raw classic driver has no lower fixed-atom return")
+            }
         };
         let callback = crate::classic_datagram::prepare_classic_datagram_callback(
-            preparation, notice, activity, &runtime, self.host_op_sender(), port.clone(),
+            preparation,
+            notice,
+            activity,
+            &runtime,
+            self.host_op_sender(),
+            port.clone(),
         );
-        let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback.commit())).err();
+        let incident =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback.commit())).err();
         let (result, later) = retire_source(terminal(Ok(result)), source);
         let incident = match (incident, later) {
             (None, later) => later,
             (Some(first), None) => Some(first),
-            (Some(first), Some(later)) => { crate::host_attachment::retire_panic_contained(later); Some(first) }
+            (Some(first), Some(later)) => {
+                crate::host_attachment::retire_panic_contained(later);
+                Some(first)
+            }
         };
         Ok((result, incident))
     }
 
-    #[allow(clippy::result_large_err, reason = "refusal retains the original Home observation")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the original Home observation"
+    )]
     fn settle_original_home_port_observation(
         &mut self,
         port: &DreamPort,
         actor: &DreamPid,
         call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
-    ) -> Result<(dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
-        Option<Box<dyn std::any::Any + Send>>),
-        dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall> {
-        use dreamvm_node_substrate::selected_port_home::{SelectedPortHomeCall as Call,
-            SelectedPortHomeResult as ResultSource, SelectedPortHomeTerminal};
-        use dreamvm_port::{ResidentPortCall, ResidentPortCallError as Error, ResidentPortSettlementPlan as Plan};
-        let terminal = |plan| ResultSource::Call(Ok(SelectedPortHomeTerminal::try_new(plan)
-            .unwrap_or_else(|_| unreachable!("an observed Home result has no deferred effect"))));
+    ) -> Result<
+        (
+            dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
+            Option<Box<dyn std::any::Any + Send>>,
+        ),
+        dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
+    > {
+        use dreamvm_node_substrate::selected_port_home::{
+            SelectedPortHomeCall as Call, SelectedPortHomeResult as ResultSource,
+            SelectedPortHomeTerminal,
+        };
+        use dreamvm_port::{
+            ResidentPortCall, ResidentPortCallError as Error, ResidentPortSettlementPlan as Plan,
+        };
+        let terminal = |plan| {
+            ResultSource::Call(Ok(SelectedPortHomeTerminal::try_new(plan).unwrap_or_else(
+                |_| unreachable!("an observed Home result has no deferred effect"),
+            )))
+        };
         if matches!(&call, Call::Call(ResidentPortCall::Unlink { .. })) {
             let prepared = match self.io.port_table.prepare_port_unlink(port, actor) {
                 Ok(prepared) => prepared,
@@ -4855,12 +5454,19 @@ impl Scheduler {
         };
         let plan = match &call {
             Call::InfoInvalidItem => {
-                if activity.is_none() { Plan::Atom(Atom::known("undefined")) }
-                else { Plan::Atom(Atom::known("badarg")) }
+                if activity.is_none() {
+                    Plan::Atom(Atom::known("undefined"))
+                } else {
+                    Plan::Atom(Atom::known("badarg"))
+                }
             }
             Call::Call(ResidentPortCall::Info { item, .. }) => {
                 let name = self.kernel.services.name_of_port(port);
-                match self.io.port_table.selected_port_info_plan(port, *item, name) {
+                match self
+                    .io
+                    .port_table
+                    .selected_port_info_plan(port, *item, name)
+                {
                     Ok(plan) => Plan::Build(plan),
                     Err(dreamvm_port::PortIdentityError::Storage) => return Err(call),
                     Err(_) => return Ok((ResultSource::Call(Err(Error::Badarg)), None)),
@@ -4880,42 +5486,80 @@ impl Scheduler {
         // snapshot loan remains, and the immutable result source stays retained.
         let mut incident = None;
         if let Some(activity) = activity {
-            if let Err(first) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| activity.activate())) {
+            if let Err(first) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| activity.activate()))
+            {
                 incident = Some(first);
             }
-            if let Err(later) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity))) {
-                if incident.is_none() { incident = Some(later); }
-                else { crate::host_attachment::retire_panic_contained(later); }
+            if let Err(later) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity)))
+            {
+                if incident.is_none() {
+                    incident = Some(later);
+                } else {
+                    crate::host_attachment::retire_panic_contained(later);
+                }
             }
         }
         Ok((terminal(plan), incident))
     }
 
-    #[allow(clippy::result_large_err, reason = "admission refusal returns the unchanged original monitor")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "admission refusal returns the unchanged original monitor"
+    )]
     fn settle_original_home_port_monitor(
         &mut self,
         port: &DreamPort,
         caller: &DreamPid,
         call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
-    ) -> Result<(dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
-        Option<Box<dyn std::any::Any + Send>>),
-        dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall> {
-        use dreamvm_node_substrate::selected_port_home::{SelectedPortHomeCall as Call,
-            SelectedPortHomeResult as ResultSource, SelectedPortHomeTerminal};
+    ) -> Result<
+        (
+            dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
+            Option<Box<dyn std::any::Any + Send>>,
+        ),
+        dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
+    > {
+        use dreamvm_node_substrate::selected_port_home::{
+            SelectedPortHomeCall as Call, SelectedPortHomeResult as ResultSource,
+            SelectedPortHomeTerminal,
+        };
         use dreamvm_port::{PortIdentityError as Error, ResidentPortSettlementPlan as Plan};
         match call {
-            Call::Monitor { reference, registered_name } => {
-                let live = self.io.port_table.selected_port_home(port)
-                    .expect("original monitor has its exact domain").is_some();
+            Call::Monitor {
+                reference,
+                registered_name,
+            } => {
+                let live = self
+                    .io
+                    .port_table
+                    .selected_port_home(port)
+                    .expect("original monitor has its exact domain")
+                    .is_some();
                 if live {
-                    let target = match self.io.port_table.prepare_port_monitor(port, caller, &reference) {
+                    let target = match self
+                        .io
+                        .port_table
+                        .prepare_port_monitor(port, caller, &reference)
+                    {
                         Ok(Some(target)) => target,
-                        Ok(None) => unreachable!("canonical Live membership retains its original home seat"),
-                        Err(Error::Storage) => return Err(Call::Monitor { reference, registered_name }),
-                        Err(failure) => panic!("original monitor carries exact VM identities: {failure:?}"),
+                        Ok(None) => {
+                            unreachable!("canonical Live membership retains its original home seat")
+                        }
+                        Err(Error::Storage) => {
+                            return Err(Call::Monitor {
+                                reference,
+                                registered_name,
+                            });
+                        }
+                        Err(failure) => {
+                            panic!("original monitor carries exact VM identities: {failure:?}")
+                        }
                     };
                     target.commit(dreamvm_port::PortMonitor {
-                        mref: reference.clone(), observer: caller.clone(), name: registered_name,
+                        mref: reference.clone(),
+                        observer: caller.clone(),
+                        name: registered_name,
                     });
                 } else {
                     let object = match &registered_name {
@@ -4923,29 +5567,52 @@ impl Scheduler {
                         None => dreamvm_port::PortDownObject::Handle(port.clone()),
                     };
                     let pending = match self.io.port_table.prepare_port_monitor_noproc(
-                        caller.clone(), reference.clone(), object,
+                        caller.clone(),
+                        reference.clone(),
+                        object,
                     ) {
                         Ok(pending) => pending,
-                        Err(Error::Storage) => return Err(Call::Monitor { reference, registered_name }),
-                        Err(failure) => panic!("original absent monitor carries exact VM identities: {failure:?}"),
+                        Err(Error::Storage) => {
+                            return Err(Call::Monitor {
+                                reference,
+                                registered_name,
+                            });
+                        }
+                        Err(failure) => panic!(
+                            "original absent monitor carries exact VM identities: {failure:?}"
+                        ),
                     };
                     pending.commit();
                 }
                 let terminal = SelectedPortHomeTerminal::try_new(Plan::Ref(reference))
-                    .unwrap_or_else(|_| unreachable!("monitor acknowledgment has no callback effect"));
+                    .unwrap_or_else(|_| {
+                        unreachable!("monitor acknowledgment has no callback effect")
+                    });
                 Ok((ResultSource::Call(Ok(terminal)), None))
             }
             Call::Demonitor { reference, options } => {
                 let prepared = match self.io.port_table.prepare_port_demonitor_for_observer(
-                    port, caller, &reference, options.flush,
+                    port,
+                    caller,
+                    &reference,
+                    options.flush,
                 ) {
                     Ok(prepared) => prepared,
                     Err(Error::Storage) => return Err(Call::Demonitor { reference, options }),
-                    Err(failure) => panic!("original demonitor carries exact VM identities: {failure:?}"),
+                    Err(failure) => {
+                        panic!("original demonitor carries exact VM identities: {failure:?}")
+                    }
                 };
                 let was_active = prepared.was_active();
                 let incident = prepared.commit().and_then(|down| down.retire().err());
-                Ok((ResultSource::Demonitor { reference, options, was_active }, incident))
+                Ok((
+                    ResultSource::Demonitor {
+                        reference,
+                        options,
+                        was_active,
+                    },
+                    incident,
+                ))
             }
             call => Err(call),
         }
@@ -4958,7 +5625,12 @@ impl Scheduler {
         use dreamvm_node_substrate::selected_port_home::{
             SelectedPortHomeCall, SelectedPortHomeCompletion, SelectedPortHomeDestination,
         };
-        if !self.io.port_table.accepts_original_port_home(&request.port).unwrap_or(false) {
+        if !self
+            .io
+            .port_table
+            .accepts_original_port_home(&request.port)
+            .unwrap_or(false)
+        {
             if let Err(incident) = request.retire() {
                 crate::host_attachment::retire_panic_contained(incident);
             }
@@ -4968,7 +5640,10 @@ impl Scheduler {
             receipt.0.bind_target(self.io.port_table.data_notify());
         }
         if let SelectedPortHomeDestination::OwnerExit { subject, .. } = &request.completion
-            && matches!(&request.call, SelectedPortHomeCall::Call(dreamvm_port::ResidentPortCall::Exit { .. }))
+            && matches!(
+                &request.call,
+                SelectedPortHomeCall::Call(dreamvm_port::ResidentPortCall::Exit { .. })
+            )
         {
             let linked = self.io.port_table.port_linked_to(&request.port, subject);
             let normal = matches!(&request.call,
@@ -4978,10 +5653,19 @@ impl Scheduler {
             // from a process other than the current connected owner. Bang
             // connect changes that owner without adding an endpoint.
             let ignored_normal = normal
-                && self.io.port_table.owner_snapshot(&request.port).ok().flatten().as_ref() != Some(subject);
+                && self
+                    .io
+                    .port_table
+                    .owner_snapshot(&request.port)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    != Some(subject);
             if !linked || ignored_normal {
                 if linked {
-                    self.io.port_table.withdraw_port_exit_link(&request.port, subject);
+                    self.io
+                        .port_table
+                        .withdraw_port_exit_link(&request.port, subject);
                 }
                 if let Err(incident) = request.retire() {
                     crate::host_attachment::retire_panic_contained(incident);
@@ -4990,10 +5674,14 @@ impl Scheduler {
             }
         }
         let dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
-            port, resume_ip, call, completion,
+            port,
+            resume_ip,
+            call,
+            completion,
         } = request;
         let call = match call {
-            call @ (SelectedPortHomeCall::Monitor { .. } | SelectedPortHomeCall::Demonitor { .. }) => {
+            call @ (SelectedPortHomeCall::Monitor { .. }
+            | SelectedPortHomeCall::Demonitor { .. }) => {
                 let ack_batch = if matches!(&call, SelectedPortHomeCall::Demonitor { .. })
                     && matches!(&completion, SelectedPortHomeDestination::Caller(_))
                 {
@@ -5008,13 +5696,19 @@ impl Scheduler {
                             return;
                         }
                     }
-                } else { None };
+                } else {
+                    None
+                };
                 match self.settle_original_home_port_monitor(&port, completion.pid(), call) {
                     Err(call) => {
                         self.kernel.retain_pending_port_home(
                             dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
-                                port, resume_ip, call, completion,
-                            });
+                                port,
+                                resume_ip,
+                                call,
+                                completion,
+                            },
+                        );
                         self.arm_selected_native_continuation_retry();
                     }
                     Ok((result, incident)) => {
@@ -5042,10 +5736,15 @@ impl Scheduler {
                             } else { drop(batch); }
                             return;
                         }
-                        let result = SelectedPortHomeCompletion { port, resume_ip, result, incident };
+                        let result = SelectedPortHomeCompletion {
+                            port,
+                            resume_ip,
+                            result,
+                            incident,
+                        };
                         if let Err(rejected) = completion.send_recovering(
-                            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result))
-                        {
+                            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result),
+                        ) {
                             rejected.into_op().reject_process_gone();
                         }
                     }
@@ -5053,21 +5752,33 @@ impl Scheduler {
                 return;
             }
             call @ (SelectedPortHomeCall::InfoInvalidItem
-                | SelectedPortHomeCall::Call(dreamvm_port::ResidentPortCall::Info { .. }
-                    | dreamvm_port::ResidentPortCall::GetData { .. }
-                    | dreamvm_port::ResidentPortCall::Unlink { .. })) => {
+            | SelectedPortHomeCall::Call(
+                dreamvm_port::ResidentPortCall::Info { .. }
+                | dreamvm_port::ResidentPortCall::GetData { .. }
+                | dreamvm_port::ResidentPortCall::Unlink { .. },
+            )) => {
                 match self.settle_original_home_port_observation(&port, completion.pid(), call) {
                     Err(call) => {
                         self.kernel.retain_pending_port_home(
                             dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
-                                port, resume_ip, call, completion,
-                            });
+                                port,
+                                resume_ip,
+                                call,
+                                completion,
+                            },
+                        );
                         self.arm_selected_native_continuation_retry();
                     }
                     Ok((result, incident)) => {
-                        let result = SelectedPortHomeCompletion { port, resume_ip, result, incident };
+                        let result = SelectedPortHomeCompletion {
+                            port,
+                            resume_ip,
+                            result,
+                            incident,
+                        };
                         if let Err(rejected) = completion.send_recovering(
-                            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result)) {
+                            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result),
+                        ) {
                             rejected.into_op().reject_process_gone();
                         }
                         drop(completion);
@@ -5075,19 +5786,39 @@ impl Scheduler {
                 }
                 return;
             }
-            SelectedPortHomeCall::Bang { operation, data, policy } => {
-                match self.settle_original_home_port_bang(&port, completion.pid(), operation, data, policy) {
+            SelectedPortHomeCall::Bang {
+                operation,
+                data,
+                policy,
+            } => {
+                match self.settle_original_home_port_bang(
+                    &port,
+                    completion.pid(),
+                    operation,
+                    data,
+                    policy,
+                ) {
                     Err(call) => {
                         self.kernel.retain_pending_port_home(
                             dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
-                                port, resume_ip, call, completion,
-                            });
+                                port,
+                                resume_ip,
+                                call,
+                                completion,
+                            },
+                        );
                         self.arm_selected_native_continuation_retry();
                     }
                     Ok((result, incident)) => {
-                        let result = SelectedPortHomeCompletion { port, resume_ip, result, incident };
+                        let result = SelectedPortHomeCompletion {
+                            port,
+                            resume_ip,
+                            result,
+                            incident,
+                        };
                         if let Err(rejected) = completion.send_recovering(
-                            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result)) {
+                            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result),
+                        ) {
                             rejected.into_op().reject_process_gone();
                         }
                         drop(completion);
@@ -5095,19 +5826,31 @@ impl Scheduler {
                 }
                 return;
             }
-            call @ (SelectedPortHomeCall::CommandSource { .. } | SelectedPortHomeCall::BangCommandSource { .. } | SelectedPortHomeCall::DatagramPreparing { .. }) => {
+            call @ (SelectedPortHomeCall::CommandSource { .. }
+            | SelectedPortHomeCall::BangCommandSource { .. }
+            | SelectedPortHomeCall::DatagramPreparing { .. }) => {
                 match self.settle_original_home_port_command(&port, completion.pid(), call) {
                     Err(call) => {
                         self.kernel.retain_pending_port_home(
                             dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
-                                port, resume_ip, call, completion,
-                            });
+                                port,
+                                resume_ip,
+                                call,
+                                completion,
+                            },
+                        );
                         self.arm_selected_native_continuation_retry();
                     }
                     Ok((result, incident)) => {
-                        let result = SelectedPortHomeCompletion { port, resume_ip, result, incident };
+                        let result = SelectedPortHomeCompletion {
+                            port,
+                            resume_ip,
+                            result,
+                            incident,
+                        };
                         if let Err(rejected) = completion.send_recovering(
-                            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result)) {
+                            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result),
+                        ) {
                             rejected.into_op().reject_process_gone();
                         }
                         drop(completion);
@@ -5116,45 +5859,66 @@ impl Scheduler {
                 return;
             }
             SelectedPortHomeCall::Control { operation, data } => {
-                let (result, incident) = match self.settle_original_home_port_control(
-                    &port, completion.pid(), operation, data,
-                ) {
-                    Ok(executed) => executed,
-                    Err(data) => {
-                        self.kernel.retain_pending_port_home(
+                let (result, incident) =
+                    match self.settle_original_home_port_control(
+                        &port,
+                        completion.pid(),
+                        operation,
+                        data,
+                    ) {
+                        Ok(executed) => executed,
+                        Err(data) => {
+                            self.kernel.retain_pending_port_home(
                             dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
                                 port, resume_ip,
                                 call: SelectedPortHomeCall::Control { operation, data },
                                 completion,
                             });
-                        self.arm_selected_native_continuation_retry();
-                        return;
-                    }
+                            self.arm_selected_native_continuation_retry();
+                            return;
+                        }
+                    };
+                let result = SelectedPortHomeCompletion {
+                    port,
+                    resume_ip,
+                    result,
+                    incident,
                 };
-                let result = SelectedPortHomeCompletion { port, resume_ip, result, incident };
                 if let Err(rejected) = completion.send_recovering(
-                    dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result))
-                {
+                    dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result),
+                ) {
                     rejected.into_op().reject_process_gone();
                 }
                 drop(completion);
                 return;
             }
-            call @ (SelectedPortHomeCall::Call(dreamvm_port::ResidentPortCall::Connect { .. })
-                | SelectedPortHomeCall::ConnectAwait { .. }
-                | SelectedPortHomeCall::BangConnect { .. }) => {
+            call @ (SelectedPortHomeCall::Call(dreamvm_port::ResidentPortCall::Connect {
+                ..
+            })
+            | SelectedPortHomeCall::ConnectAwait { .. }
+            | SelectedPortHomeCall::BangConnect { .. }) => {
                 match self.settle_original_home_port_connect(&port, call) {
                     Err(call) => {
                         self.kernel.retain_pending_port_home(
                             dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
-                                port, resume_ip, call, completion,
-                            });
+                                port,
+                                resume_ip,
+                                call,
+                                completion,
+                            },
+                        );
                         self.arm_selected_native_continuation_retry();
                     }
                     Ok((result, incident)) => {
-                        let result = SelectedPortHomeCompletion { port, resume_ip, result, incident };
+                        let result = SelectedPortHomeCompletion {
+                            port,
+                            resume_ip,
+                            result,
+                            incident,
+                        };
                         if let Err(rejected) = completion.send_recovering(
-                            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result)) {
+                            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result),
+                        ) {
                             rejected.into_op().reject_process_gone();
                         }
                         drop(completion);
@@ -5162,14 +5926,20 @@ impl Scheduler {
                 }
                 return;
             }
-            SelectedPortHomeCall::Call(call @ (dreamvm_port::ResidentPortCall::Close { .. }
+            SelectedPortHomeCall::Call(
+                call @ (dreamvm_port::ResidentPortCall::Close { .. }
                 | dreamvm_port::ResidentPortCall::Exit { .. }
-                | dreamvm_port::ResidentPortCall::SetData { .. })) => call,
+                | dreamvm_port::ResidentPortCall::SetData { .. }),
+            ) => call,
             call => {
                 self.kernel.retain_pending_port_home(
                     dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
-                        port, resume_ip, call, completion,
-                    });
+                        port,
+                        resume_ip,
+                        call,
+                        completion,
+                    },
+                );
                 // Other operation branches remain inactive until their original
                 // source and executed terminal joins are installed.
                 self.arm_selected_native_continuation_retry();
@@ -5191,20 +5961,30 @@ impl Scheduler {
             Err(call) => {
                 self.kernel.retain_pending_port_home(
                     dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
-                        port, resume_ip, call: SelectedPortHomeCall::Call(call),
+                        port,
+                        resume_ip,
+                        call: SelectedPortHomeCall::Call(call),
                         completion,
-                    });
+                    },
+                );
                 self.arm_selected_native_continuation_retry();
                 return;
             }
         };
         if let SelectedPortHomeDestination::OwnerExit { receipt, .. } = &completion {
-            self.io.port_table.fence_owner_exit_downs(down_checkpoint, &receipt.0);
+            self.io
+                .port_table
+                .fence_owner_exit_downs(down_checkpoint, &receipt.0);
         }
-        let result = SelectedPortHomeCompletion { port, resume_ip, result, incident };
+        let result = SelectedPortHomeCompletion {
+            port,
+            resume_ip,
+            result,
+            incident,
+        };
         if let Err(rejected) = completion.send_recovering(
-            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result))
-        {
+            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result),
+        ) {
             rejected.into_op().reject_process_gone();
         }
         // These capabilities contain no table or callback source. The sole
@@ -5220,16 +6000,25 @@ impl Scheduler {
                 op,
             } => {
                 let op = match op {
-                    dreamvm_node_substrate::ResidentHostOp::PrimitivePortConnectCompleted { resume_ip, port, outcome } => {
-                        self.kernel.accept_primitive_port_connect_completion(subject, generation, resume_ip, port, outcome);
+                    dreamvm_node_substrate::ResidentHostOp::PrimitivePortConnectCompleted {
+                        resume_ip,
+                        port,
+                        outcome,
+                    } => {
+                        self.kernel.accept_primitive_port_connect_completion(
+                            subject, generation, resume_ip, port, outcome,
+                        );
                         return;
                     }
                     dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(completion) => {
-                        self.kernel.accept_port_home_completion(subject, generation, completion);
+                        self.kernel
+                            .accept_port_home_completion(subject, generation, completion);
                         return;
                     }
                     dreamvm_node_substrate::ResidentHostOp::ClassicBirthCompleted {
-                        resume_ip, port, result,
+                        resume_ip,
+                        port,
+                        result,
                     } => {
                         self.kernel.accept_classic_birth_completion(
                             subject, generation, resume_ip, port, result,
@@ -5376,7 +6165,12 @@ impl Scheduler {
         };
         match op {
             HostOp::SelectedPortHome(request) => self.apply_original_home_port_request(request),
-            HostOp::ClassicDriverFailed { port, reason, emit_closed, closed_receipt } => self.apply_classic_driver_failure(port, reason, emit_closed, closed_receipt),
+            HostOp::ClassicDriverFailed {
+                port,
+                reason,
+                emit_closed,
+                closed_receipt,
+            } => self.apply_classic_driver_failure(port, reason, emit_closed, closed_receipt),
             // Fire-and-forget send (OTP `!`). Local targets land in a mailbox +
             // wakeup; remote targets route onto the existing `pending_dist_sends`
             // queue the daemon already flushes.
@@ -8276,7 +9070,7 @@ impl Scheduler {
                 None,
                 &mut self.io.port_table,
                 &self.env.socket_delivery_registry,
-);
+            );
             let older_prefix_pending = self
                 .kernel
                 .with_resident(to, |process| {
@@ -8486,7 +9280,7 @@ impl Scheduler {
             None,
             &mut self.io.port_table,
             &self.env.socket_delivery_registry,
-);
+        );
         let older_prefix_pending = self
             .kernel
             .with_resident(target_pid, |process| {
@@ -11223,12 +12017,17 @@ impl Scheduler {
         let mut socket_deliveries = match self.io.pending_selected_socket_deliveries.take() {
             Some(pending) => pending,
             None => crate::io::PendingSelectedSocketDeliveries::from_drained(
-                self.env.socket_delivery_registry.drain_where_with_driver_home(|owner| {
-                    owner
-                        .local_parts(kernel.state().identity_domain())
-                        .is_some()
-                        && kernel.contains_resident(owner)
-                }, Some(self.id.get() as usize)),
+                self.env
+                    .socket_delivery_registry
+                    .drain_where_with_driver_home(
+                        |owner| {
+                            owner
+                                .local_parts(kernel.state().identity_domain())
+                                .is_some()
+                                && kernel.contains_resident(owner)
+                        },
+                        Some(self.id.get() as usize),
+                    ),
             ),
         };
 
@@ -11236,23 +12035,45 @@ impl Scheduler {
             let Some(delivery) = socket_deliveries.next() else {
                 break;
             };
-            if let socket_delivery::SocketMessage::DriverFailure { error, emit_closed, close_port, .. } = &delivery.message {
-                let socket_delivery::SocketIdentity::Port(port) = &delivery.socket else { panic!("driver failure retains original Port") };
+            if let socket_delivery::SocketMessage::DriverFailure {
+                error,
+                emit_closed,
+                close_port,
+                ..
+            } = &delivery.message
+            {
+                let socket_delivery::SocketIdentity::Port(port) = &delivery.socket else {
+                    panic!("driver failure retains original Port")
+                };
                 let port = port.clone();
                 let emit_closed = *emit_closed;
                 let close_port = *close_port;
                 if let Some(error) = error
                     && let Ok(Some(owner)) = self.io.port_table.owner_snapshot(&port)
-                    && let Ok(Some(route)) = self.io.port_table.classic_driver_delivery_route(&port) {
-                    let notice = match route.prepare_tcp_error_notice(owner, port.clone(), error.clone()) {
-                        Ok(notice) => notice,
-                        Err(_) => { socket_deliveries.restore_front(delivery); self.io.pending_selected_socket_deliveries = Some(socket_deliveries); break; }
-                    };
-                    if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notice.commit())) {
+                    && let Ok(Some(route)) = self.io.port_table.classic_driver_delivery_route(&port)
+                {
+                    let notice =
+                        match route.prepare_tcp_error_notice(owner, port.clone(), error.clone()) {
+                            Ok(notice) => notice,
+                            Err(_) => {
+                                socket_deliveries.restore_front(delivery);
+                                self.io.pending_selected_socket_deliveries =
+                                    Some(socket_deliveries);
+                                break;
+                            }
+                        };
+                    if let Err(incident) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notice.commit()))
+                    {
                         crate::host_attachment::retire_panic_contained(incident);
                     }
                 }
-                self.apply_classic_driver_failure(port, close_port.then(|| Atom::known("normal")), emit_closed, None);
+                self.apply_classic_driver_failure(
+                    port,
+                    close_port.then(|| Atom::known("normal")),
+                    emit_closed,
+                    None,
+                );
                 continue;
             }
             let owner = delivery.owner.clone();
@@ -11271,13 +12092,23 @@ impl Scheduler {
             // checks that the port's connected process is alive before sending.
             if self.kernel.with_resident(&owner, |_| ()).is_none() {
                 if let socket_delivery::SocketMessage::ClosedNotice(receipt) = &delivery.message
-                    && let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| receipt.complete())) {
+                    && let Err(incident) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            receipt.complete()
+                        }))
+                {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
                 continue;
             }
 
-            if matches!(&delivery.message, socket_delivery::SocketMessage::ClosedNotice(_) | socket_delivery::SocketMessage::Passive | socket_delivery::SocketMessage::EmptyOutQueue | socket_delivery::SocketMessage::InetReply { .. }) {
+            if matches!(
+                &delivery.message,
+                socket_delivery::SocketMessage::ClosedNotice(_)
+                    | socket_delivery::SocketMessage::Passive
+                    | socket_delivery::SocketMessage::EmptyOutQueue
+                    | socket_delivery::SocketMessage::InetReply { .. }
+            ) {
                 let should_wake = self
                     .kernel
                     .with_resident(&owner, dreamvm_process::Process::wake_eligible)
@@ -11298,8 +12129,13 @@ impl Scheduler {
                     .install_selected_socket_passive_delivery(&owner, builder)
                 {
                     crate::process_kernel::SelectedSocketDataAdmission::Installed => {
-                        if let socket_delivery::SocketMessage::ClosedNotice(receipt) = &delivery.message
-                            && let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| receipt.complete())) {
+                        if let socket_delivery::SocketMessage::ClosedNotice(receipt) =
+                            &delivery.message
+                            && let Err(incident) =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    receipt.complete()
+                                }))
+                        {
                             crate::host_attachment::retire_panic_contained(incident);
                         }
                         if should_wake && let Some(owner) = self.kernel.resident_pid(&owner) {
@@ -11311,8 +12147,13 @@ impl Scheduler {
                         }
                     }
                     crate::process_kernel::SelectedSocketDataAdmission::Absent => {
-                        if let socket_delivery::SocketMessage::ClosedNotice(receipt) = &delivery.message
-                            && let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| receipt.complete())) {
+                        if let socket_delivery::SocketMessage::ClosedNotice(receipt) =
+                            &delivery.message
+                            && let Err(incident) =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    receipt.complete()
+                                }))
+                        {
                             crate::host_attachment::retire_panic_contained(incident);
                         }
                     }
@@ -11663,7 +12504,9 @@ impl Scheduler {
 
             if matches!(
                 &delivery.message,
-                socket_delivery::SocketMessage::Closed | socket_delivery::SocketMessage::Error(_) | socket_delivery::SocketMessage::ErrorAtom(_)
+                socket_delivery::SocketMessage::Closed
+                    | socket_delivery::SocketMessage::Error(_)
+                    | socket_delivery::SocketMessage::ErrorAtom(_)
             ) {
                 let plan = socket_delivery::prepare_selected_socket_terminal_plan(
                     &delivery.message,
@@ -13924,7 +14767,8 @@ mod selected_apply_route_fail_close_tests {
                         false
                     ))),
                     "http_link_fifo_probe",
-                ).into(),
+                )
+                .into(),
                 dreamvm_resources::socket_delivery::SocketKind::Tcp,
                 true,
             ),
@@ -13988,7 +14832,7 @@ mod selected_apply_route_fail_close_tests {
             None,
             &mut scheduler.io.port_table,
             &scheduler.env.socket_delivery_registry,
-);
+        );
         let messages = take_mailbox_messages(&mut scheduler, &source);
         assert!(
             messages.iter().any(|message| matches!(message,
@@ -14563,7 +15407,10 @@ mod selected_apply_route_fail_close_tests {
     #[test]
     fn routed_port_down_retry_moves_the_exact_owner_then_publishes_once() {
         let mut scheduler = scheduler();
-        scheduler.kernel.claim_resident_home().expect("the proof owns the exact resident home");
+        scheduler
+            .kernel
+            .claim_resident_home()
+            .expect("the proof owns the exact resident home");
         let observer = scheduler.test_admit_resident(SpawnOpts::default());
         let mref = scheduler
             .vm_identity_domain()
@@ -14575,7 +15422,7 @@ mod selected_apply_route_fail_close_tests {
             .expect("fixture port identity");
         let reason_atom = Atom::known("routed_port_reason");
         let signal = restore_routed_port_monitor_down(dreamvm_port::PortMonitorDown {
-                owner_exit_receipt: None,
+            owner_exit_receipt: None,
             observer: observer.clone(),
             mref: mref.clone(),
             object: dreamvm_port::PortDownObject::Handle(port.clone()),
@@ -14598,20 +15445,33 @@ mod selected_apply_route_fail_close_tests {
         // the Port-DOWN fence releases. Its mailbox word is not installed yet.
         let process_owner = scheduler.test_admit_resident(SpawnOpts::default());
         let process_ref = scheduler.vm_identity_domain().mint_ref([93, 0, 0]).unwrap();
-        scheduler.kernel.with_resident_ops(|ops| {
-            ops.monitor(&observer, &process_owner, process_ref.clone())
-        }).expect("the observer retains the actual process monitor origin");
+        scheduler
+            .kernel
+            .with_resident_ops(|ops| ops.monitor(&observer, &process_owner, process_ref.clone()))
+            .expect("the observer retains the actual process monitor origin");
         let recipe = dreamvm_process::ResidentSignalPublicationRecipe::down(
             process_ref.clone(),
             dreamvm_process::MonitorObject::Pid(process_owner.clone()),
-            dreamvm_term::OwnedTermCohort::new(vec![OwnedTerm::portable_atom(Atom::known("boom"))]).unwrap(),
-        ).unwrap();
-        let delivery = scheduler.kernel.state().prepare_resident_delivery_route(&observer)
-            .unwrap().unwrap().prepare_signal_recipe(recipe)
+            dreamvm_term::OwnedTermCohort::new(vec![OwnedTerm::portable_atom(Atom::known("boom"))])
+                .unwrap(),
+        )
+        .unwrap();
+        let delivery = scheduler
+            .kernel
+            .state()
+            .prepare_resident_delivery_route(&observer)
+            .unwrap()
+            .unwrap()
+            .prepare_signal_recipe(recipe)
             .unwrap_or_else(|_| panic!("the earlier process DOWN is admitted before Port DOWN"));
-        assert!(scheduler.kernel.with_resident_owner(|owner| {
-            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
-        }).unwrap());
+        assert!(
+            scheduler
+                .kernel
+                .with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                })
+                .unwrap()
+        );
         assert!(scheduler.kernel.resident_has_staged_ingress(&observer));
         let signal = CrossSchedSignal::PortMonitorDown(
             dreamvm_resources::CrossSchedPortMonitorDown::new(target, restored_ref, object, reason),
@@ -14628,9 +15488,17 @@ mod selected_apply_route_fail_close_tests {
         let erly_etf::Term::Tuple(process_fields) = &messages[0] else {
             panic!("the earlier process DOWN must retain its first mailbox position")
         };
-        assert_eq!(process_fields[1], erly_etf::Term::Reference(process_ref.to_erly()));
-        assert!(matches!(&process_fields[2], erly_etf::Term::Atom(atom) if atom.as_str() == "process"));
-        assert_eq!(process_fields[3], erly_etf::Term::Pid(process_owner.to_erly()));
+        assert_eq!(
+            process_fields[1],
+            erly_etf::Term::Reference(process_ref.to_erly())
+        );
+        assert!(
+            matches!(&process_fields[2], erly_etf::Term::Atom(atom) if atom.as_str() == "process")
+        );
+        assert_eq!(
+            process_fields[3],
+            erly_etf::Term::Pid(process_owner.to_erly())
+        );
         let erly_etf::Term::Tuple(fields) = &messages[1] else {
             panic!("port DOWN publication must produce one tuple")
         };

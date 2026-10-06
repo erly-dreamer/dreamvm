@@ -139,10 +139,20 @@ mod hibernate;
 mod io_host;
 
 #[cfg(feature = "beam")]
+mod compiled_native_child;
+#[cfg(feature = "beam")]
 mod native_validation;
+#[cfg(feature = "beam")]
+#[doc(hidden)]
+pub use compiled_native_child::{
+    CompiledNativeChildRegistration, install_compiled_native_child_factories,
+    selected_native_child_plan,
+};
 #[cfg(feature = "beam")]
 mod net_kernel_host;
 mod node;
+#[cfg(feature = "beam")]
+mod os_mon_host;
 
 mod process_tier;
 pub mod raw_gen_server;

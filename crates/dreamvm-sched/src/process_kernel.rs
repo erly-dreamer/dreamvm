@@ -66363,6 +66363,67 @@ impl ProcessKernel {
         }
     }
 
+    /// Observe one home's heap-backed live processes without exporting words.
+    pub(crate) fn largest_local_process_memory(&self) -> Option<(DreamPid, usize)> {
+        let mut largest: Option<(DreamPid, usize)> = None;
+        self.residents
+            .visit_residents_with_heap_observation(|process, heap| {
+                if matches!(
+                    process.status,
+                    ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                ) {
+                    return;
+                }
+                let Some(heap) = heap else {
+                    return;
+                };
+                let bytes = heap
+                    .heap_bytes
+                    .saturating_add(process.inbox.message_len().saturating_mul(8));
+                let replace = largest.as_ref().is_none_or(|(pid, size)| {
+                    bytes > *size
+                        || (bytes == *size
+                            && (process.pid.id(), process.pid.serial()) < (pid.id(), pid.serial()))
+                });
+                if replace {
+                    largest = Some((process.pid.clone(), bytes));
+                }
+            });
+        largest
+    }
+
+    /// Complete the original largest-process query only after every home replies.
+    #[cfg(feature = "beam")]
+    pub(crate) fn fanout_largest_process_memory_query(&self, query: SubstrateQuery) {
+        let SubstrateQuery::LargestProcessMemory { reply } = query else {
+            unreachable!("largest-process fan-out retains the original query");
+        };
+        let Some(router) = &self.query_router else {
+            let _ = reply.send(self.largest_local_process_memory());
+            return;
+        };
+        let aggregation = Arc::new(
+            dreamvm_node_substrate::LargestProcessMemoryAggregation::new(
+                router.senders.len(),
+                reply,
+            ),
+        );
+        for (home, sender) in router.senders.iter().enumerate() {
+            if sender
+                .send(SubstrateQuery::LargestProcessMemoryPart {
+                    aggregation: Arc::clone(&aggregation),
+                })
+                .is_err()
+            {
+                aggregation.fail();
+                return;
+            }
+            if let Some(notify) = router.notifies.get(home) {
+                notify.notify_one();
+            }
+        }
+    }
+
     /// Fan a node-wide memory read out to every scheduler.
     ///
     /// Each destination computes its own resident totals on its scheduler thread.
@@ -72633,6 +72694,17 @@ impl ProcessKernel {
                 } => {
                     let _ = reply
                         .send(self.service_selected_allocator_observation(domain, home, delivery));
+                }
+                SubstrateQuery::LargestProcessMemory { reply } => {
+                    #[cfg(feature = "beam")]
+                    self.fanout_largest_process_memory_query(
+                        SubstrateQuery::LargestProcessMemory { reply },
+                    );
+                    #[cfg(not(feature = "beam"))]
+                    let _ = reply.send(self.largest_local_process_memory());
+                }
+                SubstrateQuery::LargestProcessMemoryPart { aggregation } => {
+                    aggregation.contribute(self.largest_local_process_memory());
                 }
                 SubstrateQuery::Memory { reply } => {
                     let _ = reply.send(self.resident_memory_stats());

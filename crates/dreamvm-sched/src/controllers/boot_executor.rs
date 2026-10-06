@@ -937,7 +937,9 @@ fn drive_until_exit(
             let result = scheduler.run_one();
             if matches!(
                 result,
-                RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait | RunResult::TraceLifecycleWait
+                RunResult::ResidentActionWait(_)
+                    | RunResult::ProfileDeliveryWait
+                    | RunResult::TraceLifecycleWait
             ) {
                 scheduler.park_for_io_public(MSCHEDULER_POLL_INTERVAL_MS);
                 continue;

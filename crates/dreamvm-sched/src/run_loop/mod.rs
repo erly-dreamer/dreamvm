@@ -1066,10 +1066,12 @@ fn settle_running_pending_send<'scope>(
         &mut slot.io.port_table,
         pending,
     ) {
-        crate::process_kernel::RunningResidentSendSettlement::PortHome(pending) =>
-            PendingResidentMaterializationAttempt::PortHomePostlease(pending),
-        crate::process_kernel::RunningResidentSendSettlement::PrimitivePortConnect(pending) =>
-            PendingResidentMaterializationAttempt::PrimitiveConnectPostlease(pending),
+        crate::process_kernel::RunningResidentSendSettlement::PortHome(pending) => {
+            PendingResidentMaterializationAttempt::PortHomePostlease(pending)
+        }
+        crate::process_kernel::RunningResidentSendSettlement::PrimitivePortConnect(pending) => {
+            PendingResidentMaterializationAttempt::PrimitiveConnectPostlease(pending)
+        }
         crate::process_kernel::RunningResidentSendSettlement::Installed(
             crate::task::PendingResidentSendOutcome::BeamContinue,
         )
@@ -1101,10 +1103,11 @@ fn settle_running_pending_send<'scope>(
         crate::process_kernel::RunningResidentSendSettlement::Installed(
             crate::task::PendingResidentSendOutcome::MailboxAwaitStarted,
         ) => PendingResidentMaterializationAttempt::MailboxAwaitStarted,
-        crate::process_kernel::RunningResidentSendSettlement::Retry(pending @ crate::task::PendingResidentSend::ClassicDatagram(_))
-            if matches!(&pending, crate::task::PendingResidentSend::ClassicDatagram(command) if command.request.is_none()) => {
-                PendingResidentMaterializationAttempt::ClassicDatagramSendPostlease(pending)
-            }
+        crate::process_kernel::RunningResidentSendSettlement::Retry(
+            pending @ crate::task::PendingResidentSend::ClassicDatagram(_),
+        ) if matches!(&pending, crate::task::PendingResidentSend::ClassicDatagram(command) if command.request.is_none()) => {
+            PendingResidentMaterializationAttempt::ClassicDatagramSendPostlease(pending)
+        }
         crate::process_kernel::RunningResidentSendSettlement::Retry(pending) => {
             PendingResidentMaterializationAttempt::Retry(PendingResidentMaterialization::Send(
                 pending,
@@ -1393,52 +1396,100 @@ fn settle_running_non_send_materialization<'scope>(
         }
         PendingResidentMaterialization::PortHome(pending) => {
             match active_kernel.settle_running_port_home(task, heap_scope, pending) {
-                RunningResidentMaterialization::Retry(pending) => PendingResidentMaterializationAttempt::PortHomePostlease(pending),
-                RunningResidentMaterialization::Fatal(failure) => PendingResidentMaterializationAttempt::Fatal(InterpError::StatelessBifDispatchFailed(failure)),
-                RunningResidentMaterialization::Installed => unreachable!("original Home source retires postlease"),
+                RunningResidentMaterialization::Retry(pending) => {
+                    PendingResidentMaterializationAttempt::PortHomePostlease(pending)
+                }
+                RunningResidentMaterialization::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(
+                        InterpError::StatelessBifDispatchFailed(failure),
+                    )
+                }
+                RunningResidentMaterialization::Installed => {
+                    unreachable!("original Home source retires postlease")
+                }
             }
         }
         PendingResidentMaterialization::ClassicDatagram(pending) => {
             match active_kernel.settle_running_classic_datagram(task, heap_scope, pending) {
-                RunningResidentMaterialization::Retry(pending) if pending.published.is_some() =>
-                    PendingResidentMaterializationAttempt::ClassicDatagramPostlease(pending),
-                RunningResidentMaterialization::Retry(pending) =>
-                    PendingResidentMaterializationAttempt::Retry(PendingResidentMaterialization::ClassicDatagram(pending)),
-                RunningResidentMaterialization::Fatal(failure) =>
-                    PendingResidentMaterializationAttempt::Fatal(InterpError::StatelessBifDispatchFailed(failure)),
-                RunningResidentMaterialization::Installed => unreachable!("UDP publication retains its original latch until postlease"),
+                RunningResidentMaterialization::Retry(pending) if pending.published.is_some() => {
+                    PendingResidentMaterializationAttempt::ClassicDatagramPostlease(pending)
+                }
+                RunningResidentMaterialization::Retry(pending) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::ClassicDatagram(pending),
+                    )
+                }
+                RunningResidentMaterialization::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(
+                        InterpError::StatelessBifDispatchFailed(failure),
+                    )
+                }
+                RunningResidentMaterialization::Installed => {
+                    unreachable!("UDP publication retains its original latch until postlease")
+                }
             }
         }
         PendingResidentMaterialization::PrimitivePortConnect(pending) => {
-            match active_kernel.settle_running_primitive_port_connect(task, heap_scope, &mut slot.io.port_table, pending) {
-                RunningResidentMaterialization::Retry(pending) => PendingResidentMaterializationAttempt::PrimitiveConnectPostlease(pending),
-                RunningResidentMaterialization::Fatal(failure) => PendingResidentMaterializationAttempt::Fatal(InterpError::StatelessBifDispatchFailed(failure)),
-                RunningResidentMaterialization::Installed => unreachable!("original primitive token remains until postlease"),
+            match active_kernel.settle_running_primitive_port_connect(
+                task,
+                heap_scope,
+                &mut slot.io.port_table,
+                pending,
+            ) {
+                RunningResidentMaterialization::Retry(pending) => {
+                    PendingResidentMaterializationAttempt::PrimitiveConnectPostlease(pending)
+                }
+                RunningResidentMaterialization::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(
+                        InterpError::StatelessBifDispatchFailed(failure),
+                    )
+                }
+                RunningResidentMaterialization::Installed => {
+                    unreachable!("original primitive token remains until postlease")
+                }
             }
         }
         PendingResidentMaterialization::ClassicBirth(pending) => {
             match active_kernel.settle_running_classic_birth(
-                task, heap_scope, &mut slot.io.port_table, pending) {
-                RunningResidentMaterialization::Retry(pending) =>
-                    PendingResidentMaterializationAttempt::ClassicBirthPostlease(pending),
-                RunningResidentMaterialization::Fatal(failure) =>
+                task,
+                heap_scope,
+                &mut slot.io.port_table,
+                pending,
+            ) {
+                RunningResidentMaterialization::Retry(pending) => {
+                    PendingResidentMaterializationAttempt::ClassicBirthPostlease(pending)
+                }
+                RunningResidentMaterialization::Fatal(failure) => {
                     PendingResidentMaterializationAttempt::Fatal(
-                        InterpError::StatelessBifDispatchFailed(failure)),
-                RunningResidentMaterialization::Installed =>
-                    unreachable!("classic publication restores before source retirement"),
+                        InterpError::StatelessBifDispatchFailed(failure),
+                    )
+                }
+                RunningResidentMaterialization::Installed => {
+                    unreachable!("classic publication restores before source retirement")
+                }
             }
         }
         PendingResidentMaterialization::LocalSpawn(pending) => {
             use crate::process_kernel::RunningSelectedProcessBifSettlement as Settlement;
-            match active_kernel.settle_running_selected_remote_spawn(task, heap_scope, &mut slot.io.port_table, pending) {
+            match active_kernel.settle_running_selected_remote_spawn(
+                task,
+                heap_scope,
+                &mut slot.io.port_table,
+                pending,
+            ) {
                 Ok(Settlement::Continue) => PendingResidentMaterializationAttempt::Installed,
-                Ok(Settlement::LocalSpawn(pending)) => PendingResidentMaterializationAttempt::Retry(
-                    PendingResidentMaterialization::LocalSpawn(pending)),
-                Ok(Settlement::PostpublicationIncident(containment)) =>
-                    PendingResidentMaterializationAttempt::SpawnPostpublication(containment),
+                Ok(Settlement::LocalSpawn(pending)) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::LocalSpawn(pending),
+                    )
+                }
+                Ok(Settlement::PostpublicationIncident(containment)) => {
+                    PendingResidentMaterializationAttempt::SpawnPostpublication(containment)
+                }
                 Ok(_) => unreachable!("remote birth completion retains only its exact purpose"),
                 Err(failure) => PendingResidentMaterializationAttempt::Fatal(
-                    InterpError::StatelessBifDispatchFailed(failure)),
+                    InterpError::StatelessBifDispatchFailed(failure),
+                ),
             }
         }
         PendingResidentMaterialization::RootlessTrace(pending) => {
@@ -1650,7 +1701,12 @@ fn settle_running_non_send_materialization<'scope>(
             unreachable!("selected send materialization uses its own small frame")
         }
         PendingResidentMaterialization::InetControl(pending) => {
-            match active_kernel.drive_running_selected_inet_control(task, heap_scope, &slot.io.port_table, pending) {
+            match active_kernel.drive_running_selected_inet_control(
+                task,
+                heap_scope,
+                &slot.io.port_table,
+                pending,
+            ) {
                 crate::process_kernel::RunningResidentInetControlSettlement::Send(pending) => {
                     PendingResidentMaterializationAttempt::Retry(
                         PendingResidentMaterialization::Send(pending),
@@ -2083,13 +2139,17 @@ impl BeamSlotDriver<'_> {
 
     /// Close VM-owned external sources after the halting execution lease ends.
     fn finish_halt_cleanup(
-        &mut self, kernel: &mut crate::process_kernel::ProcessKernel, pid: &DreamPid,
+        &mut self,
+        kernel: &mut crate::process_kernel::ProcessKernel,
+        pid: &DreamPid,
         selected: &mut crate::process_kernel::SelectedResidentHalt,
     ) {
         if let Err(incident) = selected.cancel_adopted_classic_birth(&mut self.io.port_table) {
             selected.retain_preclose_panic(Err(incident));
         }
-        if let Err(incident) = kernel.cancel_running_classic_birth_before_close(pid, &mut self.io.port_table) {
+        if let Err(incident) =
+            kernel.cancel_running_classic_birth_before_close(pid, &mut self.io.port_table)
+        {
             selected.retain_preclose_panic(Err(incident));
         }
         let port_close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3421,13 +3481,12 @@ impl Scheduler {
         // retains the ordinary self-leader behavior.
         let atom_table = self.kernel.state().arc_atom_table();
         let resolve = |name: &str| {
-            atom_table
-                .intern(name)
-                .ok()
-                .and_then(|name| match self.kernel.services.whereis_name(&name) {
+            atom_table.intern(name).ok().and_then(|name| {
+                match self.kernel.services.whereis_name(&name) {
                     Some(RegName::Pid(pid)) => Some(pid),
                     _ => None,
-                })
+                }
+            })
         };
         let group_leader = resolve("user").or_else(|| resolve("init"));
         process.prepare_boot_driver(None, group_leader);
@@ -4130,11 +4189,16 @@ impl Scheduler {
         let _capacity_release_wake_guard = self.process_capacity_release_wake_guard();
         // This guard is declared before every slot loan, so all leases and
         // source retirement restore before a notification invokes a waker.
-        struct RestoredLifecycleWake(std::sync::Arc<dreamvm_resources::trace_lifecycle::TraceLifecycleControl>);
+        struct RestoredLifecycleWake(
+            std::sync::Arc<dreamvm_resources::trace_lifecycle::TraceLifecycleControl>,
+        );
         impl Drop for RestoredLifecycleWake {
-            fn drop(&mut self) { self.0.flush_wake_after_restore(); }
+            fn drop(&mut self) {
+                self.0.flush_wake_after_restore();
+            }
         }
-        let _trace_lifecycle_wake = RestoredLifecycleWake(std::sync::Arc::clone(&self.env.trace_lifecycle));
+        let _trace_lifecycle_wake =
+            RestoredLifecycleWake(std::sync::Arc::clone(&self.env.trace_lifecycle));
         let _vm_global_guard = if !outer_drive_loop {
             Some(self.install_vm_globals())
         } else {
@@ -4182,13 +4246,18 @@ impl Scheduler {
                         let _ = owner.acknowledge(&request);
                     }
                     if let Some(owner) = &mut self.trace_lifecycle_owner {
-                        match self.kernel.advance_exclusive_trace_process_visits(owner, &request, 32, live_ports) {
+                        match self
+                            .kernel
+                            .advance_exclusive_trace_process_visits(owner, &request, 32, live_ports)
+                        {
                             Ok(Ok(_)) => {}
                             Ok(Err(incident)) => {
                                 let _ = owner.fail_process_visit(&request);
                                 crate::host_attachment::retire_panic_contained(incident);
                             }
-                            Err(_) => { let _ = owner.fail_process_visit(&request); }
+                            Err(_) => {
+                                let _ = owner.fail_process_visit(&request);
+                            }
                         }
                     }
                     return RunResult::TraceLifecycleWait;
@@ -4514,8 +4583,10 @@ impl Scheduler {
                 continue;
             }
 
-            let trace_lifecycle_request = same_slot.is_none()
-                .then(|| self.env.trace_lifecycle.request()).flatten();
+            let trace_lifecycle_request = same_slot
+                .is_none()
+                .then(|| self.env.trace_lifecycle.request())
+                .flatten();
             if let Some(request) = &trace_lifecycle_request
                 && !request.needs_accepted_progress()
             {
@@ -4558,9 +4629,12 @@ impl Scheduler {
             let restore_origin = std::cell::Cell::new(false);
             let next_same_slot = std::cell::RefCell::new(None);
             let slot = std::cell::RefCell::new(slot);
-            let halt_cleanup = |kernel: &mut crate::process_kernel::ProcessKernel, pid: &DreamPid, selected: &mut crate::process_kernel::SelectedResidentHalt| {
-                slot.borrow_mut().finish_halt_cleanup(kernel, pid, selected);
-            };
+            let halt_cleanup =
+                |kernel: &mut crate::process_kernel::ProcessKernel,
+                 pid: &DreamPid,
+                 selected: &mut crate::process_kernel::SelectedResidentHalt| {
+                    slot.borrow_mut().finish_halt_cleanup(kernel, pid, selected);
+                };
             let run_slice = |scope: crate::process_kernel::ActiveBeamKernelScope<'_>| {
                 let mut slot_guard = slot.borrow_mut();
                 let slot = &mut *slot_guard;
@@ -8732,7 +8806,8 @@ impl Scheduler {
                                 binary_vheap_full: selected_heap_observation.bin_vheap
                                     > selected_heap_observation.bin_vheap_size,
 
-                                cold_allocation_pressure: selected_heap_observation.cold_allocation_pressure,
+                                cold_allocation_pressure: selected_heap_observation
+                                    .cold_allocation_pressure,
                                 old_before_gc: selected_heap_observation.old_len,
                                 has_collected: selected_heap_observation.has_collected,
 
@@ -9865,9 +9940,9 @@ impl Scheduler {
                         // released, but resident removal is done via
                         // `remove_process_halted` which skips signal propagation.
 
-                        active_kernel.remove_halted().expect(
-                            "active BEAM halt prevalidation must match its exact lease",
-                        );
+                        active_kernel
+                            .remove_halted()
+                            .expect("active BEAM halt prevalidation must match its exact lease");
                         // The VM stops here rather than draining. OTP's `erts_halt`
                         // flags the run queues ERTS_RUNQ_FLG_HALTING and schedules
                         // only ports from this point, so no other process gets
@@ -10093,7 +10168,11 @@ impl Scheduler {
                         (pid, progress)
                     }
                     SelectedClassicPostlease::Birth(pid) => {
-                        let progress = self.kernel.advance_selected_classic_birth(&pid, &mut self.io.port_table, Arc::clone(&self.env.inet_monitor_registry));
+                        let progress = self.kernel.advance_selected_classic_birth(
+                            &pid,
+                            &mut self.io.port_table,
+                            Arc::clone(&self.env.inet_monitor_registry),
+                        );
                         (pid, progress)
                     }
                     SelectedClassicPostlease::Datagram(pid) => {
@@ -10103,15 +10182,23 @@ impl Scheduler {
                 };
                 match progress {
                     Some(Ok(true)) => self.nominate_selected_lexical_semantic_service(&pid, 0),
-                    Some(Err(incident)) => self.terminate_process_immediately_with_incident(&pid, ExitReason::SystemLimit, incident),
+                    Some(Err(incident)) => self.terminate_process_immediately_with_incident(
+                        &pid,
+                        ExitReason::SystemLimit,
+                        incident,
+                    ),
                     Some(Ok(false)) | None => {}
                 }
             }
 
             if let Some(pid) = selected_rootless_trace_callback.borrow_mut().take() {
-                let completion = self.kernel.advance_selected_local_spawn(&pid, &mut self.io.port_table);
-                match completion.or_else(|| self.kernel.advance_selected_rootless_trace(&pid, &mut self.io.port_table))
-                {
+                let completion = self
+                    .kernel
+                    .advance_selected_local_spawn(&pid, &mut self.io.port_table);
+                match completion.or_else(|| {
+                    self.kernel
+                        .advance_selected_rootless_trace(&pid, &mut self.io.port_table)
+                }) {
                     Some(Ok(true)) => self.nominate_selected_resident_service(&pid, 0),
                     Some(Err(incident)) => self.terminate_process_immediately_with_incident(
                         &pid,

@@ -950,6 +950,7 @@ impl Vm {
 
         let boot = move |scheduler: &mut dreamvm_sched::Scheduler,
                          handle: &tokio::runtime::Handle| {
+            crate::install_compiled_native_child_factories(scheduler, handle);
             let mut service = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut services = Vec::with_capacity(runtime_service_factories.len());
                 for factory in &runtime_service_factories {

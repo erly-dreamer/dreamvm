@@ -547,3 +547,95 @@ pub fn bif_dreamvm_blocking_pool_info_0_selected<'call>(
 // ---------------------------------------------------------------------------
 // dreamvm:spawn_native -- the daemon's native-child front door (v0.8)
 // ---------------------------------------------------------------------------
+
+/// Start a registered Rust service with an arbitrary argument, using its type
+/// atom as its registration name. Returns `{ok, Pid}` after initialization or
+/// `{error, Reason}` if factory resolution, decoding or initialization fails.
+/// Non-atom type names raise `badarg`.
+///
+/// stability: experimental
+#[dreamvm_bif_macro::bif(
+    module = "dreamvm",
+    name = "spawn_native",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_spawn_native_2_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    selected_spawn_native(caller, call, args, process, false)
+}
+
+/// Start a registered Rust service with an arbitrary argument and an explicit
+/// registration name. Returns `{ok, Pid}` after initialization or `{error, Reason}`
+/// on failure. Non-atom type or registration names raise `badarg`.
+///
+/// stability: experimental
+#[dreamvm_bif_macro::bif(
+    module = "dreamvm",
+    name = "spawn_native",
+    arity = 3,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_spawn_native_3_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    selected_spawn_native(caller, call, args, process, true)
+}
+
+fn selected_spawn_native<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+    explicit_name: bool,
+) -> NativeOutcome<'call> {
+    if process.current_pid() != Some(caller) {
+        return call
+            .raise(ExceptionSpec::RustPanic)
+            .expect("a mismatched native spawn caller retains its exception terminal");
+    }
+    let type_name = match selected_native_spawn_atom(args, 0) {
+        Ok(atom) => atom,
+        Err(exception) => return selected_resource_info_exception(call, exception),
+    };
+    let name = if explicit_name {
+        match selected_native_spawn_atom(args, 2) {
+            Ok(atom) => atom,
+            Err(exception) => return selected_resource_info_exception(call, exception),
+        }
+    } else {
+        type_name.clone()
+    };
+    let outcome = match call.return_atom(args, Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => return selected_resource_info_install_failure(call, rejection),
+    };
+    if matches!(&outcome, NativeOutcome::Return(_)) {
+        process
+            .select_native_spawn(dreamvm_process::SelectedNativeSpawnRequest {
+                type_name,
+                name,
+                arguments_argument: 1,
+            })
+            .expect("one selected native spawn call installs one effect");
+    }
+    outcome
+}
+
+fn selected_native_spawn_atom(args: BifArgs<'_>, index: usize) -> Result<Atom, ExceptionSpec> {
+    match args.with_term_ref(index, |value| value.as_atom()) {
+        Ok(Ok(Some(atom))) => Ok(atom),
+        Ok(Ok(None)) => Err(ExceptionSpec::Badarg),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => Err(ExceptionSpec::SystemLimit),
+        Ok(Err(_)) | Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}

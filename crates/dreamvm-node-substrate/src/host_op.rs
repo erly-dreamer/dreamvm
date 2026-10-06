@@ -2617,6 +2617,12 @@ pub enum HostOp {
 
 #[derive(Debug)]
 pub enum ResidentHostOp {
+    /// Wake the exact original native-child call after its sole result receiver is filled.
+    /// The result and its cleanup claim stay in the original scheduler task.
+    #[doc(hidden)]
+    #[cfg(feature = "beam")]
+    NativeChildReady { resume_ip: usize },
+
     /// Complete the original parked Port call without replaying its effect.
     /// The scheduler qualifies original request IP and full Port, not current
     /// Live membership after an already accepted effect.
@@ -2853,6 +2859,10 @@ impl ResidentHostOp {
     pub fn into_host_op(self, pid: Pid) -> HostOp {
         match self {
             #[cfg(feature = "beam")]
+            Self::NativeChildReady { .. } => {
+                panic!("native child wake requires its original task purpose")
+            }
+            #[cfg(feature = "beam")]
             Self::PortHomeCompleted(completion) => {
                 if let Err(incident) = completion.retire() {
                     retire_primitive_connect_incident(incident);
@@ -2997,6 +3007,8 @@ impl ResidentHostOp {
             ack.complete(Err(ProcessEffectError::ProcessGone));
         };
         match self {
+            #[cfg(feature = "beam")]
+            Self::NativeChildReady { .. } => {}
             #[cfg(feature = "beam")]
             Self::PortHomeCompleted(completion) => {
                 if let Err(incident) = completion.retire() {

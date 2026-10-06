@@ -175,9 +175,10 @@ impl ExportLookup for ModuleRegistryExportLookup {
         // Repeated ETF decoding can admit an already active or staged export.
         // Qualify the no-op under the publication writer before copying the
         // complete snapshot; a concurrent code-index flip cannot change it.
-        if entries.iter().all(|entry| {
-            current.etf_active.contains(entry) || current.etf_staged.contains(entry)
-        }) {
+        if entries
+            .iter()
+            .all(|entry| current.etf_active.contains(entry) || current.etf_staged.contains(entry))
+        {
             return;
         }
         let mut next = (*current).clone();

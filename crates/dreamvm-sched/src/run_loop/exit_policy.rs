@@ -28,8 +28,10 @@ impl Scheduler {
         let has_external_resources = self.env.tcp_registry.has_resources_owned_by(pid)
             || self.env.udp_registry.has_resources_owned_by(pid);
         let handle = if has_external_resources {
-            Some(tokio::runtime::Handle::try_current()
-                .map_err(|_| dreamvm_port::PortIdentityError::Storage)?)
+            Some(
+                tokio::runtime::Handle::try_current()
+                    .map_err(|_| dreamvm_port::PortIdentityError::Storage)?,
+            )
         } else {
             None
         };
@@ -37,12 +39,18 @@ impl Scheduler {
         self.env.inet_monitor_registry.remove_watcher(pid);
         if let Some(handle) = handle.as_ref() {
             dreamvm_bif_inet::close_owned_sockets_for_owner_with_owned_reason(
-                &self.env.tcp_registry, &self.env.inet_monitor_registry,
-                pid, handle, reason,
+                &self.env.tcp_registry,
+                &self.env.inet_monitor_registry,
+                pid,
+                handle,
+                reason,
             );
             dreamvm_bif_inet::close_owned_udp_for_owner_with_owned_reason(
-                &self.env.udp_registry, &self.env.inet_monitor_registry,
-                pid, handle, reason,
+                &self.env.udp_registry,
+                &self.env.inet_monitor_registry,
+                pid,
+                handle,
+                reason,
             );
         }
         self.env.prim_socket_registry.close_owned_by(pid);
@@ -114,8 +122,13 @@ impl Scheduler {
         loop {
             let older_prefix_target = {
                 let downs = self.io.port_table.guard_monitor_downs();
-                let Some(front) = downs.publishable_front() else { break; };
-                front.owner_exit_receipt.as_ref().map(|_| front.observer.clone())
+                let Some(front) = downs.publishable_front() else {
+                    break;
+                };
+                front
+                    .owner_exit_receipt
+                    .as_ref()
+                    .map(|_| front.observer.clone())
             };
             if let Some(observer) = older_prefix_target
                 && !self.drain_older_port_down_arrivals(&observer)
@@ -135,10 +148,12 @@ impl Scheduler {
                         Ok(prepared) => prepared,
                         Err(_) => break,
                     };
-                match self
-                    .kernel
-                    .publish_selected_port_monitor_down_plan(&observer, mref.clone(), plan, owned)
-                {
+                match self.kernel.publish_selected_port_monitor_down_plan(
+                    &observer,
+                    mref.clone(),
+                    plan,
+                    owned,
+                ) {
                     Ok(publication) => publication,
                     Err(_) => break,
                 }
@@ -561,13 +576,17 @@ impl Scheduler {
             // Physical teardown is independent of ordinary linked Port exit
             // delivery and still closes every local connected-owner seat.
             let services = self.kernel.services.clone();
-            let retired = self.io.port_table.shutdown_close_ports_for_owner(&pid, |closed| {
-                let (port, _, data) = closed.into_parts();
-                let _ = services.unregister_port(&port);
-                if let Err(incident) = data.retire() {
-                    std::panic::resume_unwind(incident);
-                }
-            }).expect("the original close keeps its exact local owner");
+            let retired = self
+                .io
+                .port_table
+                .shutdown_close_ports_for_owner(&pid, |closed| {
+                    let (port, _, data) = closed.into_parts();
+                    let _ = services.unregister_port(&port);
+                    if let Err(incident) = data.retire() {
+                        std::panic::resume_unwind(incident);
+                    }
+                })
+                .expect("the original close keeps its exact local owner");
             if let Some(incident) = retired {
                 prepared.retain_preclose_panic(Err(incident));
             }
@@ -659,19 +678,22 @@ impl Scheduler {
             }
             // Keep the exact original Home request in this prepared close on
             // ingress refusal. Earlier accepted endpoints cannot be replayed.
-            let classic_ready = prepared.advance_classic_port_exit(
-                &self.io.port_table, &self.kernel, 64,
-            );
+            let classic_ready =
+                prepared.advance_classic_port_exit(&self.io.port_table, &self.kernel, 64);
             let classic_ready = match classic_ready {
                 Ok(ready) => ready,
                 Err(dreamvm_port::PortIdentityError::Storage) => false,
-                Err(failure) => panic!("prepared owner exit retains local Port identities: {failure:?}"),
+                Err(failure) => {
+                    panic!("prepared owner exit retains local Port identities: {failure:?}")
+                }
             };
             if !classic_ready {
                 let next_attempt = prepared.retry_attempt().saturating_add(1);
                 let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt);
                 self.kernel.park_prepared_selected_owner_exit_retry(
-                    prepared, next_attempt, dreamvm_timer::now_ms().saturating_add(delay),
+                    prepared,
+                    next_attempt,
+                    dreamvm_timer::now_ms().saturating_add(delay),
                 );
                 self.schedule_timer_wake(delay);
                 return None;
@@ -817,19 +839,22 @@ impl Scheduler {
             }
             // Keep the exact original Home request in this prepared close on
             // ingress refusal. Earlier accepted endpoints cannot be replayed.
-            let classic_ready = prepared.advance_classic_port_exit(
-                &self.io.port_table, &self.kernel, 64,
-            );
+            let classic_ready =
+                prepared.advance_classic_port_exit(&self.io.port_table, &self.kernel, 64);
             let classic_ready = match classic_ready {
                 Ok(ready) => ready,
                 Err(dreamvm_port::PortIdentityError::Storage) => false,
-                Err(failure) => panic!("prepared owner exit retains local Port identities: {failure:?}"),
+                Err(failure) => {
+                    panic!("prepared owner exit retains local Port identities: {failure:?}")
+                }
             };
             if !classic_ready {
                 let next_attempt = prepared.retry_attempt().saturating_add(1);
                 let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt);
                 self.kernel.park_prepared_selected_owner_exit_retry(
-                    prepared, next_attempt, dreamvm_timer::now_ms().saturating_add(delay),
+                    prepared,
+                    next_attempt,
+                    dreamvm_timer::now_ms().saturating_add(delay),
                 );
                 self.schedule_timer_wake(delay);
                 return None;

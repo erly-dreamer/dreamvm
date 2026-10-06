@@ -384,7 +384,10 @@ fn wire_scheduler_refs(
     publish_residency: bool,
     n: usize,
 ) -> Vec<Arc<tokio::sync::Notify>> {
-    let trace_owners = scheds[0].arc_environment().trace_lifecycle.try_set_owners(n)
+    let trace_owners = scheds[0]
+        .arc_environment()
+        .trace_lifecycle
+        .try_set_owners(n)
         .expect("scheduler assembly admits its complete trace control topology");
     for (scheduler, grant) in scheds.iter_mut().zip(trace_owners) {
         scheduler.install_trace_lifecycle_owner(grant);
@@ -420,11 +423,16 @@ fn wire_scheduler_refs(
             .collect::<Vec<_>>(),
     );
     let beam_birth_routes: Arc<[crate::spawn_child::SelectedBeamBirthRoute]> = Arc::from(
-        scheds.iter().zip(notifies.iter()).map(|(scheduler, wake)| {
-            crate::spawn_child::SelectedBeamBirthRoute {
-                sender: scheduler.spawn_child_sender(), wake: Arc::clone(wake),
-            }
-        }).collect::<Vec<_>>(),
+        scheds
+            .iter()
+            .zip(notifies.iter())
+            .map(
+                |(scheduler, wake)| crate::spawn_child::SelectedBeamBirthRoute {
+                    sender: scheduler.spawn_child_sender(),
+                    wake: Arc::clone(wake),
+                },
+            )
+            .collect::<Vec<_>>(),
     );
     let query_senders: Vec<_> = scheds
         .iter()

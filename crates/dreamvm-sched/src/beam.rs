@@ -1529,7 +1529,8 @@ impl Drop for Scheduler {
                 .expect("local fixation teardown observes an exact resident seat")
             {
                 retain_first_panic(
-                    self.kernel.cancel_running_classic_birth_before_close(&pid, &mut self.io.port_table),
+                    self.kernel
+                        .cancel_running_classic_birth_before_close(&pid, &mut self.io.port_table),
                     &mut first_panic,
                 );
                 if matches!(
@@ -2116,11 +2117,20 @@ impl Scheduler {
             term_domain_owner,
         ));
         env.tcp_registry.bind_classic_membership(
-            kernel.state().identity_domain().clone(), io.port_table.selected_port_membership());
+            kernel.state().identity_domain().clone(),
+            io.port_table.selected_port_membership(),
+        );
         env.udp_registry.bind_classic_membership(
-            kernel.state().identity_domain().clone(), io.port_table.selected_port_membership());
-        kernel.state().pid_directory_handle().bind_trace_lifecycle(&env.trace_lifecycle);
-        let mut trace_owners = env.trace_lifecycle.try_set_owners(1)
+            kernel.state().identity_domain().clone(),
+            io.port_table.selected_port_membership(),
+        );
+        kernel
+            .state()
+            .pid_directory_handle()
+            .bind_trace_lifecycle(&env.trace_lifecycle);
+        let mut trace_owners = env
+            .trace_lifecycle
+            .try_set_owners(1)
             .expect("primary assembly admits its trace control owner");
         let trace_lifecycle_owner = trace_owners.pop();
         // OTP's trace_pattern takes effect through a code barrier, so already-
@@ -2419,8 +2429,12 @@ impl Scheduler {
             environment,
             port_id_generator,
             identity_domain,
-            usize::try_from(id.get().checked_sub(1).expect("scheduler IDs are one based"))
-                .expect("configured scheduler home fits usize"),
+            usize::try_from(
+                id.get()
+                    .checked_sub(1)
+                    .expect("scheduler IDs are one based"),
+            )
+            .expect("configured scheduler home fits usize"),
         );
         io.port_table.set_max_ports(self.io.port_table.max_ports());
 
@@ -2520,6 +2534,17 @@ impl Scheduler {
         sched
     }
 
+    /// Install compiled Rust factories before BEAM application startup.
+    ///
+    /// Returns the unchanged capability if this VM already has its factory owner.
+    #[doc(hidden)]
+    pub fn install_compiled_native_child_factories(
+        &self,
+        factories: Arc<dyn crate::SelectedNativeChildFactories>,
+    ) -> Result<(), Arc<dyn crate::SelectedNativeChildFactories>> {
+        self.env.compiled_native_child_factories.set(factories)
+    }
+
     /// Clone the shared environment used to construct and wire sibling schedulers.
     pub fn arc_environment(&self) -> Arc<Environment> {
         Arc::clone(&self.env)
@@ -2533,7 +2558,6 @@ impl Scheduler {
         // assembly grant; the same control owner checks the topology stamp.
         drop(self.trace_lifecycle_owner.replace(grant));
     }
-
 
     /// Clone the shared static-placement override directory.
     ///
@@ -7021,7 +7045,9 @@ impl Scheduler {
                 let result = self.run_one();
                 if matches!(
                     result,
-                    RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait | RunResult::TraceLifecycleWait
+                    RunResult::ResidentActionWait(_)
+                        | RunResult::ProfileDeliveryWait
+                        | RunResult::TraceLifecycleWait
                 ) {
                     self.park_for_io(10);
                     continue;
@@ -7982,50 +8008,95 @@ mod tests {
             .stack_size(crate::BEAM_INTERP_STACK_SIZE)
             .spawn(|| {
                 let mut sched = make_scheduler_with_atom_table(AtomTable::default());
-                sched.kernel.claim_resident_home().expect("the canonical Store home");
-                let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("arith"))
-                    .expect("the committed arithmetic fixture");
-                let module = dreamvm_ir::lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
-                    .expect("lower the real arithmetic fixture");
-                let module = sched.activate_portable_module(Arc::new(module))
+                sched
+                    .kernel
+                    .claim_resident_home()
+                    .expect("the canonical Store home");
+                let repr =
+                    dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("arith"))
+                        .expect("the committed arithmetic fixture");
+                let module =
+                    dreamvm_ir::lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+                        .expect("lower the real arithmetic fixture");
+                let module = sched
+                    .activate_portable_module(Arc::new(module))
                     .expect("activate the exact module owner");
-                let function = sched.atom_table().intern("add").expect("the existing entry");
-                let entry = sched.prepare_selected_direct_entry(function, &[
-                    erly_etf::Term::SmallInteger(1), erly_etf::Term::SmallInteger(2),
-                ]).expect("the real add/2 arguments");
+                let function = sched
+                    .atom_table()
+                    .intern("add")
+                    .expect("the existing entry");
+                let entry = sched
+                    .prepare_selected_direct_entry(
+                        function,
+                        &[
+                            erly_etf::Term::SmallInteger(1),
+                            erly_etf::Term::SmallInteger(2),
+                        ],
+                    )
+                    .expect("the real add/2 arguments");
                 let pid = sched.spawn_activated_module(module, entry, SpawnOpts::default());
-                let original = sched.kernel.with_beam_task(&pid, |task| (task.interp.ip, task.interp.fcalls))
+                let original = sched
+                    .kernel
+                    .with_beam_task(&pid, |task| (task.interp.ip, task.interp.fcalls))
                     .expect("the actual queued task is seated");
-                let generation = sched.kernel.test_resident_generation(&pid).expect("the published original seat");
+                let generation = sched
+                    .kernel
+                    .test_resident_generation(&pid)
+                    .expect("the published original seat");
                 let residents = sched.resident_pids();
                 let environment = sched.arc_environment();
-                let permit = environment.trace_lifecycle.try_admit().expect("one prior publication");
-                let reservation = environment.trace_lifecycle.try_reserve().expect("the reversible control");
+                let permit = environment
+                    .trace_lifecycle
+                    .try_admit()
+                    .expect("one prior publication");
+                let reservation = environment
+                    .trace_lifecycle
+                    .try_reserve()
+                    .expect("the reversible control");
                 assert!(matches!(sched.run_one(), RunResult::TraceLifecycleWait));
                 let reservation = match reservation.try_exclusive() {
                     Err(reservation) => reservation,
                     Ok(_) => panic!("a live publication prevents owner acknowledgement"),
                 };
-                assert_eq!(sched.kernel.with_beam_task(&pid, |task| (task.interp.ip, task.interp.fcalls)), Some(original));
-                assert_eq!(sched.kernel.test_resident_generation(&pid), Some(generation));
+                assert_eq!(
+                    sched
+                        .kernel
+                        .with_beam_task(&pid, |task| (task.interp.ip, task.interp.fcalls)),
+                    Some(original)
+                );
+                assert_eq!(
+                    sched.kernel.test_resident_generation(&pid),
+                    Some(generation)
+                );
                 assert_eq!(sched.resident_pids(), residents);
                 drop(permit);
                 environment.trace_lifecycle.flush_wake_after_restore();
                 assert!(matches!(sched.run_one(), RunResult::TraceLifecycleWait));
                 let exclusive = match reservation.try_exclusive() {
                     Ok(exclusive) => exclusive,
-                    Err(_) => panic!("the installed owner acknowledges only after admission drains"),
+                    Err(_) => {
+                        panic!("the installed owner acknowledges only after admission drains")
+                    }
                 };
                 assert!(exclusive.with_current(|| ()).is_some());
                 assert!(matches!(sched.run_one(), RunResult::TraceLifecycleWait));
-                assert_eq!(sched.kernel.with_beam_task(&pid, |task| (task.interp.ip, task.interp.fcalls)), Some(original));
-                assert_eq!(sched.kernel.test_resident_generation(&pid), Some(generation));
+                assert_eq!(
+                    sched
+                        .kernel
+                        .with_beam_task(&pid, |task| (task.interp.ip, task.interp.fcalls)),
+                    Some(original)
+                );
+                assert_eq!(
+                    sched.kernel.test_resident_generation(&pid),
+                    Some(generation)
+                );
                 assert_eq!(sched.resident_pids(), residents);
                 drop(exclusive);
                 environment.trace_lifecycle.flush_wake_after_restore();
                 let mut completed = false;
                 for _ in 0..16 {
-                    if let RunResult::Exited(exited, SchedulerExitReason::Normal, result) = sched.run_one()
+                    if let RunResult::Exited(exited, SchedulerExitReason::Normal, result) =
+                        sched.run_one()
                         && exited == pid
                     {
                         assert_eq!(result.as_portable_small(), Some(3));
@@ -8035,7 +8106,10 @@ mod tests {
                 }
                 assert!(completed, "release resumes the same real BEAM entry");
                 assert!(!sched.resident_pids().contains(&pid));
-            }).expect("start the real fixture thread").join().expect("the pause fixture completes");
+            })
+            .expect("start the real fixture thread")
+            .join()
+            .expect("the pause fixture completes");
     }
 
     #[test]
@@ -8045,18 +8119,41 @@ mod tests {
             .stack_size(crate::BEAM_INTERP_STACK_SIZE)
             .spawn(|| {
                 let mut sched = make_scheduler_with_atom_table(AtomTable::default());
-                sched.kernel.claim_resident_home().expect("exact local Store home");
-                let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("trace_spawn_link_events"))
-                    .expect("committed real linked-spawn fixture");
-                let module = dreamvm_ir::lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
-                    .expect("lower existing fixture with canonical providers");
-                let module = sched.activate_portable_module(Arc::new(module)).expect("activate existing fixture");
-                let run = sched.atom_table().intern("run").expect("existing entry name");
-                let parent = sched.spawn_activated_module(module, EntryPoint { function: run, args: vec![] }, SpawnOpts::default());
+                sched
+                    .kernel
+                    .claim_resident_home()
+                    .expect("exact local Store home");
+                let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                    "trace_spawn_link_events",
+                ))
+                .expect("committed real linked-spawn fixture");
+                let module =
+                    dreamvm_ir::lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+                        .expect("lower existing fixture with canonical providers");
+                let module = sched
+                    .activate_portable_module(Arc::new(module))
+                    .expect("activate existing fixture");
+                let run = sched
+                    .atom_table()
+                    .intern("run")
+                    .expect("existing entry name");
+                let parent = sched.spawn_activated_module(
+                    module,
+                    EntryPoint {
+                        function: run,
+                        args: vec![],
+                    },
+                    SpawnOpts::default(),
+                );
                 let original_residents = sched.resident_pids();
                 crate::process_kernel::TEST_LOCAL_SPAWN_REVOKED_PROOFS.with(|count| count.set(0));
                 crate::process_kernel::TEST_LOCAL_SPAWN_PARENT_TAKEOVER.with(|armed| {
-                    assert!(armed.borrow_mut().replace(sched.arc_environment()).is_none());
+                    assert!(
+                        armed
+                            .borrow_mut()
+                            .replace(sched.arc_environment())
+                            .is_none()
+                    );
                 });
                 let mut halted = false;
                 for _ in 0..64 {
@@ -8067,23 +8164,49 @@ mod tests {
                     }
                 }
                 assert!(halted, "the actual producer reaches terminal takeover");
-                crate::process_kernel::TEST_LOCAL_SPAWN_PARENT_TAKEOVER.with(|armed| assert!(armed.borrow().is_none()));
-                crate::process_kernel::TEST_LOCAL_SPAWN_REVOKED_PROOFS.with(|count| assert_eq!(count.replace(0), 1));
-                assert_eq!(sched.resident_pids(), original_residents, "private child and its admission roll back before any child opcode");
+                crate::process_kernel::TEST_LOCAL_SPAWN_PARENT_TAKEOVER
+                    .with(|armed| assert!(armed.borrow().is_none()));
+                crate::process_kernel::TEST_LOCAL_SPAWN_REVOKED_PROOFS
+                    .with(|count| assert_eq!(count.replace(0), 1));
+                assert_eq!(
+                    sched.resident_pids(),
+                    original_residents,
+                    "private child and its admission roll back before any child opcode"
+                );
                 // The restored postlease driver retires prepared sources without
                 // consuming the original call or publishing its terminal result.
-                let pending = sched.kernel.with_beam_task_mut(&parent, |task| {
-                    match task.pending_resident_materialization.take() {
-                        Some(crate::task::PendingResidentMaterialization::LocalSpawn(pending)) => pending,
-                        _ => panic!("the original call remains in its same cold seat"),
-                    }
-                }).expect("the original parent remains retained");
+                let pending = sched
+                    .kernel
+                    .with_beam_task_mut(&parent, |task| {
+                        match task.pending_resident_materialization.take() {
+                            Some(crate::task::PendingResidentMaterialization::LocalSpawn(
+                                pending,
+                            )) => pending,
+                            _ => panic!("the original call remains in its same cold seat"),
+                        }
+                    })
+                    .expect("the original parent remains retained");
                 assert!(pending.call.is_some());
-                assert!(matches!(pending.phase, crate::task::PendingResidentLocalSpawnPhase::Ready));
-                pending.retire().expect("guard-free original call retirement");
-                assert!(sched.kernel.with_beam_task(&parent, |task| task.pending_resident_materialization.is_none()).expect("same parent after cleanup"));
+                assert!(matches!(
+                    pending.phase,
+                    crate::task::PendingResidentLocalSpawnPhase::Ready
+                ));
+                pending
+                    .retire()
+                    .expect("guard-free original call retirement");
+                assert!(
+                    sched
+                        .kernel
+                        .with_beam_task(&parent, |task| task
+                            .pending_resident_materialization
+                            .is_none())
+                        .expect("same parent after cleanup")
+                );
                 assert_eq!(sched.resident_pids(), original_residents);
-            }).expect("start exact real fixture thread").join().expect("revocation fixture completes");
+            })
+            .expect("start exact real fixture thread")
+            .join()
+            .expect("revocation fixture completes");
     }
 
     #[test]
@@ -8452,7 +8575,7 @@ mod tests {
                         Some(true),
                         &mut sched.io.port_table,
                         &sched.env.socket_delivery_registry,
-);
+                    );
                     if sched.test_with_resident(&tracer, |process| process.inbox.message_len())
                         == Some(3)
                     {
@@ -9024,7 +9147,10 @@ mod tests {
     #[test]
     fn abnormal_port_exit_revokes_the_non_trapping_owner_exactly_once() {
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
-        sched.kernel.claim_resident_home().expect("the proof owns the exact resident home");
+        sched
+            .kernel
+            .claim_resident_home()
+            .expect("the proof owns the exact resident home");
         let pid = sched.test_admit_resident(SpawnOpts::default());
         let owner = sched
             .capture_resource_owner(&pid)
@@ -9051,21 +9177,31 @@ mod tests {
             .commit_selected_natural_port_exit(delivery)
             .unwrap();
         assert!(sched.kernel.resident_has_staged_ingress(&pid));
-        let staged = sched.kernel.drain_selected_resident_staging_with_tracer_context(
-            &pid,
-            Some(&mut sched.io.port_table),
-            &crate::selected_tracer_event::SelectedTracerEventContext::new(&sched.env),
-            sched.id.0,
+        let staged = sched
+            .kernel
+            .drain_selected_resident_staging_with_tracer_context(
+                &pid,
+                Some(&mut sched.io.port_table),
+                &crate::selected_tracer_event::SelectedTracerEventContext::new(&sched.env),
+                sched.id.0,
+            );
+        assert!(
+            matches!(
+                staged,
+                crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
+            ),
+            "the accepted Port exit reaches the original arrival-ordered inbox"
         );
-        assert!(matches!(
-            staged,
-            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
-        ), "the accepted Port exit reaches the original arrival-ordered inbox");
         sched.drain_taskless_process_work(&pid);
-        assert_eq!(sched.kernel.pending_owner_exit_retry_len(), 1,
-            "the original Port-signal terminal remains in scheduler cleanup custody");
-        assert!(down_rx.try_recv().is_err(),
-            "owner hooks wait for the canonical external cleanup join");
+        assert_eq!(
+            sched.kernel.pending_owner_exit_retry_len(),
+            1,
+            "the original Port-signal terminal remains in scheduler cleanup custody"
+        );
+        assert!(
+            down_rx.try_recv().is_err(),
+            "owner hooks wait for the canonical external cleanup join"
+        );
         let _ = sched.run_one();
 
         assert!(!sched.is_alive(&pid));
@@ -9901,7 +10037,9 @@ mod tests {
                     panic!("unexpected process-capacity wait: {wait:?}")
                 }
 
-                RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait | RunResult::TraceLifecycleWait => {}
+                RunResult::ResidentActionWait(_)
+                | RunResult::ProfileDeliveryWait
+                | RunResult::TraceLifecycleWait => {}
                 RunResult::Exited(pid, _, _) => exited.push(pid),
                 RunResult::Yielded(_) => {}
                 RunResult::Exception(_, err) => panic!("unexpected exception: {:?}", err),
@@ -13795,7 +13933,9 @@ mod tests {
 
         stage_exit(&mut sched, &message_limited);
         assert!(matches!(
-            sched.kernel.drain_selected_resident_staging(&message_limited, None),
+            sched
+                .kernel
+                .drain_selected_resident_staging(&message_limited, None),
             crate::process_kernel::ResidentStagedDrainOutcome::Drained {
                 retirement_incident: false,
             }

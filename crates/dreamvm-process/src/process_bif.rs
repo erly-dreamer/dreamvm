@@ -842,6 +842,8 @@ pub enum SelectedProcessBifEffect {
     /// The lexical return is private until this owner effect replaces it with
     /// the admitted PID and optional monitor reference.
     LocalSpawn(SelectedLocalSpawnRequest),
+    /// Start a registered Rust factory from the still-rooted arbitrary argument.
+    NativeSpawn(SelectedNativeSpawnRequest),
     /// Arm one wrapped one-shot timer after its message is detached from the
     /// still-rooted lexical argument and its reference terminal is built.
     StartTimer(SelectedStartTimerRequest),
@@ -2439,6 +2441,20 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(())
     }
 
+    /// Retain a registered Rust factory request in the original process call.
+    ///
+    /// # Errors
+    /// Returns rejection if another effect owns the call or no caller is seated.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn select_native_spawn(&mut self, request: SelectedNativeSpawnRequest) -> Result<(), ()> {
+        if self.effect.is_some() || self.residents.current_pid().is_none() {
+            return Err(());
+        }
+        self.effect = Some(SelectedProcessBifEffect::NativeSpawn(request));
+        Ok(())
+    }
+
     /// Retain a validated timer request through the direct BIF settlement.
     #[doc(hidden)]
     // The caller maps opaque admission refusal to its selected terminal.
@@ -2693,6 +2709,7 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::Demonitor { .. }
                     | SelectedProcessBifEffect::SystemTask { .. }
                     | SelectedProcessBifEffect::LocalSpawn(_)
+                    | SelectedProcessBifEffect::NativeSpawn(_)
                     | SelectedProcessBifEffect::StartTimer(_)
                     | SelectedProcessBifEffect::LocalTimerAccess { .. }
                     | SelectedProcessBifEffect::AsyncTimerAccess { .. },
@@ -2764,6 +2781,20 @@ pub struct SelectedProcessBifRegistration {
 }
 
 inventory::collect!(SelectedProcessBifRegistration);
+
+/// Validated registered Rust factory names and the original argument role.
+/// The interpreter retains the original call; only its scheduler owner detaches
+/// this arbitrary graph into the factory's canonical owned argument.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct SelectedNativeSpawnRequest {
+    /// Exact canonical registered factory type.
+    pub type_name: erly_symbols::Atom,
+    /// Exact canonical process registration name, defaulting to the type.
+    pub name: erly_symbols::Atom,
+    /// Original BIF argument ordinal, not a detached or reconstructed value.
+    pub arguments_argument: usize,
+}
 
 #[cfg(test)]
 mod selected_spawn_abandon_tests {

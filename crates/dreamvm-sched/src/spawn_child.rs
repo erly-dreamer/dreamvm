@@ -349,6 +349,7 @@ type ChildReadyResult = Result<ChildReadyClaim, ChildReadyError>;
 /// generation. External BEAM result delivery disarms the private claim because
 /// that mailbox commit is already authoritative.
 pub struct ChildReadyClaim {
+    published_cleanup: Option<ChildCleanupRequest>,
     pid: Option<Pid>,
     generation: DirectoryGeneration,
     runtime_slot: Arc<ResidentRuntimeSlot>,
@@ -356,12 +357,80 @@ pub struct ChildReadyClaim {
 }
 
 impl ChildReadyClaim {
+    /// Publish a preadmitted selected result while preserving the original claim.
+    /// Only an ordinary Rust-host seat has a source-free ready release. Other
+    /// kinds require their existing release-lane operation before this join.
+    /// The closure must contain only infallible destination and IP writes.
+    pub(crate) fn try_publish_rust_host_with(
+        &mut self,
+        publish: impl FnOnce(),
+    ) -> Result<(), ChildReadyError> {
+        let mut slot = self
+            .runtime_slot
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.armed || !slot.is_armed() || slot.cleanup.is_none() {
+            return Err(ChildReadyError::StartupTerminated);
+        }
+        if !matches!(
+            slot.cleanup.as_ref().expect("qualified cleanup").kind,
+            ChildExecutionKind::RustHost(_)
+        ) {
+            return Err(ChildReadyError::AdmissionIncomplete);
+        }
+        if slot.take_forced_ready_release_failure() {
+            return Err(ChildReadyError::StartupTerminated);
+        }
+        publish();
+        self.published_cleanup = slot.cleanup.take();
+        slot.terminal = StartupTerminalState::Ready;
+        self.armed = false;
+        Ok(())
+    }
+
+    /// Retire the accepted ready source and notify only after all loans end.
+    pub(crate) fn retire_selected_publication(mut self) -> std::thread::Result<()> {
+        assert!(
+            !self.armed && self.published_cleanup.is_some(),
+            "selected ready publication retains its original cleanup source"
+        );
+        let mut first = None;
+        let notify = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.runtime_slot.changed.notify_one();
+        }));
+        if let Err(incident) = notify {
+            first = Some(incident);
+        }
+        self.runtime_slot.blocked.notify_all();
+        let cleanup = self.published_cleanup.take();
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(cleanup)))
+        {
+            if first.is_none() {
+                first = Some(incident);
+            } else {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
+        {
+            if first.is_none() {
+                first = Some(incident);
+            } else {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
     pub(crate) fn new(
         pid: Pid,
         generation: DirectoryGeneration,
         runtime_slot: Arc<ResidentRuntimeSlot>,
     ) -> Self {
         Self {
+            published_cleanup: None,
             pid: Some(pid),
             generation,
             runtime_slot,

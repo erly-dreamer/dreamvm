@@ -545,6 +545,12 @@ pub(crate) trait HostedDriver: Send + 'static {
 
     fn bind_pid(_state: &mut Self::State, _pid: &DreamPid) {}
 
+    fn bind_cancellation(
+        _state: &mut Self::State,
+        _cancellation: tokio::sync::watch::Receiver<bool>,
+    ) {
+    }
+
     fn started(
         tx: &mut DreamSubstrateTx,
         timer: &mut ReceiveTimeout,
@@ -846,6 +852,16 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
 
     fn bind_pid(state: &mut Self::State, pid: &DreamPid) {
         state.reply_router.bind_pid(&pid.to_erly());
+    }
+
+    fn bind_cancellation(
+        state: &mut Self::State,
+        cancellation: tokio::sync::watch::Receiver<bool>,
+    ) {
+        #[cfg(feature = "beam")]
+        state.reply_router.bind_cancellation(cancellation);
+        #[cfg(not(feature = "beam"))]
+        let _ = (state, cancellation);
     }
 
     async fn started(
@@ -1754,10 +1770,11 @@ async fn drive<D: HostedDriver>(
     inbound_rx: UnboundedReceiver<GenServerInboundEvent>,
     wiring: GenServerWiring,
     pid: DreamPid,
-    state: D::State,
+    mut state: D::State,
     init_timeout: Timeout,
     init_continue: Option<EtfTerm>,
 ) {
+    D::bind_cancellation(&mut state, cancel_rx.clone());
     until_untrappable_kill(
         cancel_rx,
         drive_inner::<D>(inbound_rx, wiring, pid, state, init_timeout, init_continue),
@@ -1771,11 +1788,12 @@ async fn drive_hibernating<D: HostedHibernateDriver>(
     inbound_rx: UnboundedReceiver<GenServerInboundEvent>,
     wiring: GenServerWiring,
     pid: DreamPid,
-    state: D::State,
+    mut state: D::State,
     init_timeout: Timeout,
     init_continue: Option<EtfTerm>,
     hibernate_after: HibernateAfter,
 ) {
+    D::bind_cancellation(&mut state, cancel_rx.clone());
     until_untrappable_kill(
         cancel_rx,
         drive_hibernating_inner::<D>(

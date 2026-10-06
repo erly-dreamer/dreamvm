@@ -153,13 +153,24 @@ impl PendingResidentMaterialization {
     /// Original admitted publication only, never a new lifecycle admission.
     pub(crate) fn needs_trace_lifecycle_progress(&self) -> bool {
         match self {
-            Self::LocalSpawn(pending) => !matches!(pending.phase,
+            Self::LocalSpawn(pending) => !matches!(
+                pending.phase,
                 PendingResidentLocalSpawnPhase::LifecycleAdmission { .. }
-                    | PendingResidentLocalSpawnPhase::Ready),
-            Self::ClassicBirth(pending) => matches!(&pending.phase,
-                PendingResidentClassicBirthPhase::Running { lifecycle: Some(_), .. }
-                | PendingResidentClassicBirthPhase::Completed { lifecycle: Some(_), .. }
-                | PendingResidentClassicBirthPhase::Published { lifecycle: Some(_), .. }),
+                    | PendingResidentLocalSpawnPhase::Ready
+            ),
+            Self::ClassicBirth(pending) => matches!(
+                &pending.phase,
+                PendingResidentClassicBirthPhase::Running {
+                    lifecycle: Some(_),
+                    ..
+                } | PendingResidentClassicBirthPhase::Completed {
+                    lifecycle: Some(_),
+                    ..
+                } | PendingResidentClassicBirthPhase::Published {
+                    lifecycle: Some(_),
+                    ..
+                }
+            ),
             Self::RootlessTrace(pending) => pending.needs_trace_lifecycle_progress(),
             _ => false,
         }
@@ -4232,7 +4243,9 @@ pub(crate) enum PendingResidentClassicBirthPhase {
         registry: std::sync::Arc<dreamvm_bif_inet::TcpRegistry>,
     },
     Admission(dreamvm_bif_inet::ClassicBirthPlan),
-    Failure { failure: dreamvm_bif_inet::ClassicBirthFailure },
+    Failure {
+        failure: dreamvm_bif_inet::ClassicBirthFailure,
+    },
     Rejected {
         plan: dreamvm_bif_inet::ClassicBirthPlan,
         failure: dreamvm_bif_inet::ClassicBirthFailure,
@@ -4260,8 +4273,8 @@ pub(crate) enum PendingResidentClassicBirthPhase {
         route: dreamvm_bif_inet::ClassicBirthRegistry,
         worker: tokio::task::JoinHandle<()>,
         cancellation: dreamvm_resources::cancel::CancelOnDrop,
-        result: Result<dreamvm_bif_inet::PreparedClassicBirth,
-            dreamvm_bif_inet::ClassicBirthFailure>,
+        result:
+            Result<dreamvm_bif_inet::PreparedClassicBirth, dreamvm_bif_inet::ClassicBirthFailure>,
     },
 }
 
@@ -4291,23 +4304,33 @@ impl PendingResidentClassicBirth {
         let worker = handle.spawn(async move {
             let result = std::panic::AssertUnwindSafe(std::future::poll_fn(move |context| {
                 if cancel.is_cancelled() {
-                    return std::task::Poll::Ready(Err(dreamvm_bif_inet::ClassicBirthFailure::Error(
-                        erly_symbols::Atom::known("closed"))));
+                    return std::task::Poll::Ready(Err(
+                        dreamvm_bif_inet::ClassicBirthFailure::Error(erly_symbols::Atom::known(
+                            "closed",
+                        )),
+                    ));
                 }
                 future.as_mut().poll(context)
-            })).catch_unwind().await;
+            }))
+            .catch_unwind()
+            .await;
             let result = match result {
                 Ok(result) => result,
                 Err(incident) => {
-                    if let Err(secondary) = std::panic::catch_unwind(
-                        std::panic::AssertUnwindSafe(|| drop(incident)))
-                    { std::mem::forget(secondary); }
+                    if let Err(secondary) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                    {
+                        std::mem::forget(secondary);
+                    }
                     Err(dreamvm_bif_inet::ClassicBirthFailure::Raise(
-                        dreamvm_bif_traits::ExceptionSpec::RustPanic))
+                        dreamvm_bif_traits::ExceptionSpec::RustPanic,
+                    ))
                 }
             };
             let completion = dreamvm_node_substrate::ResidentHostOp::ClassicBirthCompleted {
-                resume_ip, port, result,
+                resume_ip,
+                port,
+                result,
             };
             if let Err(rejected) = effects.send_recovering(completion) {
                 // This worker owns no resident or heap loan. Rejection returns
@@ -4318,7 +4341,11 @@ impl PendingResidentClassicBirth {
         Self {
             request: Some(request),
             phase: PendingResidentClassicBirthPhase::Running {
-                admission, lifecycle, route, worker, cancellation,
+                admission,
+                lifecycle,
+                route,
+                worker,
+                cancellation,
             },
         }
     }
@@ -4328,16 +4355,26 @@ impl PendingResidentClassicBirth {
     /// provenance. A stale or duplicate result returns unchanged for postlease
     /// retirement; no ready future or callback source is dropped by this move.
     #[allow(dead_code, reason = "kernel classic birth completion is joined next")]
-    #[allow(clippy::result_large_err, reason = "refusal returns the original accepted source without allocation")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original accepted source without allocation"
+    )]
     pub(crate) fn accept_completion(
         &mut self,
         resume_ip: usize,
         port: &dreamvm_term::Port,
-        result: Result<dreamvm_bif_inet::PreparedClassicBirth,
-            dreamvm_bif_inet::ClassicBirthFailure>,
-    ) -> Result<(), Result<dreamvm_bif_inet::PreparedClassicBirth,
-        dreamvm_bif_inet::ClassicBirthFailure>> {
-        if self.request.as_ref().is_none_or(|request| request.resume_ip() != resume_ip)
+        result: Result<
+            dreamvm_bif_inet::PreparedClassicBirth,
+            dreamvm_bif_inet::ClassicBirthFailure,
+        >,
+    ) -> Result<
+        (),
+        Result<dreamvm_bif_inet::PreparedClassicBirth, dreamvm_bif_inet::ClassicBirthFailure>,
+    > {
+        if self
+            .request
+            .as_ref()
+            .is_none_or(|request| request.resume_ip() != resume_ip)
             || !matches!(&self.phase, PendingResidentClassicBirthPhase::Running {
                 admission, .. } if admission.port() == port
                     && port.local_parts(admission.identity_domain()).is_some())
@@ -4346,58 +4383,122 @@ impl PendingResidentClassicBirth {
         }
         let phase = std::mem::replace(&mut self.phase, PendingResidentClassicBirthPhase::Withdrawn);
         let PendingResidentClassicBirthPhase::Running {
-            admission, lifecycle, route, worker, cancellation,
-        } = phase else { unreachable!("qualified classic completion remains running") };
+            admission,
+            lifecycle,
+            route,
+            worker,
+            cancellation,
+        } = phase
+        else {
+            unreachable!("qualified classic completion remains running")
+        };
         self.phase = PendingResidentClassicBirthPhase::Completed {
-            admission, lifecycle, route, worker, cancellation, result,
+            admission,
+            lifecycle,
+            route,
+            worker,
+            cancellation,
+            result,
         };
         Ok(())
     }
 
     /// Cancel and retire original sources outside every execution/table loan.
     /// The exact owning table must still retain this token's Pending seat.
-    pub(crate) fn cancel_and_retire(mut self, table: &mut dreamvm_port::PortTable)
-        -> std::thread::Result<()> {
+    pub(crate) fn cancel_and_retire(
+        mut self,
+        table: &mut dreamvm_port::PortTable,
+    ) -> std::thread::Result<()> {
         let mut first = None;
         let mut final_lifecycle = None;
         macro_rules! retire {
             ($operation:expr) => {
                 if let Err(incident) = $operation {
-                    if first.is_none() { first = Some(incident); }
-                    else { crate::host_attachment::retire_panic_contained(incident); }
+                    if first.is_none() {
+                        first = Some(incident);
+                    } else {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
                 }
             };
         }
         let phase = std::mem::replace(&mut self.phase, PendingResidentClassicBirthPhase::Withdrawn);
         let sources = match phase {
-            PendingResidentClassicBirthPhase::AcceptAdmission { listener, context, registry, .. } => {
-                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(listener))));
-                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(context))));
-                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(registry))));
+            PendingResidentClassicBirthPhase::AcceptAdmission {
+                listener,
+                context,
+                registry,
+                ..
+            } => {
+                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || drop(listener)
+                )));
+                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || drop(context)
+                )));
+                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || drop(registry)
+                )));
                 None
             }
             PendingResidentClassicBirthPhase::Admission(plan) => {
-                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(plan))));
+                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || drop(plan)
+                )));
                 None
             }
             PendingResidentClassicBirthPhase::Failure { failure } => {
-                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(failure))));
+                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || drop(failure)
+                )));
                 None
             }
             PendingResidentClassicBirthPhase::Rejected { plan, failure } => {
-                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(plan))));
-                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(failure))));
+                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || drop(plan)
+                )));
+                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || drop(failure)
+                )));
                 None
             }
             PendingResidentClassicBirthPhase::Running {
-                admission, lifecycle, route, worker, cancellation,
+                admission,
+                lifecycle,
+                route,
+                worker,
+                cancellation,
             } => Some((admission, lifecycle, route, worker, cancellation, None)),
             PendingResidentClassicBirthPhase::Completed {
-                admission, lifecycle, route, worker, cancellation, result,
-            } => Some((admission, lifecycle, route, worker, cancellation, Some(result))),
+                admission,
+                lifecycle,
+                route,
+                worker,
+                cancellation,
+                result,
+            } => Some((
+                admission,
+                lifecycle,
+                route,
+                worker,
+                cancellation,
+                Some(result),
+            )),
             PendingResidentClassicBirthPhase::Published {
-                admission, lifecycle, route, worker, cancellation, result,
-            } => Some((admission, lifecycle, route, worker, cancellation, Some(Ok(result)))),
+                admission,
+                lifecycle,
+                route,
+                worker,
+                cancellation,
+                result,
+            } => Some((
+                admission,
+                lifecycle,
+                route,
+                worker,
+                cancellation,
+                Some(Ok(result)),
+            )),
             PendingResidentClassicBirthPhase::Withdrawn => None,
         };
         if let Some((mut admission, lifecycle, route, worker, cancellation, result)) = sources {
@@ -4408,26 +4509,43 @@ impl PendingResidentClassicBirth {
             worker.abort();
             let weak = if admission.is_pending() {
                 let weak = match &route {
-                    dreamvm_bif_inet::ClassicBirthRegistry::Tcp(registry) =>
-                        registry.remove_classic_locator(admission.port(), admission.identity_domain()),
-                    dreamvm_bif_inet::ClassicBirthRegistry::Udp(registry) =>
-                        registry.remove_classic_locator(admission.port(), admission.identity_domain()),
+                    dreamvm_bif_inet::ClassicBirthRegistry::Tcp(registry) => registry
+                        .remove_classic_locator(admission.port(), admission.identity_domain()),
+                    dreamvm_bif_inet::ClassicBirthRegistry::Udp(registry) => registry
+                        .remove_classic_locator(admission.port(), admission.identity_domain()),
                 };
-                table.rollback_classic_port_admission(&mut admission)
+                table
+                    .rollback_classic_port_admission(&mut admission)
                     .expect("original classic admission rolls back at its exact owning table");
                 weak
-            } else { None };
-            retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(weak))));
+            } else {
+                None
+            };
+            retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(weak)
+            )));
             if let Some(result) = result {
-                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(result))));
+                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || drop(result)
+                )));
             }
-            retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(worker))));
-            retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(cancellation))));
-            retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(route))));
+            retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(worker)
+            )));
+            retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(cancellation)
+            )));
+            retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(route)
+            )));
             retire!(admission.retire());
         }
-        if let Some(request) = self.request.take() { retire!(request.retire()); }
-        retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(final_lifecycle))));
+        if let Some(request) = self.request.take() {
+            retire!(request.retire());
+        }
+        retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(final_lifecycle)
+        )));
         first.map_or(Ok(()), Err)
     }
 
@@ -4458,9 +4576,14 @@ pub(crate) struct PendingResidentLocalSpawn {
     pub(crate) phase: PendingResidentLocalSpawnPhase,
 }
 
-#[allow(clippy::large_enum_variant, reason = "the admitted move-only source stays inline without a new fallible allocation")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the admitted move-only source stays inline without a new fallible allocation"
+)]
 pub(crate) enum PendingResidentLocalSpawnPhase {
-    LifecycleAdmission { home: usize },
+    LifecycleAdmission {
+        home: usize,
+    },
     Enqueue {
         source: crate::spawn_child::SelectedBeamBirthSource,
         route: crate::spawn_child::SelectedBeamBirthRoute,
@@ -4485,36 +4608,56 @@ impl PendingResidentLocalSpawn {
         let mut first = None;
         let phase = std::mem::replace(&mut self.phase, PendingResidentLocalSpawnPhase::Ready);
         match phase {
-            PendingResidentLocalSpawnPhase::Published { mut receipt, traces } => {
+            PendingResidentLocalSpawnPhase::Published {
+                mut receipt,
+                traces,
+            } => {
                 if let Some(traces) = traces
                     && let Err(incident) = traces.retire()
-                { first = Some(incident); }
+                {
+                    first = Some(incident);
+                }
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let _ = receipt.try_release();
                     drop(receipt);
                 }));
                 if let Err(incident) = result {
-                    if first.is_none() { first = Some(incident); }
-                    else { crate::host_attachment::retire_panic_contained(incident); }
+                    if first.is_none() {
+                        first = Some(incident);
+                    } else {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
                 }
             }
             PendingResidentLocalSpawnPhase::Revoked { receipt, sources } => {
-                if let Err(incident) = sources.retire() { first = Some(incident); }
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(receipt)));
+                if let Err(incident) = sources.retire() {
+                    first = Some(incident);
+                }
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(receipt)));
                 if let Err(incident) = result {
-                    if first.is_none() { first = Some(incident); }
-                    else { crate::host_attachment::retire_panic_contained(incident); }
+                    if first.is_none() {
+                        first = Some(incident);
+                    } else {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
                 }
             }
             phase => {
-                if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(phase))) {
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(phase)))
+                {
                     first = Some(incident);
                 }
             }
         }
-        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self))) {
-            if first.is_none() { first = Some(incident); }
-            else { crate::host_attachment::retire_panic_contained(incident); }
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
+        {
+            if first.is_none() {
+                first = Some(incident);
+            } else {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
         }
         first.map_or(Ok(()), Err)
     }
