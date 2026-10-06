@@ -4804,6 +4804,21 @@ impl PortTable {
         }))
     }
 
+    /// Prepare query bytes from the original canonical classic Live row.
+    /// No placeholder inet driver or derived weak lookup participates.
+    #[doc(hidden)]
+    pub fn prepare_classic_control_query(
+        &self, port: &DreamPort, operation: u32, data: &[u8],
+    ) -> Result<Option<dreamvm_bif_inet::PreparedClassicControlQuery>, crate::ResidentPortControlError> {
+        let key = self.require_local_port(port).map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        if !self.port_exists(key) { return Err(crate::ResidentPortControlError::Badarg); }
+        match self.classic_ports.get(&key) {
+            Some(ClassicPortSeat::Live { port: current, resource }) if current == port =>
+                resource.prepare_control_query(operation, data).map_err(|()| crate::ResidentPortControlError::SystemLimit),
+            _ => Ok(None),
+        }
+    }
+
     /// Prepare a linked inet control reply without publishing socket state.
     ///
     /// `Ok(None)` means the port belongs to another driver. An inet command

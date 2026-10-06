@@ -1039,3 +1039,135 @@ fn selected_getopts<'call>(
         malformed: invalid_socket || malformed,
     }))
 }
+
+// The control bytes are the pinned inet_drv protocol, not a term carrier.
+// Keep the same typed socket snapshot used by selected inet:getopts.
+pub(crate) fn classic_control_getopts(
+    resource: &dreamvm_term::ResourceRef,
+    request: &[u8],
+    active: ActiveMode,
+) -> Result<Vec<u8>, crate::classic_control::ClassicControlFailure> {
+    use crate::classic_control::ClassicControlFailure as Error;
+    const LIMIT: usize = 64 * 1024;
+    let mut snapshot = Snapshot::read(resource).ok_or(Error::Driver("einval"))?;
+    snapshot.active = active;
+    let mut reply = Vec::new();
+    reply.try_reserve_exact(LIMIT).map_err(|_| Error::Storage)?;
+    reply.push(1);
+    let mut cursor = request;
+    while let Some((&id, tail)) = cursor.split_first() {
+        cursor = tail;
+        // inet_fill_opts reserves the ordinary record before its switch,
+        // including entries omitted after a failed host query.
+        if reply.len().checked_add(5).is_none_or(|size| size > LIMIT) {
+            return Err(Error::Driver("einval"));
+        }
+        if id == 34 {
+            if cursor.len() < 13 { return Err(Error::Driver("einval")); }
+            let level = i32::from_be_bytes(cursor[0..4].try_into().expect("checked raw header"));
+            let name = i32::from_be_bytes(cursor[4..8].try_into().expect("checked raw header"));
+            let supplied = cursor[8] != 0;
+            let size = u32::from_be_bytes(cursor[9..13].try_into().expect("checked raw header")) as usize;
+            cursor = &cursor[13..];
+            if size > LIMIT || reply.len().checked_add(13 + size).is_none_or(|n| n > LIMIT) {
+                return Err(Error::Driver("einval"));
+            }
+            if supplied && cursor.len() < size { return Err(Error::Driver("einval")); }
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(size).map_err(|_| Error::Storage)?;
+            if supplied {
+                bytes.extend_from_slice(&cursor[..size]);
+                cursor = &cursor[size..];
+            } else { bytes.resize(size, 0); }
+            match read_raw(resource, level, name, bytes).map_err(|_| Error::Storage)? {
+                Some(Some(bytes)) => {
+                    reply.push(id);
+                    reply.extend_from_slice(&level.to_be_bytes());
+                    reply.extend_from_slice(&name.to_be_bytes());
+                    reply.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                    reply.extend_from_slice(&bytes);
+                }
+                Some(None) => {}
+                None => return Err(Error::Driver("einval")),
+            }
+            continue;
+        }
+        let name = match id {
+            0 => "reuseaddr", 1 => "keepalive", 2 => "dontroute", 3 => "linger",
+            4 => "broadcast", 6 => "sndbuf", 7 => "recbuf", 8 => "priority",
+            9 => "tos", 10 => "nodelay", 11 => "multicast_if", 12 => "multicast_ttl",
+            13 => "multicast_loop", 16 => "ipv6_v6only", 17 => "reuseport",
+            20 => "buffer", 21 => "header", 22 => "active", 23 => "packet",
+            24 => "mode", 25 => "deliver", 26 => "exit_on_close", 27 => "high_watermark",
+            28 => "low_watermark", 30 => "send_timeout", 31 => "delay_send", 32 => "packet_size",
+            33 => "read_packets", 35 => "send_timeout_close", 36 => "high_msgq_watermark",
+            37 => "low_msgq_watermark", 38 => "netns", 39 => "show_econnreset",
+            40 => "line_delimiter", 41 => "tclass", 43 => "recvtos", 44 => "recvtclass",
+            45 => "pktoptions", 46 => "ttl", 47 => "recvttl", 48 => "nopush",
+            49 => "read_ahead", 50 => "non_block_send", 51 => "keepcnt", 52 => "keepidle",
+            53 => "keepintvl", 54 => "user_timeout", 99 => "debug",
+            _ => return Err(Error::Driver("einval")),
+        };
+        let outcome = if id == 40 {
+            GetoptOutcome::Value(Value::Integer(i64::from(snapshot.soft.line_delimiter)))
+        } else { getopts_pair(name, &snapshot.state()) };
+        let value = match outcome {
+            GetoptOutcome::Value(value) => value,
+            GetoptOutcome::Omit => continue,
+            GetoptOutcome::Unknown => return Err(Error::Driver("einval")),
+        };
+        if id == 45 {
+            reply.push(id);
+            reply.extend_from_slice(&0_u32.to_be_bytes());
+            continue;
+        }
+        if id == 22 {
+            let (mode, count) = match snapshot.active {
+                ActiveMode::Passive => (0_u32, None), ActiveMode::True => (1, None),
+                ActiveMode::Once => (2, None), ActiveMode::Multi(count) => (3, Some(count)),
+            };
+            if count.is_some() && reply.len() + 7 > LIMIT { return Err(Error::Driver("einval")); }
+            reply.push(id); reply.extend_from_slice(&mode.to_be_bytes());
+            if let Some(count) = count { reply.extend_from_slice(&count.to_be_bytes()); }
+            continue;
+        }
+        if id == 11 && matches!(&value, Value::Tuple(_)) {
+            let Value::Tuple(fields) = value else { unreachable!() };
+            let [a,b,c,d] = fields.as_slice() else { return Err(Error::Driver("einval")); };
+            let address = [a,b,c,d].map(|part| control_word(part, id));
+            let [a,b,c,d] = address;
+            reply.push(id);
+            reply.extend_from_slice(&[a? as u8,b? as u8,c? as u8,d? as u8]);
+        } else if id == 3 {
+            let Value::Tuple(fields) = value else { return Err(Error::Driver("einval")); };
+            let [enabled, seconds] = fields.as_slice() else { return Err(Error::Driver("einval")); };
+            if reply.len() + 9 > LIMIT { return Err(Error::Driver("einval")); }
+            reply.push(id);
+            reply.extend_from_slice(&control_word(enabled, id)?.to_be_bytes());
+            reply.extend_from_slice(&control_word(seconds, id)?.to_be_bytes());
+        } else {
+            reply.push(id);
+            reply.extend_from_slice(&control_word(&value, id)?.to_be_bytes());
+        }
+    }
+    Ok(reply)
+}
+fn control_word(value: &Value, id: u8) -> Result<u32, crate::classic_control::ClassicControlFailure> {
+    use crate::classic_control::ClassicControlFailure as Error;
+    match value {
+        Value::Integer(value) => Ok(if id == 23 && *value == 4 { 3 } else { *value as u32 }),
+        Value::Atom(value) => Ok(match value.as_str() {
+            "false" | "list" | "port" => 0,
+            "true" | "binary" | "term" => 1,
+            "infinity" => u32::MAX,
+            "sunrm" if id == 23 => 5, "asn1" if id == 23 => 4,
+            "cdr" if id == 23 => 6, "fcgi" if id == 23 => 7,
+            "line" if id == 23 => 8, "tpkt" if id == 23 => 9,
+            "http" if id == 23 => 10, "httph" if id == 23 => 11,
+            "ssl_tls" if id == 23 => 12, "http_bin" if id == 23 => 13,
+            "httph_bin" if id == 23 => 14,
+            _ => return Err(Error::Driver("einval")),
+        }),
+        _ => Err(Error::Driver("einval")),
+    }
+}

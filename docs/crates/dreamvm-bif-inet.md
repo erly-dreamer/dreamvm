@@ -1754,3 +1754,10 @@ writer accounts the original command envelope and framed payload separately;
 response build refusal never repeats an accepted write. Send timeout closure
 retains OTP's distinction between descriptor close and active port exit, with
 closed delivery ordered before canonical port retirement.
+
+Raw classic GETOPTS, GETSTAT, NAME and PEER preparation reads the exact
+canonical Live row's backing through its original Home. Query replies retain
+their wire bytes and original callback activity through destination refusal;
+activity publication and retirement occur after table loans end. GETOPTS
+reuses the typed socket snapshot, including active mode, packet encoding,
+linger and host options, rather than the unopened driver placeholder state.

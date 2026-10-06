@@ -573,6 +573,19 @@ impl ClassicPortResource {
         }
     }
 
+    pub(crate) fn control_active_mode(&self) -> Option<dreamvm_resources::socket_delivery::ActiveMode> {
+        use dreamvm_resources::socket_delivery::ActiveMode;
+        match &self.resource {
+            ClassicResource::Listener(resource) => resource.with_value(|state| state.listen_active()).ok(),
+            ClassicResource::Connected(resource) => resource.with_value(|state| {
+                state.delivery_id().and_then(|id| self.deliveries.active_mode(id)).unwrap_or(ActiveMode::Passive)
+            }).ok(),
+            ClassicResource::Datagram(resource) => resource.with_value(|state| {
+                state.delivery_id().and_then(|id| self.deliveries.active_mode(id)).unwrap_or(ActiveMode::Passive)
+            }).ok(),
+        }
+    }
+
     /// Borrow a source handle to the same allocation, without copying state.
     #[must_use]
     pub fn as_resource_ref(&self) -> ResourceRef {

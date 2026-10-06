@@ -84,6 +84,8 @@
 mod address;
 mod classic_birth;
 mod classic_port;
+mod classic_control;
+pub use classic_control::PreparedClassicControlQuery;
 mod classic_command;
 #[doc(hidden)]
 pub use classic_command::{
