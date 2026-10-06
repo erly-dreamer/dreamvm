@@ -301,11 +301,11 @@ largest_process_across_schedulers() ->
     2 = erlang:system_info(schedulers_online),
     %% Finish the startup collection before requesting a fresh sample.
     {_, _, _} = memsup:get_memory_data(),
-    WorstPid = wait_for_sibling_memory_candidate(1000),
-    CandidateBefore = process_info(WorstPid,
-                                  [current_function, status, reductions,
-                                   memory, message_queue_len]),
     CandidateStarted = erlang:monotonic_time(millisecond),
+    WorstPid = wait_for_sibling_memory_candidate(CandidateStarted + 30000),
+    erlang:display({sibling_memory_candidate_ready_ms,
+                    erlang:monotonic_time(millisecond) - CandidateStarted}),
+    erlang:display(memsup_probe_report),
     WorstPid ! {report, self()},
     WorstBytes = receive
         {sibling_memory_candidate, WorstPid, 2, Bytes} ->
@@ -313,16 +313,13 @@ largest_process_across_schedulers() ->
         {sibling_memory_candidate, WorstPid, SchedulerId, _Bytes} ->
             exit({wrong_sibling_scheduler, SchedulerId})
     after 10000 ->
-        CandidateAfter = process_info(WorstPid,
-                                     [current_function, status, reductions,
-                                      memory, message_queue_len]),
-        exit({sibling_memory_candidate_timeout, WorstPid,
-              erlang:monotonic_time(millisecond) - CandidateStarted,
-              CandidateBefore, CandidateAfter})
+        exit(sibling_memory_candidate_timeout)
     end,
+    erlang:display(memsup_probe_fresh_scan),
     memsup ! time_to_collect,
     Deadline = erlang:monotonic_time(millisecond) + 20000,
     ok = wait_for_worst_process(WorstPid, WorstBytes, Deadline),
+    erlang:display(memsup_probe_stop),
     Ref = monitor(process, WorstPid),
     WorstPid ! stop,
     receive
@@ -330,15 +327,18 @@ largest_process_across_schedulers() ->
     after 10000 ->
         exit(sibling_memory_candidate_stop_timeout)
     end,
+    erlang:display(memsup_probe_app_stop),
     ok = application:stop(os_mon),
+    erlang:display(memsup_probe_app_stopped),
     undefined = whereis(cpu_sup),
     undefined = whereis(memsup),
     undefined = whereis(disksup),
     ok.
 
 sibling_memory_candidate() ->
-    true = register(dreamvm_memsup_sibling_candidate, self()),
     Payload = make_payload(200000, []),
+    %% This name denotes a completed payload and readiness to receive report.
+    true = register(dreamvm_memsup_sibling_candidate, self()),
     receive
         {report, Parent} ->
             {memory, Bytes} = process_info(self(), memory),
@@ -351,14 +351,16 @@ sibling_memory_candidate() ->
             end
     end.
 
-wait_for_sibling_memory_candidate(0) ->
-    exit(sibling_memory_candidate_not_admitted);
-wait_for_sibling_memory_candidate(Attempts) ->
+wait_for_sibling_memory_candidate(Deadline) ->
     case whereis(dreamvm_memsup_sibling_candidate) of
         Pid when is_pid(Pid) -> Pid;
         undefined ->
-            receive after 10 -> ok end,
-            wait_for_sibling_memory_candidate(Attempts - 1)
+            case erlang:monotonic_time(millisecond) >= Deadline of
+                true -> exit(sibling_memory_candidate_not_ready);
+                false ->
+                    receive after 10 -> ok end,
+                    wait_for_sibling_memory_candidate(Deadline)
+            end
     end.
 
 make_payload(0, Acc) ->
@@ -434,7 +436,7 @@ alarm_matches(Id, Id) -> true;
 alarm_matches(_, _) -> false.
 
 wait_for_no_os_mon_alarms(0) ->
-    timeout;
+    error({os_mon_alarm_cleanup_timeout, alarm_handler:get_alarms()});
 wait_for_no_os_mon_alarms(Attempts) ->
     HasAlarm = lists:any(
         fun({AlarmId, _}) ->
