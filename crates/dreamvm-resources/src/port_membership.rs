@@ -8,5 +8,9 @@ pub trait SelectedPortMembership: Send + Sync {
     fn is_live(&self, id: u64) -> bool;
     /// Snapshot actual endpoints in the same canonical committed index.
     /// No current-owner mirror or scheduler-home routing is involved.
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the borrowed membership capability reports only retryable storage refusal"
+    )]
     fn linked_ports(&self, owner: &dreamvm_term::Pid) -> Result<Vec<dreamvm_term::Port>, ()>;
 }

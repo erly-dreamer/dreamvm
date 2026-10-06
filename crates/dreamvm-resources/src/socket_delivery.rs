@@ -854,6 +854,9 @@ impl std::fmt::Debug for PreparedSocketNotice {
 }
 impl PreparedSocketNotice {
     /// Fill the original raw command's typed result after its host effect.
+    ///
+    /// # Panics
+    /// Panics if this token is not an unfilled, admitted inet reply.
     pub fn commit_inet_reply(mut self, result: Result<(), erly_symbols::Atom>) {
         let PreparedSocketNoticeKind::InetReply { result: slot, .. } = &mut self
             .pending
@@ -868,6 +871,9 @@ impl PreparedSocketNotice {
         self.commit();
     }
     /// Publish the original preadmitted notice without allocating under the queue lock.
+    ///
+    /// # Panics
+    /// Panics if the original notice credit or typed reply is missing.
     pub fn commit(mut self) {
         {
             let mut reg = self
@@ -1124,6 +1130,9 @@ impl SocketDeliveryRegistry {
     /// Queue the notification when a numeric active update reaches zero.
     /// This includes updates on a socket that is already passive.
     /// Returns false without mutation for foreign VM identities.
+    ///
+    /// # Panics
+    /// Panics if the notice population cannot be represented by usize.
     pub fn notify_passive(
         &self,
         owner: Pid,
@@ -1178,6 +1187,10 @@ impl SocketDeliveryRegistry {
     /// Returns whether `once` was re-armed only when the waiter accepted the
     /// event. The reader keeps its own budget for already queued messages;
     /// that budget can be lower than the registry's mode until it drains them.
+    ///
+    /// # Panics
+    /// Panics if the notice population cannot be represented by usize, or if
+    /// the supplied waiter callback panics.
     pub fn consume_sctp_connect_notification(
         &self,
         id: u64,
@@ -1378,6 +1391,10 @@ impl SocketDeliveryRegistry {
     /// its channel for the owning scheduler's next slot. At `N == 1` the call
     /// site passes `|_| true` (every local pid is self-owned), so the behaviour
     /// is byte-identical to the pre-multi-scheduler drain.
+    ///
+    /// # Panics
+    /// Panics if a saved drain decision has no corresponding original notice,
+    /// or if the supplied owner predicate panics.
     pub fn drain_where(&self, owner_keep: impl Fn(&Pid) -> bool) -> Vec<PendingDelivery> {
         if self.registered_count.load(Ordering::Relaxed) == 0
             && self.pending_passive_count.load(Ordering::Relaxed) == 0
