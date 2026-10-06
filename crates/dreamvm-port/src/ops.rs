@@ -1,10 +1,9 @@
 //! BIF body implementations for `erlang:open_port/2`, `port_command/2`,
 //! `port_close/1`, and `port_info/1-2`.
 //!
-//! The default functions take DREAM `Term` arguments and return legacy term or
-//! native outcomes. The selected functions instead accept decoded host values,
-//! identity wrappers, and `OwnedTerm` sources, then return typed host plans for
-//! the lexical interpreter settlement frame. They are standalone because port
+//! Port operations accept decoded host values, identity wrappers, and
+//! `OwnedTerm` sources, then return typed host plans for the lexical interpreter
+//! settlement frame. They are standalone because port
 //! operations need the port table and, for host I/O, a Tokio runtime handle.
 //!
 //! ## OTP citations (per BIF)

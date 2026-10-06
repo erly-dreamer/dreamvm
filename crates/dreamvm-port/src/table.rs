@@ -8588,6 +8588,72 @@ mod tests {
             table.selected_port_profile_pop();
         }
         assert_eq!(table.pending_port_deliveries.len(), 1);
+
+        // Both notifications unwind after their actual journal publication.
+        // Close must still withdraw the port, and inactive notification must
+        // wait for explicit source retirement after the table loan has ended.
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let owner = make_pid(&table, 1);
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct PanickingWake(Arc<AtomicUsize>);
+        impl std::task::Wake for PanickingWake {
+            fn wake(self: Arc<Self>) {
+                let phase = self.0.fetch_add(1, Ordering::SeqCst);
+                std::panic::panic_any(if phase == 0 {
+                    "activation"
+                } else {
+                    "retirement"
+                });
+            }
+        }
+        let waker = std::task::Waker::from(Arc::new(PanickingWake(Arc::clone(&wakes))));
+        let mut context = std::task::Context::from_waker(&waker);
+        table.bind_selected_port_profile_timestamp(
+            Arc::new(|| Some((0, dreamvm_trace::message::TraceTimestampSnapshot::None))),
+            Arc::new(|_| {}),
+        );
+        let failing_port = table
+            .register_ram_file(true, owner)
+            .expect("observer RAM port");
+        let key = failing_port.local_parts(table.identity_domain()).unwrap();
+        table.port_data.insert(
+            key,
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("retained")),
+        );
+        let notify = Arc::clone(table.data_notify());
+        let mut activation = Box::pin(Arc::clone(&notify).notified_owned());
+        assert!(std::future::Future::poll(activation.as_mut(), &mut context).is_pending());
+        let (closed, captured) = table
+            .prepare_port_close(&failing_port)
+            .unwrap()
+            .unwrap()
+            .commit(&local_handle(), &normal);
+        assert!(captured);
+        assert_eq!(table.is_port_open(&failing_port), Ok(false));
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        drop(activation);
+        // Canonical withdrawal can leave a data-drain wake permit after the
+        // activation waiter has already fired. Consume that completed wake.
+        let mut retirement = Box::pin(Arc::clone(&notify).notified_owned());
+        if std::future::Future::poll(retirement.as_mut(), &mut context).is_ready() {
+            retirement = Box::pin(notify.notified_owned());
+        }
+        assert!(std::future::Future::poll(retirement.as_mut(), &mut context).is_pending());
+        let (_, _, sources) = closed.into_parts();
+        assert!(sources.as_ref().is_some());
+        let incident = sources
+            .retire()
+            .expect_err("first observer incident retained");
+        assert_eq!(incident.downcast_ref::<&str>(), Some(&"activation"));
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        for expected in [true, false] {
+            let edge = table
+                .selected_port_profile_front()
+                .expect("published despite wake panic");
+            assert_eq!(edge.port, failing_port);
+            assert_eq!(edge.active, expected);
+            table.selected_port_profile_pop();
+        }
     }
 
     #[test]
