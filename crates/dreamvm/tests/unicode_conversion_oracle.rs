@@ -173,6 +173,31 @@ fn utf8_valid_is_identity() {
         &[bin(b"abc"), atom("utf8")],
         ebin(b"abc"),
     );
+    // IO.puts constructs [Binary, newline]. The singleton-binary shortcut
+    // must inspect the following list without consuming its first element.
+    for (label, suffix, expected) in [
+        (
+            "u8_binary_newline",
+            EtfTerm::Integer(10),
+            b"abc\n".as_slice(),
+        ),
+        ("u8_binary_nested_newline", cps(&[10]), b"abc\n".as_slice()),
+        ("u8_binary_suffix", bin(b"def"), b"abcdef".as_slice()),
+    ] {
+        assert_conv(
+            &vm,
+            label,
+            "ctb2",
+            &[
+                EtfTerm::List {
+                    elements: vec![bin(b"abc"), suffix],
+                    tail: Box::new(EtfTerm::Nil),
+                },
+                atom("utf8"),
+            ],
+            ebin(expected),
+        );
+    }
 }
 
 /// Invalid byte after valid prefix: error Rest starts at the bad byte.

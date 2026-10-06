@@ -539,6 +539,28 @@ impl SelectedUnicodeContinuation {
         Ok(())
     }
 
+    fn outer_tail_is_nil(
+        &self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<bool, YieldingResumeFailure> {
+        // OTP inspects CDR without consuming it (erl_unicode.c). The selected
+        // list projection advances its source slot, so inspect a temporary
+        // retained cursor instead of dropping the original following element.
+        let probe = context.retain_root(self.stack[0].root)?;
+        let singleton = match context.pop_list_root(probe) {
+            Ok(YieldingListCell::Nil) => Ok(true),
+            Ok(YieldingListCell::Cons { head }) => context.release_root(head).map(|()| false),
+            Ok(YieldingListCell::Improper) => Ok(false),
+            Err(error) => Err(error),
+        };
+        // Release the probe on both successful classification and refusal.
+        // Every surviving source role stays in the original traversal stack.
+        let released = context.release_root(probe);
+        let singleton = singleton?;
+        released?;
+        Ok(singleton)
+    }
+
     fn reserve_output(&mut self, input_bytes: usize) -> Result<(), YieldingResumeFailure> {
         match self.output_kind {
             SelectedUnicodeOutput::Binary => {
@@ -725,10 +747,7 @@ impl SelectedUnicodeContinuation {
                 if matches!(self.output_kind, SelectedUnicodeOutput::Binary)
                     && index == 1
                     && frame.entered_as_head
-                    && matches!(
-                        context.pop_list_root(self.stack[0].root)?,
-                        YieldingListCell::Nil
-                    )
+                    && self.outer_tail_is_nil(context)?
                 {
                     // erl_unicode.c unwraps [Binary] as its subject before
                     // checking whether the encoded bytes can be returned as

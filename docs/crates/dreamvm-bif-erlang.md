@@ -991,7 +991,11 @@ OTP's file layout exactly:
   original source tail; a valid truncated UTF-8 prefix returns
   `{incomplete, Converted, Rest}`. Wrong-typed chardata raises `badarg`.
   A valid binary passed directly or as `[Binary]` retains its original
-  backing when binary output needs no conversion. Pinned `unicode.beam` owns
+  backing when binary output needs no conversion. The singleton-binary check
+  inspects a temporary retained list cursor and releases its probe/head roles
+  before continuing, preserving every original suffix element across success
+  and allocation refusal. This keeps mixed binary/codepoint chardata, including
+  the newline appended by Elixir `IO.puts`, byte-exact. Pinned `unicode.beam` owns
   the `/1` and `/3` wrappers, and its `*_int/2` bodies handle UTF-16 and
   UTF-32 after the interpreter's NIF-trap redirect. The old owning-term
   conversion callbacks and tests are removed.
