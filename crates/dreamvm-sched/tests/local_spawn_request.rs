@@ -930,8 +930,17 @@ fn cross_home_spawn_request_reply_precedes_preentry_kill_down() {
         "spawn_request_cross_home",
         r#"
 -module(spawn_request_cross_home).
--export([run/0, child/0]).
+-export([run/0, run_normal/0, child/0, child/2]).
 child() -> erlang:error(child_user_code_ran).
+child(Parent, Argument) -> Parent ! {argument, self(), Argument}.
+run_normal() ->
+    Argument = {nested_args, [42, {kept, <<1,2,3>>}]},
+    Ref = erts_internal:spawn_request(?MODULE, child, [self(), Argument],
+                                    [monitor, {scheduler, 2}]),
+    {spawn_reply, Ref, ok, Child} = receive Message1 -> Message1 after 2000 -> no_reply end,
+    {argument, Child, Argument} = receive Message2 -> Message2 after 2000 -> no_argument end,
+    {'DOWN', Ref, process, Child, normal} = receive Message3 -> Message3 after 2000 -> no_down end,
+    {activated, Argument}.
 run() ->
     Tag = {birth_reply, [42, {nested, []}]},
     Ref = erts_internal:spawn_request(?MODULE, child, [],
@@ -969,7 +978,7 @@ run() ->
         .intern("run")
         .expect("intern run");
     let parent = schedulers[0].spawn_activated_module(
-        owner,
+        owner.clone(),
         EntryPoint {
             function: run,
             args: vec![],
@@ -1029,6 +1038,61 @@ run() ->
     assert!(
         !schedulers[1].test_contains_resident(&child),
         "the exact child physically retires after its ordered DOWN"
+    );
+    // The same admitted target lane must also open ordinary user execution
+    // and import its original nested argument graph after the acknowledgement.
+    let run_normal = schedulers[0]
+        .atom_table()
+        .intern("run_normal")
+        .expect("intern normal entry");
+    let normal_parent = schedulers[0].spawn_activated_module(
+        owner,
+        EntryPoint {
+            function: run_normal,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    let mut normal_result = None;
+    for _ in 0..20_000 {
+        for scheduler in &mut schedulers {
+            match scheduler.run_one() {
+                RunResult::Exited(pid, _, value) if pid == normal_parent => {
+                    normal_result = Some(
+                        dreamvm_etf::owned_to_etf(value).expect("project normal birth result"),
+                    );
+                }
+                RunResult::Exception(pid, error) if pid == normal_parent => {
+                    panic!("normal cross-home parent raised: {error:?}");
+                }
+                RunResult::Drained => {
+                    scheduler.park_for_pending_trap(1);
+                }
+                _ => {}
+            }
+        }
+        if normal_result.is_some() {
+            break;
+        }
+    }
+    assert_eq!(
+        normal_result,
+        Some(EtfTerm::Tuple(vec![
+            EtfTerm::Atom(erly_symbols::Atom::known("activated")),
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(erly_symbols::Atom::known("nested_args")),
+                EtfTerm::List {
+                    elements: vec![
+                        EtfTerm::SmallInteger(42),
+                        EtfTerm::Tuple(vec![
+                            EtfTerm::Atom(erly_symbols::Atom::known("kept")),
+                            EtfTerm::Binary(vec![1, 2, 3]),
+                        ])
+                    ],
+                    tail: Box::new(EtfTerm::Nil)
+                },
+            ]),
+        ]))
     );
     std::fs::remove_dir_all(dir).expect("remove cross-home fixture scratch");
 }

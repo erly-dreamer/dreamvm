@@ -61177,6 +61177,64 @@ impl ProcessKernel {
             claim.repark_selected(attempt, retry_not_before_ms);
             return Some(PendingSelectedOwnerExitDrive::Reparked);
         }
+        if self.resident_execution_kind(&due_pid) == Some(ResidentExecutionKind::PendingSpawn) {
+            // Prefix folding requires taskless roots. A reply-gated birth
+            // retains its original plan until ACK, then imports the final
+            // token and withdraws that plan into the same terminal cleanup
+            // before entering the ordinary prefix transaction.
+            let mut claim =
+                claim_selected_pending_owner_exit_from_store(&mut self.residents, now_ms, exact)?;
+            let birth = claim.lease.as_ref().is_some_and(|lease| {
+                lease
+                    .body()
+                    .startup_cleanup
+                    .as_ref()
+                    .is_some_and(|cleanup| {
+                        cleanup.matches(
+                            &due_pid,
+                            lease.address().directory_generation(),
+                            crate::spawn_child::ChildExecutionKind::BeamIntent,
+                        )
+                    })
+            });
+            if birth {
+                let lease = claim
+                    .lease
+                    .as_mut()
+                    .expect("birth retry retains its resident");
+                let (selected, attempt) = match claim.work.as_mut() {
+                    Some(ClaimedSelectedOwnerExitWork::Prepare {
+                        selected: Some(selected),
+                        attempt,
+                        ..
+                    }) => (selected, *attempt),
+                    _ => unreachable!("a gated birth retains its original preparation purpose"),
+                };
+                if lease.beam_birth_reply_pending()
+                    || !install_pending_birth_terminal_token(
+                        &self.state,
+                        &self.host_attachments,
+                        &self.fibers,
+                        lease,
+                    )
+                {
+                    let next = attempt.saturating_add(1);
+                    claim.repark_selected(
+                        next,
+                        now_ms.saturating_add(selected_owner_exit_retry_delay_ms(next)),
+                    );
+                    return Some(PendingSelectedOwnerExitDrive::Reparked);
+                }
+                selected.prepared.birth_seq_trace_installed = true;
+                selected
+                    .prepared
+                    .reproject_selected_holder(lease, &mut self.host_attachments, &mut self.fibers)
+                    .expect("the qualified birth holder withdraws into its admitted cleanup");
+            }
+            // Restore the same owner-exit claim before prefix folding leases
+            // the exact now-taskless resident. No opcode gate is opened here.
+            drop(claim);
+        }
         // Exact startup advancement follows successful prefix folding above.
         let prefix_fatal = if exact.is_some()
             || self
