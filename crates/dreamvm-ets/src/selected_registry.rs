@@ -1995,7 +1995,7 @@ impl ResidentEtsTable {
                         expected_deviation: statistics.expected_deviation,
                         minimum: statistics.minimum,
                         maximum: statistics.maximum,
-                        kept_items: 0,
+                        kept_items: statistics.kept_items,
                         locks: 1,
                     })
                 }

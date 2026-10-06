@@ -355,22 +355,24 @@ pub struct ResidentEtsHashStoreVersion {
     live_key_count: usize,
 }
 
-/// Exact logical bucket geometry of one selected ETS hash version.
+/// Exact canonical head-slot geometry of one selected ETS hash version.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResidentEtsHashStatistics {
-    /// Number of live exact-key buckets.
+    /// Number of canonical physical HAMT head slots, including empty slots.
     pub active_slots: usize,
-    /// Mean retained-object count per live key bucket.
+    /// Mean live-object and retained-empty-seat occupancy per head slot.
     pub average: f64,
-    /// Population standard deviation of retained objects per key bucket.
+    /// Population standard deviation of head-slot occupancy.
     pub real_deviation: f64,
     /// Poisson-style expected deviation used by OTP's internal tuple.
     pub expected_deviation: f64,
-    /// Smallest retained-object count in a live key bucket.
+    /// Smallest head-slot occupancy, including empty slots.
     pub minimum: usize,
-    /// Largest retained-object count in a live key bucket.
+    /// Largest head-slot occupancy.
     pub maximum: usize,
+    /// Retained empty key seats kept by fixation, distinct from live objects.
+    pub kept_items: usize,
 }
 
 impl Clone for ResidentEtsHashStoreVersion {
@@ -1105,39 +1107,41 @@ impl ResidentEtsHashStoreVersion {
         self.object_count
     }
 
-    /// Compute the internal statistics tuple inputs from this immutable
-    /// version's actual key buckets.
+    /// Compute internal statistics from this version's sixteen canonical
+    /// physical HAMT head slots, using the same low-hash-nibble partition as
+    /// slot traversal. Empty slots contribute zero; each retained empty
+    /// fixation seat contributes one kept item in its actual slot.
     ///
-    /// OTP documents `ets:info(T, stats)` as internal and backend-specific.
-    /// The selected B5 owner therefore reports its own logical bucket
-    /// geometry rather than fabricating chained-linear-hash capacity.
+    /// OTP exposes backend-specific internal statistics. These values describe
+    /// the selected HAMT topology, not OTP's chained linear-hash capacity or
+    /// Rust allocator capacity. Traversal borrows the immutable version and
+    /// uses only a fixed-size scalar histogram.
     #[must_use]
     pub fn statistics(&self) -> ResidentEtsHashStatistics {
-        let active_slots = self.key_count();
-        if active_slots == 0 {
-            return ResidentEtsHashStatistics {
-                active_slots: 0,
-                average: 0.0,
-                real_deviation: 0.0,
-                expected_deviation: 0.0,
-                minimum: 0,
-                maximum: 0,
+        let mut histogram = [0_usize; 16];
+        let mut kept_items = 0_usize;
+        for entry in self.map.iter() {
+            let objects = entry.value().objects().len();
+            let occupancy = if objects == 0 {
+                kept_items = kept_items.saturating_add(1);
+                1
+            } else {
+                objects
             };
+            let slot = (entry.hash().get() & 15) as usize;
+            histogram[slot] = histogram[slot].saturating_add(occupancy);
         }
         let mut sum = 0_u128;
         let mut square_sum = 0_u128;
         let mut minimum = usize::MAX;
         let mut maximum = 0_usize;
-        for entry in self.map.iter() {
-            let count = entry.value().objects().len();
-            if count == 0 {
-                continue;
-            }
+        for count in histogram {
             sum = sum.saturating_add(count as u128);
             square_sum = square_sum.saturating_add((count as u128).saturating_mul(count as u128));
             minimum = minimum.min(count);
             maximum = maximum.max(count);
         }
+        let active_slots = histogram.len();
         let slots = active_slots as f64;
         let average = sum as f64 / slots;
         let variance = (square_sum as f64 / slots - average * average).max(0.0);
@@ -1148,6 +1152,7 @@ impl ResidentEtsHashStoreVersion {
             expected_deviation: (average * (1.0 - 1.0 / slots)).max(0.0).sqrt(),
             minimum,
             maximum,
+            kept_items,
         }
     }
 

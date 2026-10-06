@@ -839,3 +839,11 @@ report sub-binary storage, matching OTP's SUB_BITS header classification.
 Imported Fragment roots use the same canonical installed window observation.
 The observation returns only a scalar and introduces no payload copy, owner,
 representation metadata or byte-length classification rule.
+
+Selected ETS hash statistics borrow the same immutable version used by canonical
+slot traversal. A fixed scalar histogram partitions retained key seats by the
+low hash nibble across the sixteen physical HAMT head slots. Live objects
+contribute their actual multiplicity; an empty fixation anchor contributes one
+kept seat. Empty head slots remain in the denominator. This backend-specific
+introspection describes canonical slot occupancy, not allocator capacity or
+OTP's linear-hash growth state, and adds no retained metadata or source owner.

@@ -296,3 +296,11 @@ and whole-slot boundaries; deleted anchors consume work without returning rows.
 Only the next scalar slot and ordinary result/program roles enter the public
 continuation. The call-local cursor retains its entire original source until
 postlease retirement, including after logical exhaustion.
+
+`info(stats)` reports the current hash version's sixteen physical head slots,
+including empty slots. Occupancy includes live bag copies and retained empty
+fixation seats; the kept-item field counts those seats. The mean and deviation
+come from that same slot histogram. No C BEAM linear-hash capacity or growth
+policy is synthesized. Ordered sets return `false`, as in OTP's internal
+statistics format (`lib/stdlib/src/ets.erl`, `info/2`, and
+`erts/emulator/beam/erl_db_hash.c`).
