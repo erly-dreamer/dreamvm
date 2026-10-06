@@ -16,31 +16,50 @@ pub(crate) enum PortHomePhase {
     Withdrawn,
 }
 
+pub(crate) struct PortHomeBangCaller {
+    pub(crate) request: Option<dreamvm_interp::SelectedSendRequest>,
+    pub(crate) containment: Option<crate::process_kernel::PreparedRunningProcessBifContainment>,
+    pub(crate) sources: [Option<dreamvm_term::OwnedTerm>; 2],
+    pub(crate) resume_ip: usize,
+}
+
 pub(crate) struct PendingResidentPortHome {
     pub(crate) port: dreamvm_term::Port,
     pub(crate) home: usize,
     pub(crate) request: Option<dreamvm_interp::ResidentPortSettlementRequest>,
+    pub(crate) bang: Option<PortHomeBangCaller>,
     pub(crate) phase: PortHomePhase,
 }
 
 impl PendingResidentPortHome {
+    pub(crate) fn has_request(&self) -> bool {
+        self.request.is_some() || self.bang.as_ref().is_some_and(|bang| bang.request.is_some())
+    }
+
     pub(crate) fn validates(
         &self,
         interp: &dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
     ) -> bool {
-        let Some(request) = &self.request else {
-            return false;
+        let resume_ip = if let Some(bang) = &self.bang {
+            let Some(request) = &bang.request else { return false; };
+            if interp.ip != bang.resume_ip || interp.selected_send_message_word(request).is_err() {
+                return false;
+            }
+            bang.resume_ip
+        } else {
+            let Some(request) = &self.request else { return false; };
+            if interp.ip != request.resume_ip() || interp.direct_port_source_ready(request).is_err() {
+                return false;
+            }
+            request.resume_ip()
         };
-        if interp.ip != request.resume_ip() || interp.direct_port_source_ready(request).is_err() {
-            return false;
-        }
         match &self.phase {
             PortHomePhase::Admission(source) => {
-                source.resume_ip == request.resume_ip() && source.port == self.port
+                source.resume_ip == resume_ip && source.port == self.port
             }
             PortHomePhase::Running => true,
             PortHomePhase::Completed(result) => {
-                result.resume_ip == request.resume_ip() && result.port == self.port
+                result.resume_ip == resume_ip && result.port == self.port
             }
             PortHomePhase::Withdrawn => false,
         }
@@ -69,6 +88,13 @@ impl PendingResidentPortHome {
         }
         if let Some(request) = self.request.take() {
             retire!(request.retire());
+        }
+        if let Some(mut bang) = self.bang.take() {
+            let _ = bang.request.take();
+            retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(bang.containment.take()))));
+            for source in &mut bang.sources {
+                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source.take()))));
+            }
         }
         first.map_or(Ok(()), Err)
     }

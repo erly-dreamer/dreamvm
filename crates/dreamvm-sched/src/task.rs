@@ -2282,6 +2282,7 @@ pub(crate) enum PendingResidentSendDestination {
     },
     Port {
         port: dreamvm_term::Port,
+        home: Option<usize>,
         operation: dreamvm_port::ResidentPortBang,
         policy: dreamvm_interp::SelectedSendPolicy,
     },
@@ -2346,10 +2347,12 @@ impl PendingResidentSendDestination {
         match self {
             Self::Port {
                 port,
+                home,
                 operation,
                 policy,
             } => PendingResidentSendPayload::Port {
                 port,
+                home,
                 operation,
                 policy,
                 command_data,
@@ -3752,6 +3755,7 @@ pub(crate) enum PendingResidentSendPayload {
     },
     Port {
         port: dreamvm_term::Port,
+        home: Option<usize>,
         operation: dreamvm_port::ResidentPortBang,
         policy: dreamvm_interp::SelectedSendPolicy,
         command_data: Option<dreamvm_term::OwnedTerm>,

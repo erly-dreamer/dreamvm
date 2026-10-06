@@ -4659,16 +4659,23 @@ upgrade as final Resource custody, so lookup, parsing and temporary retirement
 run outside resident and heap loans. Failure keeps the original request for
 its normal terminal, and cancellation uses the same birth retirement seat.
 
-Primitive classic port_connect retains its original BIF request or bang send
-request in the task's admitted materialization seat. The target grant travels
-through the existing ordered resident signal queue, carries the original Live
-graph credit and weak provider permission, and requires the serving target's
-exact Environment delivery lender. The original caller waits on its existing
-exact-generation HostOp lane. Completion additionally qualifies the same request
-IP, current source roots and full Port; stale outcomes retire after owner loans.
-The bang result is derived from its original current send roots after resumption,
-never from a word retained across the wait. Connected follows only accepted
-target service and bang adds no link endpoint.
+Port-targeted bang sends bind the canonical original Home before detaching
+message roles. Local and sibling callers use the same ordered Home lane for
+command, connect and close. The caller retains its original send request,
+trace containment and immutable message return source in the existing task
+purpose. Target capability and connected-owner checks use the actual original
+Port table. A valid bang connect accepts an absent internal target PID and adds
+no link, matching OTP's set_port_connected bang branch. BIF connect alone uses
+the target resident signal grant and exact Environment delivery lender.
+
+The sole executed Home result returns through the original PID-generation
+HostOp lane and requalifies request IP, current source roots and full Port.
+Bang completion derives its message from those current roots. An accepted
+writer retains its actual noncloneable trap and original message return recipe;
+installation refusal preserves that same trap without polling, wrapping or
+replaying the callback. Busy rejection publishes the original nosuspend result.
+Accepted input survives caller death, while stale completion sources retire
+outside owner loans. Closed acknowledgements retain their original table credit.
 
 Owner/link commit precedes profile observation. A caught observer incident
 retains accepted state and the original journal's actual edge-publication marker

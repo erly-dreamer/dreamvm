@@ -243,6 +243,12 @@ impl ClassicDatagramPreparation {
 #[must_use = "an original home operation must execute or retire after leases"]
 #[allow(clippy::large_enum_variant, reason = "the original driver preparation retains its admitted storage across Home refusal")]
 pub enum SelectedPortHomeCall {
+    /// Original bang sender and command source, qualified by its actual Port home.
+    Bang {
+        operation: dreamvm_port::ResidentPortBang,
+        data: Option<OwnedTerm>,
+        policy: ResidentPortCommandPolicy,
+    },
     Call(ResidentPortCall),
     /// Original malformed info item, checked only after observing the Port home.
     InfoInvalidItem,
@@ -250,6 +256,13 @@ pub enum SelectedPortHomeCall {
     BangConnect {
         connected: dreamvm_term::Pid,
         new_owner: dreamvm_term::Pid,
+    },
+    /// A bang sender already qualified at the original Home. Malformed iodata
+    /// still uses bang badsig rather than a BIF error terminal.
+    BangCommandSource {
+        data: OwnedTerm,
+        policy: ResidentPortCommandPolicy,
+        return_role: ResidentPortReturnRole,
     },
     /// The target checks its driver capability before traversing original iodata.
     CommandSource {
@@ -281,9 +294,10 @@ pub enum SelectedPortHomeCall {
 impl SelectedPortHomeCall {
     fn matches_port(&self, port: &Port) -> bool {
         match self {
-            Self::InfoInvalidItem => true,
+            Self::InfoInvalidItem | Self::Bang { .. } => true,
             Self::Control { .. }
             | Self::CommandSource { .. }
+            | Self::BangCommandSource { .. }
             | Self::DatagramPreparing { .. }
             | Self::BangConnect { .. } => true,
             Self::ConnectAwait { prepared, .. } => prepared.port() == port,
@@ -314,8 +328,9 @@ impl SelectedPortHomeCall {
         match self {
             Self::Call(call) => call.retire(),
             Self::InfoInvalidItem => Ok(()),
+            Self::Bang { data, .. } => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data))),
             Self::BangConnect { .. } => Ok(()),
-            Self::CommandSource { data, .. } => {
+            Self::CommandSource { data, .. } | Self::BangCommandSource { data, .. } => {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data)))
             }
             Self::DatagramPreparing {

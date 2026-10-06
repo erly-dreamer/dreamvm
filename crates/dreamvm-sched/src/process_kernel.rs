@@ -853,6 +853,7 @@ enum PreparedSelectedMailboxAwaitDemonitor {
 // Restore the complete paused send source on retry without another allocation.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningResidentSendSettlement {
+    PortHome(crate::port_home_operation::PendingResidentPortHome),
     PrimitivePortConnect(crate::primitive_port_connect::PendingResidentPrimitivePortConnect),
     Installed(crate::task::PendingResidentSendOutcome),
     Retry(crate::task::PendingResidentSend),
@@ -1695,6 +1696,7 @@ fn prepare_selected_send_destination_in(
             port, operation, ..
         } => Destination::Port {
             port: port.clone(),
+            home: None,
             operation: operation.clone(),
             policy,
         },
@@ -14373,7 +14375,7 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for RustlerNormalProcessEnv<'_, '_, '
                     self.failure = Some(failure);
                     return false;
                 }
-                RunningResidentSendSettlement::PrimitivePortConnect(_) => {
+                RunningResidentSendSettlement::PrimitivePortConnect(_) | RunningResidentSendSettlement::PortHome(_) => {
                     unreachable!("a Rustler source has no original BEAM bang request")
                 }
                 RunningResidentSendSettlement::Installed(_) => {
@@ -20810,9 +20812,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
         }
+        let mut original_port_home = None;
         if let dreamvm_interp::SelectedSendTarget::Port { port, .. } = &target {
-            match port_table.owner_snapshot(port) {
-                Ok(Some(_)) => {}
+            match port_table.selected_port_home(port) {
+                Ok(Some(home)) => original_port_home = Some(home),
                 Ok(None) => {
                     if let Err(failure) = task.interp.validate_selected_send_completion(&request) {
                         return Err(RunningResidentSendSettlement::Fatal(failure));
@@ -20846,7 +20849,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         }
         let sender = self.process().pid.clone();
-        let (destination, trace_target, additional_trace_target, seq_trace_receiver, operation) =
+        let (mut destination, trace_target, additional_trace_target, seq_trace_receiver, operation) =
             match target {
                 dreamvm_interp::SelectedSendTarget::InvalidTraceable { .. } => (
                     crate::task::PendingResidentSendDestination::Dead,
@@ -20880,6 +20883,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     )
                 }
             };
+        if let crate::task::PendingResidentSendDestination::Port { home, .. } = &mut destination {
+            *home = original_port_home;
+        }
         let ordinary_count = routes
             .len()
             .checked_mul(1 + usize::from(additional_trace_target.is_some()));
@@ -23477,6 +23483,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         ordinary: Vec<crate::task::PendingResidentOrdinarySendTrace>,
         seq_trace: Option<crate::task::PendingResidentSeqTraceSend>,
         port: dreamvm_term::Port,
+        home: Option<usize>,
         operation: dreamvm_port::ResidentPortBang,
         policy: dreamvm_interp::SelectedSendPolicy,
         command_data: Option<OwnedTerm>,
@@ -23488,6 +23495,54 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         use dreamvm_interp::SelectedSendFailure as Failure;
 
+        if let Some(home) = home {
+            use dreamvm_node_substrate::selected_port_home::{SelectedPortHomeCall, SelectedPortHomeRequest};
+            let admitted = task.pending_resident_materialization.try_admit().is_ok();
+            let sender = self.classic_datagram_home.as_ref().cloned();
+            let containment = if admitted && sender.is_some() {
+                self.prepare_running_process_bif_postpublication_containment().ok()
+            } else { None };
+            let Some(mut containment) = containment else {
+                return RunningResidentSendSettlement::Retry(PendingResidentSend::Prepared {
+                    admission: None,
+                    completion: PendingResidentSendCompletion::Beam(request),
+                    ordinary, seq_trace,
+                    payload: PendingResidentSendPayload::Port {
+                        port, home: Some(home), operation, policy, command_data, return_message,
+                    },
+                });
+            };
+            let call = SelectedPortHomeCall::Bang {
+                operation,
+                data: command_data,
+                policy: dreamvm_port::ResidentPortCommandPolicy {
+                    nosuspend: policy.nosuspend,
+                    force: false,
+                },
+            };
+            let completion = dreamvm_node_substrate::ResidentHostEffects::bind(
+                sender.expect("original Home ingress was admitted"),
+                self.process().pid.clone(),
+                self.schedule_directory_generation(),
+            );
+            if let Err(incident) = self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace) {
+                retain_first_panic(Err(incident), &mut containment.terminal.holder_drop_panic);
+            }
+            let resume_ip = task.interp.ip;
+            let source = SelectedPortHomeRequest {
+                port: port.clone(), resume_ip, call, completion: completion.into(),
+            };
+            return RunningResidentSendSettlement::PortHome(
+                crate::port_home_operation::PendingResidentPortHome {
+                    port, home, request: None,
+                    bang: Some(crate::port_home_operation::PortHomeBangCaller {
+                        request: Some(request), containment: Some(containment),
+                        sources: [None, return_message], resume_ip,
+                    }),
+                    phase: crate::port_home_operation::PortHomePhase::Admission(source),
+                },
+            );
+        }
         let owner = match port_table.owner_snapshot(&port) {
             Ok(owner) => owner,
             Err(dreamvm_port::PortIdentityError::Storage) => {
@@ -23498,6 +23553,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     seq_trace,
                     payload: PendingResidentSendPayload::Port {
                         port,
+                        home,
                         operation,
                         policy,
                         command_data,
@@ -23530,6 +23586,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         seq_trace,
                         payload: PendingResidentSendPayload::Port {
                             port,
+                            home,
                             operation,
                             policy,
                             command_data,
@@ -23586,6 +23643,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         seq_trace,
                         payload: PendingResidentSendPayload::Port {
                             port,
+                            home,
                             operation,
                             policy,
                             command_data,
@@ -23607,6 +23665,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         seq_trace,
                         payload: PendingResidentSendPayload::Port {
                             port,
+                            home,
                             operation,
                             policy,
                             command_data,
@@ -23769,6 +23828,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         seq_trace,
                                         payload: PendingResidentSendPayload::Port {
                                             port,
+                                            home,
                                             operation,
                                             policy,
                                             command_data: None,
@@ -24112,6 +24172,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     seq_trace,
                                     payload: PendingResidentSendPayload::Port {
                                         port,
+                                        home,
                                         operation: dreamvm_port::ResidentPortBang::Connect {
                                             connected,
                                             new_owner,
@@ -24345,6 +24406,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let payload = match payload {
             PendingResidentSendPayload::Port {
                 port,
+                home,
                 operation,
                 policy,
                 command_data,
@@ -24362,6 +24424,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     ordinary,
                     seq_trace,
                     port,
+                    home,
                     operation,
                     policy,
                     command_data,
@@ -42175,7 +42238,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     RunningResidentSendSettlement::Installed(_) => {}
                     RunningResidentSendSettlement::Fatal(_) => return Err(Failure::Dispatch),
                     RunningResidentSendSettlement::Retry(_)
-                    | RunningResidentSendSettlement::PrimitivePortConnect(_) => {
+                    | RunningResidentSendSettlement::PrimitivePortConnect(_) | RunningResidentSendSettlement::PortHome(_) => {
                         unreachable!("one accepted bang terminal does not prepare another send")
                     }
                 }
@@ -42293,6 +42356,102 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Publish one retained classic failure using its original call frame.
     /// Error atoms are values; raised failures retain the selected rich frame.
+    fn settle_running_bang_port_home(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        mut pending: crate::port_home_operation::PendingResidentPortHome,
+    ) -> RunningResidentMaterialization<
+        crate::port_home_operation::PendingResidentPortHome,
+        dreamvm_interp::ResidentStatelessBifFailure,
+    > {
+        use crate::port_home_operation::PortHomePhase as Phase;
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        use dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult as ResultSource;
+        use dreamvm_port::{ResidentPortSettlementPlan as Plan, SelectedPortWriteOutcome as Write};
+        use dreamvm_resources::native_trap::SelectedTrapAdmission as Admission;
+        let Phase::Completed(completion) = &mut pending.phase else {
+            return RunningResidentMaterialization::Retry(pending);
+        };
+        if completion.incident.is_some() {
+            return RunningResidentMaterialization::Retry(pending);
+        }
+        let bang = pending.bang.as_mut().expect("one original bang caller");
+        let original = bang.request.as_ref().expect("one original bang request");
+        // Preparing the original message result leaves its caller roots intact.
+        let result = {
+            let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
+            let busy = matches!(&completion.result,
+                ResultSource::Call(Ok(source)) if matches!(source.plan(), Plan::Bool(false)));
+            let result = if busy {
+                task.interp.prepare_selected_send_atom_completion(
+                    original, &terms, self.context.state.atom_table(), "nosuspend")
+            } else {
+                task.interp.prepare_selected_send_completion(
+                    original, &terms, &self.context.state.arc_atom_table())
+            };
+            match result {
+                Ok(result) => result,
+                Err(_) => return RunningResidentMaterialization::Retry(pending),
+            }
+        };
+        let writer = match &mut completion.result {
+            ResultSource::Call(Ok(source)) if matches!(source.plan(), Plan::Write {
+                outcome: Write::Command(Admission::Trap(_)) | Write::Return(Admission::Trap(_)), ..
+            }) => Some(source),
+            _ => None,
+        };
+        let trapped = if let Some(source) = writer {
+            let (outcome, suspended, return_role) = source.take_write().expect("same accepted writer");
+            let future = match outcome {
+                Write::Command(Admission::Trap(completion)) => {
+                    // This is the existing lexical send return recipe. The
+                    // accepted host completion is awaited exactly once.
+                    let return_message = bang.sources[1].clone();
+                    Box::pin(async move {
+                        let _completion = completion.await;
+                        let recipe = match return_message {
+                            Some(message) => dreamvm_error::resume::return_owned(message),
+                            None => dreamvm_error::resume::return_build(|builder| {
+                                let value = builder.atom(erly_symbols::Atom::known("ok"))?;
+                                builder.select_result(value)
+                            }),
+                        };
+                        dreamvm_error::TrapCompletion::Resume(recipe)
+                    }) as dreamvm_error::TrapFuture
+                }
+                Write::Return(Admission::Trap(future)) => future,
+                _ => unreachable!("qualified accepted writer retains its trap"),
+            };
+            let pid = self.process().pid.clone();
+            if let Err(future) = self.install_pending_direct_process_bif_trap(&pid, future) {
+                // The transformed return recipe is now the same sole writer
+                // source. Retrying installation never wraps or polls it again.
+                source.restore_write(Write::Return(Admission::Trap(future)), suspended, return_role);
+                return RunningResidentMaterialization::Retry(pending);
+            }
+            true
+        } else {
+            false
+        };
+        let original = bang.request.take().expect("same original bang terminal");
+        let containment = bang.containment.take().expect("same original trace containment");
+        let settlement = if trapped {
+            task.interp.complete_selected_send_trap(original);
+            self.finish_selected_beam_send_postpublication(task, heap_scope, containment)
+        } else {
+            self.finish_selected_beam_send_after_publication(task, heap_scope, original, result, containment)
+        };
+        if matches!(settlement, RunningResidentSendSettlement::Fatal(_)) {
+            task.pending_resident_materialization.set(Some(
+                crate::task::PendingResidentMaterialization::PortHome(pending),
+            ));
+            return RunningResidentMaterialization::Fatal(Failure::Dispatch);
+        }
+        // Completed input and immutable return sources leave only postlease.
+        RunningResidentMaterialization::Retry(pending)
+    }
+
     pub(crate) fn settle_running_port_home(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -42315,6 +42474,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 crate::task::PendingResidentMaterialization::PortHome(pending),
             ));
             return RunningResidentMaterialization::Fatal(Failure::StaleRequest);
+        }
+        if pending.bang.is_some() {
+            return self.settle_running_bang_port_home(task, heap_scope, pending);
         }
         let Phase::Completed(completion) = &pending.phase else {
             return RunningResidentMaterialization::Retry(pending);
@@ -43152,6 +43314,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return Ok(RunningSelectedPortSettlement::PortHome(
                 crate::port_home_operation::PendingResidentPortHome {
                     port, home, request: Some(request),
+                    bang: None,
                     phase: crate::port_home_operation::PortHomePhase::Admission(source),
                 },
             ));
@@ -43810,7 +43973,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return Ok(RunningSelectedPortSettlement::PortHome(
                     crate::port_home_operation::PendingResidentPortHome {
                         port, home, request: Some(request),
-                        phase: crate::port_home_operation::PortHomePhase::Admission(source),
+                        bang: None,
+                    phase: crate::port_home_operation::PortHomePhase::Admission(source),
                     },
                 ));
                 }
@@ -71132,7 +71296,7 @@ impl ProcessKernel {
             else {
                 return None;
             };
-            if pending.request.is_some() && !pending.validates(&task.interp) {
+            if pending.has_request() && !pending.validates(&task.interp) {
                 return None;
             }
             match task.pending_resident_materialization.take() {
@@ -71140,7 +71304,7 @@ impl ProcessKernel {
                 _ => unreachable!("the original Home purpose was qualified"),
             }
         })??;
-        if pending.request.is_none() {
+        if !pending.has_request() {
             let trapped = self
                 .with_resident(pid, |process| process.pending_trap.is_some())
                 .unwrap_or(false);
@@ -71156,6 +71320,13 @@ impl ProcessKernel {
             })
             .expect("the failed preparation retains its original completed source");
             return Some(Ok(true));
+        }
+        if let Some(incident) = pending.bang.as_mut()
+            .and_then(|bang| bang.containment.as_mut())
+            .and_then(|containment| containment.terminal.holder_drop_panic.take()) {
+            let mut first = Some(incident);
+            retain_first_panic(pending.retire_after_lease(), &mut first);
+            return Some(Err(first.expect("original trace incident is retained")));
         }
         let home = pending.home;
         let phase = std::mem::replace(&mut pending.phase, Phase::Running);

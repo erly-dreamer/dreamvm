@@ -4487,6 +4487,111 @@ impl Scheduler {
         Ok((result, incident))
     }
 
+    #[allow(clippy::result_large_err, reason = "retry retains the original bang source")]
+    fn settle_original_home_port_bang(
+        &mut self,
+        port: &DreamPort,
+        caller: &DreamPid,
+        operation: dreamvm_port::ResidentPortBang,
+        data: Option<OwnedTerm>,
+        policy: dreamvm_port::ResidentPortCommandPolicy,
+    ) -> Result<(
+        dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
+        Option<Box<dyn std::any::Any + Send>>,
+    ), dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall> {
+        use dreamvm_node_substrate::selected_port_home::{SelectedPortHomeCall as Call,
+            SelectedPortHomeResult as ResultSource, SelectedPortHomeTerminal};
+        use dreamvm_port::{ResidentPortBang as Bang, ResidentPortSettlementPlan as Plan};
+        fn retain_first_panic(result: std::thread::Result<()>, first: &mut Option<Box<dyn std::any::Any + Send>>) {
+            if let Err(incident) = result {
+                if first.is_none() { *first = Some(incident); }
+                else { crate::host_attachment::retire_panic_contained(incident); }
+            }
+        }
+        let terminal = || ResultSource::Call(Ok(SelectedPortHomeTerminal::try_new(Plan::Bool(true))
+            .unwrap_or_else(|_| unreachable!("bang callback marker has no deferred effect"))));
+        let owner = match self.io.port_table.owner_snapshot(port) {
+            Ok(Some(owner)) => owner,
+            Err(dreamvm_port::PortIdentityError::Storage) => return Err(Call::Bang {operation, data, policy}),
+            Ok(None) | Err(_) => {
+                let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data))).err();
+                return Ok((terminal(), incident));
+            }
+        };
+        let connected = match &operation {
+            Bang::Command { connected } | Bang::Close { connected } | Bang::Connect { connected, .. } => Some(connected),
+            Bang::BadSignal => None,
+        };
+        if connected != Some(&owner) {
+            let reason = OwnedTerm::portable_atom(Atom::known("badsig"));
+            let delivery = match self.kernel.state().prepare_resident_port_exit(
+                &owner, caller, port, dreamvm_process::PreparedResidentPortExitReason::Abnormal(&reason),
+            ) {
+                dreamvm_process::PreparedResidentPortExit::Ready(delivery) => Some(delivery),
+                dreamvm_process::PreparedResidentPortExit::Missing => None,
+                dreamvm_process::PreparedResidentPortExit::Retry => return Err(Call::Bang {operation, data, policy}),
+            };
+            let mut incident = delivery.and_then(|delivery| self.kernel.commit_selected_natural_port_exit(delivery).err());
+            retain_first_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data))), &mut incident);
+            return Ok((terminal(), incident));
+        }
+        match operation {
+            Bang::Command { .. } => {
+                let Some(data) = data else { return Ok((terminal(), None)); };
+                self.settle_original_home_port_command(port, caller, Call::BangCommandSource {
+                    data, policy, return_role: dreamvm_port::ResidentPortReturnRole::True,
+                })
+            }
+            Bang::Connect { connected, new_owner } => {
+                let mut executed = self.settle_original_home_port_connect(port, Call::BangConnect {connected, new_owner});
+                if let Ok((_, incident)) = &mut executed {
+                    retain_first_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data))), incident);
+                }
+                executed
+            }
+            Bang::Close { connected } => {
+                let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                    return Err(Call::Bang {operation: Bang::Close {connected}, data, policy});
+                };
+                let prepared = match self.io.port_table.prepare_port_bang_close(port, &connected) {
+                    Ok(Some(prepared)) => prepared,
+                    _ => return Err(Call::Bang {operation: Bang::Close {connected}, data, policy}),
+                };
+                let mut deliveries = Vec::new();
+                if deliveries.try_reserve_exact(prepared.links().len()).is_err() {
+                    drop(prepared);
+                    return Err(Call::Bang {operation: Bang::Close {connected}, data, policy});
+                }
+                for linked in prepared.links() {
+                    match self.kernel.state().prepare_resident_port_exit(linked, caller, port,
+                        dreamvm_process::PreparedResidentPortExitReason::Normal) {
+                        dreamvm_process::PreparedResidentPortExit::Ready(delivery) => deliveries.push(delivery),
+                        dreamvm_process::PreparedResidentPortExit::Missing => {},
+                        dreamvm_process::PreparedResidentPortExit::Retry => {
+                            drop(prepared);
+                            for delivery in deliveries { if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(delivery))) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }}
+                            return Err(Call::Bang {operation: Bang::Close {connected}, data, policy});
+                        }
+                    }
+                }
+                let normal = OwnedTerm::portable_atom(Atom::known("normal"));
+                let (closed, _profiled) = prepared.commit(&handle, &normal);
+                let mut incident = closed.retire_port_data().err();
+                retain_first_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = self.kernel.services.unregister_port(port);
+                })), &mut incident);
+                for delivery in deliveries {
+                    retain_first_panic(self.kernel.commit_selected_natural_port_exit(delivery), &mut incident);
+                }
+                retain_first_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data))), &mut incident);
+                Ok((terminal(), incident))
+            }
+            Bang::BadSignal => unreachable!("malformed bang selects badsig above"),
+        }
+    }
+
     /// Qualify driver capability before original iodata traversal, then retain
     /// the same UDP preparation at the original Home FIFO head until admitted.
     #[allow(clippy::result_large_err, reason = "retry preserves the original command source without allocation")]
@@ -4515,7 +4620,17 @@ impl Scheduler {
             (result, incident)
         };
         let (mut preparation, return_role, source) = match call {
-            Call::CommandSource { data, policy, return_role } => {
+            call @ (Call::CommandSource { .. } | Call::BangCommandSource { .. }) => {
+                let bang = matches!(&call, Call::BangCommandSource { .. });
+                let (data, policy, return_role) = match call {
+                    Call::CommandSource { data, policy, return_role }
+                    | Call::BangCommandSource { data, policy, return_role } => (data, policy, return_role),
+                    _ => unreachable!("qualified original command source"),
+                };
+                let restore = |data| if bang {
+                    Call::BangCommandSource { data, policy, return_role }
+                } else { Call::CommandSource { data, policy, return_role } };
+
                 if !self.io.port_table.is_port_open(port).unwrap_or(false) {
                     return Ok(retire_source(terminal(Err(Error::Badarg)), data));
                 }
@@ -4526,7 +4641,9 @@ impl Scheduler {
                 // refusal never consumes the original head's retry source.
                 let decoded = match dreamvm_port::decode_owned_port_iodata(data.clone()) {
                     Ok(decoded) => decoded,
-                    Err(Error::SystemLimit) => return Err(Call::CommandSource { data, policy, return_role }),
+                    Err(Error::SystemLimit) => return Err(restore(data)),
+                    Err(_error) if bang => return self.settle_original_home_port_bang(
+                        port, caller, dreamvm_port::ResidentPortBang::BadSignal, Some(data), policy),
                     Err(error) => return Ok(retire_source(terminal(Err(error)), data)),
                 };
                 match self.io.port_table.classic_driver_delivery_route(port) {
@@ -4549,7 +4666,7 @@ impl Scheduler {
                             }, &mut self.io.port_table, None,
                         );
                         if matches!(&result, Err(Error::SystemLimit)) {
-                            return Err(Call::CommandSource { data, policy, return_role });
+                            return Err(restore(data));
                         }
                         return Ok(retire_source(terminal(result), data));
                     }
@@ -4744,7 +4861,27 @@ impl Scheduler {
                 }
                 return;
             }
-            call @ (SelectedPortHomeCall::CommandSource { .. } | SelectedPortHomeCall::DatagramPreparing { .. }) => {
+            SelectedPortHomeCall::Bang { operation, data, policy } => {
+                match self.settle_original_home_port_bang(&port, completion.pid(), operation, data, policy) {
+                    Err(call) => {
+                        self.kernel.retain_pending_port_home(
+                            dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                                port, resume_ip, call, completion,
+                            });
+                        self.arm_selected_native_continuation_retry();
+                    }
+                    Ok((result, incident)) => {
+                        let result = SelectedPortHomeCompletion { port, resume_ip, result, incident };
+                        if let Err(rejected) = completion.send_recovering(
+                            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result)) {
+                            rejected.into_op().reject_process_gone();
+                        }
+                        drop(completion);
+                    }
+                }
+                return;
+            }
+            call @ (SelectedPortHomeCall::CommandSource { .. } | SelectedPortHomeCall::BangCommandSource { .. } | SelectedPortHomeCall::DatagramPreparing { .. }) => {
                 match self.settle_original_home_port_command(&port, completion.pid(), call) {
                     Err(call) => {
                         self.kernel.retain_pending_port_home(
