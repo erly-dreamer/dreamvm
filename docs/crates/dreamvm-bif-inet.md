@@ -1786,9 +1786,11 @@ helpers, with the driver's family validation and host-error disposition.
 Raw classic SHUTDOWN preparation qualifies the original canonical connected
 resource before request-length validation, admits callback reply and profile
 activity before the host syscall, and preserves the immediate driver WR flag
-law on syscall error. Pending-output shutdown remains source-preserving refusal
-until its original zero-drain syscall and driver-failure publication are joined;
-canonical wrapper deferral is not part of this checkpoint.
+law on syscall error. Pending-output shutdown retains its original weak resource
+and preadmitted failure notice in the existing statistics history. Zero-drain
+executes the original syscall outside that lock and uses the same socket notice
+FIFO to reach the immutable Port Home. The last-writer error and passive delayed
+terminal joins remain incomplete; canonical wrapper deferral stays inactive.
 
 Raw classic option callbacks retain the original signed driver words for
 mode, delivery, active, packet, exit-on-close and send-timeout-close in

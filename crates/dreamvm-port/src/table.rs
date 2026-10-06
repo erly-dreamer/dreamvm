@@ -4926,7 +4926,7 @@ impl PortTable {
         if !self.port_exists(key) { return Err(crate::ResidentPortControlError::Badarg); }
         match self.classic_ports.get(&key) {
             Some(ClassicPortSeat::Live { port: current, resource }) if current == port =>
-                resource.prepare_control_shutdown(operation, data).map_err(|()| crate::ResidentPortControlError::SystemLimit),
+                resource.prepare_control_shutdown(operation, data, self.home).map_err(|()| crate::ResidentPortControlError::SystemLimit),
             _ => Ok(None),
         }
     }

@@ -11223,12 +11223,12 @@ impl Scheduler {
         let mut socket_deliveries = match self.io.pending_selected_socket_deliveries.take() {
             Some(pending) => pending,
             None => crate::io::PendingSelectedSocketDeliveries::from_drained(
-                self.env.socket_delivery_registry.drain_where(|owner| {
+                self.env.socket_delivery_registry.drain_where_with_driver_home(|owner| {
                     owner
                         .local_parts(kernel.state().identity_domain())
                         .is_some()
                         && kernel.contains_resident(owner)
-                }),
+                }, Some(self.id.get() as usize)),
             ),
         };
 
@@ -11236,6 +11236,25 @@ impl Scheduler {
             let Some(delivery) = socket_deliveries.next() else {
                 break;
             };
+            if let socket_delivery::SocketMessage::DriverFailure { error, emit_closed, close_port, .. } = &delivery.message {
+                let socket_delivery::SocketIdentity::Port(port) = &delivery.socket else { panic!("driver failure retains original Port") };
+                let port = port.clone();
+                let emit_closed = *emit_closed;
+                let close_port = *close_port;
+                if let Some(error) = error
+                    && let Ok(Some(owner)) = self.io.port_table.owner_snapshot(&port)
+                    && let Ok(Some(route)) = self.io.port_table.classic_driver_delivery_route(&port) {
+                    let notice = match route.prepare_tcp_error_notice(owner, port.clone(), error.clone()) {
+                        Ok(notice) => notice,
+                        Err(_) => { socket_deliveries.restore_front(delivery); self.io.pending_selected_socket_deliveries = Some(socket_deliveries); break; }
+                    };
+                    if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notice.commit())) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                }
+                self.apply_classic_driver_failure(port, close_port.then(|| Atom::known("normal")), emit_closed, None);
+                continue;
+            }
             let owner = delivery.owner.clone();
             // Task D (active-mode owner-check): if the controlling process has
             // already exited, drop the delivery. The socket itself was closed by
@@ -11644,7 +11663,7 @@ impl Scheduler {
 
             if matches!(
                 &delivery.message,
-                socket_delivery::SocketMessage::Closed | socket_delivery::SocketMessage::Error(_)
+                socket_delivery::SocketMessage::Closed | socket_delivery::SocketMessage::Error(_) | socket_delivery::SocketMessage::ErrorAtom(_)
             ) {
                 let plan = socket_delivery::prepare_selected_socket_terminal_plan(
                     &delivery.message,

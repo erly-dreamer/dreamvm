@@ -1248,8 +1248,80 @@ struct SocketStatsHistory {
     recv_avg: f64,
     recv_dvi: f64,
     send_avg: f64,
+    deferred_shutdown: Option<PreparedDeferredShutdown>,
     empty_out_first: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
     empty_out_batches: Option<Vec<OutputSubscriptionBatch>>,
+}
+
+// Original weak resource avoids a Stats -> SocketInner -> Stats ownership cycle.
+pub(crate) struct PreparedDeferredShutdown {
+    source: dreamvm_resources::WeakResource<SocketState>,
+    how: std::net::Shutdown,
+    notice: dreamvm_resources::socket_delivery::PreparedSocketNotice,
+}
+impl std::fmt::Debug for PreparedDeferredShutdown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("PreparedDeferredShutdown").field("how", &self.how).finish_non_exhaustive() }
+}
+impl PreparedDeferredShutdown {
+    pub(crate) fn new(source: dreamvm_resources::WeakResource<SocketState>, how: std::net::Shutdown,
+        notice: dreamvm_resources::socket_delivery::PreparedSocketNotice) -> Self { Self { source, how, notice } }
+    fn finish(self) {
+        let Some(source) = self.source.upgrade() else { return };
+        let Ok(inner) = source.with_value(SocketState::clone_inner) else { return };
+        if inner.closed.load(std::sync::atomic::Ordering::Acquire) { return }
+        match socket2::SockRef::from(&*inner.socket_fd).shutdown(self.how) {
+            Ok(()) => {
+                inner.io_terminal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shutdown_wr_done = true;
+                if self.how == std::net::Shutdown::Both { inner.shutdown.notify_waiters(); }
+            },
+            Err(error) => {
+                // tcp_shutdown_error calls tcp_send_or_shutdown_error directly;
+                // it does not apply tcp_send_error's EPIPE reset conversion.
+                let active = inner.active_budget.load(std::sync::atomic::Ordering::SeqCst) != 0;
+                let shown_reset = error.raw_os_error() == Some(libc::ECONNRESET)
+                    && inner.show_econnreset.load(std::sync::atomic::Ordering::Relaxed);
+                {
+                    let mut terminal = inner.io_terminal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    terminal.read_closed = true; terminal.write_closed = true;
+                    terminal.active_notice = None;
+                    if !active { terminal.delayed_read = Some(if shown_reset { TerminalReason::ConnectionReset } else { TerminalReason::Closed }); }
+                }
+                let _ = socket2::SockRef::from(&*inner.socket_fd).shutdown(std::net::Shutdown::Both);
+                inner.shutdown.notify_waiters();
+                let close_port = active && inner.exit_on_close.load(std::sync::atomic::Ordering::Relaxed) != 0;
+                self.notice.commit_driver_failure(if active && shown_reset { Some(erly_symbols::Atom::known("econnreset")) } else { None }, active, close_port);
+            }
+        }
+    }
+}
+
+/// Recheck the actual driver queue under its existing scalar lock before effect.
+pub(crate) fn socket_shutdown_driver_or_defer(inner: &SocketInner, how: std::net::Shutdown, mut prepared: PreparedDeferredShutdown) -> std::io::Result<()> {
+    let mut history = inner.stats.history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if inner.stats.pending_send.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        drop(history); drop(prepared);
+        return socket_shutdown_driver_immediate(inner, how);
+    }
+    if let Some(original) = history.deferred_shutdown.as_mut() {
+        if how == std::net::Shutdown::Write { original.how = how; }
+        drop(history); drop(prepared);
+    } else {
+        prepared.how = how;
+        history.deferred_shutdown = Some(prepared);
+        drop(history);
+    }
+    Ok(())
+}
+
+// Finish the original deferred syscall before output-empty notifications.
+fn publish_output_drain(deferred: Option<PreparedDeferredShutdown>, first: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>, batches: Option<Vec<OutputSubscriptionBatch>>) {
+    let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { if let Some(deferred) = deferred { deferred.finish(); } })).err();
+    let later = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| publish_empty_out_notices(first, batches))).err();
+    match (incident, later) {
+        (Some(first), Some(later)) => { let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(later))); std::panic::resume_unwind(first); }
+        (Some(incident), None) | (None, Some(incident)) => std::panic::resume_unwind(incident),
+        (None, None) => {}
+    }
 }
 
 // One preadmitted association batch, matching inet_drv's first subscriber
@@ -1391,8 +1463,10 @@ impl Drop for SocketStats {
             .history
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let deferred = history.deferred_shutdown.take();
         let first = history.empty_out_first.take();
         let mut batches = history.empty_out_batches.take();
+        drop(deferred);
         drop(first);
         while let Some(mut batch) = batches {
             let mut node = batch.pop().expect("one preadmitted subscription node");
@@ -3166,14 +3240,15 @@ impl PendingSocketSend {
             .fetch_sub(bytes, std::sync::atomic::Ordering::SeqCst);
         let notices = if previous == bytes {
             (
+                history.deferred_shutdown.take(),
                 history.empty_out_first.take(),
                 history.empty_out_batches.take(),
             )
         } else {
-            (None, None)
+            (None, None, None)
         };
         drop(history);
-        publish_empty_out_notices(notices.0, notices.1);
+        publish_output_drain(notices.0, notices.1, notices.2);
     }
 }
 impl Drop for PendingSocketSend {
@@ -3191,14 +3266,15 @@ impl Drop for PendingSocketSend {
         self.remaining = 0;
         let notices = if previous == remaining {
             (
+                history.deferred_shutdown.take(),
                 history.empty_out_first.take(),
                 history.empty_out_batches.take(),
             )
         } else {
-            (None, None)
+            (None, None, None)
         };
         drop(history);
-        publish_empty_out_notices(notices.0, notices.1);
+        publish_output_drain(notices.0, notices.1, notices.2);
     }
 }
 

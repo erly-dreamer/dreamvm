@@ -21,6 +21,7 @@ pub struct PreparedClassicShutdownCallback {
     how: Option<std::net::Shutdown>,
     error: Option<erly_symbols::Atom>,
     reply: Vec<u8>,
+    deferred: Option<crate::resource::PreparedDeferredShutdown>,
 }
 impl PreparedClassicShutdownCallback {
     /// Execute only the admitted original effect and return its owned reply.
@@ -31,6 +32,10 @@ impl PreparedClassicShutdownCallback {
     pub fn execute(mut self) -> Vec<u8> {
         let result = match self.error.take() {
             Some(error) => Err(error),
+            None if self.deferred.is_some() => crate::resource::socket_shutdown_driver_or_defer(
+                self.inner.as_ref().expect("connected original source"), self.how.expect("validated shutdown direction"),
+                self.deferred.take().expect("one original deferred source"),
+            ).map_err(|error| crate::tcp::io_error_atom(&error)),
             None => crate::resource::socket_shutdown_driver_immediate(
                 self.inner.as_ref().expect("connected original source"),
                 self.how.expect("validated shutdown direction"),
@@ -52,7 +57,7 @@ impl crate::classic_port::ClassicPortResource {
     /// Returns source-preserving storage or deferred-output refusal before effect.
     #[doc(hidden)]
     #[allow(clippy::result_unit_err, reason = "internal admission refusal retains the original Home request")]
-    pub fn prepare_control_shutdown(&self, operation: u32, data: &[u8])
+    pub fn prepare_control_shutdown(&self, operation: u32, data: &[u8], home: usize)
         -> Result<Option<PreparedClassicShutdownControl>, ()>
     {
         if operation != 0x03f1_a32c { return Ok(None); }
@@ -71,13 +76,17 @@ impl crate::classic_port::ClassicPortResource {
             [2] => Some(std::net::Shutdown::Both),
             _ => { if error.is_none() { error = Some(erly_symbols::Atom::known("einval")); } None }
         };
-        if error.is_none() && how != Some(std::net::Shutdown::Read)
-            && inner.as_ref().expect("connected source").stats.pending_output_bytes() != 0
-        { return Err(()); }
+        let deferred = if error.is_none() && how != Some(std::net::Shutdown::Read) {
+            let socket = crate::tcp::lookup_socket(&resource).ok_or(())?;
+            let notice = self.control_deliveries().prepare_driver_failure_notice(
+                self.owner().ok_or(())?, self.control_port().clone(), home,
+            ).map_err(|_| ())?;
+            Some(crate::resource::PreparedDeferredShutdown::new(socket.downgrade(), how.expect("validated direction"), notice))
+        } else { None };
         let mut reply = Vec::new(); reply.try_reserve_exact(64).map_err(|_| ())?;
         let activity = self.activity_source().ok_or(())?.reserve()?;
         Ok(Some(PreparedClassicShutdownControl {
-            callback: PreparedClassicShutdownCallback { inner, how, error, reply }, activity,
+            callback: PreparedClassicShutdownCallback { inner, how, error, reply, deferred }, activity,
         }))
     }
 }
