@@ -2428,3 +2428,14 @@ Qualification and origin lookup work is charged before output admission;
 publication revalidates the same destination owner. Missing origins preserve
 the original request for the existing prepared import and inventory fallback.
 The result remains the canonical opaque argument publication cohort.
+
+The private external and apply dispatch funnel borrows canonical module and
+function atoms from its original activated import or projected target owner.
+Selected call preflight uses those same identities without rebuilding atom
+strings. Retained trace receipts clone only their canonical atom handles.
+Same-IP replay, owner, export, meta, profile and autoload checks are unchanged.
+
+Move literal materialization lends its request's exact activated selection for
+surviving-origin reuse before preparing an import owner. The current request,
+module, generation, IP and destination are qualified by the same target
+preparation; the original cohort remains the sole same-IP Move authority.

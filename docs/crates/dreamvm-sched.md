@@ -4415,3 +4415,10 @@ Qualification and origin lookup work is charged before output admission;
 publication revalidates the same destination owner. Missing origins preserve
 the original request for the existing prepared import and inventory fallback.
 The result remains the canonical opaque argument publication cohort.
+
+Move literal materialization tries borrowed activated-origin reuse before
+building the ordinary import batch. Lookup work is charged through the same
+reduction callback. Success publishes the existing opaque cohort partition;
+allocation refusal retains the request, and an origin miss takes the unchanged
+complete-root import path. No module attachment or additional source owner is
+introduced.

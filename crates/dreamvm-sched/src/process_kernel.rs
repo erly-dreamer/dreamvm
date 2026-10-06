@@ -25891,6 +25891,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let prepared_target = task.interp.prepare_resident_operand_target(&request)?;
 
             let term_lease = self.context.state.term_domain_lease();
+            let reused = heap_scope
+                .try_reuse_activated_module_literals(
+                    term_lease,
+                    1,
+                    |index| request.literal_selection(index),
+                    |work| {
+                        task.interp.charge_resident_yielding_reductions(
+                            u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
+                        );
+                    },
+                )
+                .map_err(|failure| match failure.rejection {
+                    dreamvm_term::RegionSetFragmentInstallRejection::AllocationFailure => {
+                        OperandMaterializationFailure::RootInventory
+                    }
+                    _ => OperandMaterializationFailure::ActivatedLiteralUnavailable,
+                })?;
+            if let Some(built) = reused {
+                return Ok((prepared_target, built));
+            }
             let literals = request
                 .prepare_literal_batch(term_lease)
                 .map_err(|rejection| match rejection {

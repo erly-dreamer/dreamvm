@@ -8938,6 +8938,26 @@ impl core::fmt::Debug for OperandMaterializationRequest {
 }
 
 impl OperandMaterializationRequest {
+    /// Lend the original activated selection without preparing an import owner.
+    ///
+    /// # Errors
+    /// Returns an invalid role or original activated-image coordinate rejection.
+    #[doc(hidden)]
+    pub fn literal_selection(
+        &self,
+        index: usize,
+    ) -> Result<ActivatedModuleLiteralSelection<'_>, ModuleLiteralValueBatchPreparationRejection>
+    {
+        if index != 0 {
+            return Err(ModuleLiteralValueBatchPreparationRejection::InvalidRole);
+        }
+        self.owner
+            .activated_module()
+            .operand(&self.value)
+            .map(|operand| operand.into_selection())
+            .map_err(|_| ModuleLiteralValueBatchPreparationRejection::InvalidRole)
+    }
+
     /// Prepare the one exact-generation operand under the withdrawn run lease.
     ///
     /// # Errors
@@ -59172,23 +59192,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// labelled BEAM functions.
     fn selected_named_call_trace_preflight(
         &mut self,
-        module: &str,
-        function: &str,
+        module: &Atom,
+        function: &Atom,
         arity: u32,
         tail_call: bool,
     ) -> Result<(), InterpError> {
-        if self.selected_ets_predicate_entry_replay(module, function, arity, tail_call)? {
+        if self.selected_ets_predicate_entry_replay(
+            module.as_str(),
+            function.as_str(),
+            arity,
+            tail_call,
+        )? {
             return Ok(());
         }
-        let module = Atom::from_utf8(module.as_bytes())
-            .map_err(|_| SelectedCallTraceEmissionFailure::ProgramGeneration)?;
-        let function = Atom::from_utf8(function.as_bytes())
-            .map_err(|_| SelectedCallTraceEmissionFailure::ProgramGeneration)?;
         if let Some(entry) = self.process.selected_completed_call_trace_entry.as_ref()
             && entry.ip == self.process.ip
             && entry.owner.same_owner(self.cur_module.owner())
-            && entry.module == module
-            && entry.function == function
+            && &entry.module == module
+            && &entry.function == function
             && entry.arity == arity
             && entry.tail == tail_call
         {
@@ -59210,7 +59231,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .proc_ctx
                 .as_deref()
                 .and_then(|ctx| ctx.resident_ops.export_lookup())
-                .is_some_and(|exports| exports.is_exported(&module, &function, arity))
+                .is_some_and(|exports| exports.is_exported(module, function, arity))
         {
             return Ok(());
         }
@@ -59268,8 +59289,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             generation,
             owner,
             ip,
-            module,
-            function,
+            module: module.clone(),
+            function: function.clone(),
             arity,
             tail: tail_call,
             trace_frame_depth: (self.process.call_stack.len() != prior_depth)
@@ -65323,9 +65344,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         site: DispatchSite,
         label: &'static str,
     ) -> Result<DispatchStep, InterpError> {
-        let module_name = module.atom().as_str().to_owned();
-        let function_name = function.atom().as_str().to_owned();
-        match self.dispatch_resolved_mfa(&module_name, &function_name, arity, site, None, None) {
+        let module_name = module.atom().as_str();
+        let function_name = function.atom().as_str();
+        match self.dispatch_resolved_mfa(module.atom(), function.atom(), arity, site, None, None) {
             MfaDispatchOutcome::Handled(step) => return step,
             MfaDispatchOutcome::FallThrough => {}
         }
@@ -65376,8 +65397,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 trace_dispatch(
                     label,
-                    &module_name,
-                    &function_name,
+                    module_name,
+                    function_name,
                     arity,
                     DispatchOutcome::Undef,
                 );
@@ -65404,8 +65425,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         trace_dispatch(
             label,
-            &module_name,
-            &function_name,
+            module_name,
+            function_name,
             arity,
             DispatchOutcome::UserModule,
         );
@@ -69789,16 +69810,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     fn dispatch_resolved_mfa(
         &mut self,
-        module_name: &str,
-        func_name: &str,
+        module: &Atom,
+        function: &Atom,
         arity: u32,
         site: DispatchSite,
         static_bif_hint: Option<BifRef>,
         process_bif_hint: Option<u32>,
     ) -> MfaDispatchOutcome {
         self.dispatch_resolved_mfa_after_preflight(
-            module_name,
-            func_name,
+            module,
+            function,
             arity,
             site,
             MfaDispatchHints {
@@ -69811,13 +69832,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     fn dispatch_resolved_mfa_after_preflight(
         &mut self,
-        module_name: &str,
-        func_name: &str,
+        module: &Atom,
+        function: &Atom,
         arity: u32,
         site: DispatchSite,
         hints: MfaDispatchHints,
         before_body: impl FnOnce(&mut Self),
     ) -> MfaDispatchOutcome {
+        let module_name = module.as_str();
+        let func_name = function.as_str();
         let MfaDispatchHints {
             static_bif: static_bif_hint,
             process_bif: process_bif_hint,
@@ -69880,7 +69903,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // and reaches the selected body exactly once.
 
         if let Err(error) =
-            self.selected_named_call_trace_preflight(module_name, func_name, dest_arity, is_tail)
+            self.selected_named_call_trace_preflight(module, function, dest_arity, is_tail)
         {
             return Handled(Err(error));
         }
@@ -70877,8 +70900,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // ETS / runtime BIF. On `FallThrough` (none of those) run the
         // CallExt-specific user-module / autoload Fallback 3 below.
         match self.dispatch_resolved_mfa(
-            module_name,
-            func_name,
+            target_module.atom(),
+            target_function.atom(),
             dest.arity,
             DispatchSite::CallExt,
             dest.bif_ref(),
@@ -71180,7 +71203,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         // Borrow the MFA name views directly from `dest`. `dest` is rooted in
         // the dispatch loop's loop-local `module` Arc (see `run`'s `module_arc`),
-        // NOT in `self.cur_module`, so these `&str` views stay valid across the
+        // NOT in `self.cur_module`, so these canonical atom loans stay valid across the
         // `self.cur_module` reassignments the cross-module dispatch arms perform
         // below -- no owned copy is required.
         // The opcode `arity` operand and `dest.arity` are the same value for a
@@ -71188,8 +71211,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         debug_assert_eq!(*arity, dest.arity);
         let target_module = module.atom(dest.module);
         let target_function = module.atom(dest.function);
-        let module_name: &str = target_module.atom().as_str();
-        let func_name: &str = target_function.atom().as_str();
         if self.process.save_calls_depth.is_some()
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
         {
@@ -71205,8 +71226,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // site). On `FallThrough` run the CallExtOnly-specific user-module /
         // autoload Fallback 3 below.
         match self.dispatch_resolved_mfa(
-            module_name,
-            func_name,
+            target_module.atom(),
+            target_function.atom(),
             dest.arity,
             DispatchSite::CallExtOnly,
             dest.bif_ref(),
@@ -74713,10 +74734,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         );
 
         if metadata.kind == dreamvm_term::FunKind::External {
-            let module_name = metadata.module.atom().as_str().to_owned();
-            let function_name = metadata.function.atom().as_str().to_owned();
-            match self.dispatch_resolved_mfa(&module_name, &function_name, arity, site, None, None)
-            {
+            let module_name = metadata.module.atom().as_str();
+            let function_name = metadata.function.atom().as_str();
+            match self.dispatch_resolved_mfa(
+                metadata.module.atom(),
+                metadata.function.atom(),
+                arity,
+                site,
+                None,
+                None,
+            ) {
                 MfaDispatchOutcome::Handled(step) => return step,
                 MfaDispatchOutcome::FallThrough => {}
             }
@@ -74735,8 +74762,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if let (Some(entry_ip), Some(target_owner)) = (entry, target_owner) {
                 trace_dispatch(
                     label,
-                    &module_name,
-                    &function_name,
+                    module_name,
+                    function_name,
                     arity,
                     DispatchOutcome::UserModule,
                 );
@@ -74802,8 +74829,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             trace_dispatch(
                 label,
-                &module_name,
-                &function_name,
+                module_name,
+                function_name,
                 arity,
                 DispatchOutcome::Undef,
             );
@@ -75057,8 +75084,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // through to the user-module / auto-load path.
         //
         // OTP source: erts/emulator/beam/beam_common.c i_apply.
-        let mod_name_str = mod_idx.atom().as_str().to_owned();
-        let fun_name_str = fun_idx.atom().as_str().to_owned();
+        let mod_name_str = mod_idx.atom().as_str();
+        let fun_name_str = fun_idx.atom().as_str();
 
         // Route the resolved MFA through the shared dispatch choke-point.
         // For `Apply` the call args already sit in x_regs[0..arity] (M at
@@ -75066,8 +75093,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // BIF tail read, so no register splat is needed. On `FallThrough` run
         // the user-module / autoload tail below.
         match self.dispatch_resolved_mfa(
-            &mod_name_str,
-            &fun_name_str,
+            mod_idx.atom(),
+            fun_idx.atom(),
             *arity,
             DispatchSite::Apply,
             None,
@@ -75096,8 +75123,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     DirectMfaTargetResolution::CurrentExport { owner, entry_ip } => {
                         trace_dispatch(
                             "Apply",
-                            &mod_name_str,
-                            &fun_name_str,
+                            mod_name_str,
+                            fun_name_str,
                             *arity,
                             DispatchOutcome::UserModule,
                         );
@@ -75136,8 +75163,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                         trace_dispatch(
                             "Apply",
-                            &mod_name_str,
-                            &fun_name_str,
+                            mod_name_str,
+                            fun_name_str,
                             *arity,
                             DispatchOutcome::Undef,
                         );
@@ -75195,8 +75222,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         };
 
-        let mod_name_str = mod_idx.atom().as_str().to_owned();
-        let fun_name_str = fun_idx.atom().as_str().to_owned();
+        let mod_name_str = mod_idx.atom().as_str();
+        let fun_name_str = fun_idx.atom().as_str();
         // Route the resolved MFA through the shared dispatch choke-point
         // (tail-apply site). The call args already sit in x_regs[0..arity], so
         // no register splat is needed. The intercept / BIF tail arms run
@@ -75206,8 +75233,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // whose tail-return likewise overwrites `y_top`). On `FallThrough` run
         // the user-module / autoload tail, which owns the destructive dealloc.
         match self.dispatch_resolved_mfa(
-            &mod_name_str,
-            &fun_name_str,
+            mod_idx.atom(),
+            fun_idx.atom(),
             *arity,
             DispatchSite::ApplyLast,
             None,
@@ -75241,8 +75268,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     DirectMfaTargetResolution::CurrentExport { owner, entry_ip } => {
                         trace_dispatch(
                             "ApplyLast",
-                            &mod_name_str,
-                            &fun_name_str,
+                            mod_name_str,
+                            fun_name_str,
                             *arity,
                             DispatchOutcome::UserModule,
                         );
@@ -75288,8 +75315,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if !committed {
                     trace_dispatch(
                         "ApplyLast",
-                        &mod_name_str,
-                        &fun_name_str,
+                        mod_name_str,
+                        fun_name_str,
                         *arity,
                         DispatchOutcome::Undef,
                     );
