@@ -15,6 +15,8 @@ pub enum SelectedNativeChildFailure {
     Reason(OwnedTerm),
     /// Initialization cannot complete because its existing receiver closed.
     Interrupted,
+    /// Initialization loses its original acknowledgement or cleanup source.
+    InitializationInterrupted(&'static str),
     /// The service's configured initialization deadline expires.
     Timeout(std::time::Duration),
     /// A compiled service constructor panics.

@@ -105,9 +105,11 @@ pub fn selected_native_child_plan(planned: PlannedChild) -> SelectedNativeChildP
         plan,
         initialize: Box::new(move |receipt| {
             Box::pin(async move {
-                let started = started
-                    .await
-                    .map_err(|_| SelectedNativeChildFailure::Interrupted)?;
+                let started = started.await.map_err(|_| {
+                    SelectedNativeChildFailure::InitializationInterrupted(
+                        "scheduler shut down before publishing child init state",
+                    )
+                })?;
                 assert_eq!(
                     receipt.pid(),
                     started.pid(),
@@ -128,12 +130,18 @@ async fn await_initialization(
     timeout: Option<std::time::Duration>,
 ) -> Result<ActiveChildReceipt, SelectedNativeChildFailure> {
     let ack = match timeout {
-        None => ack
-            .await
-            .map_err(|_| SelectedNativeChildFailure::Interrupted)?,
+        None => ack.await.map_err(|_| {
+            SelectedNativeChildFailure::InitializationInterrupted(
+                "native child ended before acknowledging init",
+            )
+        })?,
         Some(duration) => match tokio::time::timeout(duration, ack).await {
             Ok(Ok(ack)) => ack,
-            Ok(Err(_)) => return Err(SelectedNativeChildFailure::Interrupted),
+            Ok(Err(_)) => {
+                return Err(SelectedNativeChildFailure::InitializationInterrupted(
+                    "native child ended before acknowledging init",
+                ));
+            }
             Err(_) => return Err(SelectedNativeChildFailure::Timeout(duration)),
         },
     };
@@ -141,11 +149,14 @@ async fn await_initialization(
         InitAck::Ready => Ok(receipt),
         InitAck::Failed { cleanup } => {
             drop(receipt);
-            let cleanup = cleanup.ok_or(SelectedNativeChildFailure::Interrupted)?;
-            let reason = cleanup
-                .wait_reason()
-                .await
-                .map_err(|_| SelectedNativeChildFailure::Interrupted)?;
+            let cleanup = cleanup.ok_or(SelectedNativeChildFailure::InitializationInterrupted(
+                "scheduler stopped before publishing the child init failure",
+            ))?;
+            let reason = cleanup.wait_reason().await.map_err(|_| {
+                SelectedNativeChildFailure::InitializationInterrupted(
+                    "scheduler stopped before publishing the child init failure",
+                )
+            })?;
             Err(SelectedNativeChildFailure::Reason(reason))
         }
         InitAck::FactoryPanicked { message, cleanup } => {

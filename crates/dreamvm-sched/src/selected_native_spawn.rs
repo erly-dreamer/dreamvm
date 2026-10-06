@@ -118,11 +118,10 @@ impl PendingResidentNativeSpawn {
                     }
                     Ok(Err(error)) => Err(NativeSpawnFailure::Factory(error)),
                     Err(incident) => {
+                        let message = native_factory_panic_message(incident.as_ref());
                         crate::host_attachment::retire_panic_contained(incident);
                         Err(NativeSpawnFailure::Child(
-                            SelectedNativeChildFailure::FactoryPanicked(
-                                "compiled factory panicked".into(),
-                            ),
+                            SelectedNativeChildFailure::FactoryPanicked(message),
                         ))
                     }
                 }
@@ -130,11 +129,10 @@ impl PendingResidentNativeSpawn {
             .catch_unwind()
             .await
             .unwrap_or_else(|incident| {
+                let message = native_factory_panic_message(incident.as_ref());
                 crate::host_attachment::retire_panic_contained(incident);
                 Err(NativeSpawnFailure::Child(
-                    SelectedNativeChildFailure::FactoryPanicked(
-                        "compiled initialization panicked".into(),
-                    ),
+                    SelectedNativeChildFailure::FactoryPanicked(message),
                 ))
             });
             // Result custody moves first. A lost receiver retires the exact
@@ -261,6 +259,9 @@ pub(crate) fn prepare_native_spawn_output<'source>(
             Err(NativeSpawnFailure::Child(ChildFailure::FactoryPanicked(message))) => {
                 NativeSpawnOutput::PanicReason(message.clone())
             }
+            Err(NativeSpawnFailure::Child(ChildFailure::InitializationInterrupted(message))) => {
+                NativeSpawnOutput::FailureText((*message).to_owned())
+            }
             Err(NativeSpawnFailure::Child(ChildFailure::Interrupted)) => {
                 NativeSpawnOutput::FailureAtom("shutdown")
             }
@@ -270,6 +271,15 @@ pub(crate) fn prepare_native_spawn_output<'source>(
         }
     };
     dreamvm_nif::SelectedEncodeRecipe::try_from_owned(output)
+}
+
+fn native_factory_panic_message(incident: &(dyn std::any::Any + Send)) -> String {
+    let message = incident
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| incident.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload");
+    dreamvm_resources::truncate_panic_message(message).to_owned()
 }
 
 fn native_ready_failure_output(error: &crate::ChildReadyError) -> NativeSpawnOutput<'static> {
