@@ -1028,6 +1028,21 @@ impl Scheduler {
         pid: &DreamPid,
         service_authority: bool,
     ) -> bool {
+        if self
+            .kernel
+            .with_beam_task(pid, |task| {
+                task.interp.has_active_resident_receive_candidate()
+            })
+            .unwrap_or(false)
+            && !self
+                .kernel
+                .with_resident(pid, |process| process.inbox.has_high_priority_signal())
+                .unwrap_or(false)
+        {
+            // The original task owns the selected coordinate. Resume it before
+            // ordinary signal folds can shift seats or advance the generation.
+            return self.wake_lexical_semantic_service(pid);
+        }
         // The relationship source is attached to this same Service membership.
         // Advance it outside the owner lease before later ordinary arrivals.
         match self

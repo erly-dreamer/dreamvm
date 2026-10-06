@@ -74230,6 +74230,17 @@ impl ProcessKernel {
         {
             return SelectedSignalFoldService::Absent;
         }
+        // Ordinary folds remove physical Inbox seats. Preserve the exact
+        // selected receive coordinate until its original task commits removal.
+        // Direct kill keeps the preceding out-of-band path.
+        if self
+            .with_beam_task(pid, |task| {
+                task.interp.has_active_resident_receive_candidate()
+            })
+            .unwrap_or(false)
+        {
+            return SelectedSignalFoldService::Retry;
+        }
         let admission = self
             .with_resident_mut(
                 pid,
@@ -75727,6 +75738,21 @@ impl ProcessKernel {
         #[cfg(feature = "beam")]
         let tracer_scheduler_id = self.selected_tracer_runtime().map(|(_, id)| id);
         loop {
+            #[cfg(feature = "beam")]
+            if self
+                .with_beam_task(pid, |task| {
+                    task.interp.has_active_resident_receive_candidate()
+                })
+                .unwrap_or(false)
+                && !self
+                    .with_resident(pid, |process| process.inbox.has_high_priority_signal())
+                    .unwrap_or(false)
+            {
+                // Every ordinary front consumer can change the physical
+                // receive coordinate, including discarded signal placeholders.
+                // Resume its original task first; direct kill stays eligible.
+                break;
+            }
             // A socket can be handed to a Rust host, lifecycle-only process, or
             // fiber. Those owners have no Dispatcher slot, so advance the same
             // arrival-positioned HTTP charlist builder here. One invocation

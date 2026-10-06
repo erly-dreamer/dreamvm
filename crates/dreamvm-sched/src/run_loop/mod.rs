@@ -8214,12 +8214,6 @@ impl Scheduler {
                     }
                     result => result,
                 };
-                if let Err(InterpError::SelectedSendFailed(failure)) = &result {
-                    eprintln!(
-                        "SELECTED_SEND_RESULT_FAILURE pid={erl_pid:?} ip={} failure={failure:?}",
-                        task.interp.ip
-                    );
-                }
                 if let Err(InterpError::ResidentSourceRetirementRequired { resume_ip }) = &result {
                     assert!(
                         !active_kernel.has_selected_terminal(),

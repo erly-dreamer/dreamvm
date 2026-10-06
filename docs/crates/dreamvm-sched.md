@@ -4858,3 +4858,12 @@ retirement on the same thread. Collection source/candidate capacities remain
 requested-byte observations. Twice cumulative gross usable allocation is a
 conservative overlap bound, not a per-owner usable measurement; allocator-wide
 live and active-page statistics are reported separately without owner subtraction.
+
+A retained BEAM receive candidate excludes ordinary parked front consumers
+until its original task settles that exact coordinate. Arrival publication
+may append messages, but discarding even an unrelated signal changes physical
+Inbox generation. The service wake resumes the original task before such a
+fold; exact generation and lane checks remain mandatory. Direct kill keeps
+its existing out-of-band precedence through both exclusion and wake checks.
+Once removal or abort retires the candidate, the unchanged ordinary signal
+FIFO becomes eligible again.
