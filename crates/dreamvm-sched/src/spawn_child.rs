@@ -678,6 +678,9 @@ impl ChildReadyReply {
         }
     }
 
+    // Rejection returns the original move-only ready claim without allocating
+    // or dropping its exact-generation close authority inside the channel.
+    #[allow(clippy::result_large_err)]
     pub(crate) fn send(self, result: ChildReadyResult) -> Result<(), ChildReadyResult> {
         match self {
             Self::Async(reply) => reply.send(result),
