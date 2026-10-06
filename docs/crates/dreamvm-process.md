@@ -1,5 +1,10 @@
 # dreamvm-process
 
+Selected process-info links carry typed PID and Port identities in one
+scalar snapshot. Port identities come from the original shared canonical
+link cohort, without a process-side mirror or current-owner approximation.
+
+
 Local asynchronous spawn carries only reply policy and an option-list tag
 ordinal in the existing selected spawn request. Its canonical Ref is both
 request identity and, when requested, monitor identity.

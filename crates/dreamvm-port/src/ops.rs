@@ -201,18 +201,19 @@ impl PreparedOwnedPortExit<'_> {
     /// staged entry, and cohort storage before cloning the abnormal reason.
     /// Monitor delivery continues to retain this original immutable owner.
     #[must_use]
-    pub fn prepare_link_exit(&self) -> Option<PreparedPortLinkExit<'_>> {
-        let owner = self.close.linked_owner()?;
-        let from = self.close.port();
-        if self.normal {
-            Some(PreparedPortLinkExit::Normal { owner, from })
-        } else {
-            Some(PreparedPortLinkExit::Abnormal {
-                owner,
-                from,
-                reason: &self.reason,
-            })
-        }
+    pub fn link_exits(&self) -> impl ExactSizeIterator<Item = PreparedPortLinkExit<'_>> {
+        self.close.links().iter().map(|owner| {
+            let from = self.close.port();
+            if self.normal {
+                PreparedPortLinkExit::Normal { owner, from }
+            } else {
+                PreparedPortLinkExit::Abnormal {
+                    owner,
+                    from,
+                    reason: &self.reason,
+                }
+            }
+        })
     }
 
     /// Close the exact prevalidated port without any monitor-DOWN growth.
@@ -375,7 +376,7 @@ mod selected_tests {
             owner: linked_owner,
             from,
             reason,
-        } = prepared.prepare_link_exit().expect("open-time owner link")
+        } = prepared.link_exits().next().expect("open-time owner link")
         else {
             panic!("kill must rewrite to ordinary abnormal killed");
         };

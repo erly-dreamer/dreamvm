@@ -1192,7 +1192,7 @@ pub enum ResidentPortInfoItem {
 pub struct ResidentPortInfoSnapshot {
     pub id: Port,
     pub owner: Pid,
-    pub owner_linked: bool,
+    pub links: Vec<Pid>,
     pub name: Option<String>,
     pub input_bytes: u64,
     pub output_bytes: u64,

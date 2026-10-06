@@ -4957,7 +4957,7 @@ impl Scheduler {
                         let resume_target = active_kernel
                             .process()
                             .pending_selected_introspect_requires_resume();
-                        match active_kernel.complete_running_selected_introspect(task, &mut heap_scope)
+                        match active_kernel.complete_running_selected_introspect(task, &mut heap_scope, Some(&slot.io.port_table))
                     {
                         Ok(Some(completion)) => {
                             selected_introspect_retirement
@@ -7738,7 +7738,7 @@ impl Scheduler {
                                         "accepted introspection retains its pre-service holder",
                                     );
                                 match active_kernel
-                            .complete_running_selected_introspect(task, &mut heap_scope)
+                            .complete_running_selected_introspect(task, &mut heap_scope, Some(&slot.io.port_table))
                         {
                             Ok(Some(completion)) => {
                                 selected_introspect_retirement

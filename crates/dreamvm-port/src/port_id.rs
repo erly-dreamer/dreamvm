@@ -4,14 +4,20 @@
 //! owning [`dreamvm_term::VmIdentityDomain`] turns those numbers into
 //! provenance-bearing port terms; the counter has no node-name authority.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+struct SelectedLivePort {
+    port: dreamvm_term::Port,
+    links: Vec<dreamvm_term::Pid>,
+    reserved_links: usize,
+}
+
 struct SelectedLivePorts {
-    ids: HashSet<u64>,
+    ids: HashMap<u64, SelectedLivePort>,
     reserved: usize,
     max_ports: u32,
     close_observer: Option<Arc<dyn Fn(u64) + Send + Sync>>,
@@ -20,7 +26,7 @@ struct SelectedLivePorts {
 impl Default for SelectedLivePorts {
     fn default() -> Self {
         Self {
-            ids: HashSet::new(),
+            ids: HashMap::new(),
             reserved: 0,
             max_ports: crate::PortTable::DEFAULT_MAX_PORTS,
             close_observer: None,
@@ -31,17 +37,26 @@ impl Default for SelectedLivePorts {
 /// Capacity for one unpublished port. Only its PortTable can publish it.
 pub(crate) struct SelectedPortLiveReservation {
     live: Option<Arc<Mutex<SelectedLivePorts>>>,
+    links: Vec<dreamvm_term::Pid>,
 }
 
 impl SelectedPortLiveReservation {
-    pub(crate) fn commit(mut self, id: u64) {
+    pub(crate) fn commit(mut self, id: u64, port: &dreamvm_term::Port, owner: &dreamvm_term::Pid) {
         let live = self.live.take().expect("port reservation commits once");
         let mut state = live
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.reserved -= 1;
-        let inserted = state.ids.insert(id);
-        assert!(inserted, "a port ID is published once");
+        self.links.push(owner.clone());
+        let displaced = state.ids.insert(
+            id,
+            SelectedLivePort {
+                port: port.clone(),
+                links: std::mem::take(&mut self.links),
+                reserved_links: 0,
+            },
+        );
+        assert!(displaced.is_none(), "a port ID is published once");
     }
 }
 
@@ -96,7 +111,7 @@ impl PortIdGenerator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .ids
-            .contains(&id)
+            .contains_key(&id)
     }
 
     /// Count committed local port identities across all sibling tables.
@@ -149,9 +164,93 @@ impl PortIdGenerator {
         state.close_observer = Some(observer);
     }
 
+    pub(crate) fn prepare_selected_port_link(
+        &self,
+        id: u64,
+        port: &dreamvm_term::Port,
+        target: &dreamvm_term::Pid,
+    ) -> Result<PreparedSelectedPortLink, crate::PortIdentityError> {
+        let mut state = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let row = state
+            .ids
+            .get_mut(&id)
+            .filter(|row| &row.port == port)
+            .ok_or(crate::PortIdentityError::NonLocalPort)?;
+        let additional = row
+            .reserved_links
+            .checked_add(1)
+            .ok_or(crate::PortIdentityError::Storage)?;
+        row.links
+            .try_reserve(additional)
+            .map_err(|_| crate::PortIdentityError::Storage)?;
+        row.reserved_links = additional;
+        Ok(PreparedSelectedPortLink {
+            live: Arc::clone(&self.live),
+            id,
+            port: port.clone(),
+            target: target.clone(),
+            pending: true,
+        })
+    }
+    pub(crate) fn selected_port_linked_to(&self, id: u64, target: &dreamvm_term::Pid) -> bool {
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ids
+            .get(&id)
+            .is_some_and(|row| row.links.contains(target))
+    }
+    pub(crate) fn unlink_selected_port(&self, id: u64, target: &dreamvm_term::Pid) -> bool {
+        let mut state = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(row) = state.ids.get_mut(&id) else {
+            return false;
+        };
+        let Some(index) = row.links.iter().position(|pid| pid == target) else {
+            return false;
+        };
+        row.links.remove(index);
+        true
+    }
+    pub(crate) fn selected_port_identity(&self, id: u64) -> Option<dreamvm_term::Port> {
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ids
+            .get(&id)
+            .map(|row| row.port.clone())
+    }
+    pub(crate) fn selected_port_links(
+        &self,
+        id: u64,
+    ) -> Result<Vec<dreamvm_term::Pid>, crate::PortIdentityError> {
+        let state = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(row) = state.ids.get(&id) else {
+            return Ok(Vec::new());
+        };
+        let mut links = Vec::new();
+        links
+            .try_reserve_exact(row.links.len())
+            .map_err(|_| crate::PortIdentityError::Storage)?;
+        links.extend(row.links.iter().cloned());
+        Ok(links)
+    }
+
     pub(crate) fn reserve_selected_port_live(
         &self,
     ) -> Result<SelectedPortLiveReservation, crate::ResidentPortOpenError> {
+        let mut links = Vec::new();
+        links
+            .try_reserve_exact(1)
+            .map_err(|_| crate::ResidentPortOpenError::SystemLimit)?;
         let mut state = self
             .live
             .lock()
@@ -170,6 +269,7 @@ impl PortIdGenerator {
         state.reserved = additional;
         Ok(SelectedPortLiveReservation {
             live: Some(Arc::clone(&self.live)),
+            links,
         })
     }
 
@@ -182,8 +282,10 @@ impl PortIdGenerator {
             let removed = state.ids.remove(&id);
             (removed, state.close_observer.clone())
         };
-        debug_assert!(removed, "only a live port can be retired");
-        if removed && let Some(observer) = observer {
+        debug_assert!(removed.is_some(), "only a live port can be retired");
+        if removed.is_some()
+            && let Some(observer) = observer
+        {
             observer(id);
         }
     }
@@ -192,6 +294,65 @@ impl PortIdGenerator {
 impl dreamvm_resources::port_membership::SelectedPortMembership for PortIdGenerator {
     fn is_live(&self, id: u64) -> bool {
         self.selected_port_is_live(id)
+    }
+    fn linked_ports(&self, owner: &dreamvm_term::Pid) -> Result<Vec<dreamvm_term::Port>, ()> {
+        let state = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ports = Vec::new();
+        ports.try_reserve(state.ids.len()).map_err(|_| ())?;
+        ports.extend(
+            state
+                .ids
+                .values()
+                .filter(|row| row.links.contains(owner))
+                .map(|row| row.port.clone()),
+        );
+        Ok(ports)
+    }
+}
+
+pub(crate) struct PreparedSelectedPortLink {
+    live: Arc<Mutex<SelectedLivePorts>>,
+    id: u64,
+    port: dreamvm_term::Port,
+    target: dreamvm_term::Pid,
+    pending: bool,
+}
+impl PreparedSelectedPortLink {
+    pub(crate) fn commit(mut self) {
+        let mut state = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let row = state
+            .ids
+            .get_mut(&self.id)
+            .filter(|row| row.port == self.port)
+            .expect("prepared original port link retains its live identity");
+        row.reserved_links -= 1;
+        if !row.links.contains(&self.target) {
+            row.links.push(self.target.clone());
+        }
+        self.pending = false;
+    }
+}
+impl Drop for PreparedSelectedPortLink {
+    fn drop(&mut self) {
+        if self.pending {
+            let mut state = self
+                .live
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(row) = state
+                .ids
+                .get_mut(&self.id)
+                .filter(|row| row.port == self.port)
+            {
+                row.reserved_links -= 1;
+            }
+        }
     }
 }
 

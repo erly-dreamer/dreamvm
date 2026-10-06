@@ -3520,9 +3520,9 @@ fn selected_port_info_value<'build>(
         },
         ResidentPortInfoItem::Links => {
             let mut list = builder.nil()?;
-            if snapshot.owner_linked {
-                let owner = builder.pid(snapshot.owner.clone())?;
-                list = builder.cons(owner, list)?;
+            for linked in snapshot.links.iter().rev() {
+                let linked = builder.pid(linked.clone())?;
+                list = builder.cons(linked, list)?;
             }
             list
         }
@@ -3825,6 +3825,35 @@ fn prepare_selected_process_display_plan(
     clippy::too_many_arguments,
     reason = "the parsed request, execution snapshot, process snapshot and pin ordinals remain separately validated inputs"
 )]
+fn append_selected_introspect_port_links(
+    snapshot: &mut dreamvm_process::SelectedProcessInfoSnapshot,
+    parsed: &dreamvm_interp::SelectedIntrospectParsedRequest,
+    table: Option<&dreamvm_port::PortTable>,
+) -> Result<(), SelectedIntrospectTargetBuildFailure> {
+    if !parsed.keys.iter().any(|key| {
+        matches!(key,
+        dreamvm_interp::SelectedIntrospectParsedKey::Atom(name) if name.as_str() == "links")
+    }) {
+        return Ok(());
+    }
+    let Some(table) = table else {
+        return Ok(());
+    };
+    let ports = table
+        .linked_ports_for_owner(&snapshot.pid)
+        .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
+    snapshot
+        .links
+        .try_reserve(ports.len())
+        .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
+    snapshot.links.extend(
+        ports
+            .into_iter()
+            .map(dreamvm_process::SelectedProcessInfoLink::Port),
+    );
+    Ok(())
+}
+
 fn prepare_selected_introspect_plan(
     parsed: dreamvm_interp::SelectedIntrospectParsedRequest,
     execution: dreamvm_interp::SelectedIntrospectExecutionSnapshot,
@@ -3896,17 +3925,23 @@ fn prepare_selected_introspect_plan(
                             }
                             selected_introspect_list(builder, &values)?
                         }
-                        "links" | "monitored_by" => {
-                            let identities = if name == "links" {
-                                &process.links
-                            } else {
-                                &process.monitored_by
-                            };
+                        "links" => {
                             let mut values = Vec::new();
-                            values
-                                .try_reserve_exact(identities.len())
+                            values.try_reserve_exact(process.links.len())
                                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                            for pid in identities {
+                            for link in &process.links {
+                                values.push(match link {
+                                    dreamvm_process::SelectedProcessInfoLink::Pid(pid) => builder.pid(pid.clone())?,
+                                    dreamvm_process::SelectedProcessInfoLink::Port(port) => builder.port(port.clone())?,
+                                });
+                            }
+                            selected_introspect_list(builder, &values)?
+                        }
+                        "monitored_by" => {
+                            let mut values = Vec::new();
+                            values.try_reserve_exact(process.monitored_by.len())
+                                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                            for pid in &process.monitored_by {
                                 values.push(builder.pid(pid.clone())?);
                             }
                             selected_introspect_list(builder, &values)?
@@ -32338,6 +32373,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        port_table: Option<&dreamvm_port::PortTable>,
     ) -> Result<Option<SelectedIntrospectCompletion>, SelectedIntrospectTargetBuildFailure> {
         let Some((items, observed_status)) = self
             .process()
@@ -32376,9 +32412,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .interp
             .parse_selected_introspect_request(heap_scope, &items)
             .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
-        let process_snapshot = self
+        let mut process_snapshot = self
             .process()
             .selected_process_info_snapshot_at(heap_scope.observation(), &observed_status);
+        append_selected_introspect_port_links(&mut process_snapshot, &parsed, port_table)?;
         let mut pins = std::mem::take(&mut parsed.pins);
         let mut execution_snapshot = task
             .interp
@@ -43417,39 +43454,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                     dreamvm_port::SelectedPortExitPreparation::Live(prepared) => {
                         let caller = self.process().pid.clone();
-                        let delivery = match prepared.prepare_link_exit() {
-                            None => Ok(None),
-                            Some(dreamvm_port::PreparedPortLinkExit::Normal { owner, from }) => {
-                                match self.context.state.prepare_resident_port_exit(
-                                    owner,
-                                    &caller,
-                                    from,
-                                    dreamvm_process::PreparedResidentPortExitReason::Normal,
-                                ) {
-                                    dreamvm_process::PreparedResidentPortExit::Ready(delivery) => {
-                                        Ok(Some(delivery))
-                                    }
-                                    dreamvm_process::PreparedResidentPortExit::Missing => Ok(None),
-                                    dreamvm_process::PreparedResidentPortExit::Retry => Err(()),
-                                }
-                            }
-                            Some(dreamvm_port::PreparedPortLinkExit::Abnormal {
-                                owner,
-                                from,
-                                reason,
-                            }) => match self.context.state.prepare_resident_port_exit(
-                                owner,
-                                &caller,
-                                from,
-                                dreamvm_process::PreparedResidentPortExitReason::Abnormal(reason),
-                            ) {
-                                dreamvm_process::PreparedResidentPortExit::Ready(delivery) => {
-                                    Ok(Some(delivery))
-                                }
-                                dreamvm_process::PreparedResidentPortExit::Missing => Ok(None),
-                                dreamvm_process::PreparedResidentPortExit::Retry => Err(()),
-                            },
-                        };
+                        let delivery = self.prepare_selected_port_link_cohort(&prepared, &caller);
                         let delivery =
                             match delivery {
                                 Ok(delivery) => delivery,
@@ -43471,7 +43476,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Err((failure, request)) => {
                         if let Err(payload) =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                drop(prepared)
+                                for delivery in delivery {
+                                    if let Err(payload) = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| drop(delivery)),
+                                    ) {
+                                        crate::host_attachment::retire_panic_contained(payload);
+                                    }
+                                }
+                                drop(prepared);
                             }))
                         {
                             crate::host_attachment::retire_panic_contained(payload);
@@ -43486,7 +43498,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let committed = prepared.commit(handle);
                 let profiled = committed.profile_captured();
                 let _ = self.services.unregister_port(&port);
-                if let Some(delivery) = delivery {
+                for delivery in delivery {
                     let publication = dreamvm_process::commit_prepared_resident_port_exit(
                         &mut self.context,
                         delivery,
@@ -44129,39 +44141,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             dreamvm_port::SelectedPortExitPreparation::Live(prepared) => {
                 let caller = self.process().pid.clone();
-                let delivery = match prepared.prepare_link_exit() {
-                    None => Ok(None),
-                    Some(dreamvm_port::PreparedPortLinkExit::Normal { owner, from }) => {
-                        match self.context.state.prepare_resident_port_exit(
-                            owner,
-                            &caller,
-                            from,
-                            dreamvm_process::PreparedResidentPortExitReason::Normal,
-                        ) {
-                            dreamvm_process::PreparedResidentPortExit::Ready(delivery) => {
-                                Ok(Some(delivery))
-                            }
-                            dreamvm_process::PreparedResidentPortExit::Missing => Ok(None),
-                            dreamvm_process::PreparedResidentPortExit::Retry => Err(()),
-                        }
-                    }
-                    Some(dreamvm_port::PreparedPortLinkExit::Abnormal {
-                        owner,
-                        from,
-                        reason,
-                    }) => match self.context.state.prepare_resident_port_exit(
-                        owner,
-                        &caller,
-                        from,
-                        dreamvm_process::PreparedResidentPortExitReason::Abnormal(reason),
-                    ) {
-                        dreamvm_process::PreparedResidentPortExit::Ready(delivery) => {
-                            Ok(Some(delivery))
-                        }
-                        dreamvm_process::PreparedResidentPortExit::Missing => Ok(None),
-                        dreamvm_process::PreparedResidentPortExit::Retry => Err(()),
-                    },
-                };
+                let delivery = self.prepare_selected_port_link_cohort(&prepared, &caller);
                 let delivery = match delivery {
                     Ok(delivery) => delivery,
                     Err(()) => {
@@ -44183,7 +44163,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .finish_direct_process_bif_return_atom(heap_scope, call, &atom)
         {
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop((prepared, delivery))
+                for delivery in delivery {
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(delivery)))
+                    {
+                        crate::host_attachment::retire_panic_contained(payload);
+                    }
+                }
+                drop(prepared);
             })) {
                 crate::host_attachment::retire_panic_contained(payload);
             }
@@ -44192,7 +44179,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let committed = prepared.commit(&handle);
         let profiled = committed.profile_captured();
         let _ = self.services.unregister_port(&port);
-        if let Some(delivery) = delivery {
+        for delivery in delivery {
             let publication =
                 dreamvm_process::commit_prepared_resident_port_exit(&mut self.context, delivery);
             match publication {
@@ -44242,6 +44229,57 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         clippy::too_many_arguments,
         reason = "the caller roots and port owner consume the detached exit reason with its exact missing-port semantics"
     )]
+    fn prepare_selected_port_link_cohort(
+        &self,
+        prepared: &dreamvm_port::PreparedOwnedPortExit<'_>,
+        caller: &dreamvm_term::Pid,
+    ) -> Result<Vec<dreamvm_process::PreparedResidentPortExitDelivery>, ()> {
+        let links = prepared.link_exits();
+        let mut deliveries = Vec::new();
+        deliveries.try_reserve_exact(links.len()).map_err(|_| ())?;
+        for link in links {
+            let (owner, from, reason) = match link {
+                dreamvm_port::PreparedPortLinkExit::Normal { owner, from } => (
+                    owner,
+                    from,
+                    dreamvm_process::PreparedResidentPortExitReason::Normal,
+                ),
+                dreamvm_port::PreparedPortLinkExit::Abnormal {
+                    owner,
+                    from,
+                    reason,
+                } => (
+                    owner,
+                    from,
+                    dreamvm_process::PreparedResidentPortExitReason::Abnormal(reason),
+                ),
+            };
+            match self
+                .context
+                .state
+                .prepare_resident_port_exit(owner, caller, from, reason)
+            {
+                dreamvm_process::PreparedResidentPortExit::Ready(delivery) => {
+                    deliveries.push(delivery)
+                }
+                dreamvm_process::PreparedResidentPortExit::Missing => {}
+                dreamvm_process::PreparedResidentPortExit::Retry => {
+                    for delivery in deliveries {
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                drop(delivery)
+                            }))
+                        {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                    }
+                    return Err(());
+                }
+            }
+        }
+        Ok(deliveries)
+    }
+
     fn settle_running_selected_port_exit_effect(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -44327,39 +44365,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             dreamvm_port::SelectedPortExitPreparation::Live(prepared) => {
                 let caller = self.process().pid.clone();
-                let delivery = match prepared.prepare_link_exit() {
-                    None => Ok(None),
-                    Some(dreamvm_port::PreparedPortLinkExit::Normal { owner, from }) => {
-                        match self.context.state.prepare_resident_port_exit(
-                            owner,
-                            &caller,
-                            from,
-                            dreamvm_process::PreparedResidentPortExitReason::Normal,
-                        ) {
-                            dreamvm_process::PreparedResidentPortExit::Ready(delivery) => {
-                                Ok(Some(delivery))
-                            }
-                            dreamvm_process::PreparedResidentPortExit::Missing => Ok(None),
-                            dreamvm_process::PreparedResidentPortExit::Retry => Err(()),
-                        }
-                    }
-                    Some(dreamvm_port::PreparedPortLinkExit::Abnormal {
-                        owner,
-                        from,
-                        reason,
-                    }) => match self.context.state.prepare_resident_port_exit(
-                        owner,
-                        &caller,
-                        from,
-                        dreamvm_process::PreparedResidentPortExitReason::Abnormal(reason),
-                    ) {
-                        dreamvm_process::PreparedResidentPortExit::Ready(delivery) => {
-                            Ok(Some(delivery))
-                        }
-                        dreamvm_process::PreparedResidentPortExit::Missing => Ok(None),
-                        dreamvm_process::PreparedResidentPortExit::Retry => Err(()),
-                    },
-                };
+                let delivery = self.prepare_selected_port_link_cohort(&prepared, &caller);
                 let delivery = match delivery {
                     Ok(delivery) => delivery,
                     Err(()) => {
@@ -44380,9 +44386,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let armed = match task.interp.arm_direct_port_call(request) {
             Ok(armed) => armed,
             Err((failure, request)) => {
-                if let Err(payload) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(prepared)))
-                {
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    for delivery in delivery {
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                drop(delivery)
+                            }))
+                        {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                    }
+                    drop(prepared);
+                })) {
                     crate::host_attachment::retire_panic_contained(payload);
                 }
                 if let Err(payload) = request.retire() {
@@ -44395,7 +44410,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let committed = prepared.commit(handle);
         let profiled = committed.profile_captured();
         let _ = self.services.unregister_port(&port);
-        if let Some(delivery) = delivery {
+        for delivery in delivery {
             let publication =
                 dreamvm_process::commit_prepared_resident_port_exit(&mut self.context, delivery);
             match publication {
@@ -72407,7 +72422,7 @@ impl ProcessKernel {
                 }
                 if introspect_pending {
                     progressed = true;
-                    match self.complete_taskless_selected_introspect(pid) {
+                    match self.complete_taskless_selected_introspect(pid, port_table.as_deref()) {
                         Ok(true) => continue,
                         Ok(false) => {}
                         Err(SelectedIntrospectTargetBuildFailure::Retry) => break,
@@ -73624,6 +73639,7 @@ impl ProcessKernel {
     pub(crate) fn complete_taskless_selected_introspect(
         &mut self,
         pid: &DreamPid,
+        port_table: Option<&dreamvm_port::PortTable>,
     ) -> Result<bool, SelectedIntrospectTargetBuildFailure> {
         use dreamvm_gc::{
             ProcessDetachedTermBuildFailure,
@@ -73783,10 +73799,11 @@ impl ProcessKernel {
                     let mut parsed =
                         parse_taskless_selected_introspect_request(process, &mut heap_scope, &items)
                             .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
-                    let snapshot = process.selected_process_info_snapshot_at(
+                    let mut snapshot = process.selected_process_info_snapshot_at(
                         heap_scope.observation(),
                         &observed_status,
                     );
+                    append_selected_introspect_port_links(&mut snapshot, &parsed, port_table)?;
                     let mut pins = std::mem::take(&mut parsed.pins);
                     let execution = dreamvm_interp::SelectedIntrospectExecutionSnapshot {
                         current: None,
@@ -73925,6 +73942,7 @@ impl ProcessKernel {
     pub(crate) fn complete_parked_selected_introspect(
         &mut self,
         pid: &DreamPid,
+        port_table: Option<&dreamvm_port::PortTable>,
     ) -> Result<bool, SelectedIntrospectTargetBuildFailure> {
         use dreamvm_gc::{
             ProcessDetachedTermBuildFailure,
@@ -74061,12 +74079,13 @@ impl ProcessKernel {
                         .interp
                         .parse_selected_introspect_request(&mut heap_scope, &items)
                         .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
-                    let snapshot = resident
+                    let mut snapshot = resident
                         .process()
                         .selected_process_info_snapshot_at(
                             heap_scope.observation(),
                             &observed_status,
                         );
+                    append_selected_introspect_port_links(&mut snapshot, &parsed, port_table)?;
                     let mut pins = std::mem::take(&mut parsed.pins);
                     // A published direct-entry task can be inspected before its
                     // first dispatch. Use the same exact Task owner seeding as

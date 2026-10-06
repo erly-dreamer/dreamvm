@@ -297,7 +297,8 @@ pub use process::{
     SelectedMailboxAwaitAdmission, SelectedMailboxAwaitAdmissionFailure,
     SelectedMailboxAwaitAdmissionFailureReason, SelectedMailboxAwaitCleanup,
     SelectedMailboxAwaitCleanupSnapshot, SelectedMailboxAwaitPhase,
-    SelectedMailboxAwaitResumeEvent, SelectedProcessInfoSnapshot, SelectedProcessInfoStatus,
+    SelectedMailboxAwaitResumeEvent, SelectedProcessInfoLink, SelectedProcessInfoSnapshot,
+    SelectedProcessInfoStatus,
 };
 #[doc(hidden)]
 pub use process::{ProcessHeapObservation, ProcessRareState};

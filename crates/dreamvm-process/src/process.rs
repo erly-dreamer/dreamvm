@@ -1352,10 +1352,19 @@ pub struct ProcessHeapObservation {
 
 #[derive(Clone)]
 #[doc(hidden)]
+pub enum SelectedProcessInfoLink {
+    /// An ordinary process relationship.
+    Pid(Pid),
+    /// A live canonical port owner relationship.
+    Port(DreamPort),
+}
+
+#[derive(Clone)]
+#[doc(hidden)]
 pub struct SelectedProcessInfoSnapshot {
     pub pid: Pid,
     pub sensitive: bool,
-    pub links: Vec<Pid>,
+    pub links: Vec<SelectedProcessInfoLink>,
     pub monitors: Vec<OutgoingMonitorTarget>,
     pub port_monitors: Vec<PortMonitorOut>,
     pub suspending: Vec<(Pid, u32, u32)>,
@@ -5091,7 +5100,13 @@ impl Process {
             pid: self.pid.clone(),
             sensitive: self.flags.sensitive,
             links: rare
-                .map(|rare| rare.links.sorted_values())
+                .map(|rare| {
+                    rare.links
+                        .sorted_values()
+                        .into_iter()
+                        .map(SelectedProcessInfoLink::Pid)
+                        .collect()
+                })
                 .unwrap_or_default(),
             monitors: rare
                 .map(|rare| rare.monitors_out.values().cloned().collect())

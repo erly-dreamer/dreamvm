@@ -6,4 +6,7 @@
 pub trait SelectedPortMembership: Send + Sync {
     /// Observe whether the original local numeric port is committed.
     fn is_live(&self, id: u64) -> bool;
+    /// Snapshot actual endpoints in the same canonical committed index.
+    /// No current-owner mirror or scheduler-home routing is involved.
+    fn linked_ports(&self, owner: &dreamvm_term::Pid) -> Result<Vec<dreamvm_term::Port>, ()>;
 }

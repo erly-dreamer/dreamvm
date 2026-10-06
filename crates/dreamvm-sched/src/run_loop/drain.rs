@@ -1680,7 +1680,7 @@ impl Scheduler {
                         dreamvm_process::Process::pending_selected_introspect_requires_resume,
                     )
                     .unwrap_or(false);
-            match self.kernel.complete_parked_selected_introspect(pid) {
+            match self.kernel.complete_parked_selected_introspect(pid, Some(&self.io.port_table)) {
                 Ok(true) => {
                     if resume_target && !trap_parked_requester {
                         self.kernel.with_rescheduled_resident_mut(pid, |process| {

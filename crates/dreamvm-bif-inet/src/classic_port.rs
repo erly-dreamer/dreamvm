@@ -348,6 +348,9 @@ mod tests {
         fn is_live(&self, id: u64) -> bool {
             id == 1
         }
+        fn linked_ports(&self, _: &Pid) -> Result<Vec<dreamvm_term::Port>, ()> {
+            Ok(Vec::new())
+        }
     }
 
     #[test]

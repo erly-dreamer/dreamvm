@@ -24,7 +24,7 @@
 //! ports and returns them as `(DreamPort, DreamPid, PortMessage)` triples. The
 //! caller (scheduler) converts each to a mailbox term and delivers to the owner.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -115,7 +115,7 @@ pub struct PreparedPortClose<'table> {
     table: &'table mut PortTable,
     port: DreamPort,
     owner: DreamPid,
-    owner_linked: bool,
+    links: Vec<DreamPid>,
     deliver_closed: bool,
     profile_activity: Arc<crate::profile_activity::PortActivityToken>,
 }
@@ -555,6 +555,7 @@ pub struct PreparedPortUnlink<'table> {
     table: &'table mut PortTable,
     port_id: u64,
     remove: bool,
+    caller: DreamPid,
     profile_activity: Option<Arc<crate::profile_activity::PortActivityToken>>,
 }
 
@@ -567,6 +568,7 @@ pub struct PreparedPortConnect {
     old_owner: DreamPid,
     new_owner: DreamPid,
     deliver_connected: bool,
+    link: Option<crate::port_id::PreparedSelectedPortLink>,
     profile_activity: Arc<crate::profile_activity::PortActivityToken>,
 }
 
@@ -594,6 +596,7 @@ impl PreparedPortConnect {
             old_owner,
             new_owner,
             deliver_connected,
+            link,
             profile_activity,
         } = self;
         let captured = profile_activity.activate();
@@ -607,6 +610,9 @@ impl PreparedPortConnect {
             *owner = new_owner;
         } else {
             unreachable!("a prepared port connect retains one live table slot");
+        }
+        if let Some(link) = link {
+            link.commit();
         }
         if deliver_connected {
             debug_assert!(
@@ -1050,13 +1056,14 @@ impl PreparedPortUnlink<'_> {
             table,
             port_id,
             remove,
+            caller,
             profile_activity,
         } = self;
         let captured = profile_activity
             .as_ref()
             .is_some_and(|activity| activity.activate());
         if remove {
-            let inserted = table.owner_unlinked.insert(port_id);
+            let inserted = table.id_gen.unlink_selected_port(port_id, &caller);
             debug_assert!(
                 inserted,
                 "a prepared port unlink removes one live link once"
@@ -1307,6 +1314,7 @@ impl PreparedPortOpenCommit<'_> {
         let key = port
             .local_parts(&table.identity_domain)
             .expect("a prepared selected port identity belongs to its table");
+        let original_owner = owner.clone();
         match slot {
             PreparedPortOpenSlot::Os(port_object) => {
                 let displaced = table.ports.insert(key, port_object);
@@ -1329,7 +1337,7 @@ impl PreparedPortOpenCommit<'_> {
                 debug_assert!(displaced.is_none());
             }
         }
-        live_reservation.commit(key);
+        live_reservation.commit(key, &port, &original_owner);
         port
     }
 }
@@ -1472,10 +1480,10 @@ impl PreparedPortClose<'_> {
         &self.port
     }
 
-    /// Owner which receives link propagation while the link remains present.
+    /// Borrow the complete original link cohort captured before close.
     #[must_use]
-    pub fn linked_owner(&self) -> Option<&DreamPid> {
-        self.owner_linked.then_some(&self.owner)
+    pub fn links(&self) -> &[DreamPid] {
+        &self.links
     }
 
     /// Consume this exact table borrow and close the prepared live port.
@@ -1493,7 +1501,7 @@ impl PreparedPortClose<'_> {
             table,
             port,
             owner,
-            owner_linked: _,
+            links: _,
             deliver_closed,
             profile_activity,
         } = self;
@@ -1550,7 +1558,6 @@ impl PreparedPortOwnerClose<'_> {
         let mut incident = None;
         for key in self.os_ports.drain(..) {
             let port_data = self.table.port_data.remove(&key);
-            self.table.owner_unlinked.remove(&key);
             let mut port = self
                 .table
                 .ports
@@ -1577,7 +1584,6 @@ impl PreparedPortOwnerClose<'_> {
         }
         for key in self.ram_ports.drain(..) {
             let port_data = self.table.port_data.remove(&key);
-            self.table.owner_unlinked.remove(&key);
             let (ram, port, owner) = self
                 .table
                 .ram_files
@@ -1596,7 +1602,6 @@ impl PreparedPortOwnerClose<'_> {
         }
         for key in self.inet_ports.drain(..) {
             let port_data = self.table.port_data.remove(&key);
-            self.table.owner_unlinked.remove(&key);
             let (_driver, port, owner) = self
                 .table
                 .inet_drivers
@@ -1614,7 +1619,6 @@ impl PreparedPortOwnerClose<'_> {
         }
         for key in self.tracer_ports.drain(..) {
             let port_data = self.table.port_data.remove(&key);
-            self.table.owner_unlinked.remove(&key);
             let (_tracer, port, owner, _name) = self
                 .table
                 .ip_tracers
@@ -1632,7 +1636,6 @@ impl PreparedPortOwnerClose<'_> {
         }
         for key in self.classic_ports.drain(..) {
             let port_data = self.table.port_data.remove(&key);
-            self.table.owner_unlinked.remove(&key);
             let Some(ClassicPortSeat::Live { port, resource }) =
                 self.table.classic_ports.remove(&key)
             else {
@@ -1747,19 +1750,6 @@ pub struct PortTable {
     /// `port_get_data_1`.
     port_data: HashMap<u64, RetainedPortData>,
 
-    /// Port keys whose owner has dropped the open-time link
-    /// (`erlang:unlink(Port)`).
-    ///
-    /// Absence means linked: `open_port` links the owner to the port
-    /// atomically (`erts/emulator/beam/erl_bif_port.c` lines 92-100 create both
-    /// halves), so every port starts linked and only `unlink/1` can change
-    /// that. The mark is keyed rather than stored on [`Port`] so that
-    /// `ram_file` and IP-tracer ports -- which are not `Port` values -- answer
-    /// the same question the same way.
-    ///
-    /// Every removal path that drops `port_data` drops this too, so a mark can
-    /// never outlive the port it names.
-    owner_unlinked: HashSet<u64>,
     id_gen: PortIdGenerator,
     membership: Arc<dyn dreamvm_resources::port_membership::SelectedPortMembership>,
     /// Pending owner-delivery messages across OS and linked-in ports.
@@ -1850,6 +1840,21 @@ impl Drop for PortTable {
         }
         for id in self.ip_tracers.keys() {
             self.id_gen.retire_selected_port(*id);
+        }
+        for (id, seat) in self.classic_ports.drain() {
+            let ClassicPortSeat::Live { resource, .. } = seat else {
+                continue;
+            };
+            self.id_gen.retire_selected_port(id);
+            let close = resource.close_with_reason(&normal_owned_down_reason());
+            let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(resource)));
+            for incident in [close.err(), retired.err()].into_iter().flatten() {
+                if let Err(secondary) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                {
+                    std::mem::forget(secondary);
+                }
+            }
         }
     }
 }
@@ -2287,7 +2292,6 @@ impl PortTable {
                 &data_notify,
             )),
             port_data: HashMap::new(),
-            owner_unlinked: HashSet::new(),
             membership,
             id_gen,
             pending_messages: Arc::new(AtomicUsize::new(0)),
@@ -2706,7 +2710,7 @@ impl PortTable {
                 resource,
             },
         );
-        live_reservation.commit(key);
+        live_reservation.commit(key, &port, &admission.owner);
         Ok(port)
     }
 
@@ -2716,6 +2720,13 @@ impl PortTable {
         &self,
     ) -> Arc<dyn dreamvm_resources::port_membership::SelectedPortMembership> {
         Arc::clone(&self.membership)
+    }
+
+    /// Snapshot the complete original port link cohort for terminal fanout.
+    #[doc(hidden)]
+    pub fn linked_processes(&self, port: &DreamPort) -> Result<Vec<DreamPid>, PortIdentityError> {
+        self.id_gen
+            .selected_port_links(self.require_local_port(port)?)
     }
 
     /// Borrow a weak provider locator from an exact canonical live seat.
@@ -2934,7 +2945,15 @@ impl PortTable {
             .expect("newly minted port belongs to this table");
         self.ports.insert(key, port);
 
-        live_reservation.commit(key);
+        live_reservation.commit(
+            key,
+            &dream_id,
+            &self
+                .ports
+                .get(&key)
+                .expect("published original port")
+                .owner_pid,
+        );
         Ok(dream_id)
     }
 
@@ -3016,7 +3035,15 @@ impl PortTable {
             .expect("newly minted port belongs to this table");
         self.ports.insert(key, port);
 
-        live_reservation.commit(key);
+        live_reservation.commit(
+            key,
+            &dream_id,
+            &self
+                .ports
+                .get(&key)
+                .expect("published original port")
+                .owner_pid,
+        );
         Ok(dream_id)
     }
 
@@ -3419,6 +3446,12 @@ impl PortTable {
             dream_id
                 .local_parts(&self.identity_domain)
                 .expect("newly minted port belongs to this table"),
+            &dream_id,
+            &self
+                .ram_files
+                .get(&dream_id.local_parts(&self.identity_domain).unwrap())
+                .expect("original RAM port")
+                .2,
         );
         Ok(dream_id)
     }
@@ -3476,7 +3509,7 @@ impl PortTable {
             return Ok(Some(PortInfoSnapshot {
                 id: port.id.clone(),
                 owner: port.owner_pid.clone(),
-                owner_linked: !self.owner_unlinked.contains(&id),
+                owner_linked: self.owner_linked_key(id),
                 name: port.name.clone(),
                 input_bytes: port.bytes_in.load(Ordering::Relaxed),
                 output_bytes: port.bytes_out.load(Ordering::Relaxed),
@@ -3488,7 +3521,7 @@ impl PortTable {
             return Ok(Some(PortInfoSnapshot {
                 id: port.clone(),
                 owner: owner.clone(),
-                owner_linked: !self.owner_unlinked.contains(&id),
+                owner_linked: self.owner_linked_key(id),
                 name: ram.name.clone(),
                 input_bytes: 0,
                 output_bytes: 0,
@@ -3501,7 +3534,7 @@ impl PortTable {
             return Ok(Some(PortInfoSnapshot {
                 id: port.clone(),
                 owner: owner.clone(),
-                owner_linked: !self.owner_unlinked.contains(&id),
+                owner_linked: self.owner_linked_key(id),
                 name: driver.name().to_owned(),
                 input_bytes: 0,
                 output_bytes: 0,
@@ -3511,6 +3544,23 @@ impl PortTable {
         }
 
         Ok(None)
+    }
+
+    /// Snapshot actual endpoints from the original shared canonical live index.
+    /// Pending reservations are excluded; a controlling owner is not a link
+    /// mirror. No process-side port-link index is maintained.
+    ///
+    /// # Errors
+    /// Returns identity or storage refusal without changing any table row.
+    #[doc(hidden)]
+    pub fn linked_ports_for_owner(
+        &self,
+        owner: &DreamPid,
+    ) -> Result<Vec<DreamPort>, PortIdentityError> {
+        self.require_local_pid(owner)?;
+        self.membership
+            .linked_ports(owner)
+            .map_err(|_| PortIdentityError::Storage)
     }
 
     /// Prepare the unordered selected `ports/0` destination build input.
@@ -3578,6 +3628,13 @@ impl PortTable {
         id: u64,
         item: Option<crate::ResidentPortInfoItem>,
     ) -> Result<Option<crate::ResidentPortInfoSnapshot>, PortIdentityError> {
+        let links = || {
+            if item.is_none() || matches!(item, Some(crate::ResidentPortInfoItem::Links)) {
+                self.id_gen.selected_port_links(id)
+            } else {
+                Ok(Vec::new())
+            }
+        };
         let needs_name = item.is_none()
             || matches!(
                 item,
@@ -3598,7 +3655,7 @@ impl PortTable {
             return Ok(Some(crate::ResidentPortInfoSnapshot {
                 id: port.id.clone(),
                 owner: port.owner_pid.clone(),
-                owner_linked: !self.owner_unlinked.contains(&id),
+                links: links()?,
                 name: try_name(&port.name)?,
                 input_bytes: port.bytes_in.load(Ordering::Relaxed),
                 output_bytes: port.bytes_out.load(Ordering::Relaxed),
@@ -3610,7 +3667,7 @@ impl PortTable {
             return Ok(Some(crate::ResidentPortInfoSnapshot {
                 id: port.clone(),
                 owner: owner.clone(),
-                owner_linked: !self.owner_unlinked.contains(&id),
+                links: links()?,
                 name: try_name(&ram.name)?,
                 input_bytes: 0,
                 output_bytes: 0,
@@ -3622,7 +3679,7 @@ impl PortTable {
             return Ok(Some(crate::ResidentPortInfoSnapshot {
                 id: port.clone(),
                 owner: owner.clone(),
-                owner_linked: !self.owner_unlinked.contains(&id),
+                links: links()?,
                 name: try_name(driver.name())?,
                 input_bytes: 0,
                 output_bytes: 0,
@@ -3634,7 +3691,7 @@ impl PortTable {
             return Ok(Some(crate::ResidentPortInfoSnapshot {
                 id: port.clone(),
                 owner: owner.clone(),
-                owner_linked: !self.owner_unlinked.contains(&id),
+                links: links()?,
                 name: try_name(name)?,
                 input_bytes: 0,
                 output_bytes: 0,
@@ -3649,7 +3706,7 @@ impl PortTable {
             return Ok(Some(crate::ResidentPortInfoSnapshot {
                 id: port.clone(),
                 owner: snapshot.owner,
-                owner_linked: !self.owner_unlinked.contains(&id),
+                links: links()?,
                 name: try_name(snapshot.name)?,
                 input_bytes: snapshot.input,
                 output_bytes: snapshot.output,
@@ -3725,18 +3782,18 @@ impl PortTable {
         } else {
             return Ok(None);
         };
+        let links = self.id_gen.selected_port_links(id)?;
         let down_count = self.monitored_by.get(&id).map_or(0, Vec::len);
         self.reserve_selected_monitor_downs(down_count)?;
         let profile_activity = self
             .profile_activity
             .reserve(port.clone(), self.selected_profile_workers_for_port(id))
             .map_err(|()| PortIdentityError::Storage)?;
-        let owner_linked = !self.owner_unlinked.contains(&id);
         Ok(Some(PreparedPortClose {
             table: self,
             port: port.clone(),
             owner,
-            owner_linked,
+            links,
             deliver_closed: false,
             profile_activity,
         }))
@@ -3757,6 +3814,7 @@ impl PortTable {
         if &owner != connected {
             return Ok(None);
         }
+        let links = self.id_gen.selected_port_links(id)?;
         let down_count = self.monitored_by.get(&id).map_or(0, Vec::len);
         self.reserve_selected_monitor_downs(down_count)?;
         self.pending_port_deliveries
@@ -3766,12 +3824,11 @@ impl PortTable {
             .profile_activity
             .reserve(port.clone(), self.selected_profile_workers_for_port(id))
             .map_err(|()| PortIdentityError::Storage)?;
-        let owner_linked = !self.owner_unlinked.contains(&id);
         Ok(Some(PreparedPortClose {
             table: self,
             port: port.clone(),
             owner,
-            owner_linked,
+            links,
             deliver_closed: true,
             profile_activity,
         }))
@@ -4413,26 +4470,32 @@ impl PortTable {
         });
     }
 
-    /// Whether the port's owner is still linked to it.
-    ///
-    /// `true` for every port `open_port` created and has not been unlinked
-    /// from, including a port key this table does not know -- the question is
-    /// about a link, and an absent port has none to have kept.
-    ///
-    /// A port exit propagates over this link and nowhere else, so a `false`
-    /// answer means the port's death reaches no process.
+    fn owner_linked_key(&self, id: u64) -> bool {
+        let Some(port) = self.id_gen.selected_port_identity(id) else {
+            return false;
+        };
+        self.owner_snapshot(&port)
+            .ok()
+            .flatten()
+            .is_some_and(|owner| self.id_gen.selected_port_linked_to(id, &owner))
+    }
+
+    /// Whether the current controlling owner has an actual port link.
+    /// Other endpoints may remain linked after `port_connect/2`; use
+    /// `linked_processes` for the complete cohort.
     ///
     /// # Errors
     ///
     /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
     /// this table's identity domain.
     pub fn owner_linked(&self, port: &DreamPort) -> Result<bool, PortIdentityError> {
-        Ok(!self
-            .owner_unlinked
-            .contains(&self.require_local_port(port)?))
+        let id = self.require_local_port(port)?;
+        Ok(self
+            .owner_snapshot(port)?
+            .is_some_and(|owner| self.id_gen.selected_port_linked_to(id, &owner)))
     }
 
-    /// Drop the open-time owner link, so the port's later exit reaches nobody.
+    /// Remove the current controlling owner endpoint from the port link cohort.
     ///
     /// Idempotent, and defined for a port this table no longer holds: OTP's
     /// `bif.c::unlink_1` port arm returns `true` whether or not a link was
@@ -4444,19 +4507,8 @@ impl PortTable {
     /// this table's identity domain.
     pub fn drop_owner_link(&mut self, port: &DreamPort) -> Result<(), PortIdentityError> {
         let id = self.require_local_port(port)?;
-        // A port this table never held, or has already dropped, would leave a
-        // mark behind that no removal path can reach.
-        if self.contains_key(id) && !self.owner_unlinked.contains(&id) {
-            {
-                #[cfg(test)]
-                if std::mem::take(&mut self.fail_next_owner_unlink_reservation) {
-                    return Err(PortIdentityError::Storage);
-                }
-                self.owner_unlinked
-                    .try_reserve(1)
-                    .map_err(|_| PortIdentityError::Storage)?;
-            }
-            self.owner_unlinked.insert(id);
+        if let Some(owner) = self.owner_snapshot(port)? {
+            self.id_gen.unlink_selected_port(id, &owner);
         }
         Ok(())
     }
@@ -4464,7 +4516,7 @@ impl PortTable {
     /// Reserve an exact selected owner-link removal before terminal
     /// publication.
     ///
-    /// A dead port or a port not owned by `caller` prepares an allocation-free
+    /// A dead port or an absent caller endpoint prepares an allocation-free
     /// no-op, matching OTP's idempotent `unlink(Port)` result.
     #[doc(hidden)]
     pub fn prepare_port_unlink(
@@ -4474,20 +4526,13 @@ impl PortTable {
     ) -> Result<PreparedPortUnlink<'_>, PortIdentityError> {
         let port_id = self.require_local_port(port)?;
         self.require_local_pid(caller)?;
-        let remove = self.port_exists(port_id)
-            && !self.owner_unlinked.contains(&port_id)
-            && self
-                .owner_snapshot(port)?
-                .as_ref()
-                .is_some_and(|owner| owner == caller);
+        let remove =
+            self.port_exists(port_id) && self.id_gen.selected_port_linked_to(port_id, caller);
         if remove {
             #[cfg(test)]
             if std::mem::take(&mut self.fail_next_owner_unlink_reservation) {
                 return Err(PortIdentityError::Storage);
             }
-            self.owner_unlinked
-                .try_reserve(1)
-                .map_err(|_| PortIdentityError::Storage)?;
         }
         let profile_activity = if remove {
             Some(
@@ -4505,17 +4550,9 @@ impl PortTable {
             table: self,
             port_id,
             remove,
+            caller: caller.clone(),
             profile_activity,
         })
-    }
-
-    /// Whether any port kind holds this key.
-    fn contains_key(&self, id: u64) -> bool {
-        let present = self.ports.contains_key(&id)
-            || self.ram_files.contains_key(&id)
-            || self.ip_tracers.contains_key(&id);
-
-        present || self.inet_drivers.contains_key(&id)
     }
 
     /// Close one selected port while preserving its displaced data source.
@@ -4571,7 +4608,6 @@ impl PortTable {
             .require_local_port(&port_identity)
             .expect("a prepared selected close retains one local port");
         let port_data = self.port_data.remove(&port_id);
-        self.owner_unlinked.remove(&port_id);
         if matches!(
             self.classic_ports.get(&port_id),
             Some(ClassicPortSeat::Live { .. })
@@ -4806,7 +4842,6 @@ impl PortTable {
             .find_map(|(key, port)| (&port.owner_pid == owner).then_some(*key))
         {
             let port_data = self.port_data.remove(&key);
-            self.owner_unlinked.remove(&key);
             self.monitored_by.remove(&key);
             let mut port = self
                 .ports
@@ -4838,7 +4873,6 @@ impl PortTable {
             .find_map(|(key, (_, _, port_owner))| (port_owner == owner).then_some(*key))
         {
             let port_data = self.port_data.remove(&key);
-            self.owner_unlinked.remove(&key);
             self.monitored_by.remove(&key);
             let (ram, port, port_owner) = self
                 .ram_files
@@ -4862,7 +4896,6 @@ impl PortTable {
             .find_map(|(key, (_, _, port_owner))| (port_owner == owner).then_some(*key))
         {
             let port_data = self.port_data.remove(&key);
-            self.owner_unlinked.remove(&key);
             self.monitored_by.remove(&key);
             let (_driver, port, port_owner) = self
                 .inet_drivers
@@ -4885,7 +4918,6 @@ impl PortTable {
             .find_map(|(key, (_, _, port_owner, _))| (port_owner == owner).then_some(*key))
         {
             let port_data = self.port_data.remove(&key);
-            self.owner_unlinked.remove(&key);
             self.monitored_by.remove(&key);
             let (_tracer, port, port_owner, _name) = self
                 .ip_tracers
@@ -4915,7 +4947,6 @@ impl PortTable {
             })
         {
             let port_data = self.port_data.remove(&key);
-            self.owner_unlinked.remove(&key);
             self.monitored_by.remove(&key);
             let Some(ClassicPortSeat::Live { port, resource }) = self.classic_ports.remove(&key)
             else {
@@ -4956,21 +4987,31 @@ impl PortTable {
     ) -> Result<bool, PortIdentityError> {
         let port_id = self.require_local_port(port)?;
         self.require_local_pid(&new_owner)?;
+        if !self.port_exists(port_id) {
+            return Ok(false);
+        }
+        let link = self
+            .id_gen
+            .prepare_selected_port_link(port_id, port, &new_owner)?;
         if let Some(port) = self.ports.get_mut(&port_id) {
             port.connect(new_owner);
+            link.commit();
             return Ok(true);
         }
         if let Some((_, _, owner)) = self.ram_files.get_mut(&port_id) {
             *owner = new_owner;
+            link.commit();
             return Ok(true);
         }
 
         if let Some((_, _, owner)) = self.inet_drivers.get_mut(&port_id) {
             *owner = new_owner;
+            link.commit();
             return Ok(true);
         }
         if let Some((_, _, owner, _)) = self.ip_tracers.get_mut(&port_id) {
             *owner = new_owner;
+            link.commit();
             return Ok(true);
         }
         Ok(false)
@@ -5013,6 +5054,9 @@ impl PortTable {
         let old_owner = self
             .owner_snapshot(port)?
             .expect("a prepared connect retains one live owner");
+        let link = self
+            .id_gen
+            .prepare_selected_port_link(port_id, port, &new_owner)?;
         let profile_activity = self
             .profile_activity
             .reserve(
@@ -5026,6 +5070,7 @@ impl PortTable {
             old_owner,
             new_owner,
             deliver_connected: false,
+            link: Some(link),
             profile_activity,
         }))
     }
@@ -5063,6 +5108,7 @@ impl PortTable {
             old_owner,
             new_owner,
             deliver_connected: true,
+            link: None,
             profile_activity,
         }))
     }
@@ -5117,7 +5163,9 @@ impl PortTable {
                         port: port.id.clone(),
                         owner: port.owner_pid.clone(),
                         binary_mode: port.binary_mode,
-                        owner_linked: !self.owner_unlinked.contains(port_id),
+                        owner_linked: self
+                            .id_gen
+                            .selected_port_linked_to(*port_id, &port.owner_pid),
                         message,
                     });
                 staged += 1;
@@ -5135,7 +5183,7 @@ impl PortTable {
                         port: port.clone(),
                         owner: owner.clone(),
                         binary_mode: ram.binary_mode,
-                        owner_linked: !self.owner_unlinked.contains(port_id),
+                        owner_linked: self.id_gen.selected_port_linked_to(*port_id, owner),
                         message: PortMessage::RamReply(reply),
                     });
             }
@@ -5159,7 +5207,6 @@ impl PortTable {
         let down_count = self.monitored_by.get(&port_id).map_or(0, Vec::len);
         self.reserve_selected_monitor_downs(down_count)?;
         let port_data = self.port_data.remove(&port_id);
-        self.owner_unlinked.remove(&port_id);
         let reason = normal_owned_down_reason();
         let removed = if let Some(port) = self.ports.remove(&port_id) {
             subtract_pending_messages(&self.pending_messages, port.pending_message_count());
@@ -6308,7 +6355,7 @@ mod tests {
                 .local_parts(table.identity_domain())
                 .expect("selected test port is local");
             assert!(!table.port_data.contains_key(&key));
-            assert!(!table.owner_unlinked.contains(&key));
+            assert!(table.id_gen.selected_port_links(key).unwrap().is_empty());
             assert!(!table.monitored_by.contains_key(&key));
         }
         let mut downs = table.guard_monitor_downs();
@@ -6452,7 +6499,7 @@ mod tests {
                 .local_parts(table.identity_domain())
                 .expect("selected test port is local");
             assert!(!table.port_data.contains_key(&key));
-            assert!(!table.owner_unlinked.contains(&key));
+            assert!(table.id_gen.selected_port_links(key).unwrap().is_empty());
             assert!(!table.monitored_by.contains_key(&key));
         }
         assert!(table.guard_monitor_downs().is_empty());
@@ -6584,7 +6631,7 @@ mod tests {
             .expect("local selected identities")
             .expect("selected port remains live");
         assert_eq!(prepared.port(), &port);
-        assert_eq!(prepared.linked_owner(), Some(&owner));
+        assert_eq!(prepared.links(), std::slice::from_ref(&owner));
         drop(prepared);
         assert_eq!(table.is_port_open(&port), Ok(true));
 
@@ -6956,19 +7003,20 @@ mod tests {
         let mut table = PortTable::new(VmIdentityDomain::new());
         let owner = make_pid(&table, 1);
         let port = table
-            .register_ram_file(true, owner)
+            .register_ram_file(true, owner.clone())
             .expect("register selected port");
 
         table.fail_next_owner_unlink_reservation = true;
-        assert_eq!(
-            table.drop_owner_link(&port),
+        assert!(matches!(
+            table.prepare_port_unlink(&port, &owner),
             Err(PortIdentityError::Storage)
-        );
+        ));
         assert!(table.owner_linked(&port).expect("selected port identity"));
 
         table
-            .drop_owner_link(&port)
-            .expect("reserved selected unlink");
+            .prepare_port_unlink(&port, &owner)
+            .expect("reserved selected unlink")
+            .commit();
         assert!(!table.owner_linked(&port).expect("selected port identity"));
         table
             .close_port(&port, &local_handle())
@@ -7610,6 +7658,7 @@ mod tests {
                 .expect("live port"),
         );
         assert_eq!(table.owner_snapshot(&port), Ok(Some(first.clone())));
+        assert_eq!(table.linked_processes(&port).unwrap(), vec![first.clone()]);
         assert!(table.selected_port_profile_front().is_none());
 
         let prepared = table
@@ -7618,6 +7667,18 @@ mod tests {
             .expect("live port");
         assert!(prepared.commit(&mut table));
         assert_eq!(table.owner_snapshot(&port), Ok(Some(second.clone())));
+        assert_eq!(
+            table.linked_processes(&port).unwrap(),
+            vec![first.clone(), second.clone()]
+        );
+        assert_eq!(
+            table.linked_ports_for_owner(&first).unwrap(),
+            vec![port.clone()]
+        );
+        assert_eq!(
+            table.linked_ports_for_owner(&second).unwrap(),
+            vec![port.clone()]
+        );
         for expected in [true, false] {
             let edge = table.selected_port_profile_front().expect("connect edge");
             assert_eq!(edge.port, port);
@@ -7630,7 +7691,7 @@ mod tests {
             .expect("local identities")
             .expect("live old owner");
         assert!(prepared.commit(&mut table));
-        assert_eq!(table.owner_snapshot(&port), Ok(Some(first)));
+        assert_eq!(table.owner_snapshot(&port), Ok(Some(first.clone())));
         for expected in [true, false] {
             let edge = table
                 .selected_port_profile_front()
@@ -7641,6 +7702,20 @@ mod tests {
         }
         assert!(table.selected_port_profile_front().is_none());
         assert_eq!(table.pending_port_deliveries.len(), 1);
+        assert_eq!(
+            table.linked_processes(&port).unwrap(),
+            vec![first.clone(), second.clone()]
+        );
+        table.prepare_port_unlink(&port, &second).unwrap().commit();
+        assert_eq!(table.linked_processes(&port).unwrap(), vec![first.clone()]);
+        let sibling = PortTable::with_vm_resources_and_id_generator(
+            Arc::clone(&table.io_accounting),
+            Arc::clone(&table.environment),
+            table.id_generator(),
+            table.identity_domain.clone(),
+        );
+        assert_eq!(sibling.linked_ports_for_owner(&first).unwrap(), vec![port]);
+        assert!(sibling.linked_ports_for_owner(&second).unwrap().is_empty());
     }
 
     #[test]
