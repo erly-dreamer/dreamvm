@@ -221,6 +221,7 @@ impl PortProfileJournal {
             port,
             active_workers,
             activated: AtomicBool::new(false),
+            captured_activation: AtomicBool::new(false),
         }))
     }
 
@@ -251,7 +252,13 @@ impl PortProfileJournal {
         }
     }
 
-    fn record(&self, state: &mut JournalState, port: &Port, active: bool) -> bool {
+    fn record(
+        &self,
+        state: &mut JournalState,
+        port: &Port,
+        active: bool,
+        captured: Option<&AtomicBool>,
+    ) -> bool {
         if state.closed {
             return false;
         }
@@ -263,6 +270,9 @@ impl PortProfileJournal {
                 sequence,
                 timestamp,
             });
+            if let Some(captured) = captured {
+                captured.store(true, Ordering::Release);
+            }
             self.notify.notify_one();
             return true;
         }
@@ -319,13 +329,22 @@ pub struct PortActivityToken {
     port: Port,
     active_workers: Arc<AtomicUsize>,
     activated: AtomicBool,
+    captured_activation: AtomicBool,
 }
 
 impl PortActivityToken {
+    /// Whether this original activation published its edge before notification.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn captured_activation(&self) -> bool {
+        self.captured_activation.load(Ordering::Acquire)
+    }
+
     /// Publish enqueue once and retain the matching completion obligation.
     ///
     /// # Panics
-    /// Panics if the same operation activates twice.
+    /// Panics if the same operation activates twice or its source capture
+    /// callback panics.
     #[must_use]
     pub fn activate(&self) -> bool {
         assert!(
@@ -340,7 +359,12 @@ impl PortActivityToken {
         let previous = self.active_workers.fetch_add(1, Ordering::AcqRel);
         state.reserved -= 1;
         if previous == 0 {
-            self.journal.record(&mut state, &self.port, true)
+            self.journal.record(
+                &mut state,
+                &self.port,
+                true,
+                Some(&self.captured_activation),
+            )
         } else {
             false
         }
@@ -359,7 +383,7 @@ impl Drop for PortActivityToken {
             assert!(previous > 0, "a selected port worker must be active");
             state.reserved -= 1;
             if previous == 1 {
-                let _ = self.journal.record(&mut state, &self.port, false);
+                let _ = self.journal.record(&mut state, &self.port, false, None);
             }
         } else {
             state.reserved -= 2;

@@ -353,14 +353,14 @@ pub trait SelectedPrimitivePortConnectEffect: Send {
         &mut self,
         target: &Pid,
         deliveries: &Arc<crate::socket_delivery::SocketDeliveryRegistry>,
-    ) -> Option<bool>;
+    ) -> SelectedPrimitivePortConnectOutcome;
 }
 impl<T: SelectedPrimitivePortConnectEffect> SelectedPrimitivePortConnectEffect for [T; 1] {
     fn serve(
         &mut self,
         target: &Pid,
         deliveries: &Arc<crate::socket_delivery::SocketDeliveryRegistry>,
-    ) -> Option<bool> {
+    ) -> SelectedPrimitivePortConnectOutcome {
         self[0].serve(target, deliveries)
     }
 }
@@ -389,13 +389,7 @@ impl SelectedPrimitivePortConnectGrant {
         target: &Pid,
         deliveries: &Arc<crate::socket_delivery::SocketDeliveryRegistry>,
     ) {
-        let result = match self.effect.serve(target, deliveries) {
-            Some(profiled) => SelectedPrimitivePortConnectOutcome {
-                accepted: true,
-                profiled,
-            },
-            None => SelectedPrimitivePortConnectOutcome::default(),
-        };
+        let result = self.effect.serve(target, deliveries);
         if let Some(ack) = self.ack.take() {
             ack.complete(result);
         }
@@ -509,13 +503,26 @@ impl Future for SelectedInetControlWait {
 }
 
 /// Scalar terminal of one target-served primitive connect.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Default)]
 #[doc(hidden)]
 pub struct SelectedPrimitivePortConnectOutcome {
     /// The target served the original owner/link effect.
     pub accepted: bool,
     /// Its actual callback recorded a runnable profile edge.
     pub profiled: bool,
+    /// Original observer incident after the accepted owner/link effect.
+    pub incident: Option<Box<dyn std::any::Any + Send>>,
+}
+
+impl std::fmt::Debug for SelectedPrimitivePortConnectOutcome {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SelectedPrimitivePortConnectOutcome")
+            .field("accepted", &self.accepted)
+            .field("profiled", &self.profiled)
+            .field("incident", &self.incident.is_some())
+            .finish()
+    }
 }
 
 #[derive(Default)]

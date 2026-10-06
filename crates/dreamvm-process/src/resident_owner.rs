@@ -124,6 +124,10 @@ pub trait ResidentOwner {
     /// withdrawn. Implementations must either commit it under the exact owner
     /// lease or retire it without publishing a partial arrival.
     /// Admit the original target's owner action before entering a lifecycle loan.
+    #[allow(
+        clippy::result_unit_err,
+        reason = "preadmitting the original local arrival action reports only retryable refusal"
+    )]
     fn prepare_owner_local_arrival(
         &mut self,
         target: &Pid,

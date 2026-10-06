@@ -608,17 +608,27 @@ impl dreamvm_resources::inet_control::SelectedPrimitivePortConnectEffect
         &mut self,
         target: &DreamPid,
         deliveries: &Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
-    ) -> Option<bool> {
+    ) -> dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome {
         if target != &self.target {
-            return None;
+            return dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome::default();
         }
         let link = &mut self.link;
         if !self.source.commit_with_graph(deliveries, target, |update| {
             link.commit_target_owner(self.add_link, update)
         }) {
-            return None;
+            return dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome::default();
         }
-        Some(self.activity.activate())
+        let activation =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.activity.activate()));
+        let (profiled, incident) = match activation {
+            Ok(profiled) => (profiled, None),
+            Err(incident) => (self.activity.captured_activation(), Some(incident)),
+        };
+        dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome {
+            accepted: true,
+            profiled,
+            incident,
+        }
     }
 }
 
@@ -682,7 +692,7 @@ impl PreparedPortConnect {
     #[doc(hidden)]
     pub fn finish_target_outcome(
         &mut self,
-        outcome: dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome,
+        outcome: &dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome,
     ) {
         if outcome.accepted {
             self.target_profiled = Some(outcome.profiled);
@@ -694,33 +704,6 @@ impl PreparedPortConnect {
     #[must_use]
     pub fn requires_target_service(&self) -> bool {
         self.target_source.is_some()
-    }
-
-    /// Commit the original classic owner and graph while the target signal is
-    /// served. Retains this same token for origin-side result or Connected
-    /// publication. Refusal changes no graph or profile state.
-    #[doc(hidden)]
-    pub fn commit_at_target(
-        &mut self,
-        deliveries: &Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
-    ) -> bool {
-        if self.target_profiled.is_some() {
-            return false;
-        }
-        let Some(source) = self.target_source.as_ref() else {
-            return false;
-        };
-        let Some(link) = self.link.as_mut() else {
-            return false;
-        };
-        let add_link = !self.deliver_connected;
-        if !source.commit_with_graph(deliveries, &self.new_owner, |update| {
-            link.commit_target_owner(add_link, update)
-        }) {
-            return false;
-        }
-        self.target_profiled = Some(self.profile_activity.activate());
-        true
     }
 
     /// Replace the exact validated owner after the caller's terminal installs.
