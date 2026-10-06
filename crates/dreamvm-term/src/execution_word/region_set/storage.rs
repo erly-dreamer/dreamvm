@@ -21709,6 +21709,40 @@ impl<'owner> LiveB5Source<'owner> {
             .map(|entry| (&entry.origin, entry.source_root))
     }
 
+    fn lookup_borrowed_literal_origin(
+        &self,
+        qualification: &Arc<()>,
+        vm: &crate::VmIdentityDomain,
+        fragment: super::super::UniqueFragmentIdentity,
+        root: ResolvedFragmentRoot,
+    ) -> Result<Option<ExecutionWord>, FragmentHeapCopyRejection> {
+        let Some(entry) = self.literal_origins.iter().find(|entry| {
+            entry.source_root == root
+                && entry
+                    .origin
+                    .matches_borrowed_literal(qualification, vm, fragment)
+        }) else {
+            return Ok(None);
+        };
+        let location = RelocationWordLocation::Root(0);
+        match entry
+            .word
+            .decode()
+            .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+        {
+            DecodedExecutionWord::Direct(reference) => {
+                self.direct_coordinate(reference, location)
+                    .map_err(map_fragment_relocation_rejection)?;
+            }
+            DecodedExecutionWord::External(reference) => {
+                self.validate_external(reference, location)
+                    .map_err(map_fragment_relocation_rejection)?;
+            }
+            _ => return Err(FragmentHeapCopyRejection::InvalidReference),
+        }
+        Ok(Some(entry.word))
+    }
+
     fn lookup_literal_origin(
         &self,
         vm: &crate::vm_identity::VmIdentityDomain,
@@ -28485,6 +28519,184 @@ impl RegionSetOwner {
             OwnedTermImportBatchFaultSelector::default(),
             charge,
         )
+    }
+
+    /// Reuse a complete borrowed activated selection without import preparation.
+    ///
+    /// `select` must lend the same ordered selection on every call.
+    ///
+    /// # Errors
+    /// Returns a typed qualification, destination or scratch refusal before any
+    /// output publication. A missing origin leaves the owner unchanged.
+    #[doc(hidden)]
+    pub fn try_reuse_activated_module_literals<'activation>(
+        &self,
+        lease: &SchedulerTermLease,
+        count: usize,
+        select: impl FnMut(
+            usize,
+        ) -> Result<
+            crate::ActivatedModuleLiteralSelection<'activation>,
+            crate::ModuleLiteralValueBatchPreparationRejection,
+        >,
+        charge: impl FnMut(usize),
+    ) -> Result<Option<Box<[ExecutionWord]>>, RegionSetFragmentInstallFailure> {
+        self.try_reuse_activated_module_literals_inner(
+            lease,
+            count,
+            select,
+            charge,
+            OwnedTermImportBatchFaultSelector::default(),
+        )
+    }
+
+    fn try_reuse_activated_module_literals_inner<'activation>(
+        &self,
+        lease: &SchedulerTermLease,
+        count: usize,
+        mut select: impl FnMut(
+            usize,
+        ) -> Result<
+            crate::ActivatedModuleLiteralSelection<'activation>,
+            crate::ModuleLiteralValueBatchPreparationRejection,
+        >,
+        mut charge: impl FnMut(usize),
+        faults: OwnedTermImportBatchFaultSelector,
+    ) -> Result<Option<Box<[ExecutionWord]>>, RegionSetFragmentInstallFailure> {
+        let copy_faults = faults.copy_selector();
+        let attempt = (|| {
+            if count == 0 {
+                return Err(FragmentHeapCopyRejection::InvalidRoot);
+            }
+            // Preserve source-before-destination qualification precedence.
+            for index in 0..count {
+                charge(128);
+                let selection =
+                    select(index).map_err(|_| FragmentHeapCopyRejection::InvalidRoot)?;
+                if !selection.matches_reuse_vm(lease) {
+                    return Err(FragmentHeapCopyRejection::Admission(
+                        FragmentHeapCopyAdmissionRejection::SourceVmMismatch,
+                    ));
+                }
+            }
+            self.root_scan_identity(lease)
+                .map_err(FragmentHeapCopyRejection::TermDomain)?;
+            let (destination, _binding) = self
+                .begin_fragment_heap_copy(lease)
+                .map_err(FragmentHeapCopyRejection::TermDomain)?;
+            let source = LiveB5Source::open_region_set_detach(self)
+                .map_err(map_fragment_relocation_rejection)?;
+            copy_faults.check(FragmentHeapCopyFaultPoint::BeforePlanning)?;
+            for index in 0..count {
+                faults.check(OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(
+                    index + 1,
+                ))?;
+                charge(
+                    source
+                        .literal_origins
+                        .len()
+                        .saturating_add(1)
+                        .saturating_mul(128),
+                );
+                let selection =
+                    select(index).map_err(|_| FragmentHeapCopyRejection::InvalidRoot)?;
+                if !selection.matches_reuse_vm(lease) {
+                    return Err(FragmentHeapCopyRejection::Admission(
+                        FragmentHeapCopyAdmissionRejection::SourceVmMismatch,
+                    ));
+                }
+                let mut lookup_failure = None;
+                let reused = selection.qualify_reused_roots(lease, |qualification, vm, fragment, root| {
+                    match source.lookup_borrowed_literal_origin(qualification, vm, fragment, root) {
+                        Ok(word) => Ok(word.is_some()),
+                        Err(failure) => { lookup_failure = Some(failure); Err(super::super::fragment_lifecycle::ModuleLiteralImportPreparationRejection::InvalidRoot) }
+                    }
+                }, &mut charge);
+                if let Some(failure) = lookup_failure {
+                    return Err(failure);
+                }
+                if !reused.map_err(|_| FragmentHeapCopyRejection::InvalidRoot)? {
+                    return Ok(None);
+                }
+            }
+            copy_faults.check(FragmentHeapCopyFaultPoint::AfterPlanning)?;
+            faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
+            faults.check(OwnedTermImportBatchFaultPoint::BeforeOutputScratch)?;
+            let mut outputs = Vec::new();
+            outputs
+                .try_reserve_exact(count)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            if !has_exact_capacity(&outputs, count) {
+                return Err(FragmentHeapCopyRejection::Allocation);
+            }
+            for index in 0..count {
+                charge(
+                    source
+                        .literal_origins
+                        .len()
+                        .saturating_add(1)
+                        .saturating_mul(128),
+                );
+                let selection =
+                    select(index).map_err(|_| FragmentHeapCopyRejection::InvalidRoot)?;
+                if !selection.matches_reuse_vm(lease) {
+                    return Err(FragmentHeapCopyRejection::Admission(
+                        FragmentHeapCopyAdmissionRejection::SourceVmMismatch,
+                    ));
+                }
+                let mut failure = None;
+                let qualified = selection.qualify_reused_roots(lease, |qualification, vm, fragment, root| {
+                    match source.lookup_borrowed_literal_origin(qualification, vm, fragment, root) {
+                        Ok(word) => Ok(word.is_some()),
+                        Err(error) => { failure = Some(error); Err(super::super::fragment_lifecycle::ModuleLiteralImportPreparationRejection::InvalidRoot) }
+                    }
+                }, &mut charge);
+                if let Some(failure) = failure {
+                    return Err(failure);
+                }
+                if !qualified.map_err(|_| FragmentHeapCopyRejection::InvalidRoot)? {
+                    return Ok(None);
+                }
+                let word = selection
+                    .with_reused_output(
+                        |inline| match inline {
+                            ActivatedModuleLiteralInline::Small(value) => self
+                                .small_word(*value)
+                                .map_err(|_| FragmentHeapCopyRejection::Destination),
+                            ActivatedModuleLiteralInline::Atom(atom) => self
+                                .atom_word(atom)
+                                .map_err(|_| FragmentHeapCopyRejection::Destination),
+                            ActivatedModuleLiteralInline::Nil => Ok(self.nil_word()),
+                        },
+                        |qualification, vm, fragment, root| {
+                            source
+                                .lookup_borrowed_literal_origin(qualification, vm, fragment, root)?
+                                .ok_or(FragmentHeapCopyRejection::InvalidReference)
+                        },
+                    )
+                    .map_err(|_| FragmentHeapCopyRejection::InvalidRoot)??;
+                outputs.push(word);
+                copy_faults.check(FragmentHeapCopyFaultPoint::AfterExportedRoot(index + 1))?;
+            }
+            let outputs = finish_exact_box(outputs, count)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            copy_faults.check(FragmentHeapCopyFaultPoint::AfterCandidateValidation)?;
+            copy_faults.check(FragmentHeapCopyFaultPoint::BeforeFinalMatch)?;
+            self.publication_marker()
+                .map_err(|_| FragmentHeapCopyRejection::Destination)?
+                .validate_fragment_heap_copy_destination(&destination, lease)
+                .map_err(|rejection| {
+                    FragmentHeapCopyRejection::Admission(
+                        FragmentHeapCopyAdmissionRejection::Binding(rejection),
+                    )
+                })?;
+            copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap)?;
+            Ok(Some(outputs))
+        })();
+        attempt.map_err(|rejection| RegionSetFragmentInstallFailure {
+            rejection: map_fragment_install_rejection(rejection),
+            retirement_incident: false,
+        })
     }
 
     #[allow(
@@ -67810,6 +68022,87 @@ mod tests {
         // debit or change to the physical young and cold inventories.
         let before_reimport = owner_projection_state(&collected.owner);
         let forwarded_root = collected.roots[original_root_count];
+        let borrowed = collected
+            .owner
+            .try_reuse_activated_module_literals(
+                &domain.lease,
+                2,
+                |_| {
+                    cohort
+                        .select_role(&cohort.roles()[0])
+                        .ok_or(crate::ModuleLiteralValueBatchPreparationRejection::InvalidRole)
+                },
+                |_| {},
+            )
+            .unwrap()
+            .expect("forwarded original origins need no import preparation");
+        assert_eq!(borrowed.as_ref(), &[forwarded_root, forwarded_root]);
+        assert_eq!(owner_projection_state(&collected.owner), before_reimport);
+        for fault in [
+            FragmentHeapCopyFaultPoint::AfterPlanning,
+            FragmentHeapCopyFaultPoint::AfterExportedRoot(1),
+            FragmentHeapCopyFaultPoint::BeforeFinalMatch,
+            FragmentHeapCopyFaultPoint::BeforeSwap,
+        ] {
+            let refusal = collected
+                .owner
+                .try_reuse_activated_module_literals_inner(
+                    &domain.lease,
+                    2,
+                    |_| {
+                        cohort
+                            .select_role(&cohort.roles()[0])
+                            .ok_or(crate::ModuleLiteralValueBatchPreparationRejection::InvalidRole)
+                    },
+                    |_| {},
+                    OwnedTermImportBatchFaultSelector::selected(
+                        OwnedTermImportBatchFaultPoint::Copy(fault),
+                    ),
+                )
+                .unwrap_err();
+            assert_eq!(
+                refusal.rejection,
+                RegionSetFragmentInstallRejection::PreparationPanicked
+            );
+            assert_eq!(owner_projection_state(&collected.owner), before_reimport);
+        }
+        let missing = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let missing_before = owner_projection_state(&missing);
+        assert!(
+            missing
+                .try_reuse_activated_module_literals(
+                    &domain.lease,
+                    2,
+                    |_| cohort
+                        .select_role(&cohort.roles()[0])
+                        .ok_or(crate::ModuleLiteralValueBatchPreparationRejection::InvalidRole),
+                    |_| {},
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(owner_projection_state(&missing), missing_before);
+        missing.close();
+        let foreign = Domain::new();
+        let refusal = collected
+            .owner
+            .try_reuse_activated_module_literals(
+                &foreign.lease,
+                2,
+                |_| {
+                    cohort
+                        .select_role(&cohort.roles()[0])
+                        .ok_or(crate::ModuleLiteralValueBatchPreparationRejection::InvalidRole)
+                },
+                |_| {},
+            )
+            .unwrap_err();
+        assert!(matches!(
+            refusal.rejection,
+            RegionSetFragmentInstallRejection::TermDomain(_)
+                | RegionSetFragmentInstallRejection::SourceVmMismatch
+        ));
+        assert_eq!(owner_projection_state(&collected.owner), before_reimport);
         let prepared = prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease);
         let reimport = collected
             .owner

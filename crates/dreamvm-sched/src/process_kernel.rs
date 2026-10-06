@@ -32603,56 +32603,81 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 && !task.interp.resident_stateless_bif_literals_ready(target)?
             {
                 let term_lease = self.context.state.term_domain_lease();
-                let literals = request
-                    .prepare_literal_batch(term_lease)
-                    .map_err(|rejection| match rejection {
-                        dreamvm_term::ModuleLiteralValueBatchPreparationRejection::Storage => {
+                let reused = heap_scope
+                    .try_reuse_activated_module_literals(
+                        term_lease,
+                        literal_slots.len(),
+                        |index| request.literal_selection(index),
+                        |work| {
+                            task.interp.charge_resident_yielding_reductions(
+                                u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
+                            )
+                        },
+                    )
+                    .map_err(|failure| match failure.rejection {
+                        dreamvm_term::RegionSetFragmentInstallRejection::AllocationFailure => {
                             ResidentStatelessBifFailure::RootInventory
                         }
                         _ => ResidentStatelessBifFailure::LiteralInstall,
                     })?;
-                let direct = heap_scope.try_install_direct_module_literal_batch(
-                    term_lease,
-                    literals,
-                    |work| {
-                        task.interp.charge_resident_yielding_reductions(
-                            u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
+                let built =
+                    if let Some(built) = reused {
+                        built
+                    } else {
+                        let literals =
+                            request
+                                .prepare_literal_batch(term_lease)
+                                .map_err(|rejection| {
+                                    match rejection {
+                        dreamvm_term::ModuleLiteralValueBatchPreparationRejection::Storage => {
+                            ResidentStatelessBifFailure::RootInventory
+                        }
+                        _ => ResidentStatelessBifFailure::LiteralInstall,
+                    }
+                                })?;
+                        let direct = heap_scope.try_install_direct_module_literal_batch(
+                            term_lease,
+                            literals,
+                            |work| {
+                                task.interp.charge_resident_yielding_reductions(
+                                    u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
+                                );
+                            },
                         );
-                    },
-                );
-                let built = match direct {
-                    Ok(Ok(built)) => built,
-                    Ok(Err(literals)) => {
-                        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                        let root_plan = RootCountPlan::running(
-                            self.process(),
-                            &task.interp,
-                            x_extent,
-                            y_extent,
-                        );
-                        self.with_running_root_inventory(
-                            task,
-                            x_extent,
-                            y_extent,
-                            root_plan,
-                            |term_lease, inventory| {
-                                let mut retained_zero_roots = None;
-                                let prepared = heap_scope
-                                    .prepare_same_vm_module_literal_batch_install(
-                                        term_lease,
-                                        literals,
-                                        |admission| {
-                                            let inventory = inventory.admit(admission)?;
-                                            let (roots, zero_roots) =
-                                                inventory.into_process_region_install_parts();
-                                            retained_zero_roots = Some(zero_roots);
-                                            Ok::<
+                        match direct {
+                            Ok(Ok(built)) => built,
+                            Ok(Err(literals)) => {
+                                let (x_extent, y_extent) =
+                                    task.interp.suspended_execution_root_extents();
+                                let root_plan = RootCountPlan::running(
+                                    self.process(),
+                                    &task.interp,
+                                    x_extent,
+                                    y_extent,
+                                );
+                                self.with_running_root_inventory(
+                                    task,
+                                    x_extent,
+                                    y_extent,
+                                    root_plan,
+                                    |term_lease, inventory| {
+                                        let mut retained_zero_roots = None;
+                                        let prepared = heap_scope
+                                            .prepare_same_vm_module_literal_batch_install(
+                                                term_lease,
+                                                literals,
+                                                |admission| {
+                                                    let inventory = inventory.admit(admission)?;
+                                                    let (roots, zero_roots) = inventory
+                                                        .into_process_region_install_parts();
+                                                    retained_zero_roots = Some(zero_roots);
+                                                    Ok::<
                                                 _,
                                                 crate::root_inventory::RootInventoryAdmissionError,
                                             >(roots)
-                                        },
-                                    );
-                                let prepared = match prepared {
+                                                },
+                                            );
+                                        let prepared = match prepared {
                                     Ok(prepared) => prepared,
                                     Err(LiteralPreparationFailure::Inventory(_)) => {
                                         return Err(ResidentStatelessBifFailure::RootInventory);
@@ -32667,24 +32692,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         | LiteralPreparationFailure::TermDomain(_),
                                     ) => return Err(ResidentStatelessBifFailure::LiteralInstall),
                                 };
-                                let retained_zero_roots = retained_zero_roots.expect(
+                                        let retained_zero_roots = retained_zero_roots.expect(
                                 "a stateless BIF literal install admitted its complete inventory",
                             );
-                                let commit = prepared
-                                    .install()
-                                    .map_err(|_| ResidentStatelessBifFailure::LiteralInstall)?;
-                                let (built, _report, _retirement_incident) = commit.into_parts();
-                                drop(retained_zero_roots);
-                                Ok::<_, ResidentStatelessBifFailure>(built)
-                            },
-                        )
-                        .map_err(|_| ResidentStatelessBifFailure::RootInventory)??
-                    }
-                    Err((literals, _failure)) => {
-                        let _retirement_incident = literals.retire_contained();
-                        return Err(ResidentStatelessBifFailure::LiteralInstall);
-                    }
-                };
+                                        let commit = prepared.install().map_err(|_| {
+                                            ResidentStatelessBifFailure::LiteralInstall
+                                        })?;
+                                        let (built, _report, _retirement_incident) =
+                                            commit.into_parts();
+                                        drop(retained_zero_roots);
+                                        Ok::<_, ResidentStatelessBifFailure>(built)
+                                    },
+                                )
+                                .map_err(|_| ResidentStatelessBifFailure::RootInventory)??
+                            }
+                            Err((literals, _failure)) => {
+                                let _retirement_incident = literals.retire_contained();
+                                return Err(ResidentStatelessBifFailure::LiteralInstall);
+                            }
+                        }
+                    };
                 task.interp.publish_resident_stateless_bif_literals(
                     target,
                     literal_slots,

@@ -937,6 +937,101 @@ impl ActivatedModuleLiteralTermRef<'_> {
 }
 
 impl ActivatedModuleLiteralSelection<'_> {
+    pub(in crate::execution_word) fn matches_reuse_vm(&self, lease: &SchedulerTermLease) -> bool {
+        lease.belongs_to_vm(&self.state.vm)
+    }
+
+    pub(in crate::execution_word) fn qualify_reused_roots(
+        &self,
+        lease: &SchedulerTermLease,
+        mut visit: impl FnMut(
+            &Arc<()>,
+            &VmIdentityDomain,
+            UniqueFragmentIdentity,
+            super::super::structural_fragment::ResolvedFragmentRoot,
+        ) -> Result<bool, ModuleLiteralImportPreparationRejection>,
+        mut charge: impl FnMut(usize),
+    ) -> Result<bool, ModuleLiteralImportPreparationRejection> {
+        charge(128);
+        if !lease.belongs_to_vm(&self.state.vm) {
+            return Err(ModuleLiteralImportPreparationRejection::MixedBacking);
+        }
+        let ActivatedModuleLiteralSelectionStorage::Role(role) = &self.storage else {
+            return Ok(true);
+        };
+        if !self
+            .state
+            .roles
+            .get(role.ordinal)
+            .is_some_and(|expected| core::ptr::eq(expected, *role))
+            || !Arc::ptr_eq(&role.activation, &self.state.qualification)
+        {
+            return Err(ModuleLiteralImportPreparationRejection::InvalidRoot);
+        }
+        let (index, expected) = match role.storage {
+            ActivatedModuleLiteralRoleStorage::Inline(_) => return Ok(true),
+            ActivatedModuleLiteralRoleStorage::Fragment { root } => (root, None),
+            ActivatedModuleLiteralRoleStorage::Hamt { root, state_index } => {
+                (root, Some(state_index))
+            }
+        };
+        // Every selected role is checked, including duplicate selected roots.
+        // This covers precisely the roots declared by the existing producer.
+        let root = self
+            .state
+            .roots
+            .get(index)
+            .ok_or(ModuleLiteralImportPreparationRejection::InvalidRoot)?;
+        let resolved = super::super::fragment_lifecycle::qualify_borrowed_module_literal_root(
+            root,
+            expected,
+            self.state.hamts.as_ref(),
+        )?;
+        visit(
+            &self.state.qualification,
+            &self.state.vm,
+            root.fragment_identity_for_literal_reuse(),
+            resolved,
+        )
+    }
+
+    pub(in crate::execution_word) fn with_reused_output<R>(
+        &self,
+        inline: impl FnOnce(&ActivatedModuleLiteralInline) -> R,
+        shared: impl FnOnce(
+            &Arc<()>,
+            &VmIdentityDomain,
+            UniqueFragmentIdentity,
+            super::super::structural_fragment::ResolvedFragmentRoot,
+        ) -> R,
+    ) -> Result<R, ModuleLiteralImportPreparationRejection> {
+        match &self.storage {
+            ActivatedModuleLiteralSelectionStorage::Inline(value) => Ok(inline(value)),
+            ActivatedModuleLiteralSelectionStorage::Role(role) => match &role.storage {
+                ActivatedModuleLiteralRoleStorage::Inline(value) => Ok(inline(value)),
+                ActivatedModuleLiteralRoleStorage::Fragment { root }
+                | ActivatedModuleLiteralRoleStorage::Hamt { root, .. } => {
+                    let root = self
+                        .state
+                        .roots
+                        .get(*root)
+                        .ok_or(ModuleLiteralImportPreparationRejection::InvalidRoot)?;
+                    let resolved = root
+                        .resolve()
+                        .map_err(|_| ModuleLiteralImportPreparationRejection::InvalidRoot)?;
+                    Ok(shared(
+                        &self.state.qualification,
+                        &self.state.vm,
+                        root.fragment_identity_for_literal_reuse(),
+                        resolved,
+                    ))
+                }
+            },
+        }
+    }
+}
+
+impl ActivatedModuleLiteralSelection<'_> {
     /// Lend this exact activated value through one non-escaping semantic view.
     ///
     /// # Errors

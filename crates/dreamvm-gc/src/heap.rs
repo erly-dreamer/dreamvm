@@ -6127,6 +6127,36 @@ impl ProcessTermScope<'_> {
             })
     }
 
+    /// Reuse ordered borrowed activated literals without preparing import owners.
+    ///
+    /// `select` must lend the same ordered selection on every call.
+    ///
+    /// # Errors
+    /// Returns an unchanged-owner qualification, publication or storage refusal.
+    #[doc(hidden)]
+    pub fn try_reuse_activated_module_literals<'activation>(
+        &self,
+        lease: &SchedulerTermLease,
+        count: usize,
+        select: impl FnMut(
+            usize,
+        ) -> Result<
+            dreamvm_term::ActivatedModuleLiteralSelection<'activation>,
+            dreamvm_term::ModuleLiteralValueBatchPreparationRejection,
+        >,
+        charge: impl FnMut(usize),
+    ) -> Result<Option<ProcessBuiltTermCohort>, RegionSetFragmentInstallFailure> {
+        self.heap
+            .region_set
+            .try_reuse_activated_module_literals(lease, count, select, charge)
+            .map(|words| {
+                words.map(|words| ProcessBuiltTermCohort {
+                    words,
+                    _thread_bound: core::marker::PhantomData,
+                })
+            })
+    }
+
     /// Install a fitting tuple/cons and empty-map literal cohort without moving roots.
     ///
     /// The exact prepared batch is returned on a shape or capacity miss. Only

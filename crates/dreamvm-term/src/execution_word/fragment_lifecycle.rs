@@ -3904,6 +3904,17 @@ pub(in crate::execution_word) struct ModuleLiteralSourceOrigin {
 }
 
 impl ModuleLiteralSourceOrigin {
+    pub(in crate::execution_word) fn matches_borrowed_literal(
+        &self,
+        qualification: &Arc<()>,
+        vm: &VmIdentityDomain,
+        fragment: UniqueFragmentIdentity,
+    ) -> bool {
+        Arc::ptr_eq(&self.qualification, qualification)
+            && self.vm.same_vm(vm)
+            && self.fragment == fragment
+    }
+
     pub(in crate::execution_word) fn same_source(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.qualification, &other.qualification)
             && self.vm.same_vm(&other.vm)
@@ -4636,6 +4647,68 @@ type SelectedModuleLiteralRoot = (
     Option<usize>,
     Option<Arc<ActivatedModuleLiteralHamtCohort>>,
 );
+
+/// Borrow the same public-root and lineage qualification used by import.
+pub(in crate::execution_word) fn qualify_borrowed_module_literal_root(
+    selected: &SharedFragmentRoot,
+    expected_hamt_state: Option<usize>,
+    hamts: Option<&Arc<ActivatedModuleLiteralHamtCohort>>,
+) -> Result<ResolvedFragmentRoot, ModuleLiteralImportPreparationRejection> {
+    let resolved = selected
+        .resolve()
+        .map_err(|_| ModuleLiteralImportPreparationRejection::InvalidRoot)?;
+    let fragment = &selected.fragment;
+    let declared = usize::try_from(fragment.backing.root_group.roots.count().get())
+        .map_err(|_| ModuleLiteralImportPreparationRejection::InvalidRoot)?;
+    let index = usize::try_from(
+        selected
+            .root
+            .declared_ordinal()
+            .ok_or(ModuleLiteralImportPreparationRejection::InvalidRoot)?
+            .get()
+            - 1,
+    )
+    .map_err(|_| ModuleLiteralImportPreparationRejection::InvalidRoot)?;
+    if index >= declared {
+        return Err(ModuleLiteralImportPreparationRejection::InvalidRoot);
+    }
+    match fragment.backing.module_literal_map_lineage() {
+        Some(lineage) => {
+            if !lineage.belongs_to(fragment.identity(), declared)
+                || index >= lineage.public_root_count()
+            {
+                return Err(ModuleLiteralImportPreparationRejection::InvalidLineage);
+            }
+            match (expected_hamt_state, lineage.representation(resolved)) {
+                (
+                    Some(expected),
+                    Some(ModuleLiteralMapRepresentation::Hamt { state_index, .. }),
+                ) if expected == state_index => {}
+                (None, Some(ModuleLiteralMapRepresentation::Flat { .. }) | None) => {}
+                _ => return Err(ModuleLiteralImportPreparationRejection::InvalidLineage),
+            }
+        }
+        None if expected_hamt_state.is_none() => {}
+        None => return Err(ModuleLiteralImportPreparationRejection::InvalidLineage),
+    }
+    if let Some(cohort) = hamts {
+        let lineage = fragment
+            .backing
+            .module_literal_map_lineage()
+            .ok_or(ModuleLiteralImportPreparationRejection::InvalidLineage)?;
+        if !cohort.matches_source(
+            fragment.identity(),
+            declared,
+            lineage.large_postorder().len(),
+        ) || expected_hamt_state.is_some_and(|index| cohort.store(index).is_none())
+        {
+            return Err(ModuleLiteralImportPreparationRejection::InvalidLineage);
+        }
+    } else if expected_hamt_state.is_some() {
+        return Err(ModuleLiteralImportPreparationRejection::InvalidLineage);
+    }
+    Ok(resolved)
+}
 
 impl PreparedSharedModuleLiteralImport {
     pub(in crate::execution_word) fn prepare_activation(
@@ -5586,6 +5659,12 @@ impl SharedFragmentRoot {
     #[must_use]
     pub const fn root_id(&self) -> &RootId {
         &self.root
+    }
+
+    pub(in crate::execution_word) fn fragment_identity_for_literal_reuse(
+        &self,
+    ) -> UniqueFragmentIdentity {
+        self.fragment.identity()
     }
 
     #[allow(

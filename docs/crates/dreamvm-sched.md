@@ -4405,3 +4405,13 @@ interpreter releases the holder under an exact durable execution lender and
 has no immutable special owners. Cohorts with any possible finalizer retain
 the existing guard-free same-slot retirement and exact reacquisition, including
 its reduction, signal, tracing and code-owner laws.
+
+Activated stateless literal arguments first attempt borrowed original-origin
+reuse under the exact module and destination term lease. Every selected root,
+including duplicate ordered roles, retains the original public-root, backing
+and Flat/HAMT lineage qualification. No import source or grouping owner is
+constructed when all selected origins already survive in the destination.
+Qualification and origin lookup work is charged before output admission;
+publication revalidates the same destination owner. Missing origins preserve
+the original request for the existing prepared import and inventory fallback.
+The result remains the canonical opaque argument publication cohort.

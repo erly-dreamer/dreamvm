@@ -2418,3 +2418,13 @@ Words disappear with their original lexical holder. Cancellation, mismatched
 records, callbacks, traps, yielding and exceptional replay retain the existing
 postlease source retirement. No reference-count observation substitutes for
 the borrowed durable lender.
+
+Activated stateless literal arguments first attempt borrowed original-origin
+reuse under the exact module and destination term lease. Every selected root,
+including duplicate ordered roles, retains the original public-root, backing
+and Flat/HAMT lineage qualification. No import source or grouping owner is
+constructed when all selected origins already survive in the destination.
+Qualification and origin lookup work is charged before output admission;
+publication revalidates the same destination owner. Missing origins preserve
+the original request for the existing prepared import and inventory fallback.
+The result remains the canonical opaque argument publication cohort.

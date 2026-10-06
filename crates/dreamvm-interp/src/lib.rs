@@ -7362,6 +7362,30 @@ impl ResidentStatelessBifRequest {
         prepare_resident_module_literal_batch(&self.owner, None, &self.activated, lease)
     }
 
+    /// Borrow one original activated literal role from this exact request.
+    ///
+    /// # Errors
+    /// Reports an invalid ordinal or original activated-image coordinate.
+    #[doc(hidden)]
+    pub fn literal_selection(
+        &self,
+        index: usize,
+    ) -> Result<ActivatedModuleLiteralSelection<'_>, ModuleLiteralValueBatchPreparationRejection>
+    {
+        let coordinate = self
+            .activated
+            .get(index)
+            .ok_or(ModuleLiteralValueBatchPreparationRejection::InvalidRole)?;
+        if !matches!(coordinate.owner, ResidentActivatedOperandOwner::Execution) {
+            return Err(ModuleLiteralValueBatchPreparationRejection::InvalidRole);
+        }
+        self.owner
+            .activated_module()
+            .operand(&coordinate.value)
+            .map(|operand| operand.into_selection())
+            .map_err(|_| ModuleLiteralValueBatchPreparationRejection::InvalidRole)
+    }
+
     /// Ordered argument ordinals filled by the activated literal cohort.
     #[must_use]
     pub fn literal_slots(&self) -> &[usize] {

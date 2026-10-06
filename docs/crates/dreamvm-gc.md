@@ -690,3 +690,13 @@ Writable construction can attempt its current writer append using one exact
 lexical source pin. The local attempt cannot move the owner and settles binary
 usage only on commit. A miss returns the same tail to complete inventory
 admission; no selected bytes or writer epoch are replayed.
+
+Activated stateless literal arguments first attempt borrowed original-origin
+reuse under the exact module and destination term lease. Every selected root,
+including duplicate ordered roles, retains the original public-root, backing
+and Flat/HAMT lineage qualification. No import source or grouping owner is
+constructed when all selected origins already survive in the destination.
+Qualification and origin lookup work is charged before output admission;
+publication revalidates the same destination owner. Missing origins preserve
+the original request for the existing prepared import and inventory fallback.
+The result remains the canonical opaque argument publication cohort.
