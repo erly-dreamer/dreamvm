@@ -113,7 +113,7 @@ impl PrimFileHandle {
             sequential_readable,
             read_state: Mutex::new(SelectedReadState {
                 ahead: read_ahead,
-                buffer: Vec::new(),
+                buffer: dreamvm_resources::prim_buffer::PrimBufferResource::new(),
             }),
             controller,
             _owner_hook: owner_hook,
@@ -136,12 +136,24 @@ impl PrimFileHandle {
 
     /// OTP positioned writes wipe cached reads without rewinding the file.
     /// Call only while holding the descriptor lock, preserving lock order.
-    pub(crate) fn wipe_positioned_read_buffer(&self) {
+    pub(crate) fn wipe_positioned_read_buffer(&self) -> Result<(), PosixError> {
         self.read_state
             .lock()
             .expect("PrimFileHandle read buffer mutex poisoned")
             .buffer
-            .clear();
+            .clear()
+            .map_err(|_| PosixError::Enomem)
+    }
+
+    pub(crate) fn read_buffer_resource(&self) -> ResourceRef {
+        Arc::clone(
+            &self
+                .read_state
+                .lock()
+                .expect("file read state lock poisoned")
+                .buffer,
+        )
+        .into_resource_ref()
     }
 
     /// Report whether sequential reads are admitted by OTP's descriptor map.
@@ -402,7 +414,7 @@ impl Default for SelectedOpenModes {
 
 struct SelectedReadState {
     ahead: Option<RegionSetNumber>,
-    buffer: Vec<u8>,
+    buffer: Arc<dreamvm_resources::prim_buffer::PrimBufferResource>,
 }
 
 /// Open on the dirty worker with the exact captured controlling process.
@@ -585,16 +597,20 @@ pub(crate) fn selected_handle_io(
             let Some(file) = guard.as_mut() else {
                 return FileTrapTerminal::Return(FileReply::error_named("einval"));
             };
-            let mut state = handle
+            let state = handle
                 .read_state
                 .lock()
                 .expect("file read state lock poisoned");
             if token.is_cancelled() {
                 return FileTrapTerminal::Return(FileReply::error_named("closed"));
             }
-            if !state.buffer.is_empty() {
-                let offset = state.buffer.len() as i64;
-                state.buffer.clear();
+            let mut buffer = match state.buffer.contiguous() {
+                Ok(buffer) => buffer,
+                Err(_) => return FileTrapTerminal::Return(FileReply::error_named("enomem")),
+            };
+            if !buffer.is_empty() {
+                let offset = buffer.len() as i64;
+                buffer.clear();
                 let _ = file.seek(SeekFrom::Current(-offset));
             }
             return FileTrapTerminal::Return(
@@ -647,18 +663,21 @@ pub(crate) fn selected_handle_io(
         }
         SelectedHandleRequest::Write(handle, bytes) => {
             let mut guard = handle.file_ref().lock().expect("file write lock poisoned");
-            let mut state = handle
+            let state = handle
                 .read_state
                 .lock()
                 .expect("file read state lock poisoned");
             if token.is_cancelled() {
                 return FileTrapTerminal::Return(FileReply::error_named("closed"));
             }
-            if !state.buffer.is_empty() {
+            let mut buffer = match state.buffer.contiguous() {
+                Ok(buffer) => buffer,
+                Err(_) => return FileTrapTerminal::Return(FileReply::error_named("enomem")),
+            };
+            if !buffer.is_empty() {
                 use std::io::{Seek, SeekFrom};
-                let offset =
-                    i64::try_from(state.buffer.len()).expect("read buffer fits host offset");
-                state.buffer.clear();
+                let offset = i64::try_from(buffer.len()).expect("read buffer fits host offset");
+                buffer.clear();
                 // prim_file:reset_write_position/1 ignores a seek error value.
                 if let Some(file) = guard.as_mut() {
                     let _ = file.seek(SeekFrom::Current(-offset));
@@ -705,7 +724,7 @@ fn selected_read(
     use num_traits::ToPrimitive;
     let reply = |value| FileTrapTerminal::Return(value);
     let mut guard = handle.file_ref().lock().expect("file read lock poisoned");
-    let mut state = handle
+    let state = handle
         .read_state
         .lock()
         .expect("file read state lock poisoned");
@@ -715,6 +734,10 @@ fn selected_read(
     if !handle.sequential_readable() {
         return reply(FileReply::error_named("ebadf"));
     }
+    let mut buffer = match state.buffer.contiguous() {
+        Ok(buffer) => buffer,
+        Err(_) => return FileTrapTerminal::Return(FileReply::error_named("enomem")),
+    };
     let take = |buffer: &mut Vec<u8>, count: usize| -> Result<Vec<u8>, ()> {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(count).map_err(|_| ())?;
@@ -754,22 +777,22 @@ fn selected_read(
     if let Some(size) = request {
         let count = size.as_ref().and_then(integer);
         if let Some(count) = &count {
-            if *count <= num_bigint::BigInt::from(state.buffer.len()) {
+            if *count <= num_bigint::BigInt::from(buffer.len()) {
                 let Some(count) = count.to_usize() else {
                     return reply(FileReply::error_named("badarg"));
                 };
-                return match take(&mut state.buffer, count) {
+                return match take(&mut buffer, count) {
                     Ok(bytes) => reply(FileReply::ok_value(FileReply::binary(bytes))),
                     Err(()) => reply(FileReply::error_named("enomem")),
                 };
             }
         } else if let Some(RegionSetNumber::Float(value)) = size.as_ref()
-            && *value <= state.buffer.len() as f64
+            && *value <= buffer.len() as f64
         {
             return reply(FileReply::error_named("badarg"));
         }
         // OTP consumes buffered bytes before evaluating the next native size.
-        let mut bytes = std::mem::take(&mut state.buffer);
+        let mut bytes = std::mem::take(&mut *buffer);
         let Some(size) = size else {
             return FileTrapTerminal::RaiseBadarith;
         };
@@ -801,13 +824,13 @@ fn selected_read(
             return reply(FileReply::error_named("enomem"));
         }
         bytes.extend_from_slice(&data[..count]);
-        state.buffer = data;
-        state.buffer.drain(..count);
+        *buffer = data;
+        buffer.drain(..count);
         return reply(FileReply::ok_value(FileReply::binary(bytes)));
     }
     loop {
-        if let Some(lf) = state.buffer.iter().position(|byte| *byte == b'\n') {
-            return match take(&mut state.buffer, lf + 1) {
+        if let Some(lf) = buffer.iter().position(|byte| *byte == b'\n') {
+            return match take(&mut buffer, lf + 1) {
                 Ok(mut bytes) => {
                     if lf > 0 && bytes[lf - 1] == b'\r' {
                         bytes.remove(lf - 1);
@@ -836,18 +859,18 @@ fn selected_read(
             Err(error) => return reply(crate::reply::selected_error_posix(error)),
         };
         if data.is_empty() {
-            return if state.buffer.is_empty() {
+            return if buffer.is_empty() {
                 reply(FileReply::atom("eof"))
             } else {
                 reply(FileReply::ok_value(FileReply::binary(std::mem::take(
-                    &mut state.buffer,
+                    &mut *buffer,
                 ))))
             };
         }
-        if state.buffer.try_reserve_exact(data.len()).is_err() {
+        if buffer.try_reserve_exact(data.len()).is_err() {
             return reply(FileReply::error_named("enomem"));
         }
-        state.buffer.extend(data);
+        buffer.extend(data);
     }
 }
 
@@ -862,13 +885,17 @@ fn selected_seek(
     use std::io::{Seek, SeekFrom};
     let reply = |value| FileTrapTerminal::Return(value);
     let mut guard = handle.file_ref().lock().expect("file seek lock poisoned");
-    let mut state = handle
+    let state = handle
         .read_state
         .lock()
         .expect("file read state lock poisoned");
     if cancel.is_cancelled() {
         return reply(FileReply::error_named("closed"));
     }
+    let mut buffer = match state.buffer.contiguous() {
+        Ok(buffer) => buffer,
+        Err(_) => return FileTrapTerminal::Return(FileReply::error_named("enomem")),
+    };
     let offset = match offset {
         Some(RegionSetNumber::Small(value)) => Some(num_bigint::BigInt::from(value)),
         Some(RegionSetNumber::BigInt(value)) => Some(value),
@@ -879,11 +906,11 @@ fn selected_seek(
         None => None,
     };
     let offset = if mark == SelectedSeekMark::Cur && handle.sequential_readable() {
-        offset.map(|offset| offset - num_bigint::BigInt::from(state.buffer.len()))
+        offset.map(|offset| offset - num_bigint::BigInt::from(buffer.len()))
     } else {
         offset
     };
-    state.buffer.clear();
+    buffer.clear();
     if cancel.is_cancelled() {
         return reply(FileReply::error_named("closed"));
     }
@@ -1159,6 +1186,8 @@ mod selected_worker_tests {
             .lock()
             .unwrap()
             .buffer
+            .contiguous()
+            .unwrap()
             .extend_from_slice(b"cd");
         let guard = handle.file_ref().lock().unwrap();
         let token = dreamvm_resources::CancelToken::new();
@@ -1185,6 +1214,16 @@ mod selected_worker_tests {
             .expect("cancellation does not close a live owner");
         assert_eq!(file.metadata().unwrap().len(), 6);
         assert_eq!(file.stream_position().unwrap(), 4);
-        assert_eq!(handle.read_state.lock().unwrap().buffer, b"cd");
+        assert_eq!(
+            handle
+                .read_state
+                .lock()
+                .unwrap()
+                .buffer
+                .contiguous()
+                .unwrap()
+                .as_slice(),
+            b"cd"
+        );
     }
 }

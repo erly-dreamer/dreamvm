@@ -156,7 +156,9 @@ pub(crate) fn run_selected_positioned(
         request,
         SelectedPositionedRequest::PwriteOne { .. } | SelectedPositionedRequest::PwriteMany { .. }
     ) {
-        handle.wipe_positioned_read_buffer();
+        if let Err(error) = handle.wipe_positioned_read_buffer() {
+            return SelectedPositionedTerminal::Reply(crate::reply::selected_error_posix(error));
+        }
     }
 
     if let Some(terminal) = leading_terminal {

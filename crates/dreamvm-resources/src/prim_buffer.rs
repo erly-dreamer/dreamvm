@@ -67,6 +67,26 @@ impl PrimBufferResource {
         })
     }
 
+    /// Clear the canonical read cache without allocating or moving the file.
+    ///
+    /// # Errors
+    /// Returns build refusal before mutation if its generation is exhausted.
+    pub fn clear(&self) -> Result<(), YieldingResumeFailure> {
+        let mut state = self
+            .selected
+            .lock()
+            .expect("prim_buffer bytes lock poisoned");
+        let generation = state
+            .generation
+            .checked_add(1)
+            .ok_or(YieldingResumeFailure::Build)?;
+        state.queue.clear();
+        state.accumulator.clear();
+        state.len = 0;
+        state.generation = generation;
+        Ok(())
+    }
+
     pub fn into_resource_ref(self: Arc<Self>) -> ResourceRef {
         let erased: Arc<dyn ErasedResource> = self;
         ResourceRef::from_erased(erased, std::any::type_name::<PrimBufferResource>())

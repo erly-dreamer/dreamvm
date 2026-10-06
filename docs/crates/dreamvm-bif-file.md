@@ -57,6 +57,11 @@ Keeping the BIF crate below the process table is important: it can be tested as
 a term-and-filesystem adapter, while process ownership and device mailboxes
 remain in the runtime layer.
 
+The selected raw-file read cache uses the canonical `prim_buffer` resource
+from `dreamvm-resources`. Sequential reads, seek, write and truncate borrow
+those same bytes. Positioned writes clear that cache before their syscall;
+generation refusal preserves the original cache and prevents the effect.
+
 ## Native surface
 
 The ordinary crate build uses the canonical lexical term boundary. Native
