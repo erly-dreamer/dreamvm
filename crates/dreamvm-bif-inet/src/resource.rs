@@ -5967,8 +5967,8 @@ mod tests {
             .expect("waiter task must not panic");
     }
 
-    #[test]
-    fn socket_statistics_history_and_pending_guard_preserve_driver_quantities() {
+    #[tokio::test]
+    async fn socket_statistics_history_and_pending_guard_preserve_driver_quantities() {
         let stats = Arc::new(SocketStats::new(Arc::new(
             dreamvm_resources::io_accounting::IoAccounting::new(),
         )));
@@ -6054,6 +6054,57 @@ mod tests {
                 home: 1, error: Some(reason), emit_closed: true, close_port: true,
             } if reason.as_str() == "econnreset"));
         assert!(registry.drain_where_with_driver_home(|_| true, Some(1)).is_empty());
+
+        // The real descriptor remains writable until the original scalar queue
+        // reaches zero. Its original typed weak Resource, not an inner clone,
+        // owns deferred-source qualification.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind shutdown peer");
+        let address = listener.local_addr().expect("shutdown peer address");
+        let connect = tokio::spawn(async move { tokio::net::TcpStream::connect(address).await });
+        let (stream, _) = listener.accept().await.expect("accept shutdown source");
+        let mut peer = connect.await.expect("join shutdown peer").expect("connect shutdown peer");
+        let resource = dreamvm_resources::Resource::new_unregistered(SocketState::new(
+            AcceptedStream::Tcp(stream), Some(owner.clone()),
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        ));
+        let inner = resource.with_value(SocketState::clone_inner).expect("original socket value");
+        let shutdown_stats = Arc::clone(&inner.stats);
+        let mut output = PendingSocketSend::admit(Arc::clone(&shutdown_stats), 2).expect("retained original output");
+        let notice = registry.prepare_driver_failure_notice(owner.clone(), port.clone(), 1)
+            .expect("shutdown failure credit");
+        socket_shutdown_driver_or_defer(&inner, std::net::Shutdown::Write,
+            PreparedDeferredShutdown::new(resource.downgrade(), std::net::Shutdown::Write, notice))
+            .expect("pending shutdown accepted");
+        let subscription = registry.prepare_empty_out_notice(owner, port).expect("zero subscription credit");
+        assert_eq!(PreparedOutputSubscriptions::try_new(Arc::clone(&shutdown_stats), vec![subscription])
+            .expect("original subscription batch").commit().0, 2);
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_count = Arc::clone(&wakes);
+        let terminal = Arc::clone(&inner.io_terminal);
+        registry.register_waker(Arc::new(move || {
+            assert!(!terminal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shutdown_wr_done,
+                "output-empty publication precedes deferred shutdown syscall");
+            wake_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        output.written(1);
+        assert!(registry.drain().is_empty());
+        assert!(!inner.io_terminal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shutdown_wr_done);
+        let mut byte = [0];
+        use tokio::io::AsyncReadExt;
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), peer.read(&mut byte)).await.is_err(),
+            "partial drain must not half-close the real descriptor");
+        output.written(1);
+        assert!(inner.io_terminal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shutdown_wr_done);
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_millis(500), peer.read(&mut byte))
+            .await.expect("deferred half-close reaches real peer").expect("peer EOF"), 0);
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let delivered = registry.drain();
+        assert_eq!(delivered.len(), 1);
+        assert!(matches!(delivered[0].message, dreamvm_resources::socket_delivery::SocketMessage::EmptyOutQueue));
+        drop(output);
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 1, "completed output retires without replay");
+        assert!(registry.drain_where_with_driver_home(|_| true, Some(1)).is_empty(),
+            "successful deferred syscall cancels its original failure credit");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
