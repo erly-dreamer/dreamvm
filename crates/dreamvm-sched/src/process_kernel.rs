@@ -3884,6 +3884,7 @@ fn append_selected_introspect_port_links(
     Ok(())
 }
 
+#[cfg(feature = "beam")]
 fn prepare_selected_introspect_plan(
     parsed: dreamvm_interp::SelectedIntrospectParsedRequest,
     execution: dreamvm_interp::SelectedIntrospectExecutionSnapshot,

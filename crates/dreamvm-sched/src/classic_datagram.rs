@@ -258,7 +258,9 @@ impl ClassicDatagramPreparation {
             if ready.await.is_err() {
                 contained!(drop(future));
             } else {
-                let _ = activity.activate();
+                contained!({
+                    let _ = activity.activate();
+                });
                 match std::panic::AssertUnwindSafe(future).catch_unwind().await {
                     Ok(dreamvm_bif_inet::ClassicUdpCommandDisposition::Reply { result }) => {
                         if let Some(notice) = notice.take() {
@@ -274,7 +276,13 @@ impl ClassicDatagramPreparation {
                             })
                         );
                     }
-                    Err(payload) => incident = Some(payload),
+                    Err(payload) => {
+                        if incident.is_none() {
+                            incident = Some(payload);
+                        } else {
+                            contained!(drop(payload));
+                        }
+                    }
                 }
             }
             // Every independent source retires even if an earlier wake or
