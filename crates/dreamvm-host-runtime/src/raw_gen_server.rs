@@ -113,6 +113,25 @@ fn publish_monitor_worker_message(
     }
 }
 
+#[cfg(feature = "beam")]
+fn publish_monitor_worker_reply(
+    effects: &dreamvm_node_substrate::ResidentHostEffects,
+    reply_to: ReplyTo,
+    reply: EtfTerm,
+) {
+    match reply_to.reply(reply) {
+        Ok(()) | Err(ReplyError::VmStopped) => {}
+        Err(ReplyError::TermConversion(_)) => {
+            // This private consumer publishes disk metric DTOs only.
+            if let Err(source) = effects.send_selected_native_exit_source(
+                dreamvm_node_substrate::SelectedNativeExitSource::system_limit(),
+            ) {
+                crate::retire_selected_native_exit_source(source);
+            }
+        }
+    }
+}
+
 impl<'a> Context<'a> {
     pub(crate) fn new(router: &'a ReplyRouter) -> Self {
         Self {
@@ -230,11 +249,9 @@ impl<'a> Context<'a> {
         let runtime = self.runtime.handle.as_ref();
         let lifetime = self.runtime.cancellation.clone();
         let (Some(runtime), Some(mut lifetime)) = (runtime, lifetime) else {
-            let _ = fallback_to.reply(build(None));
             return Err(dreamvm_resources::native_trap::BlockingSubmitError::Closed);
         };
         if *lifetime.borrow() {
-            let _ = fallback_to.reply(build(None));
             return Err(dreamvm_resources::native_trap::BlockingSubmitError::Closed);
         }
         let Some(effects) = self
@@ -251,7 +268,10 @@ impl<'a> Context<'a> {
         ) {
             Ok(task) => task,
             Err(error) => {
-                let _ = fallback_to.reply(build(None));
+                let reply = build(None);
+                if !*lifetime.borrow() && lifetime.has_changed().is_ok() {
+                    publish_monitor_worker_reply(&effects, fallback_to, reply);
+                }
                 return Err(error);
             }
         };
@@ -264,18 +284,7 @@ impl<'a> Context<'a> {
                 result = task => {
                     let reply = build(result);
                     if !*lifetime.borrow() && lifetime.has_changed().is_ok() {
-                        match fallback_to.reply(reply) {
-                            Ok(()) | Err(ReplyError::VmStopped) => {}
-                            Err(ReplyError::TermConversion(_)) => {
-                                // This private callback publishes disk metric DTOs only,
-                                // with no identity-bearing reply value to requalify.
-                                if let Err(source) = effects.send_selected_native_exit_source(
-                                    dreamvm_node_substrate::SelectedNativeExitSource::system_limit(),
-                                ) {
-                                    crate::retire_selected_native_exit_source(source);
-                                }
-                            }
-                        }
+                        publish_monitor_worker_reply(&effects, fallback_to, reply);
                     }
                 }
             }

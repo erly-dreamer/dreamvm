@@ -1222,3 +1222,23 @@ temporary Erlang source or skip coverage when `erlc` is unavailable.
 Use the focused tests above while iterating. Cross-crate or runtime-boundary
 changes join their owning integrated candidate under the
 [working loop](../process/loop.md), which defines broader validation cadence.
+
+### Registered OS monitoring workers
+
+The compiled native factories for `cpu_sup`, `memsup`, and `disksup` seat
+ordinary `ServiceSpec` raw gen servers. Canonical initialization arguments stay
+owned until the offloan factory consumer releases them. These workers ignore
+initialization arguments, so registration imposes no extra graph whitelist.
+Their internal raw service initialization uses Nil. No legacy native spawning
+callback or alternate term carrier participates.
+
+Callback contexts borrow the VM's original monitoring configuration, bounded
+blocking pool, runtime, and the hosted process's existing cancellation receiver.
+Disk jobs retain original reply capabilities or send selected semantic sources
+back to the same service. Cancellation is checked again before publication and
+releases the job's existing token once. Encoder storage refusal exits through
+the original exact-generation native exit lane; it cannot silently strand a
+live service waiting for its worker.
+Memory collection queries every original scheduler home and reduces only
+identity and byte scalars. An unavailable home fails the query; it cannot become
+a plausible local-only sample. The service constructs its tagged reply through

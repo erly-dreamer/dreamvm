@@ -29,53 +29,9 @@ fn prepare_worker<G: GenServer>(
     crate::gen_supervisor_host::PlannedChild,
     dreamvm_sched::SelectedNativeChildFactoryRefusal,
 > {
-    use dreamvm_sched::{SelectedNativeChildFactoryRefusal, SelectedNativeChildFactoryRefusalKind};
-    use dreamvm_term::{
-        OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermVisitCursor,
-        OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection,
-    };
-    struct NilArguments;
-    impl OwnedTermBoundedVisitor for NilArguments {
-        type Error = bool;
-        fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), bool> {
-            Err(matches!(event, OwnedTermBoundedVisitEvent::Nil))
-        }
-    }
-    let mut cursor = OwnedTermVisitCursor::new(arguments.clone());
-    loop {
-        match cursor.resume(&mut NilArguments, 1) {
-            Err(failure) => match failure.rejection {
-                OwnedTermVisitCursorRejection::Visitor(true) => break,
-                OwnedTermVisitCursorRejection::Storage => {
-                    return Err(SelectedNativeChildFactoryRefusal {
-                        arguments,
-                        kind: SelectedNativeChildFactoryRefusalKind::Storage,
-                    });
-                }
-                _ => {
-                    return Err(SelectedNativeChildFactoryRefusal {
-                        arguments,
-                        kind: SelectedNativeChildFactoryRefusalKind::Badarg,
-                    });
-                }
-            },
-            Ok(OwnedTermVisitCursorProgress::NeedCapacity { required, .. }) => {
-                if cursor.reserve_work_capacity(required).is_err() {
-                    return Err(SelectedNativeChildFactoryRefusal {
-                        arguments,
-                        kind: SelectedNativeChildFactoryRefusalKind::Storage,
-                    });
-                }
-            }
-            Ok(OwnedTermVisitCursorProgress::Pending { .. }) => {}
-            _ => {
-                return Err(SelectedNativeChildFactoryRefusal {
-                    arguments,
-                    kind: SelectedNativeChildFactoryRefusalKind::Badarg,
-                });
-            }
-        }
-    }
+    // These workers ignore init arguments. Consume the canonical source here,
+    // outside runtime loans, rather than impose an unrelated graph whitelist.
+    drop(arguments);
     Ok(crate::ServiceSpec::gen_server::<G>(EtfTerm::Nil)
         .registered(name)
         .start(runtime))
