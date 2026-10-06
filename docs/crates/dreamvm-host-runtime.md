@@ -550,9 +550,10 @@ embedded VMs never share one accidentally.
 
 OTP-profile startup installs the canonical kernel I/O servers and the real
 init relay before application boot. The existing idempotent kernel I/O
-bootstrap registers `user`, `standard_error`, and `user_drv` only when absent;
-this fulfills the selected `standard_error:start_link/0` replacement's
-preboot premise. Application output and compiler warnings use those ordinary
+bootstrap registers `standard_error` and `user_drv` only when absent, leaving
+`user` startup to the kernel's `user_sup`. This fulfills the selected
+`standard_error:start_link/0` replacement's preboot premise without competing
+for the kernel child's name. Application output and compiler warnings use those ordinary
 I/O request/reply processes. Minimal startup without applications retains its
 existing no-OTP-boot behavior.
 

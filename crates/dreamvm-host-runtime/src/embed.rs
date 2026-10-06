@@ -1127,9 +1127,10 @@ fn boot_applications(
             ))
         })
     };
-    // The application boot driver captures init as its group leader at entry.
-    // Bring up the existing durable relay in a preceding driver, before any
-    // application master or kernel process is published.
+    // The application boot driver captures its registered group leader at entry.
+    // Bring up the durable relay and stderr in a preceding driver, before any
+    // application master or kernel process is published. Kernel user_sup owns
+    // user startup, so its name must remain available here.
     BootExecutor::new(scheduler)
         .run(&BootScript {
             name: "embedded_init_relay".into(),
@@ -1144,7 +1145,7 @@ fn boot_applications(
                 // this canonical I/O server is installed before kernel boot.
                 BootInstruction::Apply(ApplyEntry {
                     module: atom("dreamvm_user_io")?,
-                    function: atom("ensure_kernel_io")?,
+                    function: atom("ensure_kernel_io_no_user")?,
                     args: vec![],
                 }),
             ],
