@@ -63,9 +63,10 @@
 //! # Runtime stance and limitations
 //!
 //! [`Vm::call`] and [`Vm::run_scheduled`] wait synchronously for a scoped BEAM
-//! execution thread. That thread enters the VM's current-thread Tokio runtime
-//! so trapped I/O and blocking BIFs can find an ambient handle. The thread is
-//! joined before the call returns; this crate starts no persistent scheduler. It does not start a distributed node,
+//! execution thread. That thread enters the VM's private Tokio runtime; a
+//! second scoped thread drives the same runtime so trapped I/O and host workers
+//! can make progress. Both threads finish before the call returns. This crate
+//! starts no persistent scheduler. It does not start a distributed node,
 //! supervise processes, or provide graceful shutdown; those belong to
 //! `dreamvm-native` and `dreamvm-host-runtime`.
 //!
@@ -606,9 +607,9 @@ pub struct Vm {
     bif_table: dreamvm_bif_erlang::BifTable,
     /// Current-thread Tokio runtime kept alive for the VM's lifetime.
     ///
-    /// The execution methods enter this runtime so trapped I/O and blocking
-    /// work can find an ambient handle on the scoped BEAM execution thread,
-    /// outside a Tokio worker task.
+    /// The execution methods drive this runtime on a scoped host thread and
+    /// enter its handle on the dedicated BEAM execution thread. Scheduler work
+    /// stays outside Tokio worker tasks while asynchronous host work progresses.
     runtime: tokio::runtime::Runtime,
 }
 
@@ -923,7 +924,21 @@ impl Vm {
         + Send,
     ) -> Result<VmRunValue, VmError> {
         std::thread::scope(|scope| {
-            std::thread::Builder::new()
+            // Entering a current-thread handle does not poll spawned host work
+            // or drive its reactor. Keep that same runtime active while the
+            // scheduler executes on its dedicated interpreter stack.
+            let (stop_runtime, runtime_stop) = tokio::sync::oneshot::channel::<()>();
+            let runtime_driver = std::thread::Builder::new()
+                .name("dreamvm-entry-runtime".to_owned())
+                .spawn_scoped(scope, move || {
+                    self.runtime.block_on(async {
+                        let _ = runtime_stop.await;
+                    });
+                })
+                .map_err(|error| {
+                    VmError::SchedulerError(format!("start host runtime thread: {error}"))
+                })?;
+            let result = std::thread::Builder::new()
                 .name("dreamvm-entry".to_owned())
                 .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
                 .spawn_scoped(scope, move || {
@@ -940,7 +955,15 @@ impl Vm {
                 .map_err(|error| {
                     VmError::SchedulerError(format!("start BEAM execution thread: {error}"))
                 })?
+                .join();
+            // This sender also drops on thread-start failure inside the scope,
+            // before its implicit join. Stop and join the driver before
+            // propagating a BEAM panic, so no runtime thread waits on unwind.
+            drop(stop_runtime);
+            runtime_driver
                 .join()
+                .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+            result
                 .unwrap_or_else(|incident| std::panic::resume_unwind(incident))
                 .map_err(EntryThreadError::into_caller)
         })

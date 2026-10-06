@@ -19,7 +19,10 @@ needs to load `.beam` data and drive an entry function directly.
 
 `Vm` owns an atom table, lowered module registry, BIF table, code path, logging
 backend, and a current-thread Tokio runtime used by its synchronous execution
-paths.
+paths. Each synchronous entry drives that same runtime on a scoped host
+thread while its private scheduler runs on the dedicated BEAM stack. Both
+threads finish before the call returns, including errors and worker unwind.
+Entering the runtime handle alone cannot advance admitted asynchronous work.
 
 - `Vm::new` creates an empty VM with the standard linked BIF inventory.
 - `Vm::with_atom_limit` creates the same low-level VM with a checked per-VM
