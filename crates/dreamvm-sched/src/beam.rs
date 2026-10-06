@@ -2411,6 +2411,12 @@ impl Scheduler {
             identity_domain.clone(),
             term_domain_lease,
         );
+        // Siblings constructed after scheduler-set wiring join the same
+        // canonical route facade before their runtime helper is published.
+        // Initial set assembly still installs routes once for its early siblings.
+        if self.kernel.state().inbox_directory_installed() {
+            state.install_inbox_directory(state.pid_directory_handle().enable_inbox_routes());
+        }
         state.set_os_signal_inbox(Arc::clone(&env.vm_registries.os_signal_inbox));
         if let Some(lookup) = self.kernel.state().export_lookup() {
             state.set_export_lookup(Arc::clone(lookup));

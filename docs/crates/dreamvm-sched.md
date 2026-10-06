@@ -4457,6 +4457,11 @@ address and owner-exit claim. It does not resolve a Live route after terminal
 selection withdrew publication. Callback sends, timer cancellation and watcher
 completion use that same retained generation and close authority.
 
+A sibling constructed after scheduler-set route wiring joins the same canonical
+routed directory before admitting its runtime helper. Its helper therefore
+publishes the original Store home and route epoch even before its first slot
+or teardown. Initial scheduler-set assembly retains its existing route join.
+
 Final embedded shutdown withdraws on-load coordinator completions before physical
 close. A retained prepared close qualifies the installed task through its exact
 owner-exit claim, rather than ordinary live-directory admission. This narrow
