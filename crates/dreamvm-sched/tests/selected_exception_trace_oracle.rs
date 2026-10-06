@@ -22,6 +22,18 @@ fn run_dream() -> String {
         .expect("parse selected exception-trace fixture");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower fixture");
     let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    // trace/3 is the genuine OTP erlang wrapper around the selected
+    // erts_internal provider; the tracer also calls lists:reverse/1.
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("pinned OTP must be installed for the real wrapper oracle");
+    scheduler.code_path_mut().add_pathz(
+        otp.app_ebin("erts")
+            .expect("pinned OTP preloaded module directory"),
+    );
+    scheduler.code_path_mut().add_pathz(
+        otp.app_ebin("stdlib")
+            .expect("pinned OTP lists module directory"),
+    );
     let owner = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate exact selected exception-trace owner");
@@ -51,6 +63,11 @@ fn run_dream() -> String {
             }
             RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
                 panic!("node terminated while driving selected exception tracing")
+            }
+            RunResult::Drained => {
+                // Loaded OTP wrappers may be waiting for the canonical module
+                // offload. An empty run queue is not a completed host read.
+                scheduler.park_for_pending_trap(1);
             }
             _ => {}
         }
