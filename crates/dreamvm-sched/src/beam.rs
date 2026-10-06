@@ -13613,6 +13613,12 @@ mod tests {
             .unwrap();
 
         stage_exit(&mut sched, &message_limited);
+        assert!(matches!(
+            sched.kernel.drain_selected_resident_staging(&message_limited, None),
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained {
+                retirement_incident: false,
+            }
+        ));
         sched.drain_taskless_process_work(&message_limited);
         assert!(!sched.is_alive(&message_limited));
     }

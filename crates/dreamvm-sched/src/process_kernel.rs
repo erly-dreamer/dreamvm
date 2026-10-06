@@ -84384,6 +84384,14 @@ mod tests {
                 .expect("target is alive"),
             "the target removes its link before acknowledging the unlink"
         );
+        // The acknowledgement owns its accepted arrival until the ordinary
+        // staging service installs it at the observer's inbox position.
+        assert!(matches!(
+            kernel.drain_selected_resident_staging(&observer, None),
+            ResidentStagedDrainOutcome::Drained {
+                retirement_incident: false,
+            }
+        ));
         assert!(kernel.drain_native_process_signals(&observer));
         kernel
             .with_resident(&observer, |observer| {
