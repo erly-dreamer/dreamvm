@@ -36,7 +36,7 @@
 -module(os_mon_callback_probe).
 
 -export([run/0, largest_process_across_schedulers/0,
-         sibling_memory_candidate/0]).
+         sibling_memory_candidate/0, shutdown_snapshot/0]).
 
 run() ->
     %% Configuration is application-owned even though collection is native.
@@ -317,7 +317,8 @@ largest_process_across_schedulers() ->
     WorstPid = wait_for_sibling_memory_candidate(CandidateStarted + 30000),
     erlang:display({sibling_memory_candidate_ready_ms,
                     erlang:monotonic_time(millisecond) - CandidateStarted}),
-    erlang:display(memsup_probe_report),
+    erlang:display({memsup_probe_report,
+                    erlang:monotonic_time(millisecond) - CandidateStarted}),
     WorstPid ! {report, self()},
     WorstBytes = receive
         {sibling_memory_candidate, WorstPid, 2, Bytes} ->
@@ -327,11 +328,13 @@ largest_process_across_schedulers() ->
     after 10000 ->
         exit(sibling_memory_candidate_timeout)
     end,
-    erlang:display(memsup_probe_fresh_scan),
+    erlang:display({memsup_probe_fresh_scan,
+                    erlang:monotonic_time(millisecond) - CandidateStarted}),
     memsup ! time_to_collect,
     Deadline = erlang:monotonic_time(millisecond) + 20000,
     ok = wait_for_worst_process(WorstPid, WorstBytes, Deadline),
-    erlang:display(memsup_probe_stop),
+    erlang:display({memsup_probe_stop,
+                    erlang:monotonic_time(millisecond) - CandidateStarted}),
     Ref = monitor(process, WorstPid),
     WorstPid ! stop,
     receive
@@ -339,9 +342,11 @@ largest_process_across_schedulers() ->
     after 10000 ->
         exit(sibling_memory_candidate_stop_timeout)
     end,
-    erlang:display(memsup_probe_app_stop),
+    erlang:display({memsup_probe_app_stop,
+                    erlang:monotonic_time(millisecond) - CandidateStarted}),
     ok = application:stop(os_mon),
-    erlang:display(memsup_probe_app_stopped),
+    erlang:display({memsup_probe_app_stopped,
+                    erlang:monotonic_time(millisecond) - CandidateStarted}),
     undefined = whereis(cpu_sup),
     undefined = whereis(memsup),
     undefined = whereis(disksup),
@@ -522,3 +527,13 @@ check_non_neg_ints([]) ->
     ok;
 check_non_neg_ints([{K, V} | Rest]) when is_atom(K), is_integer(V), V >= 0 ->
     check_non_neg_ints(Rest).
+
+%% Failure-only harness query, never repeats application shutdown.
+shutdown_snapshot() ->
+    [case whereis(Name) of
+         undefined -> {Name, undefined};
+         Pid -> {Name, Pid,
+                 process_info(Pid, [status, current_function,
+                                    message_queue_len, messages, links])}
+     end || Name <- [application_controller, os_mon_sup,
+                     cpu_sup, memsup, disksup]].
