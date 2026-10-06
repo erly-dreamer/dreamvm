@@ -2675,7 +2675,8 @@ fn system_flag_error_logger_rejection_matches_pinned_otp() {
          probe(V) ->\n\
              try erlang:system_flag(error_logger, V) of\n\
                  R -> {V, returned, R}\n\
-             catch Class:Reason:[{erlang, system_flag, Args, Info} | _] ->\n\
+             catch Class:Reason:Stack ->\n\
+                 [{erlang, system_flag, Args, Info} | _] = Stack,\n\
                  [{error_info, ErrorInfo}] = Info,\n\
                  {V, Class, Reason, Args, ErrorInfo}\n\
              end.\n",
@@ -2698,7 +2699,7 @@ fn system_flag_error_logger_rejection_matches_pinned_otp() {
     );
     let oracle = std::fs::read(oracle_path).expect("read error_logger oracle ETF");
     let value = drive_caller(&dir, "sys_flag_error_logger");
-    let Term::Binary(dream) = value else {
+    let Term::Binary(dream) = &value else {
         panic!("expected error_logger ETF binary, got {value:?}");
     };
     assert_eq!(dream, oracle.as_slice());
