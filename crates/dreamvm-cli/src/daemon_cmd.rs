@@ -5817,10 +5817,11 @@ fn configure_code_path(
         .map(Path::to_path_buf)
     {
         Some(OtpSource::OnDisk(root))
-    } else {
-        // Every daemon starts the shipped I/O servers, whose pure BEAM
-        // lists/proplists/unicode dependencies require the selected stdlib.
+    } else if needs_otp_libs {
         Some(resolve_otp_source(args, bundle)?)
+    } else {
+        // A minimal native-only bundle does not select an OTP runtime.
+        None
     };
     if let Some(otp_source) = otp_source {
         let ebins = match otp_source {
@@ -5861,14 +5862,16 @@ fn configure_code_path(
         }
     }
 
-    // Mandatory kernel I/O uses pure BEAM stdlib even in a headless daemon.
-    // Keep configured precedence and leave optional OTP application paths alone.
-    let stdlib = otp_lib_ebins
-        .as_ref()
-        .and_then(|ebins| ebins.iter().find(|path| is_app_ebin(path, "stdlib")))
-        .ok_or_else(|| DaemonError::usage("the selected OTP source has no stdlib ebin"))?;
-    if !entries.contains(stdlib) {
-        entries.push(stdlib.clone());
+    // Selected OTP I/O uses pure BEAM stdlib, including headless daemons.
+    // Keep configured precedence and leave optional application paths alone.
+    if let Some(ebins) = &otp_lib_ebins {
+        let stdlib = ebins
+            .iter()
+            .find(|path| is_app_ebin(path, "stdlib"))
+            .ok_or_else(|| DaemonError::usage("the selected OTP source has no stdlib ebin"))?;
+        if !entries.contains(stdlib) {
+            entries.push(stdlib.clone());
+        }
     }
 
     // An Elixir runtime profile makes the language's applications available to

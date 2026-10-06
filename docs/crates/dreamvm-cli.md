@@ -288,9 +288,10 @@ for the supported manifest and deployment workflow.
 
 ### Daemon and node lifecycle
 
-Mandatory daemon I/O startup admits the selected OTP stdlib path after
-configured paths, including headless launches. The shipped I/O servers use
-ordinary BEAM lists, proplists, and Unicode code. Broader OTP application paths
+Daemon I/O startup with a selected OTP source admits its stdlib path after
+configured paths, including headless launches. An intentional minimal bundle
+without an OTP source retains its configured-only path. The shipped I/O
+servers use ordinary BEAM lists, proplists, and Unicode code. Broader OTP application paths
 retain their shell, boot, flag, and application-bundle admission rules.
 
 The daemon path is the executable's long-lived composition root. In broad
