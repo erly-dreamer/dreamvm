@@ -1295,8 +1295,56 @@ impl SessionMap {
         Ok(SelectedLinkTraceInheritance { changes })
     }
 
+    /// Qualify sender one-shot clearing under the current registry guard before
+    /// accepting its signal. Explicitly destroyed sessions contribute no flags;
+    /// a surviving session must retain the original source membership/order.
+    /// This scalar result carries no authority outside that same guard.
+    ///
+    /// # Errors
+    /// Returns changed source membership or nonwrapping revision exhaustion
+    /// before any enqueue, source mutation or caller result publication.
+    pub fn prepare_selected_link_trace_source_clear(
+        &self,
+        source: &ErlPid,
+        inheritance: &SelectedLinkTraceInheritance,
+    ) -> Result<u32, SelectedTraceePublicationRejection> {
+        let mut count = 0u64;
+        for change in &inheritance.changes {
+            let Some(row) = self.0.get(&change.session_id) else {
+                continue;
+            };
+            let Some((_, _, registration)) = row.selected_tracees.get(source) else {
+                return Err(SelectedTraceePublicationRejection::MissingSession);
+            };
+            if registration.registration_order != change.registration_order {
+                return Err(SelectedTraceePublicationRejection::MissingSession);
+            }
+            if change.flags_off != 0 {
+                count = count
+                    .checked_add(1)
+                    .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
+            }
+        }
+        self.2
+            .checked_add(count)
+            .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
+        Ok(self.0.iter().fold(0, |aggregate, (session_id, row)| {
+            let Some((flags, _, _)) = row.selected_tracees.get(source) else {
+                return aggregate;
+            };
+            let off = inheritance
+                .changes
+                .iter()
+                .find(|change| change.session_id == *session_id)
+                .map_or(0, |change| change.flags_off);
+            aggregate | (*flags & !off)
+        }))
+    }
+
     /// Clear one-shot source flags only after the ordered link is admitted.
-    /// The same guard that froze the source excludes intervening trace changes.
+    /// The current guard must first qualify the source and revision space,
+    /// or be the same guard that prepared the original inheritance. A destroyed
+    /// session is skipped; its accepted target signal retains its original state.
     ///
     /// # Panics
     ///
@@ -1309,10 +1357,11 @@ impl SessionMap {
     ) -> u32 {
         for change in &inheritance.changes {
             if change.flags_off != 0 {
-                let row = self
-                    .0
-                    .get_mut(&change.session_id)
-                    .expect("the source trace guard retains its exact session");
+                let Some(row) = self.0.get_mut(&change.session_id) else {
+                    // Explicit destruction removes registry membership without
+                    // invalidating an already accepted immutable signal source.
+                    continue;
+                };
                 let (flags, _, registration) = row
                     .selected_tracees
                     .get_mut(source)
@@ -2410,6 +2459,74 @@ mod selected_proc_route_tests {
             .unwrap();
         drop(reservation);
         drop(displaced);
+    }
+
+    #[test]
+    fn link_source_clear_requalifies_destroyed_sessions_and_revision_space() {
+        use crate::flags::{TRACE_PROCS, TRACE_SOL, TRACE_SOL1};
+        let tracee = pid(1);
+        let tracer = pid(2);
+        let custom = session(1, "link-source", tracer.clone());
+        let mut sessions = SessionMap::default();
+        sessions.0.insert(
+            custom.identity().id(),
+            TraceRegistry {
+                selected_session_handle: Some(Arc::downgrade(&custom)),
+                ..TraceRegistry::default()
+            },
+        );
+        publish(
+            &mut sessions,
+            SESSION_DEFAULT,
+            &tracee,
+            SelectedTraceeAssociation::Direct(SelectedTraceDestination::Process(tracer)),
+        );
+        publish(
+            &mut sessions,
+            custom.identity().id(),
+            &tracee,
+            SelectedTraceeAssociation::Session(Arc::downgrade(&custom)),
+        );
+        for row in sessions.0.values_mut() {
+            row.selected_tracees.get_mut(&tracee).unwrap().0 |= TRACE_SOL | TRACE_SOL1;
+        }
+        let inheritance = sessions
+            .prepare_selected_link_trace_source(&tracee)
+            .unwrap();
+        assert_eq!(inheritance.changes.len(), 2);
+        drop(sessions.destroy(custom.identity().id()));
+        assert_eq!(
+            inheritance.changes.len(),
+            2,
+            "the frozen target state stays owned"
+        );
+        let before_flags = sessions.0[&SESSION_DEFAULT].selected_tracees[&tracee].0;
+        let revision = sessions.2;
+        sessions.2 = u64::MAX;
+        assert!(matches!(
+            sessions.prepare_selected_link_trace_source_clear(&tracee, &inheritance),
+            Err(SelectedTraceePublicationRejection::IdentityExhausted)
+        ));
+        assert_eq!(
+            sessions.0[&SESSION_DEFAULT].selected_tracees[&tracee].0,
+            before_flags
+        );
+        sessions.2 = revision;
+        assert_eq!(
+            sessions
+                .prepare_selected_link_trace_source_clear(&tracee, &inheritance)
+                .unwrap(),
+            TRACE_PROCS
+        );
+        assert_eq!(
+            sessions.commit_selected_link_trace_source(&tracee, &inheritance),
+            TRACE_PROCS
+        );
+        assert_eq!(
+            sessions.2,
+            revision + 1,
+            "only the surviving row consumes a revision"
+        );
     }
 
     #[test]

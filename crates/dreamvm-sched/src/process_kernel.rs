@@ -36909,7 +36909,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .as_mut()
                         .expect("the original sender relationship"),
                     &observer,
-                    sessions.as_deref_mut(),
+                    &mut sessions,
                     pending.lifecycle.as_ref(),
                     &mut pending.relationship_call,
                     pending
@@ -36980,7 +36980,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         prepared: &mut PreparedSelectedCallerRelationship,
         observer: &DreamPid,
-        mut sessions: Option<&mut dreamvm_trace::registry::SessionMap>,
+        sessions: &mut Option<std::sync::RwLockWriteGuard<'_, dreamvm_trace::registry::SessionMap>>,
         permit: Option<&dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
         call: &mut Option<dreamvm_interp::ResidentProcessBifCall>,
         result: &dreamvm_term::AtomIndex,
@@ -37005,6 +37005,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .commit_selected_process_link_options(target.clone(), *priority);
                     }
                     finish();
+                    drop(sessions.take());
                 };
                 Ok(
                     if match permit {
@@ -37046,6 +37047,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         inheritance,
                     } => {
                         let source = inheritance.as_ref();
+                        let source_flags = source
+                            .map(|source| {
+                                sessions
+                                    .as_deref()
+                                    .expect("the source registry remains guarded")
+                                    .prepare_selected_link_trace_source_clear(observer, source)
+                            })
+                            .transpose()
+                            .map_err(|error| {
+                                Box::new(error) as crate::host_attachment::HostPanic
+                            })?;
                         let committed =
                             dreamvm_process::commit_prepared_resident_link_delivery_with(
                                 &mut self.context,
@@ -37055,10 +37067,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 permit,
                                 |owner| {
                                     if let Some(source) = source {
-                                        let flags = sessions
+                                        sessions
                                             .as_deref_mut()
                                             .expect("the original source sessions remain qualified")
                                             .commit_selected_link_trace_source(observer, source);
+                                        let flags = source_flags.expect(
+                                            "the source flags were qualified before enqueue",
+                                        );
                                         use dreamvm_process::ResidentOwner;
                                         owner
                                             .with_resident_mut(observer, |process| {
@@ -37069,6 +37084,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                             );
                                     }
                                     parent_commit(owner);
+                                    drop(sessions.take());
                                 },
                             )?;
                         match committed {
@@ -37083,6 +37099,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             }
                             Outcome::Rejected(original) => {
                                 *delivery = Some(original);
+                                drop(sessions.take());
                                 let committed =
                                     dreamvm_process::commit_prepared_resident_link_delivery_with(
                                         &mut self.context,
@@ -37113,6 +37130,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                     }
                     PreparedSelectedCallerLinkRoute::Immediate(delivery) => {
+                        drop(sessions.take());
                         match dreamvm_process::commit_prepared_resident_link_delivery_with(
                             &mut self.context,
                             delivery
@@ -71486,6 +71504,25 @@ impl ProcessKernel {
                     progressed = true;
                     break;
                 }
+            }
+
+            #[cfg(feature = "beam")]
+            if self
+                .with_resident(pid, |process| {
+                    process.inbox.next_signal_is_selected_trace_change()
+                })
+                .unwrap_or(false)
+                && self
+                    .with_beam_task_mut(pid, |task| {
+                        matches!(task.pending_resident_materialization.as_ref(),
+                        Some(crate::task::PendingResidentMaterialization::RootlessTrace(pending))
+                            if pending.relationship_call.is_some())
+                    })
+                    .unwrap_or(false)
+            {
+                // PID trace/3 takes target MAIN in OTP-29.0.5. It cannot mutate
+                // this source while its original link BIF is awaiting callbacks.
+                break;
             }
 
             #[cfg(feature = "beam")]

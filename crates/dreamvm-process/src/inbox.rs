@@ -14253,6 +14253,25 @@ impl Inbox {
             .unwrap_or(false)
     }
 
+    /// Whether the next serviceable signal requires the actor's MAIN boundary.
+    /// The request and its immutable source remain at the original arrival seat.
+    #[doc(hidden)]
+    pub fn next_signal_is_selected_trace_change(&self) -> bool {
+        if !self.high_prio.is_empty() || self.signal_count == 0 {
+            return false;
+        }
+        self.entries
+            .iter()
+            .skip(self.signal_floor)
+            .find_map(|entry| match entry {
+                InboxEntry::Signal(signal) => {
+                    Some(matches!(&**signal, Signal::SelectedTraceChange { .. }))
+                }
+                InboxEntry::Message { .. } => None,
+            })
+            .unwrap_or(false)
+    }
+
     fn next_selected_trace_change_mut(&mut self) -> Option<&mut crate::SelectedTraceChangeRequest> {
         if !self.high_prio.is_empty() || self.signal_count == 0 {
             return None;

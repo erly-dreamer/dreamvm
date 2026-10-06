@@ -4522,3 +4522,11 @@ link enqueue and applies it later without revalidating the source trace row.
 A bulk trace clear does not drain that queued state before clearing current
 rows (`erl_bif_trace.c`). Target consumption therefore does not extend sender
 lifecycle admission.
+
+An unfinished local Link call in RootlessTrace retains the actor MAIN boundary
+for selected trace-change visits. The original request stays at its arrival
+seat until sender completion, matching OTP-29.0.5 PID trace/3's target MAIN
+lock. Source clearing qualifies current membership, aggregate flags and
+nonwrapping revisions before enqueue. Explicitly destroyed sessions are
+ignored without changing already queued target inheritance. The accepted
+sender closure releases its SessionMap guard before arrival wake handling.
