@@ -5012,8 +5012,13 @@ impl Scheduler {
                     // into the resident Inbox, or a posted notice may still own it.
                     // General Service folds either FIFO before user execution.
                     // Suspension remains arrival ordered, never high priority.
-                    if active_kernel.process().has_pending_signals()
-                        || active_kernel.has_current_staged_arrival()
+                    // A retained receive coordinate must settle before an
+                    // ordinary prefix can mutate its Inbox generation. Terminal
+                    // signals still preempt that original task.
+                    if (terminal_signal_pending
+                        || !task.interp.has_active_resident_receive_candidate())
+                        && (active_kernel.process().has_pending_signals()
+                            || active_kernel.has_current_staged_arrival())
                     {
                         active_kernel.process_mut().status = ProcessStatus::Waiting;
                         selected_signal_service.replace(Some(erl_pid.clone()));

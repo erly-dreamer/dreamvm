@@ -74233,6 +74233,7 @@ impl ProcessKernel {
         // Ordinary folds remove physical Inbox seats. Preserve the exact
         // selected receive coordinate until its original task commits removal.
         // Direct kill keeps the preceding out-of-band path.
+        #[cfg(feature = "beam")]
         if self
             .with_beam_task(pid, |task| {
                 task.interp.has_active_resident_receive_candidate()

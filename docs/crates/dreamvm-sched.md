@@ -4863,7 +4863,9 @@ A retained BEAM receive candidate excludes ordinary parked front consumers
 until its original task settles that exact coordinate. Arrival publication
 may append messages, but discarding even an unrelated signal changes physical
 Inbox generation. The service wake resumes the original task before such a
-fold; exact generation and lane checks remain mandatory. Direct kill keeps
-its existing out-of-band precedence through both exclusion and wake checks.
+fold. Slot admission lets that same candidate execute with the ordinary
+prefix untouched, instead of parking again on the deferred signal. Exact
+generation and lane checks remain mandatory. Direct kill keeps its existing
+out-of-band precedence through exclusion, wake and slot admission checks.
 Once removal or abort retires the candidate, the unchanged ordinary signal
 FIFO becomes eligible again.
