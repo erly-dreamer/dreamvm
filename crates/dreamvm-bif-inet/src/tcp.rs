@@ -134,30 +134,40 @@ impl TcpRegistry {
         Ok(())
     }
 
-    /// Publish a weak locator into the already admitted original derived row.
-    /// No capacity or ownership admission occurs here.
+    /// Lend only the original admitted empty derived slot. Qualification and
+    /// registry lock acquisition happen before the callback's lifecycle loan.
     ///
     /// # Errors
-    /// Returns the unchanged locator if its original empty row is unavailable.
+    /// Returns foreign identity or unavailable/occupied original row refusal.
+    ///
+    /// # Panics
+    /// Panics on framework registry poisoning or a callback panic.
     #[doc(hidden)]
-    pub fn publish_classic_locator(
+    pub fn with_prepared_classic_locator_publication<R>(
         &self,
         port: &dreamvm_term::Port,
-        locator: crate::ClassicPortLocator,
-    ) -> Result<(), crate::ClassicPortLocator> {
+        domain: &dreamvm_term::VmIdentityDomain,
+        publish: impl FnOnce(crate::PreparedClassicLocatorPublication<'_>) -> R,
+    ) -> Result<R, crate::ClassicLocatorAdmissionFailure> {
+        use crate::ClassicLocatorAdmissionFailure as Failure;
+        if port.local_parts(domain).is_none() {
+            return Err(Failure::ForeignIdentity);
+        }
         let mut rows = self
             .classic_ports
             .lock()
             .expect("classic locator registry poisoned");
-        let Some((domain, slot)) = rows.get_mut(port) else {
-            return Err(locator);
+        let Some((original_domain, slot)) = rows.get_mut(port) else {
+            return Err(Failure::Occupied);
         };
-        if port.local_parts(domain).is_none() || !locator.matches_port(port) || slot.is_some() {
-            return Err(locator);
+        if !original_domain.same_vm(domain) {
+            return Err(Failure::ForeignIdentity);
         }
-        // Do not upgrade or independently reinterpret membership at publication.
-        *slot = Some(locator);
-        Ok(())
+        if slot.is_some() {
+            return Err(Failure::Occupied);
+        }
+        let credit = crate::classic_birth::PreparedClassicLocatorPublication::new(slot);
+        Ok(publish(credit))
     }
 
     /// Resolve a derived locator only after exact current-VM qualification.

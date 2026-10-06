@@ -567,6 +567,8 @@ impl Scheduler {
     ) -> std::thread::Result<()> {
         let pid = prepared.pid().clone();
         if !prepared.scheduler_cleanup_complete() {
+            let classic = prepared.cancel_classic_birth_before_close(&mut self.io.port_table);
+            prepared.retain_preclose_panic(classic);
             let immediate_halt = matches!(
                 self.env.halt_cell.get(),
                 Some((_, crate::environment::HaltKind::Immediate))
@@ -655,6 +657,8 @@ impl Scheduler {
                 .as_portable_atom()
                 .is_some_and(|atom| matches!(atom.as_str(), "normal" | "shutdown"));
         if !prepared.scheduler_cleanup_complete() {
+            let classic = prepared.cancel_classic_birth_before_close(&mut self.io.port_table);
+            prepared.retain_preclose_panic(classic);
             let (ready, incident) =
                 crate::process_kernel::ProcessKernel::prepare_preclose_selected_exit_traces(
                     &mut self.io.port_table,
@@ -800,6 +804,8 @@ impl Scheduler {
                 .as_portable_atom()
                 .is_some_and(|atom| matches!(atom.as_str(), "normal" | "shutdown"));
         if !prepared.scheduler_cleanup_complete() {
+            let classic = prepared.cancel_classic_birth_before_close(&mut self.io.port_table);
+            prepared.retain_preclose_panic(classic);
             let (ready, incident) =
                 crate::process_kernel::ProcessKernel::prepare_preclose_selected_exit_traces(
                     &mut self.io.port_table,

@@ -43422,6 +43422,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         armed: ArmedResidentPortSettlementRequest,
     ) -> std::thread::Result<()> {
+        self.disarm_direct_port_call(armed).retire()
+    }
+
+    /// Restore the same request after an uncommitted publication is revoked.
+    #[doc(hidden)]
+    pub fn disarm_direct_port_call(
+        &mut self,
+        armed: ArmedResidentPortSettlementRequest,
+    ) -> ResidentPortSettlementRequest {
         let request = armed.request;
         debug_assert!(self.validate_direct_port_call(&request).is_ok());
         if request.tail {
@@ -43429,7 +43438,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             assert!(!self.direct_tail_return_after_yielding);
             self.direct_tail_return_pending = false;
         }
-        request.retire()
+        request
     }
 
     fn direct_port_argument_word(

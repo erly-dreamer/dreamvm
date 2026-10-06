@@ -1,5 +1,14 @@
 # dreamvm-sched
 
+Classic birth cancellation withdraws the original cold purpose before Task
+close. It aborts the original worker, removes only its derived weak row using
+the captured domain, and rolls back the exact unpublished table reservation.
+Ordinary preclose, adopted Halt and Scheduler teardown use the same retained
+source custody; installed closing bodies require their original close claim.
+Each source retires independently after all resident loans, and the lifecycle
+permit releases last. A published Live seat follows canonical owner close
+rather than unpublished rollback.
+
 Classic socket birth uses the existing materialization seat for the original
 port request, canonical admission, lifecycle permit and original worker or completed
 source. The admission alone retains the original birth activity token. Existing
@@ -4557,3 +4566,15 @@ owner waits also observe the coordinator notification after restoration.
 After acknowledgement, ordinary arrival service is withheld along with
 opcodes. The dedicated exclusive visit and stronger terminal lane remain
 unjoined, so the public bulk trace mapper stays inactive.
+
+Classic socket birth progresses through the original materialization purpose
+outside its invoking resident and heap loans. Lifecycle admission precedes the
+canonical Pending port seat and its exact `+Q` reservation; the derived weak
+lookup row is admitted before polling the original host plan. Gathering keeps
+the same request and plan for retry. The worker uses the original caller's
+current directory generation and existing HostOp sender, and the task purpose
+is restored before queued completions drain. Early failures keep their source
+plan with the selected error until publication. Successful publication activates
+the original dormant result outside loans, then independently retires the
+original sources before releasing the lifecycle permit. The canonical Live
+seat continues to own the same backing throughout this cleanup.

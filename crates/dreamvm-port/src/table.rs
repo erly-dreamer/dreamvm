@@ -258,6 +258,13 @@ pub struct PreparedClassicPortAdmission {
 }
 
 impl PreparedClassicPortAdmission {
+    /// Whether the original unpublished reservation still requires rollback.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_pending(&self) -> bool {
+        self.live_reservation.is_some()
+    }
+
     /// Retire each source after exact table commit or rollback and all loans.
     ///
     /// # Errors
@@ -2619,6 +2626,7 @@ impl PortTable {
         &self,
         admission: &mut PreparedClassicPortAdmission,
         resource: &dreamvm_term::ResourceRef,
+        route: &dreamvm_bif_inet::ClassicBirthRegistry,
     ) -> Result<(), PortIdentityError> {
         self.classic_admission_key(admission)?;
         if let Some(staged) = &admission.staged_resource {
@@ -2630,6 +2638,9 @@ impl PortTable {
         }
         let classic = dreamvm_bif_inet::ClassicPortResource::from_resource_ref(
             resource,
+            route.clone(),
+            admission.port.clone(),
+            admission.identity_domain().clone(),
             Arc::clone(&admission.monitors),
             Arc::clone(&admission.deliveries),
         )
@@ -2710,6 +2721,23 @@ impl PortTable {
             }
             _ => None,
         })
+    }
+
+    /// Borrow the staged allocation's weak locator before scalar publication.
+    ///
+    /// # Errors
+    /// Returns a typed refusal for an unqualified or unstaged admission.
+    #[doc(hidden)]
+    pub fn prepared_classic_port_locator(
+        &self,
+        admission: &PreparedClassicPortAdmission,
+    ) -> Result<dreamvm_bif_inet::ClassicPortLocator, PortIdentityError> {
+        self.classic_admission_key(admission)?;
+        let resource = admission
+            .staged_resource
+            .as_ref()
+            .ok_or(PortIdentityError::NonLocalPort)?;
+        Ok(resource.downgrade(admission.port.clone(), self.identity_domain.clone()))
     }
 
     /// Remove only the original unpublished seat at its owning scheduler.

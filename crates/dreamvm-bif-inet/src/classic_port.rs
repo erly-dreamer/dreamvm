@@ -21,6 +21,9 @@ enum ClassicResource {
 #[doc(hidden)]
 pub struct ClassicPortResource {
     resource: ClassicResource,
+    route: crate::ClassicBirthRegistry,
+    port: dreamvm_term::Port,
+    identity_domain: dreamvm_term::VmIdentityDomain,
     monitors: std::sync::Arc<crate::monitor::InetMonitorRegistry>,
     deliveries: std::sync::Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
 }
@@ -102,6 +105,9 @@ impl ClassicPortResource {
     #[must_use]
     pub fn from_resource_ref(
         reference: &ResourceRef,
+        route: crate::ClassicBirthRegistry,
+        port: dreamvm_term::Port,
+        identity_domain: dreamvm_term::VmIdentityDomain,
         monitors: std::sync::Arc<crate::monitor::InetMonitorRegistry>,
         deliveries: std::sync::Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
     ) -> Option<Self> {
@@ -115,6 +121,9 @@ impl ClassicPortResource {
             )
         };
         Some(Self {
+            route,
+            port,
+            identity_domain,
             resource,
             monitors,
             deliveries,
@@ -202,6 +211,19 @@ impl ClassicPortResource {
                 }
             }
         };
+        // Remove the derived lookup before callbacks, using the original
+        // admitted domain even when teardown has sealed live qualification.
+        let mut removed = None;
+        contain(&mut || {
+            removed = match &self.route {
+                crate::ClassicBirthRegistry::Tcp(route) => {
+                    route.remove_classic_locator(&self.port, &self.identity_domain)
+                }
+                crate::ClassicBirthRegistry::Udp(route) => {
+                    route.remove_classic_locator(&self.port, &self.identity_domain)
+                }
+            };
+        });
         match &self.resource {
             ClassicResource::Connected(resource) => {
                 if let Ok((inner, delivery)) =
@@ -238,9 +260,86 @@ impl ClassicPortResource {
                 reason,
             )
         });
+        contain(&mut || drop(removed.take()));
         match incident {
             Some(incident) => Err(incident),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn canonical_close_removes_weak_lookup_while_backing_survives_vm_sealing() {
+        let runtime = tokio::runtime::Runtime::new().expect("socket runtime");
+        let _entered = runtime.enter();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let identity_owner = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+        let port = domain.mint_port(1).expect("original port");
+        let owner = domain.mint_pid(1, 0).expect("original owner");
+        let route = Arc::new(crate::tcp::TcpRegistry::new());
+        route
+            .prepare_classic_locator(port.clone(), &domain)
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let source = dreamvm_resources::port_profile::PortActivitySource::new(
+            port.clone(),
+            dreamvm_resources::port_profile::PortProfileJournal::new(Arc::new(
+                tokio::sync::Notify::new(),
+            )),
+        );
+        let resource = Resource::new_unregistered(
+            ListenerState::new(
+                crate::resource::ListenerKind::Tcp(Arc::new(listener)),
+                crate::resource::Endpoint::Inet(address),
+                Some(owner),
+                crate::resource::SoftOpts::default(),
+                Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+            )
+            .with_classic_activity(source),
+        );
+        let external = resource.as_resource_ref();
+        let canonical = ClassicPortResource::from_resource_ref(
+            &external,
+            crate::ClassicBirthRegistry::Tcp(Arc::clone(&route)),
+            port.clone(),
+            domain.clone(),
+            Arc::new(crate::InetMonitorRegistry::new_in_domain(domain.clone())),
+            Arc::new(
+                dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(domain.clone()),
+            ),
+        )
+        .expect("same canonical resource");
+        let locator = canonical.downgrade(port.clone(), domain.clone());
+        route
+            .with_prepared_classic_locator_publication(&port, &domain, |credit| {
+                credit.commit(locator)
+            })
+            .unwrap();
+        assert!(route.classic_resource(&port).unwrap().ptr_eq(&external));
+        let foreign = dreamvm_term::VmIdentityDomain::new();
+        let foreign_port = foreign.mint_port(1).unwrap();
+        assert_eq!(port, foreign_port);
+        drop(identity_owner);
+        assert!(
+            route
+                .remove_classic_locator(&foreign_port, &foreign)
+                .is_none()
+        );
+        canonical
+            .close_with_reason(&dreamvm_term::OwnedTerm::portable_atom(
+                erly_symbols::Atom::known("normal"),
+            ))
+            .unwrap();
+        assert!(route.remove_classic_locator(&port, &domain).is_none());
+        assert!(resource.with_value(ListenerState::owner).is_ok());
+        assert!(canonical.as_resource_ref().ptr_eq(&external));
     }
 }

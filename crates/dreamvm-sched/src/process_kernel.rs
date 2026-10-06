@@ -3260,6 +3260,8 @@ pub(crate) enum RunningSelectedProcessBifSettlement {
 // allocating after effects or during exact-owner restoration.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningSelectedPortSettlement {
+    /// Original classic birth moves to postlease admission in the same task.
+    ClassicBirth(crate::task::PendingResidentClassicBirth),
     /// Resume the original call after one bounded source detach step.
     Retry {
         request: dreamvm_interp::ResidentPortSettlementRequest,
@@ -9168,6 +9170,21 @@ pub(crate) enum PendingSelectedResidentTerminal {
 }
 
 impl PendingSelectedResidentTerminal {
+    /// Move root-free original birth sources without retiring them in a Store
+    /// loan. Installed closing claims are separately qualified by that Store.
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_classic_birth_retirement(
+        &mut self,
+    ) -> Option<crate::task::PendingResidentClassicBirth> {
+        let prepared = match self {
+            Self::Admission(_) => return None,
+            Self::Prepare { prepared, .. } | Self::LivePanic { prepared, .. } => prepared,
+            Self::DeferredOverride { prepared, .. }
+            | Self::PreparedContainment { prepared, .. } => &mut prepared.prepared,
+        };
+        take_classic_birth_retirement(&mut prepared.cleanup.trace_callback_retirement)
+    }
+
     #[cfg(feature = "beam")]
     pub(crate) fn schedule_exit_state(&self) -> (dreamvm_process::DirectoryGeneration, bool, bool) {
         let (prepared, cleanup_complete) = match self {
@@ -11487,6 +11504,24 @@ impl std::ops::DerefMut for PreparedSelectedResidentTerminal {
 }
 
 impl PreparedSelectedResidentTerminal {
+    /// Extract only this terminal's original root-free classic birth sources.
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_classic_birth_retirement(
+        &mut self,
+    ) -> Option<crate::task::PendingResidentClassicBirth> {
+        take_classic_birth_retirement(&mut self.prepared.cleanup.trace_callback_retirement)
+    }
+
+    /// Cancel the original birth withdrawn before execution-holder projection.
+    /// This runs after the terminal's resident loan ends and before close.
+    #[cfg(feature = "beam")]
+    pub(crate) fn cancel_classic_birth_before_close(
+        &mut self,
+        table: &mut dreamvm_port::PortTable,
+    ) -> std::thread::Result<()> {
+        cancel_classic_birth_retirement(&mut self.prepared.cleanup.trace_callback_retirement, table)
+    }
+
     /// Advance global-table fixation release outside any resident lease.
     /// Each completed or stale table receipt retires before the next slice,
     /// keeping rollback storage independent of writer churn or table count.
@@ -12235,6 +12270,38 @@ impl std::ops::DerefMut for PreparedResidentTerminalClose {
         &mut self.record
     }
 }
+/// Withdraw only root-free classic sources from their existing cleanup seat.
+#[cfg(feature = "beam")]
+fn take_classic_birth_retirement(
+    retirement: &mut Option<crate::task::ResidentMaterializationSeat>,
+) -> Option<crate::task::PendingResidentClassicBirth> {
+    if !matches!(
+        retirement.as_ref().and_then(|seat| seat.as_ref()),
+        Some(crate::task::PendingResidentMaterialization::ClassicBirth(_))
+    ) {
+        return None;
+    }
+    let mut seat = retirement
+        .take()
+        .expect("qualified classic retirement keeps its seat");
+    let Some(crate::task::PendingResidentMaterialization::ClassicBirth(pending)) = seat.take()
+    else {
+        unreachable!("qualified classic retirement keeps its original purpose")
+    };
+    Some(pending)
+}
+
+#[cfg(feature = "beam")]
+fn cancel_classic_birth_retirement(
+    retirement: &mut Option<crate::task::ResidentMaterializationSeat>,
+    table: &mut dreamvm_port::PortTable,
+) -> std::thread::Result<()> {
+    match take_classic_birth_retirement(retirement) {
+        Some(pending) => pending.cancel_and_retire(table),
+        None => Ok(()),
+    }
+}
+
 impl PreparedResidentTerminal {
     fn with_record(
         mut cleanup: PreparedResidentTerminalCleanupOwner,
@@ -12265,6 +12332,26 @@ impl PreparedResidentTerminal {
     }
 }
 impl SelectedResidentHalt {
+    /// Preserve the first postlease cleanup incident through physical close.
+    #[cfg(feature = "beam")]
+    pub(crate) fn retain_preclose_panic(&mut self, result: std::thread::Result<()>) {
+        retain_first_panic(result, &mut self.record.holder_drop_panic);
+    }
+
+    /// An ordinary prepared exit adopted by Halt keeps the same cold cohort.
+    #[cfg(feature = "beam")]
+    pub(crate) fn cancel_adopted_classic_birth(
+        &mut self,
+        table: &mut dreamvm_port::PortTable,
+    ) -> std::thread::Result<()> {
+        match self.cleanup.as_mut() {
+            Some(cleanup) => {
+                cancel_classic_birth_retirement(&mut cleanup.trace_callback_retirement, table)
+            }
+            None => Ok(()),
+        }
+    }
+
     fn into_close(self) -> PreparedResidentTerminalClose {
         let cleanup = self.cleanup.map_or_else(
             PreparedResidentTerminalCleanup::empty,
@@ -12295,6 +12382,7 @@ impl PreparedResidentTerminal {
                             | crate::task::PendingResidentMaterialization::NameRegistry(_)
                             | crate::task::PendingResidentMaterialization::RootlessTrace(_)
                             | crate::task::PendingResidentMaterialization::LocalSpawn(_)
+                            | crate::task::PendingResidentMaterialization::ClassicBirth(_)
                             | crate::task::PendingResidentMaterialization::FailedNativeBuild(_)
                     )
                 ) {
@@ -41695,6 +41783,154 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         clippy::too_many_arguments,
         reason = "the caller roots, port owner, runtime handle and profile publication retain distinct authorities"
     )]
+    /// Build the original classic result before its allocation-free publication.
+    /// Retry retains the same call, pending seat, host result and admission.
+    pub(crate) fn settle_running_classic_birth(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        table: &mut dreamvm_port::PortTable,
+        mut pending: crate::task::PendingResidentClassicBirth,
+    ) -> RunningResidentMaterialization<
+        crate::task::PendingResidentClassicBirth,
+        dreamvm_interp::ResidentStatelessBifFailure,
+    > {
+        use crate::task::PendingResidentClassicBirthPhase as Phase;
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        let Phase::Completed {
+            admission,
+            route,
+            result: Ok(prepared),
+            ..
+        } = &mut pending.phase
+        else {
+            return RunningResidentMaterialization::Retry(pending);
+        };
+        if table
+            .prepare_classic_port_resource(admission, prepared.resource(), route)
+            .is_err()
+        {
+            task.pending_resident_materialization.set(Some(
+                crate::task::PendingResidentMaterialization::ClassicBirth(pending),
+            ));
+            return RunningResidentMaterialization::Fatal(Failure::TerminalInstall);
+        }
+        let locator = match table.prepared_classic_port_locator(admission) {
+            Ok(locator) => locator,
+            Err(_) => {
+                task.pending_resident_materialization.set(Some(
+                    crate::task::PendingResidentMaterialization::ClassicBirth(pending),
+                ));
+                return RunningResidentMaterialization::Fatal(Failure::TerminalInstall);
+            }
+        };
+        let port = admission.port().clone();
+        let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+            if !roots.is_empty() {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+            let port = builder.port(port)?;
+            let result = builder.tuple(&[ok, port])?;
+            builder.select_result(result)
+        });
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(_) => return RunningResidentMaterialization::Retry(pending),
+        };
+        let built =
+            match self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new()) {
+                Ok(built) if !built.retirement_incident => built.built,
+                Ok(_) => {
+                    task.pending_resident_materialization.set(Some(
+                        crate::task::PendingResidentMaterialization::ClassicBirth(pending),
+                    ));
+                    return RunningResidentMaterialization::Fatal(Failure::TerminalInstall);
+                }
+                Err(_) => return RunningResidentMaterialization::Retry(pending),
+            };
+        let request = pending.request.take().expect("one original classic call");
+        let armed = match task.interp.arm_direct_port_call(request) {
+            Ok(armed) => armed,
+            Err((failure, request)) => {
+                pending.request = Some(request);
+                task.pending_resident_materialization.set(Some(
+                    crate::task::PendingResidentMaterialization::ClassicBirth(pending),
+                ));
+                return RunningResidentMaterialization::Fatal(failure);
+            }
+        };
+        let mut armed = Some(armed);
+        let mut built = Some(built);
+        let mut locator = Some(locator);
+        let Phase::Completed {
+            admission,
+            lifecycle,
+            route,
+            ..
+        } = &mut pending.phase
+        else {
+            unreachable!("original completed source remains retained");
+        };
+        let port = admission.port().clone();
+        let domain = admission.identity_domain().clone();
+        let committed = route
+            .with_prepared_classic_locator_publication(&port, &domain, |weak| {
+                let publish = || {
+                    if table
+                        .commit_prepared_classic_port_admission(admission)
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    weak.commit(locator.take().expect("one staged weak locator"));
+                    task.interp.finish_direct_port_return_build(
+                        armed.take().expect("one original armed call"),
+                        built.take().expect("one private original result"),
+                    );
+                    true
+                };
+                match lifecycle.as_ref() {
+                    Some(permit) => permit.with_publication(publish).unwrap_or(false),
+                    None => publish(),
+                }
+            })
+            .unwrap_or(false);
+        if !committed {
+            pending.request = Some(
+                task.interp.disarm_direct_port_call(
+                    armed
+                        .take()
+                        .expect("unpublished call retains original credit"),
+                ),
+            );
+            return RunningResidentMaterialization::Retry(pending);
+        }
+        let phase = std::mem::replace(&mut pending.phase, Phase::Withdrawn);
+        let Phase::Completed {
+            admission,
+            lifecycle,
+            route,
+            worker,
+            cancellation,
+            result: Ok(result),
+        } = phase
+        else {
+            unreachable!("published birth retains the successful original result");
+        };
+        pending.phase = Phase::Published {
+            admission,
+            lifecycle,
+            route,
+            worker,
+            cancellation,
+            result,
+        };
+        // The existing postlease purpose performs reader activation and all
+        // source retirement before releasing the original lifecycle permit.
+        RunningResidentMaterialization::Retry(pending)
+    }
+
     pub(crate) fn settle_running_direct_port_call(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -41802,6 +42038,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let mut info_activity: Option<dreamvm_port::PreparedPortInfoActivity> = None;
         let mut charge_info = false;
         let settlement = match recipe {
+            ResidentPortCallRecipe::ClassicBirth(plan) => {
+                task.pending_resident_materialization
+                    .try_admit()
+                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                return Ok(RunningSelectedPortSettlement::ClassicBirth(
+                    crate::task::PendingResidentClassicBirth {
+                        request: Some(pending_request.take()),
+                        phase: crate::task::PendingResidentClassicBirthPhase::Admission(plan),
+                    },
+                ));
+            }
             ResidentPortCallRecipe::Immediate(settlement) => settlement,
             ResidentPortCallRecipe::Ready(call) if matches!(&call, ResidentPortCall::Ports) => {
                 dreamvm_port::invoke_resident_port_call(call, port_table, handle).map_err(
@@ -50796,7 +51043,7 @@ impl ProcessKernel {
             &Cell::new(false),
             dist_buf_busy_limit,
             run,
-            |_, _| {},
+            |_, _, _| {},
         )
     }
 
@@ -50806,7 +51053,7 @@ impl ProcessKernel {
         restore_origin: &Cell<bool>,
         dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
-        halt_cleanup: impl FnOnce(&mut Self, &DreamPid),
+        halt_cleanup: impl FnOnce(&mut Self, &DreamPid, &mut SelectedResidentHalt),
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
         self.drive_selected_beam(
             None,
@@ -50825,7 +51072,7 @@ impl ProcessKernel {
         restore_origin: &Cell<bool>,
         dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
-        halt_cleanup: impl FnOnce(&mut Self, &DreamPid),
+        halt_cleanup: impl FnOnce(&mut Self, &DreamPid, &mut SelectedResidentHalt),
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
         self.drive_selected_beam(
             None,
@@ -50848,7 +51095,7 @@ impl ProcessKernel {
         restore_origin: &Cell<bool>,
         dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
-        halt_cleanup: impl FnOnce(&mut Self, &DreamPid),
+        halt_cleanup: impl FnOnce(&mut Self, &DreamPid, &mut SelectedResidentHalt),
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
         self.drive_selected_beam(
             Some((pid, address)),
@@ -50868,7 +51115,7 @@ impl ProcessKernel {
         restore_origin: &Cell<bool>,
         dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
-        halt_cleanup: impl FnOnce(&mut Self, &DreamPid),
+        halt_cleanup: impl FnOnce(&mut Self, &DreamPid, &mut SelectedResidentHalt),
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
         let Self {
             state,
@@ -60783,15 +61030,36 @@ impl ProcessKernel {
         }
     }
 
+    /// Withdraw original live or installed-closing birth sources before close.
+    /// The Store ends its exact membership/claim projection before callbacks.
+    #[cfg(feature = "beam")]
+    pub(crate) fn cancel_running_classic_birth_before_close(
+        &mut self,
+        pid: &DreamPid,
+        table: &mut dreamvm_port::PortTable,
+    ) -> std::thread::Result<()> {
+        self.residents
+            .claim_current_thread()
+            .expect("classic cleanup remains on its Store home");
+        let pending = self
+            .residents
+            .take_shutdown_classic_birth(pid)
+            .expect("classic cleanup retains exact live or closing authority");
+        match pending {
+            Some(pending) => pending.cancel_and_retire(table),
+            None => Ok(()),
+        }
+    }
+
     #[cfg(feature = "beam")]
     fn finish_beam_halt_after_lease(
         &mut self,
         mut selected: SelectedResidentHalt,
-        cleanup: impl FnOnce(&mut Self, &DreamPid),
+        cleanup: impl FnOnce(&mut Self, &DreamPid, &mut SelectedResidentHalt),
     ) {
         let pid = selected.pid.clone();
         let cleaned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            cleanup(self, &pid);
+            cleanup(self, &pid, &mut selected);
         }));
         retain_first_panic(cleaned, &mut selected.record.holder_drop_panic);
         self.finish_selected_halt_terminal(selected);
@@ -68577,6 +68845,13 @@ impl ProcessKernel {
             } => {
                 self.release_native_host_gate_for_effect(&subject, generation);
                 let op = match op {
+                    dreamvm_node_substrate::ResidentHostOp::ClassicBirthCompleted {
+                        result,
+                        ..
+                    } => {
+                        dreamvm_node_substrate::retire_classic_birth_result(result);
+                        return;
+                    }
                     dreamvm_node_substrate::ResidentHostOp::CompleteHostedExitOwned => {
                         if self.hosted_terminal_effect_matches(&subject, generation, false) {
                             self.apply_host_op(HostOp::CompleteHostedExitOwned { pid: subject });
@@ -68904,6 +69179,246 @@ impl ProcessKernel {
             HostOp::Resident { .. } => {
                 unreachable!("resident effects are generation-validated before lowering")
             }
+        }
+    }
+
+    /// Advance only the original classic birth purpose after its invoking lease.
+    /// `true` nominates retry or normal resume; `false` waits for the host lane.
+    #[cfg(feature = "beam")]
+    pub(crate) fn advance_selected_classic_birth(
+        &mut self,
+        pid: &DreamPid,
+        table: &mut dreamvm_port::PortTable,
+        monitors: std::sync::Arc<dreamvm_bif_inet::InetMonitorRegistry>,
+    ) -> Option<std::thread::Result<bool>> {
+        use crate::task::{
+            PendingResidentClassicBirth as Pending, PendingResidentClassicBirthPhase as Phase,
+            PendingResidentMaterialization as Purpose,
+        };
+        use dreamvm_bif_inet::ClassicBirthFailure as Failure;
+        let generation = self
+            .state
+            .pid_directory_handle()
+            .directory_generation(pid)?;
+        if self.resident_has_pending_owner_exit(pid) {
+            return Some(Ok(false));
+        }
+        let mut pending = self.with_beam_task_mut(pid, |task| {
+            let Some(Purpose::ClassicBirth(pending)) =
+                task.pending_resident_materialization.as_ref()
+            else {
+                return None;
+            };
+            if let Some(request) = pending.request.as_ref() {
+                if task.interp.ip != request.resume_ip()
+                    || task.interp.direct_port_source_ready(request).is_err()
+                {
+                    return None;
+                }
+            }
+            match task.pending_resident_materialization.take() {
+                Some(Purpose::ClassicBirth(pending)) => Some(pending),
+                _ => unreachable!("the original classic purpose owns this Task seat"),
+            }
+        })??;
+        let phase = std::mem::replace(&mut pending.phase, Phase::Withdrawn);
+        let nominate = match phase {
+            Phase::Admission(plan) => {
+                let lifecycle = self.state.pid_directory_handle().try_admit_lifecycle();
+                match lifecycle {
+                    Err(dreamvm_process::PidReserveError::Lifecycle(
+                        dreamvm_resources::trace_lifecycle::TraceLifecycleRefusal::Busy,
+                    )) => {
+                        pending.phase = Phase::Admission(plan);
+                        true
+                    }
+                    Err(error) => {
+                        let failure = match error {
+                            dreamvm_process::PidReserveError::Lifecycle(
+                                dreamvm_resources::trace_lifecycle::TraceLifecycleRefusal::Terminal,
+                            ) => Failure::Error(erly_symbols::Atom::known("closed")),
+                            _ => Failure::Raise(dreamvm_bif_traits::ExceptionSpec::SystemLimit),
+                        };
+                        pending.phase = Phase::Rejected { plan, failure };
+                        true
+                    }
+                    Ok(lifecycle) => {
+                        match table.prepare_classic_port_admission(
+                            pid.clone(),
+                            monitors,
+                            std::sync::Arc::clone(plan.context().deliveries()),
+                        ) {
+                            Err(error) => {
+                                pending.phase = Phase::Rejected {
+                                    plan,
+                                    failure: Failure::Error(error.atom()),
+                                };
+                                drop(lifecycle);
+                                true
+                            }
+                            Ok(mut admission) => {
+                                let weak = match plan.registry() {
+                                    dreamvm_bif_inet::ClassicBirthRegistry::Tcp(route) => route
+                                        .prepare_classic_locator(
+                                            admission.port().clone(),
+                                            admission.identity_domain(),
+                                        ),
+                                    dreamvm_bif_inet::ClassicBirthRegistry::Udp(route) => route
+                                        .prepare_classic_locator(
+                                            admission.port().clone(),
+                                            admission.identity_domain(),
+                                        ),
+                                };
+                                if let Err(error) = weak {
+                                    table.rollback_classic_port_admission(&mut admission)
+                                        .expect("the original unstarted birth rolls back its exact Pending seat");
+                                    let retirement = admission.retire();
+                                    let failure = match error {
+                                        dreamvm_bif_inet::ClassicLocatorAdmissionFailure::Allocation =>
+                                            Failure::Raise(dreamvm_bif_traits::ExceptionSpec::SystemLimit),
+                                        _ => Failure::Raise(dreamvm_bif_traits::ExceptionSpec::Badarg),
+                                    };
+                                    pending.phase = Phase::Rejected { plan, failure };
+                                    drop(lifecycle);
+                                    self.with_beam_task_mut(pid, |task| {
+                                        assert!(task.pending_resident_materialization.is_none());
+                                        task.pending_resident_materialization.set(Some(Purpose::ClassicBirth(pending)));
+                                    }).expect("the exact refused purpose returns before nominating its caller");
+                                    return Some(retirement.map(|()| true));
+                                }
+                                let effects = dreamvm_node_substrate::ResidentHostEffects::bind(
+                                    self.host_op_sender(),
+                                    pid.clone(),
+                                    generation,
+                                );
+                                let request =
+                                    pending.request.take().expect("one original birth request");
+                                // The original token is activated once before any future poll.
+                                let _ = admission.birth_activity().activate();
+                                pending = Pending::start_admitted(
+                                    request, plan, admission, lifecycle, effects,
+                                );
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+            Phase::Published {
+                admission,
+                lifecycle,
+                route,
+                worker,
+                cancellation,
+                result,
+            } => {
+                assert!(
+                    pending.request.is_none(),
+                    "result publication consumes the original call first"
+                );
+                pending.phase = Phase::Running {
+                    admission,
+                    lifecycle,
+                    route,
+                    worker,
+                    cancellation,
+                };
+                let mut first =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| result.activate()))
+                        .err();
+                retain_first_panic(pending.cancel_and_retire(table), &mut first);
+                return Some(match first {
+                    Some(incident) => Err(incident),
+                    None => Ok(true),
+                });
+            }
+            Phase::Rejected { plan, failure } if pending.request.is_none() => {
+                pending.phase = Phase::Rejected { plan, failure };
+                return Some(pending.cancel_and_retire(table).map(|()| true));
+            }
+            phase @ (Phase::Completed { .. } | Phase::Rejected { .. }) => {
+                pending.phase = phase;
+                true
+            }
+            phase => {
+                pending.phase = phase;
+                false
+            }
+        };
+        let running = matches!(&pending.phase, Phase::Running { .. });
+        self.with_beam_task_mut(pid, |task| {
+            assert!(task.pending_resident_materialization.is_none());
+            task.pending_resident_materialization
+                .set(Some(Purpose::ClassicBirth(pending)));
+        })
+        .expect("the original purpose returns before any queued host completion is drained");
+        if running {
+            self.with_resident_mut(pid, |process| process.status = ProcessStatus::TrapWaiting)
+                .expect("the admitted worker retains its exact resident");
+        }
+        Some(Ok(nominate))
+    }
+
+    /// Transfer the sole host completion to the original parked birth purpose.
+    /// Rejected sources retire only after the exact resident lease is restored.
+    #[cfg(feature = "beam")]
+    pub(crate) fn accept_classic_birth_completion(
+        &mut self,
+        caller: DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        resume_ip: usize,
+        port: dreamvm_term::Port,
+        result: Result<
+            dreamvm_bif_inet::PreparedClassicBirth,
+            dreamvm_bif_inet::ClassicBirthFailure,
+        >,
+    ) {
+        let mut source = Some(result);
+        if self
+            .state
+            .pid_directory_handle()
+            .directory_generation(&caller)
+            == Some(generation)
+            && self.residents.claim_current_thread().is_ok()
+            && let Ok(Some(mut lease)) = self.residents.lease_pid(&caller)
+        {
+            let accepted = lease
+                .with_active_beam(|scope| {
+                    let (task, _heap_scope, _store_roots, resident) = scope.into_parts();
+                    if resident.process().status != ProcessStatus::TrapWaiting
+                        || task.interp.ip != resume_ip
+                    {
+                        return false;
+                    }
+                    let Some(crate::task::PendingResidentMaterialization::ClassicBirth(pending)) =
+                        task.pending_resident_materialization.as_mut()
+                    else {
+                        return false;
+                    };
+                    match pending.accept_completion(
+                        resume_ip,
+                        &port,
+                        source.take().expect("one original host completion"),
+                    ) {
+                        Ok(()) => true,
+                        Err(rejected) => {
+                            source = Some(rejected);
+                            false
+                        }
+                    }
+                })
+                .unwrap_or(false);
+            if accepted {
+                lease.process_mut().status = ProcessStatus::Runnable;
+                let _ = lease.finish_queued(false);
+            } else {
+                lease
+                    .restore_origin()
+                    .expect("rejected completion restores original seat");
+            }
+        }
+        if let Some(rejected) = source {
+            dreamvm_node_substrate::retire_classic_birth_result(rejected);
         }
     }
 
@@ -80024,7 +80539,7 @@ mod tests {
                             active.remove_halted().expect("select transient Halt");
                             std::panic::panic_any("active Halt scope incident");
                         },
-                        |kernel, target| {
+                        |kernel, target, _halt| {
                             assert_eq!(target, &pid);
                             assert!(!cleaned.replace(true), "halt cleanup runs once");
                             let lease = kernel.residents.lease_pid(target).unwrap().expect(

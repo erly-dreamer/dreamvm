@@ -153,6 +153,10 @@ impl PendingResidentMaterialization {
             Self::LocalSpawn(pending) => !matches!(pending.phase,
                 PendingResidentLocalSpawnPhase::LifecycleAdmission { .. }
                     | PendingResidentLocalSpawnPhase::Ready),
+            Self::ClassicBirth(pending) => matches!(&pending.phase,
+                PendingResidentClassicBirthPhase::Running { lifecycle: Some(_), .. }
+                | PendingResidentClassicBirthPhase::Completed { lifecycle: Some(_), .. }
+                | PendingResidentClassicBirthPhase::Published { lifecycle: Some(_), .. }),
             Self::RootlessTrace(pending) => pending.needs_trace_lifecycle_progress(),
             _ => false,
         }
@@ -4213,6 +4217,10 @@ pub(crate) struct PendingResidentClassicBirth {
 #[allow(dead_code, reason = "kernel classic birth settlement is joined next")]
 pub(crate) enum PendingResidentClassicBirthPhase {
     Admission(dreamvm_bif_inet::ClassicBirthPlan),
+    Rejected {
+        plan: dreamvm_bif_inet::ClassicBirthPlan,
+        failure: dreamvm_bif_inet::ClassicBirthFailure,
+    },
     /// Scalar temporary after moving all owners to postlease retirement.
     Withdrawn,
     Running {
@@ -4221,6 +4229,14 @@ pub(crate) enum PendingResidentClassicBirthPhase {
         route: dreamvm_bif_inet::ClassicBirthRegistry,
         worker: tokio::task::JoinHandle<()>,
         cancellation: dreamvm_resources::cancel::CancelOnDrop,
+    },
+    Published {
+        admission: dreamvm_port::PreparedClassicPortAdmission,
+        lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
+        route: dreamvm_bif_inet::ClassicBirthRegistry,
+        worker: tokio::task::JoinHandle<()>,
+        cancellation: dreamvm_resources::cancel::CancelOnDrop,
+        result: dreamvm_bif_inet::PreparedClassicBirth,
     },
     Completed {
         admission: dreamvm_port::PreparedClassicPortAdmission,
@@ -4306,7 +4322,8 @@ impl PendingResidentClassicBirth {
         dreamvm_bif_inet::ClassicBirthFailure>> {
         if self.request.as_ref().is_none_or(|request| request.resume_ip() != resume_ip)
             || !matches!(&self.phase, PendingResidentClassicBirthPhase::Running {
-                admission, .. } if admission.port() == port)
+                admission, .. } if admission.port() == port
+                    && port.local_parts(admission.identity_domain()).is_some())
         {
             return Err(result);
         }
@@ -4331,6 +4348,73 @@ impl PendingResidentClassicBirth {
             &mut self.phase, PendingResidentClassicBirthPhase::Withdrawn))
     }
 
+    /// Cancel and retire original sources outside every execution/table loan.
+    /// The exact owning table must still retain this token's Pending seat.
+    pub(crate) fn cancel_and_retire(mut self, table: &mut dreamvm_port::PortTable)
+        -> std::thread::Result<()> {
+        let mut first = None;
+        let mut final_lifecycle = None;
+        macro_rules! retire {
+            ($operation:expr) => {
+                if let Err(incident) = $operation {
+                    if first.is_none() { first = Some(incident); }
+                    else { crate::host_attachment::retire_panic_contained(incident); }
+                }
+            };
+        }
+        let phase = std::mem::replace(&mut self.phase, PendingResidentClassicBirthPhase::Withdrawn);
+        let sources = match phase {
+            PendingResidentClassicBirthPhase::Admission(plan) => {
+                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(plan))));
+                None
+            }
+            PendingResidentClassicBirthPhase::Rejected { plan, failure } => {
+                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(plan))));
+                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(failure))));
+                None
+            }
+            PendingResidentClassicBirthPhase::Running {
+                admission, lifecycle, route, worker, cancellation,
+            } => Some((admission, lifecycle, route, worker, cancellation, None)),
+            PendingResidentClassicBirthPhase::Completed {
+                admission, lifecycle, route, worker, cancellation, result,
+            } => Some((admission, lifecycle, route, worker, cancellation, Some(result))),
+            PendingResidentClassicBirthPhase::Published {
+                admission, lifecycle, route, worker, cancellation, result,
+            } => Some((admission, lifecycle, route, worker, cancellation, Some(Ok(result)))),
+            PendingResidentClassicBirthPhase::Withdrawn => None,
+        };
+        if let Some((mut admission, lifecycle, route, worker, cancellation, result)) = sources {
+            // Abort precedes any source destruction; the worker retires its own
+            // future without resident loans. A racing queued result is rejected
+            // by the original request/generation qualification after withdrawal.
+            final_lifecycle = lifecycle;
+            worker.abort();
+            let weak = if admission.is_pending() {
+                let weak = match &route {
+                    dreamvm_bif_inet::ClassicBirthRegistry::Tcp(registry) =>
+                        registry.remove_classic_locator(admission.port(), admission.identity_domain()),
+                    dreamvm_bif_inet::ClassicBirthRegistry::Udp(registry) =>
+                        registry.remove_classic_locator(admission.port(), admission.identity_domain()),
+                };
+                table.rollback_classic_port_admission(&mut admission)
+                    .expect("original classic admission rolls back at its exact owning table");
+                weak
+            } else { None };
+            retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(weak))));
+            if let Some(result) = result {
+                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(result))));
+            }
+            retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(worker))));
+            retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(cancellation))));
+            retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(route))));
+            retire!(admission.retire());
+        }
+        if let Some(request) = self.request.take() { retire!(request.retire()); }
+        retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(final_lifecycle))));
+        first.map_or(Ok(()), Err)
+    }
+
     /// Stop an outstanding socket wait before postlease rollback. Atomic-only
     /// cooperative cancellation cannot wake an infinite accept, so abort the
     /// same original runtime task as well. Its source drops on the worker.
@@ -4338,8 +4422,10 @@ impl PendingResidentClassicBirth {
     pub(crate) fn cancel_worker(&self) {
         match &self.phase {
             PendingResidentClassicBirthPhase::Running { worker, .. }
-            | PendingResidentClassicBirthPhase::Completed { worker, .. } => worker.abort(),
+            | PendingResidentClassicBirthPhase::Completed { worker, .. }
+            | PendingResidentClassicBirthPhase::Published { worker, .. } => worker.abort(),
             PendingResidentClassicBirthPhase::Admission(_)
+            | PendingResidentClassicBirthPhase::Rejected { .. }
             | PendingResidentClassicBirthPhase::Withdrawn => {}
         }
     }

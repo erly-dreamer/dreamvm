@@ -73,6 +73,52 @@ pub enum ClassicBirthRegistry {
     Udp(Arc<crate::udp::UdpRegistry>),
 }
 
+/// Borrowed publication credit for the original admitted empty weak row.
+/// Its registry lock and exact qualification precede the lifecycle loan.
+#[doc(hidden)]
+#[must_use = "a prepared weak row credit must commit or remain unchanged"]
+pub struct PreparedClassicLocatorPublication<'slot> {
+    slot: &'slot mut Option<crate::ClassicPortLocator>,
+}
+impl<'slot> PreparedClassicLocatorPublication<'slot> {
+    pub(crate) fn new(slot: &'slot mut Option<crate::ClassicPortLocator>) -> Self {
+        debug_assert!(slot.is_none());
+        Self { slot }
+    }
+    /// Publish the original staged admission's already-qualified weak locator.
+    /// The exclusive empty slot requires no lock, lookup, allocation or drop.
+    /// The caller qualifies the locator before entering its lifecycle loan.
+    pub fn commit(self, locator: crate::ClassicPortLocator) {
+        *self.slot = Some(locator);
+    }
+}
+
+impl ClassicBirthRegistry {
+    /// Lend the exact empty weak row after acquiring its original registry lock.
+    /// The callback may enter the lifecycle loan; commit itself is scalar.
+    ///
+    /// # Errors
+    /// Returns a typed stale, foreign or occupied row refusal before callback.
+    ///
+    /// # Panics
+    /// Panics on a poisoned framework registry or if the callback panics.
+    pub fn with_prepared_classic_locator_publication<R>(
+        &self,
+        port: &Port,
+        domain: &dreamvm_term::VmIdentityDomain,
+        publish: impl FnOnce(PreparedClassicLocatorPublication<'_>) -> R,
+    ) -> Result<R, ClassicLocatorAdmissionFailure> {
+        match self {
+            Self::Tcp(registry) => {
+                registry.with_prepared_classic_locator_publication(port, domain, publish)
+            }
+            Self::Udp(registry) => {
+                registry.with_prepared_classic_locator_publication(port, domain, publish)
+            }
+        }
+    }
+}
+
 enum BirthPlan {
     Tcp(crate::tcp::ClassicTcpBirthPlan),
     Udp(crate::udp::ClassicUdpBirthPlan),

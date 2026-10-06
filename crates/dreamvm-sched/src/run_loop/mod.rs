@@ -176,6 +176,7 @@ enum PendingResidentMaterializationAttempt {
         allocation_retry: bool,
     },
     SpawnPostpublication(crate::process_kernel::PreparedRunningProcessBifContainment),
+    ClassicBirthPostlease(crate::task::PendingResidentClassicBirth),
     Retry(PendingResidentMaterialization),
     Fatal(InterpError),
 }
@@ -1371,6 +1372,18 @@ fn settle_running_non_send_materialization<'scope>(
                 }
             }
         }
+        PendingResidentMaterialization::ClassicBirth(pending) => {
+            match active_kernel.settle_running_classic_birth(
+                task, heap_scope, &mut slot.io.port_table, pending) {
+                RunningResidentMaterialization::Retry(pending) =>
+                    PendingResidentMaterializationAttempt::ClassicBirthPostlease(pending),
+                RunningResidentMaterialization::Fatal(failure) =>
+                    PendingResidentMaterializationAttempt::Fatal(
+                        InterpError::StatelessBifDispatchFailed(failure)),
+                RunningResidentMaterialization::Installed =>
+                    unreachable!("classic publication restores before source retirement"),
+            }
+        }
         PendingResidentMaterialization::LocalSpawn(pending) => {
             use crate::process_kernel::RunningSelectedProcessBifSettlement as Settlement;
             match active_kernel.settle_running_selected_remote_spawn(task, heap_scope, &mut slot.io.port_table, pending) {
@@ -2025,7 +2038,16 @@ impl BeamSlotDriver<'_> {
     }
 
     /// Close VM-owned external sources after the halting execution lease ends.
-    fn finish_halt_cleanup(&mut self, kernel: &mut crate::process_kernel::ProcessKernel, pid: &DreamPid) {
+    fn finish_halt_cleanup(
+        &mut self, kernel: &mut crate::process_kernel::ProcessKernel, pid: &DreamPid,
+        selected: &mut crate::process_kernel::SelectedResidentHalt,
+    ) {
+        if let Err(incident) = selected.cancel_adopted_classic_birth(&mut self.io.port_table) {
+            selected.retain_preclose_panic(Err(incident));
+        }
+        if let Err(incident) = kernel.cancel_running_classic_birth_before_close(pid, &mut self.io.port_table) {
+            selected.retain_preclose_panic(Err(incident));
+        }
         let port_close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.close_owned_ports(kernel, pid)
         }));
@@ -4452,6 +4474,7 @@ impl Scheduler {
             let selected_call_trace_callback = std::cell::RefCell::new(None);
             let selected_name_trace_callback = std::cell::RefCell::new(None);
             let selected_rootless_trace_callback = std::cell::RefCell::new(None);
+            let selected_classic_birth_callback = std::cell::RefCell::new(None);
 
             let selected_system_task_containment = std::cell::RefCell::new(None);
 
@@ -4465,8 +4488,8 @@ impl Scheduler {
             let restore_origin = std::cell::Cell::new(false);
             let next_same_slot = std::cell::RefCell::new(None);
             let slot = std::cell::RefCell::new(slot);
-            let halt_cleanup = |kernel: &mut crate::process_kernel::ProcessKernel, pid: &DreamPid| {
-                slot.borrow_mut().finish_halt_cleanup(kernel, pid);
+            let halt_cleanup = |kernel: &mut crate::process_kernel::ProcessKernel, pid: &DreamPid, selected: &mut crate::process_kernel::SelectedResidentHalt| {
+                slot.borrow_mut().finish_halt_cleanup(kernel, pid, selected);
             };
             let run_slice = |scope: crate::process_kernel::ActiveBeamKernelScope<'_>| {
                 let mut slot_guard = slot.borrow_mut();
@@ -5641,6 +5664,13 @@ impl Scheduler {
                                         std::mem::take(slot.deleted_modules_scratch),
                                         resume_start.map(|_| operand_materialization_elapsed),
                                     );
+                                }
+                                PendingResidentMaterializationAttempt::ClassicBirthPostlease(pending) => {
+                                    task.pending_resident_materialization.set(Some(
+                                        PendingResidentMaterialization::ClassicBirth(pending)));
+                                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                    selected_classic_birth_callback.replace(Some(erl_pid.clone()));
+                                    finish_slot!(RunResult::Waiting(erl_pid));
                                 }
                                 PendingResidentMaterializationAttempt::SpawnPostpublication(containment) => {
                                     let completion = PendingActiveBeamCompletion::new(
@@ -7569,6 +7599,13 @@ impl Scheduler {
                                     )
                                 };
                                 match settlement {
+                            Ok(crate::process_kernel::RunningSelectedPortSettlement::ClassicBirth(pending)) => {
+                                task.pending_resident_materialization.set(Some(
+                                    PendingResidentMaterialization::ClassicBirth(pending)));
+                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                selected_classic_birth_callback.replace(Some(erl_pid.clone()));
+                                finish_slot!(RunResult::Waiting(erl_pid));
+                            }
                             Ok(crate::process_kernel::RunningSelectedPortSettlement::Retry { request }) => {
                                 if task.interp.park_direct_port_request(request).is_err() {
                                     task.interp.cancel_direct_port_source();
@@ -9914,6 +9951,16 @@ impl Scheduler {
 
             if let Some(pid) = selected_send_trace_callback.borrow_mut().take() {
                 self.drive_selected_send_trace_callback(&pid);
+            }
+
+            if let Some(pid) = selected_classic_birth_callback.borrow_mut().take() {
+                match self.kernel.advance_selected_classic_birth(
+                    &pid, &mut self.io.port_table, Arc::clone(&self.env.inet_monitor_registry)) {
+                    Some(Ok(true)) => self.nominate_selected_lexical_semantic_service(&pid, 0),
+                    Some(Err(incident)) => self.terminate_process_immediately_with_incident(
+                        &pid, ExitReason::SystemLimit, incident),
+                    Some(Ok(false)) | None => {}
+                }
             }
 
             if let Some(pid) = selected_rootless_trace_callback.borrow_mut().take() {

@@ -3950,6 +3950,14 @@ impl Scheduler {
                 op,
             } => {
                 let op = match op {
+                    dreamvm_node_substrate::ResidentHostOp::ClassicBirthCompleted {
+                        resume_ip, port, result,
+                    } => {
+                        self.kernel.accept_classic_birth_completion(
+                            subject, generation, resume_ip, port, result,
+                        );
+                        return;
+                    }
                     dreamvm_node_substrate::ResidentHostOp::CompleteHostedExitOwned => {
                         if self
                             .kernel

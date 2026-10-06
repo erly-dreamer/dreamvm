@@ -87,7 +87,7 @@ mod classic_port;
 #[doc(hidden)]
 pub use classic_birth::{
     ClassicBirthContext, ClassicBirthFailure, ClassicBirthPlan, ClassicBirthRegistry,
-    ClassicLocatorAdmissionFailure, PreparedClassicBirth,
+    ClassicLocatorAdmissionFailure, PreparedClassicBirth, PreparedClassicLocatorPublication,
 };
 #[doc(hidden)]
 pub use classic_port::{ClassicPortLocator, ClassicPortResource};

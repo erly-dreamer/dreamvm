@@ -159,7 +159,7 @@ pub use host_op::{
     SelectedHostSendPreparation, SelectedHostSendSource, SelectedHostedExitAck,
     SelectedHostedExitBuildOutcome, SelectedHostedExitSource, SelectedIngressGate,
     SelectedNativeExitSource, SelectedNativeTimerDestination, SelectedOffVmCallRecipe,
-    SelectedOffVmCallRecipeSealFailure, SelectedOffVmCallSealFailure,
+    SelectedOffVmCallRecipeSealFailure, SelectedOffVmCallSealFailure, retire_classic_birth_result,
 };
 pub use native_callback::{
     NativeApplyPending, NativeCallbackError, NativeCallbackHandle, NativeCallbackReceiveError,

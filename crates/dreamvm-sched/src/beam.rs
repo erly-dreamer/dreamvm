@@ -1528,6 +1528,10 @@ impl Drop for Scheduler {
                 .shutdown_resident_pid_at_seat(seat)
                 .expect("local fixation teardown observes an exact resident seat")
             {
+                retain_first_panic(
+                    self.kernel.cancel_running_classic_birth_before_close(&pid, &mut self.io.port_table),
+                    &mut first_panic,
+                );
                 if matches!(
                     self.env.halt_cell.get(),
                     Some((_, crate::environment::HaltKind::Immediate))

@@ -1,5 +1,11 @@
 # `dreamvm-bif-inet`
 
+Canonical classic weak publication borrows the already reserved empty slot.
+Its original registry lock and VM qualification precede the lifecycle loan;
+commit only moves the staged weak locator into that slot. Cancellation uses
+the original captured domain for exact row removal after sealing, while live
+lookup and publication still require current local identity admission.
+
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 `dreamvm-bif-inet` is DREAM's native host for Erlang's socket APIs. It backs

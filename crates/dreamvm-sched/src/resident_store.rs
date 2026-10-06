@@ -3153,6 +3153,86 @@ impl ResidentStore {
         .map(Option::flatten)
     }
 
+    /// Withdraw root-free classic birth sources before final shutdown.
+    /// Reuse the exact live or installed closing proof used for on-load effects;
+    /// this does not reopen a closing directory or remove execution roots.
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_shutdown_classic_birth(
+        &mut self,
+        pid: &Pid,
+    ) -> Result<Option<crate::task::PendingResidentClassicBirth>, ResidentSeatError> {
+        self.require_home()?;
+        if self.recovery.is_some() {
+            return Err(ResidentSeatError::RecoveryPending);
+        }
+        let key = ResidentKey::from_pid(&self.identity_domain, pid)
+            .ok_or(ResidentSeatError::ForeignPid)?;
+        let Some(slot_id) = self.index.get(&key).copied() else {
+            return Ok(None);
+        };
+        let slot = self
+            .arena
+            .get(slot_id.index())
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if slot.key != key {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        let body = slot
+            .body
+            .as_ref()
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if &body.process.pid != pid {
+            return Err(ResidentSeatError::ProcessIdentity);
+        }
+        let prepared = body
+            .pending_owner_exit
+            .as_ref()
+            .and_then(crate::process_kernel::PendingSelectedResidentTerminal::prepared_closing)
+            .or(body.deferred_owner_exit.as_ref());
+        if let Some(prepared) = prepared {
+            let closing = prepared.closing_resident();
+            if closing.address.slot != slot_id || closing.address.key != key {
+                return Err(ResidentSeatError::StaleDirectory);
+            }
+            self.prevalidate_closing_installed(
+                closing.address,
+                closing,
+                prepared.closing_owner_exit(),
+            )?;
+        } else {
+            self.current_address(slot_id)?;
+        }
+        let body = self.arena[slot_id.index()]
+            .body
+            .as_mut()
+            .expect("the exact qualified classic body remains installed");
+        if let Some(pending) = body.pending_owner_exit.as_mut().and_then(
+            crate::process_kernel::PendingSelectedResidentTerminal::take_classic_birth_retirement,
+        ) {
+            return Ok(Some(pending));
+        }
+        if let Some(pending) = body.deferred_owner_exit.as_mut().and_then(
+            crate::process_kernel::PreparedSelectedResidentTerminal::take_classic_birth_retirement,
+        ) {
+            return Ok(Some(pending));
+        }
+        let ResidentExecution::Active(ActiveExecution::Beam(task)) = &mut body.execution else {
+            return Ok(None);
+        };
+        if !matches!(
+            task.pending_resident_materialization.as_ref(),
+            Some(crate::task::PendingResidentMaterialization::ClassicBirth(_))
+        ) {
+            return Ok(None);
+        }
+        let Some(crate::task::PendingResidentMaterialization::ClassicBirth(pending)) =
+            task.pending_resident_materialization.take()
+        else {
+            unreachable!("qualified classic Task retains its original purpose")
+        };
+        Ok(Some(pending))
+    }
+
     /// Count active BEAM task residents while the owner is between slots.
     #[cfg(feature = "beam")]
     pub(crate) fn beam_task_count(&self) -> usize {
