@@ -8061,6 +8061,10 @@ enum StagedSignalKind {
         fence: dreamvm_resources::ResidentIntrospectReplyFence,
     },
 
+    PrimitivePortConnectGrant {
+        /// Same original weak provider permission, graph credit and completion.
+        grant: dreamvm_resources::inet_control::SelectedPrimitivePortConnectGrant,
+    },
     InetControlOwnerGrant {
         grant: dreamvm_resources::inet_control::SelectedInetControlGrant,
     },
@@ -8169,6 +8173,9 @@ impl StagedSignalKind {
                 let _: &dreamvm_resources::ResidentIntrospectReplyFence = fence;
             }
 
+            Self::PrimitivePortConnectGrant { grant } => {
+                let _: &dreamvm_resources::inet_control::SelectedPrimitivePortConnectGrant = grant;
+            }
             Self::InetControlOwnerGrant { grant } => {
                 let _: &dreamvm_resources::inet_control::SelectedInetControlGrant = grant;
             }
@@ -8270,6 +8277,9 @@ impl StagedSignal {
             }),
             StagedSignalKind::IntrospectReply { fence } => {
                 ResidentStagedSignal::Identity(Signal::IntrospectReply { fence })
+            }
+            StagedSignalKind::PrimitivePortConnectGrant { grant } => {
+                ResidentStagedSignal::Identity(Signal::PrimitivePortConnectGrant { grant })
             }
             StagedSignalKind::InetControlOwnerGrant { grant } => {
                 ResidentStagedSignal::Identity(Signal::InetControlOwnerGrant { grant })
@@ -8392,6 +8402,9 @@ impl StagedSignal {
                 observe_self_as_running,
             },
             Signal::IntrospectReply { fence } => StagedSignalKind::IntrospectReply { fence },
+            Signal::PrimitivePortConnectGrant { grant } => {
+                StagedSignalKind::PrimitivePortConnectGrant { grant }
+            }
             Signal::InetControlOwnerGrant { grant } => {
                 StagedSignalKind::InetControlOwnerGrant { grant }
             }

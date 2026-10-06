@@ -3440,6 +3440,38 @@ impl PreparedResidentDeliveryRoute {
             .map_err(|(route, _recipe)| route)
     }
 
+    /// Bind the original source-free primitive connect effect without losing it
+    /// when signal carrier admission refuses.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original grant and route"
+    )]
+    pub fn prepare_primitive_port_connect_grant(
+        self,
+        grant: dreamvm_resources::inet_control::SelectedPrimitivePortConnectGrant,
+    ) -> Result<
+        PreparedResidentSignalDelivery,
+        (
+            PreparedResidentDeliveryRoute,
+            dreamvm_resources::inet_control::SelectedPrimitivePortConnectGrant,
+        ),
+    > {
+        let batch = match crate::inbox::PreparedResidentSignalBatch::try_identity_recover(
+            crate::Signal::PrimitivePortConnectGrant { grant },
+        ) {
+            Ok(batch) => batch,
+            Err((_, crate::Signal::PrimitivePortConnectGrant { grant })) => {
+                return Err((self, grant));
+            }
+            Err((_, _)) => unreachable!("inet grant recovery preserves its exact signal"),
+        };
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
     /// Bind one selected classic-inet owner grant without losing its passive
     /// provider source when signal-carrier allocation refuses admission.
     #[doc(hidden)]

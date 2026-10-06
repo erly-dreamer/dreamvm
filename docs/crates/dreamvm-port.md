@@ -657,3 +657,12 @@ change, and only then publish its successful terminal. Graph link publication
 and bang Connected notices follow the successful owner update. Bang connect
 retains the existing distinction that it changes ownership without adding a
 link endpoint.
+
+Primitive classic owner transfer projects only the original graph credit and
+weak provider permission into its target grant. The original caller retains
+the same prepared connect token for result or Connected publication. Target
+service requires the exact Environment delivery lender, verifies the original
+Live graph row, and temporarily upgrades the typed weak resource inside that
+loan. Its completion carries actual acceptance and profile capture so origin
+publication cannot replay the owner effect. Caller parking and target signal
+service must join this foundation before ordinary classic birth activates.

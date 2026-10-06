@@ -575,6 +575,8 @@ pub struct PreparedPortConnect {
     new_owner: DreamPid,
     deliver_connected: bool,
     link: Option<crate::port_id::PreparedSelectedPortLink>,
+    target_source: Option<dreamvm_bif_inet::PreparedClassicTargetConnect>,
+    target_profiled: Option<bool>,
     profile_activity: Arc<crate::profile_activity::PortActivityToken>,
 }
 
@@ -592,14 +594,144 @@ impl PreparedPortInfoActivity {
     }
 }
 
+struct PreparedPrimitivePortConnectEffect {
+    source: dreamvm_bif_inet::PreparedClassicTargetConnect,
+    link: crate::port_id::PreparedSelectedPortLink,
+    target: DreamPid,
+    add_link: bool,
+    activity: Arc<crate::profile_activity::PortActivityToken>,
+}
+impl dreamvm_resources::inet_control::SelectedPrimitivePortConnectEffect
+    for PreparedPrimitivePortConnectEffect
+{
+    fn serve(
+        &mut self,
+        target: &DreamPid,
+        deliveries: &Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+    ) -> Option<bool> {
+        if target != &self.target {
+            return None;
+        }
+        let link = &mut self.link;
+        if !self.source.commit_with_graph(deliveries, target, |update| {
+            link.commit_target_owner(self.add_link, update)
+        }) {
+            return None;
+        }
+        Some(self.activity.activate())
+    }
+}
+
 impl PreparedPortConnect {
+    /// Original target identity retained by this connect.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn target(&self) -> &DreamPid {
+        &self.new_owner
+    }
+
+    /// Original canonical port retained by this connect.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn port(&self) -> &DreamPort {
+        &self.port
+    }
+
+    /// Move only the original weak permission and graph credit into the target
+    /// signal. The origin retains this same result/acknowledgement token.
+    /// # Errors
+    /// Returns the original completion producer before source withdrawal if
+    /// the exact one-element effect carrier cannot be admitted.
+    /// # Panics
+    /// Panics if this token has already lent its original target effect.
+    #[doc(hidden)]
+    pub fn prepare_target_grant(
+        &mut self,
+        ack: dreamvm_resources::inet_control::SelectedPrimitivePortConnectAck,
+    ) -> Result<
+        dreamvm_resources::inet_control::SelectedPrimitivePortConnectGrant,
+        dreamvm_resources::inet_control::SelectedPrimitivePortConnectAck,
+    > {
+        let mut seat = Vec::new();
+        if seat.try_reserve_exact(1).is_err() || seat.capacity() != 1 {
+            return Err(ack);
+        }
+        let source = self
+            .target_source
+            .take()
+            .expect("one primitive grant borrows its original weak source");
+        let link = self
+            .link
+            .take()
+            .expect("one primitive grant borrows its original graph credit");
+        seat.push(PreparedPrimitivePortConnectEffect {
+            source,
+            link,
+            target: self.new_owner.clone(),
+            add_link: !self.deliver_connected,
+            activity: Arc::clone(&self.profile_activity),
+        });
+        let effect: Box<[PreparedPrimitivePortConnectEffect; 1]> = seat
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("one admitted primitive effect seat"));
+        Ok(dreamvm_resources::inet_control::SelectedPrimitivePortConnectGrant::new(effect, ack))
+    }
+
+    /// Retain the actual target callback profile result for origin publication.
+    #[doc(hidden)]
+    pub fn finish_target_outcome(
+        &mut self,
+        outcome: dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome,
+    ) {
+        if outcome.accepted {
+            self.target_profiled = Some(outcome.profiled);
+        }
+    }
+
+    /// Whether this original connect must be served at its proposed target.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn requires_target_service(&self) -> bool {
+        self.target_source.is_some()
+    }
+
+    /// Commit the original classic owner and graph while the target signal is
+    /// served. Retains this same token for origin-side result or Connected
+    /// publication. Refusal changes no graph or profile state.
+    #[doc(hidden)]
+    pub fn commit_at_target(
+        &mut self,
+        deliveries: &Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+    ) -> bool {
+        if self.target_profiled.is_some() {
+            return false;
+        }
+        let Some(source) = self.target_source.as_ref() else {
+            return false;
+        };
+        let Some(link) = self.link.as_mut() else {
+            return false;
+        };
+        let add_link = !self.deliver_connected;
+        if !source.commit_with_graph(deliveries, &self.new_owner, |update| {
+            link.commit_target_owner(add_link, update)
+        }) {
+            return false;
+        }
+        self.target_profiled = Some(self.profile_activity.activate());
+        true
+    }
+
     /// Replace the exact validated owner after the caller's terminal installs.
     /// Returns whether this callback captured a runnable-port profile edge.
     /// # Errors
     /// Returns the original dormant token if the classic provider closed or
     /// its exact delivery registration disappeared before owner publication.
     pub fn commit(self, table: &mut PortTable) -> Result<bool, Self> {
-        if let Some(ClassicPortSeat::Live { resource, .. }) = table.classic_ports.get(&self.port_id)
+        if self.target_profiled.is_none()
+            && let Some(ClassicPortSeat::Live { resource, .. }) =
+                table.classic_ports.get(&self.port_id)
             && !resource.connect_owner(&self.new_owner)
         {
             return Err(self);
@@ -611,10 +743,14 @@ impl PreparedPortConnect {
             new_owner,
             deliver_connected,
             link,
+            target_source: _,
+            target_profiled,
             profile_activity,
         } = self;
-        let captured = profile_activity.activate();
-        if let Some(port) = table.ports.get_mut(&port_id) {
+        let captured = target_profiled.unwrap_or_else(|| profile_activity.activate());
+        if target_profiled.is_some() {
+            // Original target already committed owner and graph.
+        } else if let Some(port) = table.ports.get_mut(&port_id) {
             port.connect(new_owner);
         } else if let Some((_, _, owner)) = table.ram_files.get_mut(&port_id) {
             *owner = new_owner;
@@ -630,7 +766,10 @@ impl PreparedPortConnect {
         } else {
             unreachable!("a prepared port connect retains one live table slot");
         }
-        if let Some(link) = link {
+        if let Some(link) = link
+            && target_profiled.is_none()
+            && !deliver_connected
+        {
             link.commit();
         }
         if deliver_connected {
@@ -5244,6 +5383,14 @@ impl PortTable {
                 self.selected_profile_workers_for_port(port_id),
             )
             .map_err(|()| PortIdentityError::Storage)?;
+        let target_source = match self.classic_ports.get(&port_id) {
+            Some(ClassicPortSeat::Live { resource, .. }) => Some(
+                resource
+                    .prepare_target_connect()
+                    .ok_or(PortIdentityError::NonLocalPort)?,
+            ),
+            _ => None,
+        };
         Ok(Some(PreparedPortConnect {
             port_id,
             port: port.clone(),
@@ -5251,6 +5398,8 @@ impl PortTable {
             new_owner,
             deliver_connected: false,
             link: Some(link),
+            target_source,
+            target_profiled: None,
             profile_activity,
         }))
     }
@@ -5282,13 +5431,26 @@ impl PortTable {
                 self.selected_profile_workers_for_port(port_id),
             )
             .map_err(|()| PortIdentityError::Storage)?;
+        let target_source = match self.classic_ports.get(&port_id) {
+            Some(ClassicPortSeat::Live { resource, .. }) => Some(
+                resource
+                    .prepare_target_connect()
+                    .ok_or(PortIdentityError::NonLocalPort)?,
+            ),
+            _ => None,
+        };
+        let link = self
+            .id_gen
+            .prepare_selected_port_link(port_id, port, &new_owner)?;
         Ok(Some(PreparedPortConnect {
             port_id,
             port: port.clone(),
             old_owner,
             new_owner,
             deliver_connected: true,
-            link: None,
+            link: Some(link),
+            target_source,
+            target_profiled: None,
             profile_activity,
         }))
     }

@@ -321,6 +321,36 @@ pub(crate) struct PreparedSelectedPortLink {
     pending: bool,
 }
 impl PreparedSelectedPortLink {
+    pub(crate) fn commit_target_owner(
+        &mut self,
+        add_link: bool,
+        update: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        if !self.pending {
+            return false;
+        }
+        let mut state = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(row) = state
+            .ids
+            .get_mut(&self.id)
+            .filter(|row| row.port == self.port)
+        else {
+            return false;
+        };
+        if !update() {
+            return false;
+        }
+        row.reserved_links -= 1;
+        if add_link && !row.links.contains(&self.target) {
+            row.links.push(self.target.clone());
+        }
+        self.pending = false;
+        true
+    }
+
     pub(crate) fn commit(mut self) {
         let mut state = self
             .live

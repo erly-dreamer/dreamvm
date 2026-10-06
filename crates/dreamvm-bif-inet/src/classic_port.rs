@@ -36,6 +36,66 @@ enum WeakClassicResource {
     Datagram(WeakResource<UdpSocketState>),
 }
 
+/// Source-free provider permission for one target-ordered primitive connect.
+/// The original canonical Live graph and serving VM delivery lender remain the
+/// publication authorities; this token contains only weak locators and scalars.
+#[doc(hidden)]
+pub struct PreparedClassicTargetConnect {
+    resource: WeakClassicResource,
+    deliveries: std::sync::Weak<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+    delivery_id: Option<u64>,
+    identity_domain: dreamvm_term::VmIdentityDomain,
+    port: dreamvm_term::Port,
+}
+
+impl PreparedClassicTargetConnect {
+    /// Commit through the original graph fence and current VM delivery lender.
+    /// The graph callback must verify the original Live row before invoking
+    /// its provider callback and keep that loan until the callback returns.
+    /// This retains the original canonical resource through temporary upgrades.
+    pub fn commit_with_graph(
+        &self,
+        deliveries: &std::sync::Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+        new_owner: &Pid,
+        graph_commit: impl FnOnce(&mut dyn FnMut() -> bool) -> bool,
+    ) -> bool {
+        if new_owner.local_parts(&self.identity_domain).is_none()
+            || self.port.local_parts(&self.identity_domain).is_none()
+        {
+            return false;
+        }
+        if !std::sync::Weak::ptr_eq(&self.deliveries, &std::sync::Arc::downgrade(deliveries)) {
+            return false;
+        }
+        let mut update = || match &self.resource {
+            WeakClassicResource::Listener(resource) => resource.upgrade().is_some_and(|resource| {
+                resource
+                    .with_value(|state| state.set_owner(new_owner.clone()))
+                    .is_ok()
+            }),
+            WeakClassicResource::Connected(resource) => {
+                resource.upgrade().is_some_and(|resource| {
+                    resource
+                        .with_value(|state| state.set_owner(new_owner.clone()))
+                        .is_ok()
+                })
+            }
+            WeakClassicResource::Datagram(resource) => resource.upgrade().is_some_and(|resource| {
+                resource
+                    .with_value(|state| state.set_owner(new_owner.clone()))
+                    .is_ok()
+            }),
+        };
+        let commit = || graph_commit(&mut update);
+        match self.delivery_id {
+            Some(id) => {
+                deliveries.connect_owner_with_provider(id, &self.port, new_owner.clone(), commit)
+            }
+            None => commit(),
+        }
+    }
+}
+
 /// Weak lookup of the original allocation published under one exact port.
 /// This is a provider locator, not live port membership or an owner route.
 #[derive(Clone)]
@@ -351,6 +411,33 @@ impl ClassicPortResource {
                 .ok()
                 .flatten(),
         }
+    }
+
+    /// Capture a weak target-connect permission while this original Live seat
+    /// still lends its exact resource. No provider owner or graph is changed.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn prepare_target_connect(&self) -> Option<PreparedClassicTargetConnect> {
+        let (resource, delivery_id) = match &self.resource {
+            ClassicResource::Listener(resource) => {
+                (WeakClassicResource::Listener(resource.downgrade()), None)
+            }
+            ClassicResource::Connected(resource) => (
+                WeakClassicResource::Connected(resource.downgrade()),
+                resource.with_value(SocketState::delivery_id).ok()?,
+            ),
+            ClassicResource::Datagram(resource) => (
+                WeakClassicResource::Datagram(resource.downgrade()),
+                resource.with_value(UdpSocketState::delivery_id).ok()?,
+            ),
+        };
+        Some(PreparedClassicTargetConnect {
+            resource,
+            delivery_id,
+            port: self.port.clone(),
+            identity_domain: self.identity_domain.clone(),
+            deliveries: std::sync::Arc::downgrade(&self.deliveries),
+        })
     }
 
     /// Observe the current owner from the same state changed by transfer.

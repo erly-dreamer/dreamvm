@@ -525,6 +525,11 @@ pub enum Signal {
         fence: dreamvm_resources::ResidentIntrospectReplyFence,
     },
 
+    /// Ordered primitive owner update through the original Port graph credit.
+    PrimitivePortConnectGrant {
+        /// Same original weak provider permission, graph credit and completion.
+        grant: dreamvm_resources::inet_control::SelectedPrimitivePortConnectGrant,
+    },
     /// Ordered target-side commit for selected `inet:controlling_process/2`.
     ///
     /// The old owner publishes this only after forwarding every matching
@@ -765,6 +770,9 @@ impl Signal {
             Self::IntrospectReply { fence } => {
                 let _: &dreamvm_resources::ResidentIntrospectReplyFence = fence;
             }
+            Self::PrimitivePortConnectGrant { grant } => {
+                let _: &dreamvm_resources::inet_control::SelectedPrimitivePortConnectGrant = grant;
+            }
             Self::InetControlOwnerGrant { grant } => {
                 let _: &dreamvm_resources::inet_control::SelectedInetControlGrant = grant;
             }
@@ -846,6 +854,7 @@ impl Signal {
             | Self::SuspendTargetGone { .. }
             | Self::IntrospectRequest { .. }
             | Self::IntrospectReply { .. }
+            | Self::PrimitivePortConnectGrant { .. }
             | Self::InetControlOwnerGrant { .. }
             | Self::DeferredMessage { .. }
             | Self::ResidentSignalFold { .. } => {}
@@ -917,6 +926,7 @@ impl Signal {
             | Self::SuspendTargetGone { .. }
             | Self::IntrospectRequest { .. }
             | Self::IntrospectReply { .. }
+            | Self::PrimitivePortConnectGrant { .. }
             | Self::InetControlOwnerGrant { .. }
             | Self::DeferredMessage { .. }
             | Self::ResidentSignalFold { .. } => {}

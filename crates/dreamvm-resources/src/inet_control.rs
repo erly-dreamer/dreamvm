@@ -345,6 +345,70 @@ impl std::fmt::Debug for SelectedInetControlGrant {
     }
 }
 
+/// Original source-free primitive port-connect effect served at the target.
+#[doc(hidden)]
+pub trait SelectedPrimitivePortConnectEffect: Send {
+    /// Qualify the serving target and commit the original provider/graph effect.
+    fn serve(
+        &mut self,
+        target: &Pid,
+        deliveries: &Arc<crate::socket_delivery::SocketDeliveryRegistry>,
+    ) -> Option<bool>;
+}
+impl<T: SelectedPrimitivePortConnectEffect> SelectedPrimitivePortConnectEffect for [T; 1] {
+    fn serve(
+        &mut self,
+        target: &Pid,
+        deliveries: &Arc<crate::socket_delivery::SocketDeliveryRegistry>,
+    ) -> Option<bool> {
+        self[0].serve(target, deliveries)
+    }
+}
+
+/// Target-ordered primitive connect using the existing scalar completion cell.
+#[doc(hidden)]
+#[must_use = "a primitive connect grant must be served or rejected"]
+pub struct SelectedPrimitivePortConnectGrant {
+    effect: Box<dyn SelectedPrimitivePortConnectEffect>,
+    ack: Option<SelectedPrimitivePortConnectAck>,
+}
+impl SelectedPrimitivePortConnectGrant {
+    /// Bind the admitted source-free effect to the original caller completion.
+    pub fn new(
+        effect: Box<dyn SelectedPrimitivePortConnectEffect>,
+        ack: SelectedPrimitivePortConnectAck,
+    ) -> Self {
+        Self {
+            effect,
+            ack: Some(ack),
+        }
+    }
+    /// Commit only while the exact proposed target serves its ordered signal.
+    pub fn serve(
+        mut self,
+        target: &Pid,
+        deliveries: &Arc<crate::socket_delivery::SocketDeliveryRegistry>,
+    ) {
+        let result = match self.effect.serve(target, deliveries) {
+            Some(profiled) => SelectedPrimitivePortConnectOutcome {
+                accepted: true,
+                profiled,
+            },
+            None => SelectedPrimitivePortConnectOutcome::default(),
+        };
+        if let Some(ack) = self.ack.take() {
+            ack.complete(result);
+        }
+    }
+}
+impl std::fmt::Debug for SelectedPrimitivePortConnectGrant {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SelectedPrimitivePortConnectGrant")
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Default)]
 struct SelectedInetControlCompletionState {
     result: Option<SelectedInetControlResult>,
@@ -424,6 +488,116 @@ pub struct SelectedInetControlWait {
 
 impl Future for SelectedInetControlWait {
     type Output = SelectedInetControlResult;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(result) = state.result.take() {
+            return Poll::Ready(result);
+        }
+        if state
+            .waker
+            .as_ref()
+            .is_none_or(|registered| !registered.will_wake(context.waker()))
+        {
+            state.waker = Some(context.waker().clone());
+        }
+        Poll::Pending
+    }
+}
+
+/// Scalar terminal of one target-served primitive connect.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[doc(hidden)]
+pub struct SelectedPrimitivePortConnectOutcome {
+    /// The target served the original owner/link effect.
+    pub accepted: bool,
+    /// Its actual callback recorded a runnable profile edge.
+    pub profiled: bool,
+}
+
+#[derive(Default)]
+struct SelectedPrimitivePortConnectCompletionState {
+    result: Option<SelectedPrimitivePortConnectOutcome>,
+    waker: Option<Waker>,
+}
+
+fn settle_primitive_connect(
+    state: &Arc<Mutex<SelectedPrimitivePortConnectCompletionState>>,
+    result: SelectedPrimitivePortConnectOutcome,
+) -> Option<Waker> {
+    let mut state = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.result.is_some() {
+        return None;
+    }
+    state.result = Some(result);
+    state.waker.take()
+}
+
+/// Unique scheduler-side producer for one controlling-process result.
+#[must_use = "an admitted controlling-process trap must settle or retire"]
+pub struct SelectedPrimitivePortConnectAck {
+    state: Arc<Mutex<SelectedPrimitivePortConnectCompletionState>>,
+    armed: bool,
+}
+
+impl SelectedPrimitivePortConnectAck {
+    /// Create one unique producer and its caller-side wait future.
+    pub fn channel() -> (Self, SelectedPrimitivePortConnectWait) {
+        let state = Arc::new(Mutex::new(
+            SelectedPrimitivePortConnectCompletionState::default(),
+        ));
+        (
+            Self {
+                state: Arc::clone(&state),
+                armed: true,
+            },
+            SelectedPrimitivePortConnectWait { state },
+        )
+    }
+
+    /// Publish the final result exactly once.
+    pub fn complete(mut self, result: SelectedPrimitivePortConnectOutcome) {
+        self.armed = false;
+        if let Some(waker) = settle_primitive_connect(&self.state, result) {
+            waker.wake();
+        }
+    }
+}
+
+impl Drop for SelectedPrimitivePortConnectAck {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(waker) =
+            settle_primitive_connect(&self.state, SelectedPrimitivePortConnectOutcome::default())
+        {
+            waker.wake();
+        }
+    }
+}
+
+impl std::fmt::Debug for SelectedPrimitivePortConnectAck {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SelectedPrimitivePortConnectAck")
+            .field("armed", &self.armed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Caller-side future for one controlling-process result.
+pub struct SelectedPrimitivePortConnectWait {
+    state: Arc<Mutex<SelectedPrimitivePortConnectCompletionState>>,
+}
+
+impl Future for SelectedPrimitivePortConnectWait {
+    type Output = SelectedPrimitivePortConnectOutcome;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let mut state = self
