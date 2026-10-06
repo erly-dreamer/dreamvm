@@ -66921,38 +66921,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         is_tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        let result =
-            self.try_intercept_selected_ets_point_inner(module_name, func_name, arity, is_tail);
-        if matches!(
-            &result,
-            Some(Err(InterpError::EtsSettlementFailed(
-                ResidentEtsFailure::StaleRequest
-            )))
-        ) {
-            eprintln!(
-                "ETS_STALE_RETURN module={} function={} arity={} ip={} holder={:?}",
-                module_name,
-                func_name,
-                arity,
-                self.process.ip,
-                self.process.resident_ets.as_ref().map(|holder| (
-                    core::mem::discriminant(&holder.stage),
-                    holder.generation,
-                    holder.resume_ip,
-                    holder.operation,
-                )),
-            );
-        }
-        result
-    }
-
-    fn try_intercept_selected_ets_point_inner(
-        &mut self,
-        module_name: &str,
-        func_name: &str,
-        arity: u32,
-        is_tail: bool,
-    ) -> Option<Result<DispatchStep, InterpError>> {
         let static_module = match module_name {
             "erts_internal" => "erts_internal",
             "ets" => "ets",

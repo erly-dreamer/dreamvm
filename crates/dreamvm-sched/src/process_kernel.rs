@@ -30271,14 +30271,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Err(Failure::Allocation | Failure::RootInventory) => {
                 return RunningResidentMaterialization::Retry(request);
             }
-            Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+            Err(failure) => {
+                eprintln!("ETS_INSTALL_START request={request:?} failure={failure:?}");
+                return RunningResidentMaterialization::Fatal(failure);
+            }
         };
-        let abort = |task: &mut crate::Task<crate::LatencyPolicy>, request, failure| match task
-            .interp
-            .abort_ets_settlement(request)
-        {
-            Ok(()) => RunningResidentMaterialization::Fatal(failure),
-            Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
+        let action_stage = core::mem::discriminant(&action);
+        let abort = |task: &mut crate::Task<crate::LatencyPolicy>, request, failure| {
+            eprintln!(
+                "ETS_INSTALL_ABORT action={action_stage:?} request={request:?} failure={failure:?}"
+            );
+            match task.interp.abort_ets_settlement(request) {
+                Ok(()) => RunningResidentMaterialization::Fatal(failure),
+                Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
+            }
         };
         match action {
             Action::AdvanceFixation => match task.interp.advance_ets_fixation(&request) {
