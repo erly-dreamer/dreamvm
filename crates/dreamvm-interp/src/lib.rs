@@ -13728,6 +13728,7 @@ enum ResidentYieldingTraceChangePurpose {
     DisableAllProcesses {
         reservation: Option<dreamvm_resources::trace_lifecycle::TraceLifecycleReservation>,
         exclusive: Option<dreamvm_resources::trace_lifecycle::TraceLifecycleExclusive>,
+        include_ports: bool,
         completed: Option<usize>,
         failed: bool,
     },
@@ -48454,6 +48455,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         reservation: dreamvm_resources::trace_lifecycle::TraceLifecycleReservation,
         target: PreparedYieldingBuildTarget,
         returned: dreamvm_error::YieldingRootId,
+        include_ports: bool,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         use dreamvm_error::YieldingResumeFailure as Failure;
         let holder = self.yielding_bif.as_mut().ok_or(Failure::InvalidRoot)?;
@@ -48468,6 +48470,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             continuation: ResidentYieldingTraceChangePurpose::DisableAllProcesses {
                 reservation: Some(reservation),
                 exclusive: None,
+                include_ports,
                 completed: None,
                 failed: false,
             },
@@ -48496,6 +48499,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             exclusive,
             completed,
             failed,
+            ..
         } = purpose
         else {
             return Err(Failure::InvalidRoot);
@@ -48549,6 +48553,23 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Ok(None);
         }
         self.step_resident_yielding_trace_disable_all_processes()
+    }
+
+    /// Whether this original operation counts the canonical Live port domain.
+    #[doc(hidden)]
+    pub fn resident_trace_disable_all_includes_ports(&self) -> bool {
+        self.yielding_bif
+            .as_ref()
+            .and_then(|holder| holder.trace_change.as_ref())
+            .is_some_and(|change| {
+                matches!(
+                    &change.continuation,
+                    ResidentYieldingTraceChangePurpose::DisableAllProcesses {
+                        include_ports: true,
+                        ..
+                    }
+                )
+            })
     }
 
     /// Borrow only the original exclusive publication authority. The callback
@@ -48646,6 +48667,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 exclusive: None,
                 reservation: None,
                 failed: false,
+                ..
             }
         ) {
             return Err(Failure::InvalidRoot);

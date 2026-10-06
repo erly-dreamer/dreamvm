@@ -4591,13 +4591,15 @@ associations retire after both registry and coordinator guards end. Immediate
 takeover revokes later visits. Ordinary arrivals, including previously queued
 inheritance, stay withheld until release.
 
-This process-domain component does not activate the public disable-all mapper.
-The process-domain issuer also clears future-process defaults, retires their
-displaced sources at the restored boundary, captures the blocked process count
-and releases exclusion. Its original continuation then builds and publishes
-that captured scalar through its original return root. Canonical port trace
-state and future-port defaults must join before the public all-domain mapper
-can select this operation.
+The selected `trace(all, false, [all])` issuer clears current process
+associations and future-process defaults under the same exclusion. It counts
+canonical Live ports through the VM PortIdGenerator; private Pending seats
+are excluded. Port tracee enable and future-port defaults have no selected
+producer, so this operation adds no separate port state to clear. A Port used
+as a process tracer remains an ordinary association destination. Displaced
+sources retire at the restored boundary before exclusion releases. The
+original continuation then builds the captured scalar through its original
+return root, without querying membership or replaying the clear.
 
 Classic birth failure settlement uses the existing selected rich exception
 builder shared with direct process BIFs. Error atoms build the ordinary error

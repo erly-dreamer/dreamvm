@@ -4118,17 +4118,27 @@ impl Scheduler {
 
         loop {
             if same_slot.is_none() {
+                // Complete the already accepted slot's source-free system FIFO
+                // and terminal custody before acknowledging lifecycle exclusion.
+                // Ordinary arrivals and queued inheritance remain below the pause.
+                if !self.drain_selected_profile_events() {
+                    return RunResult::ProfileDeliveryWait;
+                }
+                if let Some(slot) = self.pending_profile_events.take_completed_slot() {
+                    return self.finish_selected_system_slot(slot);
+                }
                 // Once prior publication permits drain, pause before ordinary
                 // arrival service as well as before opcodes. Queued inheritance
                 // remains in its original seat until control releases this home.
                 if let Some(request) = self.env.trace_lifecycle.request()
                     && !request.needs_accepted_progress()
                 {
+                    let live_ports = self.port_table_mut().vm_port_count();
                     if let Some(owner) = &mut self.trace_lifecycle_owner {
                         let _ = owner.acknowledge(&request);
                     }
                     if let Some(owner) = &mut self.trace_lifecycle_owner {
-                        match self.kernel.advance_exclusive_trace_process_visits(owner, &request, 32) {
+                        match self.kernel.advance_exclusive_trace_process_visits(owner, &request, 32, live_ports) {
                             Ok(Ok(_)) => {}
                             Ok(Err(incident)) => {
                                 let _ = owner.fail_process_visit(&request);
@@ -4138,12 +4148,6 @@ impl Scheduler {
                         }
                     }
                     return RunResult::TraceLifecycleWait;
-                }
-                if !self.drain_selected_profile_events() {
-                    return RunResult::ProfileDeliveryWait;
-                }
-                if let Some(slot) = self.pending_profile_events.take_completed_slot() {
-                    return self.finish_selected_system_slot(slot);
                 }
 
                 self.io.begin_trace_delivered_ingress_pass();

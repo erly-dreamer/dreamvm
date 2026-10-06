@@ -48439,6 +48439,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         if matches!(
             request.target,
             dreamvm_error::YieldingTraceTarget::DisableAllProcesses
+                | dreamvm_error::YieldingTraceTarget::DisableAll
         ) {
             if request.enable || !matches!(request.purpose, YieldingTrace4Purpose::Ordinary) {
                 self.install_badarg()?;
@@ -48471,6 +48472,10 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                         reservation,
                         target,
                         returned,
+                        matches!(
+                            request.target,
+                            dreamvm_error::YieldingTraceTarget::DisableAll
+                        ),
                     )?;
                 return Ok(YieldingTrace4Settlement::Pending);
             }
@@ -48496,7 +48501,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         }
         if !self.task.interp.has_resident_yielding_trace_change() {
             let tracee = match &request.target {
-                dreamvm_error::YieldingTraceTarget::DisableAllProcesses => {
+                dreamvm_error::YieldingTraceTarget::DisableAllProcesses
+                | dreamvm_error::YieldingTraceTarget::DisableAll => {
                     unreachable!("process-domain branch precedes target resolution")
                 }
                 dreamvm_error::YieldingTraceTarget::Process(pid) => pid.clone(),
@@ -71424,6 +71430,7 @@ impl ProcessKernel {
         &mut self,
         pid: &DreamPid,
         count: usize,
+        live_ports: usize,
     ) -> Result<std::thread::Result<bool>, dreamvm_error::SelectedTraceChangeOutcome> {
         use dreamvm_error::SelectedTraceChangeOutcome as Outcome;
         use dreamvm_trace::registry::{
@@ -71434,6 +71441,17 @@ impl ProcessKernel {
                 .with_resident_trace_disable_all_exclusive(|exclusive| exclusive.disable_all_spec())
         }) else {
             return Ok(Ok(false));
+        };
+        // The global canonical Live index excludes every private reservation.
+        // Port tracee/default setters have no active selected authority today;
+        // Port tracer destinations remain ordinary process associations.
+        let count = if self.with_beam_task(pid, |task| {
+            task.interp.resident_trace_disable_all_includes_ports()
+        }) == Some(true)
+        {
+            count.checked_add(live_ports).ok_or(Outcome::Retired)?
+        } else {
+            count
         };
         let vm = self
             .vm_registries
@@ -71521,6 +71539,7 @@ impl ProcessKernel {
         owner: &mut dreamvm_resources::trace_lifecycle::TraceLifecycleOwnerGrant,
         request: &dreamvm_resources::trace_lifecycle::TraceLifecycleRequest,
         budget: usize,
+        live_ports: usize,
     ) -> Result<std::thread::Result<bool>, dreamvm_error::SelectedTraceChangeOutcome> {
         use dreamvm_error::SelectedTraceChangeOutcome as Outcome;
         use dreamvm_trace::registry::{
@@ -71544,7 +71563,8 @@ impl ProcessKernel {
                         .poll_resident_yielding_trace_disable_all_processes(request)
                 }) {
                     Some(Ok(Some(count))) => {
-                        match self.complete_exclusive_trace_process_domain(&pid, count) {
+                        match self.complete_exclusive_trace_process_domain(&pid, count, live_ports)
+                        {
                             Ok(Ok(true)) => return Ok(Ok(true)),
                             Ok(Ok(false)) => {}
                             Ok(Err(incident)) => return Ok(Err(incident)),

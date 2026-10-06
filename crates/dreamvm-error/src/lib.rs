@@ -2839,6 +2839,8 @@ pub enum YieldingTraceTarget {
     /// Internal process-domain disable operation, including future processes.
     /// The public all-domain mapper must join ports before selecting this path.
     DisableAllProcesses,
+    /// Disable all current tracees and future defaults; count canonical Live ports.
+    DisableAll,
 }
 
 /// Result and flag rules for the existing selected trace mutation transaction.

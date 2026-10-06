@@ -2721,7 +2721,7 @@ struct SelectedTrace4Seed {
     handle: Option<Arc<SelectedTraceSessionHandle>>,
     session_id: u64,
     caller: DreamPid,
-    target: Option<DreamPid>,
+    target: Option<dreamvm_error::YieldingTraceTarget>,
     enable: Option<bool>,
     flags_argument: usize,
 }
@@ -2778,7 +2778,7 @@ struct SelectedTrace4Continuation {
     handle: Option<Arc<SelectedTraceSessionHandle>>,
     session_id: u64,
     caller: DreamPid,
-    target: Option<DreamPid>,
+    target: Option<dreamvm_error::YieldingTraceTarget>,
     enable: Option<bool>,
     parser: Option<SelectedTrace4FlagParser>,
     request: Option<YieldingTrace4Request>,
@@ -2825,6 +2825,19 @@ impl YieldingBifContinuation for SelectedTrace4Continuation {
                             reductions,
                         );
                     };
+                    // Only the exact implemented bulk disable contract enters
+                    // global exclusion. Other existing bulk enable forms remain
+                    // unsupported; target Port versus tracer Port is distinct.
+                    if matches!(target, dreamvm_error::YieldingTraceTarget::DisableAll)
+                        && (enable || parsed.flags != dreamvm_trace::flags::TRACEE_FLAGS)
+                    {
+                        self.error = Some(SelectedTrace4Error::Badarg);
+                        return selected_trace4_raise(
+                            context,
+                            SelectedTrace4Error::Badarg,
+                            reductions,
+                        );
+                    }
                     // `cpu_timestamp` is legal only for VM-wide `all`, never
                     // for one exact process (`erl_bif_trace.c::trace`).
                     if parsed.cpu_timestamp {
@@ -2860,7 +2873,7 @@ impl YieldingBifContinuation for SelectedTrace4Continuation {
                     self.request = Some(YieldingTrace4Request {
                         purpose: dreamvm_error::YieldingTrace4Purpose::Ordinary,
                         session_id: self.session_id,
-                        target: dreamvm_error::YieldingTraceTarget::Process(target),
+                        target,
                         enable,
                         flags: parsed.flags,
                         destination,
@@ -3177,6 +3190,8 @@ impl YieldingBifContinuation for SelectedMatchTraceContinuation {
 
 /// Parse a legacy trace request under the same rooted continuation as a
 /// session request. The permanent default session needs no magic-reference pin.
+/// `trace(all, false, [all])` clears current process tracing and future-process
+/// defaults, returning the current process and canonical live-port count.
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "trace",
@@ -3190,7 +3205,16 @@ pub fn bif_erts_internal_trace_3_selected<'call>(
     args: BifArgs<'call>,
     _process: &mut ProcessBifContext<'_>,
 ) -> NativeOutcome<'call> {
-    let target = match args.with_term_ref(0, |term| term.with_pid(Clone::clone)) {
+    let target = match args.with_term_ref(0, |term| {
+        if let Some(pid) = term.with_pid(Clone::clone)? {
+            Ok(Some(dreamvm_error::YieldingTraceTarget::Process(pid)))
+        } else {
+            term.as_atom().map(|atom| {
+                atom.filter(|atom| atom.as_str() == "all")
+                    .map(|_| dreamvm_error::YieldingTraceTarget::DisableAll)
+            })
+        }
+    }) {
         Ok(Ok(target)) => target,
         Ok(Err(error)) => return selected_monitor_raise(call, selected_monitor_projection(error)),
         Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
@@ -3256,7 +3280,16 @@ pub fn bif_erts_internal_trace_4_selected<'call>(
     };
     // These scalar classifications are retained until after the complete
     // flag-list parse, preserving OTP's badopt-before-How/target order.
-    let target = match args.with_term_ref(1, |term| term.with_pid(Clone::clone)) {
+    let target = match args.with_term_ref(1, |term| {
+        if let Some(pid) = term.with_pid(Clone::clone)? {
+            Ok(Some(dreamvm_error::YieldingTraceTarget::Process(pid)))
+        } else {
+            term.as_atom().map(|atom| {
+                atom.filter(|atom| atom.as_str() == "all")
+                    .map(|_| dreamvm_error::YieldingTraceTarget::DisableAll)
+            })
+        }
+    }) {
         Ok(Ok(target)) => target,
         Ok(Err(error)) => return selected_monitor_raise(call, selected_monitor_projection(error)),
         Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
