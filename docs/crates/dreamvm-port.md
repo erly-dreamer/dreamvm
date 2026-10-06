@@ -186,7 +186,9 @@ without allocating; rollback removes only that exact unpublished row.
 These seats remain inactive until classic provider publication, receipt
 rollback, live observation, ownership transfer and cleanup join the
 canonical table. The resource is the existing socket allocation, not a
-second linked-driver socket.
+second linked-driver socket. A published seat reads its current owner
+from that same resource, including ownership transfer. Pending rows are
+excluded from live counts and identity enumeration.
 
 Each table also receives the VM's `VmIdentityDomain` at construction. This is
 the same handle held by ProcessState, the resident Store, and scheduler views. Public

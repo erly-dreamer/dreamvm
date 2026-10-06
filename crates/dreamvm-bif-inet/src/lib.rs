@@ -82,6 +82,9 @@
 //! contract.
 
 mod address;
+mod classic_port;
+#[doc(hidden)]
+pub use classic_port::ClassicPortResource;
 mod atoms;
 
 // Native `inet:getifaddrs/0` host-interface enumeration. Carries its own

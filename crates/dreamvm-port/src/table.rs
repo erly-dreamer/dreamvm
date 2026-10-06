@@ -231,8 +231,7 @@ enum ClassicPortSeat {
     },
     Live {
         port: DreamPort,
-        owner: DreamPid,
-        resource: dreamvm_term::ResourceRef,
+        resource: dreamvm_bif_inet::ClassicPortResource,
     },
 }
 
@@ -2273,7 +2272,13 @@ impl PortTable {
     fn occupied_slots(&self) -> usize {
         let occupied = self.ports.len() + self.ram_files.len() + self.ip_tracers.len();
 
-        occupied + self.inet_drivers.len()
+        occupied
+            + self.inet_drivers.len()
+            + self
+                .classic_ports
+                .values()
+                .filter(|seat| matches!(seat, ClassicPortSeat::Live { .. }))
+                .count()
     }
 
     /// `true` when a new port would exceed the configured `+Q` limit.
@@ -2380,13 +2385,19 @@ impl PortTable {
             PortIdentityError,
         ),
     > {
+        let Some(classic) = dreamvm_bif_inet::ClassicPortResource::from_resource_ref(&resource)
+        else {
+            return Err((admission, resource, PortIdentityError::NonLocalPort));
+        };
+        if classic.owner().as_ref() != Some(&admission.owner) {
+            return Err((admission, resource, PortIdentityError::NonLocalPid));
+        }
         let key = match self.classic_admission_key(&admission) {
             Ok(key) => key,
             Err(error) => return Err((admission, resource, error)),
         };
         let PreparedClassicPortAdmission {
             port,
-            owner,
             live_reservation,
             ..
         } = admission;
@@ -2395,8 +2406,7 @@ impl PortTable {
             key,
             ClassicPortSeat::Live {
                 port: port.clone(),
-                owner,
-                resource,
+                resource: classic,
             },
         );
         live_reservation.commit(key);
@@ -5169,6 +5179,10 @@ impl PortTable {
             .map(|p| p.id.clone())
             .chain(self.ram_files.values().map(|(_, id, _)| id.clone()))
             .chain(self.inet_port_ids())
+            .chain(self.classic_ports.values().filter_map(|seat| match seat {
+                ClassicPortSeat::Live { port, .. } => Some(port.clone()),
+                ClassicPortSeat::Pending { .. } => None,
+            }))
             .chain(self.ip_tracers.values().map(|(_, id, _, _)| id.clone()))
     }
 
