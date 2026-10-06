@@ -187,6 +187,7 @@ fn os_mon_app_starts_and_livedashboard_callback_returns_real_data() {
             .spawn_scoped(s, || {
                 let _guard = handle.enter();
                 let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                dreamvm_host_runtime::install_compiled_native_child_factories(&sched, &handle);
                 for ebin in &otp_ebins {
                     sched.code_path_mut().add_pathz(ebin.clone());
                 }

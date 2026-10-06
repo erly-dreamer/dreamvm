@@ -51,18 +51,11 @@ fn two_schedulers() -> (Vec<Scheduler>, Placement) {
 fn run_call(
     scheduler: &mut Scheduler,
     placement: &Placement,
-    _suffix: &str,
+    module_ir: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
     module: &str,
     function: &str,
     args: Vec<Term>,
 ) -> Term {
-    let bytes = dreamvm_test_fixtures::fixture_bytes("apply_intercept_dispatch_test");
-    let repr = dreamvm_loader::parse_beam(bytes).expect("parse actual dynamic apply fixture");
-    let module_ir = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
-        .expect("lower actual dynamic apply fixture");
-    let module_ir = scheduler
-        .activate_portable_module(Arc::new(module_ir))
-        .expect("activate exact caller owner");
     let entry = scheduler
         .atom_table()
         .intern("dynamic_apply")
@@ -78,7 +71,8 @@ fn run_call(
     let prepared = scheduler
         .prepare_selected_direct_entry(entry, &args)
         .expect("prepare selected dynamic call arguments");
-    let caller = scheduler.spawn_activated_module(module_ir, prepared, SpawnOpts::default());
+    let caller =
+        scheduler.spawn_activated_module(Arc::clone(module_ir), prepared, SpawnOpts::default());
     placement
         .lock()
         .expect("placement lock poisoned")
@@ -107,6 +101,17 @@ fn list_contains_pid(list: &Term, expected: &Pid) -> bool {
 fn enumeration_bifs_include_a_sibling_owned_resident() {
     let (mut schedulers, placement) = two_schedulers();
 
+    let bytes = dreamvm_test_fixtures::fixture_bytes("apply_intercept_dispatch_test");
+    let repr = dreamvm_loader::parse_beam(bytes).expect("parse actual dynamic apply fixture");
+    let module_ir = lower(
+        &repr,
+        schedulers[0].arc_environment().bifs.bif_table.as_ref(),
+    )
+    .expect("lower actual dynamic apply fixture");
+    let module_ir = schedulers[0]
+        .activate_portable_module(Arc::new(module_ir))
+        .expect("activate exact caller owner");
+
     let sibling_pid = schedulers[1].test_admit_resident(SpawnOpts::default());
     placement.lock().expect("placement lock poisoned").insert(
         local_pid_key(&sibling_pid, schedulers[1].vm_identity_domain()),
@@ -118,7 +123,7 @@ fn enumeration_bifs_include_a_sibling_owned_resident() {
     let listed = run_call(
         &mut schedulers[0],
         &placement,
-        "list",
+        &module_ir,
         "erlang",
         "processes",
         vec![],
@@ -131,7 +136,7 @@ fn enumeration_bifs_include_a_sibling_owned_resident() {
     let batch = run_call(
         &mut schedulers[0],
         &placement,
-        "iterator",
+        &module_ir,
         "erts_internal",
         "processes_next",
         vec![Term::SmallInteger(0)],
@@ -143,7 +148,7 @@ fn enumeration_bifs_include_a_sibling_owned_resident() {
     let terminal = run_call(
         &mut schedulers[0],
         &placement,
-        "iterator_limit",
+        &module_ir,
         "erlang",
         "system_info",
         vec![Term::Atom(erly_symbols::Atom::known("process_limit"))],
@@ -160,7 +165,7 @@ fn enumeration_bifs_include_a_sibling_owned_resident() {
     let end = run_call(
         &mut schedulers[0],
         &placement,
-        "iterator_end",
+        &module_ir,
         "erts_internal",
         "processes_next",
         vec![terminal],
@@ -170,7 +175,7 @@ fn enumeration_bifs_include_a_sibling_owned_resident() {
     let count = run_call(
         &mut schedulers[0],
         &placement,
-        "count",
+        &module_ir,
         "erlang",
         "system_info",
         vec![Term::Atom(erly_symbols::Atom::known("process_count"))],
