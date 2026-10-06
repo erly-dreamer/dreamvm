@@ -66626,7 +66626,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .port_table
                         .as_ref()
                         .ok_or(ResidentStatelessBifFailure::Dispatch)?
-                        .is_port_open(&target)
+                        .selected_port_home(&target)
+                        .map(|home| home.is_some())
                     {
                         Ok(true) => ResidentPortCallRecipe::Close {
                             target: ResidentPortTarget::Port(target),
@@ -66664,7 +66665,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .port_table
                         .as_ref()
                         .ok_or(ResidentStatelessBifFailure::Dispatch)?
-                        .is_port_open(&target)
+                        .selected_port_home(&target)
+                        .map(|home| home.is_some())
                     {
                         Ok(true) => {}
                         Ok(false) | Err(dreamvm_port::PortIdentityError::NonLocalPort) => {
@@ -66723,7 +66725,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .port_table
                         .as_ref()
                         .ok_or(ResidentStatelessBifFailure::Dispatch)?
-                        .is_port_open(port)
+                        .selected_port_home(port)
+                        .map(|home| home.is_some())
                     {
                         Ok(true) => {}
                         Ok(false) => {

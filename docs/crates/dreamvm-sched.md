@@ -1,5 +1,11 @@
 # dreamvm-sched
 
+Scalar Port calls bind the existing global Live row's immutable original home
+before detaching data or exit reasons. The original caller materialization
+seat retains request and roots while the same Home FIFO owns the admitted
+call. Local callers use that FIFO too; completed terminals never recheck
+current membership or replay an effect after destination refusal.
+
 Classic birth cancellation withdraws the original cold purpose before Task
 close. It aborts the original worker, removes only its derived weak row using
 the captured domain, and rolls back the exact unpublished table reservation.

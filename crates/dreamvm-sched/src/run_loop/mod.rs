@@ -7709,6 +7709,13 @@ impl Scheduler {
                                 selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Primitive(erl_pid.clone())));
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
+                            Ok(crate::process_kernel::RunningSelectedPortSettlement::PortHome(pending)) => {
+                                task.pending_resident_materialization.set(Some(
+                                    PendingResidentMaterialization::PortHome(pending)));
+                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::PortHome(erl_pid.clone())));
+                                finish_slot!(RunResult::Waiting(erl_pid));
+                            }
                             Ok(crate::process_kernel::RunningSelectedPortSettlement::ClassicBirth(pending)) => {
                                 task.pending_resident_materialization.set(Some(
                                     PendingResidentMaterialization::ClassicBirth(pending)));

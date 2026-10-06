@@ -3290,6 +3290,7 @@ pub(crate) enum RunningSelectedProcessBifSettlement {
 // allocating after effects or during exact-owner restoration.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningSelectedPortSettlement {
+    PortHome(crate::port_home_operation::PendingResidentPortHome),
     /// Original classic birth moves to postlease admission in the same task.
     ClassicBirth(crate::task::PendingResidentClassicBirth),
     PrimitivePortConnect(crate::primitive_port_connect::PendingResidentPrimitivePortConnect),
@@ -42963,6 +42964,44 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         {
             return Err(ResidentStatelessBifFailure::Dispatch);
         }
+        // Bind the original table home before any source detachment. Local
+        // callers use the same owner FIFO as callers on another scheduler.
+        let home_target = match &recipe {
+            ResidentPortCallRecipe::Close { target }
+            | ResidentPortCallRecipe::Connect { target, .. }
+            | ResidentPortCallRecipe::Info { target, .. }
+            | ResidentPortCallRecipe::GetData { target }
+            | ResidentPortCallRecipe::SetData { target, .. } => Some(target),
+            _ => None,
+        };
+        let home_port = match home_target {
+            Some(dreamvm_interp::ResidentPortTarget::Port(port)) => Some(port.clone()),
+            Some(dreamvm_interp::ResidentPortTarget::Registered(name)) => {
+                let name = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
+                match self.services.whereis_name(&name) {
+                    Some(RegName::Port(port)) => Some(port),
+                    _ => None,
+                }
+            }
+            None => match &recipe {
+                ResidentPortCallRecipe::Unlink { port }
+                | ResidentPortCallRecipe::Exit { port, .. } => Some(port.clone()),
+                _ => None,
+            },
+        };
+        let original_home = match home_port {
+            Some(port) => port_table.selected_port_home(&port)
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                .map(|home| (port, home)),
+            None => None,
+        };
+        if original_home.is_some()
+            && task.pending_resident_materialization.try_admit().is_err()
+        {
+            return Ok(RunningSelectedPortSettlement::Retry {
+                request: pending_request.take().restore_recipe(recipe),
+            });
+        }
         let source_argument = match &recipe {
             ResidentPortCallRecipe::SetData {
                 source_argument, ..
@@ -43036,6 +43075,55 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     });
                 }
             }
+        }
+        if let Some((port, home)) = original_home {
+            use dreamvm_node_substrate::selected_port_home::{
+                SelectedPortHomeCall, SelectedPortHomeRequest,
+            };
+            let call = match recipe {
+                ResidentPortCallRecipe::Close { .. } =>
+                    SelectedPortHomeCall::Call(ResidentPortCall::Close { port: port.clone() }),
+                ResidentPortCallRecipe::Connect { new_owner, .. } =>
+                    SelectedPortHomeCall::Call(ResidentPortCall::Connect { port: port.clone(), new_owner }),
+                ResidentPortCallRecipe::Info { item, .. } => match item {
+                    Ok(item) => SelectedPortHomeCall::Call(ResidentPortCall::Info {
+                        port: port.clone(), item, registered_name: None,
+                    }),
+                    Err(()) => SelectedPortHomeCall::InfoInvalidItem,
+                },
+                ResidentPortCallRecipe::GetData { .. } =>
+                    SelectedPortHomeCall::Call(ResidentPortCall::GetData { port: port.clone() }),
+                ResidentPortCallRecipe::SetData { .. } => {
+                    let source = task.interp.take_direct_port_source(pending_request.as_ref())?
+                        .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+                    SelectedPortHomeCall::Call(ResidentPortCall::SetData { port: port.clone(), source })
+                }
+                ResidentPortCallRecipe::Exit { .. } => {
+                    let reason = task.interp.take_direct_port_source(pending_request.as_ref())?
+                        .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+                    SelectedPortHomeCall::Call(ResidentPortCall::Exit { port: port.clone(), reason })
+                }
+                ResidentPortCallRecipe::Unlink { .. } =>
+                    SelectedPortHomeCall::Call(ResidentPortCall::Unlink { port: port.clone() }),
+                _ => unreachable!("only qualified scalar or detached-source recipes bind a Port home"),
+            };
+            let completion = dreamvm_node_substrate::ResidentHostEffects::bind(
+                self.classic_datagram_home.as_ref()
+                    .expect("production Port calls retain original caller ingress").clone(),
+                self.process().pid.clone(),
+                self.schedule_directory_generation(),
+            );
+            let request = pending_request.take();
+            let source = SelectedPortHomeRequest {
+                port: port.clone(), resume_ip: request.resume_ip(), call,
+                completion: completion.into(),
+            };
+            return Ok(RunningSelectedPortSettlement::PortHome(
+                crate::port_home_operation::PendingResidentPortHome {
+                    port, home, request: Some(request),
+                    phase: crate::port_home_operation::PortHomePhase::Admission(source),
+                },
+            ));
         }
         let mut info_activity: Option<dreamvm_port::PreparedPortInfoActivity> = None;
         let mut charge_info = false;
