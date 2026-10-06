@@ -2286,6 +2286,7 @@ const MAX_SELECTED_EXPRESSION_DESCENTS: usize = 4096;
 enum ValidationTask {
     ClauseList(SourceNodeId),
     Clause(SourceNodeId),
+    TraceHeadList(SourceNodeId),
     ReplaceBody {
         pattern: SourceNodeId,
         body: SourceNodeId,
@@ -2856,6 +2857,24 @@ fn validation_expansion(
                 return Err(invalid("match-spec clause must be a three-tuple"));
             }
             let (pattern, guards, body) = builder.three_children(node)?;
+            if !ets_match_spec {
+                let valid = match &builder
+                    .node(pattern)
+                    .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?
+                    .kind
+                {
+                    SourceNodeKind::Tuple { .. } | SourceNodeKind::Cons | SourceNodeKind::Nil => {
+                        true
+                    }
+                    SourceNodeKind::Atom(atom) => {
+                        atom.as_str() == "_" || parse_dollar_var(atom.as_str())?.is_some()
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    return Err(invalid("match head is invalid in trace context"));
+                }
+            }
             Ok([
                 Some(ValidationTask::Pattern {
                     node: pattern,
@@ -2867,6 +2886,21 @@ fn validation_expansion(
                     body,
                 }),
             ])
+        }
+        ValidationTask::TraceHeadList(node) => {
+            match &builder
+                .node(node)
+                .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?
+                .kind
+            {
+                SourceNodeKind::Nil => Ok(none),
+                SourceNodeKind::Atom(atom) if atom.as_str() == "_" => Ok(none),
+                SourceNodeKind::Cons => {
+                    let (_, tail) = builder.two_children(node)?;
+                    Ok([Some(ValidationTask::TraceHeadList(tail)), None])
+                }
+                _ => Err(invalid("trace head list must end in nil or underscore")),
+            }
         }
         ValidationTask::ClauseAfterPattern {
             pattern,
@@ -2881,7 +2915,15 @@ fn validation_expansion(
             } else {
                 Ok([
                     Some(ValidationTask::ClauseExpressions { guards, body }),
-                    None,
+                    (!ets_match_spec
+                        && matches!(
+                            builder
+                                .node(pattern)
+                                .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?
+                                .kind,
+                            SourceNodeKind::Cons
+                        ))
+                    .then_some(ValidationTask::TraceHeadList(pattern)),
                 ])
             }
         }

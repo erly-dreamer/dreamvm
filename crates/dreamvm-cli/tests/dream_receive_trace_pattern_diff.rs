@@ -24,6 +24,11 @@ const PROBE_BODY: &str = r#"
         erlang:trace_pattern('receive', Good, []) end)]),
     io:format("BAD_HEAD=~p~n", [outcome(fun() ->
         erlang:trace_pattern('receive', Bad, []) end)]),
+    lists:foreach(fun({Name, Head}) ->
+        io:format("~s=~p~n", [Name, outcome(fun() ->
+            erlang:trace_pattern('receive', [{Head,[],[]}], []) end)])
+    end, [{"HEAD_EMPTY", []}, {"HEAD_VARIABLE", '$1'},
+          {"HEAD_PREFIX", ['_'|'_']}, {"BAD_TAIL", ['_'|'$1']}]),
     io:format("CLEAR=~p~n", [erlang:trace_pattern('receive', false, [])]),
     Session = trace:session_create(pattern_diff, self(), []),
     io:format("SESSION_COMPILE=~p~n", [outcome(fun() ->
@@ -65,7 +70,7 @@ fn receive_trace_pattern_compiler_matches_pinned_otp() {
     let otp = run(Command::new(otp_root.join("bin/escript")).arg(&script));
     assert_eq!(
         otp,
-        "COMPILE={ok,1}\nBAD_HEAD={error,badarg}\nCLEAR=1\n\
+        "COMPILE={ok,1}\nBAD_HEAD={error,badarg}\nHEAD_EMPTY={ok,1}\nHEAD_VARIABLE={ok,1}\nHEAD_PREFIX={ok,1}\nBAD_TAIL={error,badarg}\nCLEAR=1\n\
          SESSION_COMPILE={ok,1}\nSESSION_CLEAR=1\nSTALE_SESSION={error,badarg}\n"
     );
 

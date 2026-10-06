@@ -50,6 +50,12 @@ rather than having DREAM reconfigure it underneath you.
 ### Trace match specifications
 
 Call tracing accepts match specifications through `erlang:trace_pattern/3`.
+A clause head describes argument positions with a list or tuple, or uses
+`'_'` or a sole variable such as `'$1'` to match the whole argument set.
+Argument lists must end in `[]` or the wildcard tail `'_'`. Other root heads
+and improper argument tails raise `badarg`; patterns inside argument positions
+can still describe arbitrary nested values.
+
 A guard or body expression can contain at most 4096 nested expression
 descents; deeper expressions raise `error:system_limit`. Independent sibling
 expressions and data wrapped in `{const, Value}` do not consume that nesting

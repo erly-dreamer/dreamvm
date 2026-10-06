@@ -304,3 +304,11 @@ come from that same slot histogram. No C BEAM linear-hash capacity or growth
 policy is synthesized. Ordered sets return `false`, as in OTP's internal
 statistics format (`lib/stdlib/src/ets.erl`, `info/2`, and
 `erts/emulator/beam/erl_db_hash.c`).
+
+Trace clause heads follow OTP's array-matching dialect for call, send and
+receive patterns: tuple or argument-list heads, or a sole variable or
+underscore. Argument lists end in nil or an underscore prefix tail. The
+compiler validates that spine in bounded steps; nested message patterns keep
+their general graph semantics. ETS object and table match-spec heads retain
+their separate dialect. OTP `erl_db_util.c` selects DCOMP_TRACE for all trace
+subjects and rejects other non-special root heads before publication.
