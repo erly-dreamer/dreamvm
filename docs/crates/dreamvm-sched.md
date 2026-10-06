@@ -4394,3 +4394,8 @@ complete root count plan. A fitting current writer publishes through the same
 phase-one partition and copied-bit latch. A miss restores the identical tail
 and enters the original complete-inventory installer; fresh and activated
 construction retain their existing paths.
+
+The cold collection baseline adds one machine word to the heap header. The
+recorded resident structure includes that word, while the vacant slot and
+lazy execution guards retain their existing bounds. This structural observation
+does not replace current population density and retained-allocation evidence.

@@ -9712,7 +9712,8 @@ mod tests {
     /// process and heap headers. Lifecycle storage is admitted only when its
     /// producer needs it; retained allocation and population density remain
     /// separate resource obligations.
-    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1240;
+    // One heap baseline word ensures new cold allocations request reclamation.
+    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1248;
 
     /// Structural density of one current resident.
     ///
