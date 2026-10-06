@@ -25,6 +25,8 @@ test-observability = []
 alias-trace = []
 
 [dependencies]
+# Same-layer DAG: trace owns source-neutral timestamps and does not depend on resources.
+dreamvm-trace = { path = "../dreamvm-trace" }
 dreamvm-term = { path = "../dreamvm-term" }
 # Same-layer DAG: dreamvm-error depends only on dreamvm-term and external
 # crates. native_trap owns the shared NativeOutcome/Exception boundary so

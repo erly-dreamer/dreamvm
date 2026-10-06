@@ -264,7 +264,7 @@ impl PreparedSelectedPortWrite {
             .take()
             .expect("one prepared selected write releases its worker once");
         if let Some(activity) = &self.profile_activity {
-            activity.activate();
+            let _ = activity.activate();
         }
         let turn = if self.already_busy {
             SelectedPortWriteStart::Deferred(self.turn, self.order)
@@ -325,7 +325,7 @@ impl PreparedSelectedTraceOsWrite {
             busy.store(true, Ordering::Release);
         }
         if let Some(activity) = &profile_activity {
-            activity.activate();
+            let _ = activity.activate();
         }
         if start.send((turn, framed)).is_err() {
             let remaining = out_queue_bytes
@@ -775,7 +775,7 @@ impl PortReaderProfile {
             .journal
             .reserve_reader(&self.port, &self.active_workers)
             .await?;
-        token.activate();
+        let _ = token.activate();
         Some(token)
     }
 }

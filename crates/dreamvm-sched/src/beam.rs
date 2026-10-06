@@ -7953,6 +7953,69 @@ mod tests {
     }
 
     #[test]
+    fn trace_lifecycle_pause_preserves_the_original_queued_beam_slot() {
+        std::thread::Builder::new()
+            .name("trace-lifecycle-pause".into())
+            .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+            .spawn(|| {
+                let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+                sched.kernel.claim_resident_home().expect("the canonical Store home");
+                let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("arith"))
+                    .expect("the committed arithmetic fixture");
+                let module = dreamvm_ir::lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+                    .expect("lower the real arithmetic fixture");
+                let module = sched.activate_portable_module(Arc::new(module))
+                    .expect("activate the exact module owner");
+                let function = sched.atom_table().intern("add").expect("the existing entry");
+                let entry = sched.prepare_selected_direct_entry(function, &[
+                    erly_etf::Term::SmallInteger(1), erly_etf::Term::SmallInteger(2),
+                ]).expect("the real add/2 arguments");
+                let pid = sched.spawn_activated_module(module, entry, SpawnOpts::default());
+                let original = sched.kernel.with_beam_task(&pid, |task| (task.interp.ip, task.interp.fcalls))
+                    .expect("the actual queued task is seated");
+                let generation = sched.kernel.test_resident_generation(&pid).expect("the published original seat");
+                let residents = sched.resident_pids();
+                let environment = sched.arc_environment();
+                let permit = environment.trace_lifecycle.try_admit().expect("one prior publication");
+                let reservation = environment.trace_lifecycle.try_reserve().expect("the reversible control");
+                assert!(matches!(sched.run_one(), RunResult::TraceLifecycleWait));
+                let reservation = match reservation.try_exclusive() {
+                    Err(reservation) => reservation,
+                    Ok(_) => panic!("a live publication prevents owner acknowledgement"),
+                };
+                assert_eq!(sched.kernel.with_beam_task(&pid, |task| (task.interp.ip, task.interp.fcalls)), Some(original));
+                assert_eq!(sched.kernel.test_resident_generation(&pid), Some(generation));
+                assert_eq!(sched.resident_pids(), residents);
+                drop(permit);
+                environment.trace_lifecycle.flush_wake_after_restore();
+                assert!(matches!(sched.run_one(), RunResult::TraceLifecycleWait));
+                let exclusive = match reservation.try_exclusive() {
+                    Ok(exclusive) => exclusive,
+                    Err(_) => panic!("the installed owner acknowledges only after admission drains"),
+                };
+                assert!(exclusive.with_current(|| ()).is_some());
+                assert!(matches!(sched.run_one(), RunResult::TraceLifecycleWait));
+                assert_eq!(sched.kernel.with_beam_task(&pid, |task| (task.interp.ip, task.interp.fcalls)), Some(original));
+                assert_eq!(sched.kernel.test_resident_generation(&pid), Some(generation));
+                assert_eq!(sched.resident_pids(), residents);
+                drop(exclusive);
+                environment.trace_lifecycle.flush_wake_after_restore();
+                let mut completed = false;
+                for _ in 0..16 {
+                    if let RunResult::Exited(exited, SchedulerExitReason::Normal, result) = sched.run_one()
+                        && exited == pid
+                    {
+                        assert_eq!(result.as_portable_small(), Some(3));
+                        completed = true;
+                        break;
+                    }
+                }
+                assert!(completed, "release resumes the same real BEAM entry");
+                assert!(!sched.resident_pids().contains(&pid));
+            }).expect("start the real fixture thread").join().expect("the pause fixture completes");
+    }
+
+    #[test]
     fn same_home_spawn_parent_takeover_preserves_original_call_and_sources() {
         std::thread::Builder::new()
             .name("same-home-spawn-takeover".into())

@@ -248,12 +248,82 @@ pub struct PreparedClassicPortAdmission {
     table_identity: Arc<Notify>,
     port: DreamPort,
     owner: DreamPid,
-    live_reservation: SelectedPortLiveReservation,
+    live_reservation: Option<SelectedPortLiveReservation>,
+    staged_resource: Option<dreamvm_bif_inet::ClassicPortResource>,
     monitors: Arc<dreamvm_bif_inet::InetMonitorRegistry>,
     deliveries: Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+    activity_source: dreamvm_resources::port_profile::PortActivitySource,
+    birth_activity: Arc<dreamvm_resources::port_profile::PortActivityToken>,
 }
 
 impl PreparedClassicPortAdmission {
+    /// Retire each source after exact table commit or rollback and all loans.
+    ///
+    /// # Errors
+    /// Returns the first incident after attempting every source retirement.
+    ///
+    /// # Panics
+    /// Panics if a still-pending table reservation was not rolled back.
+    pub fn retire(self) -> std::thread::Result<()> {
+        assert!(
+            self.live_reservation.is_none(),
+            "classic source retirement follows exact commit or rollback"
+        );
+        let Self {
+            table_identity,
+            port,
+            owner,
+            live_reservation,
+            monitors,
+            deliveries,
+            activity_source,
+            birth_activity,
+            staged_resource,
+        } = self;
+        let mut first = None;
+        macro_rules! retire {
+            ($source:expr) => {
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop($source)))
+                {
+                    if first.is_none() {
+                        first = Some(incident);
+                    } else if let Err(secondary) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                    {
+                        std::mem::forget(secondary);
+                    }
+                }
+            };
+        }
+        retire!(staged_resource);
+        retire!(birth_activity);
+        retire!(activity_source);
+        retire!(monitors);
+        retire!(deliveries);
+        retire!(live_reservation);
+        retire!(table_identity);
+        retire!(port);
+        retire!(owner);
+        match first {
+            Some(incident) => Err(incident),
+            None => Ok(()),
+        }
+    }
+
+    /// Borrow the same source admitted before the original host effect.
+    #[must_use]
+    pub fn activity_source(&self) -> &dreamvm_resources::port_profile::PortActivitySource {
+        &self.activity_source
+    }
+
+    /// Retain the original birth callback token through effect and publication.
+    /// Activation belongs to the existing issuing operation exactly once.
+    #[must_use]
+    pub fn birth_activity(&self) -> Arc<dreamvm_resources::port_profile::PortActivityToken> {
+        Arc::clone(&self.birth_activity)
+    }
+
     /// Exact unpublished identity to admit into the caller destination.
     #[must_use]
     pub fn port(&self) -> &DreamPort {
@@ -2472,6 +2542,13 @@ impl PortTable {
         let key = port
             .local_parts(&self.identity_domain)
             .ok_or(crate::ResidentPortOpenError::Badarg)?;
+        let activity_source = dreamvm_resources::port_profile::PortActivitySource::new(
+            port.clone(),
+            Arc::clone(&self.profile_activity),
+        );
+        let birth_activity = activity_source
+            .reserve()
+            .map_err(|()| crate::ResidentPortOpenError::SystemLimit)?;
         self.classic_ports.insert(
             key,
             ClassicPortSeat::Pending {
@@ -2480,10 +2557,13 @@ impl PortTable {
             },
         );
         Ok(PreparedClassicPortAdmission {
+            activity_source,
+            birth_activity,
             table_identity: Arc::clone(&self.data_notify),
             port,
             owner,
-            live_reservation,
+            live_reservation: Some(live_reservation),
+            staged_resource: None,
             monitors,
             deliveries,
         })
@@ -2507,49 +2587,81 @@ impl PortTable {
         }
     }
 
-    /// Publish the same completed resource into its already reserved row.
-    /// No table storage allocation occurs at this terminal.
+    /// Qualify and stage the same dormant backing before publication loans.
+    /// Retrying the same resource preserves this original admission owner.
     ///
     /// # Errors
-    /// Returns the unchanged token and resource on foreign or stale admission.
+    /// Returns typed refusal without consuming the token or original resource.
     #[doc(hidden)]
-    pub fn commit_classic_port_admission(
-        &mut self,
-        admission: PreparedClassicPortAdmission,
-        resource: dreamvm_term::ResourceRef,
-    ) -> Result<
-        DreamPort,
-        (
-            PreparedClassicPortAdmission,
-            dreamvm_term::ResourceRef,
-            PortIdentityError,
-        ),
-    > {
-        let Some(classic) = dreamvm_bif_inet::ClassicPortResource::from_resource_ref(
-            &resource,
+    pub fn prepare_classic_port_resource(
+        &self,
+        admission: &mut PreparedClassicPortAdmission,
+        resource: &dreamvm_term::ResourceRef,
+    ) -> Result<(), PortIdentityError> {
+        self.classic_admission_key(admission)?;
+        if let Some(staged) = &admission.staged_resource {
+            return if staged.as_resource_ref().ptr_eq(resource) {
+                Ok(())
+            } else {
+                Err(PortIdentityError::NonLocalPort)
+            };
+        }
+        let classic = dreamvm_bif_inet::ClassicPortResource::from_resource_ref(
+            resource,
             Arc::clone(&admission.monitors),
             Arc::clone(&admission.deliveries),
-        ) else {
-            return Err((admission, resource, PortIdentityError::NonLocalPort));
-        };
+        )
+        .ok_or(PortIdentityError::NonLocalPort)?;
         if classic.owner().as_ref() != Some(&admission.owner) {
-            return Err((admission, resource, PortIdentityError::NonLocalPid));
+            return Err(PortIdentityError::NonLocalPid);
         }
-        let key = match self.classic_admission_key(&admission) {
-            Ok(key) => key,
-            Err(error) => return Err((admission, resource, error)),
-        };
-        let PreparedClassicPortAdmission {
-            port,
-            live_reservation,
-            ..
-        } = admission;
-        // The exact Pending bucket is already present. Replacement cannot grow.
+        if !classic
+            .activity_source()
+            .is_some_and(|source| source.same_source(&admission.activity_source))
+        {
+            return Err(PortIdentityError::NonLocalPort);
+        }
+        admission.staged_resource = Some(classic);
+        Ok(())
+    }
+
+    /// Publish the already qualified resource without borrowing its state.
+    /// Original routes and callback token remain in the original admission
+    /// for its existing guard-free retirement after this publication loan.
+    ///
+    /// # Errors
+    /// Returns a typed refusal for a foreign or no longer pending admission.
+    ///
+    /// # Panics
+    /// Panics when the owning caller omitted prepublication resource staging.
+    #[doc(hidden)]
+    pub fn commit_prepared_classic_port_admission(
+        &mut self,
+        admission: &mut PreparedClassicPortAdmission,
+    ) -> Result<DreamPort, PortIdentityError> {
+        let key = self.classic_admission_key(admission)?;
+        assert!(
+            admission.staged_resource.is_some(),
+            "classic publication retains its staged resource"
+        );
+        assert!(
+            admission.live_reservation.is_some(),
+            "classic publication retains its exact live reservation"
+        );
+        let resource = admission
+            .staged_resource
+            .take()
+            .expect("validated staged classic resource");
+        let live_reservation = admission
+            .live_reservation
+            .take()
+            .expect("validated classic reservation");
+        let port = admission.port.clone();
         self.classic_ports.insert(
             key,
             ClassicPortSeat::Live {
                 port: port.clone(),
-                resource: classic,
+                resource,
             },
         );
         live_reservation.commit(key);
@@ -2579,21 +2691,19 @@ impl PortTable {
     }
 
     /// Remove only the original unpublished seat at its owning scheduler.
-    /// Host sources must be retained separately for guard-free retirement.
+    /// Staged host backing and captured routes stay in the original token
+    /// for its existing postlease retirement, rather than dropping here.
     ///
     /// # Errors
-    /// Returns the unchanged token on foreign or stale admission.
+    /// Returns a typed refusal without changing a foreign or stale token.
     #[doc(hidden)]
     pub fn rollback_classic_port_admission(
         &mut self,
-        admission: PreparedClassicPortAdmission,
-    ) -> Result<(), (PreparedClassicPortAdmission, PortIdentityError)> {
-        let key = match self.classic_admission_key(&admission) {
-            Ok(key) => key,
-            Err(error) => return Err((admission, error)),
-        };
+        admission: &mut PreparedClassicPortAdmission,
+    ) -> Result<(), PortIdentityError> {
+        let key = self.classic_admission_key(admission)?;
         self.classic_ports.remove(&key);
-        drop(admission);
+        drop(admission.live_reservation.take());
         Ok(())
     }
 
@@ -4797,6 +4907,12 @@ impl PortTable {
         if let Some((tracer, _, _, _)) = self.ip_tracers.get(&port_id) {
             return Arc::clone(&tracer.profile_active_workers);
         }
+        if let Some(ClassicPortSeat::Live { resource, .. }) = self.classic_ports.get(&port_id) {
+            return resource
+                .activity_source()
+                .expect("a published classic seat retains its original activity source")
+                .active_workers();
+        }
         unreachable!("one live selected Port keeps one driver slot")
     }
 
@@ -4993,7 +5109,12 @@ impl PortTable {
             || self.ram_files.contains_key(&port_id)
             || self.ip_tracers.contains_key(&port_id);
 
-        present || self.inet_drivers.contains_key(&port_id)
+        present
+            || self.inet_drivers.contains_key(&port_id)
+            || matches!(
+                self.classic_ports.get(&port_id),
+                Some(ClassicPortSeat::Live { .. })
+            )
     }
 
     /// `true` if the numeric ID names a live port. Public mirror of the

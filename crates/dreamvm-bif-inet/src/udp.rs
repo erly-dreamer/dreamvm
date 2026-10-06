@@ -133,6 +133,7 @@ struct UdpReconnect {
 /// callers and the reader task can share the handle without ownership transfer.
 #[derive(Clone)]
 pub(crate) struct UdpInner {
+    classic_activity: Option<dreamvm_resources::port_profile::PortActivitySource>,
     /// The live socket (None after close).
     ///
     /// This async mutex serializes concurrent passive `send`/`recv`/`connect`
@@ -453,6 +454,15 @@ impl UdpInner {
             .push_back(datagram);
     }
 
+    /// Observe retained FIFO custody without withdrawing its oldest source.
+    fn has_parked(&self) -> bool {
+        !self
+            .parked
+            .lock()
+            .expect("udp parked-datagram mutex poisoned")
+            .is_empty()
+    }
+
     /// Take the oldest datagram a reader parked on an active-to-passive
     /// transition, if any. The passive receive consults this before touching
     /// the descriptor so the in-flight datagram keeps its arrival order.
@@ -592,6 +602,22 @@ pub struct UdpSocketState {
 }
 
 impl UdpSocketState {
+    /// Install the original canonical port activity before exposing this state.
+    pub(crate) fn with_classic_activity(
+        mut self,
+        source: dreamvm_resources::port_profile::PortActivitySource,
+    ) -> Self {
+        self.inner.classic_activity = Some(source);
+        self
+    }
+
+    /// Borrow the same source used by actual callback and reader work.
+    pub(crate) fn classic_activity(
+        &self,
+    ) -> Option<&dreamvm_resources::port_profile::PortActivitySource> {
+        self.inner.classic_activity.as_ref()
+    }
+
     pub fn with_mode(
         socket: DatagramSocket,
         owner: Option<Pid>,
@@ -621,6 +647,7 @@ impl UdpSocketState {
         });
         Self {
             inner: UdpInner {
+                classic_activity: None,
                 socket: Arc::new(TokioMutex::new(Some(Arc::clone(&socket_arc)))),
                 sock_handle: socket_arc,
                 reconnect,
@@ -711,14 +738,106 @@ impl UdpSocketState {
 
 /// Live UDP resources owned by one VM.
 pub struct UdpRegistry {
+    classic_ports: StdMutex<
+        HashMap<
+            dreamvm_term::Port,
+            (
+                dreamvm_term::VmIdentityDomain,
+                Option<crate::ClassicPortLocator>,
+            ),
+        >,
+    >,
     sockets: StdMutex<HashMap<usize, Resource<UdpSocketState>>>,
 }
 
 impl UdpRegistry {
+    /// Reserve only derived lookup capacity for the canonical pending seat.
+    /// The original seat owns rollback; this row is not port membership.
+    ///
+    /// # Errors
+    /// Returns allocation, foreign identity or duplicate-seat refusal before effects.
+    #[doc(hidden)]
+    pub fn prepare_classic_locator(
+        &self,
+        port: dreamvm_term::Port,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) -> Result<(), crate::classic_birth::ClassicLocatorAdmissionFailure> {
+        use crate::classic_birth::ClassicLocatorAdmissionFailure as Failure;
+        if port.local_parts(domain).is_none() {
+            return Err(Failure::ForeignIdentity);
+        }
+        let mut rows = self
+            .classic_ports
+            .lock()
+            .expect("classic locator registry poisoned");
+        if rows.contains_key(&port) {
+            return Err(Failure::Occupied);
+        }
+        rows.try_reserve(1).map_err(|_| Failure::Allocation)?;
+        rows.insert(port, (domain.clone(), None));
+        Ok(())
+    }
+
+    /// Publish a weak locator into the already admitted original derived row.
+    /// No capacity or ownership admission occurs here.
+    ///
+    /// # Errors
+    /// Returns the unchanged locator if its original empty row is unavailable.
+    #[doc(hidden)]
+    pub fn publish_classic_locator(
+        &self,
+        port: &dreamvm_term::Port,
+        locator: crate::ClassicPortLocator,
+    ) -> Result<(), crate::ClassicPortLocator> {
+        let mut rows = self
+            .classic_ports
+            .lock()
+            .expect("classic locator registry poisoned");
+        let Some((domain, slot)) = rows.get_mut(port) else {
+            return Err(locator);
+        };
+        if port.local_parts(domain).is_none() || !locator.matches_port(port) || slot.is_some() {
+            return Err(locator);
+        }
+        // Do not upgrade or independently reinterpret membership at publication.
+        *slot = Some(locator);
+        Ok(())
+    }
+
+    /// Resolve a derived locator only after exact current-VM qualification.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn classic_resource(&self, port: &dreamvm_term::Port) -> Option<dreamvm_term::ResourceRef> {
+        let rows = self
+            .classic_ports
+            .lock()
+            .expect("classic locator registry poisoned");
+        let (domain, locator) = rows.get(port)?;
+        port.local_parts(domain)?;
+        locator.as_ref()?.resolve(port)
+    }
+
+    /// Withdraw the derived row during original rollback or canonical close.
+    /// The returned weak source may retire after the caller releases its loans.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn remove_classic_locator(
+        &self,
+        port: &dreamvm_term::Port,
+    ) -> Option<crate::ClassicPortLocator> {
+        let mut rows = self
+            .classic_ports
+            .lock()
+            .expect("classic locator registry poisoned");
+        let (domain, _) = rows.get(port)?;
+        port.local_parts(domain)?;
+        rows.remove(port).and_then(|(_, locator)| locator)
+    }
     /// Create an empty registry for one VM.
     #[must_use]
     pub fn new() -> Self {
         Self {
+            classic_ports: StdMutex::new(HashMap::new()),
             sockets: StdMutex::new(HashMap::new()),
         }
     }
@@ -1097,6 +1216,25 @@ impl Default for OpenOpts {
 ///
 /// A transition to passive parks the task instead of ending it; that signal is
 /// `arm_changed`, not `shutdown`.
+async fn reserve_udp_reader_activity(
+    inner: &UdpInner,
+) -> Result<Option<Arc<dreamvm_resources::port_profile::PortActivityToken>>, ()> {
+    let Some(source) = inner.classic_activity.as_ref() else {
+        return Ok(None);
+    };
+    let closed = inner.shutdown.notified();
+    tokio::pin!(closed);
+    closed.as_mut().enable();
+    if inner.is_closed() {
+        return Err(());
+    }
+    tokio::select! {
+        biased;
+        () = &mut closed => Err(()),
+        token = source.reserve_reader() => token.map(Some).ok_or(()),
+    }
+}
+
 fn spawn_udp_reader(
     inner: UdpInner,
     tx: std::sync::mpsc::Sender<socket_delivery::SocketMessage>,
@@ -1154,11 +1292,27 @@ fn spawn_udp_reader(
                 if budget == 0 {
                     continue 'reader;
                 }
-                let Some(datagram) = inner.take_parked() else {
+                if !inner.has_parked() {
                     break;
+                }
+                // Keep bytes in the canonical FIFO while profile capacity waits.
+                // A passive receive may legitimately consume them during this wait.
+                let activity = match reserve_udp_reader_activity(&inner).await {
+                    Ok(token) => token,
+                    Err(()) => break 'reader,
+                };
+                let budget = inner.active_budget.load(Ordering::SeqCst);
+                if budget == 0 {
+                    continue 'reader;
+                }
+                let Some(datagram) = inner.take_parked() else {
+                    continue;
                 };
                 if budget > 0 {
                     inner.active_budget.store(budget - 1, Ordering::SeqCst);
+                }
+                if let Some(token) = &activity {
+                    let _ = token.activate();
                 }
                 if tx.send(inner.datagram_message(datagram)).is_err() {
                     break 'reader;
@@ -1221,6 +1375,13 @@ fn spawn_udp_reader(
                     if budget == 0 {
                         inner.park_datagram(datagram);
                         continue;
+                    }
+                    if inner.classic_activity.is_some() {
+                        // Publish custody before yielding profile admission. The
+                        // same FIFO serves legitimate passive receives and the
+                        // next active callback, without a hidden reader source.
+                        inner.park_datagram(datagram);
+                        continue 'reader;
                     }
                     if budget > 0 {
                         inner.active_budget.store(budget - 1, Ordering::SeqCst);
@@ -1369,6 +1530,7 @@ fn prepare_selected_udp_open(port: u16, options: OpenOpts) -> SelectedUdpOpenRes
         dreamvm_resources::io_accounting::current_or_standalone(),
         socket_delivery::current_or_fallback(),
         None,
+        None,
     )
 }
 
@@ -1379,6 +1541,7 @@ fn prepare_classic_udp_open(
     accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     deliveries: Arc<socket_delivery::SocketDeliveryRegistry>,
     identity: Option<socket_delivery::SocketIdentity>,
+    activity: Option<dreamvm_resources::port_profile::PortActivitySource>,
 ) -> SelectedUdpOpenResult {
     let handle = match tokio::runtime::Handle::try_current() {
         Ok(handle) => handle,
@@ -1394,6 +1557,10 @@ fn prepare_classic_udp_open(
         }
     };
     let state = UdpSocketState::with_mode(socket, owner.clone(), options.binary_mode, accounting);
+    let state = match activity {
+        Some(source) => state.with_classic_activity(source),
+        None => state,
+    };
     state.update_soft_opts(|soft| {
         soft.deliver_term = options.deliver_term;
         soft.header = options.header;
@@ -4469,6 +4636,7 @@ impl ClassicUdpBirthPlan {
             context.accounting,
             context.deliveries,
             context.identity,
+            context.activity,
         ) {
             SelectedUdpOpenResult::Ready(value) => Ok(ClassicUdpBirthReady(value)),
             SelectedUdpOpenResult::Error(value) => {

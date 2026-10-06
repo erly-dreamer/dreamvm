@@ -94,7 +94,7 @@ pub mod ops;
 mod port;
 mod port_id;
 
-mod profile_activity;
+use dreamvm_resources::port_profile as profile_activity;
 
 #[doc(hidden)]
 pub use profile_activity::PortProfileEdge;

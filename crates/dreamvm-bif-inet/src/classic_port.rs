@@ -121,6 +121,26 @@ impl ClassicPortResource {
         })
     }
 
+    /// Borrow the original callback and reader source from this same resource.
+    /// Legacy modern or native resources do not have a classic port source.
+    #[must_use]
+    pub fn activity_source(&self) -> Option<dreamvm_resources::port_profile::PortActivitySource> {
+        match &self.resource {
+            ClassicResource::Listener(resource) => resource
+                .with_value(|state| state.classic_activity().cloned())
+                .ok()
+                .flatten(),
+            ClassicResource::Connected(resource) => resource
+                .with_value(|state| state.classic_activity().cloned())
+                .ok()
+                .flatten(),
+            ClassicResource::Datagram(resource) => resource
+                .with_value(|state| state.classic_activity().cloned())
+                .ok()
+                .flatten(),
+        }
+    }
+
     /// Observe the current owner from the same state changed by transfer.
     /// Closed or poisoned resources have no accessible owner.
     #[must_use]

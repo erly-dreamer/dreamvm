@@ -9,6 +9,7 @@ use std::sync::Arc;
 #[doc(hidden)]
 pub struct ClassicBirthContext {
     pub(crate) owner: Option<Pid>,
+    pub(crate) activity: Option<dreamvm_resources::port_profile::PortActivitySource>,
     pub(crate) identity: Option<dreamvm_resources::socket_delivery::SocketIdentity>,
     pub(crate) accounting: Arc<IoAccounting>,
     pub(crate) deliveries: Arc<SocketDeliveryRegistry>,
@@ -24,6 +25,7 @@ impl ClassicBirthContext {
         Ok(Self {
             owner: dreamvm_resources::async_bif::owning_pid_attribution(),
             identity: None,
+            activity: None,
             accounting: dreamvm_resources::io_accounting::current_or_standalone(),
             deliveries: dreamvm_resources::socket_delivery::current_or_fallback(),
             handle,
@@ -41,6 +43,18 @@ impl ClassicBirthContext {
 pub enum ClassicBirthFailure {
     Error(erly_symbols::Atom),
     Raise(ExceptionSpec),
+}
+
+/// Refusal before reserving derived classic lookup capacity.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ClassicLocatorAdmissionFailure {
+    /// The existing weak index cannot reserve its original empty row.
+    Allocation,
+    /// The port is not local to the admitted VM domain.
+    ForeignIdentity,
+    /// The exact identity already has a derived lookup row.
+    Occupied,
 }
 
 enum BirthPlan {
@@ -173,11 +187,13 @@ impl ClassicBirthPlan {
     pub fn start(
         mut self,
         port: Port,
+        activity: dreamvm_resources::port_profile::PortActivitySource,
     ) -> impl std::future::Future<Output = Result<PreparedClassicBirth, ClassicBirthFailure>> + Send
     {
         self.context.identity = Some(dreamvm_resources::socket_delivery::SocketIdentity::Port(
             port,
         ));
+        self.context.activity = Some(activity);
         self.complete()
     }
 

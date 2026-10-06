@@ -14,7 +14,9 @@ use dreamvm_term::Port;
 use dreamvm_trace::message::TraceTimestampSnapshot;
 use tokio::sync::Notify;
 
-type TimestampSource = dyn Fn() -> Option<(u64, TraceTimestampSnapshot)> + Send + Sync;
+/// Existing source capture callback bound by the canonical port-table owner.
+#[doc(hidden)]
+pub type TimestampSource = dyn Fn() -> Option<(u64, TraceTimestampSnapshot)> + Send + Sync;
 
 /// One source-captured transition in the selected port task queue.
 #[doc(hidden)]
@@ -35,8 +37,66 @@ struct JournalState {
     closed: bool,
 }
 
+/// The same exact port's operation admission shared with its native backing.
+/// The table owns the journal drain; this source owns no membership or socket.
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct PortActivitySource {
+    port: Port,
+    journal: Arc<PortProfileJournal>,
+    active_workers: Arc<AtomicUsize>,
+}
+
+impl PortActivitySource {
+    /// Create source accounting before any host effect or port publication.
+    #[must_use]
+    pub fn new(port: Port, journal: Arc<PortProfileJournal>) -> Self {
+        Self {
+            port,
+            journal,
+            active_workers: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Compare the original source custody without replacing its accounting.
+    #[must_use]
+    pub fn same_source(&self, other: &Self) -> bool {
+        self.port == other.port
+            && Arc::ptr_eq(&self.journal, &other.journal)
+            && Arc::ptr_eq(&self.active_workers, &other.active_workers)
+    }
+
+    /// Borrow the actual operation count used by both callback and reader tokens.
+    #[must_use]
+    pub fn active_workers(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.active_workers)
+    }
+
+    /// Reserve the original enqueue and completion obligation before effects.
+    ///
+    /// # Errors
+    /// Returns refusal without effects when the original journal is unavailable.
+    #[allow(
+        clippy::result_unit_err,
+        reason = "source admission preserves the original operation on bounded storage refusal"
+    )]
+    pub fn reserve(&self) -> Result<Arc<PortActivityToken>, ()> {
+        self.journal
+            .reserve(self.port.clone(), Arc::clone(&self.active_workers))
+    }
+
+    /// Admit actual reader work while the reader retains its original bytes.
+    /// Cancellation before activation releases both reserved edges.
+    pub async fn reserve_reader(&self) -> Option<Arc<PortActivityToken>> {
+        self.journal
+            .reserve_reader(&self.port, &self.active_workers)
+            .await
+    }
+}
+
 /// One table-wide FIFO, shared by its selected OS workers.
-pub(crate) struct PortProfileJournal {
+#[doc(hidden)]
+pub struct PortProfileJournal {
     state: Mutex<JournalState>,
     timestamp: OnceLock<Arc<TimestampSource>>,
     cancel: OnceLock<Arc<dyn Fn(u64) + Send + Sync>>,
@@ -47,7 +107,9 @@ pub(crate) struct PortProfileJournal {
 impl PortProfileJournal {
     const MAX_EDGES: usize = 1024;
 
-    pub(crate) fn new(notify: Arc<Notify>) -> Arc<Self> {
+    /// Create the sole journal for one canonical port-table owner.
+    #[must_use]
+    pub fn new(notify: Arc<Notify>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(JournalState {
                 events: VecDeque::new(),
@@ -61,21 +123,37 @@ impl PortProfileJournal {
         })
     }
 
-    pub(crate) fn bind_timestamp(&self, source: Arc<TimestampSource>) {
+    /// Bind the existing source capture authority exactly once.
+    ///
+    /// # Panics
+    /// Panics when an owner attempts a second binding.
+    pub fn bind_timestamp(&self, source: Arc<TimestampSource>) {
         assert!(
             self.timestamp.set(source).is_ok(),
             "selected port profile timestamp source is bound once"
         );
     }
 
-    pub(crate) fn bind_cancel(&self, callback: Arc<dyn Fn(u64) + Send + Sync>) {
+    /// Bind the existing ordinal cancellation authority exactly once.
+    ///
+    /// # Panics
+    /// Panics when an owner attempts a second binding.
+    pub fn bind_cancel(&self, callback: Arc<dyn Fn(u64) + Send + Sync>) {
         assert!(
             self.cancel.set(callback).is_ok(),
             "port profile cancel is bound once"
         );
     }
 
-    pub(crate) fn reserve(
+    /// Reserve both possible edges before one operation effect.
+    ///
+    /// # Errors
+    /// Returns refusal without publication when storage or the journal is unavailable.
+    #[allow(
+        clippy::result_unit_err,
+        reason = "existing source admission returns an unchanged operation on bounded storage refusal"
+    )]
+    pub fn reserve(
         self: &Arc<Self>,
         port: Port,
         active_workers: Arc<AtomicUsize>,
@@ -104,7 +182,7 @@ impl PortProfileJournal {
     /// Wait for bounded profile storage after a reader has already received
     /// bytes. The reader keeps those bytes local and performs no mailbox
     /// publication until its activity token is admitted.
-    pub(crate) async fn reserve_reader(
+    pub async fn reserve_reader(
         self: &Arc<Self>,
         port: &Port,
         active_workers: &Arc<AtomicUsize>,
@@ -146,7 +224,9 @@ impl PortProfileJournal {
         false
     }
 
-    pub(crate) fn front(&self) -> Option<PortProfileEdge> {
+    /// Inspect the next original edge at the sole table drain.
+    #[must_use]
+    pub fn front(&self) -> Option<PortProfileEdge> {
         let state = self
             .state
             .lock()
@@ -159,7 +239,8 @@ impl PortProfileJournal {
         })
     }
 
-    pub(crate) fn pop(&self) {
+    /// Consume the admitted original edge at the sole table drain.
+    pub fn pop(&self) {
         let mut state = self
             .state
             .lock()
@@ -171,7 +252,7 @@ impl PortProfileJournal {
     /// Close the only table drain and retire every still-queued ordinal.
     /// Workers may retain this Arc after the table dies; `closed` prevents
     /// their later completion edges from capturing unconsumable ordinals.
-    pub(crate) fn close_and_cancel(&self) {
+    pub fn close_and_cancel(&self) {
         let mut state = self
             .state
             .lock()
@@ -187,7 +268,8 @@ impl PortProfileJournal {
 }
 
 /// Two admitted event slots travel with one OS write until its worker ends.
-pub(crate) struct PortActivityToken {
+#[doc(hidden)]
+pub struct PortActivityToken {
     journal: Arc<PortProfileJournal>,
     port: Port,
     active_workers: Arc<AtomicUsize>,
@@ -195,7 +277,12 @@ pub(crate) struct PortActivityToken {
 }
 
 impl PortActivityToken {
-    pub(crate) fn activate(&self) -> bool {
+    /// Publish enqueue once and retain the matching completion obligation.
+    ///
+    /// # Panics
+    /// Panics if the same operation activates twice.
+    #[must_use]
+    pub fn activate(&self) -> bool {
         assert!(
             !self.activated.swap(true, Ordering::AcqRel),
             "one selected port worker has one enqueue edge"
@@ -262,7 +349,7 @@ mod tests {
             .reserve(port.clone(), Arc::clone(&active))
             .expect("reserve both transitions");
         let worker = Arc::clone(&token);
-        token.activate();
+        assert!(token.activate());
         drop(token);
         assert!(
             journal

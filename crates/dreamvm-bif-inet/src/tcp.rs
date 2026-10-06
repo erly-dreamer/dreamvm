@@ -93,15 +93,107 @@ use crate::trap::{InetTrapAdmission, InetTrapAdmissionError, trap_io_build};
 // scheduler thread and register their completed sockets through that handle.
 /// Live TCP listeners and connected sockets owned by one VM.
 pub struct TcpRegistry {
+    classic_ports: StdMutex<
+        HashMap<
+            dreamvm_term::Port,
+            (
+                dreamvm_term::VmIdentityDomain,
+                Option<crate::ClassicPortLocator>,
+            ),
+        >,
+    >,
     listeners: StdMutex<HashMap<usize, Resource<ListenerState>>>,
     sockets: StdMutex<HashMap<usize, Resource<SocketState>>>,
 }
 
 impl TcpRegistry {
+    /// Reserve only derived lookup capacity for the canonical pending seat.
+    /// The original seat owns rollback; this row is not port membership.
+    ///
+    /// # Errors
+    /// Returns allocation, foreign identity or duplicate-seat refusal before effects.
+    #[doc(hidden)]
+    pub fn prepare_classic_locator(
+        &self,
+        port: dreamvm_term::Port,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) -> Result<(), crate::classic_birth::ClassicLocatorAdmissionFailure> {
+        use crate::classic_birth::ClassicLocatorAdmissionFailure as Failure;
+        if port.local_parts(domain).is_none() {
+            return Err(Failure::ForeignIdentity);
+        }
+        let mut rows = self
+            .classic_ports
+            .lock()
+            .expect("classic locator registry poisoned");
+        if rows.contains_key(&port) {
+            return Err(Failure::Occupied);
+        }
+        rows.try_reserve(1).map_err(|_| Failure::Allocation)?;
+        rows.insert(port, (domain.clone(), None));
+        Ok(())
+    }
+
+    /// Publish a weak locator into the already admitted original derived row.
+    /// No capacity or ownership admission occurs here.
+    ///
+    /// # Errors
+    /// Returns the unchanged locator if its original empty row is unavailable.
+    #[doc(hidden)]
+    pub fn publish_classic_locator(
+        &self,
+        port: &dreamvm_term::Port,
+        locator: crate::ClassicPortLocator,
+    ) -> Result<(), crate::ClassicPortLocator> {
+        let mut rows = self
+            .classic_ports
+            .lock()
+            .expect("classic locator registry poisoned");
+        let Some((domain, slot)) = rows.get_mut(port) else {
+            return Err(locator);
+        };
+        if port.local_parts(domain).is_none() || !locator.matches_port(port) || slot.is_some() {
+            return Err(locator);
+        }
+        // Do not upgrade or independently reinterpret membership at publication.
+        *slot = Some(locator);
+        Ok(())
+    }
+
+    /// Resolve a derived locator only after exact current-VM qualification.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn classic_resource(&self, port: &dreamvm_term::Port) -> Option<dreamvm_term::ResourceRef> {
+        let rows = self
+            .classic_ports
+            .lock()
+            .expect("classic locator registry poisoned");
+        let (domain, locator) = rows.get(port)?;
+        port.local_parts(domain)?;
+        locator.as_ref()?.resolve(port)
+    }
+
+    /// Withdraw the derived row during original rollback or canonical close.
+    /// The returned weak source may retire after the caller releases its loans.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn remove_classic_locator(
+        &self,
+        port: &dreamvm_term::Port,
+    ) -> Option<crate::ClassicPortLocator> {
+        let mut rows = self
+            .classic_ports
+            .lock()
+            .expect("classic locator registry poisoned");
+        let (domain, _) = rows.get(port)?;
+        port.local_parts(domain)?;
+        rows.remove(port).and_then(|(_, locator)| locator)
+    }
     /// Create an empty TCP registry for one VM.
     #[must_use]
     pub fn new() -> Self {
         Self {
+            classic_ports: StdMutex::new(HashMap::new()),
             listeners: StdMutex::new(HashMap::new()),
             sockets: StdMutex::new(HashMap::new()),
         }
@@ -496,6 +588,7 @@ impl ClassicTcpBirthPlan {
                     context.owner,
                     context.accounting,
                     context.identity,
+                    context.activity,
                 ) {
                     SelectedTcpListenResult::Ready(value) => {
                         ClassicTcpBirthReady(ClassicTcpBirthResult::Listener(value))
@@ -514,6 +607,7 @@ impl ClassicTcpBirthPlan {
                 timeout,
             } => {
                 meta.identity = context.identity;
+                meta.activity = context.activity;
                 let operation = listener_accept(&listener);
                 let io = match timeout {
                     None => operation.await,
@@ -544,6 +638,7 @@ impl ClassicTcpBirthPlan {
                 timeout,
             } => {
                 meta.identity = context.identity;
+                meta.activity = context.activity;
                 let operation = selected_tcp_connect_attempt(target, &options);
                 let io = match timeout {
                     None => operation.await,
@@ -622,6 +717,7 @@ pub(crate) fn classic_tcp_accept_plan(
     let context = crate::classic_birth::ClassicBirthContext::capture()
         .map_err(crate::classic_birth::ClassicBirthFailure::Raise)?;
     let meta = SelectedTcpAcceptMeta {
+        activity: None,
         identity: None,
         deliveries: context.deliveries.clone(),
         registry: None,
@@ -706,6 +802,7 @@ pub(crate) fn classic_tcp_connect_plan(
         };
     let context = crate::classic_birth::ClassicBirthContext::capture()?;
     let meta = SelectedTcpAcceptMeta {
+        activity: None,
         identity: None,
         deliveries: context.deliveries.clone(),
         registry: None,
@@ -1541,6 +1638,7 @@ fn prepare_selected_tcp_listen(config: SelectedTcpListenOptions) -> SelectedTcpL
         async_bif::owning_pid_attribution(),
         dreamvm_resources::io_accounting::current_or_standalone(),
         None,
+        None,
     )
 }
 
@@ -1549,6 +1647,7 @@ fn prepare_classic_tcp_listen(
     owner: Option<dreamvm_term::Pid>,
     accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     identity: Option<socket_delivery::SocketIdentity>,
+    activity: Option<dreamvm_resources::port_profile::PortActivitySource>,
 ) -> SelectedTcpListenResult {
     if tokio::runtime::Handle::try_current().is_err() {
         return SelectedTcpListenResult::Raise(ExceptionSpec::NoRuntime);
@@ -1616,6 +1715,10 @@ fn prepare_classic_tcp_listen(
         Err(error) => return SelectedTcpListenResult::Error(io_error_atom(&error)),
     };
     let state = ListenerState::new(kind, bound, owner.clone(), config.soft, accounting);
+    let state = match activity {
+        Some(source) => state.with_classic_activity(source),
+        None => state,
+    };
     state.set_listen_active(config.active);
     let resource = Resource::new_unregistered(state);
     let socket = resource.as_resource_ref();
@@ -1672,6 +1775,7 @@ pub fn bif_listen_2_selected<'call>(
 
 #[derive(Clone)]
 struct SelectedTcpAcceptMeta {
+    activity: Option<dreamvm_resources::port_profile::PortActivitySource>,
     identity: Option<socket_delivery::SocketIdentity>,
     deliveries: Arc<socket_delivery::SocketDeliveryRegistry>,
     registry: Option<Arc<TcpRegistry>>,
@@ -1763,6 +1867,10 @@ fn selected_tcp_accept_completion(
         return SelectedTcpAcceptCompletion::Error(atom_einval());
     }
     let state = SocketState::new(stream, meta.owner.clone(), meta.accounting);
+    let state = match meta.activity {
+        Some(source) => state.with_classic_activity(source),
+        None => state,
+    };
     state.set_soft_opts(meta.soft);
     let resource = Resource::new_unregistered(state);
     let socket = resource.as_resource_ref();
@@ -1920,6 +2028,7 @@ fn selected_tcp_accept<'call>(
         Err(_) => return selected_tcp_raise(call, ExceptionSpec::NoRuntime),
     };
     let meta = SelectedTcpAcceptMeta {
+        activity: None,
         identity: None,
         deliveries: socket_delivery::current_or_fallback(),
         registry: Some(current_or_standalone_tcp_registry()),
@@ -2193,6 +2302,7 @@ fn selected_tcp_connect_ready<'call>(
         Err(_) => return selected_tcp_raise(call, ExceptionSpec::NoRuntime),
     };
     let meta = SelectedTcpAcceptMeta {
+        activity: None,
         identity: None,
         deliveries: socket_delivery::current_or_fallback(),
         registry: Some(current_or_standalone_tcp_registry()),

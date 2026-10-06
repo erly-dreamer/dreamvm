@@ -442,6 +442,13 @@ additional capacity is reserved. A scheduler retry leaves the uncommitted
 suffix in that same FIFO and order; it never tries to reinsert bytes into a
 Tokio receiver or a linked-in driver's reply queue.
 
+The existing concrete activity journal and token live in `dreamvm-resources`.
+The table still owns their drain, timestamps, cancellation and notifications.
+Dormant classic birth admission retains one original activity source and birth
+token before host effects. Its same backing supplies the actual callback and
+reader count used by live observations. Those lower hooks do not activate the
+ordinary classic producer or its remaining callback consumers.
+
 Selected OS command workers reserve both possible runnable-port profile edges
 before their dormant trap is admitted. Queue publication records `active` when
 the first worker enters the port's output task set and `inactive` when the last
@@ -578,3 +585,22 @@ independently admit past the VM limit. Publication exchanges one reservation
 for one committed ID; cancellation releases its seat. Lowering the ceiling
 preserves existing ports and already admitted reservations, and blocks later
 admissions until capacity is available. The public count excludes reservations.
+
+## Canonical classic publication custody
+
+The original classic admission reserves an actual unpublished table row and
+the original activity token before host effects. Resource owner and activity
+source qualification occurs before the lifecycle publication loan. The
+allocation-free terminal moves that staged backing into the same live row
+without borrowing native resource state. Pending rows remain unobservable.
+
+Commit and rollback borrow the original admission. Rollback removes its exact
+pending row and releases the original live reservation, while captured routes,
+the callback token, and any staged backing remain available for independent
+contained retirement after table and heap loans end. Live owner observations
+read the same native state used by controlling-process transfer.
+
+Provider locators retain only weak access to the original allocation and the
+original VM domain and port. Their exact identity predicate permits source-free
+publication checks without upgrading resource ownership. The canonical table
+continues to own live membership, close, and the activity FIFO drain.

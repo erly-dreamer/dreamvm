@@ -52,6 +52,17 @@ identity; the original resource handle remains the exact backing for table
 publication. This lower API alone does not switch the existing resource-returning
 providers to canonical Port results.
 
+Canonical classic backing construction also retains the original table activity
+source. Reader work reserves its original profile edges only after retaining
+actual bytes, before publication. Capacity waits observe canonical socket
+shutdown. UDP keeps the original datagram in its existing parked FIFO during
+that wait, so passive receive can observe the oldest source. Active delivery
+rechecks current credit before taking that front. Reader
+lifetimes and idle I/O waits do not count as runnable port work. The existing
+provider registries reserve derived weak lookup rows before host effects; the
+original canonical seat owns rollback and removal. Those rows neither retain
+socket lifetime nor authorize membership, ownership or close.
+
 ## Responsibilities
 
 - Create, bind, connect, listen, accept, read, write, configure, and close TCP

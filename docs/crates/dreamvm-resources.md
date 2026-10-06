@@ -46,6 +46,16 @@ APIs retain their original resource allocation. Port registration and owner
 transfer require the registry's exact VM identity domain. HTTP builders use the
 same custody and destination construction path.
 
+The concrete `port_profile` journal and activity token also live here so
+canonical classic readers can retain the same source admission without an
+upward dependency. PortTable remains the sole drain and binds timestamps,
+cancellation and notification. Each classic backing retains its original
+Port, journal and actual worker counter; idle readers do not activate tokens.
+The pending birth reserves its original callback token before host effects,
+and only that issuing operation activates it. Activation reports whether a
+timestamped edge was captured; disabled profiling does not refuse admitted
+work.
+
 ## Shared byte buffers
 
 `prim_buffer` owns the canonical resource and byte state used by the selected

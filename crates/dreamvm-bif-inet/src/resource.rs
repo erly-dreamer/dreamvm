@@ -636,6 +636,7 @@ pub(crate) type ListenerCell = Arc<ListenerShared>;
 /// OTP: `gen_tcp:listen/2` returns an opaque socket handle.
 /// `lib/kernel/src/gen_tcp.erl:listen/2`
 pub struct ListenerState {
+    port_activity: Option<dreamvm_resources::port_profile::PortActivitySource>,
     /// Shared, synchronously-lockable listener cell.
     inner: ListenerCell,
     /// The local address the listener is bound to, captured at construction.
@@ -698,6 +699,23 @@ pub struct ListenerState {
 }
 
 impl ListenerState {
+    pub(crate) fn with_classic_activity(
+        mut self,
+        source: dreamvm_resources::port_profile::PortActivitySource,
+    ) -> Self {
+        assert!(
+            self.port_activity.is_none(),
+            "one classic listener receives its canonical activity source once"
+        );
+        self.port_activity = Some(source);
+        self
+    }
+    pub(crate) fn classic_activity(
+        &self,
+    ) -> Option<&dreamvm_resources::port_profile::PortActivitySource> {
+        self.port_activity.as_ref()
+    }
+
     /// Wrap a live listen socket in `ListenerState`, recording the owning pid
     /// and the full open-time soft-option set the listen socket was created with
     /// (inherited by every socket this listener `accept`s).
@@ -716,6 +734,7 @@ impl ListenerState {
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
         Self {
+            port_activity: None,
             inner: Arc::new(ListenerShared {
                 kind: std::sync::Mutex::new(Some(listener)),
                 closed: tokio::sync::Notify::new(),
@@ -1002,6 +1021,7 @@ fn normalized_terminal(
 /// they are immutable for a connected socket's lifetime.
 #[derive(Clone)]
 pub(crate) struct SocketInner {
+    port_activity: Option<dreamvm_resources::port_profile::PortActivitySource>,
     pub(crate) read_half: Arc<TokioMutex<Option<OwnedReadHalf>>>,
     /// Signals a passive receive when the active reader returns ownership of
     /// the read half after `{active, once | N}` exhausts its delivery credit.
@@ -1614,6 +1634,23 @@ pub struct SocketState {
 }
 
 impl SocketState {
+    pub(crate) fn with_classic_activity(
+        mut self,
+        source: dreamvm_resources::port_profile::PortActivitySource,
+    ) -> Self {
+        assert!(
+            self.inner.port_activity.is_none(),
+            "one classic socket receives its canonical activity source once"
+        );
+        self.inner.port_activity = Some(source);
+        self
+    }
+    pub(crate) fn classic_activity(
+        &self,
+    ) -> Option<&dreamvm_resources::port_profile::PortActivitySource> {
+        self.inner.port_activity.as_ref()
+    }
+
     /// Wrap a connected stream ([`AcceptedStream`]) in `SocketState`, splitting
     /// it into read/write halves and recording the initial owning pid.
     ///
@@ -1661,6 +1698,7 @@ impl SocketState {
         };
         Self {
             inner: SocketInner {
+                port_activity: None,
                 read_half: Arc::new(TokioMutex::new(Some(read_half))),
                 read_handoff: Arc::new(tokio::sync::Notify::new()),
                 write_half: Arc::new(TokioMutex::new(Some(write_half))),
@@ -2203,6 +2241,27 @@ impl SocketInner {
     }
 }
 
+async fn admit_active_reader_work(
+    inner: &SocketInner,
+) -> Option<Option<Arc<dreamvm_resources::port_profile::PortActivityToken>>> {
+    let Some(source) = inner.port_activity.as_ref() else {
+        return Some(None);
+    };
+    let stopped = inner.shutdown.notified();
+    tokio::pin!(stopped);
+    stopped.as_mut().enable();
+    if inner.closed.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let token = tokio::select! {
+        biased;
+        () = &mut stopped => return None,
+        token = source.reserve_reader() => token?,
+    };
+    let _ = token.activate();
+    Some(Some(token))
+}
+
 fn publish_active_terminal(
     inner: &SocketInner,
     tx: &std::sync::mpsc::Sender<dreamvm_resources::socket_delivery::SocketMessage>,
@@ -2361,9 +2420,14 @@ pub fn spawn_socket_reader(
             let closed = shutdown.notified();
             tokio::pin!(closed);
             closed.as_mut().enable();
-            if publish_active_terminal(&inner, &tx) {
-                waker.wake();
-                break;
+            if inner.read_is_terminal() {
+                let Some(_activity) = admit_active_reader_work(&inner).await else {
+                    break;
+                };
+                if publish_active_terminal(&inner, &tx) {
+                    waker.wake();
+                    break;
+                }
             }
             if inner.closed.load(std::sync::atomic::Ordering::Acquire) {
                 break;
@@ -2371,12 +2435,14 @@ pub fn spawn_socket_reader(
             let read_result = tokio::select! {
                 biased;
                 () = &mut closed => {
+                    let Some(_activity) = admit_active_reader_work(&inner).await else { break; };
                     if publish_active_terminal(&inner, &tx) {
                         waker.wake();
                     }
                     break;
                 },
                 _ = rearm.notified() => {
+                    let Some(_activity) = admit_active_reader_work(&inner).await else { break; };
                     let outcome = drain_active_frames(&inner, &[], &tx);
                     if outcome.packet_error {
                         inner.finish_packet_too_large(IoErrorDelivery::ActiveReader);
@@ -2399,6 +2465,9 @@ pub fn spawn_socket_reader(
                     .as_mut()
                     .expect("armed reader must own the read half")
                     .read(&mut buf) => r,
+            };
+            let Some(_activity) = admit_active_reader_work(&inner).await else {
+                break;
             };
             match read_result {
                 Ok(0) => {

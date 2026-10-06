@@ -255,3 +255,7 @@ mod tests;
 pub use cross_sched::{
     ResidentTraceInfoFailure, ResidentTraceInfoSnapshot, ResidentTraceInfoTracer,
 };
+
+/// Concrete port-operation activity sources drained only by their canonical table.
+#[doc(hidden)]
+pub mod port_profile;
