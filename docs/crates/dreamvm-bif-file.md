@@ -18,6 +18,14 @@ Application authors normally reach this behavior through Erlang's `file` and
 `io` modules. Rust application code should use the public DREAM facade rather
 than depending on this crate directly.
 
+On Unix, the selected private `prim_file` metadata leaves retain a bounded
+encoded-path projection and offload each owner, permissions, or time syscall
+separately. OTP's wrapper retains operation ordering and partial failures.
+Numeric arguments are checked before path marshaling; encoded paths accept
+only a binary with OTP's exact private NIF termination rule. Permission masking and
+retry follow OTP, and creation time is checked but not applied on Unix.
+No combined write-info helper replays earlier metadata effects.
+
 ## Ownership boundaries
 
 The file stack crosses several crates:

@@ -139,8 +139,13 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
     let count = core::hint::black_box(providers).len();
     #[cfg(unix)]
     {
-        let unix_provider = selected::prim_file_get_device_cwd_nif_selected_shim as *const ();
-        count + usize::from(!core::hint::black_box(unix_provider).is_null())
+        let unix_providers = [
+            selected::prim_file_get_device_cwd_nif_selected_shim as *const (),
+            selected::prim_file_set_owner_nif_selected_shim as *const (),
+            selected::prim_file_set_permissions_nif_selected_shim as *const (),
+            selected::prim_file_set_time_nif_selected_shim as *const (),
+        ];
+        count + core::hint::black_box(unix_providers).len()
     }
     #[cfg(not(unix))]
     {

@@ -200,6 +200,8 @@ enum PathCollection {
 #[derive(Clone, Copy)]
 enum PathPolicy {
     Existing,
+    #[cfg(unix)]
+    NativeEncoded,
     Open(crate::NativeNameEncoding),
     SetCwd(crate::NativeNameEncoding),
     Mutation(crate::NativeNameEncoding),
@@ -278,6 +280,14 @@ impl PathCollector {
             self.phase = PathPhase::Done;
             return PathCollection::Untranslatable;
         }
+        #[cfg(unix)]
+        if matches!(self.policy, PathPolicy::NativeEncoded) {
+            let Some(first_nul) = native_encoded_path_len(&self.bytes) else {
+                self.phase = PathPhase::Done;
+                return PathCollection::Invalid;
+            };
+            self.bytes.truncate(first_nul);
+        }
         if self.bytes.contains(&0) {
             self.phase = PathPhase::Done;
             return PathCollection::Invalid;
@@ -313,6 +323,12 @@ impl PathCollector {
                         self.binary = true;
                         self.phase = PathPhase::Binary { offset: 0, len };
                         continue;
+                    }
+                    #[cfg(unix)]
+                    if matches!(self.policy, PathPolicy::NativeEncoded) {
+                        context.release_root(self.root)?;
+                        self.phase = PathPhase::Done;
+                        return Ok(PathCollection::Invalid);
                     }
                     if let Some(atom) = context.atom_identity(self.root)? {
                         if matches!(
@@ -1098,6 +1114,264 @@ impl YieldingBifContinuation for MetadataContinuation {
             }
         }
     }
+}
+
+// unix_prim_file.c has_invalid_null_termination walks only up to end_pos.
+// The final byte is deliberately not tested after a preceding NUL. Retain
+// that exact private-NIF acceptance rule while the syscall sees its prefix.
+#[cfg(unix)]
+fn native_encoded_path_len(bytes: &[u8]) -> Option<usize> {
+    let first_nul = bytes.iter().position(|byte| *byte == 0)?;
+    let last = bytes.len() - 1;
+    bytes[first_nul..last]
+        .iter()
+        .all(|byte| *byte == 0)
+        .then_some(first_nul)
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum MetadataOperation {
+    Owner { uid: i32, gid: i32 },
+    Permissions(u32),
+    Time { accessed: i64, modified: i64 },
+}
+
+#[cfg(unix)]
+struct MetadataSeed(MetadataOperation);
+
+#[cfg(unix)]
+impl YieldingBifSeed for MetadataSeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(0))
+    }
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [path] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        let mut path = PathCollector::new(*path);
+        path.policy = PathPolicy::NativeEncoded;
+        Ok(Box::new(MetadataContinuation {
+            operation: self.0,
+            path,
+        }))
+    }
+}
+
+#[cfg(unix)]
+struct MetadataContinuation {
+    operation: MetadataOperation,
+    path: PathCollector,
+}
+
+#[cfg(unix)]
+impl YieldingBifContinuation for MetadataContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let path = match self.path.resume(context)? {
+            PathCollection::Pending => return Ok(YieldingBifStep::Yielded { reductions: 1 }),
+            PathCollection::Invalid => {
+                return finish_reply(context, FileReply::error_named("einval"));
+            }
+            PathCollection::Untranslatable => return Err(YieldingResumeFailure::BackendInvariant),
+            PathCollection::Complete(path) => path,
+        };
+        let operation = self.operation;
+        match trap_blocking_resume_future_with(
+            move |_token| match run_metadata_operation(&path, operation) {
+                Ok(()) => FileTrapTerminal::Return(FileReply::ok()),
+                Err(error) => {
+                    FileTrapTerminal::Return(FileReply::error(crate::errno::errno_to_atom(error)))
+                }
+            },
+            file_resume_recipe,
+            || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
+        ) {
+            Ok(future) => Ok(YieldingBifStep::Trap {
+                future,
+                reductions: 1,
+            }),
+            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
+                context.raise_system_limit()?;
+                Ok(YieldingBifStep::Complete { reductions: 1 })
+            }
+        }
+    }
+}
+
+// Each private NIF performs exactly one operation. The OTP wrapper owns
+// ordering and partial failures; do not call the combined write-info helper.
+#[cfg(unix)]
+fn run_metadata_operation(
+    path: &std::path::Path,
+    operation: MetadataOperation,
+) -> rustix::io::Result<()> {
+    use rustix::fs::{AtFlags, CWD, Gid, Mode, Timestamps, Uid, chmodat, chownat, utimensat};
+    match operation {
+        MetadataOperation::Owner { uid, gid } => chownat(
+            CWD,
+            path,
+            (uid != -1).then(|| Uid::from_raw(uid as u32)),
+            (gid != -1).then(|| Gid::from_raw(gid as u32)),
+            AtFlags::empty(),
+        ),
+        MetadataOperation::Permissions(permissions) => {
+            // unix_prim_file.c masks out immutable/type/sticky bits and
+            // retries without set-id bits after any first chmod failure.
+            let mode = permissions & 0o6777;
+            chmodat(CWD, path, Mode::from_bits_truncate(mode), AtFlags::empty()).or_else(|_| {
+                chmodat(
+                    CWD,
+                    path,
+                    Mode::from_bits_truncate(mode & !0o6000),
+                    AtFlags::empty(),
+                )
+            })
+        }
+        MetadataOperation::Time { accessed, modified } => utimensat(
+            CWD,
+            path,
+            &Timestamps {
+                last_access: rustix::fs::Timespec {
+                    tv_sec: accessed,
+                    tv_nsec: 0,
+                },
+                last_modification: rustix::fs::Timespec {
+                    tv_sec: modified,
+                    tv_nsec: 0,
+                },
+            },
+            AtFlags::empty(),
+        ),
+    }
+}
+
+#[cfg(unix)]
+fn metadata_integer(args: &BifArgs<'_>, index: usize) -> Result<Option<i64>, ExceptionSpec> {
+    match args.with_term_ref(index, |term| term.integer_sign_magnitude()) {
+        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(value))) => Ok(i64::try_from(value).ok()),
+        Ok(Ok(TermIntegerSignMagnitude::Negative(value))) => Ok(if value == (1_u64 << 63) {
+            Some(i64::MIN)
+        } else {
+            i64::try_from(value).ok().and_then(i64::checked_neg)
+        }),
+        Ok(Ok(_)) => Ok(None),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            Err(ExceptionSpec::SystemLimit)
+        }
+        Ok(Err(_)) | Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(unix)]
+fn start_metadata<'call>(
+    call: &mut NativeCall<'call>,
+    operation: Result<Option<MetadataOperation>, ExceptionSpec>,
+) -> NativeOutcome<'call> {
+    match operation {
+        Ok(Some(operation)) => {
+            NativeOutcome::YieldingBifStart(YieldingBifStart::new(MetadataSeed(operation)))
+        }
+        Ok(None) => call
+            .raise(ExceptionSpec::Badarg)
+            .expect("rejected metadata leaves the exception terminal available"),
+        Err(exception) => call
+            .raise(exception)
+            .expect("metadata projection failure leaves the exception terminal available"),
+    }
+}
+
+/// Set one encoded Unix path's owner and group through OTP's private NIF.
+#[cfg(unix)]
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "set_owner_nif",
+    arity = 3,
+    cost = 5,
+    charge_owner = "continuation",
+    visibility = "private_nif"
+)]
+pub fn prim_file_set_owner_nif_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let operation = (|| {
+        let Some(uid) = metadata_integer(&args, 1)?.and_then(|value| i32::try_from(value).ok())
+        else {
+            return Ok(None);
+        };
+        let Some(gid) = metadata_integer(&args, 2)?.and_then(|value| i32::try_from(value).ok())
+        else {
+            return Ok(None);
+        };
+        Ok(Some(MetadataOperation::Owner { uid, gid }))
+    })();
+    start_metadata(call, operation)
+}
+
+/// Set one encoded Unix path's permissions through OTP's private NIF.
+#[cfg(unix)]
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "set_permissions_nif",
+    arity = 2,
+    cost = 5,
+    charge_owner = "continuation",
+    visibility = "private_nif"
+)]
+pub fn prim_file_set_permissions_nif_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let operation = metadata_integer(&args, 1).map(|value| {
+        value
+            .and_then(|value| u32::try_from(value).ok())
+            .map(MetadataOperation::Permissions)
+    });
+    start_metadata(call, operation)
+}
+
+/// Set access and modification seconds through OTP's private Unix NIF.
+/// The creation time is validated but Unix does not apply it.
+#[cfg(unix)]
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "set_time_nif",
+    arity = 4,
+    cost = 5,
+    charge_owner = "continuation",
+    visibility = "private_nif"
+)]
+pub fn prim_file_set_time_nif_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let operation = (|| {
+        let Some(accessed) = metadata_integer(&args, 1)? else {
+            return Ok(None);
+        };
+        let Some(modified) = metadata_integer(&args, 2)? else {
+            return Ok(None);
+        };
+        let Some(_created) = metadata_integer(&args, 3)? else {
+            return Ok(None);
+        };
+        Ok(Some(MetadataOperation::Time { accessed, modified }))
+    })();
+    start_metadata(call, operation)
 }
 
 fn selected_unit_reply(result: Result<(), erly_file::PosixError>) -> FileReply {
@@ -3154,4 +3428,21 @@ pub fn prim_file_allocate_selected<'call>(
     process: &mut ProcessBifContext<'_>,
 ) -> NativeOutcome<'call> {
     start_handle(HandleOperation::Allocate, caller, call, process)
+}
+
+#[cfg(all(test, unix))]
+mod metadata_path_tests {
+    #[test]
+    fn encoded_path_matches_pinned_private_nif_termination() {
+        use super::native_encoded_path_len;
+        assert_eq!(native_encoded_path_len(b"path\0"), Some(4));
+        assert_eq!(native_encoded_path_len(b"path\0\0"), Some(4));
+        // OTP stops before inspecting the final byte after a NUL.
+        assert_eq!(native_encoded_path_len(b"path\0x"), Some(4));
+        assert_eq!(native_encoded_path_len(b"path\0\0x"), Some(4));
+        assert_eq!(native_encoded_path_len(b"path\0x\0"), None);
+        assert_eq!(native_encoded_path_len(b"path"), None);
+        assert_eq!(native_encoded_path_len(b""), None);
+        assert_eq!(native_encoded_path_len(b"\0"), Some(0));
+    }
 }
