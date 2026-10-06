@@ -34,6 +34,13 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
 #[test]
 fn tcp_active_with_trap_waiting() {
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    // Load gen_tcp and its wrappers from the pinned OTP code path, as the
+    // ordinary sibling socket probe does.
+    let otp =
+        dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP must be installed");
+    for ebin in otp.ebin_dirs().expect("pinned OTP code path") {
+        sched.code_path_mut().add_pathz(ebin);
+    }
 
     let probe_bytes = dreamvm_test_fixtures::fixture_bytes("tcp_active_with_trap_waiting");
     preload_bytes(&mut sched, "tcp_active_with_trap_waiting", probe_bytes);

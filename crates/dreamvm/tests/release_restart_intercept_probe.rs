@@ -105,7 +105,17 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Etf
                 return Err(format!("driver exited abnormally: {reason:?}"));
             }
             RunResult::Exception(pid, exc) if &pid == entry => {
-                return Err(format!("driver raised: {exc:?}"));
+                return Err(match exc {
+                    dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                        let (class, flags, reason, stacktrace) = exception.into_parts();
+                        format!(
+                            "driver raised {class:?} {flags:?}: reason={:?}, stacktrace={:?}",
+                            dreamvm_etf::owned_to_etf(reason),
+                            dreamvm_etf::owned_to_etf(stacktrace),
+                        )
+                    }
+                    error => format!("driver raised: {error:?}"),
+                });
             }
             RunResult::Drained => {
                 sched.park_for_io_public(10);
