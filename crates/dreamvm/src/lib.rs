@@ -4425,7 +4425,20 @@ mod tests {
     fn assert_pass(vm: &Vm, driver: &str) {
         let result = vm
             .run_scheduled(driver, "run", &[])
-            .unwrap_or_else(|e| panic!("{driver}:run/0 must complete without error: {e:?}"));
+            .unwrap_or_else(|error| {
+                if let VmError::CallError(inner) = &error
+                    && let dreamvm_interp::InterpError::OwnedUncaughtException(exception) =
+                        inner.as_ref()
+                {
+                    panic!(
+                        "{driver}:run/0 raised {:?}: {:?}, stack {:?}",
+                        exception.class(),
+                        dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                        dreamvm_etf::owned_to_etf(exception.stacktrace().clone()),
+                    );
+                }
+                panic!("{driver}:run/0 must complete without error: {error}");
+            });
         if let Some(name) = run_value_atom(&result) {
             assert_eq!(name, "pass", "{driver}:run/0 must return `pass`");
         } else {
