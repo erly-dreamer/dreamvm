@@ -75328,7 +75328,7 @@ impl ProcessKernel {
                         reason.is_kill() && !link_exit,
                         "only direct kill bypasses the selected arrival-ordered fold"
                     );
-                    self.exit_process(&resident_pid, reason);
+                    self.retain_selected_signal_exit_for_scheduler(&resident_pid, reason);
                     break;
                 }
 
