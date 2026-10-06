@@ -35883,12 +35883,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 )
             ))
         ) && pending.ready_failure.is_none();
+        let mut output = Some(built.built);
         let exception = if unknown_type {
             let nil = heap_scope.nil();
             let mut installed = [nil; dreamvm_error::RESIDENT_EXCEPTION_TERM_CAPACITY];
             let mut roles = [nil; 4];
             if heap_scope
-                .unpack_built_tuple_into(built.built, &mut roles)
+                .unpack_built_tuple_into(
+                    output.take().expect("original native exception output"),
+                    &mut roles,
+                )
                 .is_err()
             {
                 task.pending_resident_materialization
@@ -35926,7 +35930,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     task.interp
                         .finish_direct_process_bif_return_build(
                             call.take().expect("original native child call"),
-                            built.built,
+                            output.take().expect("original native child output"),
                         )
                         .expect("native spawn retains its admitted destination and exact IP");
                 }) {
@@ -35948,7 +35952,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .call
                             .take()
                             .expect("original native child error call"),
-                        built.built,
+                        output.take().expect("original native error output"),
                     )
                     .expect("native spawn error retains its admitted destination and exact IP");
             }

@@ -340,7 +340,6 @@ impl dreamvm_nif::Encode for NativeSpawnOutput<'_> {
         &self,
         context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
-        use dreamvm_nif::Encode;
         if let Self::UnknownType {
             type_name,
             known,
