@@ -57,6 +57,12 @@ run(Dir) ->
     OldGL = group_leader(),
     true = group_leader(LogDev, self()),
     try
+        %% The stop path uses this same bulk operation. Its result counts all
+        %% current processes and ports, including untraced members, rather
+        %% than only the associations removed from the session.
+        Members = length(processes()) + length(erlang:ports()),
+        Members = erlang:trace(all, false, [all]),
+        {flags, []} = erlang:trace_info(self(), flags),
         {ok, ProfilerPid} = fprof:profile([start]),
         ok = fprof:trace([start, {tracer, ProfilerPid}, {procs, [self()]}]),
         _ = go(5),
