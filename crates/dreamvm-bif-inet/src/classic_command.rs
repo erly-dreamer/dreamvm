@@ -207,7 +207,8 @@ impl PreparedClassicTcpCommand {
                                         != 0;
                                     let exit = inner
                                         .exit_on_close
-                                        .load(std::sync::atomic::Ordering::Relaxed) != 0;
+                                        .load(std::sync::atomic::Ordering::Relaxed)
+                                        != 0;
                                     socket_close(&inner);
                                     return Disposition::Reply {
                                         result: Err(erly_symbols::Atom::known("timeout")),

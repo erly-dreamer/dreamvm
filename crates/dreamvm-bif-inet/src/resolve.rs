@@ -820,10 +820,8 @@ fn hosts_file_name_for(ip: IpAddr) -> Option<String> {
 
 /// `inet:gethostname() -> {ok, Hostname}`
 ///
-/// OTP: `inet:gethostname/0` delegates to `prim_inet`/`net:gethostname()`,
-/// shortened to the part before the first `.` (`do_gethostname/1`). DREAM has
-/// no port driver, so the bytecode path returns the `"nohost.nodomain"`
-/// fallback; this intercept reads the real OS hostname.
+/// Returns the OS hostname shortened to the part before the first dot,
+/// matching OTP's `inet:gethostname/0`.
 
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostname", arity = 0, cost = 3)]
 pub fn bif_gethostname_0_selected<'call>(
@@ -835,22 +833,10 @@ pub fn bif_gethostname_0_selected<'call>(
 
 /// `inet:gethostname(Socket) -> {ok, Hostname}`
 ///
-/// OTP: `inet:gethostname/1` delegates to `prim_inet:gethostname(Socket)`,
-/// which returns the *full* (un-shortened) OS hostname. DREAM ships no port
-/// driver, so the real bytecode path runs the `prim_inet:open` stub and
-/// `gethostname/1` raises `function_clause` on a DREAM UDP-socket resource;
-/// `inet_config:set_hostname/0` then catches nothing and the boot path falls
-/// through to `set_hostname({ok,[]})`, which sets the resolver domain to
-/// `"nodomain"`. That made `inet_db:res_option(domain)` return `"nodomain"`
-/// (OTP returns `[]` on a dotless hostname) and `net_adm:localhost/0` append a
-/// spurious `.nodomain` suffix that no longer resolves. This intercept returns
-/// the real OS hostname so `set_hostname` splits it into `{Host, []}` and
-/// leaves the domain empty, matching OTP on a box whose hostname has no dot.
-///
-/// OTP accepts either a classic socket port or `{'$inet', Module, Handle}`
-/// with an atom module. DREAM's classic sockets are retained resources, while
-/// the module-socket clause requires only its outer tuple and module atom.
-/// Returns the full hostname (NOT shortened); `gethostname/0` shortens it.
+/// Canonical Port sockets use the loaded OTP wrapper and the original socket
+/// scheduler's hostname control callback. Native Resource sockets retain this
+/// selected provider. Module sockets require the outer `{'$inet', Module, Handle}`
+/// shape with an atom module. The hostname is returned without shortening.
 
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostname", arity = 1, cost = 3)]
 pub fn bif_gethostname_1_selected<'call>(

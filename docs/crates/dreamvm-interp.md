@@ -2513,3 +2513,7 @@ and port_connect/unlink ordering on the original Port Home. Canonical
 inet:setopts, inet/prim_inet:getopts and inet:getstat use the loaded codecs and
 that same Home control callback. Raw driver words reach the pinned enum
 decoder unchanged. Native Resource inputs retain their selected providers.
+
+Canonical Port inet:gethostname/1 follows the same loaded-wrapper readiness and
+trace gates as socket queries. Native Resource hostname inputs retain their
+selected provider; the original Port Home owns the raw hostname callback.

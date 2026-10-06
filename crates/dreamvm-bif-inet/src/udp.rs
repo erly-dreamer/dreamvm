@@ -737,7 +737,8 @@ impl UdpSocketState {
     pub(crate) fn binary_mode(&self) -> bool {
         self.inner
             .binary_mode
-            .load(std::sync::atomic::Ordering::Relaxed) != 0
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != 0
     }
 
     pub(crate) fn set_binary_mode(&self, binary: bool) {
@@ -4132,7 +4133,10 @@ pub(crate) enum SelectedUdpSetOpt {
     },
 }
 
-pub(crate) fn apply_selected_udp_setopt(resource: &dreamvm_term::ResourceRef, option: &crate::tcp::SelectedInetSetOpt) -> Result<(), erly_symbols::Atom> {
+pub(crate) fn apply_selected_udp_setopt(
+    resource: &dreamvm_term::ResourceRef,
+    option: &crate::tcp::SelectedInetSetOpt,
+) -> Result<(), erly_symbols::Atom> {
     apply_selected_udp_setopt_with_passive(resource, option, None)
 }
 
@@ -4274,7 +4278,8 @@ pub(crate) fn apply_selected_udp_setopt_with_passive(
                             // inet_drv caps the implicit UDP buffer at its
                             // theoretical MTU, even if a previous hint grew it.
                             if let crate::tcp::SoftOptSet::RecbufHint(size) = soft
-                                && !opts.buffer_explicit && *size > (1 << 16)
+                                && !opts.buffer_explicit
+                                && *size > (1 << 16)
                             {
                                 opts.buffer = 1 << 16;
                             } else {
@@ -4354,9 +4359,15 @@ pub(crate) fn apply_selected_udp_setopt_with_passive(
                     }
                     if notify_passive {
                         if let Some(slot) = passive.as_mut() {
-                            if let Some(notice) = slot.take() { notice.commit(); }
+                            if let Some(notice) = slot.take() {
+                                notice.commit();
+                            }
                         } else {
-                            socket_delivery::notify_passive(owner, crate::classic_port::socket_identity(resource), SocketKind::Udp);
+                            socket_delivery::notify_passive(
+                                owner,
+                                crate::classic_port::socket_identity(resource),
+                                SocketKind::Udp,
+                            );
                         }
                     }
                 }

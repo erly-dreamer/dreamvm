@@ -10,7 +10,12 @@ pub struct PreparedClassicShutdownControl {
 impl PreparedClassicShutdownControl {
     /// End the table loan before profile activation and the host callback.
     #[must_use]
-    pub fn into_parts(self) -> (PreparedClassicShutdownCallback, Arc<dreamvm_resources::port_profile::PortActivityToken>) {
+    pub fn into_parts(
+        self,
+    ) -> (
+        PreparedClassicShutdownCallback,
+        Arc<dreamvm_resources::port_profile::PortActivityToken>,
+    ) {
         (self.callback, self.activity)
     }
 }
@@ -34,19 +39,26 @@ impl PreparedClassicShutdownCallback {
             Some(error) => Err(error),
             None if self.how.is_none() => crate::resource::socket_shutdown_driver_invalid(
                 self.inner.as_ref().expect("connected original source"),
-            ).map_err(|error| crate::tcp::io_error_atom(&error)),
+            )
+            .map_err(|error| crate::tcp::io_error_atom(&error)),
             None if self.deferred.is_some() => crate::resource::socket_shutdown_driver_or_defer(
-                self.inner.as_ref().expect("connected original source"), self.how.expect("validated shutdown direction"),
+                self.inner.as_ref().expect("connected original source"),
+                self.how.expect("validated shutdown direction"),
                 self.deferred.take().expect("one original deferred source"),
-            ).map_err(|error| crate::tcp::io_error_atom(&error)),
+            )
+            .map_err(|error| crate::tcp::io_error_atom(&error)),
             None => crate::resource::socket_shutdown_driver_immediate(
                 self.inner.as_ref().expect("connected original source"),
                 self.how.expect("validated shutdown direction"),
-            ).map_err(|error| crate::tcp::io_error_atom(&error)),
+            )
+            .map_err(|error| crate::tcp::io_error_atom(&error)),
         };
         match result {
             Ok(()) => self.reply.push(1),
-            Err(error) => { self.reply.push(0); self.reply.extend_from_slice(error.as_str().as_bytes()); }
+            Err(error) => {
+                self.reply.push(0);
+                self.reply.extend_from_slice(error.as_str().as_bytes());
+            }
         }
         self.reply
     }
@@ -59,38 +71,79 @@ impl crate::classic_port::ClassicPortResource {
     /// # Errors
     /// Returns source-preserving storage or deferred-output refusal before effect.
     #[doc(hidden)]
-    #[allow(clippy::result_unit_err, reason = "internal admission refusal retains the original Home request")]
-    pub fn prepare_control_shutdown(&self, operation: u32, data: &[u8], home: usize)
-        -> Result<Option<PreparedClassicShutdownControl>, ()>
-    {
-        if operation != 0x03f1_a32c { return Ok(None); }
+    #[allow(
+        clippy::result_unit_err,
+        reason = "internal admission refusal retains the original Home request"
+    )]
+    pub fn prepare_control_shutdown(
+        &self,
+        operation: u32,
+        data: &[u8],
+        home: usize,
+    ) -> Result<Option<PreparedClassicShutdownControl>, ()> {
+        if operation != 0x03f1_a32c {
+            return Ok(None);
+        }
         let resource = self.as_resource_ref();
         let socket = crate::tcp::lookup_socket(&resource);
         let inner = socket.and_then(|socket| socket.with_value(|state| state.clone_inner()).ok());
         // inet_drv checks connected state before the request length.
-        let mut error = if self.driver_metadata().is_some_and(|(name, _)| name == "udp_inet") {
+        let mut error = if self
+            .driver_metadata()
+            .is_some_and(|(name, _)| name == "udp_inet")
+        {
             Some(erly_symbols::Atom::known("einval"))
-        } else if inner.as_ref().is_none_or(|inner| !crate::resource::socket_driver_is_connected(inner)) {
+        } else if inner
+            .as_ref()
+            .is_none_or(|inner| !crate::resource::socket_driver_is_connected(inner))
+        {
             Some(erly_symbols::Atom::known("enotconn"))
-        } else { None };
+        } else {
+            None
+        };
         let how = match data {
             [0] => Some(std::net::Shutdown::Read),
             [1] => Some(std::net::Shutdown::Write),
             [2] => Some(std::net::Shutdown::Both),
             [_] => None,
-            _ => { if error.is_none() { error = Some(erly_symbols::Atom::known("einval")); } None }
+            _ => {
+                if error.is_none() {
+                    error = Some(erly_symbols::Atom::known("einval"));
+                }
+                None
+            }
         };
-        let deferred = if error.is_none() && how.is_some() && how != Some(std::net::Shutdown::Read) {
+        let deferred = if error.is_none() && how.is_some() && how != Some(std::net::Shutdown::Read)
+        {
             let socket = crate::tcp::lookup_socket(&resource).ok_or(())?;
-            let notice = self.control_deliveries().prepare_driver_failure_notice(
-                self.owner().ok_or(())?, self.control_port().clone(), home,
-            ).map_err(|_| ())?;
-            Some(crate::resource::PreparedDeferredShutdown::new(socket.downgrade(), how.expect("validated direction"), notice))
-        } else { None };
-        let mut reply = Vec::new(); reply.try_reserve_exact(64).map_err(|_| ())?;
+            let notice = self
+                .control_deliveries()
+                .prepare_driver_failure_notice(
+                    self.owner().ok_or(())?,
+                    self.control_port().clone(),
+                    home,
+                )
+                .map_err(|_| ())?;
+            Some(crate::resource::PreparedDeferredShutdown::new(
+                socket.downgrade(),
+                how.expect("validated direction"),
+                notice,
+            ))
+        } else {
+            None
+        };
+        let mut reply = Vec::new();
+        reply.try_reserve_exact(64).map_err(|_| ())?;
         let activity = self.activity_source().ok_or(())?.reserve()?;
         Ok(Some(PreparedClassicShutdownControl {
-            callback: PreparedClassicShutdownCallback { inner, how, error, reply, deferred }, activity,
+            callback: PreparedClassicShutdownCallback {
+                inner,
+                how,
+                error,
+                reply,
+                deferred,
+            },
+            activity,
         }))
     }
 }

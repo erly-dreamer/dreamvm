@@ -1190,7 +1190,8 @@ impl ConnectKernelOpt {
     pub(crate) fn propagates_setopt_error(&self) -> bool {
         matches!(
             self,
-            Self::BindToDevice(_) | Self::Priority(_)
+            Self::BindToDevice(_)
+                | Self::Priority(_)
                 | Self::Tos(_)
                 | Self::Tclass(_)
                 | Self::Ttl(_)
@@ -1227,10 +1228,19 @@ impl ConnectKernelOpt {
             Self::UserTimeout(value) => socket_set_user_timeout(fd, *value),
             Self::BindToDevice(bytes) => {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
-                { crate::raw_sockopt::raw_setsockopt(fd, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, bytes)?; }
+                {
+                    crate::raw_sockopt::raw_setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_BINDTODEVICE,
+                        bytes,
+                    )?;
+                }
                 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                { return Err(std::io::Error::from(std::io::ErrorKind::Unsupported)); }
-            },
+                {
+                    return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+                }
+            }
             Self::Raw {
                 level,
                 optname,
@@ -1641,7 +1651,9 @@ fn selected_tcp_listen_option(
             "show_econnreset" => config.soft.show_econnreset = selected_tcp_bool(value)?,
             "read_ahead" => config.soft.read_ahead = selected_tcp_bool(value)?,
             "debug" => config.soft.debug = selected_tcp_bool(value)?,
-            "send_timeout_close" => config.soft.send_timeout_close = i32::from(selected_tcp_bool(value)?),
+            "send_timeout_close" => {
+                config.soft.send_timeout_close = i32::from(selected_tcp_bool(value)?)
+            }
             "send_timeout" => {
                 config.soft.send_timeout_ms = match value.as_small() {
                     Some(ms) => Some(u64::try_from(ms).map_err(|_| ExceptionSpec::ExitBadarg)?),
@@ -1657,8 +1669,12 @@ fn selected_tcp_listen_option(
             "packet_size" => config.soft.packet_size = selected_tcp_u32(value)?,
             "high_watermark" => config.soft.high_watermark = selected_tcp_u32(value)?,
             "low_watermark" => config.soft.low_watermark = selected_tcp_u32(value)?,
-            "high_msgq_watermark" => config.soft.high_msgq_watermark = selected_tcp_u32(value)? as usize,
-            "low_msgq_watermark" => config.soft.low_msgq_watermark = selected_tcp_u32(value)? as usize,
+            "high_msgq_watermark" => {
+                config.soft.high_msgq_watermark = selected_tcp_u32(value)? as usize
+            }
+            "low_msgq_watermark" => {
+                config.soft.low_msgq_watermark = selected_tcp_u32(value)? as usize
+            }
             "buffer" => {
                 config.soft.buffer =
                     u32::try_from(value.as_small().ok_or(ExceptionSpec::ExitBadarg)?)
@@ -4113,8 +4129,12 @@ fn selected_inet_setopt(
                 None if atom_name == Some("infinity") => None,
                 _ => return Err(ExceptionSpec::ExitBadarg),
             }))),
-            "send_timeout_close" => Ok(Opt::Action(SetoptsEntry::SendTimeoutClose(i32::from(boolean()?)))),
-            "exit_on_close" => Ok(Opt::Action(SetoptsEntry::ExitOnClose(i32::from(boolean()?)))),
+            "send_timeout_close" => Ok(Opt::Action(SetoptsEntry::SendTimeoutClose(i32::from(
+                boolean()?,
+            )))),
+            "exit_on_close" => Ok(Opt::Action(SetoptsEntry::ExitOnClose(
+                i32::from(boolean()?),
+            ))),
             "buffer" => soft(SoftOptSet::Buffer(unsigned()?)),
             "packet_size" => soft(SoftOptSet::PacketSize(unsigned()?)),
             "header" => soft(SoftOptSet::Header(unsigned()?)),
@@ -4268,7 +4288,10 @@ fn selected_inet_setopts_list(
     }
 }
 
-fn selected_tcp_setopt_active(resource: &dreamvm_term::ResourceRef, update: ParsedActiveOpt) -> Result<(), erly_symbols::Atom> {
+fn selected_tcp_setopt_active(
+    resource: &dreamvm_term::ResourceRef,
+    update: ParsedActiveOpt,
+) -> Result<(), erly_symbols::Atom> {
     selected_tcp_setopt_active_with_passive(resource, update, None)
 }
 
@@ -4314,9 +4337,15 @@ pub(crate) fn selected_tcp_setopt_active_with_passive(
             }
             if notify_passive {
                 if let Some(slot) = passive.as_mut() {
-                    if let Some(notice) = slot.take() { notice.commit(); }
+                    if let Some(notice) = slot.take() {
+                        notice.commit();
+                    }
                 } else {
-                    socket_delivery::notify_passive(owner, crate::classic_port::socket_identity(resource), SocketKind::Tcp);
+                    socket_delivery::notify_passive(
+                        owner,
+                        crate::classic_port::socket_identity(resource),
+                        SocketKind::Tcp,
+                    );
                 }
             }
         }
@@ -4333,9 +4362,15 @@ pub(crate) fn selected_tcp_setopt_active_with_passive(
         .map_err(|_| atom_einval())?;
     if notify_passive && let Some(owner) = owner {
         if let Some(slot) = passive.as_mut() {
-            if let Some(notice) = slot.take() { notice.commit(); }
+            if let Some(notice) = slot.take() {
+                notice.commit();
+            }
         } else {
-            socket_delivery::notify_passive(owner, crate::classic_port::socket_identity(resource), SocketKind::Tcp);
+            socket_delivery::notify_passive(
+                owner,
+                crate::classic_port::socket_identity(resource),
+                SocketKind::Tcp,
+            );
         }
     }
     Ok(())
@@ -4531,7 +4566,10 @@ pub(crate) fn transition_active_mode(
         ParsedActiveOpt::Delta(delta) => {
             let count = match current {
                 ActiveMode::Multi(n) => i32::try_from(n).map_err(|_| ())?,
-                ActiveMode::Passive | ActiveMode::Once | ActiveMode::True | ActiveMode::DriverWord(_) => 0,
+                ActiveMode::Passive
+                | ActiveMode::Once
+                | ActiveMode::True
+                | ActiveMode::DriverWord(_) => 0,
             };
             let next = count + i32::from(delta);
             if !(i32::from(i16::MIN)..=i32::from(i16::MAX)).contains(&next) {
@@ -4668,20 +4706,20 @@ pub(crate) fn apply_soft_opt(so: &mut crate::resource::SoftOpts, set: &SoftOptSe
         SoftOptSet::HighWatermark(n) => {
             so.low_watermark = so.low_watermark.min(*n);
             so.high_watermark = *n;
-        },
+        }
         SoftOptSet::LowWatermark(n) => {
             so.high_watermark = so.high_watermark.max(*n);
             so.low_watermark = *n;
-        },
+        }
         SoftOptSet::LineDelimiter(b) => so.line_delimiter = *b,
         SoftOptSet::HighMsgqWatermark(n) => {
             so.low_msgq_watermark = so.low_msgq_watermark.min(*n);
             so.high_msgq_watermark = *n;
-        },
+        }
         SoftOptSet::LowMsgqWatermark(n) => {
             so.high_msgq_watermark = so.high_msgq_watermark.max(*n);
             so.low_msgq_watermark = *n;
-        },
+        }
         SoftOptSet::ReadPackets(n) => so.read_packets = *n,
         SoftOptSet::ShowEconnreset(b) => so.show_econnreset = *b,
         SoftOptSet::ReadAhead(b) => so.read_ahead = *b,

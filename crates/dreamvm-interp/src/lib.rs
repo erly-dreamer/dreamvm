@@ -66836,11 +66836,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// Select the classic birth target before wrapper readiness and dispatch.
     fn is_direct_classic_birth_target(module: &str, function: &str, arity: u32) -> bool {
-        matches!((module, function, arity),
+        matches!(
+            (module, function, arity),
             ("gen_tcp" | "inet_tcp", "listen", 2)
                 | ("gen_tcp" | "inet_tcp", "connect", 3 | 4)
                 | ("gen_tcp" | "inet_tcp", "accept", 1 | 2)
-                | ("gen_udp" | "inet_udp", "open", 1 | 2))
+                | ("gen_udp" | "inet_udp", "open", 1 | 2)
+        )
     }
 
     /// Prepare canonical classic birth through the original lexical lender.
@@ -70295,7 +70297,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         // This shared funnel has already qualified wrapper readiness, traced
         // the original MFA and run the route-specific before_body exactly once.
-        if let Some(result) = self.try_intercept_direct_classic_birth(module_name, func_name, arity, is_tail) {
+        if let Some(result) =
+            self.try_intercept_direct_classic_birth(module_name, func_name, arity, is_tail)
+        {
             return Some(Handled(result));
         }
         if let Some(result) = self.try_intercept_init_stop(module_name, func_name, arity, site) {
@@ -70580,12 +70584,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // The loaded classic UDP wrapper owns the exact ancillary encoder and
         // caller-tagged port_command protocol. Native Resource sends retain
         // their selected provider; canonical Ports use the sole table owner.
-        if module_name == "gen_udp" && func_name == "send" && matches!(arity, 2 | 3 | 4 | 5)
-            && self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context).is_some_and(|terms| {
-                with_selected_resident_term(terms, self.process.x_regs[0], |value| {
-                    value.as_port().map(|port| port.is_some()).map_err(|_| ())
-                }).unwrap_or(false)
-            })
+        if module_name == "gen_udp"
+            && func_name == "send"
+            && matches!(arity, 2 | 3 | 4 | 5)
+            && self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.term_context)
+                .is_some_and(|terms| {
+                    with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                        value.as_port().map(|port| port.is_some()).map_err(|_| ())
+                    })
+                    .unwrap_or(false)
+                })
         {
             return FallThrough;
         }
@@ -70598,14 +70609,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             (module_name, func_name, arity),
             ("gen_tcp" | "inet_tcp", "send", 2)
                 | ("inet_tcp", "send", 3)
-                | ("gen_tcp" | "gen_udp" | "inet_tcp" | "inet_udp", "controlling_process", 2)
+                | (
+                    "gen_tcp" | "gen_udp" | "inet_tcp" | "inet_udp",
+                    "controlling_process",
+                    2
+                )
         );
         if canonical_inet_wrapper
-            && self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context).is_some_and(|terms| {
-                with_selected_resident_term(terms, self.process.x_regs[0], |value| {
-                    value.as_port().map(|port| port.is_some()).map_err(|_| ())
-                }).unwrap_or(false)
-            })
+            && self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.term_context)
+                .is_some_and(|terms| {
+                    with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                        value.as_port().map(|port| port.is_some()).map_err(|_| ())
+                    })
+                    .unwrap_or(false)
+                })
         {
             return FallThrough;
         }
@@ -70613,14 +70633,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Canonical option and statistic calls use the pinned driver codec
         // and original Port Home FIFO. Resource providers retain their native
         // selected path. This follows the same readiness and trace gates.
-        if matches!((module_name, func_name, arity),
+        if matches!(
+            (module_name, func_name, arity),
             ("inet", "setopts" | "getopts", 2)
-            | ("prim_inet", "getopts", 2)
-            | ("inet", "getstat", 1 | 2))
-            && self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context).is_some_and(|terms| {
+                | ("prim_inet", "getopts", 2)
+                | ("inet", "getstat", 1 | 2)
+                | ("inet", "gethostname", 1)
+        ) && self
+            .proc_ctx
+            .as_ref()
+            .and_then(|ctx| ctx.term_context)
+            .is_some_and(|terms| {
                 with_selected_resident_term(terms, self.process.x_regs[0], |value| {
                     value.as_port().map(|port| port.is_some()).map_err(|_| ())
-                }).unwrap_or(false)
+                })
+                .unwrap_or(false)
             })
         {
             return FallThrough;
@@ -70629,13 +70656,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Canonical shutdown uses the loaded backend wrapper and its raw
         // original Home control callback. Native Resource sockets retain their
         // selected provider after this same readiness and trace boundary.
-        if arity == 2 && func_name == "shutdown" && matches!(module_name, "gen_tcp" | "inet_tcp")
-            && self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context).is_some_and(|terms| {
-                with_selected_resident_term(terms, self.process.x_regs[0], |value| {
-                    value.as_port().map(|port| port.is_some()).map_err(|_| ())
-                }).unwrap_or(false)
-            })
-        { return FallThrough; }
+        if arity == 2
+            && func_name == "shutdown"
+            && matches!(module_name, "gen_tcp" | "inet_tcp")
+            && self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.term_context)
+                .is_some_and(|terms| {
+                    with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                        value.as_port().map(|port| port.is_some()).map_err(|_| ())
+                    })
+                    .unwrap_or(false)
+                })
+        {
+            return FallThrough;
+        }
 
         // Some call_ext targets are statically-known plain BIFs with no
         // interpreter intercept ahead of them. `erlang:++/2` is the hot one:

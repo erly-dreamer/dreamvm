@@ -178,9 +178,23 @@ fn selected_ai_arg(args: BifArgs<'_>, ordinal: usize) -> Result<CString, Excepti
 // prim_net:gethostname/0
 // ---------------------------------------------------------------------------
 
+/// Read the full OS hostname using the existing bounded syscall substrate.
+pub(crate) fn hostname_bytes() -> Result<([u8; 256], usize), &'static str> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `gethostname` writes at most `buf.len()` bytes into `buf` and
+    // NUL-terminates when there is room. The buffer outlives the call.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if rc != 0 {
+        // SAFETY: reading the thread-local errno is always sound.
+        return Err(errno_name(unsafe { *libc::__errno_location() }));
+    }
+    let nul = buf.iter().position(|&byte| byte == 0).unwrap_or(buf.len());
+    Ok((buf, nul))
+}
+
 /// `prim_net:gethostname() -> {ok, string()} | {error, Reason}`
 ///
-/// Returns the raw OS hostname (unshortened -- unlike `inet:gethostname/0`,
+/// Returns the raw OS hostname (unshortened, unlike `inet:gethostname/0`,
 /// which truncates at the first dot). OTP: `prim_net_nif.c enet_gethostname`
 /// (`gethostname(2)`).
 
@@ -189,25 +203,21 @@ pub fn bif_pn_gethostname_0_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let mut buf = [0u8; 256];
-    // SAFETY: `gethostname` writes at most `buf.len()` bytes into `buf` and
-    // NUL-terminates when there is room. The buffer outlives the call.
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
-    if rc != 0 {
-        // SAFETY: reading the thread-local errno is always sound.
-        let reason = errno_name(unsafe { *libc::__errno_location() });
-        return call
-            .return_built(args, &[], move |builder| {
-                let error = builder.atom(Atom::known("error"))?;
-                let reason = builder.atom(Atom::known(reason))?;
-                let result = builder.tuple(&[error, reason])?;
-                builder.select(result)
-            })
-            .unwrap_or_else(|failure| {
-                selected_hostname_raise(call, selected_hostname_install_exception(failure))
-            });
-    }
-    let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let (buf, nul) = match hostname_bytes() {
+        Ok(hostname) => hostname,
+        Err(reason) => {
+            return call
+                .return_built(args, &[], move |builder| {
+                    let error = builder.atom(Atom::known("error"))?;
+                    let reason = builder.atom(Atom::known(reason))?;
+                    let result = builder.tuple(&[error, reason])?;
+                    builder.select(result)
+                })
+                .unwrap_or_else(|failure| {
+                    selected_hostname_raise(call, selected_hostname_install_exception(failure))
+                });
+        }
+    };
     call.return_built(args, &[], move |builder| {
         let ok = builder.atom(Atom::known("ok"))?;
         let mut chars = builder.nil()?;

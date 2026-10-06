@@ -1260,43 +1260,94 @@ pub(crate) struct PreparedDeferredShutdown {
     notice: dreamvm_resources::socket_delivery::PreparedSocketNotice,
 }
 impl std::fmt::Debug for PreparedDeferredShutdown {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("PreparedDeferredShutdown").field("how", &self.how).finish_non_exhaustive() }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedDeferredShutdown")
+            .field("how", &self.how)
+            .finish_non_exhaustive()
+    }
 }
 impl PreparedDeferredShutdown {
-    pub(crate) fn new(source: dreamvm_resources::WeakResource<SocketState>, how: std::net::Shutdown,
-        notice: dreamvm_resources::socket_delivery::PreparedSocketNotice) -> Self { Self { source, how, notice } }
+    pub(crate) fn new(
+        source: dreamvm_resources::WeakResource<SocketState>,
+        how: std::net::Shutdown,
+        notice: dreamvm_resources::socket_delivery::PreparedSocketNotice,
+    ) -> Self {
+        Self {
+            source,
+            how,
+            notice,
+        }
+    }
     fn finish(self) {
-        let Some(source) = self.source.upgrade() else { return };
-        let Ok(inner) = source.with_value(SocketState::clone_inner) else { return };
-        if !socket_driver_is_connected(&inner) { return }
+        let Some(source) = self.source.upgrade() else {
+            return;
+        };
+        let Ok(inner) = source.with_value(SocketState::clone_inner) else {
+            return;
+        };
+        if !socket_driver_is_connected(&inner) {
+            return;
+        }
         match socket2::SockRef::from(&*inner.socket_fd).shutdown(self.how) {
             Ok(()) => {
-                inner.io_terminal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shutdown_wr_done = true;
-                if self.how == std::net::Shutdown::Both { inner.shutdown.notify_waiters(); }
-            },
+                inner
+                    .io_terminal
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .shutdown_wr_done = true;
+                if self.how == std::net::Shutdown::Both {
+                    inner.shutdown.notify_waiters();
+                }
+            }
             Err(error) => {
                 // tcp_shutdown_error calls tcp_send_or_shutdown_error directly;
                 // it does not apply tcp_send_error's EPIPE reset conversion.
-                let active = inner.active_budget.load(std::sync::atomic::Ordering::SeqCst) != 0;
+                let active = inner
+                    .active_budget
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    != 0;
                 let shown_reset = error.raw_os_error() == Some(libc::ECONNRESET)
-                    && inner.show_econnreset.load(std::sync::atomic::Ordering::Relaxed);
+                    && inner
+                        .show_econnreset
+                        .load(std::sync::atomic::Ordering::Relaxed);
                 {
-                    let mut terminal = inner.io_terminal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    terminal.read_closed = true; terminal.write_closed = true;
+                    let mut terminal = inner
+                        .io_terminal
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    terminal.read_closed = true;
+                    terminal.write_closed = true;
                     terminal.active_notice = None;
                     if !active {
                         // tcp_inet_output replies at the low watermark before
                         // the subsequent zero-queue tcp_shutdown_async. There is
                         // no blocking caller left to receive this shutdown error.
-                        let reason = if shown_reset { TerminalReason::ConnectionReset } else { TerminalReason::Closed };
+                        let reason = if shown_reset {
+                            TerminalReason::ConnectionReset
+                        } else {
+                            TerminalReason::Closed
+                        };
                         terminal.delayed_read = Some(reason);
                         terminal.delayed_write = Some(reason);
                     }
                 }
-                let _ = socket2::SockRef::from(&*inner.socket_fd).shutdown(std::net::Shutdown::Both);
+                let _ =
+                    socket2::SockRef::from(&*inner.socket_fd).shutdown(std::net::Shutdown::Both);
                 inner.shutdown.notify_waiters();
-                let close_port = active && inner.exit_on_close.load(std::sync::atomic::Ordering::Relaxed) != 0;
-                self.notice.commit_driver_failure(if active && shown_reset { Some(erly_symbols::Atom::known("econnreset")) } else { None }, active, close_port);
+                let close_port = active
+                    && inner
+                        .exit_on_close
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        != 0;
+                self.notice.commit_driver_failure(
+                    if active && shown_reset {
+                        Some(erly_symbols::Atom::known("econnreset"))
+                    } else {
+                        None
+                    },
+                    active,
+                    close_port,
+                );
             }
         }
     }
@@ -1305,29 +1356,61 @@ impl PreparedDeferredShutdown {
 // inet_drv accepts a one-byte unknown direction while output is pending;
 // it installs no pending flag. With an empty queue the syscall rejects it.
 pub(crate) fn socket_shutdown_driver_invalid(inner: &SocketInner) -> std::io::Result<()> {
-    let history = inner.stats.history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let pending = inner.stats.pending_send.load(std::sync::atomic::Ordering::SeqCst);
+    let history = inner
+        .stats
+        .history
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pending = inner
+        .stats
+        .pending_send
+        .load(std::sync::atomic::Ordering::SeqCst);
     drop(history);
-    if pending != 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(libc::EINVAL)) }
+    if pending != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+    }
 }
 
 /// Existing terminal state carries descriptor disconnect independently of
 /// explicit Resource close, whose notify may bypass delayed receive errors.
 pub(crate) fn socket_driver_is_connected(inner: &SocketInner) -> bool {
-    let terminal = inner.io_terminal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    !inner.closed.load(std::sync::atomic::Ordering::Acquire) && !(terminal.read_closed && terminal.write_closed)
+    let terminal = inner
+        .io_terminal
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    !inner.closed.load(std::sync::atomic::Ordering::Acquire)
+        && !(terminal.read_closed && terminal.write_closed)
 }
 
 /// Recheck the actual driver queue under its existing scalar lock before effect.
-pub(crate) fn socket_shutdown_driver_or_defer(inner: &SocketInner, how: std::net::Shutdown, mut prepared: PreparedDeferredShutdown) -> std::io::Result<()> {
-    let mut history = inner.stats.history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if inner.stats.pending_send.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-        drop(history); drop(prepared);
+pub(crate) fn socket_shutdown_driver_or_defer(
+    inner: &SocketInner,
+    how: std::net::Shutdown,
+    mut prepared: PreparedDeferredShutdown,
+) -> std::io::Result<()> {
+    let mut history = inner
+        .stats
+        .history
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if inner
+        .stats
+        .pending_send
+        .load(std::sync::atomic::Ordering::SeqCst)
+        == 0
+    {
+        drop(history);
+        drop(prepared);
         return socket_shutdown_driver_immediate(inner, how);
     }
     if let Some(original) = history.deferred_shutdown.as_mut() {
-        if how == std::net::Shutdown::Write { original.how = how; }
-        drop(history); drop(prepared);
+        if how == std::net::Shutdown::Write {
+            original.how = how;
+        }
+        drop(history);
+        drop(prepared);
     } else {
         prepared.how = how;
         history.deferred_shutdown = Some(prepared);
@@ -1337,11 +1420,26 @@ pub(crate) fn socket_shutdown_driver_or_defer(inner: &SocketInner, how: std::net
 }
 
 // OTP tcp_inet_output publishes output-empty subscribers before deferred shutdown.
-fn publish_output_drain(deferred: Option<PreparedDeferredShutdown>, first: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>, batches: Option<Vec<OutputSubscriptionBatch>>) {
-    let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| publish_empty_out_notices(first, batches))).err();
-    let later = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { if let Some(deferred) = deferred { deferred.finish(); } })).err();
+fn publish_output_drain(
+    deferred: Option<PreparedDeferredShutdown>,
+    first: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+    batches: Option<Vec<OutputSubscriptionBatch>>,
+) {
+    let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        publish_empty_out_notices(first, batches)
+    }))
+    .err();
+    let later = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(deferred) = deferred {
+            deferred.finish();
+        }
+    }))
+    .err();
     match (incident, later) {
-        (Some(first), Some(later)) => { let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(later))); std::panic::resume_unwind(first); }
+        (Some(first), Some(later)) => {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(later)));
+            std::panic::resume_unwind(first);
+        }
         (Some(incident), None) | (None, Some(incident)) => std::panic::resume_unwind(incident),
         (None, None) => {}
     }
@@ -2193,7 +2291,13 @@ pub(crate) fn active_budget_for(mode: dreamvm_resources::socket_delivery::Active
         ActiveMode::Once => 1,
         ActiveMode::Multi(n) => i64::from(n),
         ActiveMode::True => -1,
-        ActiveMode::DriverWord(word) => if word == 0 { 0 } else { -1 },
+        ActiveMode::DriverWord(word) => {
+            if word == 0 {
+                0
+            } else {
+                -1
+            }
+        }
     }
 }
 
@@ -2301,7 +2405,8 @@ impl SocketInner {
             };
             let exit_on_close = self
                 .exit_on_close
-                .load(std::sync::atomic::Ordering::Relaxed) != 0;
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != 0;
 
             match direction {
                 IoDirection::Read => {
@@ -2378,7 +2483,8 @@ impl SocketInner {
 
             let exit_on_close = self
                 .exit_on_close
-                .load(std::sync::atomic::Ordering::Relaxed) != 0;
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != 0;
             terminal.read_closed = exit_on_close;
             terminal.read_half_closed = false;
             terminal.packet_read_disabled = !exit_on_close;
@@ -2435,7 +2541,8 @@ impl SocketInner {
 
             let exit_on_close = self
                 .exit_on_close
-                .load(std::sync::atomic::Ordering::Relaxed) != 0;
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != 0;
             terminal.read_half_closed = true;
             terminal.delayed_write = Some(TerminalReason::Closed);
             if exit_on_close {
@@ -2654,7 +2761,8 @@ pub fn spawn_socket_reader(
                     waker.wake();
                     if inner
                         .exit_on_close
-                        .load(std::sync::atomic::Ordering::Relaxed) != 0
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        != 0
                     {
                         let _ = inner.write_half.lock().await.take();
                     }
@@ -2756,7 +2864,8 @@ pub fn spawn_socket_reader(
                     // OTP's `desc_close_read` path (`inet_drv.c:12727`).
                     if inner
                         .exit_on_close
-                        .load(std::sync::atomic::Ordering::Relaxed) != 0
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        != 0
                     {
                         // Take and immediately drop the write half to close it.
                         let _ = inner.write_half.lock().await.take();
@@ -2781,7 +2890,8 @@ pub fn spawn_socket_reader(
                         waker.wake();
                         if inner
                             .exit_on_close
-                            .load(std::sync::atomic::Ordering::Relaxed) != 0
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            != 0
                         {
                             let _ = inner.write_half.lock().await.take();
                         }
@@ -2815,7 +2925,8 @@ pub fn spawn_socket_reader(
                     waker.wake();
                     if inner
                         .exit_on_close
-                        .load(std::sync::atomic::Ordering::Relaxed) != 0
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        != 0
                     {
                         let _ = inner.write_half.lock().await.take();
                     }
@@ -3408,7 +3519,8 @@ fn socket_send_command(
 fn record_passive_port_body(inner: &SocketInner, bytes: usize) {
     if inner
         .deliver_term
-        .load(std::sync::atomic::Ordering::Relaxed) == 0
+        .load(std::sync::atomic::Ordering::Relaxed)
+        == 0
         && !inner.closed.load(std::sync::atomic::Ordering::Acquire)
         && let Some(source) = inner.port_activity.as_ref()
     {
@@ -4061,7 +4173,8 @@ pub async fn socket_recv_framed(
             *rh = None;
             if inner
                 .exit_on_close
-                .load(std::sync::atomic::Ordering::Relaxed) != 0
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != 0
             {
                 let _ = inner.write_half.lock().await.take();
             }
@@ -4105,7 +4218,8 @@ pub async fn socket_recv_framed(
                 *rh = None;
                 if inner
                     .exit_on_close
-                    .load(std::sync::atomic::Ordering::Relaxed) != 0
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    != 0
                 {
                     let _ = inner.write_half.lock().await.take();
                 }
@@ -4165,7 +4279,8 @@ pub(crate) async fn socket_recv_http(
             *rh = None;
             if inner
                 .exit_on_close
-                .load(std::sync::atomic::Ordering::Relaxed) != 0
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != 0
             {
                 let _ = inner.write_half.lock().await.take();
             }
@@ -4212,7 +4327,8 @@ pub(crate) async fn socket_recv_http(
                         *rh = None;
                         if inner
                             .exit_on_close
-                            .load(std::sync::atomic::Ordering::Relaxed) != 0
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            != 0
                         {
                             let _ = inner.write_half.lock().await.take();
                         }
@@ -4306,10 +4422,17 @@ pub async fn socket_closed_signal(inner: &SocketInner) {
 /// platform `shutdown(2)` operation. We keep the Tokio halves in place so
 /// later reads or writes observe the OS-level half-close result.
 /// Original immediate driver shutdown law, including its error-only WR flag.
-pub(crate) fn socket_shutdown_driver_immediate(inner: &SocketInner, how: std::net::Shutdown) -> std::io::Result<()> {
+pub(crate) fn socket_shutdown_driver_immediate(
+    inner: &SocketInner,
+    how: std::net::Shutdown,
+) -> std::io::Result<()> {
     let result = socket_shutdown(inner, how);
     if result.is_err() && how != std::net::Shutdown::Read {
-        inner.io_terminal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shutdown_wr_done = true;
+        inner
+            .io_terminal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .shutdown_wr_done = true;
     }
     result
 }
@@ -6042,69 +6165,139 @@ mod tests {
         drop(output);
         assert_eq!(registry.drain().len(), 2);
         assert_eq!(stats.pending_output_bytes(), 0);
-        let failure = registry.prepare_driver_failure_notice(owner.clone(), port.clone(), 1)
+        let failure = registry
+            .prepare_driver_failure_notice(owner.clone(), port.clone(), 1)
             .expect("original failure capacity");
         failure.commit_driver_failure(Some(erly_symbols::Atom::known("econnreset")), true, true);
-        assert!(registry.drain_where_with_driver_home(|_| true, Some(0)).is_empty(),
-            "ordinary recipient membership cannot steal another driver's Home");
+        assert!(
+            registry
+                .drain_where_with_driver_home(|_| true, Some(0))
+                .is_empty(),
+            "ordinary recipient membership cannot steal another driver's Home"
+        );
         let failure = registry.drain_where_with_driver_home(|_| false, Some(1));
-        assert_eq!(failure.len(), 1, "original Home service survives recipient absence");
+        assert_eq!(
+            failure.len(),
+            1,
+            "original Home service survives recipient absence"
+        );
         assert!(matches!(&failure[0].message,
             dreamvm_resources::socket_delivery::SocketMessage::DriverFailure {
                 home: 1, error: Some(reason), emit_closed: true, close_port: true,
             } if reason.as_str() == "econnreset"));
-        assert!(registry.drain_where_with_driver_home(|_| true, Some(1)).is_empty());
+        assert!(
+            registry
+                .drain_where_with_driver_home(|_| true, Some(1))
+                .is_empty()
+        );
 
         // The real descriptor remains writable until the original scalar queue
         // reaches zero. Its original typed weak Resource, not an inner clone,
         // owns deferred-source qualification.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind shutdown peer");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind shutdown peer");
         let address = listener.local_addr().expect("shutdown peer address");
         let connect = tokio::spawn(async move { tokio::net::TcpStream::connect(address).await });
         let (stream, _) = listener.accept().await.expect("accept shutdown source");
-        let mut peer = connect.await.expect("join shutdown peer").expect("connect shutdown peer");
+        let mut peer = connect
+            .await
+            .expect("join shutdown peer")
+            .expect("connect shutdown peer");
         let resource = dreamvm_resources::Resource::new_unregistered(SocketState::new(
-            AcceptedStream::Tcp(stream), Some(owner.clone()),
+            AcceptedStream::Tcp(stream),
+            Some(owner.clone()),
             Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
         ));
-        let inner = resource.with_value(SocketState::clone_inner).expect("original socket value");
+        let inner = resource
+            .with_value(SocketState::clone_inner)
+            .expect("original socket value");
         let shutdown_stats = Arc::clone(&inner.stats);
-        let mut output = PendingSocketSend::admit(Arc::clone(&shutdown_stats), 2).expect("retained original output");
-        let notice = registry.prepare_driver_failure_notice(owner.clone(), port.clone(), 1)
+        let mut output = PendingSocketSend::admit(Arc::clone(&shutdown_stats), 2)
+            .expect("retained original output");
+        let notice = registry
+            .prepare_driver_failure_notice(owner.clone(), port.clone(), 1)
             .expect("shutdown failure credit");
-        socket_shutdown_driver_or_defer(&inner, std::net::Shutdown::Write,
-            PreparedDeferredShutdown::new(resource.downgrade(), std::net::Shutdown::Write, notice))
-            .expect("pending shutdown accepted");
-        let subscription = registry.prepare_empty_out_notice(owner, port).expect("zero subscription credit");
-        assert_eq!(PreparedOutputSubscriptions::try_new(Arc::clone(&shutdown_stats), vec![subscription])
-            .expect("original subscription batch").commit().0, 2);
+        socket_shutdown_driver_or_defer(
+            &inner,
+            std::net::Shutdown::Write,
+            PreparedDeferredShutdown::new(resource.downgrade(), std::net::Shutdown::Write, notice),
+        )
+        .expect("pending shutdown accepted");
+        let subscription = registry
+            .prepare_empty_out_notice(owner, port)
+            .expect("zero subscription credit");
+        assert_eq!(
+            PreparedOutputSubscriptions::try_new(Arc::clone(&shutdown_stats), vec![subscription])
+                .expect("original subscription batch")
+                .commit()
+                .0,
+            2
+        );
         let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let wake_count = Arc::clone(&wakes);
         let terminal = Arc::clone(&inner.io_terminal);
         registry.register_waker(Arc::new(move || {
-            assert!(!terminal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shutdown_wr_done,
-                "output-empty publication precedes deferred shutdown syscall");
+            assert!(
+                !terminal
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .shutdown_wr_done,
+                "output-empty publication precedes deferred shutdown syscall"
+            );
             wake_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }));
         output.written(1);
         assert!(registry.drain().is_empty());
-        assert!(!inner.io_terminal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shutdown_wr_done);
+        assert!(
+            !inner
+                .io_terminal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .shutdown_wr_done
+        );
         let mut byte = [0];
         use tokio::io::AsyncReadExt;
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), peer.read(&mut byte)).await.is_err(),
-            "partial drain must not half-close the real descriptor");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), peer.read(&mut byte))
+                .await
+                .is_err(),
+            "partial drain must not half-close the real descriptor"
+        );
         output.written(1);
-        assert!(inner.io_terminal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shutdown_wr_done);
-        assert_eq!(tokio::time::timeout(std::time::Duration::from_millis(500), peer.read(&mut byte))
-            .await.expect("deferred half-close reaches real peer").expect("peer EOF"), 0);
+        assert!(
+            inner
+                .io_terminal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .shutdown_wr_done
+        );
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), peer.read(&mut byte))
+                .await
+                .expect("deferred half-close reaches real peer")
+                .expect("peer EOF"),
+            0
+        );
         assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 1);
         let delivered = registry.drain();
         assert_eq!(delivered.len(), 1);
-        assert!(matches!(delivered[0].message, dreamvm_resources::socket_delivery::SocketMessage::EmptyOutQueue));
+        assert!(matches!(
+            delivered[0].message,
+            dreamvm_resources::socket_delivery::SocketMessage::EmptyOutQueue
+        ));
         drop(output);
-        assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 1, "completed output retires without replay");
-        assert!(registry.drain_where_with_driver_home(|_| true, Some(1)).is_empty(),
-            "successful deferred syscall cancels its original failure credit");
+        assert_eq!(
+            wakes.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "completed output retires without replay"
+        );
+        assert!(
+            registry
+                .drain_where_with_driver_home(|_| true, Some(1))
+                .is_empty(),
+            "successful deferred syscall cancels its original failure credit"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6342,9 +6535,18 @@ mod tests {
     /// map to their `FrameMode`.
     #[test]
     fn from_packet_mode_maps_only_framed_modes() {
-        assert!(matches!(FrameMode::from_packet_mode(&PacketMode::DriverWord(-1)), Some(FrameMode::Invalid)));
-        assert_eq!(try_extract_frame_limited(&mut Vec::new(), &FrameMode::Invalid, b'\n', 0), Ok(None));
-        assert!(matches!(try_extract_frame_limited(&mut vec![0], &FrameMode::Invalid, b'\n', 0), Err(FrameError::PacketTooLarge)));
+        assert!(matches!(
+            FrameMode::from_packet_mode(&PacketMode::DriverWord(-1)),
+            Some(FrameMode::Invalid)
+        ));
+        assert_eq!(
+            try_extract_frame_limited(&mut Vec::new(), &FrameMode::Invalid, b'\n', 0),
+            Ok(None)
+        );
+        assert!(matches!(
+            try_extract_frame_limited(&mut vec![0], &FrameMode::Invalid, b'\n', 0),
+            Err(FrameError::PacketTooLarge)
+        ));
         assert!(FrameMode::from_packet_mode(&PacketMode::Size(0)).is_none());
         assert!(FrameMode::from_packet_mode(&PacketMode::Named("raw".into())).is_none());
         // Unsupported prefix widths (e.g. 3) are not framed.

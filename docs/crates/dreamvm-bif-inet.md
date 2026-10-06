@@ -1805,3 +1805,8 @@ mode, delivery, active, packet, exit-on-close and send-timeout-close in
 the existing socket sources. Reader and writer policies derive boolean
 receipts without normalizing the raw GETOPTS reply. Message-queue limits
 use the native driver size width and the pinned getter's INT_MAX clamp.
+
+Canonical inet:gethostname/1 follows the loaded wrapper and original Port Home
+control callback. INET_REQ_GETHOSTNAME validates its empty request and returns
+the full bounded OS hostname or the syscall error, as in pinned inet_drv.c.
+It shares the existing prim_net syscall substrate without a fallback hostname.

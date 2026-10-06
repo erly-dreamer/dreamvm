@@ -920,32 +920,81 @@ pub struct SelectedPortDemonitorAck {
 impl std::fmt::Debug for SelectedPortDemonitorAck {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SelectedPortDemonitorAck")
-            .field("target", &self.target).field("port", &self.port)
-            .field("reference", &self.reference).finish_non_exhaustive()
+            .field("target", &self.target)
+            .field("port", &self.port)
+            .field("reference", &self.reference)
+            .finish_non_exhaustive()
     }
 }
 impl SelectedPortDemonitorAck {
     /// Retain exact original protocol identities and the first contained incident.
-    #[allow(clippy::too_many_arguments, reason = "the exact scalar protocol roles stay in one move-only acknowledgment")]
-    pub fn new(target: Pid, port: Port, reference: Ref, resume_ip: usize,
-        flush: bool, info: bool, was_active: bool, incident: Option<Box<dyn std::any::Any + Send>>) -> Self {
-        Self { target, port, reference, resume_ip, flush, info, was_active, incident }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the exact scalar protocol roles stay in one move-only acknowledgment"
+    )]
+    pub fn new(
+        target: Pid,
+        port: Port,
+        reference: Ref,
+        resume_ip: usize,
+        flush: bool,
+        info: bool,
+        was_active: bool,
+        incident: Option<Box<dyn std::any::Any + Send>>,
+    ) -> Self {
+        Self {
+            target,
+            port,
+            reference,
+            resume_ip,
+            flush,
+            info,
+            was_active,
+            incident,
+        }
     }
     /// Actual caller used by the original control router.
     #[must_use]
-    pub fn target(&self) -> &Pid { &self.target }
+    pub fn target(&self) -> &Pid {
+        &self.target
+    }
     /// Consume the original scalar roles and incident into caller requalification.
-    #[allow(clippy::type_complexity, reason = "the consuming boundary returns the exact protocol roles without an additional owner")]
-    pub fn into_parts(mut self) -> (Pid, Port, Ref, usize, bool, bool, bool, Option<Box<dyn std::any::Any + Send>>) {
-        (self.target.clone(), self.port.clone(), self.reference.clone(), self.resume_ip,
-            self.flush, self.info, self.was_active, self.incident.take())
+    #[allow(
+        clippy::type_complexity,
+        reason = "the consuming boundary returns the exact protocol roles without an additional owner"
+    )]
+    pub fn into_parts(
+        mut self,
+    ) -> (
+        Pid,
+        Port,
+        Ref,
+        usize,
+        bool,
+        bool,
+        bool,
+        Option<Box<dyn std::any::Any + Send>>,
+    ) {
+        (
+            self.target.clone(),
+            self.port.clone(),
+            self.reference.clone(),
+            self.resume_ip,
+            self.flush,
+            self.info,
+            self.was_active,
+            self.incident.take(),
+        )
     }
 }
 impl Drop for SelectedPortDemonitorAck {
     fn drop(&mut self) {
         if let Some(incident) = self.incident.take()
-            && let Err(secondary) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
-        { std::mem::forget(secondary); }
+            && let Err(secondary) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+        {
+            std::mem::forget(secondary);
+        }
     }
 }
 

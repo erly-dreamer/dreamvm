@@ -68,21 +68,35 @@ pub(crate) fn prepare_classic_datagram_callback(
                 let _ = activity.activate();
             });
             match std::panic::AssertUnwindSafe(future).catch_unwind().await {
-                Ok(dreamvm_bif_inet::ClassicDriverCommandDisposition::Reply { result, close, emit_closed }) => {
+                Ok(dreamvm_bif_inet::ClassicDriverCommandDisposition::Reply {
+                    result,
+                    close,
+                    emit_closed,
+                }) => {
                     if let Some(notice) = notice.take() {
                         contained!(notice.commit_inet_reply(result));
                     }
                     if close.is_some() || emit_closed {
-                        contained!(home.send(dreamvm_node_substrate::HostOp::ClassicDriverFailed {
-                            port, reason: close, emit_closed, closed_receipt: None,
-                        }));
+                        contained!(home.send(
+                            dreamvm_node_substrate::HostOp::ClassicDriverFailed {
+                                port,
+                                reason: close,
+                                emit_closed,
+                                closed_receipt: None,
+                            }
+                        ));
                     }
                 }
                 Ok(dreamvm_bif_inet::ClassicDriverCommandDisposition::Fatal) => {
                     // The table-home lane remains independent of a caller
                     // or later controlling-owner replacement.
                     contained!(
-                        home.send(dreamvm_node_substrate::HostOp::ClassicDriverFailed { port, reason: Some(erly_symbols::Atom::known("einval")), emit_closed: false, closed_receipt: None, })
+                        home.send(dreamvm_node_substrate::HostOp::ClassicDriverFailed {
+                            port,
+                            reason: Some(erly_symbols::Atom::known("einval")),
+                            emit_closed: false,
+                            closed_receipt: None,
+                        })
                     );
                 }
                 Err(payload) => {

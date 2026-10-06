@@ -193,8 +193,12 @@ fn getopts_pair(name: &str, state: &GetoptState<'_>) -> GetoptOutcome {
         "read_packets" if !datagram => return GetoptOutcome::Omit,
         "netns" => return GetoptOutcome::Omit,
         "delay_send" => Value::boolean(soft_opts.delay_send),
-        "high_msgq_watermark" => Value::from(soft_opts.high_msgq_watermark.min(i32::MAX as usize) as i64),
-        "low_msgq_watermark" => Value::from(soft_opts.low_msgq_watermark.min(i32::MAX as usize) as i64),
+        "high_msgq_watermark" => {
+            Value::from(soft_opts.high_msgq_watermark.min(i32::MAX as usize) as i64)
+        }
+        "low_msgq_watermark" => {
+            Value::from(soft_opts.low_msgq_watermark.min(i32::MAX as usize) as i64)
+        }
         "read_packets" => Value::from(soft_opts.read_packets as i64),
         "show_econnreset" => Value::boolean(soft_opts.show_econnreset),
         "read_ahead" => Value::boolean(soft_opts.read_ahead),
@@ -1065,22 +1069,29 @@ pub(crate) fn classic_control_getopts(
             return Err(Error::Driver("einval"));
         }
         if id == 34 {
-            if cursor.len() < 13 { return Err(Error::Driver("einval")); }
+            if cursor.len() < 13 {
+                return Err(Error::Driver("einval"));
+            }
             let level = i32::from_be_bytes(cursor[0..4].try_into().expect("checked raw header"));
             let name = i32::from_be_bytes(cursor[4..8].try_into().expect("checked raw header"));
             let supplied = cursor[8] != 0;
-            let size = u32::from_be_bytes(cursor[9..13].try_into().expect("checked raw header")) as usize;
+            let size =
+                u32::from_be_bytes(cursor[9..13].try_into().expect("checked raw header")) as usize;
             cursor = &cursor[13..];
             if size > LIMIT || reply.len().checked_add(13 + size).is_none_or(|n| n > LIMIT) {
                 return Err(Error::Driver("einval"));
             }
-            if supplied && cursor.len() < size { return Err(Error::Driver("einval")); }
+            if supplied && cursor.len() < size {
+                return Err(Error::Driver("einval"));
+            }
             let mut bytes = Vec::new();
             bytes.try_reserve_exact(size).map_err(|_| Error::Storage)?;
             if supplied {
                 bytes.extend_from_slice(&cursor[..size]);
                 cursor = &cursor[size..];
-            } else { bytes.resize(size, 0); }
+            } else {
+                bytes.resize(size, 0);
+            }
             match read_raw(resource, level, name, bytes).map_err(|_| Error::Storage)? {
                 Some(Some(bytes)) => {
                     reply.push(id);
@@ -1097,75 +1108,156 @@ pub(crate) fn classic_control_getopts(
         if id == 19 {
             // inet_fill_opts returns zero for exclusiveaddruse off Windows.
             #[cfg(not(windows))]
-            { reply.push(id); reply.extend_from_slice(&0_u32.to_be_bytes()); continue; }
+            {
+                reply.push(id);
+                reply.extend_from_slice(&0_u32.to_be_bytes());
+                continue;
+            }
         }
         if id == 5 {
             let mut bytes = Vec::new();
             bytes.try_reserve_exact(4).map_err(|_| Error::Storage)?;
             bytes.resize(4, 0);
-            if let Some(Some(bytes)) = read_raw(resource, libc::SOL_SOCKET, libc::SO_OOBINLINE, bytes).map_err(|_| Error::Storage)? {
-                let bytes: [u8; 4] = bytes.as_slice().try_into().map_err(|_| Error::Driver("einval"))?;
-                reply.push(id); reply.extend_from_slice(&u32::from_ne_bytes(bytes).to_be_bytes());
+            if let Some(Some(bytes)) =
+                read_raw(resource, libc::SOL_SOCKET, libc::SO_OOBINLINE, bytes)
+                    .map_err(|_| Error::Storage)?
+            {
+                let bytes: [u8; 4] = bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Driver("einval"))?;
+                reply.push(id);
+                reply.extend_from_slice(&u32::from_ne_bytes(bytes).to_be_bytes());
             }
             continue;
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if id == 42 {
             let mut bytes = Vec::new();
-            bytes.try_reserve_exact(libc::IFNAMSIZ).map_err(|_| Error::Storage)?;
+            bytes
+                .try_reserve_exact(libc::IFNAMSIZ)
+                .map_err(|_| Error::Storage)?;
             bytes.resize(libc::IFNAMSIZ, 0);
-            if let Some(Some(mut bytes)) = read_raw(resource, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, bytes).map_err(|_| Error::Storage)? {
-                if let Some(end) = bytes.iter().position(|byte| *byte == 0) { bytes.truncate(end); }
-                if reply.len() + 5 + bytes.len() > LIMIT { return Err(Error::Driver("einval")); }
-                reply.push(id); reply.extend_from_slice(&(bytes.len() as u32).to_be_bytes()); reply.extend_from_slice(&bytes);
+            if let Some(Some(mut bytes)) =
+                read_raw(resource, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, bytes)
+                    .map_err(|_| Error::Storage)?
+            {
+                if let Some(end) = bytes.iter().position(|byte| *byte == 0) {
+                    bytes.truncate(end);
+                }
+                if reply.len() + 5 + bytes.len() > LIMIT {
+                    return Err(Error::Driver("einval"));
+                }
+                reply.push(id);
+                reply.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                reply.extend_from_slice(&bytes);
             }
             continue;
         }
         if id == 38 {
             if let Some(bytes) = &snapshot.soft.namespace {
-                let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
-                if reply.len() + 5 + end > LIMIT { return Err(Error::Driver("einval")); }
-                reply.push(id); reply.extend_from_slice(&(end as u32).to_be_bytes()); reply.extend_from_slice(&bytes[..end]);
+                let end = bytes
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(bytes.len());
+                if reply.len() + 5 + end > LIMIT {
+                    return Err(Error::Driver("einval"));
+                }
+                reply.push(id);
+                reply.extend_from_slice(&(end as u32).to_be_bytes());
+                reply.extend_from_slice(&bytes[..end]);
             }
             continue;
         }
         if id == 26 || (id == 35 && !snapshot.datagram) {
-            let word = if id == 26 { snapshot.soft.exit_on_close } else { snapshot.soft.send_timeout_close };
-            reply.push(id); reply.extend_from_slice(&word.to_be_bytes());
+            let word = if id == 26 {
+                snapshot.soft.exit_on_close
+            } else {
+                snapshot.soft.send_timeout_close
+            };
+            reply.push(id);
+            reply.extend_from_slice(&word.to_be_bytes());
             continue;
         }
         if matches!(id, 24 | 25) {
-            let word = if id == 24 { snapshot.soft.binary_mode } else { snapshot.soft.deliver_term };
-            reply.push(id); reply.extend_from_slice(&word.to_be_bytes());
+            let word = if id == 24 {
+                snapshot.soft.binary_mode
+            } else {
+                snapshot.soft.deliver_term
+            };
+            reply.push(id);
+            reply.extend_from_slice(&word.to_be_bytes());
             continue;
         }
-        if id == 23 && let PacketMode::DriverWord(word) = snapshot.soft.packet {
-            reply.push(id); reply.extend_from_slice(&word.to_be_bytes());
+        if id == 23
+            && let PacketMode::DriverWord(word) = snapshot.soft.packet
+        {
+            reply.push(id);
+            reply.extend_from_slice(&word.to_be_bytes());
             continue;
         }
         let name = match id {
-            0 => "reuseaddr", 1 => "keepalive", 2 => "dontroute", 3 => "linger",
-            4 => "broadcast", 6 => "sndbuf", 7 => "recbuf", 8 => "priority",
-            9 => "tos", 10 => "nodelay", 11 => "multicast_if", 12 => "multicast_ttl",
-            13 => "multicast_loop", 16 => "ipv6_v6only", 17 => "reuseport",
+            0 => "reuseaddr",
+            1 => "keepalive",
+            2 => "dontroute",
+            3 => "linger",
+            4 => "broadcast",
+            6 => "sndbuf",
+            7 => "recbuf",
+            8 => "priority",
+            9 => "tos",
+            10 => "nodelay",
+            11 => "multicast_if",
+            12 => "multicast_ttl",
+            13 => "multicast_loop",
+            16 => "ipv6_v6only",
+            17 => "reuseport",
             #[cfg(any(target_os = "linux", target_os = "android"))]
             18 => "reuseport",
-            20 => "buffer", 21 => "header", 22 => "active", 23 => "packet",
-            24 => "mode", 25 => "deliver", 26 => "exit_on_close", 27 => "high_watermark",
-            28 => "low_watermark", 30 => "send_timeout", 31 => "delay_send", 32 => "packet_size",
-            33 => "read_packets", 35 => "send_timeout_close", 36 => "high_msgq_watermark",
-            37 => "low_msgq_watermark", 38 => "netns", 39 => "show_econnreset",
-            40 => "line_delimiter", 41 => "tclass", 43 => "recvtos", 44 => "recvtclass",
-            45 => "pktoptions", 46 => "ttl", 47 => "recvttl", 48 => "nopush",
-            49 => "read_ahead", 50 => "non_block_send", 51 => "keepcnt", 52 => "keepidle",
-            53 => "keepintvl", 54 => "user_timeout", 99 => "debug",
+            20 => "buffer",
+            21 => "header",
+            22 => "active",
+            23 => "packet",
+            24 => "mode",
+            25 => "deliver",
+            26 => "exit_on_close",
+            27 => "high_watermark",
+            28 => "low_watermark",
+            30 => "send_timeout",
+            31 => "delay_send",
+            32 => "packet_size",
+            33 => "read_packets",
+            35 => "send_timeout_close",
+            36 => "high_msgq_watermark",
+            37 => "low_msgq_watermark",
+            38 => "netns",
+            39 => "show_econnreset",
+            40 => "line_delimiter",
+            41 => "tclass",
+            43 => "recvtos",
+            44 => "recvtclass",
+            45 => "pktoptions",
+            46 => "ttl",
+            47 => "recvttl",
+            48 => "nopush",
+            49 => "read_ahead",
+            50 => "non_block_send",
+            51 => "keepcnt",
+            52 => "keepidle",
+            53 => "keepintvl",
+            54 => "user_timeout",
+            99 => "debug",
             _ => return Err(Error::Driver("einval")),
         };
         if id == 45 {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             if let Some(bytes) = classic_pktoptions(resource)? {
-                if reply.len() + 5 + bytes.len() > LIMIT { return Err(Error::Driver("einval")); }
-                reply.push(id); reply.extend_from_slice(&(bytes.len() as u32).to_be_bytes()); reply.extend_from_slice(&bytes);
+                if reply.len() + 5 + bytes.len() > LIMIT {
+                    return Err(Error::Driver("einval"));
+                }
+                reply.push(id);
+                reply.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                reply.extend_from_slice(&bytes);
             }
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
             return Err(Error::Driver("einval"));
@@ -1173,7 +1265,9 @@ pub(crate) fn classic_control_getopts(
         }
         let outcome = if id == 40 {
             GetoptOutcome::Value(Value::Integer(i64::from(snapshot.soft.line_delimiter)))
-        } else { getopts_pair(name, &snapshot.state()) };
+        } else {
+            getopts_pair(name, &snapshot.state())
+        };
         let value = match outcome {
             GetoptOutcome::Value(value) => value,
             GetoptOutcome::Omit => continue,
@@ -1181,26 +1275,43 @@ pub(crate) fn classic_control_getopts(
         };
         if id == 22 {
             let (mode, count) = match snapshot.active {
-                ActiveMode::Passive => (0_u32, None), ActiveMode::True => (1, None),
-                ActiveMode::Once => (2, None), ActiveMode::Multi(count) => (3, Some(count)),
+                ActiveMode::Passive => (0_u32, None),
+                ActiveMode::True => (1, None),
+                ActiveMode::Once => (2, None),
+                ActiveMode::Multi(count) => (3, Some(count)),
                 ActiveMode::DriverWord(word) => (word as u32, None),
             };
-            if count.is_some() && reply.len() + 7 > LIMIT { return Err(Error::Driver("einval")); }
-            reply.push(id); reply.extend_from_slice(&mode.to_be_bytes());
-            if let Some(count) = count { reply.extend_from_slice(&(count as i16).to_be_bytes()); }
+            if count.is_some() && reply.len() + 7 > LIMIT {
+                return Err(Error::Driver("einval"));
+            }
+            reply.push(id);
+            reply.extend_from_slice(&mode.to_be_bytes());
+            if let Some(count) = count {
+                reply.extend_from_slice(&(count as i16).to_be_bytes());
+            }
             continue;
         }
         if id == 11 && matches!(&value, Value::Tuple(_)) {
-            let Value::Tuple(fields) = value else { unreachable!() };
-            let [a,b,c,d] = fields.as_slice() else { return Err(Error::Driver("einval")); };
-            let address = [a,b,c,d].map(|part| control_word(part, id));
-            let [a,b,c,d] = address;
+            let Value::Tuple(fields) = value else {
+                unreachable!()
+            };
+            let [a, b, c, d] = fields.as_slice() else {
+                return Err(Error::Driver("einval"));
+            };
+            let address = [a, b, c, d].map(|part| control_word(part, id));
+            let [a, b, c, d] = address;
             reply.push(id);
-            reply.extend_from_slice(&[a? as u8,b? as u8,c? as u8,d? as u8]);
+            reply.extend_from_slice(&[a? as u8, b? as u8, c? as u8, d? as u8]);
         } else if id == 3 {
-            let Value::Tuple(fields) = value else { return Err(Error::Driver("einval")); };
-            let [enabled, seconds] = fields.as_slice() else { return Err(Error::Driver("einval")); };
-            if reply.len() + 9 > LIMIT { return Err(Error::Driver("einval")); }
+            let Value::Tuple(fields) = value else {
+                return Err(Error::Driver("einval"));
+            };
+            let [enabled, seconds] = fields.as_slice() else {
+                return Err(Error::Driver("einval"));
+            };
+            if reply.len() + 9 > LIMIT {
+                return Err(Error::Driver("einval"));
+            }
             reply.push(id);
             reply.extend_from_slice(&control_word(enabled, id)?.to_be_bytes());
             reply.extend_from_slice(&control_word(seconds, id)?.to_be_bytes());
@@ -1211,19 +1322,31 @@ pub(crate) fn classic_control_getopts(
     }
     Ok(reply)
 }
-fn control_word(value: &Value, id: u8) -> Result<u32, crate::classic_control::ClassicControlFailure> {
+fn control_word(
+    value: &Value,
+    id: u8,
+) -> Result<u32, crate::classic_control::ClassicControlFailure> {
     use crate::classic_control::ClassicControlFailure as Error;
     match value {
-        Value::Integer(value) => Ok(if id == 23 && *value == 4 { 3 } else { *value as u32 }),
+        Value::Integer(value) => Ok(if id == 23 && *value == 4 {
+            3
+        } else {
+            *value as u32
+        }),
         Value::Atom(value) => Ok(match value.as_str() {
             "false" | "list" | "port" => 0,
             "true" | "binary" | "term" => 1,
             "infinity" => u32::MAX,
-            "sunrm" if id == 23 => 5, "asn1" if id == 23 => 4,
-            "cdr" if id == 23 => 6, "fcgi" if id == 23 => 7,
-            "line" if id == 23 => 8, "tpkt" if id == 23 => 9,
-            "http" if id == 23 => 10, "httph" if id == 23 => 11,
-            "ssl_tls" if id == 23 => 12, "http_bin" if id == 23 => 13,
+            "sunrm" if id == 23 => 5,
+            "asn1" if id == 23 => 4,
+            "cdr" if id == 23 => 6,
+            "fcgi" if id == 23 => 7,
+            "line" if id == 23 => 8,
+            "tpkt" if id == 23 => 9,
+            "http" if id == 23 => 10,
+            "httph" if id == 23 => 11,
+            "ssl_tls" if id == 23 => 12,
+            "http_bin" if id == 23 => 13,
             "httph_bin" if id == 23 => 14,
             _ => return Err(Error::Driver("einval")),
         }),
@@ -1232,16 +1355,22 @@ fn control_word(value: &Value, id: u8) -> Result<u32, crate::classic_control::Cl
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn classic_pktoptions(resource: &dreamvm_term::ResourceRef)
-    -> Result<Option<Vec<u8>>, crate::classic_control::ClassicControlFailure>
-{
+fn classic_pktoptions(
+    resource: &dreamvm_term::ResourceRef,
+) -> Result<Option<Vec<u8>>, crate::classic_control::ClassicControlFailure> {
     use crate::classic_control::ClassicControlFailure as Error;
     use crate::resource::Endpoint;
     let endpoint = if let Some(socket) = crate::tcp::lookup_socket(resource) {
-        socket.with_value(|state| state.clone_inner().local_addr.clone()).ok().flatten()
+        socket
+            .with_value(|state| state.clone_inner().local_addr.clone())
+            .ok()
+            .flatten()
     } else if let Some(listener) = crate::tcp::lookup_listener(resource) {
         listener.with_value(|state| state.local_addr()).ok()
-    } else { crate::udp::try_udp_local_addr(resource) }.ok_or(Error::Driver("einval"))?;
+    } else {
+        crate::udp::try_udp_local_addr(resource)
+    }
+    .ok_or(Error::Driver("einval"))?;
     let (level, name) = match endpoint {
         Endpoint::Inet(address) if address.is_ipv4() => (libc::IPPROTO_IP, libc::IP_PKTOPTIONS),
         Endpoint::Inet(_) => (libc::IPPROTO_IPV6, libc::IPV6_2292PKTOPTIONS),
@@ -1251,18 +1380,36 @@ fn classic_pktoptions(resource: &dreamvm_term::ResourceRef)
     let header = std::mem::size_of::<libc::cmsghdr>();
     let aligned = |size: usize| (size + align - 1) & !(align - 1);
     let capacity = 2 * (aligned(header) + aligned(4));
-    let mut bytes = Vec::new(); bytes.try_reserve_exact(capacity).map_err(|_| Error::Storage)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(capacity)
+        .map_err(|_| Error::Storage)?;
     bytes.resize(capacity, 0);
-    let Some(Some(bytes)) = read_raw(resource, level, name, bytes).map_err(|_| Error::Storage)? else { return Ok(None); };
-    let mut output = Vec::new(); output.try_reserve_exact(10).map_err(|_| Error::Storage)?;
+    let Some(Some(bytes)) = read_raw(resource, level, name, bytes).map_err(|_| Error::Storage)?
+    else {
+        return Ok(None);
+    };
+    let mut output = Vec::new();
+    output.try_reserve_exact(10).map_err(|_| Error::Storage)?;
     let mut cursor = bytes.as_slice();
     while cursor.len() >= header {
-        let length = usize::from_ne_bytes(cursor[..align].try_into().expect("native cmsghdr length"));
-        if length < aligned(header) || length > cursor.len() { return Err(Error::Driver("einval")); }
+        let length =
+            usize::from_ne_bytes(cursor[..align].try_into().expect("native cmsghdr length"));
+        if length < aligned(header) || length > cursor.len() {
+            return Err(Error::Driver("einval"));
+        }
         let level_offset = std::mem::offset_of!(libc::cmsghdr, cmsg_level);
         let type_offset = std::mem::offset_of!(libc::cmsghdr, cmsg_type);
-        let level = i32::from_ne_bytes(cursor[level_offset..level_offset+4].try_into().expect("native cmsghdr level"));
-        let kind = i32::from_ne_bytes(cursor[type_offset..type_offset+4].try_into().expect("native cmsghdr type"));
+        let level = i32::from_ne_bytes(
+            cursor[level_offset..level_offset + 4]
+                .try_into()
+                .expect("native cmsghdr level"),
+        );
+        let kind = i32::from_ne_bytes(
+            cursor[type_offset..type_offset + 4]
+                .try_into()
+                .expect("native cmsghdr type"),
+        );
         let id = match (level, kind) {
             (libc::IPPROTO_IP, libc::IP_TOS | libc::IP_RECVTOS) => Some(9),
             (libc::IPPROTO_IP, libc::IP_TTL | libc::IP_RECVTTL) => Some(46),
@@ -1273,16 +1420,21 @@ fn classic_pktoptions(resource: &dreamvm_term::ResourceRef)
             let payload = &cursor[aligned(header)..length];
             let value = match payload.len() {
                 1 => u32::from(payload[0]),
-                2 => u32::from(u16::from_ne_bytes(payload.try_into().expect("native u16 cmsg"))),
+                2 => u32::from(u16::from_ne_bytes(
+                    payload.try_into().expect("native u16 cmsg"),
+                )),
                 4 => u32::from_ne_bytes(payload.try_into().expect("native u32 cmsg")),
                 8 => u64::from_ne_bytes(payload.try_into().expect("native u64 cmsg")) as u32,
                 _ => 0,
             };
             output.try_reserve(5).map_err(|_| Error::Storage)?;
-            output.push(id); output.extend_from_slice(&value.to_be_bytes());
+            output.push(id);
+            output.extend_from_slice(&value.to_be_bytes());
         }
         let next = aligned(length);
-        if next >= cursor.len() { break; }
+        if next >= cursor.len() {
+            break;
+        }
         cursor = &cursor[next..];
     }
     Ok(Some(output))

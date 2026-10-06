@@ -83,24 +83,24 @@
 
 mod address;
 mod classic_birth;
-mod classic_port;
 mod classic_control;
+mod classic_port;
 mod classic_shutdown;
 #[doc(hidden)]
-pub use classic_shutdown::{PreparedClassicShutdownControl, PreparedClassicShutdownCallback};
+pub use classic_shutdown::{PreparedClassicShutdownCallback, PreparedClassicShutdownControl};
 mod classic_setopts;
-pub use classic_setopts::{PreparedClassicSetoptsControl, PreparedClassicSetoptsCallback};
 pub use classic_control::PreparedClassicControlQuery;
+pub use classic_setopts::{PreparedClassicSetoptsCallback, PreparedClassicSetoptsControl};
 mod classic_command;
-#[doc(hidden)]
-pub use classic_command::{
-    ClassicDriverCommandDisposition, PreparedClassicDriverCommand,
-    PreparedClassicTcpCommand, prepare_classic_tcp_command,
-};
 #[doc(hidden)]
 pub use classic_birth::{
     ClassicBirthContext, ClassicBirthFailure, ClassicBirthPlan, ClassicBirthRegistry,
     ClassicLocatorAdmissionFailure, PreparedClassicBirth, PreparedClassicLocatorPublication,
+};
+#[doc(hidden)]
+pub use classic_command::{
+    ClassicDriverCommandDisposition, PreparedClassicDriverCommand, PreparedClassicTcpCommand,
+    prepare_classic_tcp_command,
 };
 #[doc(hidden)]
 pub use classic_port::{

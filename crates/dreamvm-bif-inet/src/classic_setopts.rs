@@ -1,6 +1,11 @@
 //! Prepared raw SETOPTS for the original classic socket Home head.
-use crate::tcp::{ConnectKernelOpt as K, ParsedActiveOpt, SelectedInetSetOpt as O, SetoptsEntry as A, SoftOptSet as S};
-use dreamvm_resources::socket_delivery::{ActiveMode, PreparedSocketNotice, SocketDeliveryRegistry, SocketKind};
+use crate::tcp::{
+    ConnectKernelOpt as K, ParsedActiveOpt, SelectedInetSetOpt as O, SetoptsEntry as A,
+    SoftOptSet as S,
+};
+use dreamvm_resources::socket_delivery::{
+    ActiveMode, PreparedSocketNotice, SocketDeliveryRegistry, SocketKind,
+};
 use dreamvm_term::{Pid, ResourceRef};
 use std::sync::Arc;
 
@@ -13,8 +18,12 @@ pub struct PreparedClassicSetopts {
 }
 impl PreparedClassicSetopts {
     pub(crate) fn prepare(
-        resource: ResourceRef, deliveries: Arc<SocketDeliveryRegistry>, port: &dreamvm_term::Port,
-        owner: Option<Pid>, datagram: bool, data: &[u8],
+        resource: ResourceRef,
+        deliveries: Arc<SocketDeliveryRegistry>,
+        port: &dreamvm_term::Port,
+        owner: Option<Pid>,
+        datagram: bool,
+        data: &[u8],
     ) -> Result<Self, ()> {
         let mut entries = Vec::new();
         entries.try_reserve_exact(data.len() / 5).map_err(|_| ())?;
@@ -26,47 +35,89 @@ impl PreparedClassicSetopts {
             cursor = &cursor[5..];
             let option = match parse(id, value, &mut cursor)? {
                 Some(option) => option,
-                None => { malformed = true; break; },
+                None => {
+                    malformed = true;
+                    break;
+                }
             };
             let notice = if matches!(&option, O::Action(A::Active(ParsedActiveOpt::Delta(_)))) {
                 match &owner {
-                    Some(owner) => Some(deliveries.prepare_passive_notice(owner.clone(), port.clone(),
-                        if datagram { SocketKind::Udp } else { SocketKind::Tcp }).map_err(|_| ())?),
+                    Some(owner) => Some(
+                        deliveries
+                            .prepare_passive_notice(
+                                owner.clone(),
+                                port.clone(),
+                                if datagram {
+                                    SocketKind::Udp
+                                } else {
+                                    SocketKind::Tcp
+                                },
+                            )
+                            .map_err(|_| ())?,
+                    ),
                     None => None,
                 }
-            } else { None };
+            } else {
+                None
+            };
             entries.push((option, notice));
         }
         // inet_set_opts accepts the incomplete ordinary suffix (len < 5).
-        Ok(Self { resource, entries, datagram, malformed })
+        Ok(Self {
+            resource,
+            entries,
+            datagram,
+            malformed,
+        })
     }
     fn execute(&mut self) -> Result<(), erly_symbols::Atom> {
         let einval = erly_symbols::Atom::known("einval");
         for (option, notice) in &mut self.entries {
             match option {
                 O::Action(A::Soft(S::HighMsgqWatermark(limit) | S::LowMsgqWatermark(limit)))
-                    if *limit == 0 || *limit == usize::MAX => return Err(einval),
+                    if *limit == 0 || *limit == usize::MAX =>
+                {
+                    return Err(einval);
+                }
                 // inet_set_opts ignores these stream-only local fields on UDP.
                 O::Action(A::SendTimeout(_) | A::SendTimeoutClose(_))
-                | O::Action(A::Soft(S::HighWatermark(_) | S::LowWatermark(_)
-                    | S::DelaySend(_) | S::ShowEconnreset(_) | S::ReadAhead(_)))
-                    if self.datagram => {},
+                | O::Action(A::Soft(
+                    S::HighWatermark(_)
+                    | S::LowWatermark(_)
+                    | S::DelaySend(_)
+                    | S::ShowEconnreset(_)
+                    | S::ReadAhead(_),
+                )) if self.datagram => {}
                 O::Action(A::Soft(S::ReadPackets(count))) => {
                     // The driver validates read_packets only for datagrams.
                     if self.datagram {
-                        if *count as i32 <= 0 { return Err(einval); }
+                        if *count as i32 <= 0 {
+                            return Err(einval);
+                        }
                         crate::udp::apply_selected_udp_setopt(&self.resource, option)?;
                     }
                 }
                 O::Action(A::Active(update)) => {
                     if self.datagram {
-                        crate::udp::apply_selected_udp_setopt_with_passive(&self.resource, option, Some(notice))?;
+                        crate::udp::apply_selected_udp_setopt_with_passive(
+                            &self.resource,
+                            option,
+                            Some(notice),
+                        )?;
                     } else {
-                        crate::tcp::selected_tcp_setopt_active_with_passive(&self.resource, *update, Some(notice))?;
+                        crate::tcp::selected_tcp_setopt_active_with_passive(
+                            &self.resource,
+                            *update,
+                            Some(notice),
+                        )?;
                     }
                 }
-                O::Udp(multicast) if !self.datagram => apply_stream_multicast(&self.resource, multicast)?,
-                option if self.datagram => crate::udp::apply_selected_udp_setopt(&self.resource, option)?,
+                O::Udp(multicast) if !self.datagram => {
+                    apply_stream_multicast(&self.resource, multicast)?
+                }
+                option if self.datagram => {
+                    crate::udp::apply_selected_udp_setopt(&self.resource, option)?
+                }
                 option => crate::tcp::selected_tcp_setopt_apply(&self.resource, option)?,
             }
         }
@@ -74,9 +125,12 @@ impl PreparedClassicSetopts {
     }
 }
 fn take_word(cursor: &mut &[u8]) -> Option<u32> {
-    if cursor.len() < 4 { return None; }
+    if cursor.len() < 4 {
+        return None;
+    }
     let value = u32::from_be_bytes(cursor[..4].try_into().expect("checked option word"));
-    *cursor = &cursor[4..]; Some(value)
+    *cursor = &cursor[4..];
+    Some(value)
 }
 fn parse(id: u8, value: i32, cursor: &mut &[u8]) -> Result<Option<O>, ()> {
     let boolean = value != 0;
@@ -84,50 +138,90 @@ fn parse(id: u8, value: i32, cursor: &mut &[u8]) -> Result<Option<O>, ()> {
     let soft = |set| O::Action(A::Soft(set));
     let kernel = |set| O::Kernel(set, None);
     Ok(Some(match id {
-        0 => kernel(K::ReuseAddr(boolean)), 1 => kernel(K::KeepAlive(boolean)),
+        0 => kernel(K::ReuseAddr(boolean)),
+        1 => kernel(K::KeepAlive(boolean)),
         2 => kernel(K::DontRoute(boolean)),
-        3 => { let Some(seconds) = take_word(cursor) else { return Ok(None); }; kernel(K::Linger(boolean, seconds)) },
+        3 => {
+            let Some(seconds) = take_word(cursor) else {
+                return Ok(None);
+            };
+            kernel(K::Linger(boolean, seconds))
+        }
         4 => kernel(K::Broadcast(boolean)),
-        5 => { let mut bytes = Vec::new(); bytes.try_reserve_exact(4).map_err(|_| ())?;
+        5 => {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(4).map_err(|_| ())?;
             bytes.extend_from_slice(&value.to_ne_bytes());
-            kernel(K::Raw { level: libc::SOL_SOCKET, optname: libc::SO_OOBINLINE, value: bytes }) },
+            kernel(K::Raw {
+                level: libc::SOL_SOCKET,
+                optname: libc::SO_OOBINLINE,
+                value: bytes,
+            })
+        }
         6 => kernel(K::SendBuffer(unsigned as usize)),
-        7 => O::Kernel(K::RecvBuffer(unsigned as usize), Some(S::RecbufHint(value.max(0) as u32))),
+        7 => O::Kernel(
+            K::RecvBuffer(unsigned as usize),
+            Some(S::RecbufHint(value.max(0) as u32)),
+        ),
         8 => O::Kernel(K::Priority(value), Some(S::Priority(value))),
-        9 => kernel(K::Tos(unsigned)), 10 => kernel(K::NoDelay(boolean)),
+        9 => kernel(K::Tos(unsigned)),
+        10 => kernel(K::NoDelay(boolean)),
         11 => O::Udp(crate::udp::SelectedUdpSetOpt::MulticastIf(unsigned)),
         12 => O::Udp(crate::udp::SelectedUdpSetOpt::MulticastTtl(unsigned)),
         13 => O::Udp(crate::udp::SelectedUdpSetOpt::MulticastLoop(boolean)),
         14 | 15 => {
-            let Some(index) = take_word(cursor) else { return Ok(None); };
+            let Some(index) = take_word(cursor) else {
+                return Ok(None);
+            };
             let membership = match value {
                 1 => {
-                    let Some(group) = take_word(cursor) else { return Ok(None); };
-                    let Some(interface) = take_word(cursor) else { return Ok(None); };
+                    let Some(group) = take_word(cursor) else {
+                        return Ok(None);
+                    };
+                    let Some(interface) = take_word(cursor) else {
+                        return Ok(None);
+                    };
                     crate::udp::SelectedUdpMembership::V4 {
                         group: std::net::Ipv4Addr::from(group.to_be_bytes()),
-                        interface: std::net::Ipv4Addr::from(interface.to_be_bytes()), index,
+                        interface: std::net::Ipv4Addr::from(interface.to_be_bytes()),
+                        index,
                     }
                 }
                 2 => {
-                    if cursor.len() < 16 { return Ok(None); }
-                    let group = std::net::Ipv6Addr::from(<[u8;16]>::try_from(&cursor[..16]).expect("checked IPv6 membership"));
+                    if cursor.len() < 16 {
+                        return Ok(None);
+                    }
+                    let group = std::net::Ipv6Addr::from(
+                        <[u8; 16]>::try_from(&cursor[..16]).expect("checked IPv6 membership"),
+                    );
                     *cursor = &cursor[16..];
                     crate::udp::SelectedUdpMembership::V6 { group, index }
                 }
                 _ => return Ok(None),
             };
-            O::Udp(crate::udp::SelectedUdpSetOpt::Membership { join: id == 14, membership })
+            O::Udp(crate::udp::SelectedUdpSetOpt::Membership {
+                join: id == 14,
+                membership,
+            })
         }
-        16 => kernel(K::Ipv6Only(boolean)), 17 | 18 => kernel(K::ReusePort(boolean)),
+        16 => kernel(K::Ipv6Only(boolean)),
+        17 | 18 => kernel(K::ReusePort(boolean)),
         19 => O::Action(A::Other),
-        20 => soft(S::Buffer(value.max(1) as u32)), 21 => soft(S::Header(unsigned)),
+        20 => soft(S::Buffer(value.max(1) as u32)),
+        21 => soft(S::Header(unsigned)),
         22 => O::Action(A::Active(match value {
-            0 => ParsedActiveOpt::Mode(ActiveMode::Passive), 1 => ParsedActiveOpt::Mode(ActiveMode::True),
+            0 => ParsedActiveOpt::Mode(ActiveMode::Passive),
+            1 => ParsedActiveOpt::Mode(ActiveMode::True),
             2 => ParsedActiveOpt::Mode(ActiveMode::Once),
-            3 => { if cursor.len() < 2 { return Ok(None); }
-                let count = i16::from_be_bytes(cursor[..2].try_into().expect("checked active count"));
-                *cursor = &cursor[2..]; ParsedActiveOpt::Delta(count) },
+            3 => {
+                if cursor.len() < 2 {
+                    return Ok(None);
+                }
+                let count =
+                    i16::from_be_bytes(cursor[..2].try_into().expect("checked active count"));
+                *cursor = &cursor[2..];
+                ParsedActiveOpt::Delta(count)
+            }
             _ => ParsedActiveOpt::Mode(ActiveMode::DriverWord(value)),
         })),
         23 => soft(S::Packet(match value {
@@ -146,46 +240,82 @@ fn parse(id: u8, value: i32, cursor: &mut &[u8]) -> Result<Option<O>, ()> {
             14 => crate::resource::PacketMode::Named("httph_bin".into()),
             _ => crate::resource::PacketMode::DriverWord(value),
         })),
-        24 => soft(S::DriverMode(value)), 25 => soft(S::DriverDeliver(value)),
-        26 => O::Action(A::ExitOnClose(value)), 27 => soft(S::HighWatermark(value.max(0) as u32)),
+        24 => soft(S::DriverMode(value)),
+        25 => soft(S::DriverDeliver(value)),
+        26 => O::Action(A::ExitOnClose(value)),
+        27 => soft(S::HighWatermark(value.max(0) as u32)),
         28 => soft(S::LowWatermark(value.max(0) as u32)),
-        30 => O::Action(A::SendTimeout(if unsigned == u32::MAX { None } else { Some(u64::from(unsigned)) })),
-        31 => soft(S::DelaySend(boolean)), 32 => soft(S::PacketSize(unsigned)), 33 => soft(S::ReadPackets(unsigned)),
+        30 => O::Action(A::SendTimeout(if unsigned == u32::MAX {
+            None
+        } else {
+            Some(u64::from(unsigned))
+        })),
+        31 => soft(S::DelaySend(boolean)),
+        32 => soft(S::PacketSize(unsigned)),
+        33 => soft(S::ReadPackets(unsigned)),
         34 => {
-            let Some(name) = take_word(cursor) else { return Ok(None); };
-            let Some(size) = take_word(cursor) else { return Ok(None); };
+            let Some(name) = take_word(cursor) else {
+                return Ok(None);
+            };
+            let Some(size) = take_word(cursor) else {
+                return Ok(None);
+            };
             let size = size as usize;
-            if cursor.len() < size { return Ok(None); }
-            let mut bytes = Vec::new(); bytes.try_reserve_exact(size).map_err(|_| ())?;
-            bytes.extend_from_slice(&cursor[..size]); *cursor = &cursor[size..];
-            kernel(K::Raw { level: value, optname: name as i32, value: bytes })
+            if cursor.len() < size {
+                return Ok(None);
+            }
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(size).map_err(|_| ())?;
+            bytes.extend_from_slice(&cursor[..size]);
+            *cursor = &cursor[size..];
+            kernel(K::Raw {
+                level: value,
+                optname: name as i32,
+                value: bytes,
+            })
         }
-        35 => O::Action(A::SendTimeoutClose(value)), 36 => soft(S::HighMsgqWatermark(value as usize)),
+        35 => O::Action(A::SendTimeoutClose(value)),
+        36 => soft(S::HighMsgqWatermark(value as usize)),
         37 => soft(S::LowMsgqWatermark(value as usize)),
         38 => {
-            if value < 0 || cursor.len() < unsigned as usize { return Ok(None); }
+            if value < 0 || cursor.len() < unsigned as usize {
+                return Ok(None);
+            }
             let size = unsigned as usize;
-            let mut bytes = Vec::new(); bytes.try_reserve_exact(size).map_err(|_| ())?;
-            bytes.extend_from_slice(&cursor[..size]); *cursor = &cursor[size..];
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(size).map_err(|_| ())?;
+            bytes.extend_from_slice(&cursor[..size]);
+            *cursor = &cursor[size..];
             soft(S::NetNamespace(Arc::from(bytes)))
         }
         39 => soft(S::ShowEconnreset(boolean)),
-        40 => soft(S::LineDelimiter(unsigned as u8)), 41 => kernel(K::Tclass(unsigned)),
+        40 => soft(S::LineDelimiter(unsigned as u8)),
+        41 => kernel(K::Tclass(unsigned)),
         #[cfg(any(target_os = "linux", target_os = "android"))]
         42 => {
-            if value < 0 || cursor.len() < unsigned as usize || unsigned as usize > libc::IFNAMSIZ { return Ok(None); }
+            if value < 0 || cursor.len() < unsigned as usize || unsigned as usize > libc::IFNAMSIZ {
+                return Ok(None);
+            }
             let size = unsigned as usize;
-            let mut bytes = Vec::new(); bytes.try_reserve_exact(libc::IFNAMSIZ).map_err(|_| ())?;
-            bytes.resize(libc::IFNAMSIZ, 0); bytes[..size].copy_from_slice(&cursor[..size]);
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(libc::IFNAMSIZ).map_err(|_| ())?;
+            bytes.resize(libc::IFNAMSIZ, 0);
+            bytes[..size].copy_from_slice(&cursor[..size]);
             *cursor = &cursor[size..];
             kernel(K::BindToDevice(bytes))
         }
-        43 => kernel(K::RecvTos(boolean)), 44 => kernel(K::RecvTclass(boolean)),
-        46 => kernel(K::Ttl(unsigned)), 47 => kernel(K::RecvTtl(boolean)),
-        48 => O::Kernel(K::NoPush(boolean), Some(S::Nopush(boolean))), 49 => soft(S::ReadAhead(boolean)),
-        50 => O::Action(A::Other), 51 => kernel(K::KeepCount(unsigned)), 52 => kernel(K::KeepIdle(unsigned)),
+        43 => kernel(K::RecvTos(boolean)),
+        44 => kernel(K::RecvTclass(boolean)),
+        46 => kernel(K::Ttl(unsigned)),
+        47 => kernel(K::RecvTtl(boolean)),
+        48 => O::Kernel(K::NoPush(boolean), Some(S::Nopush(boolean))),
+        49 => soft(S::ReadAhead(boolean)),
+        50 => O::Action(A::Other),
+        51 => kernel(K::KeepCount(unsigned)),
+        52 => kernel(K::KeepIdle(unsigned)),
         53 => kernel(K::KeepInterval(unsigned)),
-        54 => O::Kernel(K::UserTimeout(unsigned), Some(S::UserTimeout(unsigned))), 99 => soft(S::Debug(boolean)),
+        54 => O::Kernel(K::UserTimeout(unsigned), Some(S::UserTimeout(unsigned))),
+        99 => soft(S::Debug(boolean)),
         _ => return Ok(None),
     }))
 }
@@ -200,8 +330,19 @@ pub struct PreparedClassicSetoptsControl {
 impl PreparedClassicSetoptsControl {
     /// Transfer original callback custody and activity for independent offloan phases.
     #[must_use]
-    pub fn into_parts(self) -> (PreparedClassicSetoptsCallback, Arc<dreamvm_resources::port_profile::PortActivityToken>) {
-        (PreparedClassicSetoptsCallback { callback: self.callback, reply: self.reply }, self.activity)
+    pub fn into_parts(
+        self,
+    ) -> (
+        PreparedClassicSetoptsCallback,
+        Arc<dreamvm_resources::port_profile::PortActivityToken>,
+    ) {
+        (
+            PreparedClassicSetoptsCallback {
+                callback: self.callback,
+                reply: self.reply,
+            },
+            self.activity,
+        )
     }
 }
 /// One preadmitted raw callback, retaining all unused notice and resource sources.
@@ -215,7 +356,10 @@ impl PreparedClassicSetoptsCallback {
     pub fn execute(mut self) -> Vec<u8> {
         match self.callback.execute() {
             Ok(()) => self.reply.push(1),
-            Err(error) => { self.reply.push(0); self.reply.extend_from_slice(error.as_str().as_bytes()); }
+            Err(error) => {
+                self.reply.push(0);
+                self.reply.extend_from_slice(error.as_str().as_bytes());
+            }
         }
         self.reply
     }
@@ -227,73 +371,127 @@ impl crate::classic_port::ClassicPortResource {
     /// # Errors
     /// Returns storage refusal before any wire-prefix effect.
     #[doc(hidden)]
-    #[allow(clippy::result_unit_err, reason = "internal admission refusal retains the original Home request")]
-    pub fn prepare_control_setopts(&self, operation: u32, data: &[u8])
-        -> Result<Option<PreparedClassicSetoptsControl>, ()>
-    {
-        if operation != 0x03f1_a307 { return Ok(None); }
+    #[allow(
+        clippy::result_unit_err,
+        reason = "internal admission refusal retains the original Home request"
+    )]
+    pub fn prepare_control_setopts(
+        &self,
+        operation: u32,
+        data: &[u8],
+    ) -> Result<Option<PreparedClassicSetoptsControl>, ()> {
+        if operation != 0x03f1_a307 {
+            return Ok(None);
+        }
         let datagram = self.driver_metadata().ok_or(())?.0 == "udp_inet";
-        let callback = PreparedClassicSetopts::prepare(self.as_resource_ref(), self.control_deliveries(),
-            self.control_port(), self.owner(), datagram, data)?;
-        let mut reply = Vec::new(); reply.try_reserve_exact(32).map_err(|_| ())?;
+        let callback = PreparedClassicSetopts::prepare(
+            self.as_resource_ref(),
+            self.control_deliveries(),
+            self.control_port(),
+            self.owner(),
+            datagram,
+            data,
+        )?;
+        let mut reply = Vec::new();
+        reply.try_reserve_exact(32).map_err(|_| ())?;
         let activity = self.activity_source().ok_or(())?.reserve()?;
-        Ok(Some(PreparedClassicSetoptsControl { callback, reply, activity }))
+        Ok(Some(PreparedClassicSetoptsControl {
+            callback,
+            reply,
+            activity,
+        }))
     }
 }
 
-fn apply_stream_multicast(resource: &ResourceRef, option: &crate::udp::SelectedUdpSetOpt)
-    -> Result<(), erly_symbols::Atom>
-{
+fn apply_stream_multicast(
+    resource: &ResourceRef,
+    option: &crate::udp::SelectedUdpSetOpt,
+) -> Result<(), erly_symbols::Atom> {
     let einval = erly_symbols::Atom::known("einval");
     if let Some(socket) = crate::tcp::lookup_socket(resource) {
-        let inner = socket.with_value(|state| state.clone_inner()).map_err(|_| einval)?;
+        let inner = socket
+            .with_value(|state| state.clone_inner())
+            .map_err(|_| einval)?;
         return apply_multicast_fd(&*inner.socket_fd, option);
     }
     let listener = crate::tcp::lookup_listener(resource).ok_or_else(|| einval.clone())?;
-    let inner = listener.with_value(|state| state.clone_inner()).map_err(|_| einval.clone())?;
+    let inner = listener
+        .with_value(|state| state.clone_inner())
+        .map_err(|_| einval.clone())?;
     let fd = inner.kind().ok_or(einval)?;
     apply_multicast_fd(&fd, option)
 }
-fn apply_multicast_fd(fd: impl std::os::fd::AsFd, option: &crate::udp::SelectedUdpSetOpt)
-    -> Result<(), erly_symbols::Atom>
-{
-    use crate::udp::{SelectedUdpSetOpt as Option, SelectedUdpMembership as Membership};
+fn apply_multicast_fd(
+    fd: impl std::os::fd::AsFd,
+    option: &crate::udp::SelectedUdpSetOpt,
+) -> Result<(), erly_symbols::Atom> {
+    use crate::udp::{SelectedUdpMembership as Membership, SelectedUdpSetOpt as Option};
     let einval = erly_symbols::Atom::known("einval");
     let socket = socket2::SockRef::from(&fd);
     match option {
         // These two IP-level writes do not propagate host/family errors.
-        Option::MulticastTtl(ttl) => { let _ = socket.set_multicast_ttl_v4(*ttl); }
-        Option::MulticastLoop(on) => { let _ = socket.set_multicast_loop_v4(*on); }
+        Option::MulticastTtl(ttl) => {
+            let _ = socket.set_multicast_ttl_v4(*ttl);
+        }
+        Option::MulticastLoop(on) => {
+            let _ = socket.set_multicast_loop_v4(*on);
+        }
         Option::MulticastIf(encoded) => {
             let address = socket.local_addr().map_err(|_| einval.clone())?;
-            if address.is_ipv4() { let _ = socket.set_multicast_if_v4(&std::net::Ipv4Addr::from(encoded.to_be_bytes())); }
-            else if address.is_ipv6() { let _ = socket.set_multicast_if_v6(encoded.to_be()); }
-            else { return Err(einval); }
+            if address.is_ipv4() {
+                let _ =
+                    socket.set_multicast_if_v4(&std::net::Ipv4Addr::from(encoded.to_be_bytes()));
+            } else if address.is_ipv6() {
+                let _ = socket.set_multicast_if_v6(encoded.to_be());
+            } else {
+                return Err(einval);
+            }
         }
         Option::Membership { join, membership } => {
             let address = socket.local_addr().map_err(|_| einval.clone())?;
             match membership {
-                Membership::V4 { group, interface, index } if address.is_ipv4() => {
+                Membership::V4 {
+                    group,
+                    interface,
+                    index,
+                } if address.is_ipv4() => {
                     #[cfg(any(target_os = "linux", target_os = "android"))]
                     {
-                        let mut request = [0_u8;12];
+                        let mut request = [0_u8; 12];
                         request[..4].copy_from_slice(&group.octets());
                         request[4..8].copy_from_slice(&interface.octets());
                         request[8..].copy_from_slice(&(*index as i32).to_ne_bytes());
-                        let name = if *join { libc::IP_ADD_MEMBERSHIP } else { libc::IP_DROP_MEMBERSHIP };
-                        let _ = crate::raw_sockopt::raw_setsockopt(&fd, libc::IPPROTO_IP, name, &request);
+                        let name = if *join {
+                            libc::IP_ADD_MEMBERSHIP
+                        } else {
+                            libc::IP_DROP_MEMBERSHIP
+                        };
+                        let _ = crate::raw_sockopt::raw_setsockopt(
+                            &fd,
+                            libc::IPPROTO_IP,
+                            name,
+                            &request,
+                        );
                     }
                     #[cfg(not(any(target_os = "linux", target_os = "android")))]
                     {
                         // Non-Linux prim_inet omits the index word on the wire.
-                        if *index != 0 { return Err(einval); }
-                        let _ = if *join { socket.join_multicast_v4(group, interface) }
-                            else { socket.leave_multicast_v4(group, interface) };
+                        if *index != 0 {
+                            return Err(einval);
+                        }
+                        let _ = if *join {
+                            socket.join_multicast_v4(group, interface)
+                        } else {
+                            socket.leave_multicast_v4(group, interface)
+                        };
                     }
                 }
                 Membership::V6 { group, index } if address.is_ipv6() => {
-                    let _ = if *join { socket.join_multicast_v6(group, *index) }
-                        else { socket.leave_multicast_v6(group, *index) };
+                    let _ = if *join {
+                        socket.join_multicast_v6(group, *index)
+                    } else {
+                        socket.leave_multicast_v6(group, *index)
+                    };
                 }
                 _ => return Err(einval),
             }

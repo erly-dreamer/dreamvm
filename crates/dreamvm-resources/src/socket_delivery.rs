@@ -855,8 +855,13 @@ struct PendingPassive {
 enum PreparedSocketNoticeKind {
     Passive,
     Error(erly_symbols::Atom),
-    DriverFailure { home: usize, outcome: Option<(Option<erly_symbols::Atom>, bool, bool)> },
-    Closed { receipt: ClosedSocketNoticeReceipt },
+    DriverFailure {
+        home: usize,
+        outcome: Option<(Option<erly_symbols::Atom>, bool, bool)>,
+    },
+    Closed {
+        receipt: ClosedSocketNoticeReceipt,
+    },
     EmptyOut,
     InetReply {
         tag: Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>,
@@ -877,22 +882,29 @@ struct ClosedSocketNoticeState {
 pub struct ClosedSocketNoticeReceipt(Arc<ClosedSocketNoticeState>);
 impl std::fmt::Debug for ClosedSocketNoticeReceipt {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.debug_struct("ClosedSocketNoticeReceipt").finish_non_exhaustive()
+        out.debug_struct("ClosedSocketNoticeReceipt")
+            .finish_non_exhaustive()
     }
 }
 impl ClosedSocketNoticeReceipt {
     /// Original connected recipient captured before notice publication.
     #[must_use]
-    pub fn owner(&self) -> &Pid { &self.0.owner }
+    pub fn owner(&self) -> &Pid {
+        &self.0.owner
+    }
     /// Whether the same notice was admitted to the mailbox or its recipient vanished.
     #[must_use]
-    pub fn is_published(&self) -> bool { self.0.published.load(Ordering::Acquire) }
+    pub fn is_published(&self) -> bool {
+        self.0.published.load(Ordering::Acquire)
+    }
     /// Complete only after ordered mailbox admission or exact recipient absence.
     ///
     /// # Panics
     /// The existing scheduler wake callback may panic after completion is stored.
     pub fn complete(&self) {
-        if !self.0.published.swap(true, Ordering::AcqRel) { self.0.waker.wake(); }
+        if !self.0.published.swap(true, Ordering::AcqRel) {
+            self.0.waker.wake();
+        }
     }
 }
 
@@ -914,8 +926,20 @@ impl PreparedSocketNotice {
     ///
     /// # Panics
     /// Panics if the token is not an original unfilled driver-failure credit.
-    pub fn commit_driver_failure(mut self, error: Option<erly_symbols::Atom>, emit_closed: bool, close_port: bool) {
-        let PreparedSocketNoticeKind::DriverFailure { outcome, .. } = &mut self.pending.as_mut().expect("original driver credit").notice else { panic!("original driver failure credit required") };
+    pub fn commit_driver_failure(
+        mut self,
+        error: Option<erly_symbols::Atom>,
+        emit_closed: bool,
+        close_port: bool,
+    ) {
+        let PreparedSocketNoticeKind::DriverFailure { outcome, .. } = &mut self
+            .pending
+            .as_mut()
+            .expect("original driver credit")
+            .notice
+        else {
+            panic!("original driver failure credit required")
+        };
         assert!(outcome.is_none());
         *outcome = Some((error, emit_closed, close_port));
         self.commit();
@@ -954,7 +978,8 @@ impl PreparedSocketNotice {
                 .expect("one notice consumes its original credit");
             assert!(!matches!(
                 &pending.notice,
-                PreparedSocketNoticeKind::InetReply { result: None, .. } | PreparedSocketNoticeKind::DriverFailure { outcome: None, .. }
+                PreparedSocketNoticeKind::InetReply { result: None, .. }
+                    | PreparedSocketNoticeKind::DriverFailure { outcome: None, .. }
             ));
             assert!(reg.reserved_notices > 0);
             reg.reserved_notices -= 1;
@@ -1134,11 +1159,21 @@ impl SocketDeliveryRegistry {
     /// # Errors
     /// Returns storage refusal before any driver effect.
     #[doc(hidden)]
-    pub fn prepare_driver_failure_notice(self: &Arc<Self>, owner: Pid, port: dreamvm_term::Port, home: usize)
-        -> Result<PreparedSocketNotice, std::collections::TryReserveError>
-    {
+    pub fn prepare_driver_failure_notice(
+        self: &Arc<Self>,
+        owner: Pid,
+        port: dreamvm_term::Port,
+        home: usize,
+    ) -> Result<PreparedSocketNotice, std::collections::TryReserveError> {
         let mut notice = self.prepare_empty_out_notice(owner, port)?;
-        notice.pending.as_mut().expect("original driver credit").notice = PreparedSocketNoticeKind::DriverFailure { home, outcome: None };
+        notice
+            .pending
+            .as_mut()
+            .expect("original driver credit")
+            .notice = PreparedSocketNoticeKind::DriverFailure {
+            home,
+            outcome: None,
+        };
         Ok(notice)
     }
     /// Reserve the exact active error ahead of the original closed notice.
@@ -1146,11 +1181,18 @@ impl SocketDeliveryRegistry {
     /// # Errors
     /// Returns storage refusal before publishing the error.
     #[doc(hidden)]
-    pub fn prepare_tcp_error_notice(self: &Arc<Self>, owner: Pid, port: dreamvm_term::Port, reason: erly_symbols::Atom)
-        -> Result<PreparedSocketNotice, std::collections::TryReserveError>
-    {
+    pub fn prepare_tcp_error_notice(
+        self: &Arc<Self>,
+        owner: Pid,
+        port: dreamvm_term::Port,
+        reason: erly_symbols::Atom,
+    ) -> Result<PreparedSocketNotice, std::collections::TryReserveError> {
         let mut notice = self.prepare_empty_out_notice(owner, port)?;
-        notice.pending.as_mut().expect("original error credit").notice = PreparedSocketNoticeKind::Error(reason);
+        notice
+            .pending
+            .as_mut()
+            .expect("original error credit")
+            .notice = PreparedSocketNoticeKind::Error(reason);
         Ok(notice)
     }
     /// Reserve a TCP closed notice in the original control-notice FIFO.
@@ -1167,13 +1209,21 @@ impl SocketDeliveryRegistry {
         self: &Arc<Self>,
         owner: Pid,
         port: dreamvm_term::Port,
-    ) -> Result<(PreparedSocketNotice, ClosedSocketNoticeReceipt), std::collections::TryReserveError> {
+    ) -> Result<(PreparedSocketNotice, ClosedSocketNoticeReceipt), std::collections::TryReserveError>
+    {
         let receipt = ClosedSocketNoticeReceipt(Arc::new(ClosedSocketNoticeState {
-            owner: owner.clone(), published: AtomicBool::new(false), waker: self.waker(),
+            owner: owner.clone(),
+            published: AtomicBool::new(false),
+            waker: self.waker(),
         }));
         let mut notice = self.prepare_empty_out_notice(owner, port)?;
-        notice.pending.as_mut().expect("one original closed credit").notice =
-            PreparedSocketNoticeKind::Closed { receipt: receipt.clone() };
+        notice
+            .pending
+            .as_mut()
+            .expect("one original closed credit")
+            .notice = PreparedSocketNoticeKind::Closed {
+            receipt: receipt.clone(),
+        };
         Ok((notice, receipt))
     }
 
@@ -1185,12 +1235,17 @@ impl SocketDeliveryRegistry {
     #[doc(hidden)]
     pub fn complete_missing_tcp_closed_notice(&self, receipt: &ClosedSocketNoticeReceipt) {
         let removed = {
-            let mut registry = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let index = registry.pending_passive.iter().position(|pending|
+            let mut registry = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let index = registry.pending_passive.iter().position(|pending| {
                 matches!(&pending.notice, PreparedSocketNoticeKind::Closed { receipt: original }
-                    if Arc::ptr_eq(&original.0, &receipt.0)));
+                    if Arc::ptr_eq(&original.0, &receipt.0))
+            });
             let removed = index.and_then(|index| registry.pending_passive.remove(index));
-            self.pending_passive_count.store(registry.pending_passive.len(), Ordering::Relaxed);
+            self.pending_passive_count
+                .store(registry.pending_passive.len(), Ordering::Relaxed);
             removed
         };
         drop(removed);
@@ -1231,9 +1286,12 @@ impl SocketDeliveryRegistry {
     /// # Errors
     /// Storage refusal leaves mode and the original notice FIFO unchanged.
     #[doc(hidden)]
-    pub fn prepare_passive_notice(self: &Arc<Self>, owner: Pid, port: dreamvm_term::Port, kind: SocketKind)
-        -> Result<PreparedSocketNotice, std::collections::TryReserveError>
-    {
+    pub fn prepare_passive_notice(
+        self: &Arc<Self>,
+        owner: Pid,
+        port: dreamvm_term::Port,
+        kind: SocketKind,
+    ) -> Result<PreparedSocketNotice, std::collections::TryReserveError> {
         let mut notice = self.prepare_empty_out_notice(owner, port)?;
         let pending = notice.pending.as_mut().expect("original passive credit");
         pending.kind = kind;
@@ -1554,7 +1612,11 @@ impl SocketDeliveryRegistry {
     /// # Panics
     /// The owner predicate may panic; every selection is computed before withdrawal.
     #[doc(hidden)]
-    pub fn drain_where_with_driver_home(&self, owner_keep: impl Fn(&Pid) -> bool, home: Option<usize>) -> Vec<PendingDelivery> {
+    pub fn drain_where_with_driver_home(
+        &self,
+        owner_keep: impl Fn(&Pid) -> bool,
+        home: Option<usize>,
+    ) -> Vec<PendingDelivery> {
         if self.registered_count.load(Ordering::Relaxed) == 0
             && self.pending_passive_count.load(Ordering::Relaxed) == 0
         {
@@ -1581,7 +1643,12 @@ impl SocketDeliveryRegistry {
         let selected: Vec<bool> = reg
             .pending_passive
             .iter()
-            .map(|pending| match &pending.notice { PreparedSocketNoticeKind::DriverFailure { home: original, .. } => home == Some(*original), _ => owner_keep(&pending.owner) })
+            .map(|pending| match &pending.notice {
+                PreparedSocketNoticeKind::DriverFailure { home: original, .. } => {
+                    home == Some(*original)
+                }
+                _ => owner_keep(&pending.owner),
+            })
             .collect();
         // Retain the queue allocation promised to accepted subscription credits.
         // The original population is visited once, preserving kept FIFO order.
@@ -1599,10 +1666,18 @@ impl SocketDeliveryRegistry {
                         PreparedSocketNoticeKind::Passive => SocketMessage::Passive,
                         PreparedSocketNoticeKind::Error(reason) => SocketMessage::ErrorAtom(reason),
                         PreparedSocketNoticeKind::DriverFailure { home, outcome } => {
-                            let (error, emit_closed, close_port) = outcome.expect("completed original driver failure");
-                            SocketMessage::DriverFailure { home, error, emit_closed, close_port }
+                            let (error, emit_closed, close_port) =
+                                outcome.expect("completed original driver failure");
+                            SocketMessage::DriverFailure {
+                                home,
+                                error,
+                                emit_closed,
+                                close_port,
+                            }
                         }
-                        PreparedSocketNoticeKind::Closed { receipt } => SocketMessage::ClosedNotice(receipt),
+                        PreparedSocketNoticeKind::Closed { receipt } => {
+                            SocketMessage::ClosedNotice(receipt)
+                        }
                         PreparedSocketNoticeKind::EmptyOut => SocketMessage::EmptyOutQueue,
                         PreparedSocketNoticeKind::InetReply { tag, result } => {
                             SocketMessage::InetReply {
@@ -1734,7 +1809,10 @@ impl SocketDeliveryRegistry {
                         s.finished = true;
                         break;
                     }
-                    close_or_err @ (SocketMessage::Closed | SocketMessage::ClosedNotice(_) | SocketMessage::Error(_) | SocketMessage::ErrorAtom(_)) => {
+                    close_or_err @ (SocketMessage::Closed
+                    | SocketMessage::ClosedNotice(_)
+                    | SocketMessage::Error(_)
+                    | SocketMessage::ErrorAtom(_)) => {
                         // A close/error is terminal: deliver once, mark
                         // finished, and stop pulling. OTP delivers
                         // `{tcp_closed, S}` then the socket produces no further
@@ -1751,7 +1829,8 @@ impl SocketDeliveryRegistry {
                     }
                     notice @ (SocketMessage::Passive
                     | SocketMessage::EmptyOutQueue
-                    | SocketMessage::InetReply { .. } | SocketMessage::DriverFailure { .. }) => {
+                    | SocketMessage::InetReply { .. }
+                    | SocketMessage::DriverFailure { .. }) => {
                         // Reader tasks do not produce this control variant; it
                         // normally comes from `pending_passive` above. Handle it
                         // defensively if a producer ever sends it through `rx`.
@@ -1979,11 +2058,20 @@ pub fn prepare_selected_socket_terminal_plan(
                 SocketKind::Udp => "udp_error",
                 SocketKind::Sctp => "sctp_error",
             },
-            Some(erly_symbols::Atom::from_utf8(reason.as_bytes()).map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?),
+            Some(
+                erly_symbols::Atom::from_utf8(reason.as_bytes())
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            ),
         ),
-        SocketMessage::ErrorAtom(reason) => (match kind {
-            SocketKind::Tcp => "tcp_error", SocketKind::Ssl => "ssl_error", SocketKind::Udp => "udp_error", SocketKind::Sctp => "sctp_error",
-        }, Some(reason.clone())),
+        SocketMessage::ErrorAtom(reason) => (
+            match kind {
+                SocketKind::Tcp => "tcp_error",
+                SocketKind::Ssl => "ssl_error",
+                SocketKind::Udp => "udp_error",
+                SocketKind::Sctp => "sctp_error",
+            },
+            Some(reason.clone()),
+        ),
         _ => return Ok(None),
     };
     let tag = erly_symbols::Atom::from_utf8(tag.as_bytes())
@@ -2152,7 +2240,10 @@ impl SelectedDeferredSocketPassiveBuilder {
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
         if !matches!(
             delivery.message,
-            SocketMessage::Passive | SocketMessage::ClosedNotice(_) | SocketMessage::EmptyOutQueue | SocketMessage::InetReply { .. }
+            SocketMessage::Passive
+                | SocketMessage::ClosedNotice(_)
+                | SocketMessage::EmptyOutQueue
+                | SocketMessage::InetReply { .. }
         ) {
             return Err(());
         }
@@ -2161,7 +2252,9 @@ impl SelectedDeferredSocketPassiveBuilder {
             kind: delivery.kind,
             notice: match &delivery.message {
                 SocketMessage::Passive => PreparedSocketNoticeKind::Passive,
-                SocketMessage::ClosedNotice(receipt) => PreparedSocketNoticeKind::Closed { receipt: receipt.clone() },
+                SocketMessage::ClosedNotice(receipt) => PreparedSocketNoticeKind::Closed {
+                    receipt: receipt.clone(),
+                },
                 SocketMessage::EmptyOutQueue => PreparedSocketNoticeKind::EmptyOut,
                 SocketMessage::InetReply { tag, result } => PreparedSocketNoticeKind::InetReply {
                     tag: Arc::clone(tag),
@@ -4135,7 +4228,9 @@ mod tests {
         let reply = reg
             .prepare_inet_reply_notice(owner.clone(), port.clone(), caller_tag)
             .unwrap();
-        let (closed, receipt) = reg.prepare_tcp_closed_notice(owner.clone(), port.clone()).unwrap();
+        let (closed, receipt) = reg
+            .prepare_tcp_closed_notice(owner.clone(), port.clone())
+            .unwrap();
         let cancelled = reg.prepare_tcp_closed_notice(owner.clone(), port).unwrap();
         drop(cancelled);
         // Drains and ordinary passive publication keep outstanding credits.

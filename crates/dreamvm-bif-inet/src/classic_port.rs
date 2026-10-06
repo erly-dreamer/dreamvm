@@ -214,7 +214,9 @@ impl ClassicPortResource {
     /// Clone only the original canonical driver's existing notice route.
     #[doc(hidden)]
     #[must_use]
-    pub fn delivery_registry(&self) -> std::sync::Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry> {
+    pub fn delivery_registry(
+        &self,
+    ) -> std::sync::Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry> {
         std::sync::Arc::clone(&self.deliveries)
     }
 
@@ -573,20 +575,38 @@ impl ClassicPortResource {
         }
     }
 
-    pub(crate) fn control_deliveries(&self) -> std::sync::Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry> {
+    pub(crate) fn control_deliveries(
+        &self,
+    ) -> std::sync::Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry> {
         std::sync::Arc::clone(&self.deliveries)
     }
-    pub(crate) fn control_port(&self) -> &dreamvm_term::Port { &self.port }
-    pub(crate) fn control_active_mode(&self) -> Option<dreamvm_resources::socket_delivery::ActiveMode> {
+    pub(crate) fn control_port(&self) -> &dreamvm_term::Port {
+        &self.port
+    }
+    pub(crate) fn control_active_mode(
+        &self,
+    ) -> Option<dreamvm_resources::socket_delivery::ActiveMode> {
         use dreamvm_resources::socket_delivery::ActiveMode;
         match &self.resource {
-            ClassicResource::Listener(resource) => resource.with_value(|state| state.listen_active()).ok(),
-            ClassicResource::Connected(resource) => resource.with_value(|state| {
-                state.delivery_id().and_then(|id| self.deliveries.active_mode(id)).unwrap_or(ActiveMode::Passive)
-            }).ok(),
-            ClassicResource::Datagram(resource) => resource.with_value(|state| {
-                state.delivery_id().and_then(|id| self.deliveries.active_mode(id)).unwrap_or(ActiveMode::Passive)
-            }).ok(),
+            ClassicResource::Listener(resource) => {
+                resource.with_value(|state| state.listen_active()).ok()
+            }
+            ClassicResource::Connected(resource) => resource
+                .with_value(|state| {
+                    state
+                        .delivery_id()
+                        .and_then(|id| self.deliveries.active_mode(id))
+                        .unwrap_or(ActiveMode::Passive)
+                })
+                .ok(),
+            ClassicResource::Datagram(resource) => resource
+                .with_value(|state| {
+                    state
+                        .delivery_id()
+                        .and_then(|id| self.deliveries.active_mode(id))
+                        .unwrap_or(ActiveMode::Passive)
+                })
+                .ok(),
         }
     }
 

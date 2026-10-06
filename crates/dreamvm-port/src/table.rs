@@ -1352,23 +1352,41 @@ impl PreparedPortUnlink<'_> {
     /// Commit the admitted unlink while retaining observer sources for retirement.
     #[doc(hidden)]
     pub fn commit_contained(self) -> (bool, SelectedPortRetirement) {
-        let Self { table, port_id, remove, caller, profile_activity } = self;
+        let Self {
+            table,
+            port_id,
+            remove,
+            caller,
+            profile_activity,
+        } = self;
         let activation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            profile_activity.as_ref().is_some_and(|activity| activity.activate())
+            profile_activity
+                .as_ref()
+                .is_some_and(|activity| activity.activate())
         }));
         let (captured, observer_incident) = match activation {
             Ok(captured) => (captured, None),
-            Err(incident) => (profile_activity.as_ref().is_some_and(|activity|
-                activity.captured_activation()), Some(incident)),
+            Err(incident) => (
+                profile_activity
+                    .as_ref()
+                    .is_some_and(|activity| activity.captured_activation()),
+                Some(incident),
+            ),
         };
         if remove {
             let removed = table.id_gen.unlink_selected_port(port_id, &caller);
             debug_assert!(removed, "an admitted unlink removes the original endpoint");
         }
-        (captured, SelectedPortRetirement {
-            port_data: None, classic_resource: None, close_incident: None,
-            observer_incident, observer_activity: profile_activity,
-        })
+        (
+            captured,
+            SelectedPortRetirement {
+                port_data: None,
+                classic_resource: None,
+                close_incident: None,
+                observer_incident,
+                observer_activity: profile_activity,
+            },
+        )
     }
 
     /// Remove the exact owner link without allocation or failure.
@@ -1828,7 +1846,9 @@ impl PreparedPortClose<'_> {
 
     /// Commit the prequalified broken endpoint immediately before close.
     pub(crate) fn commit_broken_link(&mut self, subject: &DreamPid) {
-        let id = self.port.local_parts(&self.table.identity_domain)
+        let id = self
+            .port
+            .local_parts(&self.table.identity_domain)
             .expect("a prepared close retains its original Port domain");
         self.table.id_gen.unlink_selected_port(id, subject);
     }
@@ -2234,8 +2254,13 @@ impl Drop for PortOwnerExitReceiptState {
     fn drop(&mut self) {
         // A withdrawn source can no longer absorb the observer incident. Never
         // unwind from the acknowledgement token's destructor a second time.
-        if let Some(incident) = self.wake_incident.get_mut().unwrap_or_else(|e| e.into_inner()).take()
-            && let Err(replacement) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+        if let Some(incident) = self
+            .wake_incident
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            && let Err(replacement) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
         {
             std::mem::forget(replacement);
         }
@@ -2244,7 +2269,8 @@ impl Drop for PortOwnerExitReceiptState {
 
 impl std::fmt::Debug for PortOwnerExitReceipt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PortOwnerExitReceipt").finish_non_exhaustive()
+        f.debug_struct("PortOwnerExitReceipt")
+            .finish_non_exhaustive()
     }
 }
 
@@ -2266,9 +2292,16 @@ impl PortOwnerExitReceipt {
     /// # Panics
     /// Panics if a retained operation is moved to a different table Home.
     pub fn bind_target(&self, notify: &Arc<Notify>) {
-        let mut target = self.0.target_notify.lock().unwrap_or_else(|e| e.into_inner());
+        let mut target = self
+            .0
+            .target_notify
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(previous) = target.as_ref() {
-            assert!(Arc::ptr_eq(previous, notify), "owner exit retains its original Home");
+            assert!(
+                Arc::ptr_eq(previous, notify),
+                "owner exit retains its original Home"
+            );
         } else {
             *target = Some(Arc::clone(notify));
         }
@@ -2276,15 +2309,31 @@ impl PortOwnerExitReceipt {
 
     /// Record effect completion or source withdrawal after all target loans.
     pub fn settle(&self) {
-        if self.0.settled.compare_exchange(0, 1, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire).is_ok() {
+        if self
+            .0
+            .settled
+            .compare_exchange(
+                0,
+                1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
             if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.0.source_notify.notify_one();
             })) {
-                *self.0.wake_incident.lock().unwrap_or_else(|e| e.into_inner()) = Some(incident);
+                *self
+                    .0
+                    .wake_incident
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(incident);
             }
             // Publish completion only after retaining any wake incident. An
             // early wake observes Pending and uses the existing terminal retry.
-            self.0.settled.store(2, std::sync::atomic::Ordering::Release);
+            self.0
+                .settled
+                .store(2, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -2293,8 +2342,12 @@ impl PortOwnerExitReceipt {
     /// # Errors
     /// Returns the original observer panic after effect acknowledgement.
     pub fn take_wake_incident(&self) -> std::thread::Result<()> {
-        self.0.wake_incident.lock().unwrap_or_else(|e| e.into_inner())
-            .take().map_or(Ok(()), Err)
+        self.0
+            .wake_incident
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .map_or(Ok(()), Err)
     }
 
     /// Whether the original target has completed its effect and retirement.
@@ -2305,9 +2358,18 @@ impl PortOwnerExitReceipt {
 
     /// Release Port DOWN only after the original process fanout is committed.
     pub fn release_downs(&self) {
-        self.0.released.store(true, std::sync::atomic::Ordering::Release);
-        let target = self.0.target_notify.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(target) = target { target.notify_one(); }
+        self.0
+            .released
+            .store(true, std::sync::atomic::Ordering::Release);
+        let target = self
+            .0
+            .target_notify
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(target) = target {
+            target.notify_one();
+        }
     }
 
     /// Whether process death publication has preceded this Port DOWN.
@@ -2618,8 +2680,11 @@ impl GuardedPortMonitorDowns<'_> {
     /// Borrow the FIFO front only after its original process death is published.
     #[must_use]
     pub fn publishable_front(&self) -> Option<&PortMonitorDown> {
-        self.front().filter(|down| down.owner_exit_receipt.as_ref()
-            .is_none_or(PortOwnerExitReceipt::downs_released))
+        self.front().filter(|down| {
+            down.owner_exit_receipt
+                .as_ref()
+                .is_none_or(PortOwnerExitReceipt::downs_released)
+        })
     }
 
     /// Inspect the exact FIFO front without withdrawing its owned reason.
@@ -3314,7 +3379,9 @@ impl PortTable {
     /// Original table placement used while admitting a monitor origin.
     #[doc(hidden)]
     #[must_use]
-    pub fn original_home(&self) -> usize { self.home }
+    pub fn original_home(&self) -> usize {
+        self.home
+    }
 
     /// Route an exact committed Port to its original table across siblings.
     /// This lookup neither lends its row nor changes membership or ownership.
@@ -3332,7 +3399,9 @@ impl PortTable {
     /// Returns the original foreign identity refusal without effects.
     #[doc(hidden)]
     pub fn accepts_original_port_home(&self, port: &DreamPort) -> Result<bool, PortIdentityError> {
-        Ok(self.selected_port_home(port)?.is_none_or(|home| home == self.home))
+        Ok(self
+            .selected_port_home(port)?
+            .is_none_or(|home| home == self.home))
     }
 
     /// Borrow a weak provider locator from an exact canonical live seat.
@@ -4214,7 +4283,8 @@ impl PortTable {
     #[doc(hidden)]
     pub fn withdraw_port_exit_link(&mut self, port: &DreamPort, owner: &DreamPid) {
         if self.port_linked_to(port, owner) {
-            let id = port.local_parts(&self.identity_domain)
+            let id = port
+                .local_parts(&self.identity_domain)
                 .expect("the original live endpoint was qualified");
             self.id_gen.unlink_selected_port(id, owner);
         }
@@ -4746,9 +4816,10 @@ impl PortTable {
         &self,
         port: &DreamPort,
         data: Vec<u8>,
-    ) -> Result<dreamvm_bif_inet::PreparedClassicDriverCommand,
-        (crate::ResidentPortCommandError, Vec<u8>)>
-    {
+    ) -> Result<
+        dreamvm_bif_inet::PreparedClassicDriverCommand,
+        (crate::ResidentPortCommandError, Vec<u8>),
+    > {
         let id = match self.require_local_port(port) {
             Ok(id) => id,
             Err(_) => return Err((crate::ResidentPortCommandError::Badarg, data)),
@@ -4771,8 +4842,12 @@ impl PortTable {
     /// Borrow the original same-VM callback notice route for any classic driver.
     #[doc(hidden)]
     pub fn classic_driver_delivery_route(
-        &self, port: &DreamPort,
-    ) -> Result<Option<Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>>, PortIdentityError> {
+        &self,
+        port: &DreamPort,
+    ) -> Result<
+        Option<Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>>,
+        PortIdentityError,
+    > {
         let id = self.require_local_port(port)?;
         Ok(match self.classic_ports.get(&id) {
             Some(ClassicPortSeat::Live { resource, .. }) => Some(resource.delivery_registry()),
@@ -4919,28 +4994,56 @@ impl PortTable {
     /// # Errors
     /// Storage or unjoined deferred-output refusal preserves the original call.
     #[doc(hidden)]
-    pub fn prepare_classic_control_shutdown(&self, port: &DreamPort, operation: u32, data: &[u8])
-        -> Result<Option<dreamvm_bif_inet::PreparedClassicShutdownControl>, crate::ResidentPortControlError>
-    {
-        let key = self.require_local_port(port).map_err(|_| crate::ResidentPortControlError::Badarg)?;
-        if !self.port_exists(key) { return Err(crate::ResidentPortControlError::Badarg); }
+    pub fn prepare_classic_control_shutdown(
+        &self,
+        port: &DreamPort,
+        operation: u32,
+        data: &[u8],
+    ) -> Result<
+        Option<dreamvm_bif_inet::PreparedClassicShutdownControl>,
+        crate::ResidentPortControlError,
+    > {
+        let key = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        if !self.port_exists(key) {
+            return Err(crate::ResidentPortControlError::Badarg);
+        }
         match self.classic_ports.get(&key) {
-            Some(ClassicPortSeat::Live { port: current, resource }) if current == port =>
-                resource.prepare_control_shutdown(operation, data, self.home).map_err(|()| crate::ResidentPortControlError::SystemLimit),
+            Some(ClassicPortSeat::Live {
+                port: current,
+                resource,
+            }) if current == port => resource
+                .prepare_control_shutdown(operation, data, self.home)
+                .map_err(|()| crate::ResidentPortControlError::SystemLimit),
             _ => Ok(None),
         }
     }
 
     /// Admit raw SETOPTS from the original canonical classic Live resource.
     #[doc(hidden)]
-    pub fn prepare_classic_control_setopts(&self, port: &DreamPort, operation: u32, data: &[u8])
-        -> Result<Option<dreamvm_bif_inet::PreparedClassicSetoptsControl>, crate::ResidentPortControlError>
-    {
-        let key = self.require_local_port(port).map_err(|_| crate::ResidentPortControlError::Badarg)?;
-        if !self.port_exists(key) { return Err(crate::ResidentPortControlError::Badarg); }
+    pub fn prepare_classic_control_setopts(
+        &self,
+        port: &DreamPort,
+        operation: u32,
+        data: &[u8],
+    ) -> Result<
+        Option<dreamvm_bif_inet::PreparedClassicSetoptsControl>,
+        crate::ResidentPortControlError,
+    > {
+        let key = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        if !self.port_exists(key) {
+            return Err(crate::ResidentPortControlError::Badarg);
+        }
         match self.classic_ports.get(&key) {
-            Some(ClassicPortSeat::Live { port: current, resource }) if current == port =>
-                resource.prepare_control_setopts(operation, data).map_err(|()| crate::ResidentPortControlError::SystemLimit),
+            Some(ClassicPortSeat::Live {
+                port: current,
+                resource,
+            }) if current == port => resource
+                .prepare_control_setopts(operation, data)
+                .map_err(|()| crate::ResidentPortControlError::SystemLimit),
             _ => Ok(None),
         }
     }
@@ -4949,13 +5052,27 @@ impl PortTable {
     /// No placeholder inet driver or derived weak lookup participates.
     #[doc(hidden)]
     pub fn prepare_classic_control_query(
-        &self, port: &DreamPort, operation: u32, data: &[u8],
-    ) -> Result<Option<dreamvm_bif_inet::PreparedClassicControlQuery>, crate::ResidentPortControlError> {
-        let key = self.require_local_port(port).map_err(|_| crate::ResidentPortControlError::Badarg)?;
-        if !self.port_exists(key) { return Err(crate::ResidentPortControlError::Badarg); }
+        &self,
+        port: &DreamPort,
+        operation: u32,
+        data: &[u8],
+    ) -> Result<
+        Option<dreamvm_bif_inet::PreparedClassicControlQuery>,
+        crate::ResidentPortControlError,
+    > {
+        let key = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        if !self.port_exists(key) {
+            return Err(crate::ResidentPortControlError::Badarg);
+        }
         match self.classic_ports.get(&key) {
-            Some(ClassicPortSeat::Live { port: current, resource }) if current == port =>
-                resource.prepare_control_query(operation, data).map_err(|()| crate::ResidentPortControlError::SystemLimit),
+            Some(ClassicPortSeat::Live {
+                port: current,
+                resource,
+            }) if current == port => resource
+                .prepare_control_query(operation, data)
+                .map_err(|()| crate::ResidentPortControlError::SystemLimit),
             _ => Ok(None),
         }
     }
@@ -5759,23 +5876,29 @@ impl PortTable {
     #[doc(hidden)]
     #[must_use]
     pub fn shutdown_take_classic_port(&mut self) -> Option<(DreamPort, SelectedPortRetirement)> {
-        let key = self.classic_ports.iter().find_map(|(key, seat)| {
-            matches!(seat, ClassicPortSeat::Live { .. }).then_some(*key)
-        })?;
+        let key = self
+            .classic_ports
+            .iter()
+            .find_map(|(key, seat)| matches!(seat, ClassicPortSeat::Live { .. }).then_some(*key))?;
         let Some(ClassicPortSeat::Live { port, resource }) = self.classic_ports.remove(&key) else {
             unreachable!("the physical halt scan retains the same classic Live seat");
         };
         let port_data = self.port_data.remove(&key);
         self.monitored_by.remove(&key);
         self.id_gen.retire_selected_port(key);
-        let close_incident = resource.close_with_reason(&normal_owned_down_reason()).err();
-        Some((port, SelectedPortRetirement {
-            port_data,
-            classic_resource: Some(resource),
-            close_incident,
-            observer_incident: None,
-            observer_activity: None,
-        }))
+        let close_incident = resource
+            .close_with_reason(&normal_owned_down_reason())
+            .err();
+        Some((
+            port,
+            SelectedPortRetirement {
+                port_data,
+                classic_resource: Some(resource),
+                close_incident,
+                observer_incident: None,
+                observer_activity: None,
+            },
+        ))
     }
 
     /// Transfer port ownership to a new process (`port_connect/2`).
@@ -6260,14 +6383,20 @@ impl PortTable {
         self.require_local_pid(observer)?;
         let mut prepared = self.prepare_port_demonitor(Some(port), mref, flush)?;
         if let (Some(id), Some(position)) = (prepared.port_id, prepared.monitor_position)
-            && prepared.table.monitored_by.get(&id)
+            && prepared
+                .table
+                .monitored_by
+                .get(&id)
                 .and_then(|monitors| monitors.get(position))
                 .is_none_or(|monitor| &monitor.observer != observer)
         {
             prepared.monitor_position = None;
         }
         if let Some(position) = prepared.pending_down_position
-            && prepared.table.pending_monitor_downs.get(position)
+            && prepared
+                .table
+                .pending_monitor_downs
+                .get(position)
                 .is_none_or(|down| &down.observer != observer)
         {
             prepared.pending_down_position = None;
@@ -6419,7 +6548,9 @@ impl PortTable {
     /// Capture the original pending-DOWN suffix boundary before owner close.
     #[doc(hidden)]
     #[must_use]
-    pub fn monitor_down_checkpoint(&self) -> usize { self.pending_monitor_downs.len() }
+    pub fn monitor_down_checkpoint(&self) -> usize {
+        self.pending_monitor_downs.len()
+    }
 
     /// Fence only DOWNs appended by the same synchronous close callback.
     ///
@@ -7137,14 +7268,24 @@ mod tests {
         {
             let guard = table.guard_monitor_downs();
             assert_eq!(guard.front().expect("queued DOWN").mref, mref);
-            assert!(guard.publishable_front().is_none(),
-                "target close acknowledgement cannot publish Port DOWN before process DOWN");
+            assert!(
+                guard.publishable_front().is_none(),
+                "target close acknowledgement cannot publish Port DOWN before process DOWN"
+            );
         }
-        assert!(table.guard_monitor_downs().publishable_front().is_none(),
-            "dropping the borrowing guard preserves the same publication gate");
+        assert!(
+            table.guard_monitor_downs().publishable_front().is_none(),
+            "dropping the borrowing guard preserves the same publication gate"
+        );
         receipt.release_downs();
         let mut guard = table.guard_monitor_downs();
-        assert_eq!(guard.publishable_front().expect("released original DOWN").mref, mref);
+        assert_eq!(
+            guard
+                .publishable_front()
+                .expect("released original DOWN")
+                .mref,
+            mref
+        );
         assert_eq!(guard.commit_front().expect("commit exact front").mref, mref);
         assert!(guard.is_empty());
     }
@@ -7431,7 +7572,7 @@ mod tests {
             )
             .expect("install live selected port monitor");
         table.pending_monitor_downs.push_back(PortMonitorDown {
-                owner_exit_receipt: None,
+            owner_exit_receipt: None,
             observer,
             mref: make_ref(&table, 60),
             object: PortDownObject::Name(AtomIndex::pack(

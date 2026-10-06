@@ -10948,11 +10948,17 @@ impl ProcessState {
         home: usize,
         batch: dreamvm_resources::cross_sched::PreparedOwnedBatch<CrossSchedSignal>,
     ) -> Result<(), dreamvm_resources::cross_sched::PreparedOwnedBatch<CrossSchedSignal>> {
-        let Some(outbox) = &self.cross_sched else { return Err(batch); };
-        let Some(sender) = outbox.senders.get(home) else { return Err(batch); };
+        let Some(outbox) = &self.cross_sched else {
+            return Err(batch);
+        };
+        let Some(sender) = outbox.senders.get(home) else {
+            return Err(batch);
+        };
         sender.commit_prepared(batch)?;
         outbox.record_activity();
-        if let Some(wake) = &outbox.wake_home { wake(home); }
+        if let Some(wake) = &outbox.wake_home {
+            wake(home);
+        }
         Ok(())
     }
 
