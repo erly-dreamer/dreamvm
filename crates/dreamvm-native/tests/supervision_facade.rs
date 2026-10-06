@@ -1,3 +1,7 @@
+// Caller-created async bodies prove Send through the canonical Fragment and
+// resident effect graph, matching the owning host-runtime compiler budget.
+#![recursion_limit = "256"]
+
 //! External-shaped proof for Rust-authored supervision through the public SDK.
 
 use std::sync::mpsc;

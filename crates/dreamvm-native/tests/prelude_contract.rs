@@ -1,3 +1,7 @@
+// Caller-created async bodies prove Send through the canonical Fragment and
+// resident effect graph, matching the owning host-runtime compiler budget.
+#![recursion_limit = "256"]
+
 //! Compile-time contract for the small application prelude.
 //!
 //! This test is built with both the default and `native-processes` feature

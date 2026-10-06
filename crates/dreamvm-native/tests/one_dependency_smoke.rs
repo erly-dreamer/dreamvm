@@ -1,3 +1,7 @@
+// Caller-created async bodies prove Send through the canonical Fragment and
+// resident effect graph, matching the owning host-runtime compiler budget.
+#![recursion_limit = "256"]
+
 //! One-dependency proof for the Rust SDK.
 //!
 //! `end_to_end` spawns typed, raw, and async services through `Node` and

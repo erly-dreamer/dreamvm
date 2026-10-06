@@ -83524,6 +83524,69 @@ impl Default for ProcessKernel {
     }
 }
 
+#[cfg(feature = "beam")]
+fn selected_local_spawn_request_view(
+    source: &dreamvm_process::SelectedLocalSpawnRequest,
+) -> dreamvm_process::SelectedLocalSpawnRequest {
+    dreamvm_process::SelectedLocalSpawnRequest {
+        module: source.module.clone(),
+        function: source.function.clone(),
+        args_argument: source.args_argument,
+        options_argument: source.options_argument,
+        arity: source.arity,
+        system_process: source.system_process,
+        opts: source.opts.clone(),
+        scheduler: source.scheduler,
+        link: source.link,
+        monitor: source.monitor,
+        asynchronous: source.asynchronous,
+    }
+}
+
+#[cfg(feature = "beam")]
+pub(crate) fn prepare_selected_port_link_cohort(
+    state: &ProcessState,
+    prepared: &dreamvm_port::PreparedOwnedPortExit<'_>,
+    caller: &dreamvm_term::Pid,
+) -> Result<Vec<dreamvm_process::PreparedResidentPortExitDelivery>, ()> {
+    let links = prepared.link_exits();
+    let mut deliveries = Vec::new();
+    deliveries.try_reserve_exact(links.len()).map_err(|_| ())?;
+    for link in links {
+        let (owner, from, reason) = match link {
+            dreamvm_port::PreparedPortLinkExit::Normal { owner, from } => (
+                owner,
+                from,
+                dreamvm_process::PreparedResidentPortExitReason::Normal,
+            ),
+            dreamvm_port::PreparedPortLinkExit::Abnormal {
+                owner,
+                from,
+                reason,
+            } => (
+                owner,
+                from,
+                dreamvm_process::PreparedResidentPortExitReason::Abnormal(reason),
+            ),
+        };
+        match state.prepare_resident_port_exit(owner, caller, from, reason) {
+            dreamvm_process::PreparedResidentPortExit::Ready(delivery) => deliveries.push(delivery),
+            dreamvm_process::PreparedResidentPortExit::Missing => {}
+            dreamvm_process::PreparedResidentPortExit::Retry => {
+                for delivery in deliveries {
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(delivery)))
+                    {
+                        crate::host_attachment::retire_panic_contained(payload);
+                    }
+                }
+                return Err(());
+            }
+        }
+    }
+    Ok(deliveries)
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -90931,67 +90994,4 @@ pub mod fiber {
     ) -> Pid {
         kernel.spawn_fiber(fiber, opts)
     }
-}
-
-#[cfg(feature = "beam")]
-fn selected_local_spawn_request_view(
-    source: &dreamvm_process::SelectedLocalSpawnRequest,
-) -> dreamvm_process::SelectedLocalSpawnRequest {
-    dreamvm_process::SelectedLocalSpawnRequest {
-        module: source.module.clone(),
-        function: source.function.clone(),
-        args_argument: source.args_argument,
-        options_argument: source.options_argument,
-        arity: source.arity,
-        system_process: source.system_process,
-        opts: source.opts.clone(),
-        scheduler: source.scheduler,
-        link: source.link,
-        monitor: source.monitor,
-        asynchronous: source.asynchronous,
-    }
-}
-
-#[cfg(feature = "beam")]
-pub(crate) fn prepare_selected_port_link_cohort(
-    state: &ProcessState,
-    prepared: &dreamvm_port::PreparedOwnedPortExit<'_>,
-    caller: &dreamvm_term::Pid,
-) -> Result<Vec<dreamvm_process::PreparedResidentPortExitDelivery>, ()> {
-    let links = prepared.link_exits();
-    let mut deliveries = Vec::new();
-    deliveries.try_reserve_exact(links.len()).map_err(|_| ())?;
-    for link in links {
-        let (owner, from, reason) = match link {
-            dreamvm_port::PreparedPortLinkExit::Normal { owner, from } => (
-                owner,
-                from,
-                dreamvm_process::PreparedResidentPortExitReason::Normal,
-            ),
-            dreamvm_port::PreparedPortLinkExit::Abnormal {
-                owner,
-                from,
-                reason,
-            } => (
-                owner,
-                from,
-                dreamvm_process::PreparedResidentPortExitReason::Abnormal(reason),
-            ),
-        };
-        match state.prepare_resident_port_exit(owner, caller, from, reason) {
-            dreamvm_process::PreparedResidentPortExit::Ready(delivery) => deliveries.push(delivery),
-            dreamvm_process::PreparedResidentPortExit::Missing => {}
-            dreamvm_process::PreparedResidentPortExit::Retry => {
-                for delivery in deliveries {
-                    if let Err(payload) =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(delivery)))
-                    {
-                        crate::host_attachment::retire_panic_contained(payload);
-                    }
-                }
-                return Err(());
-            }
-        }
-    }
-    Ok(deliveries)
 }
