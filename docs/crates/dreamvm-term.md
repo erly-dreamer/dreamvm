@@ -32,6 +32,13 @@ bit window, including unaligned windows, without repacking in the scheduler
 slot. Original argument roots remain admitted through publication and detach;
 this does not change ordinary binary extraction's copy policy.
 
+Binary matching and active-writer tail completion open the existing local
+source reader. Safely published owner geometry remains authoritative; each
+operation checks its actual direct window and referenced record extent, kind,
+slot generation, and cursor or writer epoch. These local operations do not
+materialize the unrelated cold-record directory. Whole-owner relocation and
+collection retain their complete validation and root traversal.
+
 Selected binary matching can stage an immutable view from its admitted
 original binary or match-context root. The sealed view retains that root as
 an ordinary plan child. Installation qualifies the current binary window and

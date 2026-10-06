@@ -12498,7 +12498,7 @@ impl RegionSetTermRef<'_> {
         &self,
     ) -> Result<Option<PreparedResidentBinaryMatchSource>, RegionSetTermProjectionRejection> {
         if self.source.is_none() {
-            let source = LiveB5Source::open(self.owner)
+            let source = LiveB5Source::open_region_set_detach(self.owner)
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             return self.prepare_binary_match_source_in_source(&source);
         }
@@ -22038,7 +22038,7 @@ impl<'owner> LiveB5Source<'owner> {
                 .get(index)
                 .ok_or(B5ProjectionRejection::SlotOutOfBounds)?
         } else {
-            // The detach-only projection starts from a safely published,
+            // The local projection starts from a safely published,
             // immutable RegionSet. Publication already validated the dense
             // record layout. Decode and extent-check only the selected slot so
             // an unrelated descriptor prefix cannot affect cohort-local work.
@@ -22054,8 +22054,8 @@ impl<'owner> LiveB5Source<'owner> {
             }
             .into());
         }
-        // SAFETY: `open` validated the exact concrete record extent and this
-        // pointer derives from the still-live allocation base.
+        // SAFETY: the selected plan above has a validated concrete record
+        // extent, and this pointer derives from the still-live allocation base.
         let pointer = unsafe { NonNull::new_unchecked(self.base.as_ptr().add(plan.offset)) };
         Ok((slot, plan, pointer))
     }
@@ -24997,7 +24997,7 @@ impl RegionSetOwner {
         tail_start: u64,
         tail: OwnedBitstringBytes,
     ) -> Result<(), RegionSetWritableTailFinishRejection> {
-        let source = LiveB5Source::open(self)
+        let source = LiveB5Source::open_region_set_detach(self)
             .map_err(|_| RegionSetWritableTailFinishRejection::OwnerStorageInvariant)?;
         let DecodedExecutionWord::Direct(reference) = writer
             .decode()
