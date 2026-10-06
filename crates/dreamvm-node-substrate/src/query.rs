@@ -113,6 +113,10 @@ struct LargestProcessMemoryState {
 
 impl LargestProcessMemoryAggregation {
     /// Admit the original reply for all scheduler homes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `count` is zero.
     #[must_use]
     pub fn new(count: usize, reply: QueryReply<Option<(DreamPid, usize)>>) -> Self {
         assert!(count > 0, "a memory query has at least one home");
@@ -126,6 +130,10 @@ impl LargestProcessMemoryAggregation {
     }
 
     /// Add one home's exact largest live process; ties prefer the smaller PID.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an earlier invariant failure poisons the aggregation lock.
     pub fn contribute(&self, part: Option<(DreamPid, usize)>) {
         let mut state = self.state.lock().expect("largest-process query poisoned");
         if state.reply.is_none() || state.remaining == 0 {
@@ -157,6 +165,10 @@ impl LargestProcessMemoryAggregation {
     }
 
     /// Fail closed when one home cannot contribute; never publish a subtotal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an earlier invariant failure poisons the aggregation lock.
     pub fn fail(&self) {
         let reply = self
             .state
