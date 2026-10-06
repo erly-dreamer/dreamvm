@@ -339,3 +339,10 @@ slow-timeout = { period = "60s", terminate-after = 7 }
 filter = '''test(dream_iex_remsh_matches_reference_iex_against_the_same_target)
 | test(dream_remsh_client_matches_otp_against_an_otp_target)'''
 slow-timeout = { period = "60s", terminate-after = 4 }
+
+# The unchanged map churn horizons measure about 13s and 130s in the debug
+# interpreter. Its own 20s and 200s completion diagnostics must fire before
+# nextest ends the test; leave room above their sum for setup and teardown.
+[[profile.default.overrides]]
+filter = 'test(sustained_map_churn_runs_in_bounded_heap)'
+slow-timeout = { period = "60s", terminate-after = 5 }

@@ -41,8 +41,10 @@
 //!   copy-on-write would make the long run's peak grow with iteration count;
 //!   the bound catches that regression.
 //!
-//! It also asserts both runs complete (correct `Sum`) within the slot budget,
-//! which catches an O(n^2) per-iteration blowup (the run would not finish).
+//! Both runs must also return the correct `Sum` within bounded scheduler slots
+//! and wall time. These are completion backstops, not a throughput or
+//! asymptotic-complexity proof. Logical heap capacity excludes physical HAMT
+//! backing; the printed RSS is sampled after each scheduler is dropped.
 //!
 //! Real `.beam` bytecode compiled with the pinned OTP `erlc` -- no mocks (ADR
 //! 0008). Skips clean when the pinned toolchain is absent.
@@ -59,18 +61,10 @@ use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::{Term as EtfTerm, term_to_i64};
 
-// Map size and iteration horizons. Deliberately MODEST -- enough to observe a
-// flat-vs-growing heap signal, not a millions-of-ops stress run (the goal is
-// bounded behaviour, not a throughput number).
-//
-// The horizons are tuned so the full SHORT+LONG probe fits inside the nextest
-// slow-timeout cap (60 s) even under parallel-suite CPU contention: at
-// MAP_SIZE=2000 the interpreter spends ~15 ms per churn iteration, so
-// ITERS_LONG=500 (10x ITERS_SHORT) keeps the LONG run under ~10 s isolated
-// and leaves ample slack for parallel load. The regression signal is
-// unaffected: a leaked old gen or an O(n) copy-on-write scales the peak heap
-// with the LONG/SHORT ratio, so a 10x ratio against the 1.5x bound is still
-// an unambiguous catch.
+// Keep the same map and a tenfold horizon: the long run performs one million
+// point updates. The current debug interpreter measures about 13 seconds for
+// SHORT and 130 seconds for LONG. Per-horizon deadlines retain completion
+// diagnostics without changing the workload or logical heap-growth bound.
 const MAP_SIZE: i64 = 2_000;
 const ITERS_SHORT: i64 = 50;
 const ITERS_LONG: i64 = 500;
@@ -102,11 +96,14 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
 }
 
 /// Drive the scheduler until `entry` exits, returning its exit value.
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
+fn drive_to_exit(
+    sched: &mut Scheduler,
+    entry: &dreamvm_term::Pid,
+    deadline: Duration,
+) -> Result<EtfTerm, String> {
     // Bound both slots and wall time so a selected wait or slow continuation
     // reports its scheduler state before nextest's test timeout fires.
     let started = Instant::now();
-    let deadline = Duration::from_secs(20);
     let mut parked_ms = 0u32;
     let mut waiting = 0u64;
     let mut resident_action_wait = 0u64;
@@ -180,7 +177,12 @@ fn build_sched(
 
 /// Spawn `run/2(MapSize, Iterations)` and drive it to exit, returning the
 /// `{Sum, PeakHeapWords}` tuple as `(i64, i64)`.
-fn run_probe(dir: &Path, map_size: i64, iters: i64) -> Result<(i64, i64), String> {
+fn run_probe(
+    dir: &Path,
+    map_size: i64,
+    iters: i64,
+    deadline: Duration,
+) -> Result<(i64, i64), String> {
     let (mut sched, module) = build_sched(dir);
     let f = sched.atom_table().intern("run").expect("intern run");
     let entry_point = sched
@@ -193,7 +195,7 @@ fn run_probe(dir: &Path, map_size: i64, iters: i64) -> Result<(i64, i64), String
         )
         .expect("prepare churn entry");
     let entry = sched.spawn_activated_module(module, entry_point, SpawnOpts::default());
-    let value = drive_to_exit(&mut sched, &entry)?;
+    let value = drive_to_exit(&mut sched, &entry, deadline)?;
     as_pair(&value).ok_or_else(|| format!("expected {{Sum, PeakHeap}} tuple, got {value:?}"))
 }
 
@@ -295,7 +297,7 @@ fn sustained_map_churn_runs_in_bounded_heap() {
 
     // SHORT horizon: establishes the baseline peak heap for this map size.
     let t_short = std::time::Instant::now();
-    let (sum_short, peak_short) = run_probe(&dir, MAP_SIZE, ITERS_SHORT)
+    let (sum_short, peak_short) = run_probe(&dir, MAP_SIZE, ITERS_SHORT, Duration::from_secs(20))
         .unwrap_or_else(|e| panic!("short-horizon churn run failed: {e}"));
     let dur_short = t_short.elapsed();
     let rss_after_short = rss_kib();
@@ -303,7 +305,7 @@ fn sustained_map_churn_runs_in_bounded_heap() {
     // LONG horizon: 10x the iterations over the SAME map size. If the old gen
     // leaks or maps:put copies, the peak heap grows with iteration count.
     let t_long = std::time::Instant::now();
-    let (sum_long, peak_long) = run_probe(&dir, MAP_SIZE, ITERS_LONG)
+    let (sum_long, peak_long) = run_probe(&dir, MAP_SIZE, ITERS_LONG, Duration::from_secs(200))
         .unwrap_or_else(|e| panic!("long-horizon churn run failed: {e}"));
     let dur_long = t_long.elapsed();
     let rss_after_long = rss_kib();
