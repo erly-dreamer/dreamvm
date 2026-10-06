@@ -64,9 +64,19 @@ fn local_spawn_opt_matches_pinned_otp() {
     let mut vm = Vm::new();
     vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(MODULE))
         .expect("load committed spawn oracle");
-    let actual = vm
-        .run_scheduled(MODULE, "run", &[])
-        .expect("run ordinary spawn oracle bytecode");
+    let actual = vm.run_scheduled(MODULE, "run", &[]).unwrap_or_else(|error| {
+        match error {
+            dreamvm::VmError::CallError(error) => match *error {
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                    let (class, flags, reason, stacktrace) = exception.into_parts();
+                    panic!("ordinary spawn oracle raised {class:?} {flags:?}: reason={:?}, stacktrace={:?}",
+                        dreamvm_etf::owned_to_etf(reason), dreamvm_etf::owned_to_etf(stacktrace));
+                }
+                error => panic!("ordinary spawn oracle failed: {error:?}"),
+            },
+            error => panic!("ordinary spawn oracle failed: {error:?}"),
+        }
+    });
     let actual = dreamvm_etf::owned_to_etf(actual).expect("portable spawn oracle result");
 
     let scheduler = dreamvm_sched::Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
