@@ -2707,7 +2707,7 @@ impl ResidentStore {
             if let Some(body) = slot.body.as_ref()
                 && let Some(prepared) = body.pending_owner_exit.as_ref().and_then(
                     crate::process_kernel::PendingSelectedResidentTerminal::prepared_closing,
-                )
+                ).or(body.deferred_owner_exit.as_ref())
             {
                 let closing = prepared.closing_resident();
                 if closing.address.slot != slot_id || closing.address.key != key {
@@ -2850,26 +2850,39 @@ impl ResidentStore {
         Ok(Some(self.lease_prevalidated(address)))
     }
 
-    /// Snapshot resident PID addresses without granting body authority.
+    /// Snapshot live observable PID addresses without granting body authority.
+    /// Exact retained closing owners remain available only to their original
+    /// terminal purpose, not to idle process callbacks.
     pub(crate) fn resident_pids(&self) -> Result<Vec<Pid>, ResidentSeatError> {
-        self.index
-            .values()
-            .copied()
-            .map(|slot| {
-                let address = self.current_address(slot)?;
-                self.arena[slot.index()]
-                    .body
-                    .as_ref()
-                    .map(|body| body.process.pid.clone())
-                    .ok_or(ResidentSeatError::StaleDirectory)
-                    .inspect(|pid| {
-                        debug_assert_eq!(
-                            ResidentKey::from_pid(&self.identity_domain, pid),
-                            Some(address.key)
-                        );
-                    })
-            })
-            .collect()
+        self.index.iter().filter_map(|(key, slot_id)| {
+            let observe = || -> Result<Option<Pid>, ResidentSeatError> {
+                let slot = self.arena.get(slot_id.index())
+                    .ok_or(ResidentSeatError::StaleDirectory)?;
+                let body = slot.body.as_ref().ok_or(ResidentSeatError::StaleDirectory)?;
+                if slot.key != *key
+                    || ResidentKey::from_pid(&self.identity_domain, &body.process.pid) != Some(*key)
+                {
+                    return Err(ResidentSeatError::StaleDirectory);
+                }
+                let Some(address) = self.live_observation_address(&body.process.pid)? else {
+                    return Ok(None);
+                };
+                if address.slot != *slot_id { return Err(ResidentSeatError::StaleDirectory); }
+                Ok(Some(body.process.pid.clone()))
+            };
+            match observe() {
+                Ok(Some(pid)) => Some(Ok(pid)),
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
+            }
+        }).collect()
+    }
+
+    /// Observe the sole live read authority or validate and exclude an exact
+    /// retained closing owner. Foreign or inconsistent routes remain errors.
+    fn live_observation_address(&self, pid: &Pid) -> Result<Option<ResidentAddress>, ResidentSeatError> {
+        ResidentKey::from_pid(&self.identity_domain, pid).ok_or(ResidentSeatError::ForeignPid)?;
+        self.writable_address(pid)
     }
 
     /// Whether any resident carries an explicit pending-work constraint.
@@ -3356,7 +3369,7 @@ impl ResidentStore {
         visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
     ) {
         let Some(address) = self
-            .observe(pid)
+            .live_observation_address(pid)
             .expect("an idle resident callback observes a coherent store")
         else {
             #[cfg(feature = "test-observability")]
@@ -3375,8 +3388,18 @@ impl ResidentStore {
         key: &dreamvm_process::LocalPidKey,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
     ) {
-        let Some(address) = self
-            .observe_key(key)
+        let observed = (|| -> Result<Option<ResidentAddress>, ResidentSeatError> {
+            let key = ResidentKey::from_local_key(&self.identity_domain, key)
+                .ok_or(ResidentSeatError::ForeignPid)?;
+            let Some(slot_id) = self.index.get(&key).copied() else { return Ok(None); };
+            let slot = self.arena.get(slot_id.index()).ok_or(ResidentSeatError::StaleDirectory)?;
+            let body = slot.body.as_ref().ok_or(ResidentSeatError::StaleDirectory)?;
+            if slot.key != key || ResidentKey::from_pid(&self.identity_domain, &body.process.pid) != Some(key) {
+                return Err(ResidentSeatError::StaleDirectory);
+            }
+            self.live_observation_address(&body.process.pid)
+        })();
+        let Some(address) = observed
             .expect("an idle resident callback observes a coherent store")
         else {
             #[cfg(feature = "test-observability")]

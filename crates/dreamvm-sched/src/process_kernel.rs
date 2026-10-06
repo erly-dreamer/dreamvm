@@ -83637,6 +83637,19 @@ mod tests {
         let prepared = prepared.expect("bounded terminal admission and fanout complete");
         assert_eq!(exits.load(Ordering::SeqCst), 1);
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        let retry_due = dreamvm_timer::now_ms();
+        kernel.park_prepared_selected_owner_exit_retry(prepared, 0, retry_due);
+        assert!(!kernel.resident_pids().contains(&pid),
+            "a qualified retained closing seat is absent from live idle enumeration");
+        kernel.residents.visit_any_process(&pid, &mut |process| {
+            assert!(process.is_none(), "closing authority does not grant an idle live read");
+        });
+        assert_eq!(kernel.pending_owner_exit_retry_deadline(), Some(retry_due));
+        let prepared = match kernel.drive_due_pending_owner_exit(retry_due) {
+            Some(PendingSelectedOwnerExitDrive::Prepared(prepared)) => prepared,
+            _ => panic!("the exact closing purpose remains driveable after live enumeration"),
+        };
+        assert_eq!(exits.load(Ordering::SeqCst), 1, "retry never repeats the accepted host exit");
         kernel.finish_prepared_selected_resident_terminal(prepared);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert!(directory.directory_generation(&pid).is_none());

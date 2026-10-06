@@ -4769,3 +4769,12 @@ terminal in the existing owner-exit retry purpose before physical close. The
 scheduler then completes original-Home port cleanup just as for a bytecode
 exit, including untrappable kill and its killed reason. Native-only terminal
 cleanup keeps its existing direct path.
+
+Idle PID listing and shared process observations use the same live route
+qualification. A retained closing owner is omitted only after its exact
+installed close claim and prepared owner-exit authority validate against the
+original indexed seat. Foreign identities and inconsistent directory or seat
+generations remain refusals. The closing purpose still owns its saved Home
+receipts, and its existing owner-exit deadline participates in the scheduler
+next-deadline calculation; absence from live observations does not make that
+terminal cleanup quiescent.
