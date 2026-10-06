@@ -1,11 +1,12 @@
 %% The same socket-option differential driver runs under both escript engines.
 -module(dream_inet_socket_opts_probe).
--export([main/1]).
+-export([main/1, run_home/0, sibling_home/1]).
 
 main(_) ->
     tcp_connected(),
     udp(),
     tcp_listen(),
+    p("classic_original_home", fun run_home/0),
     halt(0).
 
 tcp_connected() ->
@@ -39,6 +40,7 @@ tcp_connected() ->
     %% accept/reject set: unknown name rejects; valid-but-unmodelled accepts
     p("tcp_set_bogus", fun() -> inet:setopts(C, [{some_bogus_opt, 1}]) end),
     p("tcp_set_reuseaddr", fun() -> inet:setopts(C, [{reuseaddr, true}]) end),
+    p("tcp_raw_driver_words", fun() -> raw_driver_words(C) end),
     %% No ordinary output has been accepted on C. Exercise the real private
     %% control byte protocol and duplicate zero-quantity subscriptions.
     p("tcp_prim_close_controls", fun() ->
@@ -162,6 +164,38 @@ getopts_frames(S, Options) ->
                    Module =:= prim_inet orelse Module =:= inet]}
     end.
 
+%% These accepted raw words bypass the public option guards. Query both
+%% their exact driver bytes and the pinned decoder's unknown-enum result.
+%% Restore the same saved records before the existing close-control row.
+raw_driver_words(S) ->
+    Keys = [20,22,23,24,25,26,27,28,35,36,37],
+    <<1, Saved/binary>> = raw_control(S, 8, Keys),
+    try
+        Set = raw_control(S, 7, raw_words([{20,-1}, {27,-1}, {28,5},
+                                         {24,-1}, {25,-1}, {23,-1}, {22,-1},
+                                         {26,-1}, {35,-1},
+                                         {36,-2}, {37,-2}, {33,-1}])),
+        Wire = raw_control(S, 8, Keys),
+        Decoded = prim_inet:getopts(S, [mode,deliver,packet,active,buffer,
+                                       high_watermark,low_watermark,exit_on_close,
+                                       send_timeout_close,high_msgq_watermark,low_msgq_watermark]),
+        %% A refused field preserves the effects of its accepted prefix.
+        Refused = raw_control(S, 7, raw_words([{20,16}, {37,0}, {20,32}])),
+        Prefix = raw_control(S, 8, [20]),
+        %% inet_set_opts accepts an incomplete ordinary trailing record.
+        Tail = raw_control(S, 7, [raw_words([{20,2}]), 1]),
+        TailValue = raw_control(S, 8, [20]),
+        {Set, Wire, Decoded, Refused, Prefix, Tail, TailValue}
+    after
+        raw_control(S, 7, Saved)
+    end.
+
+raw_words(Options) ->
+    [<<Id:8, Value:32/signed-big>> || {Id,Value} <- Options].
+
+raw_control(S, Operation, Data) ->
+    iolist_to_binary(erlang:port_control(S, 16#03f1a300 + Operation, Data)).
+
 raw_priority(S) ->
     case os:type() of
         {unix, linux} -> inet:getopts(S, [{raw, 1, 12, 4}]);
@@ -171,3 +205,64 @@ raw_priority(S) ->
 p(Tag, F) ->
     R = try F() catch C:E -> {caught, C, E} end,
     io:format("~s|~0p~n", [Tag, R]).
+
+%% The scheduler-side consumer pins this caller to home zero and uses the
+%% explicit scheduler option below for the sibling. The differential executes
+%% these same committed bytes and compares only identity-free output.
+run_home() ->
+    {ok, Socket} = gen_udp:open(0, [binary, {active, false}]),
+    {ok, Receiver} = gen_udp:open(0, [binary, {active, false}]),
+    {ok, ReceiverPort} = inet:port(Receiver),
+    {ok, ExitSocket} = gen_udp:open(0, [binary, {active, false}]),
+    true = is_port(Socket),
+    true = is_port(ExitSocket),
+    Ref = erlang:monitor(port, ExitSocket),
+    Request = erts_internal:spawn_request(?MODULE, sibling_home, [self()],
+                                        [monitor, {scheduler, 2}]),
+    Child = receive
+        {spawn_reply, Request, ok, Pid} -> Pid
+    after 5000 -> erlang:error(no_home_spawn_reply)
+    end,
+    ok = gen_udp:controlling_process(ExitSocket, Child),
+    Child ! {ports, Socket, ExitSocket, ReceiverPort},
+    receive
+        {checked, Child, true} -> ok
+    after 5000 -> erlang:error(no_home_callback_reply)
+    end,
+    {ok, {{127,0,0,1}, _, <<1>>}} = gen_udp:recv(Receiver, 1, 2000),
+    receive
+        {'DOWN', Request, process, Child, normal} -> ok
+    after 5000 -> erlang:error(no_home_child_down)
+    end,
+    receive
+        {'DOWN', Ref, port, ExitSocket, normal} -> ok
+    after 5000 -> erlang:error(no_home_port_down)
+    end,
+    {undefined, undefined} = {erlang:port_info(Socket), erlang:port_info(ExitSocket)},
+    ok = gen_udp:close(Receiver),
+    original_home_retired.
+
+sibling_home(Parent) ->
+    receive {ports, Socket, ExitSocket, ReceiverPort} ->
+        {ok, [{active, false}]} = prim_inet:getopts(Socket, [active]),
+        ok = gen_udp:send(Socket, {127,0,0,1}, ReceiverPort, <<1>>),
+        ActiveRef = erlang:monitor(port, Socket),
+        true = erlang:demonitor(ActiveRef, [info]),
+        false = erlang:demonitor(ActiveRef, [info]),
+        ClosedRef = erlang:monitor(port, Socket),
+        true = erlang:port_close(Socket),
+        %% The target's DOWN may have crossed before this call. Its info
+        %% value is intentionally not used as a scheduling oracle. Flush
+        %% must finish behind accepted DOWNs on the original Home FIFO.
+        WasActive = erlang:demonitor(ClosedRef, [flush, info]),
+        true = is_boolean(WasActive),
+        false = erlang:demonitor(ClosedRef, [info]),
+        receive
+            {'DOWN', ClosedRef, port, _, _} -> erlang:error(unflushed_home_down)
+        after 0 -> ok
+        end,
+        {connected, Self} = erlang:port_info(ExitSocket, connected),
+        Self = self(),
+        Parent ! {checked, self(), true}
+    after 5000 -> erlang:error(no_home_ports)
+    end.

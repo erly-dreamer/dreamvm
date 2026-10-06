@@ -821,3 +821,88 @@ fn bang_operator_to_port_malformed_surfaces_badsig_exit_to_trapping_owner() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The same committed socket differential runs with an explicitly admitted
+/// second-home child. Birth stays on home zero; query, command and close run
+/// on home one. Monitor info and close-then-flush retain that original Home;
+/// transferred-owner exit then returns the exact Port DOWN.
+#[cfg(feature = "test-observability")]
+#[test]
+fn classic_port_original_home_serves_sibling_and_owner_exit() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("the pinned OTP paths supply genuine inet wrappers");
+    let runtime = tokio::runtime::Runtime::new().expect("socket callback runtime");
+    let _runtime_guard = runtime.enter();
+    let mut primary = Scheduler::new(AtomTable::default(), selected_bifs());
+    activate_erlang_wrappers(&mut primary);
+    for ebin in otp.ebin_dirs().expect("pinned OTP paths") {
+        primary.code_path_mut().add_pathz(ebin);
+    }
+    let bytes = dreamvm_test_fixtures::fixture_bytes("dream_inet_socket_opts_probe");
+    let repr = dreamvm_loader::parse_beam(bytes).expect("committed socket differential");
+    let module = lower(&repr, &selected_bifs()).expect("lower socket differential");
+    let owner = primary.activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact socket differential owner");
+    let set = dreamvm_sched::SchedulerSet::build_with_home_of(
+        primary, 2, std::sync::Arc::new(|_| 0),
+    );
+    let mut schedulers = set.into_schedulers();
+    let initial_sibling = schedulers[1].test_resident_pids();
+    let entry_function = schedulers[0].atom_table().intern("run_home")
+        .expect("intern original-home entry");
+    let entry = schedulers[0].spawn_activated_module(owner, EntryPoint {
+        function: entry_function, args: vec![],
+    }, SpawnOpts::default());
+    assert!(schedulers[0].test_contains_resident(&entry));
+    assert!(!schedulers[1].test_contains_resident(&entry));
+    // Observe target admission before the next caller slot can accept the
+    // spawn reply and send the sockets to the child, as in the existing
+    // cross-home spawn_request proof.
+    let mut child = None;
+    for _ in 0..20_000 {
+        match schedulers[0].run_one() {
+            RunResult::Exception(pid, error) if pid == entry => {
+                panic!("original-home setup raised: {:?}", exception_projection(error));
+            }
+            RunResult::Exited(pid, _, _) if pid == entry => {
+                panic!("original-home entry must await the sibling callbacks");
+            }
+            RunResult::HaltRequested(_) | RunResult::NodeTerminated(_) => {
+                panic!("original-home setup must not stop the VM");
+            }
+            _ => {}
+        }
+        let _ = schedulers[1].run_one();
+        child = schedulers[1].test_resident_pids().into_iter()
+            .find(|pid| !initial_sibling.contains(pid));
+        if child.is_some() { break; }
+        schedulers[0].park_for_pending_trap(1);
+        schedulers[1].park_for_pending_trap(1);
+    }
+    let child = child.expect("the explicit second home admits the actual waiting child");
+    assert!(schedulers[1].test_contains_resident(&child));
+    assert!(!schedulers[0].test_contains_resident(&child));
+    let mut result = None;
+    for _ in 0..20_000 {
+        for scheduler in &mut schedulers {
+            match scheduler.run_one() {
+                RunResult::Exited(pid, _, value) if pid == entry => {
+                    result = Some(dreamvm_etf::owned_to_etf(value)
+                        .expect("project original-home result"));
+                }
+                RunResult::Exception(pid, error) if pid == entry => {
+                    panic!("original-home fixture raised: {:?}", exception_projection(error));
+                }
+                RunResult::HaltRequested(_) | RunResult::NodeTerminated(_) => {
+                    panic!("original-home fixture must not stop the VM");
+                }
+                RunResult::Drained => { scheduler.park_for_pending_trap(1); }
+                _ => {}
+            }
+        }
+        if result.is_some() { break; }
+    }
+    assert!(!schedulers[1].test_contains_resident(&child),
+        "the same admitted sibling physically retires before its ordered Port DOWN completes");
+    assert_eq!(result, Some(Term::Atom(erly_symbols::Atom::known("original_home_retired"))));
+}
