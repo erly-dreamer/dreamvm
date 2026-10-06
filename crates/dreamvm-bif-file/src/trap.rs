@@ -126,6 +126,7 @@ pub(crate) enum FileTrapTerminal {
     },
     RaiseFunctionClause,
     RaiseBadarith,
+    RaiseBadarg,
     RaiseBuildFdDataFunctionClause,
 }
 
@@ -247,6 +248,12 @@ impl ResumeRecipe for FileResumeRecipe {
                 )
                 .expect("exact exception roles");
                 context.raise_owned_exception(exception)
+            }
+            FileTrapTerminal::RaiseBadarg => {
+                context.raise_term(dreamvm_error::Class::Error, |builder, _| {
+                    let reason = builder.atom(Atom::known("badarg"))?;
+                    builder.select_result(reason)
+                })
             }
             FileTrapTerminal::RaiseBadarith => {
                 context.raise_term(dreamvm_error::Class::Error, |builder, _| {
