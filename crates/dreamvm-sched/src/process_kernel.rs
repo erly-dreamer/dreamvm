@@ -58473,6 +58473,7 @@ impl ProcessKernel {
         Some(Ok(selectable))
     }
 
+    #[cfg(feature = "beam")]
     pub(crate) fn accept_selected_native_child_wake(
         &mut self,
         caller: DreamPid,
@@ -58507,6 +58508,7 @@ impl ProcessKernel {
         }
     }
 
+    #[cfg(feature = "beam")]
     pub(crate) fn advance_selected_local_spawn(
         &mut self,
         pid: &DreamPid,
