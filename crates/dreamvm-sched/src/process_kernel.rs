@@ -72028,6 +72028,33 @@ impl ProcessKernel {
         let mut activation_incident = None;
         let phase = std::mem::replace(&mut pending.phase, Phase::Withdrawn);
         let nominate = match phase {
+            Phase::AcceptAdmission {
+                listener,
+                timeout,
+                context,
+                registry,
+            } => {
+                // Resolve after the invoking lease restores. The caller's
+                // stable VM domain precedes global Live qualification and the
+                // same-resource weak upgrade; the listener stays on its Home.
+                let plan = if listener.local_parts(self.state.identity_domain()).is_none() {
+                    Err(Failure::Raise(dreamvm_bif_traits::ExceptionSpec::Badarg))
+                } else {
+                    registry
+                        .classic_resource(&listener)
+                        .ok_or(Failure::Error(erly_symbols::Atom::known("closed")))
+                        .and_then(|resource| {
+                            dreamvm_bif_inet::ClassicBirthPlan::tcp_accept(
+                                &resource, timeout, context, registry,
+                            )
+                        })
+                };
+                pending.phase = match plan {
+                    Ok(plan) => Phase::Admission(plan),
+                    Err(failure) => Phase::Failure { failure },
+                };
+                true
+            }
             Phase::Admission(plan) => {
                 let lifecycle = self.state.pid_directory_handle().try_admit_lifecycle();
                 match lifecycle {

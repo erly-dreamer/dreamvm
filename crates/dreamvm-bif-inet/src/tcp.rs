@@ -772,6 +772,12 @@ pub(crate) fn classic_tcp_accept_plan(
     crate::classic_birth::ClassicBirthFailure,
 > {
     // The upper consumer qualifies Port membership and supplies this exact backing.
+    // inet_drv's TCP_REQ_ACCEPT rejects a connected driver with EINVAL.
+    if Resource::<SocketState>::from_resource_ref(listener).is_ok() {
+        return Err(crate::classic_birth::ClassicBirthFailure::Error(
+            erly_symbols::Atom::known("einval"),
+        ));
+    }
     let resource = Resource::<ListenerState>::from_resource_ref(listener)
         .map_err(|_| crate::classic_birth::ClassicBirthFailure::Raise(ExceptionSpec::Badarg))?;
     let (listener, soft, active, accounting) = resource

@@ -1,4 +1,4 @@
-//! Dormant classic socket birth, without provider registry publication.
+//! Original canonical classic socket birth and prepared provider publication.
 
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec};
 use dreamvm_resources::{io_accounting::IoAccounting, socket_delivery::SocketDeliveryRegistry};

@@ -4218,13 +4218,11 @@ impl<P: SchedulingPolicy> Task<P> {
 /// owns the host future and publishes its sole result on the existing resident
 /// HostOp lane. Cancellation first aborts that worker outside loans, then rolls
 /// back the original table and weak row before retiring these sources.
-#[allow(dead_code, reason = "kernel classic birth settlement is joined next")]
 pub(crate) struct PendingResidentClassicBirth {
     pub(crate) request: Option<dreamvm_interp::ResidentPortSettlementRequest>,
     pub(crate) phase: PendingResidentClassicBirthPhase,
 }
 
-#[allow(dead_code, reason = "kernel classic birth settlement is joined next")]
 pub(crate) enum PendingResidentClassicBirthPhase {
     /// Resolve the original global weak listener after the invoking lease.
     AcceptAdmission {

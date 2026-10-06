@@ -4646,7 +4646,7 @@ SchedulerIo constructs each original port table on its actual zero-based
 home before birth admission. The primary uses zero and a sibling uses its
 configured scheduler ID minus one. The shared Live index can therefore name
 the original table independently of a Port's changing process owner. This
-locator alone does not make caller-local port settlement cross-home capable.
+locator binds local and sibling callers to the same original Home operation lane.
 
 Classic accept retains the original listener Port and timeout in its existing
 birth purpose and original attributed VM context/TCP registry until the invoking lease
@@ -4682,18 +4682,19 @@ retains accepted state and the original journal's actual edge-publication marker
 in the same outcome. Origin result publication neither repeats that effect nor
 drops the final profile token under a resident lease. The original request,
 immutable sources, completion incident and token retire independently after the
-lease, retaining the first incident. Original Port-home routing must preserve
-operation ordering through target acknowledgement before this consumer can
-activate ordinary classic birth.
+lease, retaining the first incident. The active original Port-home dispatcher
+preserves operation ordering through target acknowledgement for ordinary
+classic birth and subsequent socket operations.
 
 The original Port-home caller holder retains the original interpreter request,
-full Port and cooperative cancellation guard. The owner lane carries the sole
+full Port and original result custody. The owner lane carries the sole
 prepared input, then sole executed result. Local classic mutation uses the same
 ordered lane as sibling callers. Completion qualifies original PID generation,
 request IP and full Port without requiring an already executed operation's Port
 to remain Live. Withdrawn input and stale results retire outside owner loans.
-The caller/owner dispatcher remains inactive until all effect and terminal
-consumers are joined; these carriers alone do not activate the transport.
+The active caller/owner dispatcher joins lexical admission, original Home
+effects and caller terminal publication. Accepted Home input remains executable
+if the caller exits; caller withdrawal does not cancel an accepted operation.
 
 Original Port-home controls preadmit byte-response storage before committing a
 driver callback. The existing Home result retains the driver binary/list shape
