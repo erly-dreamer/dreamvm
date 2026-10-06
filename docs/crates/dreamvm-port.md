@@ -692,3 +692,13 @@ only the original credit immediately before allocation-free append; cancellation
 releases it without exposing a delivery. Credit admission and append remain on
 the original table owner, while guard-free cancellation may reduce the scalar
 outstanding count. This count has no Port membership or owner authority.
+
+### Bang connect target law
+
+The canonical bang connect commits on the original Port home. Pinned OTP
+`io.c::set_port_connected` accepts an internal target PID without checking
+resident liveness or adding a target link. The original connected sender
+qualifies the same resource update; acceptance publishes the original
+Connected acknowledgement through its retained FIFO credit. A BIF connect
+still uses the target-ordered link service. Both retain observer incidents
+and source retirement outside the publication loans.

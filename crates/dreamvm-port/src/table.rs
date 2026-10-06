@@ -771,11 +771,60 @@ impl PreparedPortConnect {
         profiled
     }
 
+    /// Commit a classic bang on the original port home without a target link.
+    /// The original token and acknowledgement credit remain retained until
+    /// publication and postlease retirement.
+    ///
+    /// # Panics
+    /// Panics if called for a BIF connect, against another table, or after its
+    /// original graph or acknowledgement credit was consumed.
+    #[doc(hidden)]
+    pub fn commit_bang_at_home(
+        &mut self,
+        table: &mut PortTable,
+    ) -> dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome {
+        assert!(
+            self.deliver_connected,
+            "bang retains its original acknowledgement"
+        );
+        let credit = self
+            .delivery_credit
+            .as_ref()
+            .expect("original bang acknowledgement credit");
+        assert!(
+            Arc::ptr_eq(&credit.reserved, &table.pending_port_delivery_credits),
+            "original bang executes on its exact table queue"
+        );
+        let Some(ClassicPortSeat::Live { resource, .. }) = table.classic_ports.get(&self.port_id)
+        else {
+            return dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome::default();
+        };
+        let link = self.link.as_mut().expect("original bang graph credit");
+        if !resource.connect_bang_with_graph(&self.new_owner, &self.old_owner, |update| {
+            link.commit_target_owner(false, update)
+        }) {
+            return dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome::default();
+        }
+        let activation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.profile_activity.activate()
+        }));
+        let (profiled, incident) = match activation {
+            Ok(profiled) => (profiled, None),
+            Err(incident) => (self.profile_activity.captured_activation(), Some(incident)),
+        };
+        self.target_profiled = Some(profiled);
+        dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome {
+            accepted: true,
+            profiled,
+            incident,
+        }
+    }
+
     /// Whether this original connect must be served at its proposed target.
     #[doc(hidden)]
     #[must_use]
     pub fn requires_target_service(&self) -> bool {
-        self.target_source.is_some()
+        self.target_source.is_some() && !self.deliver_connected
     }
 
     /// Replace the exact validated owner after the caller's terminal installs.

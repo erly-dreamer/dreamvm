@@ -463,6 +463,21 @@ impl ClassicPortResource {
         })
     }
 
+    /// Commit a bang connect under its original table graph without borrowing
+    /// the proposed process. A local PID need not still have a resident.
+    #[doc(hidden)]
+    pub fn connect_bang_with_graph(
+        &self,
+        owner: &Pid,
+        expected_owner: &Pid,
+        graph_commit: impl FnOnce(&mut dyn FnMut() -> bool) -> bool,
+    ) -> bool {
+        let Some(source) = self.prepare_target_connect() else {
+            return false;
+        };
+        source.commit_with_graph(&self.deliveries, owner, Some(expected_owner), graph_commit)
+    }
+
     /// Observe the current owner from the same state changed by transfer.
     /// Closed or poisoned resources have no accessible owner.
     #[must_use]
@@ -676,7 +691,7 @@ mod tests {
             ListenerState::new(
                 crate::resource::ListenerKind::Tcp(Arc::new(listener)),
                 crate::resource::Endpoint::Inet(address),
-                Some(owner),
+                Some(owner.clone()),
                 crate::resource::SoftOpts::default(),
                 Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
             )
@@ -702,6 +717,13 @@ mod tests {
             })
             .unwrap();
         assert!(route.classic_resource(&port).unwrap().ptr_eq(&external));
+        // No process registry contains this minted PID. OTP's bang branch
+        // nevertheless accepts it without attempting a target link.
+        let absent = domain.mint_pid(99, 0).expect("valid absent local PID");
+        assert!(canonical.connect_bang_with_graph(&absent, &owner, |update| update()));
+        assert_eq!(canonical.owner(), Some(absent.clone()));
+        assert!(!canonical.connect_bang_with_graph(&owner, &owner, |update| update()));
+        assert_eq!(canonical.owner(), Some(absent));
         let foreign = dreamvm_term::VmIdentityDomain::new();
         let foreign_port = foreign.mint_port(1).unwrap();
         assert_eq!(port, foreign_port);
