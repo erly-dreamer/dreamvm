@@ -34509,7 +34509,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let count = pins.len();
         let plan =
             dreamvm_term::PreparedTermBuildCohortPlan::build(count, move |builder, roots| {
-                let pid = if let Some(child) = child {
+                let pid = if let Some(child) =
+                    child.filter(|_| asynchronous.is_none() || (emit && status == "ok"))
+                {
                     builder.pid(child)?
                 } else {
                     builder.atom(erly_symbols::Atom::known("undefined"))?
