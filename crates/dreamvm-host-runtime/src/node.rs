@@ -243,7 +243,9 @@ pub enum EvalError {
     /// Selected argument/result construction exhausted its bounded workspace.
     EncodingUnavailable,
     /// The MFA raised. Class, reason, and stacktrace are preserved as detached
-    /// BEAM values.
+    /// BEAM values. Display includes the semantic reason and the first stack
+    /// frame's module and function when they can be projected. The full
+    /// exception remains available even when that diagnostic context is absent.
     Raised(BeamException),
     /// The reply arrived but did not decode into the requested Rust type.
     Decode(ConvError),
@@ -273,7 +275,13 @@ impl std::fmt::Display for EvalError {
             Self::Timeout => write!(f, "eval timed out (runner cancelled)"),
 
             Self::EncodingUnavailable => f.write_str("eval encoding workspace unavailable"),
-            Self::Raised(exception) => write!(f, "eval raised {exception}"),
+            Self::Raised(exception) => {
+                write!(f, "eval raised {exception}")?;
+                match first_exception_function(&exception.stacktrace) {
+                    Some((module, function)) => write!(f, " at {module}:{function}"),
+                    None => Ok(()),
+                }
+            }
             Self::Decode(error) => write!(f, "eval reply decode failed: {error}"),
             Self::InvalidReply(reply) => write!(
                 f,
@@ -5441,6 +5449,29 @@ fn selected_eval_outcome(completion: SelectedEvalCompletion) -> Result<OwnedTerm
         })),
         SelectedEvalCompletion::SystemLimit => Err(EvalError::EncodingUnavailable),
     }
+}
+
+#[cfg(feature = "beam")]
+// Diagnostic-only bounded role projection, never a full stacktrace document.
+fn first_exception_function(source: &OwnedTerm) -> Option<(Atom, Atom)> {
+    use dreamvm_term::OwnedTermRolePath;
+
+    let first = OwnedTermRolePath::root().cons_head().ok()?;
+    let module = first.tuple_field(0).ok()?;
+    let function = first.tuple_field(1).ok()?;
+    let mut paths = Vec::new();
+    paths.try_reserve_exact(2).ok()?;
+    paths.push(module);
+    paths.push(function);
+    let selected = source
+        .clone()
+        .select_same_backing_roles(paths.into_boxed_slice())
+        .ok()?;
+    let roles = selected.into_roles();
+    Some((
+        roles.first()?.as_portable_atom()?.clone(),
+        roles.get(1)?.as_portable_atom()?.clone(),
+    ))
 }
 
 #[cfg(feature = "beam")]
