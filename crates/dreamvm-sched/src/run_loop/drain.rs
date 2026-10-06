@@ -4113,6 +4113,7 @@ impl Scheduler {
         }
     }
 
+    #[allow(clippy::result_large_err, reason = "refusal retains the original opaque data source without allocation")]
     fn settle_original_home_port_data(
         &mut self,
         call: dreamvm_port::ResidentPortCall,
@@ -4292,6 +4293,7 @@ impl Scheduler {
     /// Admit the complete byte reply before executing one original driver
     /// callback. Once accepted, destination refusal cannot replay this effect.
     #[allow(clippy::result_large_err, reason = "retry returns the original control source without allocation")]
+    #[allow(clippy::type_complexity, reason = "the executed result and independent first incident remain separate from the original refused bytes")]
     fn settle_original_home_port_control(
         &mut self,
         port: &DreamPort,

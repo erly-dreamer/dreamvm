@@ -241,6 +241,7 @@ impl ClassicDatagramPreparation {
 /// Existing selected call source, or the byte-valued control callback input.
 #[doc(hidden)]
 #[must_use = "an original home operation must execute or retire after leases"]
+#[allow(clippy::large_enum_variant, reason = "the original driver preparation retains its admitted storage across Home refusal")]
 pub enum SelectedPortHomeCall {
     Call(ResidentPortCall),
     /// Original malformed info item, checked only after observing the Port home.
@@ -545,7 +546,6 @@ impl SelectedPortHomeTerminal {
     }
 
     /// Borrow the same executed semantic result without taking its source.
-    #[must_use]
     pub fn plan(&self) -> &ResidentPortSettlementPlan {
         &self.0
     }
@@ -589,7 +589,6 @@ impl SelectedPortHomeTerminal {
     }
 
     /// Move the same executed result to the original caller's canonical builder.
-    #[must_use]
     pub fn into_plan(self) -> ResidentPortSettlementPlan {
         self.0
     }

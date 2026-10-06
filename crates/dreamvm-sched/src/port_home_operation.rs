@@ -4,6 +4,7 @@ use dreamvm_node_substrate::selected_port_home::{
     SelectedPortHomeCompletion, SelectedPortHomeRequest,
 };
 
+#[allow(clippy::large_enum_variant, reason = "the already admitted purpose retains its exact refused source without another allocation")]
 pub(crate) enum PortHomePhase {
     /// No effect was accepted. Lane refusal retains this exact original source.
     Admission(SelectedPortHomeRequest),

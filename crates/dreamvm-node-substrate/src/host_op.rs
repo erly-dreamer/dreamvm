@@ -2134,6 +2134,7 @@ pub enum SelectedNativeTimerDestination {
 /// process effects, off-VM calls and eval, and native callbacks into BEAM.
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant, reason = "the original admitted Home source crosses the existing ingress without another allocation")]
 pub enum HostOp {
     /// Sole prepared operation serving the original canonical Port home.
     /// The owner retains this same FIFO head while its target grant waits.
