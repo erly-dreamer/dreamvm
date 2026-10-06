@@ -135,14 +135,15 @@ pub use selected::{
 #[doc(hidden)]
 pub use table::{
     ActiveInetPortActivity, GuardedBusyPortSuspends, GuardedPortDeliveries,
-    GuardedPortMonitorDowns, PortInfoSnapshot, PreparedInetPortActivity, PreparedInetPortControl,
-    PreparedIpTracerPortControl, PreparedPortCommand, PreparedPortConnect, PreparedPortDataSet,
-    PreparedPortDemonitor, PreparedPortInfoActivity, PreparedPortIpTracerCommand,
-    PreparedPortMonitor, PreparedPortMonitorNoproc, PreparedPortOpenCommit,
-    PreparedPortOpenIdentity, PreparedPortOwnerClose, PreparedPortRamCommand, PreparedPortUnlink,
-    PreparedSelectedIpTrace, PreparedSelectedIpTraceBatch, PreparedSelectedTracePortBatch,
-    SelectedClosedPort, SelectedPortCommandPreparation, SelectedPortDataPreparation,
-    SelectedPortDataSet, SelectedPortDataSnapshot, SelectedPortDataUpdate, SelectedPortDelivery,
+    GuardedPortMonitorDowns, PortInfoSnapshot, PreparedClassicPortAdmission,
+    PreparedInetPortActivity, PreparedInetPortControl, PreparedIpTracerPortControl,
+    PreparedPortCommand, PreparedPortConnect, PreparedPortDataSet, PreparedPortDemonitor,
+    PreparedPortInfoActivity, PreparedPortIpTracerCommand, PreparedPortMonitor,
+    PreparedPortMonitorNoproc, PreparedPortOpenCommit, PreparedPortOpenIdentity,
+    PreparedPortOwnerClose, PreparedPortRamCommand, PreparedPortUnlink, PreparedSelectedIpTrace,
+    PreparedSelectedIpTraceBatch, PreparedSelectedTracePortBatch, SelectedClosedPort,
+    SelectedPortCommandPreparation, SelectedPortDataPreparation, SelectedPortDataSet,
+    SelectedPortDataSnapshot, SelectedPortDataUpdate, SelectedPortDelivery,
     SelectedPortOwnerCloseCommit, SelectedPortRemoval, SelectedTracePortBatchError,
     SelectedTracePortCommit,
 };

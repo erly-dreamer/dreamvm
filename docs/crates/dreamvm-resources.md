@@ -233,6 +233,10 @@ All typed and erased clones share one lifecycle:
 - typed reconstruction checks the concrete allocation and returns
   `ResourceError::TypeMismatch` rather than fabricating a cast.
 
+A `WeakResource<T>` is a non-owning locator for that same allocation.
+Upgrading it neither creates a new lifecycle nor reopens a closed value.
+VM-owned locators must separately qualify their canonical route identity.
+
 The system allocation is not traced as part of a process heap. The term GC only
 owns a `ResourceRef`; dropping the last reference releases the Rust allocation.
 This makes resource ownership independent of moving process arenas while still

@@ -2,7 +2,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::erased::ErasedResource;
 use crate::error::ResourceError;
@@ -201,6 +201,33 @@ pub struct Resource<T: ResourceState> {
     inner: Arc<ResourceInner<T>>,
 }
 
+/// A non-owning locator for the exact allocation of a typed resource.
+///
+/// This handle never keeps the resource value alive. An upgrade shares the
+/// original allocation and may return a closed tombstone; callers still use
+/// the normal resource access checks and qualify their VM-owned route.
+#[doc(hidden)]
+pub struct WeakResource<T: ResourceState> {
+    inner: Weak<ResourceInner<T>>,
+}
+
+impl<T: ResourceState> Clone for WeakResource<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<T: ResourceState> WeakResource<T> {
+    /// Borrow a strong handle to the original allocation while it exists.
+    /// This neither reopens a closed value nor establishes VM membership.
+    #[must_use]
+    pub fn upgrade(&self) -> Option<Resource<T>> {
+        self.inner.upgrade().map(|inner| Resource { inner })
+    }
+}
+
 // Manual Clone: cloning a `Resource<T>` increments the `Arc` strong count.
 // Rust's `#[derive(Clone)]` would add an unnecessary `T: Clone` bound because
 // it derives `Clone` structurally; `Arc<T>` is cloneable regardless of whether
@@ -214,6 +241,16 @@ impl<T: ResourceState> Clone for Resource<T> {
 }
 
 impl<T: ResourceState> Resource<T> {
+    /// Create a non-owning locator for this exact resource allocation.
+    /// VM-owned registries must separately qualify their canonical identity.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn downgrade(&self) -> WeakResource<T> {
+        WeakResource {
+            inner: Arc::downgrade(&self.inner),
+        }
+    }
+
     /// Wrap `value` in an unregistered runtime-internal resource handle.
     ///
     /// Application resource types should derive `#[resource]` and use

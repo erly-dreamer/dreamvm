@@ -179,6 +179,15 @@ host-complete guard then inserts into the reserved slot without allocation. A
 storage or destination rejection therefore leaves the live-port set unchanged
 and does not create an untracked host resource.
 
+Classic resource-backed admission reserves an actual Pending table row
+before host effects. Its detached token qualifies the exact table, Port,
+owner and existing `+Q` reservation. Publication replaces that same row
+without allocating; rollback removes only that exact unpublished row.
+These seats remain inactive until classic provider publication, receipt
+rollback, live observation, ownership transfer and cleanup join the
+canonical table. The resource is the existing socket allocation, not a
+second linked-driver socket.
+
 Each table also receives the VM's `VmIdentityDomain` at construction. This is
 the same handle held by ProcessState, the resident Store, and scheduler views. Public
 table operations that can route, mutate, close, inspect, or transfer a port

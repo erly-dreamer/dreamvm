@@ -234,6 +234,8 @@ pub use nif_resource::load_count;
 pub use nif_resource::{
     NifResource, OnOwnerDown, ResourceTypeInfo, resource_info_all, resource_info_one,
 };
+#[doc(hidden)]
+pub use resource::WeakResource;
 pub use resource::{Resource, ResourceState};
 pub use resource_registry::{ResourceOwner, ResourceOwnerError, ResourceOwnerRegistry};
 

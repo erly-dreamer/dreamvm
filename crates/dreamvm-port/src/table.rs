@@ -222,6 +222,43 @@ pub struct PreparedPortOpenCommit<'table> {
     live_reservation: SelectedPortLiveReservation,
 }
 
+/// Reserved storage for a classic socket before its host effect.
+/// This is not a live port until the exact caller publishes its result.
+enum ClassicPortSeat {
+    Pending {
+        port: DreamPort,
+        owner: DreamPid,
+    },
+    Live {
+        port: DreamPort,
+        owner: DreamPid,
+        resource: dreamvm_term::ResourceRef,
+    },
+}
+
+/// Detached admission for one exact unpublished canonical classic port seat.
+///
+/// The scheduler must return this owner to its original table for commit or
+/// rollback. Dropping it releases the unpublished live-index reservation but
+/// does not remove the table row; cancellation therefore retains this token
+/// in its existing owner receipt until exact table rollback.
+#[doc(hidden)]
+#[must_use = "classic admission must commit or roll back at its exact table"]
+pub struct PreparedClassicPortAdmission {
+    table_identity: Arc<Notify>,
+    port: DreamPort,
+    owner: DreamPid,
+    live_reservation: SelectedPortLiveReservation,
+}
+
+impl PreparedClassicPortAdmission {
+    /// Exact unpublished identity to admit into the caller destination.
+    #[must_use]
+    pub fn port(&self) -> &DreamPort {
+        &self.port
+    }
+}
+
 /// One selected encoded trace reserved against a live IP tracer.
 #[doc(hidden)]
 #[must_use = "a prepared IP trace must commit or retire"]
@@ -1493,6 +1530,7 @@ pub struct PortTable {
     ram_files: HashMap<u64, (RamFilePort, DreamPort, DreamPid)>,
     /// Selected linked TCP and UDP driver descriptors keyed by BEAM Port ID.
     inet_drivers: HashMap<u64, (InetDriverPort, DreamPort, DreamPid)>,
+    classic_ports: HashMap<u64, ClassicPortSeat>,
     /// Retained selected port-worker edges, shared with admitted OS workers.
     profile_activity: Arc<crate::profile_activity::PortProfileJournal>,
     /// Per-port opaque data slot (`erlang:port_set_data/2` /
@@ -2044,6 +2082,7 @@ impl PortTable {
             ram_files: HashMap::new(),
 
             inet_drivers: HashMap::new(),
+            classic_ports: HashMap::new(),
 
             profile_activity: crate::profile_activity::PortProfileJournal::new(Arc::clone(
                 &data_notify,
@@ -2264,6 +2303,123 @@ impl PortTable {
             SelectedPortSlotKind::Tracer => self.ip_tracers.try_reserve(1),
         };
         reserved.map_err(|_| PortIdentityError::Storage)
+    }
+
+    /// Reserve one actual classic socket row before any host effect.
+    /// Pending rows consume capacity and the existing VM port reservation,
+    /// but do not enter live port membership.
+    ///
+    /// # Errors
+    /// Returns a typed identity or storage refusal before inserting a row.
+    #[doc(hidden)]
+    pub fn prepare_classic_port_admission(
+        &mut self,
+        owner: DreamPid,
+    ) -> Result<PreparedClassicPortAdmission, crate::ResidentPortOpenError> {
+        self.require_local_pid(&owner)
+            .map_err(|_| crate::ResidentPortOpenError::Badarg)?;
+        self.classic_ports
+            .try_reserve(1)
+            .map_err(|_| crate::ResidentPortOpenError::SystemLimit)?;
+        let live_reservation = self.id_gen.reserve_selected_port_live()?;
+        let port = self
+            .identity_domain
+            .mint_port(self.id_gen.next())
+            .map_err(|_| crate::ResidentPortOpenError::SystemLimit)?;
+        let key = port
+            .local_parts(&self.identity_domain)
+            .ok_or(crate::ResidentPortOpenError::Badarg)?;
+        self.classic_ports.insert(
+            key,
+            ClassicPortSeat::Pending {
+                port: port.clone(),
+                owner: owner.clone(),
+            },
+        );
+        Ok(PreparedClassicPortAdmission {
+            table_identity: Arc::clone(&self.data_notify),
+            port,
+            owner,
+            live_reservation,
+        })
+    }
+
+    fn classic_admission_key(
+        &self,
+        admission: &PreparedClassicPortAdmission,
+    ) -> Result<u64, PortIdentityError> {
+        if !Arc::ptr_eq(&self.data_notify, &admission.table_identity) {
+            return Err(PortIdentityError::NonLocalPort);
+        }
+        let key = self.require_local_port(&admission.port)?;
+        match self.classic_ports.get(&key) {
+            Some(ClassicPortSeat::Pending { port, owner })
+                if port == &admission.port && owner == &admission.owner =>
+            {
+                Ok(key)
+            }
+            _ => Err(PortIdentityError::NonLocalPort),
+        }
+    }
+
+    /// Publish the same completed resource into its already reserved row.
+    /// No table storage allocation occurs at this terminal.
+    ///
+    /// # Errors
+    /// Returns the unchanged token and resource on foreign or stale admission.
+    #[doc(hidden)]
+    pub fn commit_classic_port_admission(
+        &mut self,
+        admission: PreparedClassicPortAdmission,
+        resource: dreamvm_term::ResourceRef,
+    ) -> Result<
+        DreamPort,
+        (
+            PreparedClassicPortAdmission,
+            dreamvm_term::ResourceRef,
+            PortIdentityError,
+        ),
+    > {
+        let key = match self.classic_admission_key(&admission) {
+            Ok(key) => key,
+            Err(error) => return Err((admission, resource, error)),
+        };
+        let PreparedClassicPortAdmission {
+            port,
+            owner,
+            live_reservation,
+            ..
+        } = admission;
+        // The exact Pending bucket is already present. Replacement cannot grow.
+        self.classic_ports.insert(
+            key,
+            ClassicPortSeat::Live {
+                port: port.clone(),
+                owner,
+                resource,
+            },
+        );
+        live_reservation.commit(key);
+        Ok(port)
+    }
+
+    /// Remove only the original unpublished seat at its owning scheduler.
+    /// Host sources must be retained separately for guard-free retirement.
+    ///
+    /// # Errors
+    /// Returns the unchanged token on foreign or stale admission.
+    #[doc(hidden)]
+    pub fn rollback_classic_port_admission(
+        &mut self,
+        admission: PreparedClassicPortAdmission,
+    ) -> Result<(), (PreparedClassicPortAdmission, PortIdentityError)> {
+        let key = match self.classic_admission_key(&admission) {
+            Ok(key) => key,
+            Err(error) => return Err((admission, error)),
+        };
+        self.classic_ports.remove(&key);
+        drop(admission);
+        Ok(())
     }
 
     /// Reserve the exact table slot and mint the identity for one selected
