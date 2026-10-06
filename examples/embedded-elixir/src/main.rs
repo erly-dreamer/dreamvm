@@ -250,7 +250,7 @@ async fn run_lent() -> Result<RunReport, Error> {
     })
 }
 
-fn main() -> Result<(), Error> {
+fn run_main() -> Result<(), Error> {
     let mode = RuntimeMode::parse(std::env::args_os().nth(1))?;
     let report = match mode {
         RuntimeMode::Owned => run_owned()?,
@@ -274,4 +274,14 @@ fn main() -> Result<(), Error> {
     println!("after reload: {}", report.after_reload);
     println!("shutdown: {:?}", report.shutdown);
     Ok(())
+}
+
+fn main() -> std::process::ExitCode {
+    match run_main() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
