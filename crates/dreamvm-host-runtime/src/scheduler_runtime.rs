@@ -1195,8 +1195,8 @@ fn drain_for_shutdown(
     let drain_service = service.as_deref_mut();
     #[cfg(not(feature = "beam"))]
     let drain_service = service;
-    let primary_drained = hooks_completed
-        && drive_until_terminal(scheduler, drain_service, runtime, deadline, true);
+    let primary_drained =
+        hooks_completed && drive_until_terminal(scheduler, drain_service, runtime, deadline, true);
     // Siblings are already in their ordinary shutdown service loop. Complete
     // the exact heart notification while they still drive; waiting for their
     // acknowledgements first would strand a heart owned by a sibling.

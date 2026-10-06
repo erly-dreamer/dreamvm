@@ -491,22 +491,21 @@ impl YieldingBifContinuation for Query {
                     bytes,
                     ..
                 } = &mut self.keys[self.prepared]
+                    && bytes.len() < *size
                 {
-                    if bytes.len() < *size {
-                        let len = (*size - bytes.len()).min((64 - work) as usize);
-                        bytes
-                            .try_reserve_exact(len)
-                            .map_err(|_| YieldingResumeFailure::Build)?;
-                        let mut chunk = [0; 64];
-                        if let Some(root) = *source {
-                            if !context.copy_binary_window(root, bytes.len(), &mut chunk[..len])? {
-                                return Err(YieldingResumeFailure::BackendInvariant);
-                            }
-                        }
-                        bytes.extend_from_slice(&chunk[..len]);
-                        work += len as u32;
-                        continue;
+                    let len = (*size - bytes.len()).min((64 - work) as usize);
+                    bytes
+                        .try_reserve_exact(len)
+                        .map_err(|_| YieldingResumeFailure::Build)?;
+                    let mut chunk = [0; 64];
+                    if let Some(root) = *source
+                        && !context.copy_binary_window(root, bytes.len(), &mut chunk[..len])?
+                    {
+                        return Err(YieldingResumeFailure::BackendInvariant);
                     }
+                    bytes.extend_from_slice(&chunk[..len]);
+                    work += len as u32;
+                    continue;
                 }
                 self.prepared += 1;
                 work += 1;
@@ -715,7 +714,7 @@ fn parse_key(
     let tag = context.retain_tuple_element(root, 0)?;
     let name = context.atom_identity(tag);
     context.release_root(tag)?;
-    if !name?.is_some_and(|name| name.as_str() == "raw") {
+    if name?.is_none_or(|name| name.as_str() != "raw") {
         return Ok(None);
     }
     let Some(level) = scalar_field(context, root, 1)? else {

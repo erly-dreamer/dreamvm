@@ -395,10 +395,11 @@ installs each result entry with bounded progress. Raw queries borrow the
 current descriptor; fixed-layout SCTP queries use the same canonical socket.
 No process coordinates escape into the portable result recipe.
 
-`inet:getopts` omits any name the descriptor cannot answer rather than inventing
-a value, so a Unix-domain socket simply has no `tos`, `ttl`, `nodelay`, or
-multicast entries. That applies to a Unix-domain *listener* too: it reads its
-own descriptor, so `broadcast`, `dontroute`, and the negotiated
+`inet:getopts` omits descriptor queries whose reads fail, including `tos`,
+`ttl`, `nodelay`, `multicast_ttl`, and `multicast_loop` on Unix-domain sockets.
+The driver's `multicast_if` query explicitly rejects that address family with
+`{error, einval}`. A Unix-domain *listener* reads its own descriptor, so
+`broadcast`, `dontroute`, and the negotiated
 `recbuf`/`sndbuf` sizes are live values rather than defaults.
 
 `{netns, Path}` is a creation-time option, so it is applied at `socket(2)`:
