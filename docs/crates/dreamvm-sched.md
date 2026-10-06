@@ -4635,3 +4635,20 @@ original link cohort cannot be admitted. Close withdraws the live driver only
 after admission, publishes the original cohort, and retires displaced data
 and reason sources independently after table loans end. The ordinary classic
 birth switch remains inactive until command and owner-transfer joins complete.
+
+SchedulerIo constructs each original port table on its actual zero-based
+home before birth admission. The primary uses zero and a sibling uses its
+configured scheduler ID minus one. The shared Live index can therefore name
+the original table independently of a Port's changing process owner. This
+locator alone does not make caller-local port settlement cross-home capable.
+
+Classic accept retains the original listener Port and timeout in its existing
+birth purpose and original attributed VM context/TCP registry until the invoking lease
+restores. It then resolves the
+captured VM's existing weak TCP locator, qualifying the original VM domain
+and canonical global Live membership before upgrading the same backing.
+The listener stays at its original home; only the new accepted Port is
+admitted at the caller's home. A concurrent close may leave the temporary
+upgrade as final Resource custody, so lookup, parsing and temporary retirement
+run outside resident and heap loans. Failure keeps the original request for
+its normal terminal, and cancellation uses the same birth retirement seat.

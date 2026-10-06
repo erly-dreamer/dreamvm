@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 struct SelectedLivePort {
+    home: usize,
     port: dreamvm_term::Port,
     links: Vec<dreamvm_term::Pid>,
     reserved_links: usize,
@@ -36,6 +37,7 @@ impl Default for SelectedLivePorts {
 
 /// Capacity for one unpublished port. Only its PortTable can publish it.
 pub(crate) struct SelectedPortLiveReservation {
+    home: usize,
     live: Option<Arc<Mutex<SelectedLivePorts>>>,
     links: Vec<dreamvm_term::Pid>,
 }
@@ -51,6 +53,7 @@ impl SelectedPortLiveReservation {
         let displaced = state.ids.insert(
             id,
             SelectedLivePort {
+                home: self.home,
                 port: port.clone(),
                 links: std::mem::take(&mut self.links),
                 reserved_links: 0,
@@ -112,6 +115,27 @@ impl PortIdGenerator {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .ids
             .contains_key(&id)
+    }
+
+    /// Observe the immutable original table home of an exact committed Port.
+    /// Unpublished reservations and foreign or sealed identities have no route.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_port_home(
+        &self,
+        port: &dreamvm_term::Port,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) -> Option<usize> {
+        let id = port.local_parts(domain)?;
+        let state = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .ids
+            .get(&id)
+            .filter(|row| row.port.local_parts(domain).is_some() && &row.port == port)
+            .map(|row| row.home)
     }
 
     /// Count committed local port identities across all sibling tables.
@@ -246,6 +270,7 @@ impl PortIdGenerator {
 
     pub(crate) fn reserve_selected_port_live(
         &self,
+        home: usize,
     ) -> Result<SelectedPortLiveReservation, crate::ResidentPortOpenError> {
         let mut links = Vec::new();
         links
@@ -268,6 +293,7 @@ impl PortIdGenerator {
             .map_err(|_| crate::ResidentPortOpenError::SystemLimit)?;
         state.reserved = additional;
         Ok(SelectedPortLiveReservation {
+            home,
             live: Some(Arc::clone(&self.live)),
             links,
         })

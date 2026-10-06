@@ -514,6 +514,14 @@ pub struct SelectedPrimitivePortConnectOutcome {
     pub incident: Option<Box<dyn std::any::Any + Send>>,
 }
 
+impl SelectedPrimitivePortConnectOutcome {
+    /// Consume the original observer incident only after owner loans end.
+    #[doc(hidden)]
+    pub fn retire(mut self) -> std::thread::Result<()> {
+        self.incident.take().map_or(Ok(()), Err)
+    }
+}
+
 impl std::fmt::Debug for SelectedPrimitivePortConnectOutcome {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter

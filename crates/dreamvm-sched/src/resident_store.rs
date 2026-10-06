@@ -3223,6 +3223,7 @@ impl ResidentStore {
             task.pending_resident_materialization.as_ref(),
             Some(
                 crate::task::PendingResidentMaterialization::ClassicBirth(_)
+                    | crate::task::PendingResidentMaterialization::PrimitivePortConnect(_)
                     | crate::task::PendingResidentMaterialization::ClassicDatagram(_)
                     | crate::task::PendingResidentMaterialization::Send(
                         crate::task::PendingResidentSend::ClassicDatagram(_)

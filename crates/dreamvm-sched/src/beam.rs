@@ -2091,6 +2091,7 @@ impl Scheduler {
             Arc::clone(&vm_registries.environment),
             dreamvm_port::PortIdGenerator::new(),
             kernel.state().identity_domain().clone(),
+            0,
         );
         // Dirty workers submit read-only process queries through the scheduler
         // owner rather than touching resident storage off-slot. Notify after every
@@ -2418,6 +2419,8 @@ impl Scheduler {
             environment,
             port_id_generator,
             identity_domain,
+            usize::try_from(id.get().checked_sub(1).expect("scheduler IDs are one based"))
+                .expect("configured scheduler home fits usize"),
         );
         io.port_table.set_max_ports(self.io.port_table.max_ports());
 
@@ -8436,7 +8439,8 @@ mod tests {
                         &tracer,
                         Some(true),
                         &mut sched.io.port_table,
-                    );
+                        &sched.env.socket_delivery_registry,
+);
                     if sched.test_with_resident(&tracer, |process| process.inbox.message_len())
                         == Some(3)
                     {

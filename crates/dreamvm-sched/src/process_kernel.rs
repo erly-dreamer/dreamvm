@@ -3289,6 +3289,7 @@ pub(crate) enum RunningSelectedProcessBifSettlement {
 pub(crate) enum RunningSelectedPortSettlement {
     /// Original classic birth moves to postlease admission in the same task.
     ClassicBirth(crate::task::PendingResidentClassicBirth),
+    PrimitivePortConnect(crate::primitive_port_connect::PendingResidentPrimitivePortConnect),
     ClassicDatagram(crate::classic_datagram::PendingResidentClassicDatagram),
     /// Resume the original call after one bounded source detach step.
     Retry {
@@ -12345,6 +12346,7 @@ fn take_classic_port_retirement(
         retirement.as_ref().and_then(|seat| seat.as_ref()),
         Some(
             crate::task::PendingResidentMaterialization::ClassicBirth(_)
+                | crate::task::PendingResidentMaterialization::PrimitivePortConnect(_)
                 | crate::task::PendingResidentMaterialization::ClassicDatagram(_)
                 | crate::task::PendingResidentMaterialization::Send(
                     crate::task::PendingResidentSend::ClassicDatagram(_)
@@ -12367,6 +12369,9 @@ fn cancel_classic_birth_retirement(
     match take_classic_port_retirement(retirement) {
         Some(crate::task::PendingResidentMaterialization::ClassicBirth(pending)) => {
             pending.cancel_and_retire(table)
+        }
+        Some(crate::task::PendingResidentMaterialization::PrimitivePortConnect(pending)) => {
+            pending.retire_after_lease()
         }
         Some(crate::task::PendingResidentMaterialization::ClassicDatagram(pending)) => {
             pending.retire_after_lease(false)
@@ -12460,6 +12465,7 @@ impl PreparedResidentTerminal {
                             | crate::task::PendingResidentMaterialization::RootlessTrace(_)
                             | crate::task::PendingResidentMaterialization::LocalSpawn(_)
                             | crate::task::PendingResidentMaterialization::ClassicBirth(_)
+                            | crate::task::PendingResidentMaterialization::PrimitivePortConnect(_)
                             | crate::task::PendingResidentMaterialization::ClassicDatagram(_)
                             | crate::task::PendingResidentMaterialization::FailedNativeBuild(_)
                     )
@@ -43523,6 +43529,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 );
             }
             ResidentPortCallRecipe::Connect { target, new_owner } => {
+                if task.pending_resident_materialization.try_admit().is_err() {
+                    return Ok(RunningSelectedPortSettlement::Retry {
+                        request: pending_request
+                            .take()
+                            .restore_recipe(ResidentPortCallRecipe::Connect { target, new_owner }),
+                    });
+                }
                 let port = match target {
                     dreamvm_interp::ResidentPortTarget::Port(port) => port,
                     dreamvm_interp::ResidentPortTarget::Registered(name) => {
@@ -43555,6 +43568,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                     })?
                     .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                if prepared.requires_target_service() {
+                    let runtime = handle.ok_or(ResidentStatelessBifFailure::Dispatch)?.clone();
+                    let request = pending_request.take();
+                    let resume_ip = request.resume_ip();
+                    return Ok(RunningSelectedPortSettlement::PrimitivePortConnect(
+                        crate::primitive_port_connect::PendingResidentPrimitivePortConnect::new(
+                            crate::primitive_port_connect::PrimitiveConnectCall::Bif(Some(request)),
+                            prepared,
+                            resume_ip,
+                            runtime,
+                        ),
+                    ));
+                }
                 // OTP io.c connects a new endpoint only if its target still
                 // accepts the link signal. Qualify the original directory after
                 // preparation, before publishing the caller or port changes.
@@ -61953,6 +61979,9 @@ impl ProcessKernel {
             Some(crate::task::PendingResidentMaterialization::ClassicBirth(pending)) => {
                 pending.cancel_and_retire(table)
             }
+            Some(crate::task::PendingResidentMaterialization::PrimitivePortConnect(pending)) => {
+                pending.retire_after_lease()
+            }
             Some(crate::task::PendingResidentMaterialization::ClassicDatagram(pending)) => {
                 pending.retire_after_lease(false)
             }
@@ -69772,6 +69801,15 @@ impl ProcessKernel {
             } => {
                 self.release_native_host_gate_for_effect(&subject, generation);
                 let op = match op {
+                    dreamvm_node_substrate::ResidentHostOp::PrimitivePortConnectCompleted {
+                        outcome,
+                        ..
+                    } => {
+                        if let Err(incident) = outcome.retire() {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        return;
+                    }
                     dreamvm_node_substrate::ResidentHostOp::ClassicBirthCompleted {
                         result,
                         ..
@@ -70142,6 +70180,348 @@ impl ProcessKernel {
             }
             .map(|()| true),
         )
+    }
+
+    /// Advance the original primitive caller only after its previous lease ends.
+    #[cfg(feature = "beam")]
+    pub(crate) fn advance_selected_primitive_port_connect(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Option<std::thread::Result<bool>> {
+        use crate::primitive_port_connect::PrimitiveConnectPhase as Phase;
+        use crate::task::PendingResidentMaterialization as Purpose;
+        let generation = self
+            .state
+            .pid_directory_handle()
+            .directory_generation(pid)?;
+        if self.resident_has_pending_owner_exit(pid) {
+            return Some(Ok(false));
+        }
+        let mut pending = self.with_beam_task_mut(pid, |task| {
+            let Some(Purpose::PrimitivePortConnect(pending)) =
+                task.pending_resident_materialization.as_ref()
+            else {
+                return None;
+            };
+            if !pending.validates(&task.interp) {
+                return None;
+            }
+            match task.pending_resident_materialization.take() {
+                Some(Purpose::PrimitivePortConnect(pending)) => Some(pending),
+                _ => unreachable!("same original primitive purpose"),
+            }
+        })??;
+        let phase = std::mem::replace(&mut pending.phase, Phase::Running);
+        let nominate = match phase {
+            Phase::Published(incident) => {
+                pending.phase = Phase::Published(incident);
+                return Some(pending.retire_after_lease().map(|()| true));
+            }
+            Phase::Admission {
+                mut grant,
+                mut wait,
+            } => {
+                let route = self.state.prepare_resident_delivery_route(
+                    pending
+                        .prepared
+                        .as_ref()
+                        .expect("original connect token")
+                        .target(),
+                );
+                match route {
+                    Err(_) => {
+                        pending.phase = Phase::Admission { grant, wait };
+                        true
+                    }
+                    Ok(None) => {
+                        pending.phase = Phase::Completed(Default::default());
+                        // No target effect was accepted. Both root-free dormant
+                        // halves retire independently outside all owner loans.
+                        for retired in [
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(grant))),
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(wait))),
+                        ] {
+                            if let Err(incident) = retired {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                        }
+                        true
+                    }
+                    Ok(Some(route)) => {
+                        if grant.is_none() {
+                            let (ack, original_wait) = dreamvm_resources::inet_control::SelectedPrimitivePortConnectAck::channel();
+                            match pending
+                                .prepared
+                                .as_mut()
+                                .expect("original token")
+                                .prepare_target_grant(ack)
+                            {
+                                Ok(original_grant) => {
+                                    grant = Some(original_grant);
+                                    wait = Some(original_wait);
+                                }
+                                Err(ack) => {
+                                    pending.phase = Phase::Admission { grant, wait };
+                                    drop(route);
+                                    drop(ack);
+                                    drop(original_wait);
+                                    self.with_beam_task_mut(pid, |task| {
+                                        task.pending_resident_materialization
+                                            .set(Some(Purpose::PrimitivePortConnect(pending)))
+                                    })
+                                    .expect("same unchanged primitive request");
+                                    return Some(Ok(true));
+                                }
+                            }
+                        }
+                        match route.prepare_primitive_port_connect_grant(
+                            grant.take().expect("original admitted grant"),
+                        ) {
+                            Err((route, original_grant)) => {
+                                pending.phase = Phase::Admission {
+                                    grant: Some(original_grant),
+                                    wait,
+                                };
+                                drop(route);
+                                true
+                            }
+                            Ok(delivery) => {
+                                let effects = dreamvm_node_substrate::ResidentHostEffects::bind(
+                                    self.captured_host_op_sender(),
+                                    pid.clone(),
+                                    generation,
+                                );
+                                let runtime = pending.runtime.clone();
+                                pending.start_wait(
+                                    wait.take().expect("same original wait"),
+                                    effects,
+                                    &runtime,
+                                );
+                                let publication = self.with_resident_owner(|owner| {
+                                    dreamvm_process::commit_prepared_resident_signal_delivery(
+                                        owner, delivery,
+                                    )
+                                });
+                                if let Err(refused) = publication {
+                                    // The existing publication helper has already
+                                    // retained or rejected the original signal before
+                                    // returning this wake/retirement incident. Preserve
+                                    // that incident without replaying the delivery.
+                                    pending.incident = Some(refused);
+                                }
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+            Phase::Completed(outcome) => {
+                pending.phase = Phase::Completed(outcome);
+                true
+            }
+            Phase::Running => {
+                pending.phase = Phase::Running;
+                false
+            }
+        };
+        let running = matches!(pending.phase, Phase::Running);
+        self.with_beam_task_mut(pid, |task| {
+            assert!(task.pending_resident_materialization.is_none());
+            task.pending_resident_materialization
+                .set(Some(Purpose::PrimitivePortConnect(pending)));
+        })
+        .expect("original purpose restores before any HostOp drain");
+        if running {
+            self.with_resident_mut(pid, |process| process.status = ProcessStatus::TrapWaiting)
+                .expect("original primitive caller remains resident");
+        }
+        Some(Ok(nominate))
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn accept_primitive_port_connect_completion(
+        &mut self,
+        caller: DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        resume_ip: usize,
+        port: dreamvm_term::Port,
+        outcome: dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome,
+    ) {
+        use crate::primitive_port_connect::PrimitiveConnectPhase as Phase;
+        use crate::task::PendingResidentMaterialization as Purpose;
+        let mut source = Some(outcome);
+        if self
+            .state
+            .pid_directory_handle()
+            .directory_generation(&caller)
+            == Some(generation)
+            && self.residents.claim_current_thread().is_ok()
+            && let Ok(Some(mut lease)) = self.residents.lease_pid(&caller)
+        {
+            let accepted = lease
+                .with_active_beam(|scope| {
+                    let (task, _, _, resident) = scope.into_parts();
+                    if resident.process().status != ProcessStatus::TrapWaiting
+                        || task.interp.ip != resume_ip
+                    {
+                        return false;
+                    }
+                    let Some(Purpose::PrimitivePortConnect(pending)) =
+                        task.pending_resident_materialization.as_mut()
+                    else {
+                        return false;
+                    };
+                    if !matches!(pending.phase, Phase::Running)
+                        || !pending.validates(&task.interp)
+                        || pending
+                            .prepared
+                            .as_ref()
+                            .is_none_or(|prepared| prepared.port() != &port)
+                    {
+                        return false;
+                    }
+                    pending.phase =
+                        Phase::Completed(source.take().expect("one original target outcome"));
+                    true
+                })
+                .unwrap_or(false);
+            if accepted {
+                lease.process_mut().status = ProcessStatus::Runnable;
+                let _ = lease.finish_queued(false);
+            } else {
+                lease
+                    .restore_origin()
+                    .expect("unaccepted primitive outcome restores original seat");
+            }
+        }
+        if let Some(outcome) = source {
+            if let Err(incident) = outcome.retire() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn settle_running_primitive_port_connect(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        table: &mut dreamvm_port::PortTable,
+        mut pending: crate::primitive_port_connect::PendingResidentPrimitivePortConnect,
+    ) -> RunningResidentMaterialization<
+        crate::primitive_port_connect::PendingResidentPrimitivePortConnect,
+        dreamvm_interp::ResidentStatelessBifFailure,
+    > {
+        use crate::primitive_port_connect::{
+            PrimitiveConnectCall as Call, PrimitiveConnectPhase as Phase,
+        };
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        let outcome = (|| -> Result<(), Failure> {
+            let Phase::Completed(outcome) = &pending.phase else {
+                return Ok(());
+            };
+            let Call::Bif(Some(request)) = &pending.call else {
+                return Err(Failure::Dispatch);
+            };
+            if outcome.accepted {
+                let atom = self
+                    .context
+                    .state
+                    .arc_atom_table()
+                    .intern("true")
+                    .map_err(|_| Failure::TerminalInstall)?;
+                let word = task
+                    .interp
+                    .prepare_direct_port_atom_return(heap_scope, &atom)?;
+                pending
+                    .prepared
+                    .as_mut()
+                    .ok_or(Failure::StaleRequest)?
+                    .finish_target_outcome(outcome);
+                let Call::Bif(request) = &mut pending.call else {
+                    unreachable!("qualified BIF request");
+                };
+                let original = request.take().expect("same original request");
+                let armed = match task.interp.arm_direct_port_call(original) {
+                    Ok(armed) => armed,
+                    Err((error, original)) => {
+                        *request = Some(original);
+                        return Err(error);
+                    }
+                };
+                // The token is borrowed here and retires only after this lease.
+                let _ = pending
+                    .prepared
+                    .as_mut()
+                    .expect("original accepted token")
+                    .finish_target_publication(table);
+                task.interp.finish_direct_port_return_word(armed, word);
+            } else {
+                let (module, function, arity) =
+                    task.interp.direct_port_exception_origin(request)?;
+                let mut selected = Vec::new();
+                selected
+                    .try_reserve_exact(arity)
+                    .map_err(|_| Failure::TerminalInstall)?;
+                for index in 0..arity {
+                    selected.push(
+                        task.interp
+                            .prepare_direct_port_argument_pin(request, index)?
+                            .pin(heap_scope)?,
+                    );
+                }
+                let (exception, incident) = self.build_running_selected_exception(
+                    task,
+                    heap_scope,
+                    dreamvm_bif_traits::ExceptionSpec::Badarg,
+                    None,
+                    selected,
+                    module,
+                    function,
+                    arity,
+                    false,
+                    false,
+                )?;
+                let Call::Bif(request) = &mut pending.call else {
+                    unreachable!("qualified BIF request");
+                };
+                let original = request.take().expect("original refused request");
+                let armed = match task.interp.arm_direct_port_call(original) {
+                    Ok(armed) => armed,
+                    Err((error, original)) => {
+                        *request = Some(original);
+                        report_running_resident_stateless_build_retirement(
+                            incident,
+                            "primitive-port-connect",
+                        );
+                        return Err(error);
+                    }
+                };
+                task.interp.finish_direct_port_exception(armed, exception);
+                report_running_resident_stateless_build_retirement(
+                    incident,
+                    "primitive-port-connect",
+                );
+            }
+            let Phase::Completed(mut outcome) =
+                std::mem::replace(&mut pending.phase, Phase::Running)
+            else {
+                unreachable!("same completed outcome");
+            };
+            pending.phase = Phase::Published(outcome.incident.take());
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) | Err(Failure::RootInventory | Failure::TerminalInstall) => {
+                RunningResidentMaterialization::Retry(pending)
+            }
+            Err(failure) => {
+                task.pending_resident_materialization.set(Some(
+                    crate::task::PendingResidentMaterialization::PrimitivePortConnect(pending),
+                ));
+                RunningResidentMaterialization::Fatal(failure)
+            }
+        }
     }
 
     /// Advance only the original classic birth purpose after its invoking lease.
@@ -70989,6 +71369,8 @@ impl ProcessKernel {
             allow_selected_system_task_service,
             #[cfg(feature = "beam")]
             None,
+            #[cfg(feature = "beam")]
+            None,
         )
     }
 
@@ -71004,6 +71386,8 @@ impl ProcessKernel {
             false,
             #[cfg(feature = "beam")]
             None,
+            #[cfg(feature = "beam")]
+            None,
         )
     }
 
@@ -71014,12 +71398,18 @@ impl ProcessKernel {
         resident_pid: &DreamPid,
         service: Option<bool>,
         port_table: &mut dreamvm_port::PortTable,
+        deliveries: &Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
     ) -> bool {
         if self.resident_has_pending_owner_exit(resident_pid) {
             return false;
         }
         let service = service.unwrap_or_else(|| !self.resident_has_pending_service(resident_pid));
-        self.drain_native_process_signals_with_service(resident_pid, service, Some(port_table))
+        self.drain_native_process_signals_with_service(
+            resident_pid,
+            service,
+            Some(port_table),
+            Some(deliveries),
+        )
     }
 
     #[cfg(feature = "beam")]
@@ -73093,6 +73483,9 @@ impl ProcessKernel {
         resident_pid: &DreamPid,
         allow_selected_system_task_service: bool,
         #[cfg(feature = "beam")] mut port_table: Option<&mut dreamvm_port::PortTable>,
+        #[cfg(feature = "beam")] deliveries: Option<
+            &Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+        >,
     ) -> bool {
         // Native-only owners have no interpreter system-task service. The
         // common caller still supplies its service admission decision.
@@ -74108,6 +74501,27 @@ impl ProcessKernel {
                     let _ = self.publish_pending_trap(pid);
                 }
 
+                Signal::PrimitivePortConnectGrant { grant } => {
+                    #[cfg(feature = "beam")]
+                    if let Some(deliveries) = deliveries {
+                        if let Err(incident) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                grant.serve(&resident_pid, deliveries);
+                            }))
+                        {
+                            self.exit_process_with_contained_incident(
+                                &resident_pid,
+                                ExitReason::SystemLimit,
+                                incident,
+                            );
+                            return true;
+                        }
+                    } else {
+                        drop(grant);
+                    }
+                    #[cfg(not(feature = "beam"))]
+                    drop(grant);
+                }
                 Signal::InetControlOwnerGrant { grant } => {
                     grant.commit(resident_pid.clone());
                 }

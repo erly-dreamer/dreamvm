@@ -128,6 +128,7 @@ pub(crate) enum PendingResidentMaterialization {
     DistSpawn(PendingResidentDistSpawn),
     LocalSpawn(PendingResidentLocalSpawn),
     ClassicBirth(PendingResidentClassicBirth),
+    PrimitivePortConnect(crate::primitive_port_connect::PendingResidentPrimitivePortConnect),
     ClassicDatagram(crate::classic_datagram::PendingResidentClassicDatagram),
     TracePatternSource(SelectedTracePatternSourceRequest),
     CallTrace(PendingResidentCallTrace),
@@ -4220,6 +4221,13 @@ pub(crate) struct PendingResidentClassicBirth {
 
 #[allow(dead_code, reason = "kernel classic birth settlement is joined next")]
 pub(crate) enum PendingResidentClassicBirthPhase {
+    /// Resolve the original global weak listener after the invoking lease.
+    AcceptAdmission {
+        listener: dreamvm_term::Port,
+        timeout: Option<u64>,
+        context: dreamvm_bif_inet::ClassicBirthContext,
+        registry: std::sync::Arc<dreamvm_bif_inet::TcpRegistry>,
+    },
     Admission(dreamvm_bif_inet::ClassicBirthPlan),
     Failure { failure: dreamvm_bif_inet::ClassicBirthFailure },
     Rejected {
@@ -4369,6 +4377,12 @@ impl PendingResidentClassicBirth {
         }
         let phase = std::mem::replace(&mut self.phase, PendingResidentClassicBirthPhase::Withdrawn);
         let sources = match phase {
+            PendingResidentClassicBirthPhase::AcceptAdmission { listener, context, registry, .. } => {
+                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(listener))));
+                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(context))));
+                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(registry))));
+                None
+            }
             PendingResidentClassicBirthPhase::Admission(plan) => {
                 retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(plan))));
                 None
@@ -4433,7 +4447,8 @@ impl PendingResidentClassicBirth {
             PendingResidentClassicBirthPhase::Running { worker, .. }
             | PendingResidentClassicBirthPhase::Completed { worker, .. }
             | PendingResidentClassicBirthPhase::Published { worker, .. } => worker.abort(),
-            PendingResidentClassicBirthPhase::Admission(_)
+            PendingResidentClassicBirthPhase::AcceptAdmission { .. }
+            | PendingResidentClassicBirthPhase::Admission(_)
             | PendingResidentClassicBirthPhase::Failure { .. }
             | PendingResidentClassicBirthPhase::Rejected { .. }
             | PendingResidentClassicBirthPhase::Withdrawn => {}

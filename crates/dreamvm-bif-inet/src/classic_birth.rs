@@ -208,18 +208,21 @@ impl ClassicBirthPlan {
         }))
     }
     /// Prepare accept from the upper consumer's exact qualified listener backing.
-    /// The caller validates the optional timeout with `accept_timeout` first.
+    /// The caller validates timeout and captures the original attributed VM
+    /// context and TCP registry before its lexical lender ends.
     ///
     /// # Errors
     /// Returns the existing selected provider validation or host-context failure.
     pub fn tcp_accept(
         listener: &ResourceRef,
         timeout: Option<u64>,
+        context: ClassicBirthContext,
+        registry: Arc<crate::tcp::TcpRegistry>,
     ) -> Result<Self, ClassicBirthFailure> {
-        let (plan, context) = crate::tcp::classic_tcp_accept_plan(listener, timeout)?;
+        let (plan, context) = crate::tcp::classic_tcp_accept_plan(listener, timeout, context)?;
         Ok(Self {
             plan: BirthPlan::Tcp(plan),
-            registry: ClassicBirthRegistry::Tcp(crate::tcp::current_or_standalone_tcp_registry()),
+            registry: ClassicBirthRegistry::Tcp(registry),
             context,
         })
     }

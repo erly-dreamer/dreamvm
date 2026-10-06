@@ -1,0 +1,177 @@
+//! Original primitive connect request and target-ordered completion.
+
+use dreamvm_resources::inet_control::{
+    SelectedPrimitivePortConnectGrant, SelectedPrimitivePortConnectOutcome,
+    SelectedPrimitivePortConnectWait,
+};
+
+pub(crate) enum PrimitiveConnectCall {
+    Bif(Option<dreamvm_interp::ResidentPortSettlementRequest>),
+    Bang {
+        request: Option<dreamvm_interp::SelectedSendRequest>,
+        containment: Option<crate::process_kernel::PreparedRunningProcessBifContainment>,
+        sources: [Option<dreamvm_term::OwnedTerm>; 2],
+    },
+}
+
+pub(crate) enum PrimitiveConnectPhase {
+    Admission {
+        grant: Option<SelectedPrimitivePortConnectGrant>,
+        wait: Option<SelectedPrimitivePortConnectWait>,
+    },
+    Running,
+    Completed(SelectedPrimitivePortConnectOutcome),
+    Published(Option<Box<dyn std::any::Any + Send>>),
+}
+
+pub(crate) struct PendingResidentPrimitivePortConnect {
+    pub(crate) call: PrimitiveConnectCall,
+    pub(crate) prepared: Option<dreamvm_port::PreparedPortConnect>,
+    pub(crate) phase: PrimitiveConnectPhase,
+    pub(crate) resume_ip: usize,
+    pub(crate) worker: Option<tokio::task::JoinHandle<()>>,
+    pub(crate) runtime: tokio::runtime::Handle,
+    pub(crate) incident: Option<Box<dyn std::any::Any + Send>>,
+}
+
+impl PendingResidentPrimitivePortConnect {
+    pub(crate) fn new(
+        call: PrimitiveConnectCall,
+        prepared: dreamvm_port::PreparedPortConnect,
+        resume_ip: usize,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
+        Self {
+            call,
+            prepared: Some(prepared),
+            resume_ip,
+            phase: PrimitiveConnectPhase::Admission {
+                grant: None,
+                wait: None,
+            },
+            worker: None,
+            runtime,
+            incident: None,
+        }
+    }
+
+    pub(crate) fn validates(
+        &self,
+        interp: &dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+    ) -> bool {
+        if matches!(self.phase, PrimitiveConnectPhase::Published(_)) {
+            return true;
+        }
+        if interp.ip != self.resume_ip {
+            return false;
+        }
+        match &self.call {
+            PrimitiveConnectCall::Bif(Some(request)) => {
+                interp.direct_port_source_ready(request).is_ok()
+            }
+            PrimitiveConnectCall::Bang {
+                request: Some(request),
+                ..
+            } => interp.selected_send_message_word(request).is_ok(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn start_wait(
+        &mut self,
+        wait: SelectedPrimitivePortConnectWait,
+        effects: dreamvm_node_substrate::ResidentHostEffects,
+        handle: &tokio::runtime::Handle,
+    ) {
+        let resume_ip = self.resume_ip;
+        let port = self
+            .prepared
+            .as_ref()
+            .expect("one original connect token")
+            .port()
+            .clone();
+        self.worker = Some(handle.spawn(async move {
+            let outcome = wait.await;
+            let completion =
+                dreamvm_node_substrate::ResidentHostOp::PrimitivePortConnectCompleted {
+                    resume_ip,
+                    port,
+                    outcome,
+                };
+            if let Err(rejected) = effects.send_recovering(completion) {
+                rejected.into_op().reject_process_gone();
+            }
+        }));
+        self.phase = PrimitiveConnectPhase::Running;
+    }
+
+    /// No request or immutable callback source leaves an ordinary owner until
+    /// all resident/table loans have ended. Attempt each source independently.
+    pub(crate) fn retire_after_lease(mut self) -> std::thread::Result<()> {
+        let mut first = self.incident.take();
+        macro_rules! retire {
+            ($work:expr) => {
+                if let Err(incident) = $work {
+                    if first.is_none() {
+                        first = Some(incident);
+                    } else {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                }
+            };
+        }
+        if let Some(worker) = self.worker.take() {
+            worker.abort();
+            retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(worker)
+            )));
+        }
+        match std::mem::replace(&mut self.phase, PrimitiveConnectPhase::Published(None)) {
+            PrimitiveConnectPhase::Admission { grant, wait } => {
+                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || drop(grant)
+                )));
+                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || drop(wait)
+                )));
+            }
+            PrimitiveConnectPhase::Completed(outcome) => retire!(outcome.retire()),
+            PrimitiveConnectPhase::Published(incident) => {
+                if let Some(incident) = incident {
+                    if first.is_none() {
+                        first = Some(incident);
+                    } else {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                }
+            }
+            PrimitiveConnectPhase::Running => {}
+        }
+        match &mut self.call {
+            PrimitiveConnectCall::Bif(request) => {
+                if let Some(request) = request.take() {
+                    retire!(request.retire());
+                }
+            }
+            PrimitiveConnectCall::Bang {
+                request,
+                containment,
+                sources,
+            } => {
+                let _ = request.take();
+                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || drop(containment.take())
+                )));
+                for source in sources {
+                    retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        || drop(source.take())
+                    )));
+                }
+            }
+        }
+        retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(self.prepared.take())
+        )));
+        first.map_or(Ok(()), Err)
+    }
+}

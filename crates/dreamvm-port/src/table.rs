@@ -699,6 +699,34 @@ impl PreparedPortConnect {
         }
     }
 
+    /// Publish only the original bang acknowledgement after target acceptance.
+    /// The source token stays in its task until postlease retirement.
+    ///
+    /// # Panics
+    /// Panics if the original target has not accepted this effect.
+    #[doc(hidden)]
+    pub fn finish_target_publication(&mut self, table: &mut PortTable) -> bool {
+        let profiled = self
+            .target_profiled
+            .expect("original target accepted before caller publication");
+        if self.deliver_connected {
+            debug_assert!(
+                table.pending_port_deliveries.len() < table.pending_port_deliveries.capacity()
+            );
+            table
+                .pending_port_deliveries
+                .push_back(SelectedPortDelivery {
+                    port: self.port.clone(),
+                    owner: self.old_owner.clone(),
+                    binary_mode: false,
+                    owner_linked: false,
+                    message: PortMessage::Connected,
+                });
+            self.deliver_connected = false;
+        }
+        profiled
+    }
+
     /// Whether this original connect must be served at its proposed target.
     #[doc(hidden)]
     #[must_use]
@@ -1832,6 +1860,8 @@ enum SelectedPortSlotKind {
 /// it (via `select!`) so the thread wakes immediately when port data arrives
 /// rather than sleeping until the next timer deadline.
 pub struct PortTable {
+    /// Original scheduler home, immutable before every birth admission.
+    home: usize,
     /// VM identity shared with Store-backed scheduler siblings.
     identity_domain: VmIdentityDomain,
     /// Environment inherited by children spawned from this VM.
@@ -2415,10 +2445,31 @@ impl PortTable {
         id_gen: PortIdGenerator,
         identity_domain: VmIdentityDomain,
     ) -> Self {
+        Self::with_vm_resources_and_id_generator_on_home(
+            io_accounting,
+            environment,
+            id_gen,
+            identity_domain,
+            0,
+        )
+    }
+
+    /// Construct the original table on its configured scheduler home.
+    /// Standalone table constructors use home zero. A topology supplies the
+    /// actual zero-based home before any reservation or host effect exists.
+    #[doc(hidden)]
+    pub fn with_vm_resources_and_id_generator_on_home(
+        io_accounting: Arc<IoAccounting>,
+        environment: Arc<EnvStore>,
+        id_gen: PortIdGenerator,
+        identity_domain: VmIdentityDomain,
+        home: usize,
+    ) -> Self {
         let data_notify = Arc::new(Notify::new());
         let membership: Arc<dyn dreamvm_resources::port_membership::SelectedPortMembership> =
             Arc::new(id_gen.clone());
         Self {
+            home,
             identity_domain,
             environment,
             io_accounting,
@@ -2748,7 +2799,7 @@ impl PortTable {
         self.port_data
             .try_reserve(1)
             .map_err(|_| crate::ResidentPortOpenError::SystemLimit)?;
-        let live_reservation = self.id_gen.reserve_selected_port_live()?;
+        let live_reservation = self.id_gen.reserve_selected_port_live(self.home)?;
         let port = self
             .identity_domain
             .mint_port(self.id_gen.next())
@@ -2975,6 +3026,14 @@ impl PortTable {
             .selected_port_links(self.require_local_port(port)?)
     }
 
+    /// Route an exact committed Port to its original table across siblings.
+    /// This lookup neither lends its row nor changes membership or ownership.
+    #[doc(hidden)]
+    pub fn selected_port_home(&self, port: &DreamPort) -> Result<Option<usize>, PortIdentityError> {
+        self.require_local_port(port)?;
+        Ok(self.id_gen.selected_port_home(port, &self.identity_domain))
+    }
+
     /// Borrow a weak provider locator from an exact canonical live seat.
     /// Pending rows are never observable through this lookup.
     ///
@@ -3066,7 +3125,7 @@ impl PortTable {
             .map_err(|_| crate::ResidentPortOpenError::SystemLimit)?;
         let live_reservation = self
             .id_gen
-            .reserve_selected_port_live()
+            .reserve_selected_port_live(self.home)
             .map_err(|_| crate::ResidentPortOpenError::SystemLimit)?;
         let port = self
             .identity_domain
@@ -3164,12 +3223,15 @@ impl PortTable {
                 )
             })?;
 
-        let live_reservation = self.id_gen.reserve_selected_port_live().map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::OutOfMemory,
-                "port admission capacity exhausted",
-            )
-        })?;
+        let live_reservation = self
+            .id_gen
+            .reserve_selected_port_live(self.home)
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::OutOfMemory,
+                    "port admission capacity exhausted",
+                )
+            })?;
         let dream_id = self
             .identity_domain
             .mint_port(self.id_gen.next())
@@ -3253,12 +3315,15 @@ impl PortTable {
                 )
             })?;
 
-        let live_reservation = self.id_gen.reserve_selected_port_live().map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::OutOfMemory,
-                "port admission capacity exhausted",
-            )
-        })?;
+        let live_reservation = self
+            .id_gen
+            .reserve_selected_port_live(self.home)
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::OutOfMemory,
+                    "port admission capacity exhausted",
+                )
+            })?;
         let dream_id = self
             .identity_domain
             .mint_port(self.id_gen.next())
@@ -3680,7 +3745,7 @@ impl PortTable {
 
         let live_reservation = self
             .id_gen
-            .reserve_selected_port_live()
+            .reserve_selected_port_live(self.home)
             .map_err(|_| PortIdentityError::Storage)?;
         let dream_id = self
             .identity_domain
@@ -7507,7 +7572,13 @@ mod tests {
 
     #[test]
     fn selected_open_identity_and_host_remain_private_until_commit() {
-        let mut table = PortTable::new(VmIdentityDomain::new());
+        let mut table = PortTable::with_vm_resources_and_id_generator_on_home(
+            Arc::new(IoAccounting::new()),
+            Arc::new(EnvStore::from_host()),
+            PortIdGenerator::new(),
+            VmIdentityDomain::new(),
+            1,
+        );
         let owner = make_pid(&table, 1);
         let live_on_sibling = table.id_generator();
         table.set_max_ports(1);
@@ -7529,8 +7600,12 @@ mod tests {
         assert_eq!(identity.table.is_port_open(&unpublished), Ok(false));
         assert!(!live_on_sibling.selected_port_is_live(unpublished_key));
         assert_eq!(live_on_sibling.selected_port_count(), 0);
+        assert_eq!(
+            live_on_sibling.selected_port_home(&unpublished, &identity.table.identity_domain),
+            None
+        );
         assert!(matches!(
-            live_on_sibling.reserve_selected_port_live(),
+            live_on_sibling.reserve_selected_port_live(0),
             Err(crate::ResidentPortOpenError::SystemLimit)
         ));
         drop(identity);
@@ -7556,14 +7631,34 @@ mod tests {
             .expect("prepare in-VM host");
         assert_eq!(prepared.table.is_port_open(&port), Ok(false));
         assert!(!live_on_sibling.selected_port_is_live(key));
+        assert_eq!(
+            live_on_sibling.selected_port_home(&port, &table.identity_domain),
+            None
+        );
         assert_eq!(live_on_sibling.selected_port_count(), 0);
         assert_eq!(prepared.commit(), port);
         assert_eq!(table.is_port_open(&port), Ok(true));
         assert!(live_on_sibling.selected_port_is_live(key));
+        assert_eq!(
+            live_on_sibling.selected_port_home(&port, &table.identity_domain),
+            Some(1)
+        );
+        let foreign_domain = VmIdentityDomain::new();
+        let foreign = foreign_domain
+            .mint_port(key)
+            .expect("equal wire Port in another VM");
+        assert_eq!(
+            live_on_sibling.selected_port_home(&foreign, &table.identity_domain),
+            None
+        );
+        assert_eq!(
+            live_on_sibling.selected_port_home(&foreign, &foreign_domain),
+            None
+        );
         assert_eq!(live_on_sibling.selected_port_count(), 1);
         assert_eq!(table.vm_port_count(), 1);
         assert!(matches!(
-            live_on_sibling.reserve_selected_port_live(),
+            live_on_sibling.reserve_selected_port_live(0),
             Err(crate::ResidentPortOpenError::SystemLimit)
         ));
         table.set_max_ports(0);
@@ -7583,7 +7678,7 @@ mod tests {
         assert_eq!(live_on_sibling.selected_port_count(), 0);
         table.set_max_ports(1);
         let reservation = live_on_sibling
-            .reserve_selected_port_live()
+            .reserve_selected_port_live(0)
             .expect("close releases the shared admission seat");
         drop(reservation);
     }

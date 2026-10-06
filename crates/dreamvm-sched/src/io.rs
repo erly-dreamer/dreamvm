@@ -1149,6 +1149,7 @@ impl SchedulerIo {
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
         port_id_generator: PortIdGenerator,
         identity_domain: VmIdentityDomain,
+        port_home: usize,
     ) -> Self {
         let (dist_inbox_tx, dist_inbox_rx) = DistInbox::new_in_domain(identity_domain.clone());
         let (sched_inbox_tx, sched_inbox_rx) = Channel::<CrossSchedSignal>::new();
@@ -1175,11 +1176,12 @@ impl SchedulerIo {
 
         let (inet_control_tx, inet_control_rx) = Channel::<SelectedInetControlQuiesced>::new();
         Self {
-            port_table: PortTable::with_vm_resources_and_id_generator(
+            port_table: PortTable::with_vm_resources_and_id_generator_on_home(
                 io_accounting,
                 environment,
                 port_id_generator,
                 identity_domain,
+                port_home,
             ),
             dist_inbox_tx,
             dist_inbox_rx,

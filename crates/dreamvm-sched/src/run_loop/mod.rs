@@ -159,6 +159,7 @@ impl Drop for ProcessCapacityReleaseWakeGuard {
 // A completed effect transfers its exact continuation without another
 // allocation; retries keep their original transaction holder.
 enum SelectedClassicPostlease {
+    Primitive(dreamvm_term::Pid),
     Birth(dreamvm_term::Pid),
     Datagram(dreamvm_term::Pid),
 }
@@ -182,6 +183,7 @@ enum PendingResidentMaterializationAttempt {
     },
     SpawnPostpublication(crate::process_kernel::PreparedRunningProcessBifContainment),
     ClassicBirthPostlease(crate::task::PendingResidentClassicBirth),
+    PrimitiveConnectPostlease(crate::primitive_port_connect::PendingResidentPrimitivePortConnect),
     ClassicDatagramPostlease(crate::classic_datagram::PendingResidentClassicDatagram),
     ClassicDatagramSendPostlease(crate::task::PendingResidentSend),
     Retry(PendingResidentMaterialization),
@@ -1392,6 +1394,13 @@ fn settle_running_non_send_materialization<'scope>(
                 RunningResidentMaterialization::Fatal(failure) =>
                     PendingResidentMaterializationAttempt::Fatal(InterpError::StatelessBifDispatchFailed(failure)),
                 RunningResidentMaterialization::Installed => unreachable!("UDP publication retains its original latch until postlease"),
+            }
+        }
+        PendingResidentMaterialization::PrimitivePortConnect(pending) => {
+            match active_kernel.settle_running_primitive_port_connect(task, heap_scope, &mut slot.io.port_table, pending) {
+                RunningResidentMaterialization::Retry(pending) => PendingResidentMaterializationAttempt::PrimitiveConnectPostlease(pending),
+                RunningResidentMaterialization::Fatal(failure) => PendingResidentMaterializationAttempt::Fatal(InterpError::StatelessBifDispatchFailed(failure)),
+                RunningResidentMaterialization::Installed => unreachable!("original primitive token remains until postlease"),
             }
         }
         PendingResidentMaterialization::ClassicBirth(pending) => {
@@ -5713,6 +5722,12 @@ impl Scheduler {
                                     selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Datagram(erl_pid.clone())));
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
+                                PendingResidentMaterializationAttempt::PrimitiveConnectPostlease(pending) => {
+                                    task.pending_resident_materialization.set(Some(PendingResidentMaterialization::PrimitivePortConnect(pending)));
+                                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                    selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Primitive(erl_pid.clone())));
+                                    finish_slot!(RunResult::Waiting(erl_pid));
+                                }
                                 PendingResidentMaterializationAttempt::ClassicBirthPostlease(pending) => {
                                     task.pending_resident_materialization.set(Some(
                                         PendingResidentMaterialization::ClassicBirth(pending)));
@@ -7650,6 +7665,12 @@ impl Scheduler {
                             Ok(crate::process_kernel::RunningSelectedPortSettlement::ClassicDatagram(pending)) => {
                                 task.pending_resident_materialization.set(Some(PendingResidentMaterialization::ClassicDatagram(pending)));
                                 finish_slot!(RunResult::Yielded(erl_pid));
+                            }
+                            Ok(crate::process_kernel::RunningSelectedPortSettlement::PrimitivePortConnect(pending)) => {
+                                task.pending_resident_materialization.set(Some(PendingResidentMaterialization::PrimitivePortConnect(pending)));
+                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Primitive(erl_pid.clone())));
+                                finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             Ok(crate::process_kernel::RunningSelectedPortSettlement::ClassicBirth(pending)) => {
                                 task.pending_resident_materialization.set(Some(
@@ -10007,6 +10028,10 @@ impl Scheduler {
 
             if let Some(callback) = selected_classic_birth_callback.borrow_mut().take() {
                 let (pid, progress) = match callback {
+                    SelectedClassicPostlease::Primitive(pid) => {
+                        let progress = self.kernel.advance_selected_primitive_port_connect(&pid);
+                        (pid, progress)
+                    }
                     SelectedClassicPostlease::Birth(pid) => {
                         let progress = self.kernel.advance_selected_classic_birth(&pid, &mut self.io.port_table, Arc::clone(&self.env.inet_monitor_registry));
                         (pid, progress)

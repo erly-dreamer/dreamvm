@@ -763,6 +763,7 @@ pub(crate) fn classic_tcp_listen_plan(
 pub(crate) fn classic_tcp_accept_plan(
     listener: &dreamvm_term::ResourceRef,
     timeout: Option<u64>,
+    context: crate::classic_birth::ClassicBirthContext,
 ) -> Result<
     (
         ClassicTcpBirthPlan,
@@ -783,8 +784,6 @@ pub(crate) fn classic_tcp_accept_plan(
             )
         })
         .map_err(|_| crate::classic_birth::ClassicBirthFailure::Error(atom_closed()))?;
-    let context = crate::classic_birth::ClassicBirthContext::capture()
-        .map_err(crate::classic_birth::ClassicBirthFailure::Raise)?;
     let meta = SelectedTcpAcceptMeta {
         activity: None,
         identity: None,

@@ -2600,6 +2600,16 @@ pub enum HostOp {
 
 #[derive(Debug)]
 pub enum ResidentHostOp {
+    /// Complete the same original target-ordered primitive connect request.
+    #[doc(hidden)]
+    PrimitivePortConnectCompleted {
+        /// Original invoking instruction, not an executable capability.
+        resume_ip: usize,
+        /// Full canonical port qualified by the original task purpose.
+        port: dreamvm_term::Port,
+        /// Once-only accepted effect and original contained observer incident.
+        outcome: dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome,
+    },
     /// Complete the original parked classic socket birth. The scheduler must
     /// qualify the retained request IP and full Port before accepting this owner.
     /// The enclosing resident envelope supplies exact PID generation and lane.
@@ -2817,6 +2827,12 @@ impl ResidentHostOp {
     #[must_use]
     pub fn into_host_op(self, pid: Pid) -> HostOp {
         match self {
+            Self::PrimitivePortConnectCompleted { outcome, .. } => {
+                if let Err(incident) = outcome.retire() {
+                    retire_primitive_connect_incident(incident);
+                }
+                panic!("primitive connect completion requires its original task terminal")
+            }
             Self::ClassicBirthCompleted { result, .. } => {
                 retire_classic_birth_result(result);
                 panic!("classic birth completion requires its original task terminal")
@@ -2948,6 +2964,11 @@ impl ResidentHostOp {
             ack.complete(Err(ProcessEffectError::ProcessGone));
         };
         match self {
+            Self::PrimitivePortConnectCompleted { outcome, .. } => {
+                if let Err(incident) = outcome.retire() {
+                    retire_primitive_connect_incident(incident);
+                }
+            }
             Self::ClassicBirthCompleted { result, .. } => retire_classic_birth_result(result),
             Self::ReplySource { source, .. } => retire_selected_node_reply_source(source),
 
@@ -3018,6 +3039,14 @@ impl ResidentHostOp {
                 retire_selected_hosted_exit_source(source);
             }
         }
+    }
+}
+
+fn retire_primitive_connect_incident(incident: Box<dyn std::any::Any + Send>) {
+    if let Err(secondary) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+    {
+        std::mem::forget(secondary);
     }
 }
 

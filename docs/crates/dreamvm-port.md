@@ -666,3 +666,10 @@ Live graph row, and temporarily upgrades the typed weak resource inside that
 loan. Its completion carries actual acceptance and profile capture so origin
 publication cannot replay the owner effect. Caller parking and target signal
 service must join this foundation before ordinary classic birth activates.
+
+The original selected Live index records the immutable table home together
+with its Port and link cohort. Birth reservation captures that home before
+host effects, and publication exposes it only with the same canonical row.
+Foreign, sealed and unpublished identities have no live route. Removal also
+removes the route. This scalar does not lend a row or route an operation by
+itself; cross-home operation transport remains a separate required consumer.

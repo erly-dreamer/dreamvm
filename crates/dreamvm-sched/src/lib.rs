@@ -117,6 +117,8 @@ compile_error!("enable either the `native-processes` feature or the additive `be
 #[cfg(feature = "beam")]
 mod classic_datagram;
 mod host_attachment;
+#[cfg(feature = "beam")]
+mod primitive_port_connect;
 mod process_kernel;
 // The resident store is the scheduler's selected resident-ownership and
 // runnable-lane authority.

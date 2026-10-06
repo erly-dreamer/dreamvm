@@ -2064,7 +2064,8 @@ impl Scheduler {
                 pid,
                 Some(true),
                 &mut self.io.port_table,
-            );
+                &self.env.socket_delivery_registry,
+);
             // A selected owner exit can retain the resident while terminal
             // preparation retries. Terminal selection prevents bytecode
             // resumption; physical presence must not publish an ordinary wake.
@@ -2286,13 +2287,15 @@ impl Scheduler {
                 pid,
                 Some(true),
                 &mut self.io.port_table,
-            );
+                &self.env.socket_delivery_registry,
+);
         } else {
             self.kernel.drain_selected_process_signals_with_ports(
                 pid,
                 Some(false),
                 &mut self.io.port_table,
-            );
+                &self.env.socket_delivery_registry,
+);
         }
 
         if self
@@ -3198,7 +3201,9 @@ impl Scheduler {
     /// interpreter loop of its own. Rust hosts and fibers share this path.
     fn drain_native_process_signals(&mut self, pid: &DreamPid) {
         self.kernel
-            .drain_selected_process_signals_with_ports(pid, None, &mut self.io.port_table);
+            .drain_selected_process_signals_with_ports(pid, None, &mut self.io.port_table,
+                &self.env.socket_delivery_registry,
+);
 
         if self.kernel.resident_has_pending_relationship_trace(pid)
             || self
@@ -4014,6 +4019,10 @@ impl Scheduler {
                 op,
             } => {
                 let op = match op {
+                    dreamvm_node_substrate::ResidentHostOp::PrimitivePortConnectCompleted { resume_ip, port, outcome } => {
+                        self.kernel.accept_primitive_port_connect_completion(subject, generation, resume_ip, port, outcome);
+                        return;
+                    }
                     dreamvm_node_substrate::ResidentHostOp::ClassicBirthCompleted {
                         resume_ip, port, result,
                     } => {
@@ -7060,7 +7069,8 @@ impl Scheduler {
                 to,
                 None,
                 &mut self.io.port_table,
-            );
+                &self.env.socket_delivery_registry,
+);
             let older_prefix_pending = self
                 .kernel
                 .with_resident(to, |process| {
@@ -7269,7 +7279,8 @@ impl Scheduler {
             target_pid,
             None,
             &mut self.io.port_table,
-        );
+            &self.env.socket_delivery_registry,
+);
         let older_prefix_pending = self
             .kernel
             .with_resident(target_pid, |process| {
@@ -12738,7 +12749,8 @@ mod selected_apply_route_fail_close_tests {
             &source,
             None,
             &mut scheduler.io.port_table,
-        );
+            &scheduler.env.socket_delivery_registry,
+);
         let messages = take_mailbox_messages(&mut scheduler, &source);
         assert!(
             messages.iter().any(|message| matches!(message,
