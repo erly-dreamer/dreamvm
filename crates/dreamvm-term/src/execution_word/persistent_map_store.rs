@@ -18991,7 +18991,7 @@ impl PersistentMapStore {
         Ok(pairs)
     }
 
-    fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
 

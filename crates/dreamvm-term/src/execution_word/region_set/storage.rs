@@ -33213,7 +33213,7 @@ impl RegionSetOwner {
             // has no key/value roots, hence no Fragment or nested Store edge
             // that could retain an external lease. Its order lineage retains
             // only scalar positions, so no census scratch is needed.
-            && (replacement_store.len() == 0
+            && (replacement_store.is_empty()
                 || replacement_store
                     .external_lease_census()
                     .map_err(map_map_update_point_persistent_rejection)?
