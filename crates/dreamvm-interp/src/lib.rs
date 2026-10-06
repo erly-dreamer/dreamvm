@@ -20612,6 +20612,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         same_owner: bool,
     ) -> Result<(), ResidentEtsFailure> {
         let Some(holder) = self.resident_ets.as_ref() else {
+            eprintln!("ETS_STALE absent-holder ip={} request={request:?}", self.ip);
             return Err(ResidentEtsFailure::StaleRequest);
         };
         if self.ip != request.resume_ip
@@ -20623,6 +20624,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || holder.destination != request.destination
             || !self.prepared_operand_destination_matches(Register::X(0), request.destination)
         {
+            eprintln!(
+                "ETS_STALE geometry ip={} request={request:?} same_owner={} generation={} holder_ip={} operation={:?} holder_owner={} destination={} x0_destination={}",
+                self.ip,
+                same_owner,
+                holder.generation,
+                holder.resume_ip,
+                holder.operation,
+                holder.owner.same_dispatch_owner(&request.owner),
+                holder.destination == request.destination,
+                self.prepared_operand_destination_matches(Register::X(0), request.destination),
+            );
             return Err(ResidentEtsFailure::StaleRequest);
         }
         Ok(())
@@ -20635,6 +20647,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         registry: Arc<ResidentEtsRegistry>,
     ) -> Result<(), ResidentEtsFailure> {
         if self.resident_ets.is_some() {
+            eprintln!(
+                "ETS_STALE begin-existing-holder ip={} requested={operation:?} existing={:?}",
+                self.ip,
+                self.resident_ets.as_ref().map(|holder| holder.operation)
+            );
             return Err(ResidentEtsFailure::StaleRequest);
         }
         let next_generation = self
