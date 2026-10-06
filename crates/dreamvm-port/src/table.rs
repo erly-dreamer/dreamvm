@@ -6102,20 +6102,18 @@ impl PortTable {
     ) -> Result<PreparedPortDemonitor<'_>, PortIdentityError> {
         self.require_local_pid(observer)?;
         let mut prepared = self.prepare_port_demonitor(Some(port), mref, flush)?;
-        if let (Some(id), Some(position)) = (prepared.port_id, prepared.monitor_position) {
-            if prepared.table.monitored_by.get(&id)
+        if let (Some(id), Some(position)) = (prepared.port_id, prepared.monitor_position)
+            && prepared.table.monitored_by.get(&id)
                 .and_then(|monitors| monitors.get(position))
                 .is_none_or(|monitor| &monitor.observer != observer)
-            {
-                prepared.monitor_position = None;
-            }
+        {
+            prepared.monitor_position = None;
         }
-        if let Some(position) = prepared.pending_down_position {
-            if prepared.table.pending_monitor_downs.get(position)
+        if let Some(position) = prepared.pending_down_position
+            && prepared.table.pending_monitor_downs.get(position)
                 .is_none_or(|down| &down.observer != observer)
-            {
-                prepared.pending_down_position = None;
-            }
+        {
+            prepared.pending_down_position = None;
         }
         Ok(prepared)
     }
