@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-06T18:20:49Z"
-git_commit       = "7087926901a7424bd2f889670bcf39ad990a7beb"
+generated_at     = "2026-10-06T19:55:48Z"
+git_commit       = "9b07c557a2c4a49f9e6d242ba8835b4ff141136a"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -271,7 +271,7 @@ native_get_state_probe = "819adb38a5e00b13a4ea6ca740c4de171b17f5253c830b5ee30aaf
 native_ho_native_callback = "6080b8eb659f23c543273d1f3d749d5bae8f0d9a5e6a2f0e1d0d6f85c8f75521"
 native_ho_native_target = "df0059009a74c243a7629d2c2a3f2fc7d1caedbba6618530a84015fcee47d4fe"
 native_records = "7dda7bca27da22e92af339f54eea782885d11c5ea4352cffa1a9b2b25b97994b"
-native_spawn_contract = "82fc53516fdef50c693c1f3fc91ee75da61ebf845ae31af1910c7b46969b4bc6"
+native_spawn_contract = "ef911659b9f052c2c1303cd64ffb414100b601f729b215624ae67626ff93f1aa"
 native_wrapper_call = "d11ecec92c6a462736bca7960359659e44acc34b14b1a52918fca5b3487d3804"
 nested_ho_bif_test = "f8832c1c170937f599cef3e1c96190efc62fe4936919a69e3b9fa876d0a6ee43"
 nested_receive_saveptr = "2a94d982eaa49c6319f6d1c0a6c9b803260e632c4b96d3f59d58211adb0fa9dc"
@@ -393,8 +393,8 @@ subsys_socket = "d2bd8b6f44271e80ba09202a14eca1aa060304e2e26ad16724c9f401a41d023
 subsys_timers = "30df41dabff485192f5b69f2b64d05e51abfcd23722015ec5449df8a739f0f9d"
 subsys_tls = "5124eb19ac3f95ebc17829f3af83e7a36b31f1bde7b7921cfdecd39bfc883b7f"
 subsys_zlib = "3a130bf9c8411830b26c26ab09320ca79ef431b1be012b0b091c87a84bf8f302"
-sup_infinity_accept_child = "06e06d0ac65ba976df521d2a8b33c917bbba661cdfee9fc26aefa5e837add115"
-sup_infinity_accept_driver = "85495fb60d57124fe71aebe616c4da5871ed14fd1459068187797810621b6776"
+sup_infinity_accept_child = "223a659dca84c591f59ff34571683d0c91112eea44d0173193299bc2212fed19"
+sup_infinity_accept_driver = "e6a374f39090b29987e2bfa16a83fde89c834ce41f7722155272096853008909"
 sup_infinity_accept_sup = "dba0c15bd8bf6deb79b8dd5310cb0264c65b226ef9d4409231ef08373f75cc0e"
 supervisor_bridge_driver = "3f2ad6b05f2784f5779ef1cf8a981ccb6b979c88062bf9b52fc9f2c8c629c425"
 sys_adv_driver = "cbc81a1ce9a3dca3881d8f9d59ceace6b5e220de1e7cda3ed54e48cb0dfe58a6"
