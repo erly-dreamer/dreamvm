@@ -72,8 +72,47 @@ udp() ->
     p("udp_reject_negative_priority", fun() -> inet:setopts(U, [{priority, -1}]) end),
     p("udp_priority_after_reject",
       fun() -> {inet:getopts(U, [priority]), raw_priority(U)} end),
+    p("udp_raw_caller_tags", fun() -> udp_raw_caller_tags(U) end),
     catch gen_udp:close(U),
     ok.
+
+%% inet_drv frames caller bytes with a uint16 length. The driver accepts an
+%% arbitrary external term and ignores bytes after its first decoded term.
+%% Invalid external terms suppress the reply without cancelling the datagram.
+udp_raw_caller_tags(U) ->
+    {ok, Port} = inet:port(U),
+    Tag = {udp_tag, self(), [1,2]},
+    External = term_to_binary(Tag),
+    Direct = erlang:port_command(U, udp_raw_command(Port, External, <<1>>)),
+    First = {Direct, udp_raw_reply(U, Tag), udp_raw_payload(U)},
+    Trailing = <<External/binary, 255>>,
+    Message = {self(), {command, udp_raw_command(Port, Trailing, <<2>>)}},
+    Bang = (U ! Message) =:= Message,
+    Second = {Bang, udp_raw_reply(U, Tag), udp_raw_payload(U)},
+    Empty = erlang:port_command(U, udp_raw_command(Port, <<>>, <<3>>)),
+    Third = {Empty, udp_raw_payload(U), udp_raw_no_reply(U)},
+    Invalid = erlang:port_command(U, udp_raw_command(Port, <<131,255>>, <<4>>)),
+    Fourth = {Invalid, udp_raw_payload(U), udp_raw_no_reply(U)},
+    {First, Second, Third, Fourth, erlang:port_info(U) =/= undefined}.
+
+udp_raw_command(Port, Tag, Data) ->
+    [<<(byte_size(Tag)):16>>, Tag, <<1, Port:16, 127,0,0,1, 0:32>>, Data].
+
+udp_raw_reply(U, Tag) ->
+    receive {inet_reply, U, Reply, Tag} -> Reply
+    after 2000 -> reply_timeout
+    end.
+
+udp_raw_payload(U) ->
+    case gen_udp:recv(U, 0, 2000) of
+        {ok, {_, _, Data}} -> Data;
+        Other -> Other
+    end.
+
+udp_raw_no_reply(U) ->
+    receive {inet_reply, U, _, _} -> unexpected_reply
+    after 20 -> none
+    end.
 
 tcp_listen() ->
     {ok, L} = gen_tcp:listen(0, [binary, {active, false},
