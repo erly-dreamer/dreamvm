@@ -70888,6 +70888,11 @@ impl ProcessKernel {
         };
         match op {
             // Native-only kernels have no canonical classic Port producer.
+            HostOp::SelectedPortHome(request) => {
+                if let Err(incident) = request.retire() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
             HostOp::ClassicDriverFailed { .. } => {}
             HostOp::OffVmSendSource { from, dest, source } => {
                 self.accept_selected_off_vm_send(from, dest, source)
