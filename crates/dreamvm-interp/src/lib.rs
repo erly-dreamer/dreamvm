@@ -8222,6 +8222,10 @@ pub fn prepare_classic_birth_recipe(
 /// settlement opens the sole running root inventory.
 #[doc(hidden)]
 #[must_use = "a resident port call recipe must settle or retire"]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "retain the complete lexical birth recipe before fallible scheduler admission"
+)]
 pub enum ResidentPortCallRecipe {
     /// Parsed dormant classic socket birth. The original X-prefix remains rooted
     /// until the scheduler admits its canonical seat and publishes the result.
