@@ -34,6 +34,20 @@ impl SelectedNativeChildFactories for CompiledFactories {
     fn runtime(&self) -> Handle {
         self.runtime.clone()
     }
+    fn classify_admission(
+        &self,
+        error: dreamvm_sched::ChildSpawnError,
+    ) -> SelectedNativeChildFailure {
+        match error.downcast::<crate::SpawnError>() {
+            Ok(error) => match *error {
+                crate::SpawnError::InitFailed { reason } => {
+                    SelectedNativeChildFailure::Reason(reason)
+                }
+                error => SelectedNativeChildFailure::Admission(Box::new(error)),
+            },
+            Err(error) => SelectedNativeChildFailure::Admission(error),
+        }
+    }
     fn prepare(
         &self,
         type_name: &Atom,

@@ -74,6 +74,10 @@ pub struct SelectedNativeChildPlan {
 pub trait SelectedNativeChildFactories: Send + Sync {
     /// Original VM runtime used only for offlease factory and initialization work.
     fn runtime(&self) -> tokio::runtime::Handle;
+    /// Preserve service-specific admission reasons in their canonical term owner.
+    fn classify_admission(&self, error: ChildSpawnError) -> SelectedNativeChildFailure {
+        SelectedNativeChildFailure::Admission(error)
+    }
     /// Prepare one consuming plan, or return its exact arguments on refusal.
     fn prepare(
         &self,

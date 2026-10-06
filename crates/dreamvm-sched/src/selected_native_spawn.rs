@@ -12,7 +12,7 @@ use std::sync::Arc;
 pub(crate) enum NativeSpawnFailure {
     Factory(SelectedNativeChildFactoryRefusal),
     Child(SelectedNativeChildFailure),
-    Unavailable,
+    Unavailable(OwnedTerm),
 }
 
 /// Exact async child source, separate from the original thread-bound BIF call.
@@ -95,7 +95,7 @@ impl PendingResidentNativeSpawn {
                                     )),
                                 },
                                 Ok(Err(error)) => Err(NativeSpawnFailure::Child(
-                                    SelectedNativeChildFailure::Admission(error),
+                                    source.factories.classify_admission(error),
                                 )),
                                 Err(_) => Err(NativeSpawnFailure::Child(
                                     SelectedNativeChildFailure::Interrupted,
@@ -191,7 +191,7 @@ pub(crate) fn prepare_native_spawn_output(
     } else {
         match outcome {
             Ok(claim) => NativeSpawnOutput::Success(claim.pid().clone()),
-            Err(NativeSpawnFailure::Unavailable) => NativeSpawnOutput::FailureAtom("notsup"),
+            Err(NativeSpawnFailure::Unavailable(_)) => NativeSpawnOutput::FailureAtom("notsup"),
             Err(NativeSpawnFailure::Factory(failure)) => {
                 NativeSpawnOutput::FailureAtom(match failure.kind {
                     crate::SelectedNativeChildFactoryRefusalKind::UnknownType => {

@@ -58287,12 +58287,7 @@ impl ProcessKernel {
                     });
                 } else {
                     // Keep the original graph through error publication and postlease retirement.
-                    pending.phase = Phase::Complete(Err(Failure::Factory(
-                        crate::SelectedNativeChildFactoryRefusal {
-                            arguments,
-                            kind: crate::SelectedNativeChildFactoryRefusalKind::UnknownType,
-                        },
-                    )));
+                    pending.phase = Phase::Complete(Err(Failure::Unavailable(arguments)));
                 }
             }
             Phase::Running { mut result } => match result.try_recv() {
