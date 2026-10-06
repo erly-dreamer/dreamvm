@@ -1746,3 +1746,11 @@ inet:getopts. Its Port guard retains the primitive function-clause origin,
 and closed Ports validate option syntax before returning driver einval.
 This supplies the loaded close wrapper's linger query; its subscription
 control uses the separate original one-shot completion described above.
+
+Canonical classic raw TCP commands retain the original caller envelope and
+same-resource packet and timeout inputs before callback admission. The shared
+caller-tag decoder and notice route serve both TCP and UDP. The existing TCP
+writer accounts the original command envelope and framed payload separately;
+response build refusal never repeats an accepted write. Send timeout closure
+retains OTP's distinction between descriptor close and active port exit, with
+closed delivery ordered before canonical port retirement.

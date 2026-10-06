@@ -84,6 +84,12 @@
 mod address;
 mod classic_birth;
 mod classic_port;
+mod classic_command;
+#[doc(hidden)]
+pub use classic_command::{
+    ClassicDriverCommandDisposition, PreparedClassicDriverCommand,
+    PreparedClassicTcpCommand, prepare_classic_tcp_command,
+};
 #[doc(hidden)]
 pub use classic_birth::{
     ClassicBirthContext, ClassicBirthFailure, ClassicBirthPlan, ClassicBirthRegistry,

@@ -955,7 +955,7 @@ pub(crate) fn lookup_socket(rref: &dreamvm_term::ResourceRef) -> Option<Resource
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn io_error_atom(e: &std::io::Error) -> erly_symbols::Atom {
+pub(crate) fn io_error_atom(e: &std::io::Error) -> erly_symbols::Atom {
     // Prefer the errno the host actually set. `std::io::ErrorKind` is coarser
     // than `erl_errno_id`: `EPERM` and `EACCES` share `PermissionDenied`, so
     // deciding on the kind alone renamed an `EPERM` -- what `setns(2)` answers

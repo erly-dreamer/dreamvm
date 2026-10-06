@@ -4043,20 +4043,26 @@ impl Scheduler {
         Ok((terminal(), first))
     }
 
-    /// Close the original UDP Port independently of its command caller.
+    /// Settle the original classic driver independently of its command caller.
     /// Reserve the complete link cohort before withdrawing the live driver.
-    fn apply_classic_datagram_failure(&mut self, port: DreamPort) {
-        if !matches!(self.io.port_table.classic_datagram_delivery_route(&port), Ok(Some(_))) {
+    fn apply_classic_driver_failure(&mut self, port: DreamPort, reason: Option<Atom>, emit_closed: bool) {
+        if !matches!(self.io.port_table.classic_driver_delivery_route(&port), Ok(Some(_))) {
+            return;
+        }
+        if emit_closed {
+            self.kernel.retain_pending_classic_driver_failure(port, reason, emit_closed);
+            self.arm_selected_native_continuation_retry();
             return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            self.kernel.retain_pending_classic_datagram_failure(port);
+            self.kernel.retain_pending_classic_driver_failure(port, reason, emit_closed);
             self.arm_selected_native_continuation_retry();
             return;
         };
-        let reason = OwnedTerm::portable_atom(Atom::known("einval"));
+        let Some(close_reason) = reason.clone() else { return; };
+        let close_reason = OwnedTerm::portable_atom(close_reason);
         let prepared = match dreamvm_port::prepare_port_exit_owned(
-            port.clone(), reason, &mut self.io.port_table,
+            port.clone(), close_reason, &mut self.io.port_table,
         ) {
             Ok(dreamvm_port::SelectedPortExitPreparation::Live(prepared)) => prepared,
             Ok(missing @ dreamvm_port::SelectedPortExitPreparation::Missing(_)) => {
@@ -4070,7 +4076,7 @@ impl Scheduler {
                 if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))) {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
-                self.kernel.retain_pending_classic_datagram_failure(port);
+                self.kernel.retain_pending_classic_driver_failure(port, reason, emit_closed);
                 self.arm_selected_native_continuation_retry();
                 return;
             }
@@ -4083,7 +4089,7 @@ impl Scheduler {
                 if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(prepared))) {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
-                self.kernel.retain_pending_classic_datagram_failure(port);
+                self.kernel.retain_pending_classic_driver_failure(port, reason, emit_closed);
                 self.arm_selected_native_continuation_retry();
                 return;
             }
@@ -4489,20 +4495,15 @@ impl Scheduler {
                     Err(Error::SystemLimit) => return Err(Call::CommandSource { data, policy, return_role }),
                     Err(error) => return Ok(retire_source(terminal(Err(error)), data)),
                 };
-                match self.io.port_table.classic_datagram_delivery_route(port) {
+                match self.io.port_table.classic_driver_delivery_route(port) {
                     Ok(Some(_)) => {
-                        let command = match self.io.port_table.prepare_classic_datagram_command_owned(port, decoded) {
+                        let command = match self.io.port_table.prepare_classic_driver_command_owned(port, decoded) {
                             Ok(command) => command,
                             Err(_) => return Ok(retire_source(terminal(Err(Error::Badarg)), data)),
                         };
                         (ClassicDatagramPreparation::new(command, self.io.port_table.identity_domain().clone()), return_role, data)
                     }
                     Ok(None) => {
-                        // TCP's raw driver callback is the next joined consumer;
-                        // do not misroute its canonical seat through the OS writer.
-                        if self.io.port_table.classic_port_locator(port).ok().flatten().is_some() {
-                            return Err(Call::CommandSource { data, policy, return_role });
-                        }
                         let result = dreamvm_port::invoke_resident_port_call(
                             dreamvm_port::ResidentPortCall::Command {
                                 port: port.clone(), data: decoded, policy, return_role,
@@ -4544,11 +4545,11 @@ impl Scheduler {
         }
         if preparation.prepare_payload().is_err() { return Err(retry!(preparation)); }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else { return Err(retry!(preparation)); };
-        let activity = match preparation.activity_source().expect("canonical UDP has original profile source").reserve() {
+        let activity = match preparation.activity_source().expect("canonical classic driver has original profile source").reserve() {
             Ok(activity) => activity,
             Err(()) => return Err(retry!(preparation)),
         };
-        let deliveries = match self.io.port_table.classic_datagram_delivery_route(port) {
+        let deliveries = match self.io.port_table.classic_driver_delivery_route(port) {
             Ok(Some(deliveries)) => deliveries,
             _ => return Ok(retire_source(terminal(Err(Error::Badarg)), source)),
         };
@@ -4562,7 +4563,7 @@ impl Scheduler {
             dreamvm_port::ResidentPortReturnRole::True => Plan::Bool(true),
             dreamvm_port::ResidentPortReturnRole::False => Plan::Bool(false),
             dreamvm_port::ResidentPortReturnRole::Argument(ordinal) => Plan::Argument(ordinal),
-            dreamvm_port::ResidentPortReturnRole::Atom => unreachable!("raw UDP has no lower fixed-atom return"),
+            dreamvm_port::ResidentPortReturnRole::Atom => unreachable!("raw classic driver has no lower fixed-atom return"),
         };
         let callback = crate::classic_datagram::prepare_classic_datagram_callback(
             preparation, notice, activity, &runtime, self.host_op_sender(), port.clone(),
@@ -4577,6 +4578,73 @@ impl Scheduler {
         Ok((result, incident))
     }
 
+    #[allow(clippy::result_large_err, reason = "refusal retains the original Home observation")]
+    fn settle_original_home_port_observation(
+        &mut self,
+        port: &DreamPort,
+        actor: &DreamPid,
+        call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
+    ) -> Result<(dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
+        Option<Box<dyn std::any::Any + Send>>),
+        dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall> {
+        use dreamvm_node_substrate::selected_port_home::{SelectedPortHomeCall as Call,
+            SelectedPortHomeResult as ResultSource, SelectedPortHomeTerminal};
+        use dreamvm_port::{ResidentPortCall, ResidentPortCallError as Error, ResidentPortSettlementPlan as Plan};
+        let terminal = |plan| ResultSource::Call(Ok(SelectedPortHomeTerminal::try_new(plan)
+            .unwrap_or_else(|_| unreachable!("an observed Home result has no deferred effect"))));
+        if matches!(&call, Call::Call(ResidentPortCall::Unlink { .. })) {
+            let prepared = match self.io.port_table.prepare_port_unlink(port, actor) {
+                Ok(prepared) => prepared,
+                Err(dreamvm_port::PortIdentityError::Storage) => return Err(call),
+                Err(_) => return Ok((ResultSource::Call(Err(Error::Badarg)), None)),
+            };
+            let (_, sources) = prepared.commit_contained();
+            let incident = sources.retire().err();
+            return Ok((terminal(Plan::Bool(true)), incident));
+        }
+        let activity = match self.io.port_table.prepare_port_info_activity(port) {
+            Ok(activity) => activity,
+            Err(dreamvm_port::PortIdentityError::Storage) => return Err(call),
+            Err(_) => return Ok((ResultSource::Call(Err(Error::Badarg)), None)),
+        };
+        let plan = match &call {
+            Call::InfoInvalidItem => {
+                if activity.is_none() { Plan::Atom(Atom::known("undefined")) }
+                else { Plan::Atom(Atom::known("badarg")) }
+            }
+            Call::Call(ResidentPortCall::Info { item, .. }) => {
+                let name = self.kernel.services.name_of_port(port);
+                match self.io.port_table.selected_port_info_plan(port, *item, name) {
+                    Ok(plan) => Plan::Build(plan),
+                    Err(dreamvm_port::PortIdentityError::Storage) => return Err(call),
+                    Err(_) => return Ok((ResultSource::Call(Err(Error::Badarg)), None)),
+                }
+            }
+            Call::Call(ResidentPortCall::GetData { .. }) => {
+                match self.io.port_table.selected_port_data_plan(port) {
+                    Ok(Some(plan)) => Plan::Build(plan),
+                    Ok(None) => return Ok((ResultSource::Call(Err(Error::Badarg)), None)),
+                    Err(dreamvm_port::PortIdentityError::Storage) => return Err(call),
+                    Err(_) => return Ok((ResultSource::Call(Err(Error::Badarg)), None)),
+                }
+            }
+            _ => return Err(call),
+        };
+        // Activation and inactive token retirement are independent. No table
+        // snapshot loan remains, and the immutable result source stays retained.
+        let mut incident = None;
+        if let Some(activity) = activity {
+            if let Err(first) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| activity.activate())) {
+                incident = Some(first);
+            }
+            if let Err(later) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity))) {
+                if incident.is_none() { incident = Some(later); }
+                else { crate::host_attachment::retire_panic_contained(later); }
+            }
+        }
+        Ok((terminal(plan), incident))
+    }
+
     fn apply_original_home_port_request(
         &mut self,
         request: dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
@@ -4588,6 +4656,29 @@ impl Scheduler {
             port, resume_ip, call, completion,
         } = request;
         let call = match call {
+            call @ (SelectedPortHomeCall::InfoInvalidItem
+                | SelectedPortHomeCall::Call(dreamvm_port::ResidentPortCall::Info { .. }
+                    | dreamvm_port::ResidentPortCall::GetData { .. }
+                    | dreamvm_port::ResidentPortCall::Unlink { .. })) => {
+                match self.settle_original_home_port_observation(&port, completion.pid(), call) {
+                    Err(call) => {
+                        self.kernel.retain_pending_port_home(
+                            dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                                port, resume_ip, call, completion,
+                            });
+                        self.arm_selected_native_continuation_retry();
+                    }
+                    Ok((result, incident)) => {
+                        let result = SelectedPortHomeCompletion { port, resume_ip, result, incident };
+                        if let Err(rejected) = completion.send_recovering(
+                            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result)) {
+                            rejected.into_op().reject_process_gone();
+                        }
+                        drop(completion);
+                    }
+                }
+                return;
+            }
             call @ (SelectedPortHomeCall::CommandSource { .. } | SelectedPortHomeCall::DatagramPreparing { .. }) => {
                 match self.settle_original_home_port_command(&port, completion.pid(), call) {
                     Err(call) => {
@@ -4861,7 +4952,7 @@ impl Scheduler {
         };
         match op {
             HostOp::SelectedPortHome(request) => self.apply_original_home_port_request(request),
-            HostOp::ClassicDatagramFailed { port } => self.apply_classic_datagram_failure(port),
+            HostOp::ClassicDriverFailed { port, reason, emit_closed } => self.apply_classic_driver_failure(port, reason, emit_closed),
             // Fire-and-forget send (OTP `!`). Local targets land in a mailbox +
             // wakeup; remote targets route onto the existing `pending_dist_sends`
             // queue the daemon already flushes.

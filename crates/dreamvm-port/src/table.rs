@@ -623,6 +623,12 @@ pub struct PreparedPortInfoActivity {
 }
 
 impl PreparedPortInfoActivity {
+    /// Record this original callback while retaining its token for separate retirement.
+    #[doc(hidden)]
+    pub fn activate(&self) -> bool {
+        self.profile_activity.activate()
+    }
+
     /// Record the immediate callback after the destination installs.
     pub fn commit(self) -> bool {
         self.profile_activity.activate()
@@ -1343,6 +1349,28 @@ pub enum SelectedPortCommandPreparation<'table> {
 }
 
 impl PreparedPortUnlink<'_> {
+    /// Commit the admitted unlink while retaining observer sources for retirement.
+    #[doc(hidden)]
+    pub fn commit_contained(self) -> (bool, SelectedPortRetirement) {
+        let Self { table, port_id, remove, caller, profile_activity } = self;
+        let activation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            profile_activity.as_ref().is_some_and(|activity| activity.activate())
+        }));
+        let (captured, observer_incident) = match activation {
+            Ok(captured) => (captured, None),
+            Err(incident) => (profile_activity.as_ref().is_some_and(|activity|
+                activity.captured_activation()), Some(incident)),
+        };
+        if remove {
+            let removed = table.id_gen.unlink_selected_port(port_id, &caller);
+            debug_assert!(removed, "an admitted unlink removes the original endpoint");
+        }
+        (captured, SelectedPortRetirement {
+            port_data: None, classic_resource: None, close_incident: None,
+            observer_incident, observer_activity: profile_activity,
+        })
+    }
+
     /// Remove the exact owner link without allocation or failure.
     /// Returns whether the committed callback captured a profile edge.
     pub fn commit(self) -> bool {
@@ -4582,6 +4610,50 @@ impl PortTable {
         };
         dreamvm_bif_inet::prepare_classic_udp_command(&resource.as_resource_ref(), data)
             .map_err(|data| (crate::ResidentPortCommandError::Badarg, data))
+    }
+
+    /// Prepare one original classic TCP or UDP vector from its exact Live seat.
+    /// Pending and unrelated driver rows never enter this callback source.
+    ///
+    /// # Errors
+    /// Returns the unchanged original bytes before any callback effect.
+    #[doc(hidden)]
+    pub fn prepare_classic_driver_command_owned(
+        &self,
+        port: &DreamPort,
+        data: Vec<u8>,
+    ) -> Result<dreamvm_bif_inet::PreparedClassicDriverCommand,
+        (crate::ResidentPortCommandError, Vec<u8>)>
+    {
+        let id = match self.require_local_port(port) {
+            Ok(id) => id,
+            Err(_) => return Err((crate::ResidentPortCommandError::Badarg, data)),
+        };
+        let Some(ClassicPortSeat::Live { resource, .. }) = self.classic_ports.get(&id) else {
+            return Err((crate::ResidentPortCommandError::Badarg, data));
+        };
+        let source = resource.as_resource_ref();
+        if resource.datagram_delivery_route().is_some() {
+            dreamvm_bif_inet::prepare_classic_udp_command(&source, data)
+                .map(dreamvm_bif_inet::PreparedClassicDriverCommand::from)
+                .map_err(|data| (crate::ResidentPortCommandError::Badarg, data))
+        } else {
+            dreamvm_bif_inet::prepare_classic_tcp_command(&source, data)
+                .map(dreamvm_bif_inet::PreparedClassicDriverCommand::from)
+                .map_err(|data| (crate::ResidentPortCommandError::Badarg, data))
+        }
+    }
+
+    /// Borrow the original same-VM callback notice route for any classic driver.
+    #[doc(hidden)]
+    pub fn classic_driver_delivery_route(
+        &self, port: &DreamPort,
+    ) -> Result<Option<Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>>, PortIdentityError> {
+        let id = self.require_local_port(port)?;
+        Ok(match self.classic_ports.get(&id) {
+            Some(ClassicPortSeat::Live { resource, .. }) => Some(resource.delivery_registry()),
+            _ => None,
+        })
     }
 
     /// Prepare one selected command without queue, driver, or accounting work.

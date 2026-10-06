@@ -2141,11 +2141,15 @@ pub enum HostOp {
     #[doc(hidden)]
     SelectedPortHome(crate::selected_port_home::SelectedPortHomeRequest),
 
-    /// Original classic UDP driver failure on its captured Port-table home.
+    /// Original classic driver terminal on its captured Port-table home.
     /// This source-free completion has no caller PID or result-slot authority.
     /// The scheduler qualifies the exact full Port before canonical close.
     #[doc(hidden)]
-    ClassicDatagramFailed { port: dreamvm_term::Port },
+    ClassicDriverFailed {
+        port: dreamvm_term::Port,
+        reason: Option<erly_symbols::Atom>,
+        emit_closed: bool,
+    },
 
     /// One generation-bound resident effect awaiting owner-side validation.
     Resident {

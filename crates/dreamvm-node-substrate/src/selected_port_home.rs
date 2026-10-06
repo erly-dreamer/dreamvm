@@ -58,7 +58,7 @@ enum CallerTagPreparation {
 /// It owns neither a result cell nor a second request or completion queue.
 #[doc(hidden)]
 pub struct ClassicDatagramPreparation {
-    command: dreamvm_bif_inet::PreparedClassicUdpCommand,
+    command: dreamvm_bif_inet::PreparedClassicDriverCommand,
     identity_domain: dreamvm_term::VmIdentityDomain,
     tag: CallerTagPreparation,
 }
@@ -66,11 +66,11 @@ pub struct ClassicDatagramPreparation {
 impl ClassicDatagramPreparation {
     /// Retain one original command and its exact identity domain.
     pub fn new(
-        command: dreamvm_bif_inet::PreparedClassicUdpCommand,
+        command: impl Into<dreamvm_bif_inet::PreparedClassicDriverCommand>,
         identity_domain: dreamvm_term::VmIdentityDomain,
     ) -> Self {
         Self {
-            command,
+            command: command.into(),
             identity_domain,
             tag: CallerTagPreparation::Start,
         }
@@ -227,7 +227,7 @@ impl ClassicDatagramPreparation {
     pub fn into_parts(
         self,
     ) -> (
-        dreamvm_bif_inet::PreparedClassicUdpCommand,
+        dreamvm_bif_inet::PreparedClassicDriverCommand,
         Option<Arc<SelectedEtfTermBuildRecipe>>,
         bool,
     ) {
@@ -243,6 +243,8 @@ impl ClassicDatagramPreparation {
 #[must_use = "an original home operation must execute or retire after leases"]
 pub enum SelectedPortHomeCall {
     Call(ResidentPortCall),
+    /// Original malformed info item, checked only after observing the Port home.
+    InfoInvalidItem,
     /// Original bang command scalars; the caller retains its message result.
     BangConnect {
         connected: dreamvm_term::Pid,
@@ -254,7 +256,7 @@ pub enum SelectedPortHomeCall {
         policy: ResidentPortCommandPolicy,
         return_role: ResidentPortReturnRole,
     },
-    /// The same original home FIFO head retains the one UDP decode source.
+    /// The same original home FIFO head retains its classic caller-tag decode source.
     DatagramPreparing {
         preparation: ClassicDatagramPreparation,
         return_role: ResidentPortReturnRole,
@@ -278,6 +280,7 @@ pub enum SelectedPortHomeCall {
 impl SelectedPortHomeCall {
     fn matches_port(&self, port: &Port) -> bool {
         match self {
+            Self::InfoInvalidItem => true,
             Self::Control { .. }
             | Self::CommandSource { .. }
             | Self::DatagramPreparing { .. }
@@ -309,6 +312,7 @@ impl SelectedPortHomeCall {
     pub fn retire(self) -> std::thread::Result<()> {
         match self {
             Self::Call(call) => call.retire(),
+            Self::InfoInvalidItem => Ok(()),
             Self::BangConnect { .. } => Ok(()),
             Self::CommandSource { data, .. } => {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data)))

@@ -51923,7 +51923,7 @@ impl Drop for PendingSelectedHostRelationship {
             | HostOp::Unlink { ack: None, .. }
             | HostOp::CommitMonitor { .. }
             | HostOp::CommitLink { .. }
-            | HostOp::ClassicDatagramFailed { .. } => {}
+            | HostOp::ClassicDriverFailed { .. } => {}
             HostOp::SelectedPortHome(request) => {
                 if let Err(incident) = request.retire() {
                     crate::host_attachment::retire_panic_contained(incident);
@@ -69102,10 +69102,10 @@ impl ProcessKernel {
 
     /// Retain the original driver failure at the existing HostOp FIFO head.
     #[cfg(feature = "beam")]
-    pub(crate) fn retain_pending_classic_datagram_failure(&mut self, port: dreamvm_term::Port) {
+    pub(crate) fn retain_pending_classic_driver_failure(&mut self, port: dreamvm_term::Port, reason: Option<erly_symbols::Atom>, emit_closed: bool) {
         assert!(self.pending_selected_host_relationship.is_none());
         self.pending_selected_host_relationship = Some(PendingSelectedHostRelationship(Some(
-            HostOp::ClassicDatagramFailed { port },
+            HostOp::ClassicDriverFailed { port, reason, emit_closed },
         )));
     }
 
@@ -70628,7 +70628,7 @@ impl ProcessKernel {
         };
         match op {
             // Native-only kernels have no canonical classic Port producer.
-            HostOp::ClassicDatagramFailed { .. } => {}
+            HostOp::ClassicDriverFailed { .. } => {}
             HostOp::OffVmSendSource { from, dest, source } => {
                 self.accept_selected_off_vm_send(from, dest, source)
             }

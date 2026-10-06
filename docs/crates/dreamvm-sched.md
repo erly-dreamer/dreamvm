@@ -4688,3 +4688,13 @@ and any first contained incident across caller build refusal. Callback activity
 is withdrawn from the borrowing transaction and observed and retired
 independently, so an observer failure cannot skip an accepted host callback.
 A callback panic carries an incident-only terminal rather than an invented reply.
+
+### Original Home observations
+
+Info and opaque data reads retain their original Home snapshots through
+caller build refusal. The target prepares the actual callback profile token
+before observation and contains activation separately from token retirement.
+A malformed info item remains a scalar marker until the original Home checks
+port presence, so a closed port yields undefined first. Unlink removes the
+original completion caller's endpoint, independently of the connected owner,
+and retires observer sources after its table loan ends.

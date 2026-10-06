@@ -211,6 +211,13 @@ impl PreparedClassicOutputSubscriptions {
 }
 
 impl ClassicPortResource {
+    /// Clone only the original canonical driver's existing notice route.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn delivery_registry(&self) -> std::sync::Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry> {
+        std::sync::Arc::clone(&self.deliveries)
+    }
+
     /// Borrow the captured original UDP delivery route before callback admission.
     #[doc(hidden)]
     pub fn datagram_delivery_route(
