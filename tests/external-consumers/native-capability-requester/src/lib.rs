@@ -1,5 +1,9 @@
 //! One-dependency consumer for DREAM's native process capability.
 
+// Async bodies retain the canonical term and runtime effect graph across
+// await points. Match the documented consumer compiler recursion budget.
+#![recursion_limit = "256"]
+
 use sdk::process::ServiceContext as SvcCtx;
 
 use sdk::process::raw::Context as Ctx;
