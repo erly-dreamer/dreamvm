@@ -1,0 +1,188 @@
+//! Prepared raw SETOPTS for the original classic socket Home head.
+use crate::tcp::{ConnectKernelOpt as K, ParsedActiveOpt, SelectedInetSetOpt as O, SetoptsEntry as A, SoftOptSet as S};
+use dreamvm_resources::socket_delivery::{ActiveMode, PreparedSocketNotice, SocketDeliveryRegistry, SocketKind};
+use dreamvm_term::{Pid, ResourceRef};
+use std::sync::Arc;
+
+#[doc(hidden)]
+pub struct PreparedClassicSetopts {
+    pub(crate) resource: ResourceRef,
+    pub(crate) entries: Vec<(O, Option<PreparedSocketNotice>)>,
+    pub(crate) datagram: bool,
+    pub(crate) malformed: bool,
+}
+impl PreparedClassicSetopts {
+    pub(crate) fn prepare(
+        resource: ResourceRef, deliveries: Arc<SocketDeliveryRegistry>, port: &dreamvm_term::Port,
+        owner: Option<Pid>, datagram: bool, data: &[u8],
+    ) -> Result<Self, ()> {
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(data.len() / 5).map_err(|_| ())?;
+        let mut cursor = data;
+        let mut malformed = false;
+        while cursor.len() >= 5 {
+            let id = cursor[0];
+            let value = i32::from_be_bytes(cursor[1..5].try_into().expect("checked option word"));
+            cursor = &cursor[5..];
+            let option = match parse(id, value, &mut cursor)? {
+                Some(option) => option,
+                None => { malformed = true; break; },
+            };
+            let notice = if matches!(&option, O::Action(A::Active(ParsedActiveOpt::Delta(_)))) {
+                match &owner {
+                    Some(owner) => Some(deliveries.prepare_passive_notice(owner.clone(), port.clone(),
+                        if datagram { SocketKind::Udp } else { SocketKind::Tcp }).map_err(|_| ())?),
+                    None => None,
+                }
+            } else { None };
+            entries.push((option, notice));
+        }
+        // inet_set_opts accepts the incomplete ordinary suffix (len < 5).
+        Ok(Self { resource, entries, datagram, malformed })
+    }
+    fn execute(&mut self) -> Result<(), erly_symbols::Atom> {
+        let einval = erly_symbols::Atom::known("einval");
+        for (option, notice) in &mut self.entries {
+            match option {
+                O::Action(A::Active(update)) => {
+                    if self.datagram {
+                        crate::udp::apply_selected_udp_setopt_with_passive(&self.resource, option, Some(notice))?;
+                    } else {
+                        crate::tcp::selected_tcp_setopt_active_with_passive(&self.resource, *update, Some(notice))?;
+                    }
+                }
+                option if self.datagram => crate::udp::apply_selected_udp_setopt(&self.resource, option)?,
+                option => crate::tcp::selected_tcp_setopt_apply(&self.resource, option)?,
+            }
+        }
+        if self.malformed { Err(einval) } else { Ok(()) }
+    }
+}
+fn take_word(cursor: &mut &[u8]) -> Option<u32> {
+    if cursor.len() < 4 { return None; }
+    let value = u32::from_be_bytes(cursor[..4].try_into().expect("checked option word"));
+    *cursor = &cursor[4..]; Some(value)
+}
+fn parse(id: u8, value: i32, cursor: &mut &[u8]) -> Result<Option<O>, ()> {
+    let boolean = value != 0;
+    let unsigned = value as u32;
+    let soft = |set| O::Action(A::Soft(set));
+    let kernel = |set| O::Kernel(set, None);
+    Ok(Some(match id {
+        0 => kernel(K::ReuseAddr(boolean)), 1 => kernel(K::KeepAlive(boolean)),
+        2 => kernel(K::DontRoute(boolean)),
+        3 => { let Some(seconds) = take_word(cursor) else { return Ok(None); }; kernel(K::Linger(boolean, seconds)) },
+        4 => kernel(K::Broadcast(boolean)),
+        5 => { let mut bytes = Vec::new(); bytes.try_reserve_exact(4).map_err(|_| ())?;
+            bytes.extend_from_slice(&value.to_ne_bytes());
+            kernel(K::Raw { level: libc::SOL_SOCKET, optname: libc::SO_OOBINLINE, value: bytes }) },
+        6 => kernel(K::SendBuffer(unsigned as usize)),
+        7 => O::Kernel(K::RecvBuffer(unsigned as usize), Some(S::RecbufHint(unsigned))),
+        8 => O::Kernel(K::Priority(value), Some(S::Priority(value))),
+        9 => kernel(K::Tos(unsigned)), 10 => kernel(K::NoDelay(boolean)),
+        11 => O::Udp(crate::udp::SelectedUdpSetOpt::MulticastIf(unsigned)),
+        12 => O::Udp(crate::udp::SelectedUdpSetOpt::MulticastTtl(unsigned)),
+        13 => O::Udp(crate::udp::SelectedUdpSetOpt::MulticastLoop(boolean)),
+        16 => kernel(K::Ipv6Only(boolean)), 17 | 18 => kernel(K::ReusePort(boolean)),
+        19 => O::Action(A::Other),
+        20 => soft(S::Buffer(unsigned.max(1))), 21 => soft(S::Header(unsigned)),
+        22 => O::Action(A::Active(match value {
+            0 => ParsedActiveOpt::Mode(ActiveMode::Passive), 1 => ParsedActiveOpt::Mode(ActiveMode::True),
+            2 => ParsedActiveOpt::Mode(ActiveMode::Once),
+            3 => { if cursor.len() < 2 { return Ok(None); }
+                let count = i16::from_be_bytes(cursor[..2].try_into().expect("checked active count"));
+                *cursor = &cursor[2..]; ParsedActiveOpt::Delta(count) },
+            _ => return Ok(None),
+        })),
+        23 => soft(S::Packet(match value {
+            0 | 1 | 2 => crate::resource::PacketMode::Size(value as u8),
+            3 => crate::resource::PacketMode::Size(4),
+            4 => crate::resource::PacketMode::Named("asn1".into()),
+            5 => crate::resource::PacketMode::Named("sunrm".into()),
+            6 => crate::resource::PacketMode::Named("cdr".into()),
+            7 => crate::resource::PacketMode::Named("fcgi".into()),
+            8 => crate::resource::PacketMode::Named("line".into()),
+            9 => crate::resource::PacketMode::Named("tpkt".into()),
+            10 => crate::resource::PacketMode::Named("http".into()),
+            11 => crate::resource::PacketMode::Named("httph".into()),
+            12 => crate::resource::PacketMode::Named("ssl_tls".into()),
+            13 => crate::resource::PacketMode::Named("http_bin".into()),
+            14 => crate::resource::PacketMode::Named("httph_bin".into()),
+            _ => return Ok(None),
+        })),
+        24 => soft(S::BinaryMode(boolean)), 25 => soft(S::Deliver(boolean)),
+        26 => O::Action(A::ExitOnClose(boolean)), 27 => soft(S::HighWatermark(unsigned)),
+        28 => soft(S::LowWatermark(unsigned)),
+        30 => O::Action(A::SendTimeout(if unsigned == u32::MAX { None } else { Some(u64::from(unsigned)) })),
+        31 => soft(S::DelaySend(boolean)), 32 => soft(S::PacketSize(unsigned)), 33 => soft(S::ReadPackets(unsigned)),
+        34 => {
+            let Some(name) = take_word(cursor) else { return Ok(None); };
+            let Some(size) = take_word(cursor) else { return Ok(None); };
+            let size = size as usize;
+            if cursor.len() < size { return Ok(None); }
+            let mut bytes = Vec::new(); bytes.try_reserve_exact(size).map_err(|_| ())?;
+            bytes.extend_from_slice(&cursor[..size]); *cursor = &cursor[size..];
+            kernel(K::Raw { level: value, optname: name as i32, value: bytes })
+        }
+        35 => O::Action(A::SendTimeoutClose(boolean)), 36 => soft(S::HighMsgqWatermark(unsigned)),
+        37 => soft(S::LowMsgqWatermark(unsigned)), 39 => soft(S::ShowEconnreset(boolean)),
+        40 => soft(S::LineDelimiter(unsigned as u8)), 41 => kernel(K::Tclass(unsigned)),
+        43 => kernel(K::RecvTos(boolean)), 44 => kernel(K::RecvTclass(boolean)),
+        46 => kernel(K::Ttl(unsigned)), 47 => kernel(K::RecvTtl(boolean)),
+        48 => O::Kernel(K::NoPush(boolean), Some(S::Nopush(boolean))), 49 => soft(S::ReadAhead(boolean)),
+        50 => O::Action(A::Other), 51 => kernel(K::KeepCount(unsigned)), 52 => kernel(K::KeepIdle(unsigned)),
+        53 => kernel(K::KeepInterval(unsigned)),
+        54 => O::Kernel(K::UserTimeout(unsigned), Some(S::UserTimeout(unsigned))), 99 => soft(S::Debug(boolean)),
+        _ => return Ok(None),
+    }))
+}
+
+/// The callback source and original profile activity prepared before effects.
+#[doc(hidden)]
+pub struct PreparedClassicSetoptsControl {
+    callback: PreparedClassicSetopts,
+    reply: Vec<u8>,
+    activity: Arc<dreamvm_resources::port_profile::PortActivityToken>,
+}
+impl PreparedClassicSetoptsControl {
+    /// Transfer original callback custody and activity for independent offloan phases.
+    #[must_use]
+    pub fn into_parts(self) -> (PreparedClassicSetoptsCallback, Arc<dreamvm_resources::port_profile::PortActivityToken>) {
+        (PreparedClassicSetoptsCallback { callback: self.callback, reply: self.reply }, self.activity)
+    }
+}
+/// One preadmitted raw callback, retaining all unused notice and resource sources.
+#[doc(hidden)]
+pub struct PreparedClassicSetoptsCallback {
+    callback: PreparedClassicSetopts,
+    reply: Vec<u8>,
+}
+impl PreparedClassicSetoptsCallback {
+    /// Execute the original wire prefix once and transfer its admitted byte result.
+    pub fn execute(mut self) -> Vec<u8> {
+        match self.callback.execute() {
+            Ok(()) => self.reply.push(1),
+            Err(error) => { self.reply.push(0); self.reply.extend_from_slice(error.as_str().as_bytes()); }
+        }
+        self.reply
+    }
+}
+impl crate::classic_port::ClassicPortResource {
+    /// Admit raw SETOPTS callback, numeric-active notices and reply before mutation.
+    /// Storage refusal preserves the original Home request and socket state.
+    ///
+    /// # Errors
+    /// Returns storage refusal before any wire-prefix effect.
+    #[doc(hidden)]
+    pub fn prepare_control_setopts(&self, operation: u32, data: &[u8])
+        -> Result<Option<PreparedClassicSetoptsControl>, ()>
+    {
+        if operation != 0x03f1_a307 { return Ok(None); }
+        let datagram = self.driver_metadata().ok_or(())?.0 == "udp_inet";
+        let callback = PreparedClassicSetopts::prepare(self.as_resource_ref(), self.control_deliveries(),
+            self.control_port(), self.owner(), datagram, data)?;
+        let mut reply = Vec::new(); reply.try_reserve_exact(32).map_err(|_| ())?;
+        let activity = self.activity_source().ok_or(())?.reserve()?;
+        Ok(Some(PreparedClassicSetoptsControl { callback, reply, activity }))
+    }
+}

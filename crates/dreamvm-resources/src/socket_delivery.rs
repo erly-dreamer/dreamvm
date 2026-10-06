@@ -1171,6 +1171,21 @@ impl SocketDeliveryRegistry {
         Ok(notice)
     }
 
+    /// Admit one original numeric-active notification before changing mode.
+    ///
+    /// # Errors
+    /// Storage refusal leaves mode and the original notice FIFO unchanged.
+    #[doc(hidden)]
+    pub fn prepare_passive_notice(self: &Arc<Self>, owner: Pid, port: dreamvm_term::Port, kind: SocketKind)
+        -> Result<PreparedSocketNotice, std::collections::TryReserveError>
+    {
+        let mut notice = self.prepare_empty_out_notice(owner, port)?;
+        let pending = notice.pending.as_mut().expect("original passive credit");
+        pending.kind = kind;
+        pending.notice = PreparedSocketNoticeKind::Passive;
+        Ok(notice)
+    }
+
     /// Reserve one original caller and Port before subscribing to output.
     /// The existing notice queue retains the credit across drains.
     ///

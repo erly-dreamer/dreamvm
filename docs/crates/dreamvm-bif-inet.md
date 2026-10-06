@@ -1761,3 +1761,10 @@ their wire bytes and original callback activity through destination refusal;
 activity publication and retirement occur after table loans end. GETOPTS
 reuses the typed socket snapshot, including active mode, packet encoding,
 linger and host options, rather than the unopened driver placeholder state.
+
+Classic raw SETOPTS retains parsed wire records and callback activity on the
+same Home operation. Numeric-active records preadmit their passive notices
+before mutation; execution reuses the original reader and resource option
+paths. A malformed suffix preserves the accepted prefix and its driver reply.
+Canonical wrapper activation requires complete wire-value representation and
+host option coverage at this consumer boundary.

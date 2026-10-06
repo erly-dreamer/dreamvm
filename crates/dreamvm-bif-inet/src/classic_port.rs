@@ -573,6 +573,10 @@ impl ClassicPortResource {
         }
     }
 
+    pub(crate) fn control_deliveries(&self) -> std::sync::Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry> {
+        std::sync::Arc::clone(&self.deliveries)
+    }
+    pub(crate) fn control_port(&self) -> &dreamvm_term::Port { &self.port }
     pub(crate) fn control_active_mode(&self) -> Option<dreamvm_resources::socket_delivery::ActiveMode> {
         use dreamvm_resources::socket_delivery::ActiveMode;
         match &self.resource {

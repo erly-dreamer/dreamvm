@@ -85,6 +85,8 @@ mod address;
 mod classic_birth;
 mod classic_port;
 mod classic_control;
+mod classic_setopts;
+pub use classic_setopts::{PreparedClassicSetoptsControl, PreparedClassicSetoptsCallback};
 pub use classic_control::PreparedClassicControlQuery;
 mod classic_command;
 #[doc(hidden)]

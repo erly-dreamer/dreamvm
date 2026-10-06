@@ -4132,9 +4132,14 @@ pub(crate) enum SelectedUdpSetOpt {
     },
 }
 
-pub(crate) fn apply_selected_udp_setopt(
+pub(crate) fn apply_selected_udp_setopt(resource: &dreamvm_term::ResourceRef, option: &crate::tcp::SelectedInetSetOpt) -> Result<(), erly_symbols::Atom> {
+    apply_selected_udp_setopt_with_passive(resource, option, None)
+}
+
+pub(crate) fn apply_selected_udp_setopt_with_passive(
     resource: &dreamvm_term::ResourceRef,
     option: &crate::tcp::SelectedInetSetOpt,
+    mut passive: Option<&mut Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>>,
 ) -> Result<(), erly_symbols::Atom> {
     let socket = lookup_udp(resource).ok_or(atom_einval())?;
     let inner = socket
@@ -4338,11 +4343,11 @@ pub(crate) fn apply_selected_udp_setopt(
                         spawn_udp_reader(inner, tx, socket_delivery::waker(), &handle);
                     }
                     if notify_passive {
-                        socket_delivery::notify_passive(
-                            owner,
-                            crate::classic_port::socket_identity(resource),
-                            SocketKind::Udp,
-                        );
+                        if let Some(slot) = passive.as_mut() {
+                            if let Some(notice) = slot.take() { notice.commit(); }
+                        } else {
+                            socket_delivery::notify_passive(owner, crate::classic_port::socket_identity(resource), SocketKind::Udp);
+                        }
                     }
                 }
             }

@@ -4261,9 +4261,14 @@ fn selected_inet_setopts_list(
     }
 }
 
-fn selected_tcp_setopt_active(
+fn selected_tcp_setopt_active(resource: &dreamvm_term::ResourceRef, update: ParsedActiveOpt) -> Result<(), erly_symbols::Atom> {
+    selected_tcp_setopt_active_with_passive(resource, update, None)
+}
+
+pub(crate) fn selected_tcp_setopt_active_with_passive(
     resource: &dreamvm_term::ResourceRef,
     update: ParsedActiveOpt,
+    mut passive: Option<&mut Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>>,
 ) -> Result<(), erly_symbols::Atom> {
     if let Some(socket) = lookup_socket(resource) {
         let (owner, delivery, inner) = socket
@@ -4301,11 +4306,11 @@ fn selected_tcp_setopt_active(
                 spawn_socket_reader(inner, tx, socket_delivery::waker(), &handle);
             }
             if notify_passive {
-                socket_delivery::notify_passive(
-                    owner,
-                    crate::classic_port::socket_identity(resource),
-                    SocketKind::Tcp,
-                );
+                if let Some(slot) = passive.as_mut() {
+                    if let Some(notice) = slot.take() { notice.commit(); }
+                } else {
+                    socket_delivery::notify_passive(owner, crate::classic_port::socket_identity(resource), SocketKind::Tcp);
+                }
             }
         }
         return Ok(());
@@ -4320,16 +4325,16 @@ fn selected_tcp_setopt_active(
         .with_value(|state| state.set_listen_active(mode))
         .map_err(|_| atom_einval())?;
     if notify_passive && let Some(owner) = owner {
-        socket_delivery::notify_passive(
-            owner,
-            crate::classic_port::socket_identity(resource),
-            SocketKind::Tcp,
-        );
+        if let Some(slot) = passive.as_mut() {
+            if let Some(notice) = slot.take() { notice.commit(); }
+        } else {
+            socket_delivery::notify_passive(owner, crate::classic_port::socket_identity(resource), SocketKind::Tcp);
+        }
     }
     Ok(())
 }
 
-fn selected_tcp_setopt_apply(
+pub(crate) fn selected_tcp_setopt_apply(
     resource: &dreamvm_term::ResourceRef,
     option: &SelectedInetSetOpt,
 ) -> Result<(), erly_symbols::Atom> {

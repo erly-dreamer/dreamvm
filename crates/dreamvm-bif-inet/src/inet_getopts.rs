@@ -1092,11 +1092,40 @@ pub(crate) fn classic_control_getopts(
             }
             continue;
         }
+        if id == 19 {
+            // inet_fill_opts returns zero for exclusiveaddruse off Windows.
+            #[cfg(not(windows))]
+            { reply.push(id); reply.extend_from_slice(&0_u32.to_be_bytes()); continue; }
+        }
+        if id == 5 {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(4).map_err(|_| Error::Storage)?;
+            bytes.resize(4, 0);
+            if let Some(Some(bytes)) = read_raw(resource, libc::SOL_SOCKET, libc::SO_OOBINLINE, bytes).map_err(|_| Error::Storage)? {
+                let bytes: [u8; 4] = bytes.as_slice().try_into().map_err(|_| Error::Driver("einval"))?;
+                reply.push(id); reply.extend_from_slice(&u32::from_ne_bytes(bytes).to_be_bytes());
+            }
+            continue;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if id == 42 {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(libc::IFNAMSIZ).map_err(|_| Error::Storage)?;
+            bytes.resize(libc::IFNAMSIZ, 0);
+            if let Some(Some(mut bytes)) = read_raw(resource, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, bytes).map_err(|_| Error::Storage)? {
+                if let Some(end) = bytes.iter().position(|byte| *byte == 0) { bytes.truncate(end); }
+                if reply.len() + 5 + bytes.len() > LIMIT { return Err(Error::Driver("einval")); }
+                reply.push(id); reply.extend_from_slice(&(bytes.len() as u32).to_be_bytes()); reply.extend_from_slice(&bytes);
+            }
+            continue;
+        }
         let name = match id {
             0 => "reuseaddr", 1 => "keepalive", 2 => "dontroute", 3 => "linger",
             4 => "broadcast", 6 => "sndbuf", 7 => "recbuf", 8 => "priority",
             9 => "tos", 10 => "nodelay", 11 => "multicast_if", 12 => "multicast_ttl",
             13 => "multicast_loop", 16 => "ipv6_v6only", 17 => "reuseport",
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            18 => "reuseport",
             20 => "buffer", 21 => "header", 22 => "active", 23 => "packet",
             24 => "mode", 25 => "deliver", 26 => "exit_on_close", 27 => "high_watermark",
             28 => "low_watermark", 30 => "send_timeout", 31 => "delay_send", 32 => "packet_size",
