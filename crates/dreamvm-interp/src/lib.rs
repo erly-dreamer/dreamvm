@@ -22778,6 +22778,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || holder.operation != operation
             || !holder.owner.same_dispatch_owner(owner)
         {
+            eprintln!(
+                "ETS_STALE terminal-replay ip={} operation={operation:?} holder_ip={} holder_operation={:?} owner_matches={} generation={} ready={} badarg={} system_limit={}",
+                self.ip,
+                holder.resume_ip,
+                holder.operation,
+                holder.owner.same_dispatch_owner(owner),
+                holder.generation,
+                matches!(holder.stage, ResidentEtsStage::Ready),
+                matches!(holder.stage, ResidentEtsStage::Badarg),
+                matches!(holder.stage, ResidentEtsStage::SystemLimit),
+            );
             return Err(ResidentEtsFailure::StaleRequest);
         }
         let terminal = match holder.stage {
