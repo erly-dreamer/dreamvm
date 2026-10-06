@@ -1115,6 +1115,7 @@ fn settle_running_pending_send<'scope>(
             ))
         }
         crate::process_kernel::RunningResidentSendSettlement::Fatal(failure) => {
+            eprintln!("selected send settlement refused: {failure:?}");
             PendingResidentMaterializationAttempt::Fatal(InterpError::SelectedSendFailed(failure))
         }
     }

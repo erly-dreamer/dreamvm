@@ -117,7 +117,9 @@ recv_all(Sock, Acc) ->
     case gen_tcp:recv(Sock, 0, 5000) of
         {ok, Data} -> recv_all(Sock, <<Acc/binary, Data/binary>>);
         {error, closed} -> Acc;
-        {error, _} -> Acc
+        {error, Reason} ->
+            erlang:display({httpd_client_receive_error, Reason}),
+            Acc
     end.
 
 %% Normalize the volatile headers to a fixed token; leave everything else
