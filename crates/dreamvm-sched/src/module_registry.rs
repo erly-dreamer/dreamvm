@@ -166,13 +166,27 @@ impl ExportLookup for ModuleRegistryExportLookup {
     }
 
     fn stage_etf_export_entries(&self, entries: &[ExportEntry]) {
-        self.owner.mutate_non_code(|next| {
-            for entry in entries {
-                if !next.etf_active.contains(entry) {
-                    next.etf_staged.insert(entry.clone());
-                }
+        let _writer = self
+            .owner
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = self.owner.load();
+        // Repeated ETF decoding can admit an already active or staged export.
+        // Qualify the no-op under the publication writer before copying the
+        // complete snapshot; a concurrent code-index flip cannot change it.
+        if entries.iter().all(|entry| {
+            current.etf_active.contains(entry) || current.etf_staged.contains(entry)
+        }) {
+            return;
+        }
+        let mut next = (*current).clone();
+        for entry in entries {
+            if !next.etf_active.contains(entry) {
+                next.etf_staged.insert(entry.clone());
             }
-        });
+        }
+        self.owner.current.store(Arc::new(next));
     }
 
     fn commit_etf_export_entries(&self, entries: &[ExportEntry]) {

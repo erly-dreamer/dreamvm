@@ -530,7 +530,10 @@ removing the current dispatch, export, and function views in the same snapshot
 swap. A rejected or absent deletion publishes no registry snapshot and leaves
 those entries staged for the next successful code-index flip. ETF export-entry
 visibility remains monotonic, so deleting a module never removes an already
-active error-handler stub.
+active error-handler stub. Repeated admission of an already active or staged
+ETF export is checked against the current snapshot under the same publication
+writer. It leaves that snapshot unchanged without copying global metadata;
+admitting a new export retains the existing complete successor publication.
 
 Facade and low-level seed assembly publish portable modules as one validated
 batch. Portable owners are only preactivation input. The scheduler activates
