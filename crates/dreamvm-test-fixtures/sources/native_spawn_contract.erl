@@ -84,7 +84,9 @@ native_graph_contract(Resource) ->
     true = try dreamvm:spawn_native(native_graph_missing, Graph, native_graph_unknown) of
         _ -> false
     catch
-        error:{unknown_native_type, native_graph_missing, Known} ->
+        error:{unknown_native_type, native_graph_missing, Known}:Trace ->
+            [{dreamvm, spawn_native,
+              [native_graph_missing, Graph, native_graph_unknown], _} | _] = Trace,
             native_graph_known(native_graph_service, Known) andalso
             native_graph_known(native_graph_rejection, Known)
     end,
