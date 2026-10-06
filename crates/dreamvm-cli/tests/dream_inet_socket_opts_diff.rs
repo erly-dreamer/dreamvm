@@ -55,6 +55,7 @@ tcp_connected() ->
                               [binary, {active, false}, {priority, 3}], 2000),
     {ok, A} = gen_tcp:accept(L, 2000),
     p("tcp_open_priority_raw", fun() -> raw_priority(C) end),
+    raw_encoding(C),
     %% buffer default (driver default 9216, independent of kernel)
     p("tcp_buffer_default", fun() -> inet:getopts(C, [buffer]) end),
     %% recbuf round-trip: set N, read back kernel-adjusted value + buffer tracking
@@ -126,6 +127,30 @@ tcp_listen() ->
     catch gen_tcp:close(A),
     catch gen_tcp:close(L),
     ok.
+
+%% Exercise encoding before the raw driver's size check. Preserve the exact
+%% source-defined exception prefix while omitting the driver script callers.
+raw_encoding(S) ->
+    case os:type() of
+        {unix, linux} ->
+            Large = <<0:(65537*8)>>,
+            p("raw_binary_query", fun() -> inet:getopts(S, [{raw, 1, 3, <<0:32>>}]) end),
+            p("raw_uint_overflow", fun() -> inet:getopts(S, [{raw, 1, 3, (1 bsl 32)+4}]) end),
+            p("raw_large_uint", fun() -> inet:getopts(S, [{raw, 1, 3, 65537}]) end),
+            p("raw_large_binary", fun() -> inet:getopts(S, [{raw, 1, 3, Large}]) end),
+            p("raw_large_uint_tail", fun() -> getopts_frames(S, [{raw, 1, 3, 65537}|bad_tail]) end),
+            p("raw_large_binary_tail", fun() -> getopts_frames(S, [{raw, 1, 3, Large}|bad_tail]) end),
+            p("raw_invalid_socket_guard", fun() -> getopts_frames(invalid_socket, bad_tail) end);
+        _ -> ok
+    end.
+
+getopts_frames(S, Options) ->
+    try inet:getopts(S, Options)
+    catch Class:Reason:Stack ->
+        {caught, Class, Reason,
+         [Frame || Frame = {Module, _, _, _} <- Stack,
+                   Module =:= prim_inet orelse Module =:= inet]}
+    end.
 
 raw_priority(S) ->
     case os:type() of

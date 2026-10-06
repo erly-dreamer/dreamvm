@@ -129,9 +129,9 @@ fn getopts_pair(name: &str, state: &GetoptState<'_>) -> GetoptOutcome {
         "active" => active_mode_term(active),
         "mode" => {
             if soft_opts.binary_mode {
-                Value::atom(crate::atoms::atom_binary())
+                Value::atom(Atom::known("binary"))
             } else {
-                Value::atom(crate::atoms::atom_list())
+                Value::atom(Atom::known("list"))
             }
         }
         "nodelay" => match kernel.and_then(|k| k.nodelay) {
@@ -203,9 +203,9 @@ fn getopts_pair(name: &str, state: &GetoptState<'_>) -> GetoptOutcome {
         "header" => Value::from(soft_opts.header as i64),
         "deliver" => {
             if soft_opts.deliver_term {
-                Value::atom(crate::atoms::atom_term())
+                Value::atom(Atom::known("term"))
             } else {
-                Value::atom(crate::atoms::atom_port())
+                Value::atom(Atom::known("port"))
             }
         }
         "high_watermark" => Value::from(soft_opts.high_watermark as i64),
@@ -235,20 +235,20 @@ fn getopts_pair(name: &str, state: &GetoptState<'_>) -> GetoptOutcome {
         }
         "send_timeout" => match send_timeout_ms {
             Some(ms) => Value::from(ms as i64),
-            None => Value::atom(crate::atoms::atom_infinity()),
+            None => Value::atom(Atom::known("infinity")),
         },
         "send_timeout_close" => {
             if send_timeout_close {
-                Value::atom(crate::atoms::atom_true())
+                Value::atom(Atom::known("true"))
             } else {
-                Value::atom(crate::atoms::atom_false())
+                Value::atom(Atom::known("false"))
             }
         }
         "exit_on_close" => {
             if exit_on_close {
-                Value::atom(crate::atoms::atom_true())
+                Value::atom(Atom::known("true"))
             } else {
-                Value::atom(crate::atoms::atom_false())
+                Value::atom(Atom::known("false"))
             }
         }
         "reuseport" => return opt_bool(name, kernel.and_then(|k| k.reuseport)),
@@ -980,5 +980,5 @@ pub fn getopts_2<'call>(
                 .expect("query terminal available");
         }
     };
-    NativeOutcome::Yielding(YieldingBifStart::new(Box::new(Seed { malformed })))
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(Seed { malformed }))
 }

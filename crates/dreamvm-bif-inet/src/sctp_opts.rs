@@ -424,7 +424,7 @@ fn selected_flag(
     name: i32,
     pair: impl FnOnce(crate::inet_getopts::Value) -> Option<crate::inet_getopts::Value>,
 ) -> Option<crate::inet_getopts::Value> {
-    sys::get_int(socket, name)
+    sys::get_opt::<i32>(socket, name, &0)
         .ok()
         .and_then(|value| pair(crate::inet_getopts::Value::boolean(value != 0)))
 }
@@ -433,7 +433,7 @@ fn selected_uint(
     name: i32,
     pair: impl FnOnce(crate::inet_getopts::Value) -> Option<crate::inet_getopts::Value>,
 ) -> Option<crate::inet_getopts::Value> {
-    sys::get_int(socket, name)
+    sys::get_opt::<i32>(socket, name, &0)
         .ok()
         .and_then(|value| pair(crate::inet_getopts::Value::from(i64::from(value))))
 }
