@@ -165,7 +165,7 @@ fn compile_elixir_blocking(node: &Node, source: &str) -> Result<(), Error> {
     let _: Vec<(Atom, Bytes)> = node.eval_blocking(
         "Elixir.Code",
         "compile_string",
-        &[source],
+        &[source.to_owned()],
         scaled(COMPILE_TIMEOUT),
     )?;
     Ok(())
@@ -176,7 +176,7 @@ async fn compile_elixir(node: &Node, source: &str) -> Result<(), Error> {
         .eval(
             "Elixir.Code",
             "compile_string",
-            &[source],
+            &[source.to_owned()],
             scaled(COMPILE_TIMEOUT),
         )
         .await?;
