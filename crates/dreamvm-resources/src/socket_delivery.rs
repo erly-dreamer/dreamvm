@@ -549,6 +549,9 @@ pub enum SocketKind {
 /// Active-mode state, mirroring OTP's `inet_drv.c` active-state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveMode {
+    /// Original unrecognized inet-driver active word. Nonzero delivers continuously.
+    #[doc(hidden)]
+    DriverWord(i32),
     /// No delivery; passive `recv` only (the default).
     Passive,
     /// Deliver exactly one message, then revert to `Passive`.
@@ -564,6 +567,7 @@ impl ActiveMode {
     pub fn is_active(&self) -> bool {
         matches!(self, ActiveMode::Once | ActiveMode::True)
             || matches!(self, ActiveMode::Multi(n) if *n > 0)
+            || matches!(self, ActiveMode::DriverWord(word) if *word != 0)
     }
 
     fn normalized(self) -> Self {
@@ -596,7 +600,7 @@ impl ActiveMode {
                     false
                 }
             }
-            ActiveMode::True | ActiveMode::Passive => false,
+            ActiveMode::True | ActiveMode::Passive | ActiveMode::DriverWord(_) => false,
         }
     }
 }

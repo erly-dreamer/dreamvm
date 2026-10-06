@@ -1768,3 +1768,10 @@ before mutation; execution reuses the original reader and resource option
 paths. A malformed suffix preserves the accepted prefix and its driver reply.
 Canonical wrapper activation requires complete wire-value representation and
 host option coverage at this consumer boundary.
+
+The original mode, delivery, active and packet sources retain raw driver
+words. Typed option producers keep their ordinary encodings. Readers derive
+their behavior from those same words, and raw GETOPTS preserves their bits.
+An unrecognized packet word rejects the first nonempty frame through the
+existing packet-error path; it does not become unframed input. Active-multi
+query counts use the driver's signed two-byte encoding.

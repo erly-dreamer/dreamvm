@@ -113,7 +113,7 @@ fn parse(id: u8, value: i32, cursor: &mut &[u8]) -> Result<Option<O>, ()> {
             3 => { if cursor.len() < 2 { return Ok(None); }
                 let count = i16::from_be_bytes(cursor[..2].try_into().expect("checked active count"));
                 *cursor = &cursor[2..]; ParsedActiveOpt::Delta(count) },
-            _ => return Ok(None),
+            _ => ParsedActiveOpt::Mode(ActiveMode::DriverWord(value)),
         })),
         23 => soft(S::Packet(match value {
             0 | 1 | 2 => crate::resource::PacketMode::Size(value as u8),
@@ -129,9 +129,9 @@ fn parse(id: u8, value: i32, cursor: &mut &[u8]) -> Result<Option<O>, ()> {
             12 => crate::resource::PacketMode::Named("ssl_tls".into()),
             13 => crate::resource::PacketMode::Named("http_bin".into()),
             14 => crate::resource::PacketMode::Named("httph_bin".into()),
-            _ => return Ok(None),
+            _ => crate::resource::PacketMode::DriverWord(value),
         })),
-        24 => soft(S::BinaryMode(boolean)), 25 => soft(S::Deliver(boolean)),
+        24 => soft(S::DriverMode(value)), 25 => soft(S::DriverDeliver(value)),
         26 => O::Action(A::ExitOnClose(boolean)), 27 => soft(S::HighWatermark(unsigned)),
         28 => soft(S::LowWatermark(unsigned)),
         30 => O::Action(A::SendTimeout(if unsigned == u32::MAX { None } else { Some(u64::from(unsigned)) })),

@@ -1503,8 +1503,8 @@ fn selected_tcp_listen_option(
             "inet" if config.family.is_none() => config.family = Some(false),
             "inet6" if config.family.is_none() => config.family = Some(true),
             "inet" | "inet6" => {}
-            "binary" => config.soft.binary_mode = true,
-            "list" => config.soft.binary_mode = false,
+            "binary" => config.soft.binary_mode = 1,
+            "list" => config.soft.binary_mode = 0,
             _ => return Err(ExceptionSpec::ExitBadarg),
         }
         return Ok(());
@@ -1525,8 +1525,8 @@ fn selected_tcp_listen_option(
             "mode" => {
                 let mode = selected_tcp_atom(value)?.ok_or(ExceptionSpec::ExitBadarg)?;
                 config.soft.binary_mode = match mode.as_str() {
-                    "binary" => true,
-                    "list" => false,
+                    "binary" => 1,
+                    "list" => 0,
                     _ => return Err(ExceptionSpec::ExitBadarg),
                 };
             }
@@ -1631,8 +1631,8 @@ fn selected_tcp_listen_option(
             "deliver" => {
                 config.soft.deliver_term =
                     match selected_tcp_atom(value)?.as_ref().map(|atom| atom.as_str()) {
-                        Some("term") => true,
-                        Some("port") => false,
+                        Some("term") => 1,
+                        Some("port") => 0,
                         _ => return Err(ExceptionSpec::ExitBadarg),
                     };
             }
@@ -3436,7 +3436,7 @@ fn selected_tcp_recv<'call>(
         (
             state.clone_inner(),
             soft.packet,
-            soft.binary_mode,
+            soft.binary_mode != 0,
             soft.header,
         )
     }) {
@@ -4531,7 +4531,7 @@ pub(crate) fn transition_active_mode(
         ParsedActiveOpt::Delta(delta) => {
             let count = match current {
                 ActiveMode::Multi(n) => i32::try_from(n).map_err(|_| ())?,
-                ActiveMode::Passive | ActiveMode::Once | ActiveMode::True => 0,
+                ActiveMode::Passive | ActiveMode::Once | ActiveMode::True | ActiveMode::DriverWord(_) => 0,
             };
             let next = count + i32::from(delta);
             if !(i32::from(i16::MIN)..=i32::from(i16::MAX)).contains(&next) {
@@ -4581,6 +4581,7 @@ pub(crate) enum SoftOptSet {
     NetNamespace(std::sync::Arc<[u8]>),
     /// `{mode, binary|list}` / bare `binary` / bare `list`. `true` == binary.
     BinaryMode(bool),
+    DriverMode(i32),
     /// `{packet, _}` framing mode.
     Packet(PacketMode),
     /// `{buffer, N}` -- explicit user set (pins `buffer`, sets `buffer_explicit`).
@@ -4599,6 +4600,7 @@ pub(crate) enum SoftOptSet {
     Header(u32),
     /// `{deliver, port | term}` -- `true` == term.
     Deliver(bool),
+    DriverDeliver(i32),
     /// `{high_watermark, N}`.
     HighWatermark(u32),
     /// `{low_watermark, N}`.
@@ -4636,7 +4638,9 @@ pub(crate) enum SoftOptSet {
 pub(crate) fn apply_soft_opt(so: &mut crate::resource::SoftOpts, set: &SoftOptSet) {
     match set {
         SoftOptSet::NetNamespace(value) => so.namespace = Some(std::sync::Arc::clone(value)),
-        SoftOptSet::BinaryMode(b) => so.binary_mode = *b,
+        SoftOptSet::DriverMode(word) => so.binary_mode = *word,
+        SoftOptSet::DriverDeliver(word) => so.deliver_term = *word,
+        SoftOptSet::BinaryMode(b) => so.binary_mode = i32::from(*b),
         SoftOptSet::Packet(p) => so.packet = p.clone(),
         // Explicit `{buffer, N}` pins the value and sets the
         // `INET_FLG_BUFFER_SET` mirror (`inet_drv.c:8100`). The driver clamps to
@@ -4660,7 +4664,7 @@ pub(crate) fn apply_soft_opt(so: &mut crate::resource::SoftOpts, set: &SoftOptSe
         SoftOptSet::DelaySend(b) => so.delay_send = *b,
         SoftOptSet::PacketSize(n) => so.packet_size = *n,
         SoftOptSet::Header(n) => so.header = *n,
-        SoftOptSet::Deliver(b) => so.deliver_term = *b,
+        SoftOptSet::Deliver(b) => so.deliver_term = i32::from(*b),
         SoftOptSet::HighWatermark(n) => so.high_watermark = *n,
         SoftOptSet::LowWatermark(n) => so.low_watermark = *n,
         SoftOptSet::LineDelimiter(b) => so.line_delimiter = *b,

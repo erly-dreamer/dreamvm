@@ -1160,7 +1160,7 @@ pub(crate) struct SocketInner {
     /// `setopts` for the same reason as `packet_mode`: the reader holds only a
     /// `SocketInner` clone and cannot reach `SocketState`. `http`/`http_bin`
     /// payloads are tuples and unaffected by this flag.
-    pub(crate) binary_mode: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) binary_mode: Arc<std::sync::atomic::AtomicI32>,
     /// Mirror of `SocketState::soft_opts.header` (`{header, N}`), kept in
     /// lock-step by `setopts` for the same reason as `binary_mode`: the active-
     /// mode reader holds only a `SocketInner` clone. Consulted (with
@@ -1173,7 +1173,7 @@ pub(crate) struct SocketInner {
     /// `true` keeps the transport-tagged term shape; `false` sends the raw
     /// de-framed bytes through the classic `{Socket,{data,Payload}}` port
     /// protocol. Kept in lock-step with [`SoftOpts::deliver_term`].
-    pub(crate) deliver_term: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) deliver_term: Arc<std::sync::atomic::AtomicI32>,
     /// Live `{line_delimiter, Byte}` for the active-mode reader task and the
     /// passive `socket_recv_framed` path.
     ///
@@ -1510,6 +1510,8 @@ impl SocketStats {
 /// width (`0`/`1`/`2`/`4`) verbatim.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PacketMode {
+    /// An unrecognized raw inet-driver packet enum word.
+    DriverWord(i32),
     /// `{packet, N}` -- N-byte length prefix (N in {0,1,2,4}); 0 == raw.
     Size(u8),
     /// `{packet, Atom}` -- a named framing mode (`raw`, `line`, `http`, ...).
@@ -1526,8 +1528,9 @@ pub enum PacketMode {
 pub struct SoftOpts {
     /// Original driver network namespace bytes, including any embedded NUL.
     pub(crate) namespace: Option<std::sync::Arc<[u8]>>,
-    /// `{mode, binary | list}` (and the bare `binary` / `list` aliases).
-    /// `true` == binary. Default binary for `gen_tcp` (`inet:translate` adds
+    /// Raw inet driver mode word, also set by `binary` / `list` aliases.
+    /// Zero selects list output; any nonzero raw driver word selects binary.
+    /// Typed option setters publish only zero or one. Default binary for `gen_tcp` (`inet:translate` adds
     /// `{mode, binary}` from a bare `binary`, `inet.erl:3130`). Honoured on both
     /// the active-mode reader path (mirrored to `SocketInner::binary_mode`) and
     /// the passive `recv` path: `list` delivers the payload -- of `{tcp, S, Data}`
@@ -1538,7 +1541,7 @@ pub struct SoftOpts {
     /// (`inet_drv.c` builds a list payload when `INET_MODE_LIST` is set).
     ///
     /// OTP: `prim_inet:type_opt_1(mode)` enum (`prim_inet.erl:1765`).
-    pub binary_mode: bool,
+    pub binary_mode: i32,
     /// `{packet, _}` framing mode. Default `Size(0)` (raw).
     ///
     /// OTP: `prim_inet:type_opt_1(packet)` (`prim_inet.erl:1746`).
@@ -1602,8 +1605,9 @@ pub struct SoftOpts {
     /// delivers `{tcp, S, Data}`; `port` delivers `{S, {data, Data}}`.
     ///
     /// OTP: `INET_LOPT_DELIVER` (`prim_inet:enc_opt(deliver)`, `prim_inet.erl`);
-    /// `true` == `term`, `false` == `port`. Default `term`.
-    pub deliver_term: bool,
+    /// Zero selects port output; any nonzero raw word selects term output.
+    /// Typed option setters publish only zero or one. Default `term`.
+    pub deliver_term: i32,
     /// `{high_watermark, N}` -- send-queue high watermark. Store-only against a
     /// tokio stream (DREAM does not model the driver's busy-port flow control).
     /// Default 8192, matching the inet driver.
@@ -1697,7 +1701,7 @@ impl Default for SoftOpts {
             // want binaries pass `binary` explicitly (cowboy/ranch/Bandit all
             // do). ssh leaves the default and relies on list-mode for its
             // version-exchange banner read, so the default must be list to match.
-            binary_mode: false,
+            binary_mode: 0,
             packet: PacketMode::Size(0),
             buffer: 9216,
             buffer_explicit: false,
@@ -1706,7 +1710,7 @@ impl Default for SoftOpts {
             delay_send: false,
             packet_size: 0,
             header: 0,
-            deliver_term: true,
+            deliver_term: 1,
             high_watermark: 8192,
             low_watermark: 4096,
             // OTP inet_drv.c `INET_LOPT_LINE_DELIM` default is 0x0a (`\n`).
@@ -1881,10 +1885,10 @@ impl SocketState {
                 // Default raw, mirroring SoftOpts::default().packet.
                 packet_mode: Arc::new(std::sync::Mutex::new(PacketMode::Size(0))),
                 header: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-                deliver_term: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                deliver_term: Arc::new(std::sync::atomic::AtomicI32::new(1)),
                 // Default list, mirroring SoftOpts::default().binary_mode (OTP
                 // gen_tcp defaults to list mode; `binary` flips it true).
-                binary_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                binary_mode: Arc::new(std::sync::atomic::AtomicI32::new(0)),
                 // Default '\n', mirroring SoftOpts::default().line_delimiter.
                 line_delimiter: Arc::new(std::sync::atomic::AtomicU8::new(b'\n')),
                 packet_size: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -2087,6 +2091,7 @@ pub(crate) fn active_budget_for(mode: dreamvm_resources::socket_delivery::Active
         ActiveMode::Once => 1,
         ActiveMode::Multi(n) => i64::from(n),
         ActiveMode::True => -1,
+        ActiveMode::DriverWord(word) => if word == 0 { 0 } else { -1 },
     }
 }
 
@@ -2791,7 +2796,7 @@ fn drain_active_frames(
     // OTP `ssh` reads its `{packet, line}` hello banner this way and matches
     // `"SSH-" ++ _` (`ssh_connection_handler.erl:1154`). Read live so a
     // mid-stream `setopts({mode, _})` takes effect on the next frame.
-    let binary_mode = inner.binary_mode.load(Ordering::Relaxed);
+    let binary_mode = inner.binary_mode.load(Ordering::Relaxed) != 0;
     // `{header, N}` splits the leading N bytes of a binary-mode payload into a
     // list prefix (a no-op in list mode and when N == 0). Read live so a
     // mid-stream `setopts({header, _})` takes effect on the next frame.
@@ -2799,7 +2804,7 @@ fn drain_active_frames(
     // `{deliver, port}` is sampled when the reader turns bytes into one active
     // event, matching the inet driver's descriptor lookup at `tcp_reply_data`.
     // A later setopts must not reshape an event already queued for delivery.
-    let deliver_term = inner.deliver_term.load(Ordering::Relaxed);
+    let deliver_term = inner.deliver_term.load(Ordering::Relaxed) != 0;
 
     // Current active-mode framing budget: -1 unlimited, 0 passive (hold raw),
     // N>0 = N packets left. Read once per pass.
@@ -3297,9 +3302,9 @@ fn socket_send_command(
 // tcp_reply_data tests deliver=port before its passive async-term branch.
 // Count only the completed body, never incomplete reads or length prefixes.
 fn record_passive_port_body(inner: &SocketInner, bytes: usize) {
-    if !inner
+    if inner
         .deliver_term
-        .load(std::sync::atomic::Ordering::Relaxed)
+        .load(std::sync::atomic::Ordering::Relaxed) == 0
         && !inner.closed.load(std::sync::atomic::Ordering::Acquire)
         && let Some(source) = inner.port_activity.as_ref()
     {
@@ -3492,6 +3497,8 @@ pub(crate) enum FrameMode {
     /// trailing `paddingLength` bytes are stripped (OTP's `packet_get_body`
     /// subtracts `paddingLength`, `packet_parser.h:158`). `packet_parser.c:379`.
     Fcgi,
+    /// The pinned packet decoder rejects an unrecognized enum after input arrives.
+    Invalid,
 }
 
 impl FrameMode {
@@ -3506,6 +3513,7 @@ impl FrameMode {
     /// `prim_inet` accepts them as aliases, so we map them too.
     pub(crate) fn from_packet_mode(mode: &PacketMode) -> Option<FrameMode> {
         match mode {
+            PacketMode::DriverWord(_) => Some(FrameMode::Invalid),
             PacketMode::Size(0) => None,
             PacketMode::Size(n @ (1 | 2 | 4)) => Some(FrameMode::LenPrefix(*n)),
             PacketMode::Size(_) => None,
@@ -3611,6 +3619,9 @@ fn try_extract_frame_limited(
     delim: u8,
     packet_size: u32,
 ) -> Result<Option<Vec<u8>>, FrameError> {
+    if !buf.is_empty() && matches!(mode, FrameMode::Invalid) {
+        return Err(FrameError::PacketTooLarge);
+    }
     if packet_size != 0 && packet_size_exceeded(buf, mode, delim, packet_size as usize) {
         return Err(FrameError::PacketTooLarge);
     }
@@ -3619,6 +3630,7 @@ fn try_extract_frame_limited(
 
 fn packet_size_exceeded(buf: &[u8], mode: &FrameMode, delim: u8, max: usize) -> bool {
     match mode {
+        FrameMode::Invalid => false,
         FrameMode::Line => line_size_exceeded(buf, delim, max, false),
         FrameMode::Http { .. } => line_size_exceeded(buf, b'\n', max, true),
         FrameMode::LenPrefix(width) => {
@@ -3716,6 +3728,7 @@ fn asn1_body_len(buf: &[u8]) -> Option<usize> {
 
 fn try_extract_frame(buf: &mut Vec<u8>, mode: &FrameMode, delim: u8) -> Option<Vec<u8>> {
     match mode {
+        FrameMode::Invalid => None,
         FrameMode::Line => try_extract_line(buf, delim),
         FrameMode::Http { .. } => try_extract_line(buf, b'\n'),
         FrameMode::LenPrefix(n) => {
@@ -6012,7 +6025,7 @@ mod tests {
             assert_eq!(server_source.io_snapshot().input, 0);
             server
                 .deliver_term
-                .store(false, std::sync::atomic::Ordering::Relaxed);
+                .store(0, std::sync::atomic::Ordering::Relaxed);
             assert!(drain_active_frames(&server, b"port", &tx).alive);
             assert!(matches!(
                 rx.recv().expect("port event"),
@@ -6153,6 +6166,9 @@ mod tests {
     /// map to their `FrameMode`.
     #[test]
     fn from_packet_mode_maps_only_framed_modes() {
+        assert!(matches!(FrameMode::from_packet_mode(&PacketMode::DriverWord(-1)), Some(FrameMode::Invalid)));
+        assert_eq!(try_extract_frame_limited(&mut Vec::new(), &FrameMode::Invalid, b'\n', 0), Ok(None));
+        assert!(matches!(try_extract_frame_limited(&mut vec![0], &FrameMode::Invalid, b'\n', 0), Err(FrameError::PacketTooLarge)));
         assert!(FrameMode::from_packet_mode(&PacketMode::Size(0)).is_none());
         assert!(FrameMode::from_packet_mode(&PacketMode::Named("raw".into())).is_none());
         // Unsupported prefix widths (e.g. 3) are not framed.

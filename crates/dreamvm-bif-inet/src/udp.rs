@@ -201,9 +201,9 @@ pub(crate) struct UdpInner {
     /// Live `{mode, binary | list}` flag, shared with the active-mode reader
     /// task so a `setopts({mode, _})` mid-stream is honoured on the next
     /// datagram. `true` = binary, `false` = list (OTP `gen_udp` default).
-    pub(crate) binary_mode: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) binary_mode: Arc<std::sync::atomic::AtomicI32>,
     /// Live classic `{deliver, term | port}` selector for active datagrams.
-    pub(crate) deliver_term: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) deliver_term: Arc<std::sync::atomic::AtomicI32>,
     /// Live `{header, N}` prefix split used by port-protocol delivery.
     pub(crate) header: Arc<std::sync::atomic::AtomicU32>,
     /// Per-socket wire counters shared by passive and active I/O paths.
@@ -486,8 +486,8 @@ impl UdpInner {
         };
         // Read the live `{mode, _}` flag so a `setopts({mode, _})` mid-stream
         // is honoured on the next datagram.
-        let list_mode = !self.binary_mode.load(std::sync::atomic::Ordering::Relaxed);
-        if self.deliver_term.load(std::sync::atomic::Ordering::Relaxed) {
+        let list_mode = self.binary_mode.load(std::sync::atomic::Ordering::Relaxed) == 0;
+        if self.deliver_term.load(std::sync::atomic::Ordering::Relaxed) != 0 {
             socket_delivery::SocketMessage::Datagram {
                 from,
                 data,
@@ -646,7 +646,7 @@ impl UdpSocketState {
     ) -> Self {
         let local_addr = socket.local_endpoint();
         let soft_opts = crate::resource::SoftOpts {
-            binary_mode,
+            binary_mode: i32::from(binary_mode),
             ..Default::default()
         };
         let stats = Arc::new(crate::resource::SocketStats::new(Arc::clone(
@@ -674,8 +674,8 @@ impl UdpSocketState {
                 shutdown: Arc::new(tokio::sync::Notify::new()),
                 closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 local_addr,
-                binary_mode: Arc::new(std::sync::atomic::AtomicBool::new(binary_mode)),
-                deliver_term: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                binary_mode: Arc::new(std::sync::atomic::AtomicI32::new(i32::from(binary_mode))),
+                deliver_term: Arc::new(std::sync::atomic::AtomicI32::new(1)),
                 header: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                 stats,
                 receive_control: Arc::new(std::sync::atomic::AtomicU8::new(0)),
@@ -737,14 +737,14 @@ impl UdpSocketState {
     pub(crate) fn binary_mode(&self) -> bool {
         self.inner
             .binary_mode
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(std::sync::atomic::Ordering::Relaxed) != 0
     }
 
     pub(crate) fn set_binary_mode(&self, binary: bool) {
         self.inner
             .binary_mode
-            .store(binary, std::sync::atomic::Ordering::Relaxed);
-        self.update_soft_opts(|so| so.binary_mode = binary);
+            .store(i32::from(binary), std::sync::atomic::Ordering::Relaxed);
+        self.update_soft_opts(|so| so.binary_mode = i32::from(binary));
     }
 
     pub(crate) fn connected_peer(&self) -> Option<Endpoint> {
@@ -1644,7 +1644,7 @@ fn prepare_classic_udp_open(
         None => state,
     };
     state.update_soft_opts(|soft| {
-        soft.deliver_term = options.deliver_term;
+        soft.deliver_term = i32::from(options.deliver_term);
         soft.header = options.header;
         if let Some(priority) = options.priority {
             soft.priority = priority;

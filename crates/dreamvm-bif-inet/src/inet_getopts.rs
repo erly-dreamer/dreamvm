@@ -111,6 +111,7 @@ fn active_mode_term(mode: ActiveMode) -> Value {
         ActiveMode::True => Value::boolean(true),
         ActiveMode::Once => Value::Atom(Atom::known("once")),
         ActiveMode::Multi(n) => Value::from(i64::from(n)),
+        ActiveMode::DriverWord(word) => Value::Integer(i64::from(word)),
     }
 }
 
@@ -128,7 +129,7 @@ fn getopts_pair(name: &str, state: &GetoptState<'_>) -> GetoptOutcome {
     let value: Value = match name {
         "active" => active_mode_term(active),
         "mode" => {
-            if soft_opts.binary_mode {
+            if soft_opts.binary_mode != 0 {
                 Value::atom(Atom::known("binary"))
             } else {
                 Value::atom(Atom::known("list"))
@@ -140,6 +141,7 @@ fn getopts_pair(name: &str, state: &GetoptState<'_>) -> GetoptOutcome {
         },
         "keepalive" => return opt_bool(name, kernel.and_then(|k| k.keepalive)),
         "packet" => match &soft_opts.packet {
+            PacketMode::DriverWord(word) => Value::Integer(i64::from(*word)),
             PacketMode::Size(n) => Value::from(*n as i64),
             PacketMode::Named(s) => {
                 let a: erly_symbols::Atom = match s.parse() {
@@ -202,7 +204,7 @@ fn getopts_pair(name: &str, state: &GetoptState<'_>) -> GetoptOutcome {
         "non_block_send" => Value::boolean(false),
         "header" => Value::from(soft_opts.header as i64),
         "deliver" => {
-            if soft_opts.deliver_term {
+            if soft_opts.deliver_term != 0 {
                 Value::atom(Atom::known("term"))
             } else {
                 Value::atom(Atom::known("port"))
@@ -1127,6 +1129,15 @@ pub(crate) fn classic_control_getopts(
             }
             continue;
         }
+        if matches!(id, 24 | 25) {
+            let word = if id == 24 { snapshot.soft.binary_mode } else { snapshot.soft.deliver_term };
+            reply.push(id); reply.extend_from_slice(&word.to_be_bytes());
+            continue;
+        }
+        if id == 23 && let PacketMode::DriverWord(word) = snapshot.soft.packet {
+            reply.push(id); reply.extend_from_slice(&word.to_be_bytes());
+            continue;
+        }
         let name = match id {
             0 => "reuseaddr", 1 => "keepalive", 2 => "dontroute", 3 => "linger",
             4 => "broadcast", 6 => "sndbuf", 7 => "recbuf", 8 => "priority",
@@ -1167,10 +1178,11 @@ pub(crate) fn classic_control_getopts(
             let (mode, count) = match snapshot.active {
                 ActiveMode::Passive => (0_u32, None), ActiveMode::True => (1, None),
                 ActiveMode::Once => (2, None), ActiveMode::Multi(count) => (3, Some(count)),
+                ActiveMode::DriverWord(word) => (word as u32, None),
             };
             if count.is_some() && reply.len() + 7 > LIMIT { return Err(Error::Driver("einval")); }
             reply.push(id); reply.extend_from_slice(&mode.to_be_bytes());
-            if let Some(count) = count { reply.extend_from_slice(&count.to_be_bytes()); }
+            if let Some(count) = count { reply.extend_from_slice(&(count as i16).to_be_bytes()); }
             continue;
         }
         if id == 11 && matches!(&value, Value::Tuple(_)) {

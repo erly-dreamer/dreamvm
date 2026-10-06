@@ -2164,7 +2164,7 @@ fn spawn_sctp_reader(
             if budget > 0 {
                 inner.active_budget.store(budget - 1, Ordering::SeqCst);
             }
-            let list = !inner.binary_mode.load(std::sync::atomic::Ordering::Relaxed);
+            let list = inner.binary_mode.load(std::sync::atomic::Ordering::Relaxed) == 0;
             let payload = match message.payload {
                 DecodedPayload::Data(data) => {
                     inner.stats.record_recv(data.len());

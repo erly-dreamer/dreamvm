@@ -562,10 +562,10 @@ impl ClassicPortResource {
     pub fn driver_metadata(&self) -> Option<(&'static str, bool)> {
         match &self.resource {
             ClassicResource::Listener(resource) => resource
-                .with_value(|state| ("tcp_inet", state.soft_opts().binary_mode))
+                .with_value(|state| ("tcp_inet", state.soft_opts().binary_mode != 0))
                 .ok(),
             ClassicResource::Connected(resource) => resource
-                .with_value(|state| ("tcp_inet", state.soft_opts().binary_mode))
+                .with_value(|state| ("tcp_inet", state.soft_opts().binary_mode != 0))
                 .ok(),
             ClassicResource::Datagram(resource) => resource
                 .with_value(|state| ("udp_inet", state.binary_mode()))
