@@ -320,7 +320,6 @@ local input cohort and exact owner publication; fallback rechecks that receipt,
 admits complete roots, and prepends their ordinals before the existing moving
 installer. No temporary empty inventory substitutes for complete moving roots.
 
-
 The selected scalar overlay snapshot terminal admits the map and accumulator
 with every other live process root once for a bounded key prefix. It delegates
 source projection and direct cons writes to the RegionSet owner, applies one
@@ -686,3 +685,8 @@ boundary when they exceed the existing young heap limit. Failed collection
 preserves the baseline; successful collection rebases to survivors, so fully
 live cold storage does not repeatedly request collection. Relocation alone
 creates no debt, and BEAM heap sizes and semantic profiling remain unchanged.
+
+Writable construction can attempt its current writer append using one exact
+lexical source pin. The local attempt cannot move the owner and settles binary
+usage only on commit. A miss returns the same tail to complete inventory
+admission; no selected bytes or writer epoch are replayed.

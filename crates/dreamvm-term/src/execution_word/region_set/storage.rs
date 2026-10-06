@@ -4094,8 +4094,8 @@ impl core::fmt::Debug for RegionSetWritableAppendFailure {
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct RegionSetWritableAppendCommit {
-    /// Rewritten complete roots after relocation. Checked zero append is the
-    /// only success that leaves this absent.
+    /// Rewritten complete roots after relocation. Checked zero and fitting
+    /// current-writer append leave this absent.
     pub rewritten_existing_roots: Option<Box<[ExecutionWord]>>,
     /// Exact current active-writer result.
     pub exported_root: ExecutionWord,
@@ -24400,6 +24400,73 @@ impl RegionSetOwner {
         mode: RegionSetWritableAppendMode,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<RegionSetWritableAppendCommit, RegionSetWritableAppendFailure> {
+        match self.install_active_writable_append_inner(
+            lease,
+            existing_roots,
+            source_root_ordinal,
+            tail,
+            mode,
+            binary_vheap_base,
+            false,
+        )? {
+            Ok(commit) => Ok(commit),
+            Err(_) => unreachable!("complete writable append never requests another inventory"),
+        }
+    }
+
+    /// Try only the exact current writer's nonmoving append transaction.
+    /// A capacity or copying miss returns the unchanged local roots and tail.
+    ///
+    /// # Errors
+    ///
+    /// Returns a source, extent, allocation or publication rejection while
+    /// retaining the original roots and payload.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "a miss retains exact roots and payload"
+    )]
+    pub fn try_install_nonmoving_active_writable_append(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        source_root_ordinal: usize,
+        tail: OwnedBitstringBytes,
+        mode: RegionSetWritableAppendMode,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<
+        Result<RegionSetWritableAppendCommit, (Box<[ExecutionWord]>, OwnedBitstringBytes)>,
+        RegionSetWritableAppendFailure,
+    > {
+        self.install_active_writable_append_inner(
+            lease,
+            existing_roots,
+            source_root_ordinal,
+            tail,
+            mode,
+            binary_vheap_base,
+            true,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::type_complexity,
+        reason = "one append transaction selects local or complete root coverage"
+    )]
+    fn install_active_writable_append_inner(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        source_root_ordinal: usize,
+        tail: OwnedBitstringBytes,
+        mode: RegionSetWritableAppendMode,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+        nonmoving_only: bool,
+    ) -> Result<
+        Result<RegionSetWritableAppendCommit, (Box<[ExecutionWord]>, OwnedBitstringBytes)>,
+        RegionSetWritableAppendFailure,
+    > {
         let reject = |existing_roots, tail, rejection| RegionSetWritableAppendFailure {
             existing_roots,
             tail,
@@ -24544,16 +24611,45 @@ impl RegionSetOwner {
             ));
         }
         if tail_bits == 0 && mode == RegionSetWritableAppendMode::Checked {
-            return Ok(RegionSetWritableAppendCommit {
+            return Ok(Ok(RegionSetWritableAppendCommit {
                 rewritten_existing_roots: None,
                 exported_root: source_word,
                 copied_bits: 0,
                 replacement_young_binary_words: binary_vheap_base.young_binary_words,
                 replacement_old_binary_words: binary_vheap_base.old_binary_words,
                 retirement_incident: false,
-            });
+            }));
         }
 
+        if nonmoving_only {
+            let Some(end) = source.descriptor.young_len.checked_add(7) else {
+                return Ok(Err((existing_roots, tail)));
+            };
+            if end > source.descriptor.young_capacity {
+                return Ok(Err((existing_roots, tail)));
+            }
+            for index in source.descriptor.young_len..end {
+                let vacant = source
+                    .start(DirectSpace::Young, index)
+                    .map(|start| start == DirectStartShape::Vacant)
+                    .unwrap_or(false)
+                    && source.word(DirectSpace::Young, index).is_ok_and(|word| {
+                        matches!(
+                            word.decode_control(),
+                            Ok(ObjectStorageControl::Uninitialized)
+                        )
+                    });
+                if !vacant {
+                    return Err(reject(
+                        existing_roots,
+                        tail,
+                        RegionSetWritableAppendRejection::Build(
+                            RegionSetTermBuildRejection::OwnerStorageInvariant,
+                        ),
+                    ));
+                }
+            }
+        }
         let current = match (window.active_writable_epoch, window.lease) {
             (Some(source_epoch), Some(source_lease)) if window.bit_start == Some(0) => {
                 let (_, record_plan, record) = match source.record_pointer(source_lease.slot_index)
@@ -24577,6 +24673,9 @@ impl RegionSetOwner {
                     if descriptor.admits_writer_epoch(source_epoch)
                         && descriptor.owner.accessible_bit_len() == Some(window.bit_len)
                     {
+                        if nonmoving_only && !descriptor.owner.active_writable_is_uniquely_owned() {
+                            return Ok(Err((existing_roots, tail)));
+                        }
                         let Some(result_epoch) = source_epoch.checked_add(1) else {
                             return Err(reject(
                                 existing_roots,
@@ -24616,6 +24715,9 @@ impl RegionSetOwner {
             _ => None,
         };
         if current.is_none() {
+            if nonmoving_only {
+                return Ok(Err((existing_roots, tail)));
+            }
             let mut inline_bytes = Vec::new();
             let seeded_owner = if let (Some(bit_start), Some(source_lease)) =
                 (window.bit_start, window.lease)
@@ -24830,14 +24932,14 @@ impl RegionSetOwner {
                 retirement,
                 "a copied active writable result publishes one replacement owner",
             );
-            return Ok(RegionSetWritableAppendCommit {
+            return Ok(Ok(RegionSetWritableAppendCommit {
                 rewritten_existing_roots: Some(rewritten_existing_roots),
                 exported_root,
                 copied_bits: window.bit_len,
                 replacement_young_binary_words,
                 replacement_old_binary_words,
                 retirement_incident: retirement_incident.is_some(),
-            });
+            }));
         }
         let Some((
             source_lease,
@@ -25008,15 +25110,18 @@ impl RegionSetOwner {
                     &tail,
                     prepared_growth,
                 );
-                return Ok(RegionSetWritableAppendCommit {
+                return Ok(Ok(RegionSetWritableAppendCommit {
                     rewritten_existing_roots: None,
                     exported_root,
                     copied_bits,
                     replacement_young_binary_words,
                     replacement_old_binary_words,
                     retirement_incident: false,
-                });
+                }));
             }
+        }
+        if nonmoving_only {
+            return Ok(Err((existing_roots, tail)));
         }
         let direct_starts = vec![
             DirectStartShape::Boxed,
@@ -25152,14 +25257,14 @@ impl RegionSetOwner {
             assert_eq!(window.bit_len, result_bit_len);
             assert_eq!(window.active_writable_epoch, Some(result_epoch));
         }
-        Ok(RegionSetWritableAppendCommit {
+        Ok(Ok(RegionSetWritableAppendCommit {
             rewritten_existing_roots: Some(rewritten_existing_roots),
             exported_root,
             copied_bits,
             replacement_young_binary_words,
             replacement_old_binary_words,
             retirement_incident: retirement_incident.is_some(),
-        })
+        }))
     }
 
     /// Fill the suffix of one unpublished current active-writer result.
@@ -39619,8 +39724,9 @@ impl RegionSetOwner {
     /// Join transaction-local pins after one complete root inventory.
     ///
     /// The returned scratch is ordered as the complete inventory prefix
-    /// followed by pins in caller order. It may only enter one prepared term
-    /// build. No pin exposes its captured execution word independently.
+    /// followed by pins in caller order. It may only enter one qualified term
+    /// build or nonmoving append transaction. No pin exposes its captured
+    /// execution word independently.
     ///
     /// # Errors
     ///
@@ -84423,6 +84529,29 @@ mod tests {
         // Reserve a physical tail once, then prove fitting append preserves
         // all published source coordinates and their entry extents.
         let (fitting_owner, active, leased) = active_writable_fixture(&domain, 256, &bytes, 520);
+        let before_miss = fitting_owner.root_scan_identity(&domain.lease).unwrap();
+        let mut fitting_owner = fitting_owner;
+        let (_local_roots, retained_tail) = fitting_owner
+            .try_install_nonmoving_active_writable_append(
+                &domain.lease,
+                Box::new([active]),
+                0,
+                OwnedBitstringBytes::try_from_vec(vec![0xaa], 8).unwrap(),
+                RegionSetWritableAppendMode::Private,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 256 / BEAM_WORD_BYTES,
+                    old_binary_words: 0,
+                },
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(retained_tail.bytes, vec![0xaa]);
+        assert_eq!(retained_tail.bit_len, 8);
+        assert!(
+            before_miss.same_publication(&fitting_owner.root_scan_identity(&domain.lease).unwrap())
+        );
+        assert_eq!(active_writable_state(&fitting_owner, active).0, Some(1));
+        drop(retained_tail);
         let grown = fitting_owner
             .grow_stopped(
                 Box::new([active, leased]),
@@ -84438,9 +84567,9 @@ mod tests {
         let fitting_roots = grown.roots;
         let before = fitting_owner.root_scan_identity(&domain.lease).unwrap();
         let commit = fitting_owner
-            .install_active_writable_append(
+            .try_install_nonmoving_active_writable_append(
                 &domain.lease,
-                fitting_roots.clone(),
+                Box::new([fitting_roots[0]]),
                 0,
                 OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap(),
                 RegionSetWritableAppendMode::Private,
@@ -84449,7 +84578,8 @@ mod tests {
                     old_binary_words: 0,
                 },
             )
-            .unwrap();
+            .unwrap()
+            .unwrap_or_else(|_| panic!("the qualified lexical source fits its reserved tail"));
         assert!(commit.rewritten_existing_roots.is_none());
         assert!(before.same_publication(&fitting_owner.root_scan_identity(&domain.lease).unwrap()));
         assert_eq!(commit.copied_bits, 0);

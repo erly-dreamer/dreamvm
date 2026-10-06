@@ -38570,6 +38570,60 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         })
     }
 
+    /// Pin the exact retained resident append source while its payload is loaned.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stale request, allocation or heap qualification failure
+    /// without changing the retained writable holder.
+    #[doc(hidden)]
+    pub fn pin_writable_construction_append_source(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: &WritableConstructionSettlementRequest,
+        source_root_ordinal: usize,
+    ) -> Result<dreamvm_term::RegionSetPinnedTerm, WritableConstructionSettlementFailure> {
+        use WritableConstructionSettlementFailure as Failure;
+        let holder = self
+            .resident_writable_construction
+            .as_ref()
+            .ok_or(Failure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || holder.live != request.live
+            || self.ip != request.resume_ip
+        {
+            return Err(Failure::StaleRequest);
+        }
+        let ResidentWritableConstructionStage::SizedReady {
+            leading_append,
+            placeholder,
+            ..
+        } = &holder.stage
+        else {
+            return Err(Failure::StaleRequest);
+        };
+        if placeholder.is_some()
+            || !matches!(leading_append,
+            WritableConstructionLeadingAppend::Resident { source_root_ordinal: expected, .. } if *expected == source_root_ordinal)
+        {
+            return Err(Failure::StaleRequest);
+        }
+        let source = *holder
+            .roots
+            .get(source_root_ordinal)
+            .ok_or(Failure::StaleRequest)?;
+        scope
+            .with_term_ref(source, |source| {
+                dreamvm_gc::ProcessTermScope::pin_term_ref(&source)
+            })
+            .map_err(|_| Failure::HeapInstall)?
+            .map_err(|failure| match failure {
+                dreamvm_term::RegionSetTermProjectionRejection::Allocation => Failure::Allocation,
+                _ => Failure::HeapInstall,
+            })
+    }
+
     /// Restore one uncommitted phase-one payload for unchanged-IP retry.
     #[doc(hidden)]
     pub fn restore_writable_construction_phase_one(

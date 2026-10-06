@@ -27661,66 +27661,121 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let x_extent = request.live();
         let y_extent = task.interp.initialized_y_root_extent();
-        let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-
-        let installed = match phase_one.leading_append {
-            LeadingAppend::Resident {
+        let fitting = (|| {
+            let LeadingAppend::Resident {
                 source_root_ordinal,
                 mode,
-            } => {
-                let source_root_ordinal =
-                    match root_plan.writable_construction_complete_ordinal(source_root_ordinal) {
-                        Ok(ordinal) => ordinal,
-                        Err(_) => {
-                            let failure = task
-                                .interp
-                                .restore_writable_construction_phase_one(request, phase_one)
-                                .err()
-                                .unwrap_or(Failure::RootInventory);
-                            return RunningWritableConstructionPhaseOne::Fatal(failure);
+            } = phase_one.leading_append
+            else {
+                return Ok(None);
+            };
+            let pin = task
+                .interp
+                .pin_writable_construction_append_source(heap_scope, request, source_root_ordinal)
+                .map_err(|failure| {
+                    if failure == Failure::Allocation {
+                        InstallFailure::Retry(failure)
+                    } else {
+                        InstallFailure::Fatal(failure)
+                    }
+                })?;
+            let tail = phase_one
+                .placeholder
+                .take()
+                .ok_or(InstallFailure::Fatal(Failure::HeapInstall))?;
+            match heap_scope.try_active_writable_append(
+                self.context.state.term_domain_lease(),
+                pin,
+                tail,
+                mode,
+            ) {
+                Ok(Ok(commit)) => Ok(Some(commit.into_parts())),
+                Ok(Err(tail)) => {
+                    phase_one.placeholder = Some(tail);
+                    Ok(None)
+                }
+                Err(failure) => {
+                    phase_one.placeholder = Some(failure.tail);
+                    Err(match failure.rejection {
+                        dreamvm_term::RegionSetWritableAppendRejection::Build(
+                            dreamvm_term::RegionSetTermBuildRejection::Allocation,
+                        ) => InstallFailure::Retry(Failure::Allocation),
+                        dreamvm_term::RegionSetWritableAppendRejection::SystemLimit => {
+                            InstallFailure::AppendSystemLimit
                         }
-                    };
-                self.with_running_root_inventory(
-                    task,
-                    x_extent,
-                    y_extent,
-                    root_plan,
-                    |term_lease, inventory| {
-                        let mut retained_zero_roots = None;
-                        let prepared = heap_scope.prepare_active_writable_append(
-                            term_lease,
-                            source_root_ordinal,
-                            &mut phase_one.placeholder,
-                            mode,
-                            |admission| {
-                                let inventory = inventory.admit(admission)?;
-                                let (roots, zero_roots) =
-                                    inventory.into_process_region_install_parts();
-                                retained_zero_roots = Some(zero_roots);
-                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-                            },
-                        );
-                        let prepared = match prepared {
-                            Ok(prepared) => prepared,
-                            Err(AppendPreparationFailure::Inventory(_)) => {
-                                return Err(InstallFailure::Fatal(Failure::RootInventory));
-                            }
-                            Err(AppendPreparationFailure::RootScratchAllocationFailure) => {
-                                return Err(InstallFailure::Retry(Failure::Allocation));
-                            }
-                            Err(AppendPreparationFailure::TermDomain(_))
-                            | Err(AppendPreparationFailure::SourceOrdinal)
-                            | Err(AppendPreparationFailure::MissingPayload) => {
-                                return Err(InstallFailure::Fatal(Failure::HeapInstall));
+                        _ => InstallFailure::Fatal(Failure::HeapInstall),
+                    })
+                }
+            }
+        })();
+        let installed = match fitting {
+            Ok(Some(commit)) => Ok(commit),
+            Err(failure) => Err(failure),
+            Ok(None) => {
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                match phase_one.leading_append {
+                    LeadingAppend::Resident {
+                        source_root_ordinal,
+                        mode,
+                    } => {
+                        let source_root_ordinal = match root_plan
+                            .writable_construction_complete_ordinal(source_root_ordinal)
+                        {
+                            Ok(ordinal) => ordinal,
+                            Err(_) => {
+                                let failure = task
+                                    .interp
+                                    .restore_writable_construction_phase_one(request, phase_one)
+                                    .err()
+                                    .unwrap_or(Failure::RootInventory);
+                                return RunningWritableConstructionPhaseOne::Fatal(failure);
                             }
                         };
-                        let retained_zero_roots = retained_zero_roots
-                            .expect("writable append preparation admitted its complete inventory");
-                        let commit = match prepared.install() {
-                            Ok(commit) => commit,
-                            Err(failure) => {
-                                phase_one.placeholder = Some(failure.tail);
-                                return Err(match failure.rejection {
+                        self.with_running_root_inventory(
+                            task,
+                            x_extent,
+                            y_extent,
+                            root_plan,
+                            |term_lease, inventory| {
+                                let mut retained_zero_roots = None;
+                                let prepared = heap_scope.prepare_active_writable_append(
+                                    term_lease,
+                                    source_root_ordinal,
+                                    &mut phase_one.placeholder,
+                                    mode,
+                                    |admission| {
+                                        let inventory = inventory.admit(admission)?;
+                                        let (roots, zero_roots) =
+                                            inventory.into_process_region_install_parts();
+                                        retained_zero_roots = Some(zero_roots);
+                                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
+                                            roots,
+                                        )
+                                    },
+                                );
+                                let prepared = match prepared {
+                                    Ok(prepared) => prepared,
+                                    Err(AppendPreparationFailure::Inventory(_)) => {
+                                        return Err(InstallFailure::Fatal(Failure::RootInventory));
+                                    }
+                                    Err(AppendPreparationFailure::RootScratchAllocationFailure) => {
+                                        return Err(InstallFailure::Retry(Failure::Allocation));
+                                    }
+                                    Err(AppendPreparationFailure::TermDomain(_))
+                                    | Err(AppendPreparationFailure::SourceOrdinal)
+                                    | Err(AppendPreparationFailure::MissingPayload) => {
+                                        return Err(InstallFailure::Fatal(Failure::HeapInstall));
+                                    }
+                                };
+                                let retained_zero_roots = retained_zero_roots.expect(
+                                    "writable append preparation admitted its complete inventory",
+                                );
+                                let commit = match prepared.install() {
+                                    Ok(commit) => commit,
+                                    Err(failure) => {
+                                        phase_one.placeholder = Some(failure.tail);
+                                        return Err(match failure.rejection {
                                     dreamvm_term::RegionSetWritableAppendRejection::Build(
                                         dreamvm_term::RegionSetTermBuildRejection::Allocation,
                                     ) => InstallFailure::Retry(Failure::Allocation),
@@ -27729,27 +27784,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     }
                                     _ => InstallFailure::Fatal(Failure::HeapInstall),
                                 });
-                            }
+                                    }
+                                };
+                                drop(retained_zero_roots);
+                                Ok::<_, InstallFailure>(commit.into_parts())
+                            },
+                        )
+                        .map_err(|_| InstallFailure::Fatal(Failure::RootInventory))
+                        .and_then(core::convert::identity)
+                    }
+                    LeadingAppend::Activated {
+                        mode: dreamvm_term::RegionSetWritableAppendMode::Checked,
+                    } if phase_one.tail_bits == 0 => {
+                        let Some(source) = phase_one.activated_source.as_ref() else {
+                            let failure = task
+                                .interp
+                                .restore_writable_construction_phase_one(request, phase_one)
+                                .err()
+                                .unwrap_or(Failure::StaleRequest);
+                            return RunningWritableConstructionPhaseOne::Fatal(failure);
                         };
-                        drop(retained_zero_roots);
-                        Ok::<_, InstallFailure>(commit.into_parts())
-                    },
-                )
-                .map_err(|_| InstallFailure::Fatal(Failure::RootInventory))
-                .and_then(core::convert::identity)
-            }
-            LeadingAppend::Activated {
-                mode: dreamvm_term::RegionSetWritableAppendMode::Checked,
-            } if phase_one.tail_bits == 0 => {
-                let Some(source) = phase_one.activated_source.as_ref() else {
-                    let failure = task
-                        .interp
-                        .restore_writable_construction_phase_one(request, phase_one)
-                        .err()
-                        .unwrap_or(Failure::StaleRequest);
-                    return RunningWritableConstructionPhaseOne::Fatal(failure);
-                };
-                self.with_running_root_inventory(
+                        self.with_running_root_inventory(
                     task,
                     x_extent,
                     y_extent,
@@ -27817,119 +27872,130 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 )
                 .map_err(|_| InstallFailure::Fatal(Failure::RootInventory))
                 .and_then(core::convert::identity)
-            }
-            LeadingAppend::None | LeadingAppend::Activated { .. } => {
-                let Some(placeholder) = phase_one.placeholder.as_ref() else {
-                    let failure = task
-                        .interp
-                        .restore_writable_construction_phase_one(request, phase_one)
-                        .err()
-                        .unwrap_or(Failure::StaleRequest);
-                    return RunningWritableConstructionPhaseOne::Fatal(failure);
-                };
-                let plan = match dreamvm_term::PreparedTermBuildPlan::build(0, |builder, roots| {
-                    if !roots.is_empty() {
-                        return Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm);
                     }
-                    let writer = match phase_one.leading_append {
-                        LeadingAppend::None => {
-                            builder.fresh_writable_from_placeholder(placeholder)?
-                        }
-                        LeadingAppend::Activated { mode } => {
-                            builder.active_writable_from_placeholder(placeholder, mode)?
-                        }
-                        LeadingAppend::Resident { .. } => {
-                            return Err(
+                    LeadingAppend::None | LeadingAppend::Activated { .. } => {
+                        let Some(placeholder) = phase_one.placeholder.as_ref() else {
+                            let failure = task
+                                .interp
+                                .restore_writable_construction_phase_one(request, phase_one)
+                                .err()
+                                .unwrap_or(Failure::StaleRequest);
+                            return RunningWritableConstructionPhaseOne::Fatal(failure);
+                        };
+                        let plan =
+                            match dreamvm_term::PreparedTermBuildPlan::build(0, |builder, roots| {
+                                if !roots.is_empty() {
+                                    return Err(
+                                        dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                                    );
+                                }
+                                let writer = match phase_one.leading_append {
+                                    LeadingAppend::None => {
+                                        builder.fresh_writable_from_placeholder(placeholder)?
+                                    }
+                                    LeadingAppend::Activated { mode } => builder
+                                        .active_writable_from_placeholder(placeholder, mode)?,
+                                    LeadingAppend::Resident { .. } => {
+                                        return Err(
                                 dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
                             );
-                        }
-                    };
-                    builder.select_result(writer)
-                }) {
-                    Ok(plan) => plan,
-                    Err(rejection) => {
-                        let restored = task
-                            .interp
-                            .restore_writable_construction_phase_one(request, phase_one);
-                        return match (rejection, restored) {
-                            (dreamvm_term::RegionSetTermBuildRejection::Allocation, Ok(())) => {
-                                RunningWritableConstructionPhaseOne::Retry
-                            }
-                            (_, Ok(())) => {
-                                RunningWritableConstructionPhaseOne::Fatal(Failure::HeapInstall)
-                            }
-                            (_, Err(failure)) => {
-                                RunningWritableConstructionPhaseOne::Fatal(failure)
+                                    }
+                                };
+                                builder.select_result(writer)
+                            }) {
+                                Ok(plan) => plan,
+                                Err(rejection) => {
+                                    let restored =
+                                        task.interp.restore_writable_construction_phase_one(
+                                            request, phase_one,
+                                        );
+                                    return match (rejection, restored) {
+                                        (
+                                            dreamvm_term::RegionSetTermBuildRejection::Allocation,
+                                            Ok(()),
+                                        ) => RunningWritableConstructionPhaseOne::Retry,
+                                        (_, Ok(())) => RunningWritableConstructionPhaseOne::Fatal(
+                                            Failure::HeapInstall,
+                                        ),
+                                        (_, Err(failure)) => {
+                                            RunningWritableConstructionPhaseOne::Fatal(failure)
+                                        }
+                                    };
+                                }
+                            };
+                        let root_map = match root_plan.terminal_term_build_root_map() {
+                            Ok(root_map) => root_map,
+                            Err(_) => {
+                                let failure = task
+                                    .interp
+                                    .restore_writable_construction_phase_one(request, phase_one)
+                                    .err()
+                                    .unwrap_or(Failure::RootInventory);
+                                return RunningWritableConstructionPhaseOne::Fatal(failure);
                             }
                         };
-                    }
-                };
-                let root_map = match root_plan.terminal_term_build_root_map() {
-                    Ok(root_map) => root_map,
-                    Err(_) => {
-                        let failure = task
-                            .interp
-                            .restore_writable_construction_phase_one(request, phase_one)
-                            .err()
-                            .unwrap_or(Failure::RootInventory);
-                        return RunningWritableConstructionPhaseOne::Fatal(failure);
-                    }
-                };
-                let atom_table = self.context.state.arc_atom_table();
-                self.with_running_root_inventory(
-                    task,
-                    x_extent,
-                    y_extent,
-                    root_plan,
-                    |term_lease, inventory| {
-                        let mut retained_zero_roots = None;
-                        let prepared = heap_scope.prepare_term_build(
-                            term_lease,
-                            plan,
-                            root_map,
-                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-                            |admission| {
-                                let inventory = inventory.admit(admission)?;
-                                let (roots, zero_roots) =
-                                    inventory.into_process_region_install_parts();
-                                retained_zero_roots = Some(zero_roots);
-                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                        let atom_table = self.context.state.arc_atom_table();
+                        self.with_running_root_inventory(
+                            task,
+                            x_extent,
+                            y_extent,
+                            root_plan,
+                            |term_lease, inventory| {
+                                let mut retained_zero_roots = None;
+                                let prepared = heap_scope.prepare_term_build(
+                                    term_lease,
+                                    plan,
+                                    root_map,
+                                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                                    |admission| {
+                                        let inventory = inventory.admit(admission)?;
+                                        let (roots, zero_roots) =
+                                            inventory.into_process_region_install_parts();
+                                        retained_zero_roots = Some(zero_roots);
+                                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
+                                            roots,
+                                        )
+                                    },
+                                );
+                                let prepared = match prepared {
+                                    Ok(prepared) => prepared,
+                                    Err(BuildPreparationFailure::Inventory(_)) => {
+                                        return Err(InstallFailure::Fatal(Failure::RootInventory));
+                                    }
+                                    Err(BuildPreparationFailure::RootScratchAllocationFailure) => {
+                                        return Err(InstallFailure::Retry(Failure::Allocation));
+                                    }
+                                    Err(BuildPreparationFailure::Plan(
+                                        dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
+                                    )) => return Err(InstallFailure::Retry(Failure::Allocation)),
+                                    Err(BuildPreparationFailure::Plan(_)) => {
+                                        return Err(InstallFailure::Fatal(Failure::HeapInstall));
+                                    }
+                                    Err(BuildPreparationFailure::TermDomain(_))
+                                    | Err(BuildPreparationFailure::Pins(_)) => {
+                                        return Err(InstallFailure::Fatal(Failure::HeapInstall));
+                                    }
+                                };
+                                let retained_zero_roots = retained_zero_roots.expect(
+                                    "fresh writable preparation admitted its complete inventory",
+                                );
+                                let commit =
+                                    prepared.build().map_err(|rejection| match rejection {
+                                        dreamvm_term::RegionSetTermBuildRejection::Allocation => {
+                                            InstallFailure::Retry(Failure::Allocation)
+                                        }
+                                        _ => InstallFailure::Fatal(Failure::HeapInstall),
+                                    })?;
+                                let (built, _objects, _words, retirement_incident) =
+                                    commit.into_parts();
+                                drop(retained_zero_roots);
+                                Ok::<_, InstallFailure>((built, 0, retirement_incident))
                             },
-                        );
-                        let prepared = match prepared {
-                            Ok(prepared) => prepared,
-                            Err(BuildPreparationFailure::Inventory(_)) => {
-                                return Err(InstallFailure::Fatal(Failure::RootInventory));
-                            }
-                            Err(BuildPreparationFailure::RootScratchAllocationFailure) => {
-                                return Err(InstallFailure::Retry(Failure::Allocation));
-                            }
-                            Err(BuildPreparationFailure::Plan(
-                                dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
-                            )) => return Err(InstallFailure::Retry(Failure::Allocation)),
-                            Err(BuildPreparationFailure::Plan(_)) => {
-                                return Err(InstallFailure::Fatal(Failure::HeapInstall));
-                            }
-                            Err(BuildPreparationFailure::TermDomain(_))
-                            | Err(BuildPreparationFailure::Pins(_)) => {
-                                return Err(InstallFailure::Fatal(Failure::HeapInstall));
-                            }
-                        };
-                        let retained_zero_roots = retained_zero_roots
-                            .expect("fresh writable preparation admitted its complete inventory");
-                        let commit = prepared.build().map_err(|rejection| match rejection {
-                            dreamvm_term::RegionSetTermBuildRejection::Allocation => {
-                                InstallFailure::Retry(Failure::Allocation)
-                            }
-                            _ => InstallFailure::Fatal(Failure::HeapInstall),
-                        })?;
-                        let (built, _objects, _words, retirement_incident) = commit.into_parts();
-                        drop(retained_zero_roots);
-                        Ok::<_, InstallFailure>((built, 0, retirement_incident))
-                    },
-                )
-                .map_err(|_| InstallFailure::Fatal(Failure::RootInventory))
-                .and_then(core::convert::identity)
+                        )
+                        .map_err(|_| InstallFailure::Fatal(Failure::RootInventory))
+                        .and_then(core::convert::identity)
+                    }
+                }
             }
         };
 

@@ -287,7 +287,6 @@ local input cohort and exact owner publication; fallback rechecks that receipt,
 admits complete roots, and prepends their ordinals before the existing moving
 installer. No temporary empty inventory substitutes for complete moving roots.
 
-
 Fitting immutable binary windows, match contexts, tuples, resident funs, pids
 and ordinary or magic references append into vacant young words, descriptor
 slots and the already reserved typed-record tail. Mixed graphs can include
@@ -768,3 +767,9 @@ regions. Its checked scalar projection reads only the first and last records.
 The process heap uses new occupied words since successful collection to
 request ordinary complete-root reclamation without changing BEAM heap sizes
 or semantic allocation profiling.
+
+Current uniquely owned writable append first qualifies its exact source window,
+cold slot generation, epoch and vacant seven-word tail under the published
+owner. A nonmoving miss returns the unchanged payload before growth or bytes
+mutation. Success shares the existing append commit and accounting; pinned,
+stale and moving cases retain the complete-root installer.

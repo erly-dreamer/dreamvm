@@ -4,7 +4,6 @@ mode, serialized port execution, OS thread support, and the kernel polling
 reactor. The existing multi-scheduling block and unblock flags do not yet
 suspend scheduler owners; the observation does not invent a blocked state.
 
-
 The startup cleanup ticket retains its exact child drive gate. Pending seating
 moves the already admitted gate into that ticket before resident publication;
 activation and release qualify the same gate identity. Ready cleanup removal
@@ -3823,7 +3822,6 @@ The retired inverse native-tracer callback path and its cross-slot owning-term
 payload are deleted. Current trace producers retain their canonical source
 roles through the existing destination inventory and prepared publication.
 
-
 Current accounting limitations must stay visible:
 
 - A reduction snapshot can include the caller's in-flight slot but does not
@@ -4390,3 +4388,9 @@ boundary when they exceed the existing young heap limit. Failed collection
 preserves the baseline; successful collection rebases to survivors, so fully
 live cold storage does not repeatedly request collection. Relocation alone
 creates no debt, and BEAM heap sizes and semantic profiling remain unchanged.
+
+Resident writable append tries its exact lexical source before constructing the
+complete root count plan. A fitting current writer publishes through the same
+phase-one partition and copied-bit latch. A miss restores the identical tail
+and enters the original complete-inventory installer; fresh and activated
+construction retain their existing paths.

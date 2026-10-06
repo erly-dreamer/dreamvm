@@ -4,7 +4,6 @@ with `info/2`. A missing valid table returns `undefined`; a live table retains
 its frozen ordinary metadata cohort until the caller's complete result plan
 is installed. The aggregate excludes the separate binary-info iterator.
 
-
 Layer: 7 (`crates/xtask/src/main.rs::layer_map`)
 
 UpdateRecord prepares its coordinate storage and checks update ordinals and
@@ -102,7 +101,6 @@ Local entry dispatch leaves a bound native entry to its actual NIF instruction
 after label and line metadata. A retained callback therefore issues and resumes
 at one instruction position rather than first issuing at the entry label.
 
-
 Selected `erlang:demonitor/2` dispatch with a valid `flush` option resolves
 the pinned OTP
 `erts_internal:flush_monitor_messages/3` export before reserving its call
@@ -110,7 +108,6 @@ holder. A missing module uses the ordinary scheduler autoload and instruction
 retry, before any monitor effect can publish. Failed autoload consumes the
 existing refusal hint instead of retrying indefinitely. Flush settlement keeps
 OTP's receive body as its single selective-message authority.
-
 
 Configuration-FD calls retain their existing call owner in lazily allocated
 storage. Its allocation is admitted fallibly before publishing the request or
@@ -2407,3 +2404,8 @@ owner-scoped terminal and destination publication without creating a resident
 pin or semantic build. Other projected values keep their original pinned
 return, retry, inventory and source-retirement protocol. Fixed atom terminals
 for irreversible effects still validate their exact preprepared destination.
+
+A loaned writable phase-one payload permits one source pin only after its
+original request, generation, IP, live extent, SizedReady stage and resident
+source ordinal match. The existing holder keeps that word inventoried until
+normal writer publication or source-preserving payload restoration.

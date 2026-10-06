@@ -4335,6 +4335,94 @@ impl ProcessTermScope<'_> {
         })
     }
 
+    /// Try a nonmoving append using one exact lexical source pin.
+    /// A miss retains the payload for the canonical complete inventory.
+    ///
+    /// # Errors
+    ///
+    /// Returns a qualification, allocation or append rejection with the
+    /// original payload retained for restoration.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the exact append payload"
+    )]
+    pub fn try_active_writable_append(
+        &mut self,
+        lease: &SchedulerTermLease,
+        pin: RegionSetPinnedTerm,
+        tail: OwnedBitstringBytes,
+        mode: RegionSetWritableAppendMode,
+    ) -> Result<
+        Result<ProcessRegionWritableAppendCommit, OwnedBitstringBytes>,
+        ProcessRegionWritableAppendFailure,
+    > {
+        let reject = |tail, rejection| ProcessRegionWritableAppendFailure { tail, rejection };
+        let identity = match self.heap.region_set.root_scan_identity(lease) {
+            Ok(identity) => identity,
+            Err(error) => {
+                return Err(reject(
+                    tail,
+                    dreamvm_term::RegionSetWritableAppendRejection::Build(
+                        RegionSetTermBuildRejection::TermDomain(error),
+                    ),
+                ));
+            }
+        };
+        let mut pins = Vec::new();
+        if pins.try_reserve_exact(1).is_err() {
+            return Err(reject(
+                tail,
+                dreamvm_term::RegionSetWritableAppendRejection::Build(
+                    RegionSetTermBuildRejection::Allocation,
+                ),
+            ));
+        }
+        pins.push(pin);
+        let roots = match self.heap.region_set.combine_complete_roots_and_pins(
+            &identity,
+            0,
+            core::iter::empty(),
+            pins,
+        ) {
+            Ok(roots) => roots,
+            Err(error) => {
+                return Err(reject(
+                    tail,
+                    dreamvm_term::RegionSetWritableAppendRejection::Build(match error {
+                        RegionSetPinnedTermBatchRejection::Allocation => {
+                            RegionSetTermBuildRejection::Allocation
+                        }
+                        _ => RegionSetTermBuildRejection::OwnerStorageInvariant,
+                    }),
+                ));
+            }
+        };
+        let base = self.heap.region_set_binary_vheap_base();
+        let commit = match self
+            .heap
+            .region_set
+            .try_install_nonmoving_active_writable_append(lease, roots, 0, tail, mode, base)
+        {
+            Ok(Ok(commit)) => commit,
+            Ok(Err((_roots, tail))) => return Ok(Err(tail)),
+            Err(failure) => return Err(reject(failure.tail, failure.rejection)),
+        };
+        assert!(commit.rewritten_existing_roots.is_none());
+        self.heap.settle_region_set_binary_usage(
+            commit.replacement_young_binary_words,
+            commit.replacement_old_binary_words,
+        );
+        Ok(Ok(ProcessRegionWritableAppendCommit {
+            built_result: ProcessBuiltTerm {
+                word: commit.exported_root,
+                _thread_bound: core::marker::PhantomData,
+            },
+            copied_bits: commit.copied_bits,
+            retirement_incident: commit.retirement_incident,
+        }))
+    }
+
     /// Prepare writable append from one already sealed complete rootset.
     ///
     /// The scheduler's typed root inventory uses this object-safe forwarding
