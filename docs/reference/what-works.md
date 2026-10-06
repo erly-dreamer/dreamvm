@@ -48,8 +48,10 @@ and selected term ownership. The paths below identify the runnable evidence.
   explains the focused evidence and its scope.
 
 The [ported-NIF directory](../../examples/ported-nif/) retains a stock OTP
-Rustler oracle. It is not a current DREAM assembly example. BEAM-started Rust
-services and generated native execution await a selected resident binding.
+Rustler oracle. It is not a current DREAM assembly example. Runtime-installed
+compiled Rust service factories support BEAM callers; see
+[Use Erlang and Rust](../guides/erlang-with-rust.md). Generated native execution
+remains unavailable.
 
 ## Run the checks
 

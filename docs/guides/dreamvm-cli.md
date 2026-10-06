@@ -54,8 +54,9 @@ dreamvm new --gleam  sample-service   # Gleam and Rust project
 
 The destination must not exist. Its directory name becomes the package name;
 use `--name NAME` when the two should differ.
-The selected C1 runtime runs their BEAM output; BEAM-started Rust registration
-awaits a selected resident binding.
+The runtime runs their BEAM output. BEAM callers can start runtime-installed
+compiled Rust process factories; see [Use Erlang and Rust](erlang-with-rust.md).
+This does not enable BEAM-callable Rust function or Rustler registration.
 
 Because DREAM's crates are not published yet, the generated `.dreamvm/source`
 directory holds the exact SDK sources bundled with your `dreamvm` executable,

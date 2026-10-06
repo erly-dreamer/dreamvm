@@ -8,8 +8,9 @@ runtime.
 
 The [Phoenix acceptance application](../../../acceptance/phoenix_app/) packages
 a Mix application into an assembled executable. Its selected C1 path runs
-BEAM processes. Generated native execution and BEAM-started Rust services
-await a selected resident binding.
+BEAM processes. Runtime-installed compiled Rust service factories support BEAM
+callers; see [Use Erlang and Rust](../../guides/erlang-with-rust.md). Generated
+native execution remains unavailable.
 
 If the application needs only DREAM's Rust process model, start with
 `dreamvm new --native PATH` instead. That command creates a native-only Cargo

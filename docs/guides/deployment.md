@@ -105,8 +105,9 @@ DREAM boots and runs, verified by the acceptance suite:
 - **Rust-owned process homes** — native-only Rust applications can use pids,
   mailboxes, links, monitors, and supervision without a BEAM engine.
 
-BEAM-started Rust services and generated native execution await a selected
-resident binding.
+Runtime-installed compiled Rust service factories support BEAM callers; see
+[Use Erlang and Rust](erlang-with-rust.md). Generated native execution remains
+unavailable.
 
 [What works end-to-end today](../reference/what-works.md) names the test or example
 behind each claim.

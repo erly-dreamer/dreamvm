@@ -22,9 +22,11 @@ the most people, so check them against your plans first.
    implementation or a curated Rust backend. Crypto, password hashing, JSON,
    regex, zlib, and zstd already have first-party surfaces. See
    [Native extension compatibility](#native-extension-compatibility).
-3. **BEAM-started Rust entries are not registered under selected C1.** The
-   `#[bif]` and Rustler shim codecs have focused tests, but generated native
-   execution and BEAM-started Rust services await a selected resident binding.
+3. **BEAM-callable Rust function and Rustler registration remain unavailable.**
+   The `#[bif]` and Rustler shim codecs have focused tests, but generated native
+   execution remains unavailable. Runtime-installed compiled Rust process
+   factories support `dreamvm:spawn_native/2,3`; see
+   [Use Erlang and Rust](../guides/erlang-with-rust.md).
    See [Native extension compatibility](#native-extension-compatibility).
 4. **`native-processes` builds drop most of the BEAM surface.** Turning off the
    default features to get a Rust-only runtime also removes ETS, ports,

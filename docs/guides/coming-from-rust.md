@@ -327,8 +327,8 @@ it. Configure application startup when the service should be running before
 
 Start with [Embedded rules](../../examples/embedded-rules/) for a Rust-owned
 Erlang application or [Embedded Elixir](../../examples/embedded-elixir/) for a
-host-owned Elixir VM. BEAM-started Rust service registration awaits a selected
-resident binding. The
+host-owned Elixir VM. BEAM callers can start runtime-installed compiled Rust
+service factories; see [Use Erlang and Rust](erlang-with-rust.md). The
 [embedding guide](../reference/rust-sdk/embedding.md) and [assembly guide](../reference/rust-sdk/assembly.md) cover
 the configuration choices.
 

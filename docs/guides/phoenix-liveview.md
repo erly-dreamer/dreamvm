@@ -40,8 +40,9 @@ The assembled executable can run the application's Mix commands:
 checks that Phoenix serves the new revision. For an existing Mix release,
 use DREAM's compatibility entries as described in [Deployment](deployment.md).
 
-BEAM-started Rust services and generated native execution await a selected
-resident binding. The former Tokenboard Rust integration remains in Git
+Runtime-installed compiled Rust service factories can be started from BEAM;
+see [Use Erlang and Rust](erlang-with-rust.md). Generated native execution
+remains unavailable. The former Tokenboard Rust integration remains in Git
 history. Use the BEAM-only Phoenix fixture for current runtime evaluation.
 
 See [known limitations](../reference/known-limitations.md) before a production

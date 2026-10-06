@@ -35,7 +35,8 @@ The [Phoenix acceptance application](../../acceptance/phoenix_app/) and its
 [guide](../../acceptance/README.md) show the assembly layout and harness
 setup. For faster in-process checks, see [Test from Rust](testing-from-rust.md).
 
-BEAM-started Rust services and generated native execution await a selected
-resident binding. The stock Rustler source in
+Runtime-installed compiled Rust service factories support BEAM callers; see
+[Use Erlang and Rust](erlang-with-rust.md). Generated native execution remains
+unavailable. The stock Rustler source in
 [`examples/ported-nif`](../../examples/ported-nif/) remains an OTP oracle; it
 is not a current DREAM acceptance scenario.

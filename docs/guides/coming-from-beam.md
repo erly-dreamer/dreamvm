@@ -3,8 +3,9 @@
 DREAM runs compiled BEAM code under a Rust VM. The selected runtime supports
 Erlang and Elixir application execution, code loading, distribution, and
 Phoenix's BEAM-side stack. It also gives Rust applications typed ways to call
-BEAM functions. BEAM-started Rust services and linked native callbacks await
-a selected resident binding.
+BEAM functions. BEAM callers can start runtime-installed compiled Rust service
+factories; see [Use Erlang and Rust](erlang-with-rust.md). BEAM-callable Rust
+function registration remains unavailable.
 
 ## What stays familiar
 

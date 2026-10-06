@@ -2,8 +2,9 @@
 
 DREAM exposes BEAM process inspection, crashdumps, logging, and health probes.
 Rust-only process homes have their own pid, mailbox, and lifecycle inspection.
-BEAM-started Rust services await a selected resident binding, so examples of
-`sys:get_state/1` on such services are not current C1 deployment paths.
+BEAM callers can start runtime-installed compiled Rust service factories; see
+[Use Erlang and Rust](erlang-with-rust.md). Support for `sys:get_state/1` depends
+on the service protocol, not merely on having a Rust process PID.
 
 This guide covers logging, inspecting processes from both sides, exposing
 service state, reading crashdumps, and health probes.

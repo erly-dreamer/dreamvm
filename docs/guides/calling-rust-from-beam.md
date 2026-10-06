@@ -1,12 +1,14 @@
 # Call Rust from BEAM code
 
-The selected C1 runtime does not yet register application Rust callbacks for
-BEAM calls or start a Rust service from a BEAM child spec. Those paths await a
-selected resident binding. This page identifies the supported work you can do
-today and the contract to preserve when that binding is available.
+BEAM code can start runtime-installed compiled Rust service factories through
+`dreamvm:spawn_native/2,3`; see [Use Erlang and Rust](erlang-with-rust.md).
+Registration of BEAM-callable application Rust functions remains unavailable.
+This page distinguishes process factories from that function surface.
 
 ## Choose a current path
 
+- **BEAM code that needs a compiled Rust service:** use a factory installed
+  by the runtime through `dreamvm:spawn_native/2,3`.
 - **BEAM code that needs a VM service:** use the ordinary Erlang or Elixir
   implementation and compare its behavior with pinned OTP. The
   [Phoenix acceptance application](../../acceptance/phoenix_app/) exercises

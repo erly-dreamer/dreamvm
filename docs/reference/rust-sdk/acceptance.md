@@ -7,9 +7,10 @@ reload, and distribution through real daemon processes. The application
 source is in [acceptance/phoenix_app](../../../acceptance/phoenix_app/).
 
 The C1 runtime executes BEAM code through the selected process heap and root
-authority. BEAM-started Rust services and generated native execution await a
-later resident binding. The former Tokenboard native example is retained in
-Git history; the current Phoenix application uses BEAM processes.
+authority. Runtime-installed compiled Rust service factories support BEAM
+callers; see [Use Erlang and Rust](../../guides/erlang-with-rust.md). Generated
+native execution remains unavailable. The former Tokenboard native example
+is retained in Git history; the current Phoenix application uses BEAM processes.
 
 ## Prepare and run
 

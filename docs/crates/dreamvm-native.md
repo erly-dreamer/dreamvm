@@ -247,9 +247,10 @@ finite grace period. Zero is valid. Durations with sub-millisecond precision or
 more than `u64` milliseconds fail recursive specification validation instead
 of being rounded or truncated for DREAM's internal supervisor core.
 
-BEAM-started native child registration through `dreamvm:spawn_native/2,3`
-is unavailable. Rust starts services through the factory or existing-value
-paths above.
+BEAM callers can start runtime-installed compiled Rust process factories
+through `dreamvm:spawn_native/2,3`. This process birth surface does not enable
+BEAM-callable Rust function, BIF, Rustler, or generated-execution registration.
+Rust starts services through the factory or existing-value paths above.
 
 Services that can discard reconstructible state implement `TypedHibernate`.
 `ServiceSpec::hibernating_typed` covers reusable factory state;

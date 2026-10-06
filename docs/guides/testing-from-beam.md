@@ -2,8 +2,9 @@
 
 ExUnit, EUnit, and Common Test can exercise BEAM code on DREAM through the
 assembled executable's compatibility commands. Use the `mise.toml` pinned
-C BEAM as the oracle for behavior that must match OTP. BEAM-started Rust
-services are not part of the selected C1 acceptance path yet.
+C BEAM as the oracle for behavior that must match OTP. Runtime-installed
+compiled Rust service factories are callable from BEAM; see
+[Use Erlang and Rust](erlang-with-rust.md).
 
 ## Run a BEAM-side suite
 

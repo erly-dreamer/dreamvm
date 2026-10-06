@@ -27,9 +27,10 @@ DREAM can also package BEAM applications into an executable;
 [Phoenix acceptance](../guides/phoenix-liveview.md) exercises this with
 BEAM-only application processes.
 
-The selected C1 runtime retains typed Rust callback and resource codecs, but
-BEAM-started Rust services and generated native execution await a selected
-resident binding. The former supervised counter and Rust LiveView examples
+The runtime retains typed Rust callback and resource codecs. Runtime-installed
+compiled Rust service factories support BEAM callers; see
+[Use Erlang and Rust](../guides/erlang-with-rust.md). Generated native execution
+remains unavailable. The former supervised counter and Rust LiveView examples
 used the retired owning-term callback path and remain in Git history. Their
 behavior is not a current deployment claim.
 
@@ -41,7 +42,7 @@ behavior is not a current deployment claim.
 | Call BEAM functions from Rust | Embedded VM, eval, and typed imports |
 | Give Rust work pids, mailboxes, and supervision | `native-processes` and Rust process homes |
 | Run Phoenix and LiveView | BEAM-only Phoenix application on DREAM |
-| Call linked Rust code from BEAM | Awaits selected resident binding |
+| Start linked Rust services from BEAM | Runtime-installed compiled process factories |
 
 The Rust-only process model is useful when a service needs addressable state,
 monitors, or restart policy but does not need Erlang. The BEAM runtime is useful
