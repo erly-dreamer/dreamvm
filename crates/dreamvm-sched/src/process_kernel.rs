@@ -75805,7 +75805,11 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
             if matches!(
                 self.resident_execution_kind(pid),
-                Some(ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless)
+                Some(
+                    ResidentExecutionKind::Beam
+                        | ResidentExecutionKind::Taskless
+                        | ResidentExecutionKind::RustHost
+                )
             ) && self
                 .with_resident(pid, |process| {
                     process.next_signal_is_selected_introspect_request()
@@ -75822,7 +75826,7 @@ impl ProcessKernel {
                         progressed = true;
                     }
                     dreamvm_process::SelectedIntrospectSignalAdmission::NotFront => {
-                        unreachable!("the taskless request probe retains the boxed front")
+                        unreachable!("the resident request probe retains the boxed front")
                     }
                     dreamvm_process::SelectedIntrospectSignalAdmission::Retry
                     | dreamvm_process::SelectedIntrospectSignalAdmission::Exiting => {}
