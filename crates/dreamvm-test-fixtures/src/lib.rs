@@ -2879,11 +2879,35 @@ pub fn fixture_path(name: &str) -> PathBuf {
 ///
 /// O(1): returns a reference to a `&'static` slice of string literals.
 pub fn list_fixtures() -> &'static [&'static str] {
+    // convergence_fun_gen_v1 and convergence_fun_gen_v2 both declare
+    // -module(convergence_fun_gen) and are intentionally reachable only
+    // through fixture_bytes / fixture_path: the lifecycle differential
+    // installs both with code:load_binary/3 and must not find a
+    // convergence_fun_gen.beam to autoload.
+    // delete_reload_target_v2 declares the same module and is intentionally
+    // available only through fixture_bytes("delete_reload_target_v2").
+    // dreamvm_rolling_sentinel_v2 is intentionally absent from list_fixtures().
+    // It shares the module name `dreamvm_rolling_sentinel` with the v1 fixture;
+    // including it would cause registry_iter_is_deterministic_and_complete in
+    // dreamvm-loader to fail (two fixtures, one module name -> registry count < list
+    // count). Access v2 bytes via fixture_bytes("dreamvm_rolling_sentinel_v2").
+    // r3_relup_server_v2 is intentionally absent from list_fixtures() for
+    // the same reason as dreamvm_rolling_sentinel_v2: it shares the module
+    // name `r3_relup_server` with the v1 fixture, so including it would make
+    // the loader registry-determinism test see two fixtures for one module.
+    // Access v2 bytes via fixture_bytes("r3_relup_server_v2").
+    // systools_relup_mod_v2 is intentionally absent from list_fixtures():
+    // it shares the module name `systools_relup_mod` with the v1 fixture
+    // (same reason as r3_relup_server_v2), so listing it would make the
+    // loader registry-determinism test see two fixtures for one module.
+    // Access its bytes via fixture_bytes("systools_relup_mod_v2").
     &[
+        "Elixir.PortedNif.Native",
         "alloc_pressure_probe",
         "application_get_env_probe",
         "apply_intercept_dispatch_test",
         "arith",
+        "async_bif_trap",
         "base64_differential",
         "bif_reduction_cost",
         "bignum_arith",
@@ -2922,11 +2946,6 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "convergence_apply_identity",
         "convergence_apply_mailbox",
         "convergence_apply_pdict",
-        // convergence_fun_gen_v1 and convergence_fun_gen_v2 both declare
-        // -module(convergence_fun_gen) and are intentionally reachable only
-        // through fixture_bytes / fixture_path: the lifecycle differential
-        // installs both with code:load_binary/3 and must not find a
-        // convergence_fun_gen.beam to autoload.
         "convergence_fun_dist",
         "convergence_fun_identity",
         "convergence_fun_lifecycle",
@@ -2940,11 +2959,11 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cross_module_try_callee",
         "cross_module_try_caller",
         "crypto",
+        "crypto_aead_selected",
         "crypto_info_completeness",
         "crypto_negative_key_integer",
-        "crypto_streaming_oracle",
-        "crypto_aead_selected",
         "crypto_pbkdf2_errors",
+        "crypto_streaming_oracle",
         "crypto_wrapper_taxonomy",
         "ct_hooks_cth",
         "ct_util_probe",
@@ -2954,24 +2973,24 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "debug_line_compiled",
         "deep_SUITE",
         "delete_reload_target",
-        // delete_reload_target_v2 declares the same module and is intentionally
-        // available only through fixture_bytes("delete_reload_target_v2").
         "dets_probe",
         "dirty_cpu_schedulers_online",
         "dist_monitor_failure_probe",
+        "dream_inet_socket_opts_probe",
+        "dream_socket_ip_structured_opts_probe",
+        "dream_socket_option_table_probe",
+        "dream_socket_sockaddr_ctype_probe",
+        "dream_trace_pattern_profile_probe",
         "dreamvm_native_get_state_mailbox",
         "dreamvm_rolling_sentinel",
-        // dreamvm_rolling_sentinel_v2 is intentionally absent from list_fixtures().
-        // It shares the module name `dreamvm_rolling_sentinel` with the v1 fixture;
-        // including it would cause registry_iter_is_deterministic_and_complete in
-        // dreamvm-loader to fail (two fixtures, one module name -> registry count < list
-        // count). Access v2 bytes via fixture_bytes("dreamvm_rolling_sentinel_v2").
         "eep76_priority_msg_test",
+        "embedded_shutdown_hook",
         "eprof_driver",
         "erl_debugger_attach_test",
         "erl_debugger_autohit_test",
         "erl_debugger_breakpoints_test",
         "error_handler_flag",
+        "erts_internal_integer_oracle",
         "ets_basic_test",
         "ets_foldl_deep_acc_test",
         "ets_foldl_receive_park_test",
@@ -2990,7 +3009,6 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "fairness_spawn_burst",
         "fib",
         "fiber_via_registry",
-        "embedded_shutdown_hook",
         "file_bif_test",
         "float_arith",
         "foldl_closure_env_test",
@@ -3062,6 +3080,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "inets_probe",
         "inets_with_active_check",
         "init_get_argument_probe",
+        "init_started_gate",
         "jit_bitmatch",
         "json_decode_unicode",
         "json_differential",
@@ -3071,6 +3090,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "list_to_tuple_selected",
         "lists_ho_oracle",
         "lists_parity_edges",
+        "loader_candidate_oracle",
         "logger_calls",
         "logger_olp_probe",
         "mailbox_await_selected",
@@ -3105,6 +3125,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "nif_resource_fixture",
         "node_eval_probe",
         "node_import_probe",
+        "observed_gc",
         "on_load_fail",
         "on_load_ok",
         "os_cmd_trap_parity",
@@ -3115,10 +3136,10 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "otp/binary",
         "otp/code",
         "otp/dict",
-        "otp/erlang",
         "otp/erl_tracer",
-        "otp/erts_internal",
+        "otp/erlang",
         "otp/error_logger",
+        "otp/erts_internal",
         "otp/ets",
         "otp/gen",
         "otp/gen_event",
@@ -3148,11 +3169,13 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "password_bcrypt_stub",
         "password_fairness_probe",
         "pending_spawn_suspend",
+        "pending_trap_resume",
         "phx_channel_stress",
         "ping_pong_bench",
         "portable_hash_sites",
         "prim_file_list_dir_warning",
         "proc_info_self_my_info",
+        "process_bifs_selected",
         "process_flag_heap_policy",
         "process_flag_selected",
         "process_info_cross_list",
@@ -3170,11 +3193,6 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "r3_install_release_driver",
         "r3_relup_app",
         "r3_relup_server",
-        // r3_relup_server_v2 is intentionally absent from list_fixtures() for
-        // the same reason as dreamvm_rolling_sentinel_v2: it shares the module
-        // name `r3_relup_server` with the v1 fixture, so including it would make
-        // the loader registry-determinism test see two fixtures for one module.
-        // Access v2 bytes via fixture_bytes("r3_relup_server_v2").
         "r3_relup_sup",
         "r4_releases_lifecycle_driver",
         "raise_reraise_test",
@@ -3191,41 +3209,34 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "release_restart_intercept_test",
         "remote_call_probe_helper",
         "remote_monitor_unnamed",
-        "selected_mesh_monitor",
         "removed_get_stacktrace_probe",
         "resource_reference_test",
         "ring",
         "run_queue_probe",
+        "runtime_authority_routes",
         "select_arity_test",
         "selected_call_trace",
         "selected_call_trace_peer",
         "selected_ceil_oracle",
-        "erts_internal_integer_oracle",
-        "selected_spawn_opt_oracle",
-        "loader_candidate_oracle",
         "selected_counters_magic_ref",
-        "selected_exception_trace",
-        "selected_name_export_observation",
-        "shutdown_drain_hooks",
-        "init_started_gate",
-        "dream_trace_pattern_profile_probe",
         "selected_custom_tracer",
-        "Elixir.PortedNif.Native",
+        "selected_exception_trace",
+        "selected_inbox_timer_authority",
+        "selected_mesh_monitor",
+        "selected_name_export_observation",
         "selected_persistent_term_hybrid_detach",
         "selected_port_build_retirement",
-        "dream_socket_sockaddr_ctype_probe",
-        "dream_socket_option_table_probe",
-        "dream_inet_socket_opts_probe",
-        "dream_socket_ip_structured_opts_probe",
         "selected_process_dictionary",
-        "selected_inbox_timer_authority",
         "selected_receive_candidate_source_stability",
         "selected_self_gc_settlement",
         "selected_send_destinations",
+        "selected_spawn_opt_oracle",
         "selected_yield_settlement",
         "self_node_routing",
         "seq_trace_events",
+        "shutdown_drain_hooks",
         "sieve",
+        "signal_drain_sites",
         "skip_split_SUITE",
         "ssh_kexinit_decode",
         "statem_call_timeout_async",
@@ -3246,11 +3257,6 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "systools_make_script_driver",
         "systools_relup_extra",
         "systools_relup_mod",
-        // systools_relup_mod_v2 is intentionally absent from list_fixtures():
-        // it shares the module name `systools_relup_mod` with the v1 fixture
-        // (same reason as r3_relup_server_v2), so listing it would make the
-        // loader registry-determinism test see two fixtures for one module.
-        // Access its bytes via fixture_bytes("systools_relup_mod_v2").
         "tcp_active_controlling_process_probe",
         "tcp_active_idle_park_liveness",
         "tcp_active_once_probe",
@@ -3263,10 +3269,6 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "timetrap_SUITE",
         "tpl_bare_local",
         "tpl_tail_call",
-        "signal_drain_sites",
-        "observed_gc",
-        "async_bif_trap",
-        "pending_trap_resume",
         "tpl_whitelist",
         "tpl_xmod_callee",
         "tpl_xmod_driver",
@@ -3284,8 +3286,6 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "trivial_SUITE",
         "try_after_reraise_class",
         "try_catch_test",
-        "runtime_authority_routes",
-        "process_bifs_selected",
         "unicode_conv_wrapper",
         "unlink_ack_protocol",
         "unlink_kill_sever",
