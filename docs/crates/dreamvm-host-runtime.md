@@ -1227,6 +1227,13 @@ Use the focused tests above while iterating. Cross-crate or runtime-boundary
 changes join their owning integrated candidate under the
 [working loop](../process/loop.md), which defines broader validation cadence.
 
+Raw service terminate callbacks select the existing hosted callback send and
+timer-cancellation lane instead of ordinary live effects. The original
+resident generation and retained close remain the scheduler's permission:
+selecting the callback purpose cannot authorize an unfenced or stale owner.
+Queued alarm clears precede the same hosted-exit completion, preserving the
+original source and cleanup ordering without replaying callbacks.
+
 ### Registered OS monitoring workers
 
 The compiled native factories for `cpu_sup`, `memsup`, and `disksup` seat

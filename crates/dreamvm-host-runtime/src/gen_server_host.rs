@@ -822,7 +822,7 @@ impl<G: RawGenServer> GenServer for FacadeAdapter<G> {
     }
 
     fn terminate(reason: EtfTerm, state: Self::State) {
-        let mut context = raw::Context::new(&state.reply_router);
+        let mut context = raw::Context::new_terminal(&state.reply_router);
         G::terminate(reason, state.inner, &mut context);
     }
 }
@@ -902,7 +902,7 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
     ) {
         let fenced = begin_hosted_exit_etf(tx, pid, reason.clone()).await;
         let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut context = raw::Context::new(&state.reply_router);
+            let mut context = raw::Context::new_terminal(&state.reply_router);
             G::terminate(reason.clone(), state.inner, &mut context);
         }));
         if let Err(payload) = termination {
@@ -921,12 +921,12 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
     ) {
         let reason = dreamvm_etf::owned_to_etf(reason)
             .unwrap_or_else(|_| EtfTerm::Atom(Atom::known("shutdown")));
-        let mut context = raw::Context::new(&state.reply_router);
+        let mut context = raw::Context::new_terminal(&state.reply_router);
         G::terminate(reason, state.inner, &mut context);
     }
 
     fn shutdown(_tx: &mut DreamSubstrateTx, _pid: &DreamPid, state: Self::State) {
-        let mut context = raw::Context::new(&state.reply_router);
+        let mut context = raw::Context::new_terminal(&state.reply_router);
         G::terminate(
             EtfTerm::Atom(Atom::known("shutdown")),
             state.inner,
@@ -2346,7 +2346,7 @@ async fn apply_selected_facade_call_reply<G: RawGenServer>(
         raw::CallReply::Stop(reply) => {
             let fenced = begin_hosted_exit_etf(tx, pid, reply.reason.clone()).await;
             let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut context = raw::Context::new(&reply_router);
+                let mut context = raw::Context::new_terminal(&reply_router);
                 G::terminate(reply.reason.clone(), reply.state, &mut context);
             }));
             if let Err(error) =
@@ -2369,7 +2369,7 @@ async fn apply_selected_facade_call_reply<G: RawGenServer>(
         raw::CallReply::StopNoReply { reason, state } => {
             let fenced = begin_hosted_exit_etf(tx, pid, reason.clone()).await;
             let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut context = raw::Context::new(&reply_router);
+                let mut context = raw::Context::new_terminal(&reply_router);
                 G::terminate(reason.clone(), state, &mut context);
             }));
             if let Err(payload) = termination {
@@ -2414,7 +2414,7 @@ async fn stop_for_term_conversion<G: RawGenServer>(
     };
     let fenced = begin_hosted_exit_etf(tx, pid, callback_reason.clone()).await;
     let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut context = raw::Context::new(&reply_router);
+        let mut context = raw::Context::new_terminal(&reply_router);
         G::terminate(callback_reason.clone(), state, &mut context);
     }));
     if let Err(payload) = termination {

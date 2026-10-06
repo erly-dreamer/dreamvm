@@ -32,6 +32,12 @@ pub use erly_genserver_core::{
     CastReply, ContinueReply, InfoReply, SysReply, SystemMessage, Timeout,
 };
 
+#[derive(Clone, Copy)]
+enum CallbackPurpose {
+    Live,
+    Terminal,
+}
+
 /// VM effects available while a raw service callback is running.
 ///
 /// The context belongs to one callback invocation. It cannot be cloned, sent
@@ -40,6 +46,10 @@ pub use erly_genserver_core::{
 /// The scheduler applies queued effects asynchronously and may do so before
 /// the callback returns; effects queued through this context retain their
 /// enqueue order.
+///
+/// During `terminate`, sends and timer cancellations remain available while
+/// the VM retains this service for its termination callback. They precede
+/// completion of that callback on the same ordered lane.
 ///
 /// Destinations use ordinary ETF process addresses: a pid, a registered-name
 /// atom, or `{Name, Node}`. Timers are local to the service's VM and therefore
@@ -71,6 +81,7 @@ pub use erly_genserver_core::{
 pub struct Context<'a> {
     host_op_tx: &'a RuntimeHostEffects,
     service_pid: &'a DreamPid,
+    purpose: CallbackPurpose,
     #[cfg(feature = "beam")]
     runtime: &'a RawServiceRuntime,
     _callback_scope: PhantomData<Rc<()>>,
@@ -136,6 +147,7 @@ impl<'a> Context<'a> {
     pub(crate) fn new(router: &'a ReplyRouter) -> Self {
         Self {
             host_op_tx: &router.host_op_tx,
+            purpose: CallbackPurpose::Live,
             service_pid: router
                 .service_pid
                 .as_ref()
@@ -144,6 +156,14 @@ impl<'a> Context<'a> {
             runtime: &router.runtime,
             _callback_scope: PhantomData,
         }
+    }
+
+    // Select the existing callback lane. The scheduler still proves the exact
+    // retained terminal generation; an unfenced callback gains no permission.
+    pub(crate) fn new_terminal(router: &'a ReplyRouter) -> Self {
+        let mut context = Self::new(router);
+        context.purpose = CallbackPurpose::Terminal;
+        context
     }
 
     #[cfg(feature = "beam")]
@@ -409,12 +429,23 @@ impl<'a> Context<'a> {
             self.host_op_tx.identity_domain(),
         )
         .map_err(|error| EffectError::TermConversion(error.into()))?;
-        self.host_op_tx
-            .send_selected_host_source(self.service_pid.clone(), dest, source)
-            .map_err(|source| {
-                drop(source);
-                EffectError::VmStopped
-            })
+        let result = match self.purpose {
+            CallbackPurpose::Live => {
+                self.host_op_tx
+                    .send_selected_host_source(self.service_pid.clone(), dest, source)
+            }
+            CallbackPurpose::Terminal => match self
+                .host_op_tx
+                .capture_hosted_callback_effects(self.service_pid.clone())
+            {
+                Some(effects) => effects.send_hosted_callback_source(dest, source),
+                None => Err(source),
+            },
+        };
+        result.map_err(|source| {
+            drop(source);
+            EffectError::VmStopped
+        })
     }
 
     /// Queue a one-shot timer that sends `{timeout, Ref, Message}`.
@@ -473,9 +504,20 @@ impl<'a> Context<'a> {
             return Err(EffectError::ForeignTimer(timer.clone()));
         }
 
-        self.host_op_tx
-            .send_selected_native_timer_access(self.service_pid.clone(), timer.clone(), true, None)
-            .map_err(|_| EffectError::VmStopped)?;
+        match self.purpose {
+            CallbackPurpose::Live => self.host_op_tx.send_selected_native_timer_access(
+                self.service_pid.clone(),
+                timer.clone(),
+                true,
+                None,
+            ),
+            CallbackPurpose::Terminal => self
+                .host_op_tx
+                .capture_hosted_callback_effects(self.service_pid.clone())
+                .ok_or(dreamvm_node_substrate::HostOpSendError)
+                .and_then(|effects| effects.cancel_hosted_callback_timer(timer.clone())),
+        }
+        .map_err(|_| EffectError::VmStopped)?;
         Ok(())
     }
 
