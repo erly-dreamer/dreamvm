@@ -203,138 +203,57 @@ fn registry_all_expected_modules_are_present() {
 }
 
 #[test]
-fn registry_all_entries_are_erlang_io_or_counters_module() {
-    // The `erlang:*` BIFs, the `io:*` formatting BIFs, the `counters:*`
-    // BIFs (v0.5 B4 -- counters is implemented natively rather than loaded as
-    // preloaded bytecode; see `crate::counters`), the `os:*` time BIFs
-    // (v0.5 Phase 3 iter 10 -- os:system_time/perf_counter; OTP's `os.erl`
-    // declares these as NIF stubs so DREAM owns them at the BIF layer),
-    // `unicode:*` chardata-flattening BIFs (v0.5 Phase 4 iter 48 --
-    // `unicode.beam` wraps NIF stubs; DREAM owns the conversion),
-    // `re:*` regex BIFs (v0.5 Phase 4 iter 52 -- `re.beam` cannot lower),
-    // `prim_tty:*` terminal-detection BIFs (v0.5 Phase 4 iter 50 --
-    // `prim_tty.beam` uses opcode `nif_start`), and the
-    // `erts_internal:*` helpers (iter 48 -- the NIF helpers behind
-    // `string:list_to_integer/1`),
-    // `string:*` prefix-parse BIFs (`string:list_to_float/1` -- strtod-style
-    // prefix parse; see `crate::stdlib::bif_string_list_to_float_1`), and
-    // `records:*` native-record accessors (OTP 29 typed records; `records.erl`
-    // declares them as NIF stubs, and `io_lib:write_record/4` needs three of
-    // them to render `#Mod:Name{...}` at all -- see `crate::records_mod`).
-    // logger:* and error_logger:* moved to the `dreamvm-logging` backend in
-    // v0.5 B3 and are no longer registered here. See `crate::io_format`.
-    for entry in BIF_REGISTRY.iter() {
-        assert!(
-            matches!(
-                entry.module,
-                "erlang"
-                    | "dreamvm_user_io"
-                    | "maps"
-                    | "io"
-                    | "counters"
-                    | "os"
-                    | "unicode"
-                    | "re"
-                    | "prim_tty"
-                    | "records"
-                    | "erts_internal"
-                    | "binary"
-                    // ADR 0036: the capability-gated `dreamvm_test` veneer verbs
-                    // appear in the full BIF_REGISTRY view (which indexes every
-                    // inventory `#[bif]`); their absence on a production VM is
-                    // enforced at the BifTable/VmRegistries capability layer, not
-                    // by this metadata list.
-                    | "dreamvm_test"
-                    // EEP-54 formatter for typed DREAM-native conversion
-                    // failures; generated stack metadata names this module.
-                    // v0.5 Phase 5 iter 6: telemetry no-op intercepts (the
-                    // handler chain is observably empty until DREAM consumes
-                    // it; see `crate::telemetry`).
-                    | "telemetry"
-                    // v0.5 Phase 5 substrate: math:* native BIFs (math.erl
-                    // ships as a NIF module in OTP; DREAM owns the surface).
-                    | "math"
-                    // v0.6 erts_internal sweep: `atomics:*` NIFs are
-                    // implemented natively here (atomics.erl uses nif_error;
-                    // DREAM owns the surface). See `crate::erts_internal`.
-                    | "atomics"
-                    // v0.6 zlib batch: `zlib:*` NIFs implemented natively via
-                    // `flate2` (zlib.erl is a NIF stub module; DREAM owns the
-                    // surface). See `crate::zlib_mod`.
-                    | "zlib"
-                    // v0.7 NIF-5: `zstd:compress`/`decompress` implemented
-                    // natively via libzstd (zstd.erl is a NIF module; DREAM owns
-                    // the surface). See `dreamvm-bif-zstd`.
-                    | "zstd"
-                    // `erts_debug:*` term-size calculators (flat_size/1,
-                    // size/1); see `crate::erts_debug`.
-                    | "erts_debug"
-                    // v0.7 #272-273: `erl_debugger:*` process-debugger attach +
-                    // breakpoint-install surface (OTP 28+). OTP's
-                    // erl_debugger.erl bodies are nif_error stubs; DREAM owns the
-                    // surface natively. See `crate::erl_debugger`.
-                    | "erl_debugger"
-                    // OTP 27+ native coverage BIFs (code:get_coverage/2,
-                    // code:set_coverage_mode/1, code:reset_coverage/1); the
-                    // OTP code.erl declares these as NIF stubs. See
-                    // `crate::code_coverage`.
-                    | "code"
-                    // prim_buffer NIF surface (prim_buffer:new/0 etc.); OTP's
-                    // prim_buffer.erl declares these as NIF stubs. See
-                    // `crate::prim_buffer`.
-                    | "prim_buffer"
-                    // NIF-3: `dreamvm:*` first-party observability BIFs
-                    // (`dreamvm:resource_info/0,1`). Not an OTP module -- a purely
-                    // additive DREAM-native namespace. See `crate::dreamvm_mod`.
-                    | "dreamvm"
-                    // dreamvm-bif-file BIFs (prim_file:*, file:*, erl_prim_loader:*)
-                    // and its transitive dependency dreamvm-bif-inet (gen_tcp:*,
-                    // gen_udp:*, inet:*, prim_inet:*) are now linked into this crate
-                    // via the dreamvm-bif-file dependency added for the B4 prim_file
-                    // fd routing fix. inventory collects their BIF registrations
-                    // across the whole linked binary.
-                    | "prim_file"
-                    | "file"
-                    | "erl_prim_loader"
-                    | "gen_tcp"
-                    | "gen_udp"
-                    // The classic SCTP module is hosted natively for the same
-                    // reason as its siblings above: it reaches the network only
-                    // through `prim_inet:open/3`, which DREAM stubs because it
-                    // hosts no `inet_drv` port-driver protocol, and OTP gives
-                    // `gen_sctp` no `inet_backend => socket` path to route it
-                    // onto the modern host instead.
-                    | "gen_sctp"
-                    | "inet"
-                    // v0.7 esock: the native prim_socket (socket:* host) and
-                    // prim_net (net:* host) modules in dreamvm-bif-inet. OTP's
-                    // prim_socket.erl / prim_net.erl are NIF modules; DREAM owns
-                    // the surface. See `dreamvm-bif-inet::{socket_nif,net_nif}`.
-                    | "prim_socket"
-                    | "prim_net"
-                    | "inet_udp"
-                    | "prim_inet"
-                    // inet_db:register_socket/2 -- native shadow for the
-                    // socket-alternative `peer` accept path: OTP's clause guards
-                    // `is_port(Socket)` but DREAM's accepted socket is a Resource
-                    // Ref, so the `inet_db.beam` bytecode function_clauses. The
-                    // shadow returns `true` (the registration is dead weight --
-                    // nothing in DREAM calls `inet_db:lookup_socket` on these
-                    // native-shadowed sockets). See
-                    // `dreamvm-bif-inet::tcp::bif_inet_db_register_socket_2`.
-                    | "inet_db"
-                    | "string"
-                    // v0.6 BEAM-triggered outbound connect: dreamvm_internal:connect_node/1
-                    // is the DREAM-internal primitive the net_kernel surrogate
-                    // (`dreamvm_net_kernel.erl`) routes `net_kernel:connect_node/1`
-                    // through -- it enqueues the dial for the daemon serve loop and
-                    // traps until it resolves. See `crate::lifecycle`.
-                    | "dreamvm_internal"
+fn registry_entries_resolve_by_mfa_and_visibility() {
+    let table = BifTable::new();
+    for registration in BIF_REGISTRY.iter() {
+        let public = table.lookup(
+            registration.module,
+            registration.function,
+            registration.arity,
+        );
+        if registration.capability.is_some() {
+            assert!(
+                public.is_none(),
+                "capability-gated BIF is publicly admitted"
+            );
+            assert!(
+                table
+                    .lookup_nif_intercept(
+                        registration.module,
+                        registration.function,
+                        registration.arity,
+                    )
+                    .is_none(),
+                "capability-gated BIF is admitted through a NIF stub",
+            );
+            continue;
+        }
+        let resolved = match registration.visibility {
+            BifVisibility::Public => public,
+            BifVisibility::PrivateNif => {
+                assert!(public.is_none(), "private NIF is externally visible");
+                table.lookup_nif_intercept(
+                    registration.module,
+                    registration.function,
+                    registration.arity,
+                )
+            }
+        }
+        .unwrap_or_else(|| {
+            panic!(
+                "registered MFA does not resolve: {}:{}/{}",
+                registration.module, registration.function, registration.arity,
+            )
+        });
+        let entry = table.entry(resolved).expect("resolved inventory entry");
+        assert_eq!(
+            (entry.module, entry.function, entry.arity, entry.visibility),
+            (
+                registration.module,
+                registration.function,
+                registration.arity,
+                registration.visibility,
             ),
-            "unexpected module on entry {}:{}/{}",
-            entry.module,
-            entry.function,
-            entry.arity,
         );
     }
 }
