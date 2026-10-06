@@ -68,8 +68,8 @@ const fn c(label: &'static str, expr: &'static str) -> Case {
     Case { label, expr }
 }
 
-/// The battery. Each `expr` is a `filename:*` call; the escript prints its
-/// `~0p` rendering so the string-vs-binary result type is observable. A small
+/// Cases cover `filename:*` and its native filename codec. The escript prints
+/// each `~0p` rendering so the string-vs-binary result type is observable. A small
 /// number of cases probe raise paths (`join([])`, the removed
 /// `safe_relative_path/1`); those are wrapped so the result is a comparable
 /// term rather than an abort.
@@ -239,6 +239,24 @@ const CASES: &[Case] = &[
     c("basedir3/windows-config", "filename:basedir(user_config,\"App\",#{os=>windows})"),
     c("basedir3/windows-data", "filename:basedir(user_data,\"App\",#{os=>windows})"),
     c("basedir3/windows-log", "filename:basedir(user_log,\"App\",#{os=>windows})"),
+    // Native codec used by prim_file:encode_path before metadata operations.
+    // Unix uses a single NUL terminator; Windows has a distinct wide codec.
+    #[cfg(unix)]
+    c("native-codec/empty-list", "prim_file:internal_name2native([])"),
+    #[cfg(unix)]
+    c("native-codec/empty-binary", "prim_file:internal_name2native(<<>>)"),
+    #[cfg(unix)]
+    c("native-codec/raw-binary", "prim_file:internal_name2native(<<255,254,97>>)"),
+    #[cfg(unix)]
+    c("native-codec/nested-unicode", "prim_file:internal_name2native([97,[16#e9,[],[16#1f642]],98])"),
+    #[cfg(unix)]
+    c("native-codec/byte-view", "begin <<_:3, View:2/binary, _:5>> = <<0:3,97,98,0:5>>, prim_file:internal_name2native(View) end"),
+    #[cfg(unix)]
+    c("native-codec/nul", "prim_file:internal_name2native(<<97,0,98>>)"),
+    #[cfg(unix)]
+    c("native-codec/improper", "prim_file:internal_name2native([97|98])"),
+    #[cfg(unix)]
+    c("native-codec/nested-binary", "prim_file:internal_name2native([97,<<98>>])"),
     // --- unicode + chardata round-trips ---
     c("uni/join", "filename:join(\"foo\",\"\\x{e9}t\\x{e9}\")"),
     c("uni/basename", "filename:basename(\"/x/caf\\x{e9}.txt\")"),

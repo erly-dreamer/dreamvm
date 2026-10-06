@@ -18,6 +18,16 @@ Application authors normally reach this behavior through Erlang's `file` and
 `io` modules. Rust application code should use the public DREAM facade rather
 than depending on this crate directly.
 
+On Unix, `prim_file:internal_name2native/1` is the selected filename codec
+used by OTP's `encode_path/1`. It retains the original argument in the existing
+bounded path continuation, accepts raw binary names or nested proper character
+lists, and rejects atoms, embedded NUL, improper lists, and invalid codepoints.
+Character lists use the VM's resolved UTF8 or Latin1 filename policy; binary
+names preserve raw bytes. The result has exactly one trailing NUL. Completed
+bytes survive destination refusal, so retry does not repeat conversion or add
+another terminator. Windows native wide-character conversion is not provided
+by this Unix leaf.
+
 On Unix, the selected private `prim_file` metadata leaves retain a bounded
 encoded-path projection and offload each owner, permissions, or time syscall
 separately. OTP's wrapper retains operation ordering and partial failures.

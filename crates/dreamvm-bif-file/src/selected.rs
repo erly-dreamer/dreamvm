@@ -222,6 +222,7 @@ struct PathCollector {
     policy: PathPolicy,
     binary: bool,
     parents: Vec<YieldingRootId>,
+    preadmit_list: bool,
 }
 
 impl PathCollector {
@@ -233,6 +234,7 @@ impl PathCollector {
             policy: PathPolicy::Existing,
             binary: false,
             parents: Vec::new(),
+            preadmit_list: false,
         }
     }
 
@@ -244,6 +246,7 @@ impl PathCollector {
             policy: PathPolicy::SetCwd(encoding),
             binary: false,
             parents: Vec::new(),
+            preadmit_list: false,
         }
     }
 
@@ -255,6 +258,7 @@ impl PathCollector {
             policy: PathPolicy::Mutation(encoding),
             binary: false,
             parents: Vec::new(),
+            preadmit_list: false,
         }
     }
 
@@ -266,6 +270,7 @@ impl PathCollector {
             policy: PathPolicy::LoaderGetFile(encoding),
             binary: false,
             parents: Vec::new(),
+            preadmit_list: false,
         }
     }
 
@@ -390,6 +395,16 @@ impl PathCollector {
                 }
                 PathPhase::List => {
                     for _ in 0..LIST_SLICE {
+                        if self.preadmit_list {
+                            // The codec must not lose a character or nested
+                            // role when host capacity admission is refused.
+                            self.bytes
+                                .try_reserve(4)
+                                .map_err(|_| YieldingResumeFailure::Allocation)?;
+                            self.parents
+                                .try_reserve(1)
+                                .map_err(|_| YieldingResumeFailure::Allocation)?;
+                        }
                         match context.pop_list_root(self.root)? {
                             YieldingListCell::Nil => {
                                 context.release_root(self.root)?;
@@ -1127,6 +1142,128 @@ fn native_encoded_path_len(bytes: &[u8]) -> Option<usize> {
         .iter()
         .all(|byte| *byte == 0)
         .then_some(first_nul)
+}
+
+// OTP erl_unicode.c prim_file_internal_name2native_1 converts character
+// lists using the filename encoding, but treats binary names as raw bytes.
+// The existing Open collector has the same nested-list and NUL policy.
+#[cfg(unix)]
+struct NameToNativeSeed(crate::NativeNameEncoding);
+
+#[cfg(unix)]
+impl YieldingBifSeed for NameToNativeSeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(0))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [root] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        let mut path = PathCollector::new(*root);
+        path.policy = PathPolicy::Open(self.0);
+        path.preadmit_list = true;
+        Ok(Box::new(NameToNativeContinuation {
+            path,
+            bytes: None,
+            terminated: false,
+            invalid: false,
+        }))
+    }
+}
+
+#[cfg(unix)]
+struct NameToNativeContinuation {
+    path: PathCollector,
+    bytes: Option<Vec<u8>>,
+    terminated: bool,
+    invalid: bool,
+}
+
+#[cfg(unix)]
+impl YieldingBifContinuation for NameToNativeContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        if self.bytes.is_none() && !self.invalid {
+            match self.path.resume(context)? {
+                PathCollection::Pending => {
+                    return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                }
+                PathCollection::Invalid => self.invalid = true,
+                PathCollection::Untranslatable => {
+                    return Err(YieldingResumeFailure::BackendInvariant);
+                }
+                PathCollection::Complete(path) => {
+                    self.bytes = Some(path.into_os_string().into_vec());
+                }
+            }
+        }
+        if self.invalid {
+            context.raise_badarg()?;
+            return Ok(YieldingBifStep::Complete { reductions: 1 });
+        }
+        let bytes = self
+            .bytes
+            .as_mut()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        if !self.terminated {
+            bytes
+                .try_reserve_exact(1)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+            bytes.push(0);
+            self.terminated = true;
+        }
+        // Keep the completed source until publication succeeds. A rejected
+        // destination retries the same bytes, without another conversion or NUL.
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        output.extend_from_slice(bytes);
+        context.return_term(&[], move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let result = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(output))?;
+            builder.select_result(result)
+        })?;
+        Ok(YieldingBifStep::Complete { reductions: 1 })
+    }
+}
+
+/// Encode a Unix filename for OTP's native file leaves and add one NUL byte.
+///
+/// Binary names preserve their bytes. Nested proper character lists use the
+/// VM's filename encoding. Atoms, NUL characters, invalid codepoints, improper
+/// lists, and binary elements inside lists raise `badarg`.
+#[cfg(unix)]
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "internal_name2native",
+    arity = 1,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn prim_file_internal_name2native_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(NameToNativeSeed(
+        crate::encoding::resolve_native_name_encoding(),
+    )))
 }
 
 #[cfg(unix)]

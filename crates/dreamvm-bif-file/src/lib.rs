@@ -141,6 +141,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
     {
         let unix_providers = [
             selected::prim_file_get_device_cwd_nif_selected_shim as *const (),
+            selected::prim_file_internal_name2native_selected_shim as *const (),
             selected::prim_file_set_owner_nif_selected_shim as *const (),
             selected::prim_file_set_permissions_nif_selected_shim as *const (),
             selected::prim_file_set_time_nif_selected_shim as *const (),
