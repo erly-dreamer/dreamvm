@@ -78,7 +78,69 @@ impl ClassicPortLocator {
     }
 }
 
+/// Scalar observation from the canonical classic resource, without wire-stat substitution.
+#[doc(hidden)]
+pub struct ClassicPortInfoSnapshot {
+    /// Current controlling process in the same native state.
+    pub owner: Pid,
+    /// Actual driver name.
+    pub name: &'static str,
+    /// Accepted driver input bytes.
+    pub input: u64,
+    /// Accepted driver command bytes.
+    pub output: u64,
+    /// Actual queued output remainder.
+    pub queue: u64,
+}
+
 impl ClassicPortResource {
+    /// Observe the same live backing's owner, driver counters, and output queue.
+    /// Missing activity custody or inaccessible native state refuses the snapshot.
+    #[must_use]
+    pub fn info_snapshot(&self) -> Option<ClassicPortInfoSnapshot> {
+        let capture = |owner: Option<Pid>,
+                       name,
+                       source: Option<&dreamvm_resources::port_profile::PortActivitySource>,
+                       queue| {
+            let owner = owner?;
+            let counters = source?.io_snapshot();
+            Some(ClassicPortInfoSnapshot {
+                owner,
+                name,
+                input: counters.input,
+                output: counters.output,
+                queue,
+            })
+        };
+        match &self.resource {
+            ClassicResource::Connected(resource) => resource
+                .with_value(|state| {
+                    capture(
+                        state.owner(),
+                        "tcp_inet",
+                        state.classic_activity(),
+                        state.clone_inner().stats.pending_output_bytes(),
+                    )
+                })
+                .ok()
+                .flatten(),
+            ClassicResource::Listener(resource) => resource
+                .with_value(|state| {
+                    // A listening driver never enqueues output data.
+                    capture(state.owner(), "tcp_inet", state.classic_activity(), 0)
+                })
+                .ok()
+                .flatten(),
+            ClassicResource::Datagram(resource) => resource
+                .with_value(|state| {
+                    // inet_drv packet_inet_output sends directly, without driver_enq.
+                    capture(state.owner(), "udp_inet", state.classic_activity(), 0)
+                })
+                .ok()
+                .flatten(),
+        }
+    }
+
     /// Prepare a weak provider locator for this already qualified live seat.
     /// The caller supplies the canonical port, not a resource-derived identity.
     #[must_use]

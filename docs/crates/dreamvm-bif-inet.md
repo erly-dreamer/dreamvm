@@ -1659,8 +1659,20 @@ host errors and timeout cancellation do not replay or erase the accepted
 command. Network packet prefixes and successful wire-byte statistics are
 separate quantities. Active `deliver=port` readers count the emitted packet
 body before mailbox enqueue; term delivery adds no driver input bytes, matching
-OTP `io.c` and `inet_drv.c`. This TCP prefix does not supply complete UDP or
-passive port-delivery accounting and does not activate full classic port info.
+OTP `io.c` and `inet_drv.c`. Passive TCP port delivery counts only a completed
+body, including a body recovered from the existing receive buffer. Active UDP
+port delivery includes its actual peer-address prefix; passive term replies
+add no driver input bytes. A valid listener send counts its accepted command
+before the driver returns `enotconn`. Cancellation before first poll counts
+nothing. UDP accepted-command accounting remains incomplete for generally
+encodable options rejected by the ancillary driver, so ordinary classic birth
+activation still requires that command boundary.
+
+Canonical classic info snapshots read current ownership, the same activity
+source's callback counters and the full-width TCP output remainder. They do
+not substitute getstat's reply-width counters. Listener and UDP output paths
+have no driver enqueue, so their queue value is structurally zero. Pending
+table seats never supply public info.
 
 ### Canonical classic operand projection
 

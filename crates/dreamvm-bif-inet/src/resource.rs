@@ -1324,6 +1324,11 @@ impl SocketStats {
         history.send_avg = avg;
     }
 
+    /// Observe the actual accepted output remainder without reply-width truncation.
+    pub(crate) fn pending_output_bytes(&self) -> u64 {
+        self.pending_send.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Snapshot one scalar driver cohort using inet_drv reply widths.
     pub(crate) fn snapshot(&self) -> [u64; 10] {
         use std::sync::atomic::Ordering::Relaxed;
@@ -3014,6 +3019,26 @@ pub fn socket_send(
     socket_send_command(inner, data, None)
 }
 
+/// Accept one listener send callback after host-trap admission.
+/// A valid listening driver accepts the byte vector before replying enotconn.
+/// Construction or cancellation before first poll has no accounting effect.
+pub(crate) fn listener_send_port_command(
+    listener: &ListenerState,
+    command_bytes: usize,
+) -> impl std::future::Future<Output = Result<(), std::io::Error>> + Send + 'static + use<> {
+    let inner = listener.clone_inner();
+    let source = listener.classic_activity().cloned();
+    async move {
+        if inner.kind().is_none() {
+            return Err(listener_closed_error());
+        }
+        if let Some(source) = source {
+            source.record_driver_output(command_bytes);
+        }
+        Err(std::io::Error::from_raw_os_error(libc::ENOTCONN))
+    }
+}
+
 /// Send one selected TCP command with its original, unframed byte envelope.
 /// Accounting commits on first admitted poll, before any host write result.
 pub(crate) fn socket_send_port_command(
@@ -3080,6 +3105,20 @@ fn socket_send_command(
                 std::io::ErrorKind::NotConnected,
                 "socket is closed",
             )),
+        }
+    }
+}
+
+// tcp_reply_data tests deliver=port before its passive async-term branch.
+// Count only the completed body, never incomplete reads or length prefixes.
+fn record_passive_port_body(inner: &SocketInner, bytes: usize) {
+    if !inner
+        .deliver_term
+        .load(std::sync::atomic::Ordering::Relaxed)
+        && !inner.closed.load(std::sync::atomic::Ordering::Acquire)
+    {
+        if let Some(source) = inner.port_activity.as_ref() {
+            source.record_driver_input(bytes);
         }
     }
 }
@@ -3153,6 +3192,7 @@ pub async fn socket_recv(inner: &SocketInner, length: usize) -> Result<Vec<u8>, 
                     }
                 }
                 inner.stats.record_recv(out.len());
+                record_passive_port_body(inner, out.len());
                 Ok(out)
             } else {
                 let mut buf = vec![0u8; length];
@@ -3170,6 +3210,7 @@ pub async fn socket_recv(inner: &SocketInner, length: usize) -> Result<Vec<u8>, 
                     });
                 }
                 inner.stats.record_recv(buf.len());
+                record_passive_port_body(inner, buf.len());
                 Ok(buf)
             }
         }
@@ -3363,9 +3404,11 @@ pub(crate) fn try_buffered_frame(inner: &SocketInner, mode: &FrameMode) -> Optio
     let mut leftover = inner.recv_buf.try_lock().ok()?;
     let delim = inner.line_delimiter.load(Ordering::Relaxed);
     let packet_size = inner.packet_size.load(Ordering::Relaxed);
-    try_extract_frame_limited(&mut leftover, mode, delim, packet_size)
+    let frame = try_extract_frame_limited(&mut leftover, mode, delim, packet_size)
         .ok()
-        .flatten()
+        .flatten()?;
+    record_passive_port_body(inner, frame.len());
+    Some(frame)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3705,7 +3748,10 @@ pub async fn socket_recv_framed(
 
     // Fast path: a complete frame is already buffered from a prior read.
     match try_extract_frame_limited(&mut leftover, &mode, delim, packet_size) {
-        Ok(Some(frame)) => return Ok(frame),
+        Ok(Some(frame)) => {
+            record_passive_port_body(inner, frame.len());
+            return Ok(frame);
+        }
         Ok(None) => {}
         Err(FrameError::PacketTooLarge) => {
             leftover.clear();
@@ -3747,7 +3793,10 @@ pub async fn socket_recv_framed(
         leftover.extend_from_slice(&chunk[..n]);
         let packet_size = inner.packet_size.load(std::sync::atomic::Ordering::Relaxed);
         match try_extract_frame_limited(&mut leftover, &mode, delim, packet_size) {
-            Ok(Some(frame)) => return Ok(frame),
+            Ok(Some(frame)) => {
+                record_passive_port_body(inner, frame.len());
+                return Ok(frame);
+            }
             Ok(None) => {}
             Err(FrameError::PacketTooLarge) => {
                 leftover.clear();
@@ -3873,6 +3922,7 @@ pub(crate) async fn socket_recv_http(
         }
     };
 
+    record_passive_port_body(inner, line.len());
     let state = match inner.http_state.load(Ordering::Relaxed) {
         0 => HttpState::StartLine,
         _ => HttpState::Header,
@@ -5662,6 +5712,31 @@ mod tests {
             domain.mint_port(2).expect("server port"),
             journal,
         );
+        // The same genuine listener accepts a command before reporting its
+        // nonconnected driver state. A never-polled future publishes nothing.
+        let listener_source = dreamvm_resources::port_profile::PortActivitySource::new(
+            domain.mint_port(3).expect("listener port"),
+            dreamvm_resources::port_profile::PortProfileJournal::new(Arc::new(
+                tokio::sync::Notify::new(),
+            )),
+        );
+        let listener = ListenerState::new(
+            ListenerKind::Tcp(Arc::new(listener)),
+            Endpoint::Inet(addr),
+            None,
+            SoftOpts::default(),
+            Arc::clone(&accounting),
+        )
+        .with_classic_activity(listener_source.clone());
+        let refused = listener_send_port_command(&listener, 31);
+        drop(refused);
+        assert_eq!(listener_source.io_snapshot().output, 0);
+        let error = listener_send_port_command(&listener, 31)
+            .await
+            .expect_err("listener send is not connected");
+        assert_eq!(error.raw_os_error(), Some(libc::ENOTCONN));
+        assert_eq!(listener_source.io_snapshot().output, 31);
+
         let client = SocketState::new(AcceptedStream::Tcp(client), None, Arc::clone(&accounting))
             .with_classic_activity(client_source.clone())
             .clone_inner();

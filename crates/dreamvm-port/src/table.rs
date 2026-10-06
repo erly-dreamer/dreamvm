@@ -3642,6 +3642,21 @@ impl PortTable {
                 os_pid: None,
             }));
         }
+        if let Some(ClassicPortSeat::Live { port, resource }) = self.classic_ports.get(&id) {
+            let Some(snapshot) = resource.info_snapshot() else {
+                return Ok(None);
+            };
+            return Ok(Some(crate::ResidentPortInfoSnapshot {
+                id: port.clone(),
+                owner: snapshot.owner,
+                owner_linked: !self.owner_unlinked.contains(&id),
+                name: try_name(snapshot.name)?,
+                input_bytes: snapshot.input,
+                output_bytes: snapshot.output,
+                queue_bytes: snapshot.queue,
+                os_pid: None,
+            }));
+        }
         Ok(None)
     }
 

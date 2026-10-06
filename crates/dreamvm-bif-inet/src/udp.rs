@@ -497,6 +497,14 @@ impl UdpInner {
         } else {
             let mut raw = port_peer_prefix;
             raw.extend_from_slice(&data);
+            // inet_drv packet_reply_binary_data uses byte output only for
+            // active deliver=port, including this peer prefix. Passive replies
+            // use inet_async_binary_data and do not contribute input bytes.
+            if !self.closed.load(std::sync::atomic::Ordering::Acquire) {
+                if let Some(source) = self.classic_activity.as_ref() {
+                    source.record_driver_input(raw.len());
+                }
+            }
             socket_delivery::SocketMessage::PortData {
                 data: raw,
                 list: list_mode,

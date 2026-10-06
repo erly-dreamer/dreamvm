@@ -604,3 +604,9 @@ Provider locators retain only weak access to the original allocation and the
 original VM domain and port. Their exact identity predicate permits source-free
 publication checks without upgrading resource ownership. The canonical table
 continues to own live membership, close, and the activity FIFO drain.
+
+Classic locators borrow read-only membership from the original shared
+PortIdGenerator before host effects. Lookup consults that committed index;
+private Pending seats and removed Live seats cannot resolve through retained
+external backing. Selected classic info reads the same resource's current
+owner, callback byte source and full-width queued TCP output remainder.

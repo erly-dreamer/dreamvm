@@ -3009,6 +3009,41 @@ pub fn bif_send_2_selected<'call>(
         Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
     };
     let Some(socket) = lookup_socket(&resource) else {
+        if let Some(listener) = lookup_listener(&resource) {
+            let Some(command_bytes) = data.len().checked_add(28) else {
+                return selected_tcp_raise(call, ExceptionSpec::SystemLimit);
+            };
+            let sending = match listener.with_value(|state| {
+                crate::resource::listener_send_port_command(state, command_bytes)
+            }) {
+                Ok(sending) => sending,
+                Err(_) => return selected_tcp_raise(call, ExceptionSpec::Badarg),
+            };
+            return match trap_io_build(
+                async move {
+                    match sending.await {
+                        Ok(()) => TcpTrapReply::Atom(atom_ok()),
+                        Err(error) => TcpTrapReply::Error(io_error_atom(&error)),
+                    }
+                },
+                || TcpTrapReply::Error(atom_closed()),
+                |reply| Box::new(SelectedTcpSendResume(reply)),
+                || Box::new(SelectedTcpSendResume(TcpTrapReply::Error(atom_closed()))),
+            ) {
+                Ok(InetTrapAdmission::Immediate(reply)) => {
+                    selected_tcp_send_terminal(call, args, reply)
+                }
+                Ok(InetTrapAdmission::Trap(future)) => {
+                    dreamvm_bif_traits::NativeOutcome::TrapFuture(future)
+                }
+                Err(InetTrapAdmissionError::NoRuntime) => {
+                    selected_tcp_raise(call, ExceptionSpec::NoRuntime)
+                }
+                Err(InetTrapAdmissionError::Storage) => {
+                    selected_tcp_raise(call, ExceptionSpec::SystemLimit)
+                }
+            };
+        }
         return selected_tcp_data_path_terminal(call, args, &resource);
     };
     let (inner, send_timeout_ms, send_timeout_close, packet) = match socket.with_value(|state| {
