@@ -23,7 +23,7 @@ fn dream_erts_internal_term_type_matches_pinned_otp() {
     std::fs::write(&script, PROBE).expect("write term-type BEAM probe");
 
     let otp = run_otp_escript(&otp_root, &script, &[]);
-    let expected = "types=[atom,fixnum,hfloat,nil,list,tuple,flatmap,hashmap,sub_binary,export]";
+    let expected = "types=[atom,fixnum,hfloat,nil,list,tuple,flatmap,hashmap,heap_binary,export]";
     assert!(
         otp.lines().any(|line| line == expected),
         "pinned OTP oracle drifted: {otp}"
