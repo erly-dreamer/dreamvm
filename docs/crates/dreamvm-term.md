@@ -823,3 +823,10 @@ current IP and count-qualified unpublished holder suffix, followed by ordinary
 same-IP replay. Single-result builders and consumers retain their existing law.
 This selected cohort uses existing source pins; fused imported sources decline
 before transit rather than dropping outputs. Match contexts remain immutable.
+
+Synchronous same-owner Fragment detachment completes hybrid HAMT maps through
+the existing semantic materializer before sealing. It preserves logical map
+contents and nested source aliases without narrowing valid fun or resource
+graphs. Capacity refusal leaves the original owner unchanged; writable backing
+pins publish only after the entire Fragment succeeds. Suspended consumers keep
+the same stepwise materializer and complete-root refresh protocol.

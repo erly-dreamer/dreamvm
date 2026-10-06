@@ -56709,12 +56709,80 @@ fn detach_region_set_root_batch(
     let source = LiveB5Source::open_region_set_detach(owner)
         .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
     let traversal = trace_region_set_detach_cohort(&source, roots, faults)?;
-    if !traversal.hybrid_nodes.is_empty() {
-        return Err(RegionSetFragmentDetachRejection::UnsupportedFamily(
-            MigrationTermFamily::HamtMap,
-        ));
+    if traversal.hybrid_nodes.is_empty() {
+        return seal_region_set_detach_traversal(owner, lease, roots, traversal, faults);
     }
-    seal_region_set_detach_traversal(owner, lease, roots, traversal, faults)
+    // Complete the existing semantic materializer against the unchanged source.
+    // No collection or source mutation occurs in this synchronous boundary.
+    let hybrid = prepare_detach_hybrid_materializer(&traversal)?;
+    let mut retained_roots = Vec::new();
+    retained_roots
+        .try_reserve_exact(roots.len())
+        .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+    retained_roots.extend_from_slice(roots);
+    let mut cancellation_maps = Vec::new();
+    cancellation_maps
+        .try_reserve_exact(
+            traversal
+                .nodes
+                .iter()
+                .filter(|node| node.persistent_map.is_some())
+                .count(),
+        )
+        .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+    let mut session = RegionSetFragmentDetachSession {
+        identity: owner
+            .root_scan_identity(lease)
+            .map_err(RegionSetFragmentDetachRejection::TermDomain)?,
+        roots: retained_roots,
+        traversal,
+        hybrid,
+        cancellation_maps,
+    };
+    loop {
+        match owner.advance_fragment_root_batch_detach(lease, &mut session)? {
+            RegionSetFragmentDetachProgress::Pending { .. } => {}
+            RegionSetFragmentDetachProgress::NeedCapacity { need, .. } => {
+                owner.try_reserve_fragment_root_batch_detach_capacity(&mut session, need)?;
+            }
+            RegionSetFragmentDetachProgress::NeedResidentSemanticRoot {
+                need,
+                placeholder_prepared: false,
+                ..
+            } => owner.prepare_fragment_root_batch_detach_semantic_root(&mut session, &need)?,
+            RegionSetFragmentDetachProgress::NeedResidentSemanticRoot {
+                need,
+                placeholder_prepared: true,
+                ..
+            } => owner.fulfill_fragment_root_batch_detach_semantic_root(
+                lease,
+                &mut session,
+                &need,
+            )?,
+            RegionSetFragmentDetachProgress::NeedEntryAllocation { .. } => {
+                return Err(RegionSetFragmentDetachRejection::AllocationFailure);
+            }
+            RegionSetFragmentDetachProgress::Ready { .. } => break,
+        }
+    }
+    let RegionSetFragmentDetachSession {
+        roots,
+        traversal,
+        hybrid,
+        ..
+    } = session;
+    let mut commit = seal_region_set_detach_traversal(owner, lease, &roots, traversal, faults)?;
+    if !hybrid.active_writable_slots.is_empty() {
+        let mut slots = commit.active_writable_slots.into_vec();
+        slots
+            .try_reserve(hybrid.active_writable_slots.len())
+            .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+        slots.extend(hybrid.active_writable_slots);
+        slots.sort_unstable();
+        slots.dedup();
+        commit.active_writable_slots = slots.into_boxed_slice();
+    }
+    Ok(commit)
 }
 
 fn trace_b5_reachability(
@@ -93869,12 +93937,32 @@ mod tests {
         )
         .unwrap();
         let root = external_word(2);
-        assert!(matches!(
-            owner.detach_fragment_root_batch(&domain.lease, &[root]),
-            Err(RegionSetFragmentDetachRejection::UnsupportedFamily(
-                MigrationTermFamily::HamtMap
+        let synchronous = owner
+            .detach_fragment_root_batch(&domain.lease, &[root])
+            .unwrap();
+        assert_eq!(synchronous.report.exported_roots, 1);
+        let mut synchronous_receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let synchronous_installed = synchronous_receiver
+            .install_fragment_root_batch(
+                &domain.lease,
+                Box::new([]),
+                synchronous.fragment,
+                1,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        let synchronous_descriptor = synchronous_receiver
+            .project_hamt_descriptor(root_descriptor_reference(
+                &synchronous_receiver,
+                synchronous_installed.exported_roots[0],
             ))
-        ));
+            .unwrap();
+        assert!(synchronous_descriptor.origins.is_empty());
+        assert_eq!(
+            detached_store_small_pairs(&synchronous_descriptor.store),
+            vec![(1, 99), (2, 20)]
+        );
+        synchronous_receiver.close();
 
         let mut session = owner
             .start_fragment_root_batch_detach(&domain.lease, &[root])
