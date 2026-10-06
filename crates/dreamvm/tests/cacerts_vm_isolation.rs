@@ -51,13 +51,16 @@ fn ca_load_runs_siblings_and_cached_get_returns_the_complete_graph() {
     let bundle = large_bundle();
     let path = bundle.path().to_string_lossy().into_owned();
 
+    // Ordinary OTP wrappers decode the complete bundle in this VM. The debug
+    // interpreter measures about 277 seconds. Allow headroom for this whole
+    // operation to complete and report its own timeout.
     let (loaded, load_ticks): (Atom, i64) = vm
         .node()
         .eval_blocking(
             "cacerts_vm_isolation_probe",
             "load_with_progress",
             &[path],
-            Duration::from_secs(20),
+            Duration::from_secs(360),
         )
         .expect("load the large CA bundle");
     assert_eq!(loaded.as_str(), "ok");
