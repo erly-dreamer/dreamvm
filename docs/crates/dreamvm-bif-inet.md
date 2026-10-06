@@ -1820,3 +1820,14 @@ queue admission, readiness, cancellation, and counters. Connected write-state
 observation reads the same descriptor's peer association; no stream-only state
 projection or separate connection owner replaces it. The local and inet
 datagram differential exercises connected send, receive, peername, and info.
+
+### Modern IPv6 membership options
+
+The selected membership setter reads the original lexical map and requires
+`multiaddr` plus `interface`, accepting additional fields. The address follows
+OTP's any, loopback, or eight unsigned 16-bit segment codec; the interface is
+an unsigned 32-bit index. Linux syscall payloads use network-order address
+bytes and the native interface index through the existing raw socket-option
+authority. Codec refusal returns native invalid/value so the shipped wrapper
+retains the original option and value graph in its error. Kernel refusal keeps
+its actual errno. Existing IPv6 option differential evidence covers this path.

@@ -6244,6 +6244,45 @@ fn selected_ipv4_membership(
 }
 
 #[cfg(target_os = "linux")]
+fn selected_ipv6_membership(value: TermRef<'_>) -> Result<Option<[u8; 20]>, ExceptionSpec> {
+    let pairs = match value
+        .bounded_map_pairs(usize::MAX, 8)
+        .map_err(selected_option_projection_failure)?
+    {
+        RegionSetBoundedMapProjection::Pairs(pairs) => pairs,
+        RegionSetBoundedMapProjection::NotMap => return Ok(None),
+        RegionSetBoundedMapProjection::Limit { .. } => return Err(ExceptionSpec::SystemLimit),
+    };
+    let mut payload = [0u8; 20];
+    match selected_ioctl_map_value(&pairs, "multiaddr") {
+        Some(LexicalBoundedMapField::Atom(atom)) if atom.as_str() == "any" => {}
+        Some(LexicalBoundedMapField::Atom(atom)) if atom.as_str() == "loopback" => {
+            payload[15] = 1;
+        }
+        Some(LexicalBoundedMapField::SmallTuple(parts)) if parts.len() == 8 => {
+            for (bytes, part) in payload[..16].chunks_exact_mut(2).zip(parts.iter()) {
+                let Ok(part) = u16::try_from(*part) else {
+                    return Ok(None);
+                };
+                bytes.copy_from_slice(&part.to_be_bytes());
+            }
+        }
+        _ => return Ok(None),
+    }
+    let Some(LexicalBoundedMapField::Small(interface)) =
+        selected_ioctl_map_value(&pairs, "interface")
+    else {
+        return Ok(None);
+    };
+    let Ok(interface) = u32::try_from(*interface) else {
+        return Ok(None);
+    };
+    // Linux ipv6_mreq has the network-order address followed by native u32.
+    payload[16..].copy_from_slice(&interface.to_ne_bytes());
+    Ok(Some(payload))
+}
+
+#[cfg(target_os = "linux")]
 enum SelectedIpv4Filter {
     Null,
     Payload(Vec<u8>),
@@ -6421,7 +6460,10 @@ fn selected_structured_set<'call>(
                     | "block_source"
                     | "unblock_source"
             )
-            | ("ipv6", "multicast_hops" | "unicast_hops")
+            | (
+                "ipv6",
+                "multicast_hops" | "unicast_hops" | "add_membership" | "drop_membership"
+            )
     ) {
         return selected_open_result(call, args, "invalid", "socket_option");
     }
@@ -6463,6 +6505,17 @@ fn selected_structured_set<'call>(
                         request.multiaddr,
                         request.interface,
                         request.sourceaddr,
+                    )
+                }));
+            }
+            #[cfg(target_os = "linux")]
+            if matches!(kind, ("ipv6", "add_membership" | "drop_membership")) {
+                return Ok(selected_ipv6_membership(value)?.map(|payload| {
+                    crate::raw_sockopt::raw_setsockopt_ordinal(
+                        slot.primary_fd,
+                        level,
+                        number,
+                        &payload,
                     )
                 }));
             }
