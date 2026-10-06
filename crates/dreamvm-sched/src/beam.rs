@@ -3737,6 +3737,14 @@ impl Scheduler {
             // ERTS cohort. Installed ebin files still contain it; preserve the
             // preloaded execution origin rather than their disk line metadata.
             module.line_table = None;
+            // Parsing already resolved ordinary line markers into instruction
+            // locations. Withdraw those derived coordinates from the same
+            // preloaded source before lowering rebuilds its executable map.
+            for function in &mut module.functions {
+                for instruction in &mut function.instructions {
+                    instruction.location = None;
+                }
+            }
             let module_name = module.name.clone();
             let module =
                 dreamvm_ir::lower(&module, self.env.bifs.bif_table.as_ref()).map_err(|source| {
