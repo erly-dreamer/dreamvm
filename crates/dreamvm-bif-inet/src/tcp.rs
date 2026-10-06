@@ -432,6 +432,292 @@ impl SelectedClassicSendfileSocket {
     }
 }
 
+pub(crate) struct ClassicTcpBirthPlan(ClassicTcpBirthKind);
+enum ClassicTcpBirthKind {
+    Listen(SelectedTcpListenOptions),
+    Accept {
+        listener: crate::resource::ListenerCell,
+        meta: SelectedTcpAcceptMeta,
+        timeout: Option<u64>,
+    },
+    Connect {
+        target: SelectedTcpConnectTarget,
+        options: SelectedTcpListenOptions,
+        meta: SelectedTcpAcceptMeta,
+        timeout: Option<u64>,
+    },
+}
+
+pub(crate) struct ClassicTcpBirthReady(ClassicTcpBirthResult);
+enum ClassicTcpBirthResult {
+    Listener(PreparedSelectedTcpListen),
+    Connected(PreparedSelectedTcpAccept),
+    Error(erly_symbols::Atom),
+    Raise(ExceptionSpec),
+}
+
+impl ClassicTcpBirthReady {
+    pub(crate) fn resource(&self) -> Option<&dreamvm_term::ResourceRef> {
+        match &self.0 {
+            ClassicTcpBirthResult::Listener(value) => Some(&value.socket),
+            ClassicTcpBirthResult::Connected(value) => Some(&value.socket),
+            _ => None,
+        }
+    }
+    pub(crate) fn activate(self, deliveries: &socket_delivery::SocketDeliveryRegistry) {
+        match self.0 {
+            ClassicTcpBirthResult::Listener(value) => value.activate(deliveries),
+            ClassicTcpBirthResult::Connected(value) => value.activate(),
+            _ => {}
+        }
+    }
+    pub(crate) fn into_result(self) -> Result<Self, crate::classic_birth::ClassicBirthFailure> {
+        match self.0 {
+            ClassicTcpBirthResult::Error(value) => {
+                Err(crate::classic_birth::ClassicBirthFailure::Error(value))
+            }
+            ClassicTcpBirthResult::Raise(value) => {
+                Err(crate::classic_birth::ClassicBirthFailure::Raise(value))
+            }
+            _ => Ok(self),
+        }
+    }
+}
+
+impl ClassicTcpBirthPlan {
+    pub(crate) async fn complete(
+        self,
+        context: crate::classic_birth::ClassicBirthContext,
+    ) -> ClassicTcpBirthReady {
+        match self.0 {
+            ClassicTcpBirthKind::Listen(options) => {
+                match prepare_classic_tcp_listen(options, context.owner, context.accounting) {
+                    SelectedTcpListenResult::Ready(value) => {
+                        ClassicTcpBirthReady(ClassicTcpBirthResult::Listener(value))
+                    }
+                    SelectedTcpListenResult::Error(value) => {
+                        ClassicTcpBirthReady(ClassicTcpBirthResult::Error(value))
+                    }
+                    SelectedTcpListenResult::Raise(value) => {
+                        ClassicTcpBirthReady(ClassicTcpBirthResult::Raise(value))
+                    }
+                }
+            }
+            ClassicTcpBirthKind::Accept {
+                listener,
+                meta,
+                timeout,
+            } => {
+                let operation = listener_accept(&listener);
+                let io = match timeout {
+                    None => operation.await,
+                    Some(ms) => {
+                        match tokio::time::timeout(std::time::Duration::from_millis(ms), operation)
+                            .await
+                        {
+                            Ok(io) => io,
+                            Err(_) => {
+                                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"))
+                            }
+                        }
+                    }
+                };
+                match selected_tcp_accept_completion(meta, io) {
+                    SelectedTcpAcceptCompletion::Ready(value) => {
+                        ClassicTcpBirthReady(ClassicTcpBirthResult::Connected(value))
+                    }
+                    SelectedTcpAcceptCompletion::Error(value) => {
+                        ClassicTcpBirthReady(ClassicTcpBirthResult::Error(value))
+                    }
+                }
+            }
+            ClassicTcpBirthKind::Connect {
+                target,
+                options,
+                meta,
+                timeout,
+            } => {
+                let operation = selected_tcp_connect_attempt(target, &options);
+                let io = match timeout {
+                    None => operation.await,
+                    Some(ms) => {
+                        match tokio::time::timeout(std::time::Duration::from_millis(ms), operation)
+                            .await
+                        {
+                            Ok(io) => io,
+                            Err(_) => Err(ConnectError::Timeout),
+                        }
+                    }
+                };
+                match selected_tcp_connect_reply(io) {
+                    SelectedTcpConnectReply::Error(value) => {
+                        ClassicTcpBirthReady(ClassicTcpBirthResult::Error(value))
+                    }
+                    SelectedTcpConnectReply::ExitBadarg => ClassicTcpBirthReady(
+                        ClassicTcpBirthResult::Raise(ExceptionSpec::ExitBadarg),
+                    ),
+                    SelectedTcpConnectReply::Stream(stream) => {
+                        match selected_tcp_accept_completion(meta, Ok(stream)) {
+                            SelectedTcpAcceptCompletion::Ready(value) => {
+                                ClassicTcpBirthReady(ClassicTcpBirthResult::Connected(value))
+                            }
+                            SelectedTcpAcceptCompletion::Error(value) if value == atom_einval() => {
+                                ClassicTcpBirthReady(ClassicTcpBirthResult::Raise(
+                                    ExceptionSpec::ExitBadarg,
+                                ))
+                            }
+                            SelectedTcpAcceptCompletion::Error(value) => {
+                                ClassicTcpBirthReady(ClassicTcpBirthResult::Error(value))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn classic_tcp_listen_plan(
+    args: BifArgs<'_>,
+) -> Result<ClassicTcpBirthPlan, ExceptionSpec> {
+    let port = args
+        .with_term_ref(0, selected_tcp_listen_port)
+        .map_err(|_| ExceptionSpec::RustPanic)??;
+    let options = args
+        .with_term_ref(1, |value| selected_tcp_listen_options(value, port))
+        .map_err(|_| ExceptionSpec::RustPanic)??;
+    Ok(ClassicTcpBirthPlan(ClassicTcpBirthKind::Listen(options)))
+}
+
+pub(crate) fn classic_tcp_accept_plan(
+    listener: &dreamvm_term::ResourceRef,
+    timeout: Option<u64>,
+) -> Result<
+    (
+        ClassicTcpBirthPlan,
+        crate::classic_birth::ClassicBirthContext,
+    ),
+    crate::classic_birth::ClassicBirthFailure,
+> {
+    // The upper consumer qualifies Port membership and supplies this exact backing.
+    let resource = Resource::<ListenerState>::from_resource_ref(listener)
+        .map_err(|_| crate::classic_birth::ClassicBirthFailure::Raise(ExceptionSpec::Badarg))?;
+    let (listener, soft, active, accounting) = resource
+        .with_value(|value| {
+            (
+                value.clone_inner(),
+                value.soft_opts(),
+                value.listen_active(),
+                value.io_accounting(),
+            )
+        })
+        .map_err(|_| crate::classic_birth::ClassicBirthFailure::Error(atom_closed()))?;
+    let context = crate::classic_birth::ClassicBirthContext::capture()
+        .map_err(crate::classic_birth::ClassicBirthFailure::Raise)?;
+    let meta = SelectedTcpAcceptMeta {
+        deliveries: context.deliveries.clone(),
+        registry: None,
+        owner: context.owner.clone(),
+        soft,
+        active,
+        notify_passive: false,
+        accounting,
+        handle: context.handle.clone(),
+    };
+    Ok((
+        ClassicTcpBirthPlan(ClassicTcpBirthKind::Accept {
+            listener,
+            meta,
+            timeout,
+        }),
+        context,
+    ))
+}
+
+pub(crate) fn classic_tcp_connect_plan(
+    args: BifArgs<'_>,
+    arity: usize,
+) -> Result<
+    Option<(
+        ClassicTcpBirthPlan,
+        crate::classic_birth::ClassicBirthContext,
+    )>,
+    ExceptionSpec,
+> {
+    let shape = args
+        .with_term_ref(0, |value| selected_tcp_projection(value.class()))
+        .map_err(|_| ExceptionSpec::RustPanic)??;
+    let (target, options, timeout) =
+        if arity == 3 && matches!(shape, dreamvm_term::LexicalTermClass::Map { .. }) {
+            let Some(address) = args
+                .with_term_ref(0, selected_tcp_sockaddr_map)
+                .map_err(|_| ExceptionSpec::RustPanic)??
+            else {
+                return Ok(None);
+            };
+            let options = args
+                .with_term_ref(1, |value| selected_tcp_listen_options(value, 0))
+                .map_err(|_| ExceptionSpec::RustPanic)??;
+            let timeout = args
+                .with_term_ref(2, selected_tcp_accept_timeout)
+                .map_err(|_| ExceptionSpec::RustPanic)??;
+            (
+                SelectedTcpConnectTarget::SocketAddr(address),
+                options,
+                timeout,
+            )
+        } else {
+            if arity == 3
+                && !matches!(
+                    shape,
+                    dreamvm_term::LexicalTermClass::Tuple { .. }
+                        | dreamvm_term::LexicalTermClass::ListCell
+                        | dreamvm_term::LexicalTermClass::Nil
+                        | dreamvm_term::LexicalTermClass::Atom
+                )
+            {
+                return Ok(None);
+            }
+            // connect/4 validates timeout before its host and option arguments.
+            let timeout = if arity == 4 {
+                args.with_term_ref(3, selected_tcp_accept_timeout)
+                    .map_err(|_| ExceptionSpec::RustPanic)??
+            } else {
+                None
+            };
+            let host = args
+                .with_term_ref(0, selected_tcp_connect_host)
+                .map_err(|_| ExceptionSpec::RustPanic)??;
+            let port = args
+                .with_term_ref(1, selected_tcp_listen_port)
+                .map_err(|_| ExceptionSpec::RustPanic)??;
+            let options = args
+                .with_term_ref(2, |value| selected_tcp_listen_options(value, 0))
+                .map_err(|_| ExceptionSpec::RustPanic)??;
+            (SelectedTcpConnectTarget::Host(host, port), options, timeout)
+        };
+    let context = crate::classic_birth::ClassicBirthContext::capture()?;
+    let meta = SelectedTcpAcceptMeta {
+        deliveries: context.deliveries.clone(),
+        registry: None,
+        owner: context.owner.clone(),
+        soft: options.soft.clone(),
+        active: options.active,
+        notify_passive: options.notify_passive,
+        accounting: context.accounting.clone(),
+        handle: context.handle.clone(),
+    };
+    Ok(Some((
+        ClassicTcpBirthPlan(ClassicTcpBirthKind::Connect {
+            target,
+            options,
+            meta,
+            timeout,
+        }),
+        context,
+    )))
+}
+
 #[cfg(test)]
 fn register_listener_on(
     registry: &TcpRegistry,
@@ -1214,17 +1500,21 @@ struct PreparedSelectedTcpListen {
 }
 
 impl PreparedSelectedTcpListen {
-    fn commit(mut self) {
+    fn commit(self) {
         let resource = self
             .resource
-            .take()
+            .as_ref()
             .expect("one selected TCP listen publication");
         current_or_standalone_tcp_registry()
-            .insert_listener(self.socket.as_ptr() as usize, resource);
+            .insert_listener(self.socket.as_ptr() as usize, resource.clone());
+        self.activate(&socket_delivery::current_or_fallback());
+    }
+
+    fn activate(mut self, deliveries: &socket_delivery::SocketDeliveryRegistry) {
         if self.notify_passive
             && let Some(owner) = self.owner.take()
         {
-            socket_delivery::notify_passive(owner, self.socket.clone(), SocketKind::Tcp);
+            deliveries.notify_passive(owner, self.socket.clone(), SocketKind::Tcp);
         }
     }
 }
@@ -1236,6 +1526,18 @@ enum SelectedTcpListenResult {
 }
 
 fn prepare_selected_tcp_listen(config: SelectedTcpListenOptions) -> SelectedTcpListenResult {
+    prepare_classic_tcp_listen(
+        config,
+        async_bif::owning_pid_attribution(),
+        dreamvm_resources::io_accounting::current_or_standalone(),
+    )
+}
+
+fn prepare_classic_tcp_listen(
+    config: SelectedTcpListenOptions,
+    owner: Option<dreamvm_term::Pid>,
+    accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
+) -> SelectedTcpListenResult {
     if tokio::runtime::Handle::try_current().is_err() {
         return SelectedTcpListenResult::Raise(ExceptionSpec::NoRuntime);
     }
@@ -1301,14 +1603,7 @@ fn prepare_selected_tcp_listen(config: SelectedTcpListenOptions) -> SelectedTcpL
         Ok(opened) => opened,
         Err(error) => return SelectedTcpListenResult::Error(io_error_atom(&error)),
     };
-    let owner = async_bif::owning_pid_attribution();
-    let state = ListenerState::new(
-        kind,
-        bound,
-        owner.clone(),
-        config.soft,
-        dreamvm_resources::io_accounting::current_or_standalone(),
-    );
+    let state = ListenerState::new(kind, bound, owner.clone(), config.soft, accounting);
     state.set_listen_active(config.active);
     let resource = Resource::new_unregistered(state);
     let socket = resource.as_resource_ref();
@@ -1364,7 +1659,8 @@ pub fn bif_listen_2_selected<'call>(
 
 #[derive(Clone)]
 struct SelectedTcpAcceptMeta {
-    registry: Arc<TcpRegistry>,
+    deliveries: Arc<socket_delivery::SocketDeliveryRegistry>,
+    registry: Option<Arc<TcpRegistry>>,
     owner: Option<dreamvm_term::Pid>,
     soft: crate::resource::SoftOpts,
     active: ActiveMode,
@@ -1374,7 +1670,8 @@ struct SelectedTcpAcceptMeta {
 }
 
 struct PreparedSelectedTcpAccept {
-    registry: Arc<TcpRegistry>,
+    deliveries: Arc<socket_delivery::SocketDeliveryRegistry>,
+    registry: Option<Arc<TcpRegistry>>,
     resource: Option<Resource<SocketState>>,
     socket: dreamvm_term::ResourceRef,
     delivery: Option<u64>,
@@ -1385,24 +1682,34 @@ struct PreparedSelectedTcpAccept {
 }
 
 impl PreparedSelectedTcpAccept {
-    fn commit(mut self) {
+    fn commit(self) {
+        let resource = self
+            .resource
+            .as_ref()
+            .expect("one selected TCP accept publication");
+        self.registry
+            .as_ref()
+            .expect("selected resource provider retains its publication registry")
+            .insert_socket(self.socket.as_ptr() as usize, resource.clone());
+        self.activate();
+    }
+
+    fn activate(mut self) {
         let resource = self
             .resource
             .take()
             .expect("one selected TCP accept publication");
-        self.registry
-            .insert_socket(self.socket.as_ptr() as usize, resource.clone());
         if let (Some(delivery), Some(owner)) = (self.delivery.take(), self.owner.take()) {
             let inner = resource
                 .with_value(|state| state.clone_inner())
                 .expect("fresh selected TCP resource is open");
             let (tx, rx) = std::sync::mpsc::channel();
             assert!(
-                socket_delivery::arm(delivery, self.active, owner, Some(rx)),
+                self.deliveries.arm(delivery, self.active, owner, Some(rx)),
                 "private selected TCP delivery survives publication"
             );
             inner.arm_budget(self.active);
-            spawn_socket_reader(inner, tx, socket_delivery::waker(), &self.handle);
+            spawn_socket_reader(inner, tx, self.deliveries.waker(), &self.handle);
             resource
                 .with_value(|state| state.set_delivery_id(delivery))
                 .expect("fresh selected TCP resource is open");
@@ -1410,7 +1717,8 @@ impl PreparedSelectedTcpAccept {
         if self.notify_passive
             && let Some(owner) = self.owner.take()
         {
-            socket_delivery::notify_passive(owner, self.socket.clone(), SocketKind::Tcp);
+            self.deliveries
+                .notify_passive(owner, self.socket.clone(), SocketKind::Tcp);
         }
     }
 }
@@ -1418,7 +1726,7 @@ impl PreparedSelectedTcpAccept {
 impl Drop for PreparedSelectedTcpAccept {
     fn drop(&mut self) {
         if let Some(delivery) = self.delivery.take() {
-            socket_delivery::deregister(delivery);
+            self.deliveries.deregister(delivery);
         }
     }
 }
@@ -1446,7 +1754,10 @@ fn selected_tcp_accept_completion(
     let delivery = if meta.active.is_active() {
         match meta.owner.clone() {
             Some(owner) => {
-                match socket_delivery::register(owner, socket.clone(), SocketKind::Tcp) {
+                match meta
+                    .deliveries
+                    .register(owner, socket.clone(), SocketKind::Tcp)
+                {
                     Some(delivery) => Some(delivery),
                     None => return SelectedTcpAcceptCompletion::Error(atom_einval()),
                 }
@@ -1457,6 +1768,7 @@ fn selected_tcp_accept_completion(
         None
     };
     SelectedTcpAcceptCompletion::Ready(PreparedSelectedTcpAccept {
+        deliveries: meta.deliveries,
         registry: meta.registry,
         resource: Some(resource),
         socket,
@@ -1534,6 +1846,14 @@ fn selected_tcp_accept_terminal<'call>(
     }
 }
 
+pub(crate) fn classic_tcp_accept_timeout(
+    args: BifArgs<'_>,
+    index: usize,
+) -> Result<Option<u64>, ExceptionSpec> {
+    args.with_term_ref(index, selected_tcp_accept_timeout)
+        .map_err(|_| ExceptionSpec::RustPanic)?
+}
+
 fn selected_tcp_accept_timeout(value: TermRef<'_>) -> Result<Option<u64>, ExceptionSpec> {
     if let Some(ms) = value.as_small() {
         return u64::try_from(ms)
@@ -1583,7 +1903,8 @@ fn selected_tcp_accept<'call>(
         Err(_) => return selected_tcp_raise(call, ExceptionSpec::NoRuntime),
     };
     let meta = SelectedTcpAcceptMeta {
-        registry: current_or_standalone_tcp_registry(),
+        deliveries: socket_delivery::current_or_fallback(),
+        registry: Some(current_or_standalone_tcp_registry()),
         owner: async_bif::owning_pid_attribution(),
         soft,
         active,
@@ -1854,7 +2175,8 @@ fn selected_tcp_connect_ready<'call>(
         Err(_) => return selected_tcp_raise(call, ExceptionSpec::NoRuntime),
     };
     let meta = SelectedTcpAcceptMeta {
-        registry: current_or_standalone_tcp_registry(),
+        deliveries: socket_delivery::current_or_fallback(),
+        registry: Some(current_or_standalone_tcp_registry()),
         owner: async_bif::owning_pid_attribution(),
         soft: options.soft.clone(),
         active: options.active,

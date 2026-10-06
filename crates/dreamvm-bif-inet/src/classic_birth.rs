@@ -1,0 +1,190 @@
+//! Dormant classic socket birth, without provider registry publication.
+
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec};
+use dreamvm_resources::{io_accounting::IoAccounting, socket_delivery::SocketDeliveryRegistry};
+use dreamvm_term::{Pid, ResourceRef};
+use std::sync::Arc;
+
+/// Exact caller and VM host routes captured before admitting socket birth.
+#[doc(hidden)]
+pub struct ClassicBirthContext {
+    pub(crate) owner: Option<Pid>,
+    pub(crate) accounting: Arc<IoAccounting>,
+    pub(crate) deliveries: Arc<SocketDeliveryRegistry>,
+    pub(crate) handle: tokio::runtime::Handle,
+}
+impl ClassicBirthContext {
+    /// Capture the already installed caller's resource routes without host effects.
+    ///
+    /// # Errors
+    /// Returns the existing selected provider validation or host-context failure.
+    pub fn capture() -> Result<Self, ExceptionSpec> {
+        let handle = tokio::runtime::Handle::try_current().map_err(|_| ExceptionSpec::NoRuntime)?;
+        Ok(Self {
+            owner: dreamvm_resources::async_bif::owning_pid_attribution(),
+            accounting: dreamvm_resources::io_accounting::current_or_standalone(),
+            deliveries: dreamvm_resources::socket_delivery::current_or_fallback(),
+            handle,
+        })
+    }
+    /// Borrow the exact delivery route used by this birth and its later reader.
+    #[must_use]
+    pub fn deliveries(&self) -> &Arc<SocketDeliveryRegistry> {
+        &self.deliveries
+    }
+}
+
+/// Source-free semantic failure of a parsed classic birth.
+#[doc(hidden)]
+pub enum ClassicBirthFailure {
+    Error(erly_symbols::Atom),
+    Raise(ExceptionSpec),
+}
+
+enum BirthPlan {
+    Tcp(crate::tcp::ClassicTcpBirthPlan),
+    Udp(crate::udp::ClassicUdpBirthPlan),
+}
+/// Parsed dormant host operation. No socket is opened until `complete` is polled.
+#[doc(hidden)]
+pub struct ClassicBirthPlan {
+    plan: BirthPlan,
+    context: ClassicBirthContext,
+}
+
+enum PreparedBirth {
+    Tcp(crate::tcp::ClassicTcpBirthReady),
+    Udp(crate::udp::ClassicUdpBirthReady),
+}
+/// Unpublished exact socket allocation and its dormant reader activation.
+/// Retain this owner until canonical Port and caller-result publication succeed.
+#[doc(hidden)]
+pub struct PreparedClassicBirth {
+    prepared: PreparedBirth,
+    deliveries: Arc<SocketDeliveryRegistry>,
+}
+impl PreparedClassicBirth {
+    /// Borrow the same allocation that the canonical port seat will retain.
+    ///
+    /// # Panics
+    /// Panics if an internal successful TCP completion contains a failure.
+    #[must_use]
+    pub fn resource(&self) -> &ResourceRef {
+        match &self.prepared {
+            PreparedBirth::Tcp(value) => {
+                value.resource().expect("prepared TCP birth is a resource")
+            }
+            PreparedBirth::Udp(value) => value.resource(),
+        }
+    }
+    /// Start the existing reader and passive notice after publication.
+    /// This may allocate or spawn. Call it outside heap, port and lifecycle loans.
+    /// Cancellation before this step drops only the unpublished candidate.
+    pub fn activate(self) {
+        match self.prepared {
+            PreparedBirth::Tcp(value) => value.activate(&self.deliveries),
+            PreparedBirth::Udp(value) => value.activate(),
+        }
+    }
+}
+impl ClassicBirthPlan {
+    /// Parse `gen_tcp:listen/2` before reserving a port or opening a descriptor.
+    ///
+    /// # Errors
+    /// Returns the existing selected provider validation or host-context failure.
+    pub fn tcp_listen(args: BifArgs<'_>) -> Result<Self, ExceptionSpec> {
+        let plan = crate::tcp::classic_tcp_listen_plan(args)?;
+        let context = ClassicBirthContext::capture()?;
+        Ok(Self {
+            plan: BirthPlan::Tcp(plan),
+            context,
+        })
+    }
+    /// Parse `gen_tcp:connect/3,4`, preserving the existing sockaddr-map branch.
+    /// `None` retains the ordinary module-backend dispatch disposition.
+    ///
+    /// # Errors
+    /// Returns the existing selected provider validation or host-context failure.
+    pub fn tcp_connect(args: BifArgs<'_>, arity: usize) -> Result<Option<Self>, ExceptionSpec> {
+        let Some((plan, context)) = crate::tcp::classic_tcp_connect_plan(args, arity)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            plan: BirthPlan::Tcp(plan),
+            context,
+        }))
+    }
+    /// Prepare accept from the upper consumer's exact qualified listener backing.
+    /// The caller validates the optional timeout with `accept_timeout` first.
+    ///
+    /// # Errors
+    /// Returns the existing selected provider validation or host-context failure.
+    pub fn tcp_accept(
+        listener: &ResourceRef,
+        timeout: Option<u64>,
+    ) -> Result<Self, ClassicBirthFailure> {
+        let (plan, context) = crate::tcp::classic_tcp_accept_plan(listener, timeout)?;
+        Ok(Self {
+            plan: BirthPlan::Tcp(plan),
+            context,
+        })
+    }
+    /// Parse the original accept timeout with the current selected provider law.
+    ///
+    /// # Errors
+    /// Returns the existing selected provider validation or host-context failure.
+    pub fn accept_timeout(args: BifArgs<'_>, index: usize) -> Result<Option<u64>, ExceptionSpec> {
+        crate::tcp::classic_tcp_accept_timeout(args, index)
+    }
+    /// Parse `gen_udp` or `inet_udp` open arguments without opening the socket.
+    ///
+    /// # Errors
+    /// Returns the existing selected provider validation or host-context failure.
+    pub fn udp_open(
+        args: BifArgs<'_>,
+        arity: usize,
+        boot_probe: bool,
+    ) -> Result<Self, ClassicBirthFailure> {
+        let plan = crate::udp::classic_udp_open_plan(args, arity, boot_probe)
+            .map_err(ClassicBirthFailure::Raise)?;
+        let context = ClassicBirthContext::capture().map_err(|failure| {
+            if boot_probe {
+                ClassicBirthFailure::Error(crate::atoms::atom_eafnosupport())
+            } else {
+                ClassicBirthFailure::Raise(failure)
+            }
+        })?;
+        Ok(Self {
+            plan: BirthPlan::Udp(plan),
+            context,
+        })
+    }
+    /// Borrow captured routes for the canonical pending seat admission.
+    #[must_use]
+    pub fn context(&self) -> &ClassicBirthContext {
+        &self.context
+    }
+    /// Perform the host operation after port and lifecycle admission.
+    /// Poll in the original installed runtime context. The future owns no Port
+    /// identity or result words, and never inserts a strong provider registry row.
+    pub fn start(
+        self,
+    ) -> impl std::future::Future<Output = Result<PreparedClassicBirth, ClassicBirthFailure>> + Send
+    {
+        self.complete()
+    }
+
+    async fn complete(self) -> Result<PreparedClassicBirth, ClassicBirthFailure> {
+        let deliveries = self.context.deliveries.clone();
+        let prepared = match self.plan {
+            BirthPlan::Tcp(plan) => {
+                PreparedBirth::Tcp(plan.complete(self.context).await.into_result()?)
+            }
+            BirthPlan::Udp(plan) => PreparedBirth::Udp(plan.complete(self.context)?),
+        };
+        Ok(PreparedClassicBirth {
+            prepared,
+            deliveries,
+        })
+    }
+}

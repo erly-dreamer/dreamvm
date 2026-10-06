@@ -67,6 +67,23 @@ impl ClassicPortResource {
         }
     }
 
+    /// Observe the driver name and current mode from the canonical resource.
+    /// Closed or poisoned resources have no accessible metadata.
+    #[must_use]
+    pub fn driver_metadata(&self) -> Option<(&'static str, bool)> {
+        match &self.resource {
+            ClassicResource::Listener(resource) => resource
+                .with_value(|state| ("tcp_inet", state.soft_opts().binary_mode))
+                .ok(),
+            ClassicResource::Connected(resource) => resource
+                .with_value(|state| ("tcp_inet", state.soft_opts().binary_mode))
+                .ok(),
+            ClassicResource::Datagram(resource) => resource
+                .with_value(|state| ("udp_inet", state.binary_mode()))
+                .ok(),
+        }
+    }
+
     /// Borrow a source handle to the same allocation, without copying state.
     #[must_use]
     pub fn as_resource_ref(&self) -> ResourceRef {

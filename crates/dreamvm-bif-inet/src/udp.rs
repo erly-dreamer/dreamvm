@@ -1289,6 +1289,7 @@ fn encode_udp_port_peer(peer: &Endpoint) -> Vec<u8> {
 /// the destination has installed `{ok, Socket}`. Dropping the preparation
 /// retracts that private registration and releases the descriptor.
 struct PreparedSelectedUdpOpen {
+    deliveries: Arc<socket_delivery::SocketDeliveryRegistry>,
     resource: Option<Resource<UdpSocketState>>,
     socket: dreamvm_term::ResourceRef,
     delivery: Option<u64>,
@@ -1299,13 +1300,21 @@ struct PreparedSelectedUdpOpen {
 }
 
 impl PreparedSelectedUdpOpen {
-    fn commit(mut self) {
-        let key = self.socket.as_ptr() as usize;
+    fn commit(self) {
+        let resource = self
+            .resource
+            .as_ref()
+            .expect("one selected UDP publication");
+        current_or_standalone_udp_registry()
+            .insert(self.socket.as_ptr() as usize, resource.clone());
+        self.activate();
+    }
+
+    fn activate(mut self) {
         let resource = self
             .resource
             .take()
             .expect("one selected UDP open publishes its resource once");
-        current_or_standalone_udp_registry().insert(key, resource.clone());
         if let (Some(delivery), Some(owner), Some(mode)) =
             (self.delivery.take(), self.owner.clone(), self.active)
         {
@@ -1314,11 +1323,11 @@ impl PreparedSelectedUdpOpen {
                 .expect("fresh selected UDP resource is open");
             let (tx, rx) = std::sync::mpsc::channel();
             assert!(
-                socket_delivery::arm(delivery, mode, owner, Some(rx)),
+                self.deliveries.arm(delivery, mode, owner, Some(rx)),
                 "a private selected UDP delivery remains registered through publication"
             );
             inner.arm_budget(mode);
-            spawn_udp_reader(inner, tx, socket_delivery::waker(), &self.handle);
+            spawn_udp_reader(inner, tx, self.deliveries.waker(), &self.handle);
             resource
                 .with_value(|state| state.set_delivery_id(delivery))
                 .expect("fresh selected UDP resource is open");
@@ -1326,7 +1335,8 @@ impl PreparedSelectedUdpOpen {
         if self.notify_passive
             && let Some(owner) = self.owner.take()
         {
-            socket_delivery::notify_passive(owner, self.socket.clone(), SocketKind::Udp);
+            self.deliveries
+                .notify_passive(owner, self.socket.clone(), SocketKind::Udp);
         }
     }
 }
@@ -1334,7 +1344,7 @@ impl PreparedSelectedUdpOpen {
 impl Drop for PreparedSelectedUdpOpen {
     fn drop(&mut self) {
         if let Some(delivery) = self.delivery.take() {
-            socket_delivery::deregister(delivery);
+            self.deliveries.deregister(delivery);
         }
     }
 }
@@ -1351,6 +1361,22 @@ enum SelectedUdpOpenBindFailure {
 }
 
 fn prepare_selected_udp_open(port: u16, options: OpenOpts) -> SelectedUdpOpenResult {
+    prepare_classic_udp_open(
+        port,
+        options,
+        async_bif::owning_pid_attribution(),
+        dreamvm_resources::io_accounting::current_or_standalone(),
+        socket_delivery::current_or_fallback(),
+    )
+}
+
+fn prepare_classic_udp_open(
+    port: u16,
+    options: OpenOpts,
+    owner: Option<Pid>,
+    accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
+    deliveries: Arc<socket_delivery::SocketDeliveryRegistry>,
+) -> SelectedUdpOpenResult {
     let handle = match tokio::runtime::Handle::try_current() {
         Ok(handle) => handle,
         Err(_) => return SelectedUdpOpenResult::Raise(ExceptionSpec::NoRuntime),
@@ -1364,13 +1390,7 @@ fn prepare_selected_udp_open(port: u16, options: OpenOpts) -> SelectedUdpOpenRes
             return SelectedUdpOpenResult::Raise(exception);
         }
     };
-    let owner = async_bif::owning_pid_attribution();
-    let state = UdpSocketState::with_mode(
-        socket,
-        owner.clone(),
-        options.binary_mode,
-        dreamvm_resources::io_accounting::current_or_standalone(),
-    );
+    let state = UdpSocketState::with_mode(socket, owner.clone(), options.binary_mode, accounting);
     state.update_soft_opts(|soft| {
         soft.deliver_term = options.deliver_term;
         soft.header = options.header;
@@ -1398,7 +1418,7 @@ fn prepare_selected_udp_open(port: u16, options: OpenOpts) -> SelectedUdpOpenRes
     let delivery = if let (Some(owner), Some(mode)) = (owner.clone(), options.active)
         && mode.is_active()
     {
-        match socket_delivery::register(owner, socket.clone(), SocketKind::Udp) {
+        match deliveries.register(owner, socket.clone(), SocketKind::Udp) {
             Some(delivery) => Some(delivery),
             None => return SelectedUdpOpenResult::Raise(ExceptionSpec::Badarg),
         }
@@ -1406,6 +1426,7 @@ fn prepare_selected_udp_open(port: u16, options: OpenOpts) -> SelectedUdpOpenRes
         None
     };
     SelectedUdpOpenResult::Ready(PreparedSelectedUdpOpen {
+        deliveries,
         resource: Some(resource),
         socket,
         delivery,
@@ -4415,4 +4436,74 @@ pub(crate) fn lookup_udp_pub(rref: &dreamvm_term::ResourceRef) -> Option<Resourc
 /// The driver's encoded peer prefix (family byte, port, address bytes).
 pub(crate) fn encode_port_peer_pub(peer: &Endpoint) -> Vec<u8> {
     encode_udp_port_peer(peer)
+}
+
+pub(crate) struct ClassicUdpBirthPlan {
+    port: u16,
+    options: OpenOpts,
+    boot_probe: bool,
+}
+pub(crate) struct ClassicUdpBirthReady(PreparedSelectedUdpOpen);
+impl ClassicUdpBirthReady {
+    pub(crate) fn resource(&self) -> &dreamvm_term::ResourceRef {
+        &self.0.socket
+    }
+    pub(crate) fn activate(self) {
+        self.0.activate();
+    }
+}
+impl ClassicUdpBirthPlan {
+    pub(crate) fn complete(
+        self,
+        context: crate::classic_birth::ClassicBirthContext,
+    ) -> Result<ClassicUdpBirthReady, crate::classic_birth::ClassicBirthFailure> {
+        match prepare_classic_udp_open(
+            self.port,
+            self.options,
+            context.owner,
+            context.accounting,
+            context.deliveries,
+        ) {
+            SelectedUdpOpenResult::Ready(value) => Ok(ClassicUdpBirthReady(value)),
+            SelectedUdpOpenResult::Error(value) => {
+                Err(crate::classic_birth::ClassicBirthFailure::Error(value))
+            }
+            SelectedUdpOpenResult::Raise(value) if self.boot_probe => {
+                let _ = value;
+                Err(crate::classic_birth::ClassicBirthFailure::Error(
+                    atom_eafnosupport(),
+                ))
+            }
+            SelectedUdpOpenResult::Raise(value) => {
+                Err(crate::classic_birth::ClassicBirthFailure::Raise(value))
+            }
+        }
+    }
+}
+pub(crate) fn classic_udp_open_plan(
+    args: BifArgs<'_>,
+    arity: usize,
+    boot_probe: bool,
+) -> Result<ClassicUdpBirthPlan, ExceptionSpec> {
+    let failure = |failure| match failure {
+        SelectedUdpOpenParseFailure::Badarg => ExceptionSpec::Badarg,
+        SelectedUdpOpenParseFailure::SystemLimit => ExceptionSpec::SystemLimit,
+        SelectedUdpOpenParseFailure::Corrupt => ExceptionSpec::RustPanic,
+    };
+    let port = args
+        .with_term_ref(0, selected_udp_bind_port)
+        .map_err(|_| ExceptionSpec::RustPanic)?
+        .map_err(failure)?;
+    let options = if arity == 1 {
+        OpenOpts::default()
+    } else {
+        args.with_term_ref(1, selected_udp_open_options)
+            .map_err(|_| ExceptionSpec::RustPanic)?
+            .map_err(failure)?
+    };
+    Ok(ClassicUdpBirthPlan {
+        port,
+        options,
+        boot_probe,
+    })
 }

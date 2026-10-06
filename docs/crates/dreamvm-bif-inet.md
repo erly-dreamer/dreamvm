@@ -37,6 +37,18 @@ argument; validated names contribute recursive parser frames before the
 ordinary bounded caller stack. Allocation refusal retains the same parser
 progress and never takes a second statistics snapshot.
 
+The dormant classic birth API parses listen, connect, accept and UDP-open
+arguments before host effects. Its owned future retains the original caller,
+accounting and delivery routes, and returns the same unpublished resource
+allocation without inserting a provider registry row. The upper selected port
+consumer must admit its canonical pending seat before polling that future,
+retain the candidate through destination refusal, and withdraw cancellation
+sources through its existing postlease retirement receipt. Reader activation
+and passive notification are separate from resource construction and run after
+canonical seat and caller-result publication, outside heap, table and lifecycle
+loans. This lower API alone does not switch the existing resource-returning
+providers to canonical Port results.
+
 ## Responsibilities
 
 - Create, bind, connect, listen, accept, read, write, configure, and close TCP

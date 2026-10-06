@@ -82,7 +82,12 @@
 //! contract.
 
 mod address;
+mod classic_birth;
 mod classic_port;
+#[doc(hidden)]
+pub use classic_birth::{
+    ClassicBirthContext, ClassicBirthFailure, ClassicBirthPlan, PreparedClassicBirth,
+};
 #[doc(hidden)]
 pub use classic_port::ClassicPortResource;
 mod atoms;

@@ -135,6 +135,7 @@ pub struct PreparedPortOwnerClose<'table> {
     ram_ports: Vec<u64>,
     inet_ports: Vec<u64>,
     tracer_ports: Vec<u64>,
+    classic_ports: Vec<u64>,
     closed: Vec<SelectedClosedPort>,
 }
 
@@ -1253,6 +1254,7 @@ pub struct SelectedClosedPort {
     owner: DreamPid,
     port_data: Option<OwnedTerm>,
     classic_resource: Option<dreamvm_bif_inet::ClassicPortResource>,
+    close_incident: Option<Box<dyn std::any::Any + Send>>,
 }
 
 /// Immutable sources displaced by one completed canonical port close.
@@ -1262,6 +1264,7 @@ pub struct SelectedClosedPort {
 pub struct SelectedPortRetirement {
     port_data: Option<OwnedTerm>,
     classic_resource: Option<dreamvm_bif_inet::ClassicPortResource>,
+    close_incident: Option<Box<dyn std::any::Any + Send>>,
 }
 
 impl SelectedPortRetirement {
@@ -1273,7 +1276,7 @@ impl SelectedPortRetirement {
     /// Whether this carrier owns no displaced source.
     #[must_use]
     pub fn is_none(&self) -> bool {
-        self.port_data.is_none() && self.classic_resource.is_none()
+        self.port_data.is_none() && self.classic_resource.is_none() && self.close_incident.is_none()
     }
     /// Whether this carrier owns a displaced source.
     #[must_use]
@@ -1288,8 +1291,22 @@ impl SelectedPortRetirement {
         let Self {
             port_data,
             classic_resource,
+            close_incident,
         } = self;
-        let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port_data)));
+        let source_drop =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port_data)));
+        let first = match (close_incident, source_drop) {
+            (Some(first), Err(later)) => {
+                if let Err(secondary) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(later)))
+                {
+                    std::mem::forget(secondary);
+                }
+                Err(first)
+            }
+            (Some(first), Ok(())) => Err(first),
+            (None, result) => result,
+        };
         let second =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(classic_resource)));
         match (first, second) {
@@ -1316,6 +1333,7 @@ impl SelectedClosedPort {
             SelectedPortRetirement {
                 port_data: self.port_data,
                 classic_resource: self.classic_resource,
+                close_incident: self.close_incident,
             },
         )
     }
@@ -1419,6 +1437,7 @@ impl PreparedPortOwnerClose<'_> {
             && self.ram_ports.is_empty()
             && self.inet_ports.is_empty()
             && self.tracer_ports.is_empty()
+            && self.classic_ports.is_empty()
     }
 
     fn retain_first_incident(
@@ -1465,6 +1484,7 @@ impl PreparedPortOwnerClose<'_> {
                 owner: port.owner_pid,
                 port_data,
                 classic_resource: None,
+                close_incident: None,
             });
         }
         for key in self.ram_ports.drain(..) {
@@ -1483,6 +1503,7 @@ impl PreparedPortOwnerClose<'_> {
                 owner,
                 port_data,
                 classic_resource: None,
+                close_incident: None,
             });
         }
         for key in self.inet_ports.drain(..) {
@@ -1500,6 +1521,7 @@ impl PreparedPortOwnerClose<'_> {
                 owner,
                 port_data,
                 classic_resource: None,
+                close_incident: None,
             });
         }
         for key in self.tracer_ports.drain(..) {
@@ -1517,6 +1539,28 @@ impl PreparedPortOwnerClose<'_> {
                 owner,
                 port_data,
                 classic_resource: None,
+                close_incident: None,
+            });
+        }
+        for key in self.classic_ports.drain(..) {
+            let port_data = self.table.port_data.remove(&key);
+            self.table.owner_unlinked.remove(&key);
+            let Some(ClassicPortSeat::Live { port, resource }) =
+                self.table.classic_ports.remove(&key)
+            else {
+                unreachable!("prepared classic owner close retains its live seat");
+            };
+            let owner = resource
+                .owner()
+                .expect("prepared live classic owner remains accessible");
+            let close_incident = resource.close_with_reason(reason).err();
+            self.table.drain_monitors_to_downs(key, &port, reason);
+            self.closed.push(SelectedClosedPort {
+                port,
+                owner,
+                port_data,
+                classic_resource: Some(resource),
+                close_incident,
             });
         }
         SelectedPortOwnerCloseCommit {
@@ -2287,6 +2331,28 @@ impl PortTable {
                 // open mode; the port itself has no fixed binary flag, so it is
                 // reported as a non-binary linked-in driver port.
                 binary_mode: false,
+                input_bytes: None,
+                output_bytes: None,
+                queue_bytes: None,
+            });
+        }
+
+        for (slot, seat) in &self.classic_ports {
+            let ClassicPortSeat::Live { port, resource } = seat else {
+                continue;
+            };
+            let Some(owner) = resource.owner() else {
+                continue;
+            };
+            let Some((name, binary_mode)) = resource.driver_metadata() else {
+                continue;
+            };
+            out.push(PortSnapshot {
+                id: port.to_string(),
+                slot: *slot,
+                connected_pid: owner.to_string(),
+                name: name.to_owned(),
+                binary_mode,
                 input_bytes: None,
                 output_bytes: None,
                 queue_bytes: None,
@@ -3409,6 +3475,9 @@ impl PortTable {
         if let Some((_driver, _port, owner)) = self.inet_drivers.get(&id) {
             return Ok(Some(owner.clone()));
         }
+        if let Some(ClassicPortSeat::Live { resource, .. }) = self.classic_ports.get(&id) {
+            return Ok(resource.owner());
+        }
         Ok(self
             .ip_tracers
             .get(&id)
@@ -3434,6 +3503,11 @@ impl PortTable {
             owner.clone()
         } else if let Some((_tracer, _port, owner, _name)) = self.ip_tracers.get(&id) {
             owner.clone()
+        } else if let Some(ClassicPortSeat::Live { resource, .. }) = self.classic_ports.get(&id) {
+            let Some(owner) = resource.owner() else {
+                return Ok(None);
+            };
+            owner
         } else {
             return Ok(None);
         };
@@ -4284,6 +4358,25 @@ impl PortTable {
             .expect("a prepared selected close retains one local port");
         let port_data = self.port_data.remove(&port_id);
         self.owner_unlinked.remove(&port_id);
+        if matches!(
+            self.classic_ports.get(&port_id),
+            Some(ClassicPortSeat::Live { .. })
+        ) {
+            let Some(ClassicPortSeat::Live { port, resource }) =
+                self.classic_ports.remove(&port_id)
+            else {
+                unreachable!("selected classic close retains a live seat");
+            };
+            let close_incident = resource.close_with_reason(reason).err();
+            self.drain_monitors_to_downs(port_id, &port, reason);
+            return SelectedClosedPort {
+                port,
+                owner: prepared_owner,
+                port_data,
+                classic_resource: Some(resource),
+                close_incident,
+            };
+        }
         if let Some((ram, id, owner)) = self.ram_files.remove(&port_id) {
             subtract_pending_messages(&self.pending_messages, ram.pending_len());
             self.drain_monitors_to_downs(port_id, &id, reason);
@@ -4293,6 +4386,7 @@ impl PortTable {
                 owner,
                 port_data,
                 classic_resource: None,
+                close_incident: None,
             };
         }
         if let Some((_driver, id, owner)) = self.inet_drivers.remove(&port_id) {
@@ -4303,6 +4397,7 @@ impl PortTable {
                 owner,
                 port_data,
                 classic_resource: None,
+                close_incident: None,
             };
         }
         if let Some((_tracer, id, owner, _name)) = self.ip_tracers.remove(&port_id) {
@@ -4313,6 +4408,7 @@ impl PortTable {
                 owner,
                 port_data,
                 classic_resource: None,
+                close_incident: None,
             };
         }
         let mut port = self
@@ -4328,6 +4424,7 @@ impl PortTable {
             owner: port.owner_pid,
             port_data,
             classic_resource: None,
+            close_incident: None,
         }
     }
 
@@ -4409,17 +4506,43 @@ impl PortTable {
                 .filter(|(_, (_, _, port_owner, _))| port_owner == owner)
                 .map(|(key, _)| *key),
         );
+        let classic_count = self
+            .classic_ports
+            .values()
+            .filter(|seat| match seat {
+                ClassicPortSeat::Live { resource, .. } => resource.owner().as_ref() == Some(owner),
+                ClassicPortSeat::Pending { .. } => false,
+            })
+            .count();
+        let mut classic_ports = Vec::new();
+        classic_ports
+            .try_reserve_exact(classic_count)
+            .map_err(|_| PortIdentityError::Storage)?;
+        classic_ports.extend(
+            self.classic_ports
+                .iter()
+                .filter_map(|(key, seat)| match seat {
+                    ClassicPortSeat::Live { resource, .. }
+                        if resource.owner().as_ref() == Some(owner) =>
+                    {
+                        Some(*key)
+                    }
+                    _ => None,
+                }),
+        );
         let close_count = os_ports
             .len()
             .checked_add(ram_ports.len())
             .and_then(|count| count.checked_add(inet_ports.len()))
             .and_then(|count| count.checked_add(tracer_ports.len()))
+            .and_then(|count| count.checked_add(classic_ports.len()))
             .ok_or(PortIdentityError::Storage)?;
         let down_count = os_ports
             .iter()
             .chain(&ram_ports)
             .chain(&inet_ports)
             .chain(&tracer_ports)
+            .chain(&classic_ports)
             .try_fold(0_usize, |count, key| {
                 count.checked_add(self.monitored_by.get(key).map_or(0, Vec::len))
             })
@@ -4435,6 +4558,7 @@ impl PortTable {
             ram_ports,
             inet_ports,
             tracer_ports,
+            classic_ports,
             closed,
         })
     }
@@ -4489,6 +4613,7 @@ impl PortTable {
                     owner: port.owner_pid,
                     port_data,
                     classic_resource: None,
+                    close_incident: None,
                 });
             }));
             PreparedPortOwnerClose::retain_first_incident(&mut incident, retired);
@@ -4512,6 +4637,7 @@ impl PortTable {
                     owner: port_owner,
                     port_data,
                     classic_resource: None,
+                    close_incident: None,
                 });
             }));
             PreparedPortOwnerClose::retain_first_incident(&mut incident, retired);
@@ -4534,6 +4660,7 @@ impl PortTable {
                     owner: port_owner,
                     port_data,
                     classic_resource: None,
+                    close_incident: None,
                 });
             }));
             PreparedPortOwnerClose::retain_first_incident(&mut incident, retired);
@@ -4556,6 +4683,40 @@ impl PortTable {
                     owner: port_owner,
                     port_data,
                     classic_resource: None,
+                    close_incident: None,
+                });
+            }));
+            PreparedPortOwnerClose::retain_first_incident(&mut incident, retired);
+        }
+        while let Some(key) = self
+            .classic_ports
+            .iter()
+            .find_map(|(key, seat)| match seat {
+                ClassicPortSeat::Live { resource, .. }
+                    if resource.owner().as_ref() == Some(owner) =>
+                {
+                    Some(*key)
+                }
+                _ => None,
+            })
+        {
+            let port_data = self.port_data.remove(&key);
+            self.owner_unlinked.remove(&key);
+            self.monitored_by.remove(&key);
+            let Some(ClassicPortSeat::Live { port, resource }) = self.classic_ports.remove(&key)
+            else {
+                unreachable!("the shutdown owner scan retains one live classic port");
+            };
+            let close_incident = resource
+                .close_with_reason(&normal_owned_down_reason())
+                .err();
+            let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                retire(SelectedClosedPort {
+                    port,
+                    owner: owner.clone(),
+                    port_data,
+                    classic_resource: Some(resource),
+                    close_incident,
                 });
             }));
             PreparedPortOwnerClose::retain_first_incident(&mut incident, retired);
