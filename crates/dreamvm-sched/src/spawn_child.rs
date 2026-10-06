@@ -349,6 +349,7 @@ type ChildReadyResult = Result<ChildReadyClaim, ChildReadyError>;
 /// generation. External BEAM result delivery disarms the private claim because
 /// that mailbox commit is already authoritative.
 pub struct ChildReadyClaim {
+    selected_release_prepared: bool,
     published_cleanup: Option<ChildCleanupRequest>,
     pid: Option<Pid>,
     generation: DirectoryGeneration,
@@ -357,14 +358,14 @@ pub struct ChildReadyClaim {
 }
 
 impl ChildReadyClaim {
-    /// Publish a preadmitted selected result while preserving the original claim.
-    /// Only an ordinary Rust-host seat has a source-free ready release. Other
-    /// kinds require their existing release-lane operation before this join.
-    /// The closure must contain only infallible destination and IP writes.
-    pub(crate) fn try_publish_rust_host_with(
-        &mut self,
-        publish: impl FnOnce(),
-    ) -> Result<(), ChildReadyError> {
+    /// Admit the existing release operation outside runtime owner loans.
+    /// The same claim remains armed across parent destination retries. A fiber
+    /// release only marks its startup park released; its runtime drive gate
+    /// remains controlled by this original startup terminal until publication.
+    pub(crate) fn prepare_selected_release(&mut self) -> Result<(), ChildReadyError> {
+        if self.selected_release_prepared {
+            return Ok(());
+        }
         let mut slot = self
             .runtime_slot
             .state
@@ -373,13 +374,57 @@ impl ChildReadyClaim {
         if !self.armed || !slot.is_armed() || slot.cleanup.is_none() {
             return Err(ChildReadyError::StartupTerminated);
         }
-        if !matches!(
-            slot.cleanup.as_ref().expect("qualified cleanup").kind,
-            ChildExecutionKind::RustHost(_)
-        ) {
+        if slot.take_forced_ready_release_failure() {
+            return Err(ChildReadyError::StartupTerminated);
+        }
+        let cleanup = slot.cleanup.as_ref().expect("qualified cleanup");
+        match cleanup.kind {
+            ChildExecutionKind::RustHost(_) => {}
+            #[cfg(feature = "beam")]
+            ChildExecutionKind::BeamIntent => return Err(ChildReadyError::AdmissionIncomplete),
+            #[cfg(feature = "beam")]
+            ChildExecutionKind::BeamFiber => {
+                cleanup
+                    .sender
+                    .send(SpawnChildRequest::release_startup_wait(
+                        cleanup.pid.clone(),
+                        cleanup.generation,
+                        cleanup.kind,
+                    ))
+                    .map_err(|_| ChildReadyError::SchedulerGone)?;
+            }
+            #[cfg(not(feature = "beam"))]
+            ChildExecutionKind::NativeFiber => {
+                cleanup
+                    .sender
+                    .send(SpawnChildRequest::release_startup_wait(
+                        cleanup.pid.clone(),
+                        cleanup.generation,
+                        cleanup.kind,
+                    ))
+                    .map_err(|_| ChildReadyError::SchedulerGone)?;
+            }
+        }
+        self.selected_release_prepared = true;
+        Ok(())
+    }
+
+    /// Publish a preadmitted selected result while preserving the original claim.
+    /// The closure contains only infallible destination and IP writes. Release
+    /// enqueue, wake, cleanup destruction, and refusal occur outside this loan.
+    pub(crate) fn try_publish_selected_with(
+        &mut self,
+        publish: impl FnOnce(),
+    ) -> Result<(), ChildReadyError> {
+        let mut slot = self
+            .runtime_slot
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.selected_release_prepared {
             return Err(ChildReadyError::AdmissionIncomplete);
         }
-        if slot.take_forced_ready_release_failure() {
+        if !self.armed || !slot.is_armed() || slot.cleanup.is_none() {
             return Err(ChildReadyError::StartupTerminated);
         }
         publish();
@@ -430,6 +475,7 @@ impl ChildReadyClaim {
         runtime_slot: Arc<ResidentRuntimeSlot>,
     ) -> Self {
         Self {
+            selected_release_prepared: false,
             published_cleanup: None,
             pid: Some(pid),
             generation,

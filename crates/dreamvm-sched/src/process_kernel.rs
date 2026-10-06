@@ -35922,7 +35922,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             Ok(claim) if pending.ready_failure.is_none() => {
                 let call = &mut pending.call;
-                if let Err(error) = claim.try_publish_rust_host_with(|| {
+                if let Err(error) = claim.try_publish_selected_with(|| {
                     task.interp
                         .finish_direct_process_bif_return_build(
                             call.take().expect("original native child call"),
@@ -58356,6 +58356,13 @@ impl ProcessKernel {
                 }
             },
             phase => pending.phase = phase,
+        }
+        if pending.ready_failure.is_none() {
+            if let Phase::Complete(Ok(claim)) = &mut pending.phase {
+                if let Err(error) = claim.prepare_selected_release() {
+                    pending.ready_failure = Some(error);
+                }
+            }
         }
         let mut selectable = false;
         if let Phase::Complete(outcome) = &pending.phase {
