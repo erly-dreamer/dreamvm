@@ -773,3 +773,9 @@ cold slot generation, epoch and vacant seven-word tail under the published
 owner. A nonmoving miss returns the unchanged payload before growth or bytes
 mutation. Success shares the existing append commit and accounting; pinned,
 stale and moving cases retain the complete-root installer.
+
+Rooted map-update hashing completes Small and Nil roots through the existing
+canonical scalar digest after exact role, update generation, lease, publication
+and activated-VM qualification. It charges one semantic work unit and retains
+the ordinary completed receipt without requesting task capacity. Atoms and
+all compound roots retain the bounded generic semantic workspace.

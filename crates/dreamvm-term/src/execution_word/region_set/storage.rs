@@ -36226,6 +36226,57 @@ impl RegionSetOwner {
         ));
         workspace.resident_publication = Some(observed);
 
+        // Immediate roots have no child schedule or retained semantic cursor.
+        // Keep the ordinary receipt stamps above and the activated VM check,
+        // then use the same scalar digest as the generic lexical engine.
+        if workspace.semantic.is_clear()
+            && workspace.pending_resident_role.is_none()
+            && workspace.pending_resident_root.is_none()
+        {
+            let immediate = match roots.word(root_role).and_then(|word| word.decode().ok()) {
+                Some(DecodedExecutionWord::Small(value)) => {
+                    Some(CanonicalSmall::new(value).map(SemanticScalar::Small))
+                }
+                Some(DecodedExecutionWord::Nil) => Some(Ok(SemanticScalar::Nil)),
+                _ => None,
+            };
+            if let Some(immediate) = immediate {
+                self.lexical_root_scan_identity(capability.vm())
+                    .map_err(|rejection| {
+                        workspace.clear();
+                        PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                                PreparedLexicalSemanticWorkspaceRejection::TermDomain(rejection),
+                            ),
+                            work_charged: 0,
+                        }
+                    })?;
+                let scalar = immediate.map_err(|rejection| {
+                    workspace.clear();
+                    PreparedMapUpdateCandidateSemanticFailure {
+                        rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                            map_lexical_semantic_rejection(rejection),
+                        ),
+                        work_charged: 1,
+                    }
+                })?;
+                let hash = hash_scalar(&FixedMapKeyState, &scalar, &mut SemanticWork::default())
+                    .map_err(|rejection| {
+                        workspace.clear();
+                        PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                                map_lexical_semantic_rejection(rejection),
+                            ),
+                            work_charged: 1,
+                        }
+                    })?;
+                return Ok(PreparedMapUpdateCandidateSemanticProgress::ReadyHash {
+                    work_charged: 1,
+                    hash,
+                });
+            }
+        }
+
         let mut work_charged = 0_usize;
         loop {
             if let Some(role) = workspace.pending_resident_role {
@@ -90884,6 +90935,53 @@ mod tests {
             })
         ));
         assert!(object.is_clear());
+        let immediate_words = [ExecutionWord::small(17).unwrap(), ExecutionWord::nil()];
+        let immediate_roots = PreparedMapUpdateResidentRootSet::new(&immediate_words, &[]);
+        for (role, word) in immediate_words.into_iter().enumerate() {
+            let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+            assert!(
+                owner
+                    .start_or_resume_map_update_rooted_hash(
+                        &domain.lease,
+                        43,
+                        role,
+                        immediate_roots,
+                        &mut workspace,
+                        &capability,
+                        0,
+                    )
+                    .is_err()
+            );
+            assert!(workspace.is_clear());
+            let expected = owner
+                .with_owner_term_ref(word, |term| term.exact_hash().unwrap())
+                .unwrap();
+            assert!(matches!(owner.start_or_resume_map_update_rooted_hash(
+                &domain.lease, 43, role, immediate_roots, &mut workspace, &capability, 1,
+            ).unwrap(), PreparedMapUpdateCandidateSemanticProgress::ReadyHash {
+                work_charged: 1, hash,
+            } if hash == expected));
+            assert!(workspace.semantic.is_clear());
+            assert_eq!(workspace.semantic.hash_tasks.capacity(), 0);
+            assert!(matches!(
+                owner.start_or_resume_map_update_rooted_hash(
+                    &domain.lease,
+                    43,
+                    1 - role,
+                    immediate_roots,
+                    &mut workspace,
+                    &capability,
+                    1,
+                ),
+                Err(PreparedMapUpdateCandidateSemanticFailure {
+                    rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                        PreparedMapUpdateSemanticPlanRejection::RoleMismatch,
+                    ),
+                    work_charged: 0,
+                })
+            ));
+            assert!(workspace.is_clear());
+        }
         owner.close();
     }
 
