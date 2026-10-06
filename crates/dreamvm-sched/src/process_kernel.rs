@@ -77450,7 +77450,7 @@ impl ProcessKernel {
                 return Err(SelectedIntrospectTargetBuildFailure::Retry);
             }
         }
-        let transaction = lease.with_rust_host_gc_scope(key, 
+        let transaction = lease.with_rust_host_gc_scope(key,
                 |process,
                  mut heap_scope,
                  mut store_roots|
