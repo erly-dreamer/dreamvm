@@ -690,6 +690,10 @@ pub(crate) struct MemState {
 }
 
 impl MemState {
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure returns the original service state without another allocation"
+    )]
     fn start_collection(mut self, context: &mut Context<'_>) -> Result<Self, (EtfTerm, Self)> {
         if self.collecting {
             return Ok(self);
