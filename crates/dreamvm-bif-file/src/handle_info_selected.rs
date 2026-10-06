@@ -52,7 +52,7 @@ impl YieldingBifContinuation for Continuation {
         }
         let handle = context
             .resource_ref(self.root)?
-            .and_then(|reference| selected_handle_from_resource(&reference, None).ok());
+            .and_then(|reference| selected_handle_from_resource(&reference).ok());
         let Some(handle) = handle else {
             context.raise_error(&[], |builder, _| {
                 let reason = builder.atom(erly_symbols::Atom::known("badarg"))?;

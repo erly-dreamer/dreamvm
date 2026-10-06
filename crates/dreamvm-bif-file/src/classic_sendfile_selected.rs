@@ -278,7 +278,7 @@ impl YieldingBifContinuation for Continuation {
         let Some(source) = fields.resource else {
             return reply(context, FileReply::error_named("badarg"));
         };
-        if selected_handle_from_resource(&source, None).is_err() {
+        if selected_handle_from_resource(&source).is_err() {
             return reply(context, FileReply::error_named("badarg"));
         }
         let socket = self

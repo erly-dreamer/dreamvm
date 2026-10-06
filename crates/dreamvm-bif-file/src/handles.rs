@@ -263,7 +263,7 @@ pub enum SelectedSendfileSourceFailure {
 pub fn duplicate_selected_sendfile_resource(
     reference: &ResourceRef,
 ) -> Result<std::os::fd::OwnedFd, SelectedSendfileSourceFailure> {
-    let handle = selected_handle_from_resource(reference, None)
+    let handle = selected_handle_from_resource(reference)
         .map_err(|_| SelectedSendfileSourceFailure::InvalidResource)?;
     let file = handle
         .file_ref()
@@ -281,13 +281,11 @@ pub fn duplicate_selected_sendfile_resource(
 
 /// Recover one selected raw-file owner from its projected resource identity.
 ///
-/// The caller has already checked the enclosing `#file_descriptor{}` tuple.
-/// Controller identity is compared with the pid captured when the yielding
-/// continuation was admitted, rather than consulting thread-local scheduler
-/// state after a later resume.
+/// This validates only the projected resource type. Descriptor callers
+/// qualify the current Data owner before extraction; private NIF callers
+/// retain OTP's wrapper qualification.
 pub(crate) fn selected_handle_from_resource(
     reference: &ResourceRef,
-    _owner: Option<&Pid>,
 ) -> Result<Arc<PrimFileHandle>, SelectedHandleFailure> {
     if reference.type_name() != std::any::type_name::<PrimFileHandle>() {
         return Err(SelectedHandleFailure::FunctionClause);

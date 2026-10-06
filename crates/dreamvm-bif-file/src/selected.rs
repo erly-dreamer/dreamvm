@@ -1955,7 +1955,7 @@ impl DescriptorDecoder {
             return finish_reply(context, FileReply::error_named("badarg"))
                 .map(DescriptorDecoded::Terminal);
         };
-        let handle = match selected_handle_from_resource(&reference, None) {
+        let handle = match selected_handle_from_resource(&reference) {
             Ok(handle) => handle,
             Err(_) => {
                 return finish_reply(context, FileReply::error_named("badarg"))

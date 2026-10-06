@@ -97,7 +97,7 @@ pub use encoding::{
 };
 pub use reply::{VirtualFileInfo, VirtualFileType};
 
-/// Retain both selected lexical file-provider modules for inventory discovery.
+/// Retain canonical lexical file providers for inventory discovery.
 #[doc(hidden)]
 #[must_use]
 pub fn selected_stateless_bif_link_anchor() -> usize {
