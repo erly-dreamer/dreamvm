@@ -38,7 +38,10 @@ pub struct SelectedNativeChildFactoryRefusal {
 #[doc(hidden)]
 pub enum SelectedNativeChildFactoryRefusalKind {
     /// No compiled factory is registered under the requested type.
-    UnknownType,
+    UnknownType {
+        /// Canonical registered type atoms in the original inventory order.
+        known: Vec<Atom>,
+    },
     /// This factory rejects the supplied initialization argument shape.
     Badarg,
     /// Temporary decoder or plan preparation storage is unavailable.

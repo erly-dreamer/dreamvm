@@ -35872,11 +35872,54 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return Err(failure);
             }
         };
+        let unknown_type = matches!(
+            &pending.phase,
+            Phase::Complete(Err(
+                crate::selected_native_spawn::NativeSpawnFailure::Factory(
+                    crate::SelectedNativeChildFactoryRefusal {
+                        kind: crate::SelectedNativeChildFactoryRefusalKind::UnknownType { .. },
+                        ..
+                    }
+                )
+            ))
+        ) && pending.ready_failure.is_none();
+        let exception = if unknown_type {
+            let nil = heap_scope.nil();
+            let mut installed = [nil; dreamvm_error::RESIDENT_EXCEPTION_TERM_CAPACITY];
+            let mut roles = [nil; 4];
+            if heap_scope
+                .unpack_built_tuple_into(built.built, &mut roles)
+                .is_err()
+            {
+                task.pending_resident_materialization
+                    .set(Some(Purpose::NativeSpawn(pending)));
+                report_running_resident_stateless_build_retirement(
+                    built.retirement_incident,
+                    "native-spawn",
+                );
+                return Err(Failure::TerminalInstall);
+            }
+            installed[..4].copy_from_slice(&roles);
+            Some(
+                dreamvm_error::ResidentExceptionInstallMetadata::bif_error_with_synthetic_frame(0)
+                    .finish_installed(installed, nil),
+            )
+        } else {
+            None
+        };
         let outcome = std::mem::replace(&mut pending.phase, Phase::Ready);
         let Phase::Complete(mut outcome) = outcome else {
             unreachable!("qualified native result")
         };
         match &mut outcome {
+            _ if exception.is_some() => {
+                task.interp
+                    .finish_direct_process_bif_exception(
+                        pending.call.take().expect("original unknown native call"),
+                        exception.expect("prepared unknown native exception"),
+                    )
+                    .expect("original native exception retains its exact call and IP");
+            }
             Ok(claim) if pending.ready_failure.is_none() => {
                 let call = &mut pending.call;
                 if let Err(error) = claim.try_publish_rust_host_with(|| {
@@ -58261,7 +58304,18 @@ impl ProcessKernel {
                 return Some(pending.retire().map(|()| true));
             }
             Phase::Preparation(arguments) => {
-                if let Some(factories) = environment.compiled_native_child_factories.get().cloned()
+                if let Some(RegName::Pid(existing)) =
+                    self.state
+                        .whereis_name(&AtomIndex::pack(pending.request.name.clone(), 0, 0))
+                {
+                    // Name precedence is observed before factory side effects.
+                    // ChildPlan admission still requalifies races at publication.
+                    pending.phase = Phase::Complete(Err(Failure::AlreadyStarted {
+                        arguments,
+                        pid: existing,
+                    }));
+                } else if let Some(factories) =
+                    environment.compiled_native_child_factories.get().cloned()
                 {
                     let directory = self.state.pid_directory_handle();
                     let key = LocalPidKey::validated(self.state.identity_domain(), pid)
@@ -58309,6 +58363,20 @@ impl ProcessKernel {
                 let recipe = crate::selected_native_spawn::prepare_native_spawn_output(
                     outcome,
                     pending.ready_failure.as_ref(),
+                    &pending.request,
+                    environment
+                        .bifs
+                        .process_bif_table
+                        .entry_view(
+                            pending
+                                .call
+                                .as_ref()
+                                .expect("original native call")
+                                .bif()
+                                .slot(),
+                        )
+                        .expect("original registered native BIF")
+                        .arity as usize,
                 );
                 match recipe {
                     Ok(recipe) => {

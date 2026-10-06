@@ -58,9 +58,22 @@ impl SelectedNativeChildFactories for CompiledFactories {
             .into_iter()
             .find(|factory| factory.name == type_name.as_str())
         else {
+            let mut known = Vec::new();
+            let count = inventory::iter::<CompiledNativeChildRegistration>
+                .into_iter()
+                .count();
+            if known.try_reserve_exact(count).is_err() {
+                return Err(SelectedNativeChildFactoryRefusal {
+                    arguments,
+                    kind: SelectedNativeChildFactoryRefusalKind::Storage,
+                });
+            }
+            for factory in inventory::iter::<CompiledNativeChildRegistration> {
+                known.push(Atom::known(factory.name));
+            }
             return Err(SelectedNativeChildFactoryRefusal {
                 arguments,
-                kind: SelectedNativeChildFactoryRefusalKind::UnknownType,
+                kind: SelectedNativeChildFactoryRefusalKind::UnknownType { known },
             });
         };
         (factory.prepare)(arguments, name, &self.runtime).map(selected_native_child_plan)

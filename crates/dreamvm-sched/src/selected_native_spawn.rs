@@ -13,6 +13,10 @@ pub(crate) enum NativeSpawnFailure {
     Factory(SelectedNativeChildFactoryRefusal),
     Child(SelectedNativeChildFailure),
     Unavailable(OwnedTerm),
+    AlreadyStarted {
+        arguments: OwnedTerm,
+        pid: dreamvm_term::Pid,
+    },
 }
 
 /// Exact async child source, separate from the original thread-bound BIF call.
@@ -183,6 +187,8 @@ impl PendingResidentNativeSpawn {
 pub(crate) fn prepare_native_spawn_output(
     outcome: &Result<ChildReadyClaim, NativeSpawnFailure>,
     ready_failure: Option<&crate::ChildReadyError>,
+    request: &dreamvm_process::SelectedNativeSpawnRequest,
+    arity: usize,
 ) -> Result<dreamvm_nif::SelectedEncodeRecipe, dreamvm_nif::SelectedEncodeFailure<NativeSpawnOutput>>
 {
     use crate::SelectedNativeChildFailure as ChildFailure;
@@ -192,15 +198,26 @@ pub(crate) fn prepare_native_spawn_output(
         match outcome {
             Ok(claim) => NativeSpawnOutput::Success(claim.pid().clone()),
             Err(NativeSpawnFailure::Unavailable(_)) => NativeSpawnOutput::FailureAtom("notsup"),
-            Err(NativeSpawnFailure::Factory(failure)) => {
-                NativeSpawnOutput::FailureAtom(match failure.kind {
-                    crate::SelectedNativeChildFactoryRefusalKind::UnknownType => {
-                        "unknown_native_type"
-                    }
-                    crate::SelectedNativeChildFactoryRefusalKind::Badarg => "badarg",
-                    crate::SelectedNativeChildFactoryRefusalKind::Storage => "system_limit",
-                })
+            Err(NativeSpawnFailure::AlreadyStarted { pid, .. }) => {
+                NativeSpawnOutput::AlreadyStarted(pid.clone())
             }
+            Err(NativeSpawnFailure::Factory(failure)) => match &failure.kind {
+                crate::SelectedNativeChildFactoryRefusalKind::UnknownType { known } => {
+                    NativeSpawnOutput::UnknownType {
+                        type_name: request.type_name.clone(),
+                        known: known.clone(),
+                        arguments: failure.arguments.clone(),
+                        name: request.name.clone(),
+                        arity,
+                    }
+                }
+                crate::SelectedNativeChildFactoryRefusalKind::Badarg => {
+                    NativeSpawnOutput::FailureAtom("badarg")
+                }
+                crate::SelectedNativeChildFactoryRefusalKind::Storage => {
+                    NativeSpawnOutput::FailureAtom("system_limit")
+                }
+            },
             Err(NativeSpawnFailure::Child(ChildFailure::Reason(reason))) => {
                 NativeSpawnOutput::FailureReason(reason.clone())
             }
@@ -234,16 +251,54 @@ pub(crate) enum NativeSpawnOutput {
     FailureAtom(&'static str),
     FailureReason(OwnedTerm),
     AlreadyStarted(dreamvm_term::Pid),
+    UnknownType {
+        type_name: erly_symbols::Atom,
+        known: Vec<erly_symbols::Atom>,
+        arguments: OwnedTerm,
+        name: erly_symbols::Atom,
+        arity: usize,
+    },
 }
 impl dreamvm_nif::Encode for NativeSpawnOutput {
     fn selected_owned_role_count(&self) -> usize {
-        usize::from(matches!(self, Self::FailureReason(_)))
+        usize::from(matches!(
+            self,
+            Self::FailureReason(_) | Self::UnknownType { .. }
+        ))
     }
     fn encode_selected<'build>(
         &self,
         context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         use dreamvm_nif::Encode;
+        if let Self::UnknownType {
+            type_name,
+            known,
+            arguments,
+            name,
+            arity,
+        } = self
+        {
+            let tag = context.atom(erly_symbols::Atom::known("unknown_native_type"))?;
+            let ty = context.atom(type_name.clone())?;
+            let mut types = context.nil()?;
+            for name in known.iter().rev() {
+                let name = context.atom(name.clone())?;
+                types = context.cons(name, types)?;
+            }
+            let reason = context.tuple(&[tag, ty, types])?;
+            let argument = arguments.encode_selected(context)?;
+            let mut args = context.nil()?;
+            if *arity == 3 {
+                let name = context.atom(name.clone())?;
+                args = context.cons(name, args)?;
+            }
+            args = context.cons(argument, args)?;
+            args = context.cons(ty, args)?;
+            let module = context.atom(erly_symbols::Atom::known("dreamvm"))?;
+            let function = context.atom(erly_symbols::Atom::known("spawn_native"))?;
+            return context.tuple(&[reason, module, function, args]);
+        }
         let status = context.atom(erly_symbols::Atom::known(
             if matches!(self, Self::Success(_)) {
                 "ok"
@@ -255,6 +310,7 @@ impl dreamvm_nif::Encode for NativeSpawnOutput {
             Self::Success(pid) => pid.encode_selected(context)?,
             Self::FailureAtom(reason) => context.atom(erly_symbols::Atom::known(reason))?,
             Self::FailureReason(reason) => reason.encode_selected(context)?,
+            Self::UnknownType { .. } => unreachable!("unknown exception encoded above"),
             Self::AlreadyStarted(pid) => {
                 let tag = context.atom(erly_symbols::Atom::known("already_started"))?;
                 let pid = pid.encode_selected(context)?;
