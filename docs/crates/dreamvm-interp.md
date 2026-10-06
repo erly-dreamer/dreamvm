@@ -2400,3 +2400,10 @@ observations reserve their successor before withdrawing the original to the
 operation's preadmitted postlease receipt. Completion and cancellation retire
 the same observation outside resident guards; no parallel fixation authority
 or eager whole-process-list term construction is introduced.
+
+A projected synchronous return classifies small integers and nil inside
+the original qualified term borrow. These portable scalars use the existing
+owner-scoped terminal and destination publication without creating a resident
+pin or semantic build. Other projected values keep their original pinned
+return, retry, inventory and source-retirement protocol. Fixed atom terminals
+for irreversible effects still validate their exact preprepared destination.

@@ -602,7 +602,12 @@ import with no new physical words, starts, records or origin metadata publishes
 its logical outputs without entering the backing writer. Unchanged initialized
 lengths are checked before that return; no absent canonical descriptor is formed
 or written. Source retirement and binary-accounting results retain their ordinary
-transaction paths.
+transaction paths. Activated literal batches whose declared roots all have
+surviving exact origins qualify those current coordinates directly, before
+constructing graph-discovery collections. Each lookup is charged and each
+source retains VM, activation, backing and public-locus qualification. A missing
+origin returns to ordinary planning; faults and source retirement retain the
+same transaction contract.
 
 A scoped resident atom-pair tuple can finish exact lexical hashing without a
 resumable graph workspace when its entire canonical work fits the caller's

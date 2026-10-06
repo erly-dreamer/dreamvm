@@ -28418,6 +28418,120 @@ impl RegionSetOwner {
                 .map_err(FragmentHeapCopyRejection::TermDomain)?;
             let source = LiveB5Source::open_region_set_detach(self)
                 .map_err(map_fragment_relocation_rejection)?;
+            // A surviving origin already owns the complete immutable graph.
+            // Qualify every declared root before returning any role, without
+            // rebuilding the discovery collections for those resident graphs.
+            let mut all_reused = true;
+            for (index, fragment) in sources.iter().enumerate() {
+                faults.check(OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(
+                    index + 1,
+                ))?;
+                if !fragment.vm().same_vm(&lease.vm_identity_domain()) {
+                    return Err(FragmentHeapCopyRejection::Admission(
+                        FragmentHeapCopyAdmissionRejection::SourceVmMismatch,
+                    ));
+                }
+                for ordinal in 0..fragment.root_count() {
+                    charge(
+                        source
+                            .literal_origins
+                            .len()
+                            .saturating_add(fragment.detached_module_literal_origins().len())
+                            .saturating_add(1)
+                            .saturating_mul(128),
+                    );
+                    let root = fragment
+                        .resolve_root(ordinal)
+                        .map_err(|_| FragmentHeapCopyRejection::InvalidRoot)?;
+                    if source
+                        .lookup_literal_origin(&lease.vm_identity_domain(), fragment, root)?
+                        .is_none()
+                    {
+                        all_reused = false;
+                        break;
+                    }
+                }
+                if !all_reused {
+                    break;
+                }
+                faults.check(OwnedTermImportBatchFaultPoint::AfterSourcePlan(index + 1))?;
+            }
+            if all_reused {
+                copy_faults.check(FragmentHeapCopyFaultPoint::AfterPlanning)?;
+                faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
+                let mut exported_count = 0usize;
+                for fragment in &sources {
+                    for _ in 0..fragment.root_count() {
+                        exported_count = exported_count
+                            .checked_add(1)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        copy_faults.check(FragmentHeapCopyFaultPoint::AfterExportedRoot(
+                            exported_count,
+                        ))?;
+                    }
+                }
+                for (output, role) in outputs.iter_mut().zip(roles.iter()) {
+                    if let PreparedModuleLiteralValueBatchRole::SharedRoot {
+                        source: source_index,
+                        root,
+                    } = role
+                    {
+                        let fragment = sources
+                            .get(*source_index)
+                            .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
+                        charge(
+                            source
+                                .literal_origins
+                                .len()
+                                .saturating_add(fragment.detached_module_literal_origins().len())
+                                .saturating_add(1)
+                                .saturating_mul(128),
+                        );
+                        let root = fragment
+                            .resolve_root(*root)
+                            .map_err(|_| FragmentHeapCopyRejection::InvalidRoot)?;
+                        let coordinate = source
+                            .lookup_literal_origin(&lease.vm_identity_domain(), fragment, root)?
+                            .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+                        *output = match coordinate {
+                            LiteralResidentCoordinate::Direct { space, index, kind } => {
+                                let word = source
+                                    .direct_root_word(space, index)
+                                    .map_err(map_fragment_relocation_rejection)?;
+                                if !matches!(word.decode(), Ok(DecodedExecutionWord::Direct(reference)) if reference.kind() == kind)
+                                {
+                                    return Err(FragmentHeapCopyRejection::InvalidReference);
+                                }
+                                word
+                            }
+                            LiteralResidentCoordinate::Cold { kind, slot, offset } => {
+                                ExecutionWord::external(kind, slot, offset)
+                                    .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+                            }
+                        };
+                    }
+                }
+                let first_byte = source.descriptor.young_len / STARTS_PER_BYTE;
+                let end_byte = packed_start_bytes(source.descriptor.young_len)
+                    .map_err(map_fragment_build_rejection)?;
+                for byte in first_byte..end_byte {
+                    copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedStartByte(
+                        byte - first_byte + 1,
+                    ))?;
+                }
+                copy_faults.check(FragmentHeapCopyFaultPoint::AfterCandidateValidation)?;
+                copy_faults.check(FragmentHeapCopyFaultPoint::BeforeFinalMatch)?;
+                self.publication_marker()
+                    .expect("a borrowed destination retains its marker")
+                    .validate_fragment_heap_copy_destination(&destination, lease)
+                    .map_err(|rejection| {
+                        FragmentHeapCopyRejection::Admission(
+                            FragmentHeapCopyAdmissionRejection::Binding(rejection),
+                        )
+                    })?;
+                copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap)?;
+                return Ok(Some((None, outputs)));
+            }
             let mut plans = Vec::new();
             plans
                 .try_reserve_exact(sources.len())
@@ -28601,17 +28715,19 @@ impl RegionSetOwner {
                     )
                 })?;
             copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap)?;
-            Ok(Some((tail, starts, outputs, literal_origins)))
+            Ok(Some((Some((tail, starts, literal_origins)), outputs)))
         })();
         match attempt {
-            Ok(Some((tail, starts, outputs, literal_origins))) => {
-                self.commit_prepared_term_tail_with_literal_origins(
-                    PreparedTermBuildTail {
-                        starts: &starts,
-                        ..tail
-                    },
-                    literal_origins,
-                );
+            Ok(Some((publication, outputs))) => {
+                if let Some((tail, starts, literal_origins)) = publication {
+                    self.commit_prepared_term_tail_with_literal_origins(
+                        PreparedTermBuildTail {
+                            starts: &starts,
+                            ..tail
+                        },
+                        literal_origins,
+                    );
+                }
                 #[cfg(test)]
                 if copy_faults.panics_on_source_retirement() {
                     arm_fragment_heap_copy_retire_panic_for_test();

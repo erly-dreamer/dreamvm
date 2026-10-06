@@ -19531,6 +19531,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Ok(dreamvm_term::OwnedTerm::portable_atom(atom)),
                 )?;
             }
+            Terminal::ReturnSmall(value) => {
+                let value = dreamvm_term::OwnedTerm::portable_small(value)
+                    .map_err(|_| Failure::Publication)?;
+                task.interp
+                    .finish_selected_call_trace_primitive_owned(request, Ok(value))?;
+            }
+            Terminal::ReturnNil => {
+                task.interp.finish_selected_call_trace_primitive_owned(
+                    request,
+                    Ok(dreamvm_term::OwnedTerm::portable_nil()),
+                )?;
+            }
             Terminal::ReturnTerm(pin) => {
                 let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
                     let value = builder.existing(
@@ -32701,7 +32713,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .atom(&badarg)
                             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                         task.interp
-                            .finish_resident_stateless_bif_return_fixed_atom(target, word)?;
+                            .finish_resident_stateless_bif_return_immediate(target, word)?;
                     }
                     SelectedRaise3Decision::Raise {
                         class,
@@ -32958,6 +32970,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     ResidentStatelessBifStagedTerminal::ReturnArgument(index) => task
                         .interp
                         .finish_resident_stateless_bif_return_argument(target, index),
+                    ResidentStatelessBifStagedTerminal::ReturnSmall(value) => {
+                        let word = heap_scope
+                            .small(value)
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        task.interp
+                            .finish_resident_stateless_bif_return_immediate(target, word)
+                    }
+                    ResidentStatelessBifStagedTerminal::ReturnNil => task
+                        .interp
+                        .finish_resident_stateless_bif_return_immediate(target, heap_scope.nil()),
                     ResidentStatelessBifStagedTerminal::ReturnAtom(atom) => {
                         let (prepared, word) =
                             prepared_fixed_atom.ok_or(ResidentStatelessBifFailure::Dispatch)?;
@@ -32965,7 +32987,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return Err(ResidentStatelessBifFailure::Dispatch);
                         }
                         task.interp
-                            .finish_resident_stateless_bif_return_fixed_atom(target, word)
+                            .finish_resident_stateless_bif_return_immediate(target, word)
                     }
                     ResidentStatelessBifStagedTerminal::ReturnTerm(pin) => {
                         let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
@@ -39077,6 +39099,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     terminal: ResidentStatelessBifStagedTerminal::ReturnArgument(_)
                         | ResidentStatelessBifStagedTerminal::ReturnAtom(_)
                         | ResidentStatelessBifStagedTerminal::ReturnTerm(_)
+                        | ResidentStatelessBifStagedTerminal::ReturnSmall(_)
+                        | ResidentStatelessBifStagedTerminal::ReturnNil
                         | ResidentStatelessBifStagedTerminal::ReturnBuild { .. },
                     ..
                 }
@@ -39261,6 +39285,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             } => {
                 enum PreparedDirectTerminal {
                     ReturnArgument(usize),
+                    ReturnSmall(i64),
+                    ReturnNil,
                     ReturnAtom(dreamvm_term::AtomIndex),
                     ReturnBuild(RunningResidentStatelessBuild),
                     GuardFailed,
@@ -39285,6 +39311,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .intern(atom.as_str())
                             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                         PreparedDirectTerminal::ReturnAtom(atom)
+                    }
+                    ResidentStatelessBifStagedTerminal::ReturnSmall(value) => {
+                        PreparedDirectTerminal::ReturnSmall(value)
+                    }
+                    ResidentStatelessBifStagedTerminal::ReturnNil => {
+                        PreparedDirectTerminal::ReturnNil
                     }
                     ResidentStatelessBifStagedTerminal::ReturnTerm(pin) => {
                         let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
@@ -39598,6 +39630,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     PreparedDirectTerminal::ReturnArgument(index) => (
                         task.interp
                             .finish_direct_process_bif_return_argument(call, index),
+                        false,
+                    ),
+                    PreparedDirectTerminal::ReturnSmall(value) => (
+                        task.interp
+                            .finish_direct_process_bif_return_small(heap_scope, call, value),
+                        false,
+                    ),
+                    PreparedDirectTerminal::ReturnNil => (
+                        task.interp
+                            .finish_direct_process_bif_return_nil(heap_scope, call),
                         false,
                     ),
                     PreparedDirectTerminal::ReturnAtom(atom) => (

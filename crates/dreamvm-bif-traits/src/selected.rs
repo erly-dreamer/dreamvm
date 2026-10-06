@@ -1873,6 +1873,16 @@ pub trait NativeCallBackend {
     fn install_return_atom(&mut self, _value: Atom) -> bool {
         false
     }
+    /// Stage a small integer projected from this call's qualified term view.
+    /// Declining preserves the ordinary pinned return path.
+    fn install_return_small(&mut self, _value: i64) -> bool {
+        false
+    }
+    /// Stage nil projected from this call's qualified term view.
+    /// Declining preserves the ordinary pinned return path.
+    fn install_return_nil(&mut self) -> bool {
+        false
+    }
     /// Stage one fixed atom whose destination was prepared before body entry.
     ///
     /// A backend without that exact preflight returns `false` without mutation.
@@ -2027,6 +2037,9 @@ impl<'call> NativeCall<'call> {
 
     /// Install one projected value as the synchronous result.
     ///
+    /// Small integers and nil may use an owner-local immediate terminal.
+    /// Other values and backends that decline it retain the qualified pin path.
+    ///
     /// # Errors
     ///
     /// Returns [`NativeCallInstallRejection`] for a foreign value, duplicate
@@ -2038,6 +2051,19 @@ impl<'call> NativeCall<'call> {
         self.begin_terminal()?;
         if !core::ptr::eq(self.brand, value.brand) {
             return Err(NativeCallInstallRejection::ForeignCall);
+        }
+        let immediate_installed = if let Some(small) = value.joined.as_small() {
+            self.backend.install_return_small(small)
+        } else if value.joined.is_nil() {
+            self.backend.install_return_nil()
+        } else {
+            false
+        };
+        if immediate_installed {
+            self.terminal_installed = true;
+            return Ok(NativeOutcome::Return(InstalledReturn {
+                _brand: PhantomData,
+            }));
         }
         let value = value.joined.pin().map_err(|failure| match failure {
             RegionSetTermProjectionRejection::Allocation => NativeCallInstallRejection::Allocation,
@@ -2772,6 +2798,9 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingCall {
+        immediate_returns: bool,
+        returned_small: Option<i64>,
+        returned_nil: bool,
         returned: bool,
         returned_terms: Vec<RegionSetPinnedTerm>,
         retained_pins: Vec<RegionSetPinnedTerm>,
@@ -2911,6 +2940,21 @@ mod tests {
         fn install_return_argument(&mut self, index: usize) -> bool {
             self.returned = index == 0;
             self.returned
+        }
+
+        fn install_return_small(&mut self, value: i64) -> bool {
+            if !self.immediate_returns {
+                return false;
+            }
+            self.returned_small = Some(value);
+            true
+        }
+        fn install_return_nil(&mut self) -> bool {
+            if !self.immediate_returns {
+                return false;
+            }
+            self.returned_nil = true;
+            true
         }
 
         fn install_return_term(&mut self, value: RegionSetPinnedTerm) -> bool {
@@ -3908,11 +3952,42 @@ mod tests {
         let runtime =
             dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
         let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
-        let resident = ResidentArgs {
+        let mut resident = ResidentArgs {
             owner: dreamvm_term::RegionSetOwner::new_empty(&lease).unwrap(),
             lease,
             word: dreamvm_term::execution_word_proof().nil(),
         };
+        for scalar in [None, Some(17)] {
+            resident.word = match scalar {
+                Some(value) => dreamvm_term::execution_word_proof().small(value).unwrap(),
+                None => dreamvm_term::execution_word_proof().nil(),
+            };
+            let brand = NativeCallBrand::new();
+            let args = BifArgs::from_scope(TermScope::from_backend(&brand, &resident));
+            let mut returned = RecordingCall {
+                immediate_returns: true,
+                ..RecordingCall::default()
+            };
+            {
+                let mut call = NativeCall::from_backend(&brand, &mut returned);
+                args.with_term_ref(0, |value| {
+                    assert!(matches!(
+                        call.return_term(value),
+                        Ok(NativeOutcome::Return(_))
+                    ));
+                    assert!(matches!(
+                        call.return_term(value),
+                        Err(NativeCallInstallRejection::TerminalAlreadyInstalled)
+                    ));
+                })
+                .unwrap();
+            }
+            assert_eq!(returned.returned_small, scalar);
+            assert_eq!(returned.returned_nil, scalar.is_none());
+            assert!(returned.returned_terms.is_empty());
+            assert!(returned.retained_pins.is_empty());
+        }
+        resident.word = dreamvm_term::execution_word_proof().nil();
         let brand = NativeCallBrand::new();
         let args = BifArgs::from_scope(TermScope::from_backend(&brand, &resident));
 

@@ -394,8 +394,9 @@ impl YieldingBifContinuation for LengthContinuation {
 ///
 /// OTP validates the one-based index as a positive small integer before it
 /// inspects the tuple. The selected provider preserves that order, lends the
-/// requested child under the tuple projection borrow, and hands its exact
-/// owner-qualified pin to the destination-owned return terminal.
+/// requested child under the tuple projection borrow, and returns small
+/// integers and nil through the current owner's immediate terminal. Other
+/// children retain an exact owner-qualified pin for destination publication.
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "element", arity = 2, cost = 1)]
 pub fn bif_element_selected<'call>(

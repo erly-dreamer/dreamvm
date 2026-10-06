@@ -7899,6 +7899,10 @@ pub enum ResidentStatelessBifStagedTerminal {
     ReturnTerm(RegionSetPinnedTerm),
     /// Return one canonical atom through an owner-local immediate terminal.
     ReturnAtom(erly_symbols::Atom),
+    /// Return one projected small integer through the current owner scope.
+    ReturnSmall(i64),
+    /// Return projected nil through the current owner scope.
+    ReturnNil,
     /// Construct a value over selected arguments and retained pins.
     ReturnBuild {
         /// Argument ordinals in local semantic-plan order.
@@ -7983,6 +7987,22 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend {
             return false;
         }
         self.terminal = Some(ResidentStatelessBifStagedTerminal::ReturnTerm(value));
+        true
+    }
+
+    fn install_return_small(&mut self, value: i64) -> bool {
+        if self.terminal.is_some() {
+            return false;
+        }
+        self.terminal = Some(ResidentStatelessBifStagedTerminal::ReturnSmall(value));
+        true
+    }
+
+    fn install_return_nil(&mut self) -> bool {
+        if self.terminal.is_some() {
+            return false;
+        }
+        self.terminal = Some(ResidentStatelessBifStagedTerminal::ReturnNil);
         true
     }
 
@@ -41759,6 +41779,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             | ResidentStatelessBifStagedTerminal::ReturnArgument(_)
             | ResidentStatelessBifStagedTerminal::ReturnAtom(_)
             | ResidentStatelessBifStagedTerminal::ReturnTerm(_)
+            | ResidentStatelessBifStagedTerminal::ReturnSmall(_)
+            | ResidentStatelessBifStagedTerminal::ReturnNil
             | ResidentStatelessBifStagedTerminal::ReturnBuild { .. }
             | ResidentStatelessBifStagedTerminal::Exception { value: Some(_), .. }
             | ResidentStatelessBifStagedTerminal::UserRaise { .. } => {
@@ -41803,6 +41825,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentStatelessBifStagedTerminal::GuardFailed
             | ResidentStatelessBifStagedTerminal::ReturnArgument(_)
             | ResidentStatelessBifStagedTerminal::ReturnTerm(_)
+            | ResidentStatelessBifStagedTerminal::ReturnSmall(_)
+            | ResidentStatelessBifStagedTerminal::ReturnNil
             | ResidentStatelessBifStagedTerminal::ReturnAtom(_)
             | ResidentStatelessBifStagedTerminal::ReturnBuild { .. }
             | ResidentStatelessBifStagedTerminal::Exception { .. }
@@ -43777,6 +43801,34 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    /// Publish one projected small integer through the current owner scope.
+    #[doc(hidden)]
+    pub fn finish_direct_process_bif_return_small(
+        &mut self,
+        scope: &dreamvm_gc::ProcessTermScope<'_>,
+        call: ResidentProcessBifCall,
+        small: i64,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let value = scope
+            .small(small)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        self.publish_direct_process_bif_word(&call, value)?;
+        self.advance_direct_process_bif_call(&call)?;
+        Ok(())
+    }
+
+    /// Publish projected nil through the current owner scope.
+    #[doc(hidden)]
+    pub fn finish_direct_process_bif_return_nil(
+        &mut self,
+        scope: &dreamvm_gc::ProcessTermScope<'_>,
+        call: ResidentProcessBifCall,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        self.publish_direct_process_bif_word(&call, scope.nil())?;
+        self.advance_direct_process_bif_call(&call)?;
+        Ok(())
+    }
+
     /// Select the prevalidated direct guard branch.
     #[doc(hidden)]
     pub fn finish_direct_process_bif_guard_failure(
@@ -44108,9 +44160,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
-    /// Publish one fixed atom word prepared before a nonreplayable body ran.
+    /// Publish one owner-scoped immediate or fixed preprepared atom terminal.
     #[doc(hidden)]
-    pub fn finish_resident_stateless_bif_return_fixed_atom(
+    pub fn finish_resident_stateless_bif_return_immediate(
         &mut self,
         target: PreparedResidentStatelessBifTarget,
         value: dreamvm_term::ExecutionWord,

@@ -4374,3 +4374,10 @@ or value is selected through the borrowed source before inventory admission.
 The same scalar plan and next checkpoint survive a tail miss through the
 canonical inventory fallback without reselection or another ready-work debit.
 The retained snapshot decides whether more logical output remains.
+
+A projected synchronous return classifies small integers and nil inside
+the original qualified term borrow. These portable scalars use the existing
+owner-scoped terminal and destination publication without creating a resident
+pin or semantic build. Other projected values keep their original pinned
+return, retry, inventory and source-retirement protocol. Fixed atom terminals
+for irreversible effects still validate their exact preprepared destination.

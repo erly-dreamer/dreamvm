@@ -187,3 +187,10 @@ capability, completed probe outcomes and detached State. It carries no resident
 words and does not acquire a tracer transaction permission. The interpreter
 may retain this move-only owner through semantic retries; final retirement
 belongs to the scheduler's postlease cleanup boundary.
+
+A projected synchronous return classifies small integers and nil inside
+the original qualified term borrow. These portable scalars use the existing
+owner-scoped terminal and destination publication without creating a resident
+pin or semantic build. Other projected values keep their original pinned
+return, retry, inventory and source-retirement protocol. Fixed atom terminals
+for irreversible effects still validate their exact preprepared destination.
