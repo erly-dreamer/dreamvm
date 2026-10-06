@@ -719,3 +719,9 @@ by OTP `io.c:erts_deliver_port_exit`. Ordinary owner cleanup excludes classic
 seats; it cannot close an unlinked owner introduced by bang connect. Whole-VM
 halt instead withdraws every local classic Live seat without minting identities
 or publishing DOWN, then retires the original sources outside the table loan.
+
+Every canonical Port family uses the same original global link cohort for
+process-death signals. A prepared broken-link close excludes the dying
+endpoint before upper fanout admission, then removes that endpoint only at
+accepted close. Refusal leaves the original graph and reason untouched.
+Connected ownership alone does not grant a link or process-death close.

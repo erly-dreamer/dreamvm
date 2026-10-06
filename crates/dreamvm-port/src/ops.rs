@@ -122,6 +122,7 @@ pub struct PreparedOwnedPortExit<'table> {
     reason: dreamvm_term::OwnedTerm,
     replaced_reason: Option<dreamvm_term::OwnedTerm>,
     normal: bool,
+    broken_link: Option<DreamPid>,
 }
 
 /// Selected result of validating one owned port-exit request.
@@ -194,6 +195,14 @@ impl SelectedCommittedPortExit {
 }
 
 impl PreparedOwnedPortExit<'_> {
+    /// Prepare owner-exit recipients without mutating the actual link graph.
+    /// The dying subject is excluded, as in OTP io.c's broken-link signal.
+    #[doc(hidden)]
+    pub fn prepare_broken_link(&mut self, subject: &DreamPid) {
+        self.close.exclude_broken_link(subject);
+        self.broken_link = Some(subject.clone());
+    }
+
     /// Restore the exact original reason after effect-free cohort refusal.
     /// The inactive close preparation releases its table loan before the
     /// arbitrary reason returns to the original operation head.
@@ -205,6 +214,7 @@ impl PreparedOwnedPortExit<'_> {
             reason,
             replaced_reason,
             normal: _,
+            broken_link: _,
         } = self;
         drop(close);
         if let Some(original) = replaced_reason {
@@ -241,11 +251,15 @@ impl PreparedOwnedPortExit<'_> {
     #[doc(hidden)]
     pub fn commit(self, handle: &tokio::runtime::Handle) -> SelectedCommittedPortExit {
         let Self {
-            close,
+            mut close,
             reason,
             replaced_reason,
             normal: _,
+            broken_link,
         } = self;
+        if let Some(subject) = &broken_link {
+            close.commit_broken_link(subject);
+        }
         let (closed, profile_captured) = close.commit(handle, &reason);
         SelectedCommittedPortExit {
             closed,
@@ -301,6 +315,7 @@ pub fn prepare_port_exit_owned(
         reason,
         replaced_reason,
         normal,
+        broken_link: None,
     }))
 }
 

@@ -13,88 +13,39 @@ use crate::{CrossSchedSignal, Scheduler};
 type SchedulerExitValue = OwnedTerm;
 
 impl Scheduler {
-    /// Reserve and commit selected port retirement before any other external
-    /// owner cleanup becomes visible.
+    /// Retire native Resource sockets after canonical Port link signals have
+    /// entered their original Home lanes. Connected ownership is not a Port
+    /// process-death authority.
     ///
     /// # Errors
-    ///
-    /// Returns [`dreamvm_port::PortIdentityError::Storage`] while a nonempty
-    /// prepared port or classic inet cohort lacks a runtime handle, or
-    /// while complete port-close cohorts are unavailable. An owner with none
-    /// of those Tokio-gated resources never needs to enter Tokio merely to
-    /// publish its process terminal. Raw `prim_socket` cleanup is synchronous
-    /// and remains outside this gate. The caller must retain and retry the
-    /// prepared resident terminal after either refusal.
+    /// Returns Storage when native TCP/UDP resources need a missing runtime.
+    /// Physical VM shutdown retains its separate all-table close path.
     pub(super) fn close_owned_ports_with_reason(
         &mut self,
         pid: &DreamPid,
         reason: &SchedulerExitValue,
     ) -> Result<(), dreamvm_port::PortIdentityError> {
-        let prepared_ports = self.io.port_table.prepare_close_ports_for_owner(pid)?;
-        let has_external_resources = !prepared_ports.is_empty()
-            || self.env.tcp_registry.has_resources_owned_by(pid)
+        let has_external_resources = self.env.tcp_registry.has_resources_owned_by(pid)
             || self.env.udp_registry.has_resources_owned_by(pid);
         let handle = if has_external_resources {
-            Some(
-                tokio::runtime::Handle::try_current()
-                    .map_err(|_| dreamvm_port::PortIdentityError::Storage)?,
-            )
+            Some(tokio::runtime::Handle::try_current()
+                .map_err(|_| dreamvm_port::PortIdentityError::Storage)?)
         } else {
             None
         };
-        let committed = prepared_ports.commit_contained(reason);
-        let (closed_ports, mut incident) = committed.into_parts();
-
-        // No scheduler-owned cleanup becomes visible before the fallible
-        // port-table preparation above. Once its borrowing guard commits, all
-        // remaining cleanup cannot report another recoverable port-table
-        // capacity failure and is independently panic-contained where needed.
         self.env.migration_override.remove(pid);
         self.env.inet_monitor_registry.remove_watcher(pid);
-        for closed in closed_ports {
-            let (port, _owner, port_data) = closed.into_parts();
-            let unregistered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = self.kernel.services.unregister_port(&port);
-            }));
-            if let Err(next) = unregistered {
-                if incident.is_none() {
-                    incident = Some(next);
-                } else {
-                    crate::host_attachment::retire_panic_contained(next);
-                }
-            }
-            let retired = port_data.retire();
-            if let Err(next) = retired {
-                if incident.is_none() {
-                    incident = Some(next);
-                } else {
-                    crate::host_attachment::retire_panic_contained(next);
-                }
-            }
-        }
-        // The port DOWNs queued above are delivered at the next run-loop
-        // entry. The exiting process's relationship signals stay ahead of
-        // those notifications, matching OTP arrival order.
         if let Some(handle) = handle.as_ref() {
             dreamvm_bif_inet::close_owned_sockets_for_owner_with_owned_reason(
-                &self.env.tcp_registry,
-                &self.env.inet_monitor_registry,
-                pid,
-                handle,
-                reason,
+                &self.env.tcp_registry, &self.env.inet_monitor_registry,
+                pid, handle, reason,
             );
             dreamvm_bif_inet::close_owned_udp_for_owner_with_owned_reason(
-                &self.env.udp_registry,
-                &self.env.inet_monitor_registry,
-                pid,
-                handle,
-                reason,
+                &self.env.udp_registry, &self.env.inet_monitor_registry,
+                pid, handle, reason,
             );
         }
         self.env.prim_socket_registry.close_owned_by(pid);
-        if let Some(incident) = incident {
-            std::panic::resume_unwind(incident);
-        }
         Ok(())
     }
 
@@ -594,26 +545,21 @@ impl Scheduler {
             let ports = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.close_owned_ports_with_reason(&pid, prepared.reason())
             }));
-            match ports {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => {
-                    let services = self.kernel.services.clone();
-                    let retired = self
-                        .io
-                        .port_table
-                        .shutdown_close_ports_for_owner(&pid, |closed| {
-                            let (port, _, data) = closed.into_parts();
-                            let _ = services.unregister_port(&port);
-                            if let Err(incident) = data.retire() {
-                                std::panic::resume_unwind(incident);
-                            }
-                        })
-                        .expect("the original close keeps its exact local owner");
-                    if let Some(incident) = retired {
-                        prepared.retain_preclose_panic(Err(incident));
-                    }
+            if let Err(incident) = ports {
+                prepared.retain_preclose_panic(Err(incident));
+            }
+            // Physical teardown is independent of ordinary linked Port exit
+            // delivery and still closes every local connected-owner seat.
+            let services = self.kernel.services.clone();
+            let retired = self.io.port_table.shutdown_close_ports_for_owner(&pid, |closed| {
+                let (port, _, data) = closed.into_parts();
+                let _ = services.unregister_port(&port);
+                if let Err(incident) = data.retire() {
+                    std::panic::resume_unwind(incident);
                 }
-                Err(incident) => prepared.retain_preclose_panic(Err(incident)),
+            }).expect("the original close keeps its exact local owner");
+            if let Some(incident) = retired {
+                prepared.retain_preclose_panic(Err(incident));
             }
             let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if immediate_halt {

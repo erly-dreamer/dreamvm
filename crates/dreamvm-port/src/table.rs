@@ -1820,6 +1820,19 @@ impl PreparedPortClose<'_> {
         &self.links
     }
 
+    /// Keep only surviving recipients while the original graph remains
+    /// untouched until the complete upper fanout preparation succeeds.
+    pub(crate) fn exclude_broken_link(&mut self, subject: &DreamPid) {
+        self.links.retain(|pid| pid != subject);
+    }
+
+    /// Commit the prequalified broken endpoint immediately before close.
+    pub(crate) fn commit_broken_link(&mut self, subject: &DreamPid) {
+        let id = self.port.local_parts(&self.table.identity_domain)
+            .expect("a prepared close retains its original Port domain");
+        self.table.id_gen.unlink_selected_port(id, subject);
+    }
+
     /// Consume this exact table borrow and close the prepared live port.
     ///
     /// The guard retains the sole mutable table authority between preparation
@@ -4074,28 +4087,25 @@ impl PortTable {
         })
     }
 
-    /// Borrow the exact original live classic seat and its actual endpoint.
-    /// A closed backing descriptor does not withdraw the canonical Port seat.
+    /// Borrow the actual endpoint of any original local canonical Live seat.
+    /// Connected ownership alone never grants an owner-exit signal endpoint.
     #[doc(hidden)]
     #[must_use]
-    pub fn classic_port_linked_to(&self, port: &DreamPort, owner: &DreamPid) -> bool {
+    pub fn port_linked_to(&self, port: &DreamPort, owner: &DreamPid) -> bool {
         port.local_parts(&self.identity_domain).is_some_and(|id| {
-            matches!(self.classic_ports.get(&id), Some(ClassicPortSeat::Live { port: original, .. }) if original == port)
+            self.port_exists(id)
+                && self.id_gen.selected_port_identity(id).as_ref() == Some(port)
                 && self.id_gen.selected_port_linked_to(id, owner)
         })
     }
 
-    /// Consume one original process-death link after its normal signal is
-    /// ignored by a different connected owner. This is the original graph
-    /// endpoint withdrawal, not a new port callback or observer operation.
+    /// Withdraw the exact broken endpoint when a normal exit is ignored by
+    /// a different connected process. No driver close occurs on this path.
     #[doc(hidden)]
-    pub fn withdraw_classic_exit_link(&mut self, port: &DreamPort, owner: &DreamPid) {
-        if let Some(id) = port.local_parts(&self.identity_domain)
-            && matches!(
-                self.classic_ports.get(&id),
-                Some(ClassicPortSeat::Live { .. })
-            )
-        {
+    pub fn withdraw_port_exit_link(&mut self, port: &DreamPort, owner: &DreamPid) {
+        if self.port_linked_to(port, owner) {
+            let id = port.local_parts(&self.identity_domain)
+                .expect("the original live endpoint was qualified");
             self.id_gen.unlink_selected_port(id, owner);
         }
     }

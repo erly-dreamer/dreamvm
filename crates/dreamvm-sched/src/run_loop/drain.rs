@@ -3958,6 +3958,7 @@ impl Scheduler {
     fn settle_original_home_port_exit(
         &mut self,
         call: dreamvm_port::ResidentPortCall,
+        broken_link: Option<&DreamPid>,
     ) -> Result<
         (
             dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
@@ -3995,7 +3996,7 @@ impl Scheduler {
                     .unwrap_or_else(|_| unreachable!("an executed close has no deferred effect")),
             ))
         };
-        let prepared = match dreamvm_port::prepare_port_exit_owned(
+        let mut prepared = match dreamvm_port::prepare_port_exit_owned(
             port.clone(), reason, &mut self.io.port_table,
         ) {
             Ok(dreamvm_port::SelectedPortExitPreparation::Live(prepared)) => prepared,
@@ -4017,6 +4018,9 @@ impl Scheduler {
                 return Ok((SelectedPortHomeResult::Call(Err(ResidentPortCallError::Badarg)), incident));
             }
         };
+        if let Some(subject) = broken_link {
+            prepared.prepare_broken_link(subject);
+        }
         let deliveries = match crate::process_kernel::prepare_selected_port_link_cohort(
             self.kernel.state(), &prepared, &self.runtime_helper_pid,
         ) {
@@ -4882,7 +4886,7 @@ impl Scheduler {
         if let SelectedPortHomeDestination::OwnerExit { subject, .. } = &request.completion
             && matches!(&request.call, SelectedPortHomeCall::Call(dreamvm_port::ResidentPortCall::Exit { .. }))
         {
-            let linked = self.io.port_table.classic_port_linked_to(&request.port, subject);
+            let linked = self.io.port_table.port_linked_to(&request.port, subject);
             let normal = matches!(&request.call,
                 SelectedPortHomeCall::Call(dreamvm_port::ResidentPortCall::Exit { reason, .. })
                     if reason.as_portable_atom().is_some_and(|atom| atom.as_str() == "normal"));
@@ -4893,7 +4897,7 @@ impl Scheduler {
                 && self.io.port_table.owner_snapshot(&request.port).ok().flatten().as_ref() != Some(subject);
             if !linked || ignored_normal {
                 if linked {
-                    self.io.port_table.withdraw_classic_exit_link(&request.port, subject);
+                    self.io.port_table.withdraw_port_exit_link(&request.port, subject);
                 }
                 if let Err(incident) = request.retire() {
                     crate::host_attachment::retire_panic_contained(incident);
@@ -5091,7 +5095,11 @@ impl Scheduler {
         let executed = if matches!(&call, dreamvm_port::ResidentPortCall::SetData { .. }) {
             self.settle_original_home_port_data(call)
         } else {
-            self.settle_original_home_port_exit(call)
+            let broken_link = match &completion {
+                SelectedPortHomeDestination::OwnerExit { subject, .. } => Some(subject),
+                SelectedPortHomeDestination::Caller(_) => None,
+            };
+            self.settle_original_home_port_exit(call, broken_link)
         };
         let (result, incident) = match executed {
             Ok(executed) => executed,

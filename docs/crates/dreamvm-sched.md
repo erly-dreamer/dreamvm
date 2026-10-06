@@ -4750,3 +4750,9 @@ the same cold purpose and requalifies them before final removal and flush.
 Earlier DOWN build refusal restores that FIFO head ahead of the acknowledgment.
 The origin's original table placement remains available after Port retirement,
 so demonitor and owner-exit cleanup can withdraw target-side pending DOWNs.
+
+Ordinary process death routes every canonical Port link through its immutable
+original Home. Normal death of a different connected process withdraws only
+that dead endpoint; other accepted exits close and fan out to surviving links.
+Ordinary cleanup does not bulk-close Ports by connected owner. Native Resource
+socket cleanup and physical all-table Halt cleanup retain their own substrate.
