@@ -350,6 +350,7 @@ type ChildReadyResult = Result<ChildReadyClaim, ChildReadyError>;
 /// that mailbox commit is already authoritative.
 pub struct ChildReadyClaim {
     selected_release_prepared: bool,
+    published_release: Option<SelectedStartupRelease>,
     published_cleanup: Option<ChildCleanupRequest>,
     pid: Option<Pid>,
     generation: DirectoryGeneration,
@@ -386,10 +387,11 @@ impl ChildReadyClaim {
             ChildExecutionKind::BeamFiber => {
                 cleanup
                     .sender
-                    .send(SpawnChildRequest::release_startup_wait(
+                    .send(SpawnChildRequest::selected_release_startup_wait(
                         cleanup.pid.clone(),
                         cleanup.generation,
                         cleanup.kind,
+                        Arc::downgrade(&self.runtime_slot),
                     ))
                     .map_err(|_| ChildReadyError::SchedulerGone)?;
             }
@@ -397,10 +399,11 @@ impl ChildReadyClaim {
             ChildExecutionKind::NativeFiber => {
                 cleanup
                     .sender
-                    .send(SpawnChildRequest::release_startup_wait(
+                    .send(SpawnChildRequest::selected_release_startup_wait(
                         cleanup.pid.clone(),
                         cleanup.generation,
                         cleanup.kind,
+                        Arc::downgrade(&self.runtime_slot),
                     ))
                     .map_err(|_| ChildReadyError::SchedulerGone)?;
             }
@@ -429,6 +432,7 @@ impl ChildReadyClaim {
         }
         publish();
         self.published_cleanup = slot.cleanup.take();
+        self.published_release = slot.selected_release.take();
         slot.terminal = StartupTerminalState::Ready;
         self.armed = false;
         Ok(())
@@ -441,11 +445,32 @@ impl ChildReadyClaim {
             "selected ready publication retains its original cleanup source"
         );
         let mut first = None;
+        if let Some(release) = self.published_release.take() {
+            let sender = self
+                .published_cleanup
+                .as_ref()
+                .expect("published cleanup")
+                .sender
+                .clone();
+            if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Err(rejected) = sender.send(release.into_request()) {
+                    // The first enqueue was admitted before publication. A
+                    // sealed/disconnected owner now owns physical teardown.
+                    drop(rejected.into_request());
+                }
+            })) {
+                first = Some(incident);
+            }
+        }
         let notify = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.runtime_slot.changed.notify_one();
         }));
         if let Err(incident) = notify {
-            first = Some(incident);
+            if first.is_none() {
+                first = Some(incident);
+            } else {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
         }
         self.runtime_slot.blocked.notify_all();
         let cleanup = self.published_cleanup.take();
@@ -476,6 +501,7 @@ impl ChildReadyClaim {
     ) -> Self {
         Self {
             selected_release_prepared: false,
+            published_release: None,
             published_cleanup: None,
             pid: Some(pid),
             generation,
@@ -542,6 +568,18 @@ impl ChildReadyClaim {
     pub fn consume_with_link_witness(
         mut self,
     ) -> Result<(Pid, ProcessLinkWitness), ChildReadyError> {
+        if self.selected_release_prepared {
+            self.try_publish_selected_with(|| {})?;
+            let pid = self.pid.take().expect("one original ready PID");
+            let witness = ProcessLinkWitness {
+                pid: pid.clone(),
+                generation: self.generation,
+            };
+            if let Err(incident) = self.retire_selected_publication() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return Ok((pid, witness));
+        }
         if !self.runtime_slot.accept_ready() {
             self.armed = false;
             self.pid.take();
@@ -1081,6 +1119,7 @@ impl SelectedBeamBirthReceipt {
             generation,
             source: Some(source),
             cleanup: Some(ChildCleanupRequest {
+                retired_release: None,
                 pid,
                 generation,
                 kind: ChildExecutionKind::BeamIntent,
@@ -1263,6 +1302,7 @@ pub(crate) enum SpawnChildRequestKind {
         reply: SpawnChildReply,
     },
     Close {
+        retired_release: Option<SelectedStartupRelease>,
         pid: Pid,
         generation: DirectoryGeneration,
         kind: ChildExecutionKind,
@@ -1287,6 +1327,7 @@ pub(crate) enum SpawnChildRequestKind {
         pid: Pid,
         generation: DirectoryGeneration,
         kind: ChildExecutionKind,
+        runtime_slot: Option<std::sync::Weak<ResidentRuntimeSlot>>,
     },
     FinishReady {
         pid: Pid,
@@ -1305,6 +1346,10 @@ pub(crate) enum SpawnChildRequestKind {
 pub struct SpawnChildRequest(SpawnChildRequestKind);
 
 impl SpawnChildRequest {
+    pub(crate) fn from_kind(kind: SpawnChildRequestKind) -> Self {
+        Self(kind)
+    }
+
     #[cfg(feature = "beam")]
     pub(crate) fn selected_beam_birth(
         source: SelectedBeamBirthSource,
@@ -1429,6 +1474,7 @@ impl SpawnChildRequest {
         ticket: Arc<StartupCloseTicket>,
     ) -> Self {
         Self(SpawnChildRequestKind::Close {
+            retired_release: None,
             pid,
             generation,
             kind,
@@ -1477,6 +1523,31 @@ impl SpawnChildRequest {
         })
     }
 
+    fn with_retired_release(mut self, release: Option<SelectedStartupRelease>) -> Self {
+        let SpawnChildRequestKind::Close {
+            retired_release, ..
+        } = &mut self.0
+        else {
+            unreachable!("retired release belongs to the same close carrier");
+        };
+        *retired_release = release;
+        self
+    }
+
+    fn selected_release_startup_wait(
+        pid: Pid,
+        generation: DirectoryGeneration,
+        kind: ChildExecutionKind,
+        runtime_slot: std::sync::Weak<ResidentRuntimeSlot>,
+    ) -> Self {
+        Self(SpawnChildRequestKind::ReleaseStartupWait {
+            pid,
+            generation,
+            kind,
+            runtime_slot: Some(runtime_slot),
+        })
+    }
+
     fn release_startup_wait(
         pid: Pid,
         generation: DirectoryGeneration,
@@ -1486,6 +1557,7 @@ impl SpawnChildRequest {
             pid,
             generation,
             kind,
+            runtime_slot: None,
         })
     }
 
@@ -1893,6 +1965,63 @@ pub(crate) fn child_drive_gate_matches(
     }
 }
 
+pub(crate) fn serve_child_startup_release(
+    scheduler: &mut Scheduler,
+    request: SpawnChildRequest,
+) -> bool {
+    let SpawnChildRequest(SpawnChildRequestKind::ReleaseStartupWait {
+        pid,
+        generation,
+        kind,
+        runtime_slot,
+    }) = request
+    else {
+        unreachable!("one original startup release");
+    };
+    if let Some(weak) = runtime_slot {
+        let Some(runtime_slot) = weak.upgrade() else {
+            return false;
+        };
+        let mut slot = runtime_slot
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match slot.terminal {
+            StartupTerminalState::Armed => {
+                let cleanup = slot
+                    .cleanup
+                    .as_ref()
+                    .expect("armed release retains cleanup");
+                assert!(
+                    cleanup.pid == pid && cleanup.generation == generation && cleanup.kind == kind,
+                    "selected release is qualified by its exact original cleanup"
+                );
+                assert!(
+                    slot.selected_release.is_none(),
+                    "one accepted original release source"
+                );
+                slot.selected_release = Some(SelectedStartupRelease {
+                    pid,
+                    generation,
+                    kind,
+                    runtime_slot: weak,
+                });
+                return true;
+            }
+            StartupTerminalState::Ready => {
+                drop(slot);
+            }
+            StartupTerminalState::ClosePending(_) | StartupTerminalState::Closing(_) => {
+                // Metadata retires only after the startup guard has ended.
+                drop(slot);
+                drop((pid, weak));
+                return false;
+            }
+        }
+    }
+    release_child_startup_wait(scheduler, &pid, generation, kind)
+}
+
 pub(crate) fn release_child_startup_wait(
     scheduler: &mut Scheduler,
     pid: &Pid,
@@ -2265,6 +2394,7 @@ impl<'a> ChildAdmission<'a> {
         cleanup: ChildRequestSender,
     ) -> ChildReceipt {
         let cleanup_request = ChildCleanupRequest {
+            retired_release: None,
             pid: staged.pid.clone(),
             generation: staged.generation,
             kind: staged.kind,
@@ -2701,6 +2831,23 @@ pub struct ResidentRuntimeReceiver {
     armed: bool,
 }
 
+pub(crate) struct SelectedStartupRelease {
+    pid: Pid,
+    generation: DirectoryGeneration,
+    kind: ChildExecutionKind,
+    runtime_slot: std::sync::Weak<ResidentRuntimeSlot>,
+}
+impl SelectedStartupRelease {
+    fn into_request(self) -> SpawnChildRequest {
+        SpawnChildRequest::selected_release_startup_wait(
+            self.pid,
+            self.generation,
+            self.kind,
+            self.runtime_slot,
+        )
+    }
+}
+
 pub(crate) struct ResidentRuntimeSlot {
     state: std::sync::Mutex<ResidentRuntimeSlotState>,
     changed: tokio::sync::Notify,
@@ -2708,6 +2855,7 @@ pub(crate) struct ResidentRuntimeSlot {
 }
 
 struct ResidentRuntimeSlotState {
+    selected_release: Option<SelectedStartupRelease>,
     phase: ResidentRuntimePhase,
     cleanup: Option<ChildCleanupRequest>,
     terminal: StartupTerminalState,
@@ -3141,10 +3289,11 @@ impl ResidentRuntimeSlotState {
             | ResidentRuntimePhase::Taken
             | ResidentRuntimePhase::Closed => None,
         };
-        let Some(cleanup) = self.cleanup.take() else {
+        let Some(mut cleanup) = self.cleanup.take() else {
             self.terminal = StartupTerminalState::ClosePending(reason);
             return Some(RuntimeCloseSelection::AwaitingCleanup(runtime));
         };
+        cleanup.retired_release = self.selected_release.take();
         self.terminal = StartupTerminalState::Closing(SelectedChildClose {
             reason: Some(reason),
             ticket: Arc::clone(&cleanup.ticket),
@@ -3494,6 +3643,7 @@ impl ExactChildCleanup {
 
 /// Move-only request handle for the resident-owned startup terminal.
 pub(crate) struct ChildCleanupRequest {
+    retired_release: Option<SelectedStartupRelease>,
     pid: Pid,
     generation: DirectoryGeneration,
     kind: ChildExecutionKind,
@@ -3506,10 +3656,12 @@ impl ChildCleanupRequest {
         self.close_with_reason(ChildCloseReason::Kill);
     }
 
-    fn close_with_reason(self, reason: ChildCloseReason) {
+    fn close_with_reason(mut self, reason: ChildCloseReason) {
         let ticket = Arc::clone(&self.ticket);
+        let retired_release = self.retired_release.take();
         let request =
-            SpawnChildRequest::close(self.pid, self.generation, self.kind, reason, self.ticket);
+            SpawnChildRequest::close(self.pid, self.generation, self.kind, reason, self.ticket)
+                .with_retired_release(retired_release);
         let rejected = self
             .sender
             .send(request)
@@ -3638,10 +3790,11 @@ impl ResidentRuntimeSlot {
             | ResidentRuntimePhase::Taken
             | ResidentRuntimePhase::Closed => None,
         };
-        let cleanup = slot
+        let mut cleanup = slot
             .cleanup
             .take()
             .expect("an exact runtime terminal retains its request handle");
+        cleanup.retired_release = slot.selected_release.take();
         slot.terminal = StartupTerminalState::Closing(SelectedChildClose {
             reason: Some(reason),
             ticket: Arc::clone(ticket),
@@ -3672,8 +3825,11 @@ impl ResidentRuntimeSlot {
             | ResidentRuntimePhase::Taken
             | ResidentRuntimePhase::Closed => None,
         };
-        slot.cleanup.take();
+        let cleanup = slot.cleanup.take();
+        let retired_release = slot.selected_release.take();
         drop(slot);
+        drop(retired_release);
+        drop(cleanup);
         drop(runtime);
 
         if let Some(reason) = reason {
@@ -4226,7 +4382,8 @@ impl ResidentRuntimeSlot {
                 cleanup.kind,
                 reason,
                 cleanup.ticket,
-            );
+            )
+            .with_retired_release(cleanup.retired_release);
             let rejected = raw.send(request).err().map(|error| error.0);
             drop(slot);
             if let Some(rejected) = rejected {
@@ -4286,6 +4443,7 @@ impl Drop for ResidentRuntimeInstaller {
 pub fn resident_runtime_slot() -> (ResidentRuntimeInstaller, ResidentRuntimeReceiver) {
     let slot = Arc::new(ResidentRuntimeSlot {
         state: std::sync::Mutex::new(ResidentRuntimeSlotState {
+            selected_release: None,
             phase: ResidentRuntimePhase::Waiting,
             cleanup: None,
             terminal: StartupTerminalState::Armed,
@@ -4326,6 +4484,7 @@ pub fn test_bound_selected_close_raw_disconnect(
     let sender = ChildRequestSender::new(raw, dreamvm_node_substrate::SelectedIngressGate::new());
     let cleanup = ExactChildCleanup::new(pid.clone(), generation, kind);
     let request = ChildCleanupRequest {
+        retired_release: None,
         pid: pid.clone(),
         generation,
         kind,
@@ -4334,6 +4493,7 @@ pub fn test_bound_selected_close_raw_disconnect(
     };
     let slot = Arc::new(ResidentRuntimeSlot {
         state: std::sync::Mutex::new(ResidentRuntimeSlotState {
+            selected_release: None,
             phase: ResidentRuntimePhase::Waiting,
             cleanup: None,
             terminal: StartupTerminalState::Armed,
@@ -5053,6 +5213,7 @@ mod tests {
             ChildRequestSender::new(sender, dreamvm_node_substrate::SelectedIngressGate::new());
         let cleanup = ExactChildCleanup::new(pid, generation, kind);
         let request = ChildCleanupRequest {
+            retired_release: None,
             pid: cleanup.pid.clone(),
             generation: cleanup.generation,
             kind: cleanup.kind,
@@ -5061,6 +5222,7 @@ mod tests {
         };
         let slot = Arc::new(ResidentRuntimeSlot {
             state: std::sync::Mutex::new(ResidentRuntimeSlotState {
+                selected_release: None,
                 phase: ResidentRuntimePhase::Waiting,
                 cleanup: None,
                 terminal: StartupTerminalState::Armed,
@@ -5805,6 +5967,108 @@ mod tests {
             "the central ready terminal cannot publish a duplicate wake"
         );
         assert!(requests.try_recv().is_err());
+
+        let mut scheduler = test_scheduler(dreamvm_atom_table::AtomTable::default());
+        let (slot, requests) = armed_slot_for(ChildExecutionKind::BeamFiber);
+        let (pid, generation) = {
+            let state = slot
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cleanup = state.cleanup.as_ref().expect("original fiber cleanup");
+            (cleanup.pid.clone(), cleanup.generation)
+        };
+        let mut claim = ChildReadyClaim::new(pid, generation, Arc::clone(&slot));
+        claim
+            .prepare_selected_release()
+            .expect("admit original release before result");
+        let original = requests.recv().expect("one admitted release source");
+        assert!(serve_child_startup_release(&mut scheduler, original));
+        assert_eq!(
+            slot.startup_ready_now(),
+            None,
+            "Armed has not published Ready"
+        );
+        assert!(
+            slot.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .selected_release
+                .is_some(),
+            "Armed retains the exact source instead of waking the fiber"
+        );
+        assert!(
+            requests.try_recv().is_err(),
+            "holding a release produces no second request"
+        );
+        claim
+            .prepare_selected_release()
+            .expect("heap retry reuses admitted release");
+        assert!(
+            requests.try_recv().is_err(),
+            "retry cannot enqueue a duplicate release"
+        );
+        claim
+            .try_publish_selected_with(|| {})
+            .expect("scalar Ready publication");
+        assert_eq!(slot.startup_ready_now(), Some(true));
+        assert!(
+            requests.try_recv().is_err(),
+            "publication has no enqueue under its lock"
+        );
+        claim
+            .retire_selected_publication()
+            .expect("postlease forwards original source");
+        assert!(matches!(
+            requests.recv().expect("postlease release").into_kind(),
+            SpawnChildRequestKind::ReleaseStartupWait {
+                runtime_slot: Some(_),
+                ..
+            }
+        ));
+        assert!(
+            requests.try_recv().is_err(),
+            "exactly one postpublication wake source"
+        );
+
+        let (slot, requests) = armed_slot_for(ChildExecutionKind::BeamFiber);
+        let (pid, generation) = {
+            let state = slot
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cleanup = state.cleanup.as_ref().expect("abort cleanup");
+            (cleanup.pid.clone(), cleanup.generation)
+        };
+        let mut claim = ChildReadyClaim::new(pid, generation, Arc::clone(&slot));
+        claim
+            .prepare_selected_release()
+            .expect("abort release admitted");
+        assert!(serve_child_startup_release(
+            &mut scheduler,
+            requests.recv().expect("abort source")
+        ));
+        drop(claim);
+        assert_eq!(slot.startup_ready_now(), Some(false));
+        assert!(
+            slot.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .selected_release
+                .is_none(),
+            "close withdraws retained source"
+        );
+        assert!(matches!(
+            requests.recv().expect("original close carrier").into_kind(),
+            SpawnChildRequestKind::Close {
+                retired_release: Some(_),
+                ..
+            }
+        ));
+        assert!(
+            requests.try_recv().is_err(),
+            "abort cannot expose StartupReleased"
+        );
     }
 
     #[test]

@@ -3563,12 +3563,14 @@ impl Scheduler {
                     }
                 }
                 crate::spawn_child::SpawnChildRequestKind::Close {
+                    retired_release,
                     pid,
                     generation,
                     kind,
                     reason,
                     ticket,
                 } => {
+                    let _retired_release = retired_release;
                     let terminal = match reason {
                         crate::spawn_child::ChildCloseReason::Kill => {
                             self.kernel.select_owned_startup_close_request(
@@ -3698,13 +3700,12 @@ impl Scheduler {
                         ));
                     }
                 }
-                crate::spawn_child::SpawnChildRequestKind::ReleaseStartupWait {
-                    pid,
-                    generation,
-                    kind,
+                release @ crate::spawn_child::SpawnChildRequestKind::ReleaseStartupWait {
+                    ..
                 } => {
-                    let _ = crate::spawn_child::release_child_startup_wait(
-                        self, &pid, generation, kind,
+                    let _ = crate::spawn_child::serve_child_startup_release(
+                        self,
+                        crate::SpawnChildRequest::from_kind(release),
                     );
                 }
                 crate::spawn_child::SpawnChildRequestKind::FinishReady {
