@@ -629,8 +629,10 @@ module capability. The caller lends its qualified map source and pending nil
 tail; refusal leaves that tail unchanged. No complete root inventory is
 needed because this projection neither allocates nor moves owner storage.
 
-Yielding snapshot tuple/cons builds may charge their bounded local tail attempt
-before inspecting complete source payloads. Ineligible plans keep the ordinary
+Yielding tuple/cons, immutable binary and source-rooted view/context builds may
+charge their bounded local tail attempt before inspecting complete source
+payloads. Their ordered output scratch includes duplicate cohort results.
+Ineligible plans keep the ordinary
 full precharge. A retained miss rechecks its exact publication receipt and
 charges the original complete moving build before inventory admission; local
 roots and the prepared plan remain unchanged on refusal.

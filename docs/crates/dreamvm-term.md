@@ -684,14 +684,22 @@ point-query machinery. A matched route imports its qualified base value or
 pins its current overlay value into the original GetMapElements selection.
 Flat maps and nested semantic ordering retain their existing paths.
 
-Bounded tuple/cons/FlatMap tail attempts precharge only their sealed local
+Bounded tuple/cons/FlatMap, immutable binary, and source-rooted view/context
+tail attempts precharge only their sealed local
 extents and transient pin scratch, including atom-name bytes before canonical
 resolution. Already ordered FlatMap children also charge typed record, slot
 and child scratch work. A single sealed FlatMap uses its actual immutable
 local-root, value and child extents rather than a fixed cohort cap. Mixed
 construction graphs retain their bounded eligibility limits. Exact pair/child
-and cold-record counts are checked; no key comparison, Store walk or binary
-lease is added.
+and cold-record counts are checked. Contexts qualify their exact typed record
+extents and their source-rooted view edge; the ordinary writer still checks
+the retained immutable carrier, original window and cursor before publication.
+Fresh immutable binary tails charge their inline byte copies or exact lease
+record, slot and scratch extents. Retained binary words remain checked vheap
+accounting, not a backing-copy work estimate. Writable binaries retain complete
+precharge. Ordered cohort outputs charge their full index, scratch and
+publication work, including duplicates and immediate-only outputs, on both
+local and moving paths. No key comparison or Store walk is added.
 Resolved atoms retain the ordinary identity checks and inline publication.
 No existing owner payload moves on that path. A retained miss pays the ordinary
 physical source, destination and deep-payload charge

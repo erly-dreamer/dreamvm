@@ -3733,6 +3733,7 @@ pub struct PreparedTermBuildPlan {
 struct TermBuildChargeView<'plan> {
     nodes: &'plan [TermBuildNode],
     values_len: usize,
+    outputs_len: usize,
     direct_words: usize,
     cold_descriptors: usize,
     young_binary_words: usize,
@@ -27495,6 +27496,10 @@ impl RegionSetOwner {
             TermBuildChargeView {
                 nodes: &plan.nodes,
                 values_len: plan.values.len(),
+                outputs_len: plan
+                    .cohort_outputs
+                    .as_ref()
+                    .map_or(0, |outputs| outputs.values.len()),
                 direct_words: plan.direct_words,
                 cold_descriptors: plan.cold_descriptors,
                 young_binary_words: plan.young_binary_words,
@@ -27503,7 +27508,9 @@ impl RegionSetOwner {
         )
     }
 
-    /// Charge an eligible bounded tuple/cons/FlatMap tail without source payload walks.
+    /// Charge a bounded local tail, including immutable binaries and rooted views.
+    ///
+    /// Active writable binaries retain complete source precharge.
     ///
     /// An ineligible plan returns `false` without charging; it still requires
     /// the ordinary complete build precharge. A tail miss likewise requires
@@ -27511,7 +27518,7 @@ impl RegionSetOwner {
     ///
     /// # Errors
     /// Returns a term-domain rejection for an unavailable exact owner lease,
-    /// or a capacity/invalid-build rejection for inconsistent map counts.
+    /// or a capacity/build rejection for inconsistent source roles or extents.
     #[doc(hidden)]
     pub fn charge_bounded_term_tail_attempt(
         &self,
@@ -27534,13 +27541,15 @@ impl RegionSetOwner {
                     || plan.nodes.len() > 64
                     || plan.values.len() > 256
                     || plan.direct_words > 256))
-            || plan.young_binary_words != 0
             || !plan.nodes.iter().all(|node| {
                 matches!(
                     node,
                     TermBuildNode::Tuple { .. }
                         | TermBuildNode::Cons { .. }
                         | TermBuildNode::FlatMap { .. }
+                        | TermBuildNode::Binary { .. }
+                        | TermBuildNode::BinaryView { .. }
+                        | TermBuildNode::MatchContext { .. }
                 )
             })
         {
@@ -27548,6 +27557,10 @@ impl RegionSetOwner {
         }
         let mut children = 0_usize;
         let mut map_records = 0_usize;
+        let mut context_records = 0_usize;
+        let mut binary_records = 0_usize;
+        let mut binary_words = 0_usize;
+        let mut inline_bytes = 0_usize;
         for node in &plan.nodes {
             if let TermBuildNode::FlatMap {
                 pair_count,
@@ -27563,9 +27576,56 @@ impl RegionSetOwner {
                 }
                 map_records += 1;
             }
+            match node {
+                TermBuildNode::Binary { payload, .. } => match payload {
+                    Some(TermBuildBinaryPayload::Inline(bytes)) => {
+                        inline_bytes = inline_bytes
+                            .checked_add(bytes.bytes.len())
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    }
+                    Some(TermBuildBinaryPayload::Leased(descriptor)) => {
+                        if descriptor.writable_active {
+                            return Ok(false);
+                        }
+                        binary_records += 1;
+                        binary_words = binary_words
+                            .checked_add(descriptor.retained_words())
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    }
+                    None => return Err(RegionSetTermBuildRejection::OwnerStorageInvariant),
+                },
+                // The writer requalifies the retained immutable expectation
+                // against this exact source role before any publication.
+                TermBuildNode::BinaryView { source, .. }
+                    if !matches!(plan.values.get(*source),
+                        Some(TermBuildValue::ExistingRoot(ordinal)) if *ordinal < pin_count) =>
+                {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                TermBuildNode::MatchContext { source, .. } => {
+                    // Its source must be a locally selected immutable binary
+                    // or a source-rooted view, never an unrelated descriptor.
+                    let Some(TermBuildValue::Node(index)) = plan.values.get(*source) else {
+                        return Ok(false);
+                    };
+                    if !matches!(
+                        plan.nodes.get(*index),
+                        Some(TermBuildNode::BinaryView { .. } | TermBuildNode::Binary { .. })
+                    ) {
+                        return Ok(false);
+                    }
+                    context_records += 1;
+                }
+                _ => {}
+            }
             children = children.saturating_add(node.selected_census_child_count()?);
         }
-        if map_records != plan.cold_descriptors {
+        if map_records
+            .saturating_add(context_records)
+            .saturating_add(binary_records)
+            != plan.cold_descriptors
+            || binary_words != plan.young_binary_words
+        {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
         if !single_flat_map && children > 256 {
@@ -27579,6 +27639,13 @@ impl RegionSetOwner {
             .saturating_add(plan.nodes.len())
             .saturating_add(plan.direct_words)
             .saturating_add(children)
+            // Ordered outputs need index, word scratch and publication work
+            // even when they repeat one value or contain only immediates.
+            .saturating_add(
+                plan.cohort_outputs
+                    .as_ref()
+                    .map_or(0, |outputs| outputs.values.len().saturating_mul(3)),
+            )
             .saturating_add(1);
         // Atom resolution hashes and validates the exact name before install.
         // Charge those bytes conservatively without walking old owner payloads.
@@ -27596,11 +27663,34 @@ impl RegionSetOwner {
                 .saturating_add(size_of::<DescriptorRecordPlan>())
                 .saturating_add(size_of::<Option<PreparedTermBuildTailRecord>>()),
         );
+        let context_bytes = context_records.saturating_mul(
+            DescriptorRecordKind::ResidentMatchContext
+                .layout()
+                .size()
+                .saturating_add(size_of::<ColdDescriptorSlot>())
+                .saturating_add(size_of::<DescriptorRecordPlan>())
+                .saturating_add(size_of::<Option<PreparedTermBuildTailRecord>>()),
+        );
+        let binary_bytes = binary_records
+            .saturating_mul(
+                DescriptorRecordKind::ResidentBinaryLease
+                    .layout()
+                    .size()
+                    .saturating_add(size_of::<ColdDescriptorSlot>())
+                    .saturating_add(size_of::<DescriptorRecordPlan>())
+                    .saturating_add(size_of::<Option<PreparedTermBuildTailRecord>>()),
+            )
+            .saturating_add(inline_bytes);
         charge(
             slots
                 .saturating_add(atom_bytes)
                 .saturating_mul(128)
-                .saturating_add(map_bytes.saturating_mul(128))
+                .saturating_add(
+                    map_bytes
+                        .saturating_add(context_bytes)
+                        .saturating_add(binary_bytes)
+                        .saturating_mul(128),
+                )
                 .saturating_add(
                     plan.nodes
                         .len()
@@ -27629,6 +27719,10 @@ impl RegionSetOwner {
             TermBuildChargeView {
                 nodes: &plan.nodes,
                 values_len: plan.values.len(),
+                outputs_len: plan
+                    .cohort_outputs
+                    .as_ref()
+                    .map_or(0, |outputs| outputs.values.len()),
                 direct_words: plan.direct_words,
                 cold_descriptors: plan.cold_descriptors,
                 young_binary_words: plan.young_binary_words,
@@ -27707,7 +27801,14 @@ impl RegionSetOwner {
                     ))
                     .saturating_add(existing_root_count.saturating_mul(8))
                     .saturating_add(plan.nodes.len().saturating_mul(8))
-                    .saturating_add(plan.values_len.saturating_mul(8)),
+                    .saturating_add(plan.values_len.saturating_mul(8))
+                    .saturating_add(
+                        plan.outputs_len.saturating_mul(
+                            size_of::<usize>()
+                                .saturating_add(size_of::<ExecutionWord>())
+                                .saturating_mul(16),
+                        ),
+                    ),
             );
         charge(
             source
@@ -80980,6 +81081,135 @@ mod tests {
             })
             .unwrap();
         assert_eq!(large_charge, small_charge);
+        assert_eq!(owner_projection_state(&owner), before);
+        // Immutable binary publication charges its actual local record or
+        // byte-copy extents, independently of unrelated retained payloads.
+        for byte_count in [32, 128] {
+            let binary = PreparedTermBuildPlan::build(0, |builder, _| {
+                let result = builder.binary(OwnedBinaryBytes::from_vec(vec![0x73; byte_count]))?;
+                builder.select_result(result)
+            })
+            .unwrap();
+            let mut binary_charge = 0usize;
+            assert!(
+                owner
+                    .charge_bounded_term_tail_attempt(&domain.lease, 0, &binary, |work| {
+                        binary_charge = binary_charge.saturating_add(work);
+                    })
+                    .unwrap()
+            );
+            assert!(binary_charge > byte_count);
+            assert_eq!(owner_projection_state(&owner), before);
+        }
+        let placeholder = OwnedBitstringBytes::try_from_vec(vec![0x73; 128], 1024).unwrap();
+        let writable = PreparedTermBuildPlan::build(0, |builder, _| {
+            let result = builder.active_writable_from_placeholder(
+                &placeholder,
+                RegionSetWritableAppendMode::Private,
+            )?;
+            builder.select_result(result)
+        })
+        .unwrap();
+        let mut writable_charge = 0usize;
+        assert!(
+            !owner
+                .charge_bounded_term_tail_attempt(&domain.lease, 0, &writable, |work| {
+                    writable_charge = writable_charge.saturating_add(work);
+                })
+                .unwrap()
+        );
+        assert_eq!(writable_charge, 0);
+
+        let mut alias_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let seed = PreparedTermBuildPlan::build(0, |builder, _| {
+            let result = builder.binary(OwnedBinaryBytes::from_vec(vec![0x61; 128]))?;
+            builder.select_result(result)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build_with_transient_pins(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            0,
+            0,
+        )
+        .unwrap();
+        let seed = alias_owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                seed,
+            )
+            .unwrap();
+        let source = alias_owner
+            .with_owner_term_ref(seed.exported_root, |value| {
+                value.prepare_binary_match_source().unwrap().unwrap()
+            })
+            .unwrap();
+        let alias = PreparedTermBuildCohortPlan::build(1, |builder, roots| {
+            let context = builder.binary_match_context_from_root(roots.get(0).unwrap(), &source)?;
+            let tail = builder.binary_match_tail_from_root(roots.get(0).unwrap(), &source)?;
+            builder.select_cohort_results(&[context, tail, context])
+        })
+        .unwrap()
+        .into_transaction_plan();
+        let alias_before = owner_projection_state(&alias_owner);
+        let mut alias_charge = 0usize;
+        assert!(
+            alias_owner
+                .charge_bounded_term_tail_attempt(&domain.lease, 1, &alias, |work| {
+                    alias_charge = alias_charge.saturating_add(work);
+                })
+                .unwrap()
+        );
+        assert!(alias_charge > 0);
+        assert_eq!(owner_projection_state(&alias_owner), alias_before);
+        drop(alias);
+        drop(source);
+        alias_owner.close();
+
+        // Duplicate immediate outputs have no extra graph nodes, but their
+        // ordered result scratch and publication are real linear work.
+        let scalar_outputs = |count| {
+            PreparedTermBuildCohortPlan::build(0, |builder, _| {
+                let value = builder.small(17)?;
+                let outputs = vec![value; count];
+                builder.select_cohort_results(&outputs)
+            })
+            .unwrap()
+            .into_transaction_plan()
+        };
+        let one = scalar_outputs(1);
+        let many = scalar_outputs(513);
+        let mut one_local = 0usize;
+        let mut many_local = 0usize;
+        assert!(
+            owner
+                .charge_bounded_term_tail_attempt(&domain.lease, 0, &one, |work| {
+                    one_local = one_local.saturating_add(work);
+                })
+                .unwrap()
+        );
+        assert!(
+            owner
+                .charge_bounded_term_tail_attempt(&domain.lease, 0, &many, |work| {
+                    many_local = many_local.saturating_add(work);
+                })
+                .unwrap()
+        );
+        assert!(many_local > one_local);
+        let mut one_full = 0usize;
+        let mut many_full = 0usize;
+        owner
+            .charge_term_build_attempt(&domain.lease, 0, &one, |work| {
+                one_full = one_full.saturating_add(work);
+            })
+            .unwrap();
+        owner
+            .charge_term_build_attempt(&domain.lease, 0, &many, |work| {
+                many_full = many_full.saturating_add(work);
+            })
+            .unwrap();
+        assert!(many_full > one_full);
         assert_eq!(owner_projection_state(&owner), before);
         let foreign = Domain::new();
         let mut foreign_charge = 0;
