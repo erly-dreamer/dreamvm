@@ -288,12 +288,12 @@ fn port_info_1_returns_proplist_for_open_port() {
         eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
-    let bin_true = if Path::new("/bin/true").exists() {
-        "/bin/true"
-    } else if Path::new("/usr/bin/true").exists() {
-        "/usr/bin/true"
+    let bin_cat = if Path::new("/bin/cat").exists() {
+        "/bin/cat"
+    } else if Path::new("/usr/bin/cat").exists() {
+        "/usr/bin/cat"
     } else {
-        eprintln!("skipping: /bin/true not found");
+        eprintln!("skipping: /bin/cat not found");
         return;
     };
 
@@ -306,8 +306,9 @@ fn port_info_1_returns_proplist_for_open_port() {
             "-module(port_info_test).\n\
              -export([run/0]).\n\
              run() ->\n\
-                 P = erlang:open_port({{spawn_executable, \"{bin_true}\"}}, []),\n\
+                 P = erlang:open_port({{spawn_executable, \"{bin_cat}\"}}, []),\n\
                  Info = erlang:port_info(P),\n\
+                 true = erlang:port_close(P),\n\
                  is_list(Info).\n"
         ),
     );

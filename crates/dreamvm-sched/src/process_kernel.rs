@@ -71102,8 +71102,11 @@ impl ProcessKernel {
             }
             return Some(Ok(true));
         }
-        self.with_resident_mut(pid, |process| process.status = ProcessStatus::TrapWaiting)
+        let mut lease = self.residents.lease_pid(pid)
+            .expect("accepted Home ingress keeps a coherent resident seat")
             .expect("accepted Home ingress retains the original parked owner");
+        lease.process_mut().status = ProcessStatus::TrapWaiting;
+        lease.finish_parked();
         Some(Ok(false))
     }
 
@@ -71256,8 +71259,11 @@ impl ProcessKernel {
         })
         .expect("original purpose restores before any HostOp drain");
         if running {
-            self.with_resident_mut(pid, |process| process.status = ProcessStatus::TrapWaiting)
+            let mut lease = self.residents.lease_pid(pid)
+                .expect("accepted primitive ingress keeps a coherent resident seat")
                 .expect("original primitive caller remains resident");
+            lease.process_mut().status = ProcessStatus::TrapWaiting;
+            lease.finish_parked();
         }
         Some(Ok(nominate))
     }
