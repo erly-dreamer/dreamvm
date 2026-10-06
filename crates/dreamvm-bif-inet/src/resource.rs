@@ -1642,12 +1642,12 @@ pub struct SoftOpts {
     /// DREAM does not model the driver's busy-port flow control. Default 8192.
     ///
     /// OTP: `INET_LOPT_MSGQ_HIWTRMRK`.
-    pub high_msgq_watermark: u32,
+    pub high_msgq_watermark: usize,
     /// `{low_msgq_watermark, N}` -- the message-queue low watermark.
     /// Store-only; default 4096.
     ///
     /// OTP: `INET_LOPT_MSGQ_LOWTRMRK`.
-    pub low_msgq_watermark: u32,
+    pub low_msgq_watermark: usize,
     /// `{read_packets, N}` -- how many datagrams the driver reads per
     /// readiness event on a UDP descriptor. Store-only against the reader
     /// task's own loop. Default 5, matching the inet driver; answered only on

@@ -1775,3 +1775,10 @@ their behavior from those same words, and raw GETOPTS preserves their bits.
 An unrecognized packet word rejects the first nonempty frame through the
 existing packet-error path; it does not become unframed input. Active-multi
 query counts use the driver's signed two-byte encoding.
+
+Raw local option updates preserve the driver's signed clamps and socket-family
+rules. TCP watermarks normalize their paired field; message-queue watermarks
+use native driver width and clamp query output to INT_MAX. UDP ignores stream
+fields and bounds its implicit receive buffer at the theoretical MTU. Stream
+multicast options use the original descriptor and existing audited option
+helpers, with the driver's family validation and host-error disposition.

@@ -44,6 +44,20 @@ impl PreparedClassicSetopts {
         let einval = erly_symbols::Atom::known("einval");
         for (option, notice) in &mut self.entries {
             match option {
+                O::Action(A::Soft(S::HighMsgqWatermark(limit) | S::LowMsgqWatermark(limit)))
+                    if *limit == 0 || *limit == usize::MAX => return Err(einval),
+                // inet_set_opts ignores these stream-only local fields on UDP.
+                O::Action(A::SendTimeout(_) | A::SendTimeoutClose(_))
+                | O::Action(A::Soft(S::HighWatermark(_) | S::LowWatermark(_)
+                    | S::DelaySend(_) | S::ShowEconnreset(_) | S::ReadAhead(_)))
+                    if self.datagram => {},
+                O::Action(A::Soft(S::ReadPackets(count))) => {
+                    // The driver validates read_packets only for datagrams.
+                    if self.datagram {
+                        if *count as i32 <= 0 { return Err(einval); }
+                        crate::udp::apply_selected_udp_setopt(&self.resource, option)?;
+                    }
+                }
                 O::Action(A::Active(update)) => {
                     if self.datagram {
                         crate::udp::apply_selected_udp_setopt_with_passive(&self.resource, option, Some(notice))?;
@@ -51,6 +65,7 @@ impl PreparedClassicSetopts {
                         crate::tcp::selected_tcp_setopt_active_with_passive(&self.resource, *update, Some(notice))?;
                     }
                 }
+                O::Udp(multicast) if !self.datagram => apply_stream_multicast(&self.resource, multicast)?,
                 option if self.datagram => crate::udp::apply_selected_udp_setopt(&self.resource, option)?,
                 option => crate::tcp::selected_tcp_setopt_apply(&self.resource, option)?,
             }
@@ -77,7 +92,7 @@ fn parse(id: u8, value: i32, cursor: &mut &[u8]) -> Result<Option<O>, ()> {
             bytes.extend_from_slice(&value.to_ne_bytes());
             kernel(K::Raw { level: libc::SOL_SOCKET, optname: libc::SO_OOBINLINE, value: bytes }) },
         6 => kernel(K::SendBuffer(unsigned as usize)),
-        7 => O::Kernel(K::RecvBuffer(unsigned as usize), Some(S::RecbufHint(unsigned))),
+        7 => O::Kernel(K::RecvBuffer(unsigned as usize), Some(S::RecbufHint(value.max(0) as u32))),
         8 => O::Kernel(K::Priority(value), Some(S::Priority(value))),
         9 => kernel(K::Tos(unsigned)), 10 => kernel(K::NoDelay(boolean)),
         11 => O::Udp(crate::udp::SelectedUdpSetOpt::MulticastIf(unsigned)),
@@ -106,7 +121,7 @@ fn parse(id: u8, value: i32, cursor: &mut &[u8]) -> Result<Option<O>, ()> {
         }
         16 => kernel(K::Ipv6Only(boolean)), 17 | 18 => kernel(K::ReusePort(boolean)),
         19 => O::Action(A::Other),
-        20 => soft(S::Buffer(unsigned.max(1))), 21 => soft(S::Header(unsigned)),
+        20 => soft(S::Buffer(value.max(1) as u32)), 21 => soft(S::Header(unsigned)),
         22 => O::Action(A::Active(match value {
             0 => ParsedActiveOpt::Mode(ActiveMode::Passive), 1 => ParsedActiveOpt::Mode(ActiveMode::True),
             2 => ParsedActiveOpt::Mode(ActiveMode::Once),
@@ -132,8 +147,8 @@ fn parse(id: u8, value: i32, cursor: &mut &[u8]) -> Result<Option<O>, ()> {
             _ => crate::resource::PacketMode::DriverWord(value),
         })),
         24 => soft(S::DriverMode(value)), 25 => soft(S::DriverDeliver(value)),
-        26 => O::Action(A::ExitOnClose(boolean)), 27 => soft(S::HighWatermark(unsigned)),
-        28 => soft(S::LowWatermark(unsigned)),
+        26 => O::Action(A::ExitOnClose(boolean)), 27 => soft(S::HighWatermark(value.max(0) as u32)),
+        28 => soft(S::LowWatermark(value.max(0) as u32)),
         30 => O::Action(A::SendTimeout(if unsigned == u32::MAX { None } else { Some(u64::from(unsigned)) })),
         31 => soft(S::DelaySend(boolean)), 32 => soft(S::PacketSize(unsigned)), 33 => soft(S::ReadPackets(unsigned)),
         34 => {
@@ -145,8 +160,8 @@ fn parse(id: u8, value: i32, cursor: &mut &[u8]) -> Result<Option<O>, ()> {
             bytes.extend_from_slice(&cursor[..size]); *cursor = &cursor[size..];
             kernel(K::Raw { level: value, optname: name as i32, value: bytes })
         }
-        35 => O::Action(A::SendTimeoutClose(boolean)), 36 => soft(S::HighMsgqWatermark(unsigned)),
-        37 => soft(S::LowMsgqWatermark(unsigned)),
+        35 => O::Action(A::SendTimeoutClose(boolean)), 36 => soft(S::HighMsgqWatermark(value as usize)),
+        37 => soft(S::LowMsgqWatermark(value as usize)),
         38 => {
             if value < 0 || cursor.len() < unsigned as usize { return Ok(None); }
             let size = unsigned as usize;
@@ -223,4 +238,65 @@ impl crate::classic_port::ClassicPortResource {
         let activity = self.activity_source().ok_or(())?.reserve()?;
         Ok(Some(PreparedClassicSetoptsControl { callback, reply, activity }))
     }
+}
+
+fn apply_stream_multicast(resource: &ResourceRef, option: &crate::udp::SelectedUdpSetOpt)
+    -> Result<(), erly_symbols::Atom>
+{
+    let einval = erly_symbols::Atom::known("einval");
+    if let Some(socket) = crate::tcp::lookup_socket(resource) {
+        let inner = socket.with_value(|state| state.clone_inner()).map_err(|_| einval)?;
+        return apply_multicast_fd(&*inner.socket_fd, option);
+    }
+    let listener = crate::tcp::lookup_listener(resource).ok_or_else(|| einval.clone())?;
+    let inner = listener.with_value(|state| state.clone_inner()).map_err(|_| einval.clone())?;
+    let fd = inner.kind().ok_or(einval)?;
+    apply_multicast_fd(&fd, option)
+}
+fn apply_multicast_fd(fd: impl std::os::fd::AsFd, option: &crate::udp::SelectedUdpSetOpt)
+    -> Result<(), erly_symbols::Atom>
+{
+    use crate::udp::{SelectedUdpSetOpt as Option, SelectedUdpMembership as Membership};
+    let einval = erly_symbols::Atom::known("einval");
+    let socket = socket2::SockRef::from(&fd);
+    match option {
+        // These two IP-level writes do not propagate host/family errors.
+        Option::MulticastTtl(ttl) => { let _ = socket.set_multicast_ttl_v4(*ttl); }
+        Option::MulticastLoop(on) => { let _ = socket.set_multicast_loop_v4(*on); }
+        Option::MulticastIf(encoded) => {
+            let address = socket.local_addr().map_err(|_| einval.clone())?;
+            if address.is_ipv4() { let _ = socket.set_multicast_if_v4(&std::net::Ipv4Addr::from(encoded.to_be_bytes())); }
+            else if address.is_ipv6() { let _ = socket.set_multicast_if_v6(encoded.to_be()); }
+            else { return Err(einval); }
+        }
+        Option::Membership { join, membership } => {
+            let address = socket.local_addr().map_err(|_| einval.clone())?;
+            match membership {
+                Membership::V4 { group, interface, index } if address.is_ipv4() => {
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    {
+                        let mut request = [0_u8;12];
+                        request[..4].copy_from_slice(&group.octets());
+                        request[4..8].copy_from_slice(&interface.octets());
+                        request[8..].copy_from_slice(&(*index as i32).to_ne_bytes());
+                        let name = if *join { libc::IP_ADD_MEMBERSHIP } else { libc::IP_DROP_MEMBERSHIP };
+                        let _ = crate::raw_sockopt::raw_setsockopt(&fd, libc::IPPROTO_IP, name, &request);
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                    {
+                        // Non-Linux prim_inet omits the index word on the wire.
+                        if *index != 0 { return Err(einval); }
+                        let _ = if *join { socket.join_multicast_v4(group, interface) }
+                            else { socket.leave_multicast_v4(group, interface) };
+                    }
+                }
+                Membership::V6 { group, index } if address.is_ipv6() => {
+                    let _ = if *join { socket.join_multicast_v6(group, *index) }
+                        else { socket.leave_multicast_v6(group, *index) };
+                }
+                _ => return Err(einval),
+            }
+        }
+    }
+    Ok(())
 }

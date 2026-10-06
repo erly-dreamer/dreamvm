@@ -4270,7 +4270,17 @@ pub(crate) fn apply_selected_udp_setopt_with_passive(
             if let Some(soft) = soft {
                 socket
                     .with_value(|state| {
-                        state.update_soft_opts(|opts| crate::tcp::apply_soft_opt(opts, soft))
+                        state.update_soft_opts(|opts| {
+                            // inet_drv caps the implicit UDP buffer at its
+                            // theoretical MTU, even if a previous hint grew it.
+                            if let crate::tcp::SoftOptSet::RecbufHint(size) = soft
+                                && !opts.buffer_explicit && *size > (1 << 16)
+                            {
+                                opts.buffer = 1 << 16;
+                            } else {
+                                crate::tcp::apply_soft_opt(opts, soft);
+                            }
+                        })
                     })
                     .map_err(|_| atom_einval())?;
             }

@@ -1657,8 +1657,8 @@ fn selected_tcp_listen_option(
             "packet_size" => config.soft.packet_size = selected_tcp_u32(value)?,
             "high_watermark" => config.soft.high_watermark = selected_tcp_u32(value)?,
             "low_watermark" => config.soft.low_watermark = selected_tcp_u32(value)?,
-            "high_msgq_watermark" => config.soft.high_msgq_watermark = selected_tcp_u32(value)?,
-            "low_msgq_watermark" => config.soft.low_msgq_watermark = selected_tcp_u32(value)?,
+            "high_msgq_watermark" => config.soft.high_msgq_watermark = selected_tcp_u32(value)? as usize,
+            "low_msgq_watermark" => config.soft.low_msgq_watermark = selected_tcp_u32(value)? as usize,
             "buffer" => {
                 config.soft.buffer =
                     u32::try_from(value.as_small().ok_or(ExceptionSpec::ExitBadarg)?)
@@ -4129,8 +4129,8 @@ fn selected_inet_setopt(
             })),
             "high_watermark" => soft(SoftOptSet::HighWatermark(unsigned()?)),
             "low_watermark" => soft(SoftOptSet::LowWatermark(unsigned()?)),
-            "high_msgq_watermark" => soft(SoftOptSet::HighMsgqWatermark(unsigned()?)),
-            "low_msgq_watermark" => soft(SoftOptSet::LowMsgqWatermark(unsigned()?)),
+            "high_msgq_watermark" => soft(SoftOptSet::HighMsgqWatermark(unsigned()? as usize)),
+            "low_msgq_watermark" => soft(SoftOptSet::LowMsgqWatermark(unsigned()? as usize)),
             "read_packets" => soft(SoftOptSet::ReadPackets(unsigned()?)),
             "show_econnreset" => soft(SoftOptSet::ShowEconnreset(boolean()?)),
             "read_ahead" => soft(SoftOptSet::ReadAhead(boolean()?)),
@@ -4612,9 +4612,9 @@ pub(crate) enum SoftOptSet {
     /// `prim_inet:type_opt_1(line_delimiter) -> byte` (`prim_inet.erl:1776`).
     LineDelimiter(u8),
     /// `{high_msgq_watermark, N}`.
-    HighMsgqWatermark(u32),
+    HighMsgqWatermark(usize),
     /// `{low_msgq_watermark, N}`.
-    LowMsgqWatermark(u32),
+    LowMsgqWatermark(usize),
     /// `{read_packets, N}`.
     ReadPackets(u32),
     /// `{show_econnreset, Bool}`.
@@ -4665,11 +4665,23 @@ pub(crate) fn apply_soft_opt(so: &mut crate::resource::SoftOpts, set: &SoftOptSe
         SoftOptSet::PacketSize(n) => so.packet_size = *n,
         SoftOptSet::Header(n) => so.header = *n,
         SoftOptSet::Deliver(b) => so.deliver_term = i32::from(*b),
-        SoftOptSet::HighWatermark(n) => so.high_watermark = *n,
-        SoftOptSet::LowWatermark(n) => so.low_watermark = *n,
+        SoftOptSet::HighWatermark(n) => {
+            so.low_watermark = so.low_watermark.min(*n);
+            so.high_watermark = *n;
+        },
+        SoftOptSet::LowWatermark(n) => {
+            so.high_watermark = so.high_watermark.max(*n);
+            so.low_watermark = *n;
+        },
         SoftOptSet::LineDelimiter(b) => so.line_delimiter = *b,
-        SoftOptSet::HighMsgqWatermark(n) => so.high_msgq_watermark = *n,
-        SoftOptSet::LowMsgqWatermark(n) => so.low_msgq_watermark = *n,
+        SoftOptSet::HighMsgqWatermark(n) => {
+            so.low_msgq_watermark = so.low_msgq_watermark.min(*n);
+            so.high_msgq_watermark = *n;
+        },
+        SoftOptSet::LowMsgqWatermark(n) => {
+            so.high_msgq_watermark = so.high_msgq_watermark.max(*n);
+            so.low_msgq_watermark = *n;
+        },
         SoftOptSet::ReadPackets(n) => so.read_packets = *n,
         SoftOptSet::ShowEconnreset(b) => so.show_econnreset = *b,
         SoftOptSet::ReadAhead(b) => so.read_ahead = *b,
