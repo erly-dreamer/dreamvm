@@ -22,10 +22,7 @@ run() ->
     receive
         {accept_ready, ChildPid} -> ok
     after 5000 ->
-        %% Observe the original worker only; never issue a new blocking call.
-        error({child_not_ready, ChildPid,
-               process_info(ChildPid, [status, current_function, messages]),
-               process_info(SupPid, [status, current_function, messages])})
+        error(child_not_ready)
     end,
     wait_accept(ChildPid, 500),
 
