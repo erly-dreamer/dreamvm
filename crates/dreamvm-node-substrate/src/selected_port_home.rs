@@ -133,7 +133,8 @@ pub struct SelectedPortHomeRequest {
 
 impl std::fmt::Debug for SelectedPortHomeRequest {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("SelectedPortHomeRequest")
+        formatter
+            .debug_struct("SelectedPortHomeRequest")
             .field("port", &self.port)
             .field("resume_ip", &self.resume_ip)
             .finish_non_exhaustive()
@@ -209,7 +210,10 @@ impl SelectedPortHomeTerminal {
     ///
     /// # Errors
     /// Returns the original unexecuted effect plan, without consuming its source.
-    #[allow(clippy::result_large_err, reason = "refusal retains the complete original plan")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the complete original plan"
+    )]
     pub fn try_new(plan: ResidentPortSettlementPlan) -> Result<Self, ResidentPortSettlementPlan> {
         if matches!(&plan, ResidentPortSettlementPlan::Effect(_)) {
             Err(plan)
@@ -266,11 +270,14 @@ pub struct SelectedPortHomeCompletion {
     pub port: Port,
     pub resume_ip: usize,
     pub result: SelectedPortHomeResult,
+    /// First incident after an accepted effect; it must never cause replay.
+    pub incident: Option<Box<dyn std::any::Any + Send>>,
 }
 
 impl std::fmt::Debug for SelectedPortHomeCompletion {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("SelectedPortHomeCompletion")
+        formatter
+            .debug_struct("SelectedPortHomeCompletion")
             .field("port", &self.port)
             .field("resume_ip", &self.resume_ip)
             .finish_non_exhaustive()
@@ -283,20 +290,20 @@ impl SelectedPortHomeCompletion {
     /// # Errors
     /// Returns the original contained terminal-source incident.
     pub fn retire(self) -> std::thread::Result<()> {
-        let Self { result, port, .. } = self;
-        let first = result.retire().err();
-        let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port)));
-        match (first, second) {
-            (None, result) => result,
-            (Some(first), Ok(())) => Err(first),
-            (Some(first), Err(second)) => {
-                if let Err(replacement) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(second)))
-                {
-                    std::mem::forget(replacement);
-                }
-                Err(first)
+        let Self { result, port, incident, .. } = self;
+        let mut first = incident;
+        let result_incident = result.retire().err();
+        let port_incident =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port))).err();
+        for incident in [result_incident, port_incident].into_iter().flatten() {
+            if first.is_none() {
+                first = Some(incident);
+            } else if let Err(replacement) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+            {
+                std::mem::forget(replacement);
             }
         }
+        first.map_or(Ok(()), Err)
     }
 }

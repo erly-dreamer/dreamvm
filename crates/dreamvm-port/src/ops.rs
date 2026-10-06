@@ -195,6 +195,28 @@ impl SelectedCommittedPortExit {
 }
 
 impl PreparedOwnedPortExit<'_> {
+    /// Restore the exact original reason after effect-free cohort refusal.
+    /// The inactive close preparation releases its table loan before the
+    /// arbitrary reason returns to the original operation head.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn withdraw_original_reason(self) -> dreamvm_term::OwnedTerm {
+        let Self {
+            close,
+            reason,
+            replaced_reason,
+            normal: _,
+        } = self;
+        drop(close);
+        if let Some(original) = replaced_reason {
+            // The replacement is only the portable atom `killed`.
+            drop(reason);
+            original
+        } else {
+            reason
+        }
+    }
+
     /// Borrow the rewritten reason and exact linked identities.
     ///
     /// The process-side preparation reserves the stable owner route, wake,

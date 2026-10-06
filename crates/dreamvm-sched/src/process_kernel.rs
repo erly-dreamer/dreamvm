@@ -64890,7 +64890,11 @@ impl ProcessKernel {
     /// Local and sibling mutations use this same ordered ingress. The original
     /// caller request and complete X-prefix remain in the caller's Task.
     #[cfg(feature = "beam")]
-    #[allow(dead_code, clippy::result_large_err, reason = "original source is retained without extra allocation while consumers are joined")]
+    #[allow(
+        dead_code,
+        clippy::result_large_err,
+        reason = "original source is retained without extra allocation while consumers are joined"
+    )]
     pub(crate) fn enqueue_selected_port_home(
         &self,
         home: usize,
@@ -64898,8 +64902,11 @@ impl ProcessKernel {
     ) -> Result<(), dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest> {
         let request = request.qualify()?;
         let sender = match &self.host_op_router {
-            Some(router) => router.senders.get(home)
-                .expect("an original Live Port home has one installed ingress").clone(),
+            Some(router) => router
+                .senders
+                .get(home)
+                .expect("an original Live Port home has one installed ingress")
+                .clone(),
             // A standalone kernel has only its own original table. The caller
             // binds its home through that table before preparing this source.
             None => self.captured_host_op_sender(),

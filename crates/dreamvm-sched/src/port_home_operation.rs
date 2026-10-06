@@ -34,9 +34,13 @@ impl PendingResidentPortHome {
             return false;
         }
         match &self.phase {
-            PortHomePhase::Admission(source) => source.resume_ip == request.resume_ip() && source.port == self.port,
+            PortHomePhase::Admission(source) => {
+                source.resume_ip == request.resume_ip() && source.port == self.port
+            }
             PortHomePhase::Running => true,
-            PortHomePhase::Completed(result) => result.resume_ip == request.resume_ip() && result.port == self.port,
+            PortHomePhase::Completed(result) => {
+                result.resume_ip == request.resume_ip() && result.port == self.port
+            }
             PortHomePhase::Withdrawn => false,
         }
     }
@@ -49,13 +53,18 @@ impl PendingResidentPortHome {
         macro_rules! retire {
             ($work:expr) => {
                 if let Err(incident) = $work {
-                    if first.is_none() { first = Some(incident); }
-                    else { crate::host_attachment::retire_panic_contained(incident); }
+                    if first.is_none() {
+                        first = Some(incident);
+                    } else {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
                 }
             };
         }
         if let Some(cancel) = self.cancellation.take() {
-            retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(cancel))));
+            retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(cancel)
+            )));
         }
         match std::mem::replace(&mut self.phase, PortHomePhase::Withdrawn) {
             PortHomePhase::Admission(source) => retire!(source.retire()),

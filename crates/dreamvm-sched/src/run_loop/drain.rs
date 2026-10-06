@@ -3942,11 +3942,107 @@ impl Scheduler {
         }
     }
 
-    /// Apply a single [`HostOp`] through the scheduler-owned process kernel.
-    ///
-    /// Split out of [`Self::drain_host_ops`] so the per-op mapping reads as a
-    /// flat `match` over the wire enum. Every arm is a thin adapter onto an
-    /// existing primitive -- no new node-state machinery lives here.
+    /// Close on the original Port home after admitting its complete link cohort.
+    /// Refusal returns the original operation; acceptance returns its executed
+    /// terminal and contained incident without authorizing effect replay.
+    #[allow(
+        dead_code,
+        clippy::result_large_err,
+        reason = "original Home dispatch joins next and refusal retains the same operation source"
+    )]
+    fn settle_original_home_port_exit(
+        &mut self,
+        call: dreamvm_port::ResidentPortCall,
+    ) -> Result<
+        (
+            dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
+            Option<Box<dyn std::any::Any + Send>>,
+        ),
+        dreamvm_port::ResidentPortCall,
+    > {
+        use dreamvm_node_substrate::selected_port_home::{
+            SelectedPortHomeResult, SelectedPortHomeTerminal,
+        };
+        use dreamvm_port::{ResidentPortCall, ResidentPortCallError, ResidentPortSettlementPlan};
+
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return Err(call);
+        };
+        let (port, reason, is_close) = match call {
+            ResidentPortCall::Close { port } => (
+                port,
+                OwnedTerm::portable_atom(Atom::known("normal")),
+                true,
+            ),
+            ResidentPortCall::Exit { port, reason } => (port, reason, false),
+            other => return Err(other),
+        };
+        let restore = |reason| {
+            if is_close {
+                ResidentPortCall::Close { port: port.clone() }
+            } else {
+                ResidentPortCall::Exit { port: port.clone(), reason }
+            }
+        };
+        let terminal = || {
+            SelectedPortHomeResult::Call(Ok(
+                SelectedPortHomeTerminal::try_new(ResidentPortSettlementPlan::Bool(true))
+                    .unwrap_or_else(|_| unreachable!("an executed close has no deferred effect")),
+            ))
+        };
+        let prepared = match dreamvm_port::prepare_port_exit_owned(
+            port.clone(), reason, &mut self.io.port_table,
+        ) {
+            Ok(dreamvm_port::SelectedPortExitPreparation::Live(prepared)) => prepared,
+            Ok(dreamvm_port::SelectedPortExitPreparation::Missing(reason)) => {
+                let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))).err();
+                let result = if is_close {
+                    SelectedPortHomeResult::Call(Err(ResidentPortCallError::Badarg))
+                } else {
+                    terminal()
+                };
+                return Ok((result, incident));
+            }
+            Err(rejected) => {
+                let (error, reason) = rejected.into_parts();
+                if error == dreamvm_port::PortIdentityError::Storage {
+                    return Err(restore(reason));
+                }
+                let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))).err();
+                return Ok((SelectedPortHomeResult::Call(Err(ResidentPortCallError::Badarg)), incident));
+            }
+        };
+        let deliveries = match crate::process_kernel::prepare_selected_port_link_cohort(
+            self.kernel.state(), &prepared, &self.runtime_helper_pid,
+        ) {
+            Ok(deliveries) => deliveries,
+            Err(()) => return Err(restore(prepared.withdraw_original_reason())),
+        };
+        let committed = prepared.commit(&handle);
+        let (closed, reason, replaced_reason) = committed.into_parts();
+        let mut first = closed.retire_port_data().err();
+        macro_rules! contain {
+            ($result:expr) => {
+                if let Err(incident) = $result {
+                    if first.is_none() {
+                        first = Some(incident);
+                    } else {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                }
+            };
+        }
+        contain!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = self.kernel.services.unregister_port(&port);
+        })));
+        for delivery in deliveries {
+            contain!(self.kernel.commit_selected_natural_port_exit(delivery));
+        }
+        contain!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))));
+        contain!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(replaced_reason))));
+        Ok((terminal(), first))
+    }
+
     /// Close the original UDP Port independently of its command caller.
     /// Reserve the complete link cohort before withdrawing the live driver.
     fn apply_classic_datagram_failure(&mut self, port: DreamPort) {

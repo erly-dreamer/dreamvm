@@ -702,3 +702,12 @@ qualifies the same resource update; acceptance publishes the original
 Connected acknowledgement through its retained FIFO credit. A BIF connect
 still uses the target-ordered link service. Both retain observer incidents
 and source retirement outside the publication loans.
+
+### Close observer containment
+
+A prepared close contains profile activation incidents and completes its
+already admitted table withdrawal. The original close result retains the
+actual journal capture verdict, observer incident, callback token, and any
+resource-close incident. The same retirement carrier attempts each source
+independently after table and heap loans end, preserving the first incident.
+Observer failure neither replays the close nor releases its sources early.
