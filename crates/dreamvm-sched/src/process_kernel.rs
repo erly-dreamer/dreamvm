@@ -7150,6 +7150,8 @@ pub(crate) struct PreparedResidentTerminalCleanupOwner {
 }
 
 pub(crate) struct PreparedResidentTerminalCleanup {
+    #[cfg(feature = "beam")]
+    classic_exit: PreparedClassicPortExitProgress,
     trace_lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
     record: Option<PreparedResidentTerminalRecord>,
     halted_reason_retirement: Option<ExitReason>,
@@ -7252,6 +7254,8 @@ impl PreparedResidentTerminalCleanup {
 
     fn empty() -> Self {
         Self {
+            #[cfg(feature = "beam")]
+            classic_exit: PreparedClassicPortExitProgress::default(),
             trace_lifecycle: None,
             record: None,
             halted_reason_retirement: None,
@@ -11371,6 +11375,17 @@ pub(crate) struct PreparedSelectedResidentTerminal {
     prepared: PreparedResidentTerminal,
 }
 
+/// Original canonical link cohort and one refused ingress source, retained in
+/// the already admitted terminal cleanup across retries. Accepted requests are
+/// withdrawn once; target homes own their original reason until retirement.
+#[cfg(feature = "beam")]
+#[derive(Default)]
+struct PreparedClassicPortExitProgress {
+    ports: Option<Vec<dreamvm_term::Port>>,
+    next: usize,
+    pending: Option<(usize, dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest)>,
+}
+
 /// One cold, guard-free global-table cleanup purpose in the existing terminal.
 /// Its bounded scan retains identities; table rows remain canonically owned.
 #[cfg(feature = "beam")]
@@ -11662,6 +11677,74 @@ impl PreparedSelectedResidentTerminal {
 
     pub(crate) fn pid(&self) -> &DreamPid {
         &self.prepared.pid
+    }
+
+    /// Transfer original process-death signals through each Port's immutable
+    /// home. Nonclassic endpoints are no-ops there and retain their existing
+    /// ordinary owner cleanup; no weak provider index selects membership.
+    #[cfg(feature = "beam")]
+    pub(crate) fn advance_classic_port_exit(
+        &mut self,
+        table: &dreamvm_port::PortTable,
+        kernel: &ProcessKernel,
+        budget: usize,
+    ) -> Result<bool, dreamvm_port::PortIdentityError> {
+        use dreamvm_node_substrate::selected_port_home::{
+            SelectedPortHomeCall, SelectedPortHomeDestination, SelectedPortHomeRequest,
+        };
+        if self.prepared.cleanup.classic_exit.ports.is_none() {
+            let ports = table.linked_ports_for_owner(self.pid())?;
+            self.prepared.cleanup.classic_exit.ports = Some(ports);
+        }
+        for _ in 0..budget {
+            if self.prepared.cleanup.classic_exit.pending.is_none() {
+                let progress = &self.prepared.cleanup.classic_exit;
+                let Some(port) = progress.ports.as_ref().and_then(|ports| ports.get(progress.next)) else {
+                    return Ok(true);
+                };
+                let port = port.clone();
+                let Some(home) = table.selected_port_home(&port)? else {
+                    self.prepared.cleanup.classic_exit.next += 1;
+                    continue;
+                };
+                let request = SelectedPortHomeRequest {
+                    port: port.clone(),
+                    resume_ip: 0,
+                    call: SelectedPortHomeCall::Call(dreamvm_port::ResidentPortCall::Exit {
+                        port,
+                        reason: self.reason().clone(),
+                    }),
+                    completion: SelectedPortHomeDestination::OwnerExit {
+                        subject: self.pid().clone(),
+                        domain: kernel.state().identity_domain().clone(),
+                    },
+                };
+                self.prepared.cleanup.classic_exit.pending = Some((home, request));
+            }
+            let (home, request) = self.prepared.cleanup.classic_exit.pending.as_ref()
+                .expect("original exit ingress remains in its prepared terminal");
+            match table.selected_port_home(&request.port)? {
+                None => {
+                    let (_, request) = self.prepared.cleanup.classic_exit.pending.take()
+                        .expect("the exact retired Port keeps its refused source");
+                    self.retain_preclose_panic(request.retire());
+                    self.prepared.cleanup.classic_exit.next += 1;
+                    continue;
+                }
+                Some(current_home) => assert_eq!(*home, current_home,
+                    "a published Port retains its original table home"),
+            }
+            let (home, request) = self.prepared.cleanup.classic_exit.pending.take()
+                .expect("qualified exit ingress remains in its prepared terminal");
+            match kernel.enqueue_selected_port_home(home, request) {
+                Ok(()) => self.prepared.cleanup.classic_exit.next += 1,
+                Err(request) => {
+                    self.prepared.cleanup.classic_exit.pending = Some((home, request));
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(false)
     }
 
     #[cfg(any(feature = "beam", test))]
@@ -12783,6 +12866,10 @@ fn finish_prepared_resident_close(
         retain_first_panic(event.retire(), &mut first);
     }
 
+    #[cfg(feature = "beam")]
+    if let Some((_, request)) = cleanup.classic_exit.pending.take() {
+        retain_first_panic(request.retire(), &mut first);
+    }
     #[cfg(feature = "beam")]
     if let Some(retirement) = cleanup.ets_clear_retirement.take() {
         retain_first_panic(retirement.retire(), &mut first);

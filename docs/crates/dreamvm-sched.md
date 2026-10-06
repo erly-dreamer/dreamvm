@@ -4698,3 +4698,15 @@ A malformed info item remains a scalar marker until the original Home checks
 port presence, so a closed port yields undefined first. Unlink removes the
 original completion caller's endpoint, independently of the connected owner,
 and retires observer sources after its table loan ends.
+
+Prepared process exit retains the original canonical Port link cohort and one
+source-carrying Home request in its existing cleanup owner. Ingress refusal
+preserves that request and its reason; acceptance withdraws it once before
+physical process retirement. Target homes qualify their actual classic seats,
+while ordinary nonclassic owner cleanup remains unchanged. Terminal takeover
+retires any unpublished request after all resident and table loans end.
+
+Immediate whole-VM halt physically sweeps each original local classic table
+at its restored dispatch boundary, including homes with no local residents.
+Ordinary owner-exit ingress is not used after halt; pending birth reservations
+keep their original cancellation and rollback authority.

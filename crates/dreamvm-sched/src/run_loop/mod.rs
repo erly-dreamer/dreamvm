@@ -4494,6 +4494,18 @@ impl Scheduler {
             );
 
             if dispatch_halted && same_slot.is_none() {
+                // Every original table retires its own actual Live seats,
+                // including homes without a local process. Sealed ordinary
+                // ingress and connected-owner snapshots are not halt authority.
+                while let Some((port, sources)) = self.io.port_table.shutdown_take_classic_port() {
+                    let unregister = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = self.kernel.services.unregister_port(&port);
+                    }));
+                    let retired = sources.retire();
+                    for incident in [unregister.err(), retired.err()].into_iter().flatten() {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                }
                 if let Some(result) = self.finish_empty_run_queue(false) {
                     return result;
                 }

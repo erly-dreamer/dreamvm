@@ -4650,8 +4650,28 @@ impl Scheduler {
         request: dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
     ) {
         use dreamvm_node_substrate::selected_port_home::{
-            SelectedPortHomeCall, SelectedPortHomeCompletion,
+            SelectedPortHomeCall, SelectedPortHomeCompletion, SelectedPortHomeDestination,
         };
+        if let SelectedPortHomeDestination::OwnerExit { subject, .. } = &request.completion {
+            let linked = self.io.port_table.classic_port_linked_to(&request.port, subject);
+            let normal = matches!(&request.call,
+                SelectedPortHomeCall::Call(dreamvm_port::ResidentPortCall::Exit { reason, .. })
+                    if reason.as_portable_atom().is_some_and(|atom| atom.as_str() == "normal"));
+            // OTP io.c:erts_deliver_port_exit ignores normal broken-link exits
+            // from a process other than the current connected owner. Bang
+            // connect changes that owner without adding an endpoint.
+            let ignored_normal = normal
+                && self.io.port_table.owner_snapshot(&request.port).ok().flatten().as_ref() != Some(subject);
+            if !linked || ignored_normal {
+                if linked {
+                    self.io.port_table.withdraw_classic_exit_link(&request.port, subject);
+                }
+                if let Err(incident) = request.retire() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return;
+            }
+        }
         let dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
             port, resume_ip, call, completion,
         } = request;

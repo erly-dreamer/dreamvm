@@ -120,7 +120,8 @@ pub struct PreparedPortClose<'table> {
     profile_activity: Arc<crate::profile_activity::PortActivityToken>,
 }
 
-/// Collection-capacity-complete authority for every port owned by one process.
+/// Collection-capacity-complete authority for nonclassic owner ports.
+/// Classic link exits travel to their original table Home independently.
 ///
 /// Preparation retains the sole mutable table borrow after reserving the
 /// complete port-key, result, and monitor-DOWN cohorts. Commit can therefore
@@ -135,7 +136,6 @@ pub struct PreparedPortOwnerClose<'table> {
     ram_ports: Vec<u64>,
     inet_ports: Vec<u64>,
     tracer_ports: Vec<u64>,
-    classic_ports: Vec<u64>,
     closed: Vec<SelectedClosedPort>,
 }
 
@@ -1874,7 +1874,6 @@ impl PreparedPortOwnerClose<'_> {
             && self.ram_ports.is_empty()
             && self.inet_ports.is_empty()
             && self.tracer_ports.is_empty()
-            && self.classic_ports.is_empty()
     }
 
     fn retain_first_incident(
@@ -1979,28 +1978,6 @@ impl PreparedPortOwnerClose<'_> {
                 port_data,
                 classic_resource: None,
                 close_incident: None,
-                observer_incident: None,
-                observer_activity: None,
-            });
-        }
-        for key in self.classic_ports.drain(..) {
-            let port_data = self.table.port_data.remove(&key);
-            let Some(ClassicPortSeat::Live { port, resource }) =
-                self.table.classic_ports.remove(&key)
-            else {
-                unreachable!("prepared classic owner close retains its live seat");
-            };
-            let owner = resource
-                .owner()
-                .expect("prepared live classic owner remains accessible");
-            self.table.drain_monitors_to_downs(key, &port, reason);
-            let close_incident = resource.close_with_reason(reason).err();
-            self.closed.push(SelectedClosedPort {
-                port,
-                owner,
-                port_data,
-                classic_resource: Some(resource),
-                close_incident,
                 observer_incident: None,
                 observer_activity: None,
             });
@@ -4081,6 +4058,17 @@ impl PortTable {
         })
     }
 
+    /// Borrow the exact original live classic seat and its actual endpoint.
+    /// A closed backing descriptor does not withdraw the canonical Port seat.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn classic_port_linked_to(&self, port: &DreamPort, owner: &DreamPid) -> bool {
+        port.local_parts(&self.identity_domain).is_some_and(|id| {
+            matches!(self.classic_ports.get(&id), Some(ClassicPortSeat::Live { port: original, .. }) if original == port)
+                && self.id_gen.selected_port_linked_to(id, owner)
+        })
+    }
+
     /// Consume one original process-death link after its normal signal is
     /// ignored by a different connected owner. This is the original graph
     /// endpoint withdrawal, not a new port callback or observer operation.
@@ -5384,43 +5372,17 @@ impl PortTable {
                 .filter(|(_, (_, _, port_owner, _))| port_owner == owner)
                 .map(|(key, _)| *key),
         );
-        let classic_count = self
-            .classic_ports
-            .values()
-            .filter(|seat| match seat {
-                ClassicPortSeat::Live { resource, .. } => resource.owner().as_ref() == Some(owner),
-                ClassicPortSeat::Pending { .. } => false,
-            })
-            .count();
-        let mut classic_ports = Vec::new();
-        classic_ports
-            .try_reserve_exact(classic_count)
-            .map_err(|_| PortIdentityError::Storage)?;
-        classic_ports.extend(
-            self.classic_ports
-                .iter()
-                .filter_map(|(key, seat)| match seat {
-                    ClassicPortSeat::Live { resource, .. }
-                        if resource.owner().as_ref() == Some(owner) =>
-                    {
-                        Some(*key)
-                    }
-                    _ => None,
-                }),
-        );
         let close_count = os_ports
             .len()
             .checked_add(ram_ports.len())
             .and_then(|count| count.checked_add(inet_ports.len()))
             .and_then(|count| count.checked_add(tracer_ports.len()))
-            .and_then(|count| count.checked_add(classic_ports.len()))
             .ok_or(PortIdentityError::Storage)?;
         let down_count = os_ports
             .iter()
             .chain(&ram_ports)
             .chain(&inet_ports)
             .chain(&tracer_ports)
-            .chain(&classic_ports)
             .try_fold(0_usize, |count, key| {
                 count.checked_add(self.monitored_by.get(key).map_or(0, Vec::len))
             })
@@ -5436,7 +5398,6 @@ impl PortTable {
             ram_ports,
             inet_ports,
             tracer_ports,
-            classic_ports,
             closed,
         })
     }
@@ -5606,6 +5567,33 @@ impl PortTable {
             PreparedPortOwnerClose::retain_first_incident(&mut incident, retired);
         }
         Ok(incident)
+    }
+
+    /// Withdraw one actual classic Live seat during whole-VM halt.
+    /// No identity minting, owner lookup, cohort allocation or DOWN publication
+    /// is required. Pending births retain their existing rollback authority.
+    /// Retire the returned owners after this table loan ends, before taking
+    /// the next seat. This also works after the VM identity domain is sealed.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn shutdown_take_classic_port(&mut self) -> Option<(DreamPort, SelectedPortRetirement)> {
+        let key = self.classic_ports.iter().find_map(|(key, seat)| {
+            matches!(seat, ClassicPortSeat::Live { .. }).then_some(*key)
+        })?;
+        let Some(ClassicPortSeat::Live { port, resource }) = self.classic_ports.remove(&key) else {
+            unreachable!("the physical halt scan retains the same classic Live seat");
+        };
+        let port_data = self.port_data.remove(&key);
+        self.monitored_by.remove(&key);
+        self.id_gen.retire_selected_port(key);
+        let close_incident = resource.close_with_reason(&normal_owned_down_reason()).err();
+        Some((port, SelectedPortRetirement {
+            port_data,
+            classic_resource: Some(resource),
+            close_incident,
+            observer_incident: None,
+            observer_activity: None,
+        }))
     }
 
     /// Transfer port ownership to a new process (`port_connect/2`).

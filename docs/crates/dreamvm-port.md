@@ -711,3 +711,11 @@ actual journal capture verdict, observer incident, callback token, and any
 resource-close incident. The same retirement carrier attempts each source
 independently after table and heap loans end, preserving the first incident.
 Observer failure neither replays the close nor releases its sources early.
+
+Classic process-death signals qualify the actual original link endpoint at
+the immutable table Home. Normal exits from a PID other than the current
+connected owner remove that endpoint without closing the driver, as specified
+by OTP `io.c:erts_deliver_port_exit`. Ordinary owner cleanup excludes classic
+seats; it cannot close an unlinked owner introduced by bang connect. Whole-VM
+halt instead withdraws every local classic Live seat without minting identities
+or publishing DOWN, then retires the original sources outside the table loan.

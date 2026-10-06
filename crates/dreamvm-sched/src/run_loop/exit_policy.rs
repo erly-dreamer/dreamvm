@@ -701,6 +701,25 @@ impl Scheduler {
                 self.schedule_timer_wake(delay);
                 return None;
             }
+            // Keep the exact original Home request in this prepared close on
+            // ingress refusal. Earlier accepted endpoints cannot be replayed.
+            let classic_ready = prepared.advance_classic_port_exit(
+                &self.io.port_table, &self.kernel, 64,
+            );
+            let classic_ready = match classic_ready {
+                Ok(ready) => ready,
+                Err(dreamvm_port::PortIdentityError::Storage) => false,
+                Err(failure) => panic!("prepared owner exit retains local Port identities: {failure:?}"),
+            };
+            if !classic_ready {
+                let next_attempt = prepared.retry_attempt().saturating_add(1);
+                let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt);
+                self.kernel.park_prepared_selected_owner_exit_retry(
+                    prepared, next_attempt, dreamvm_timer::now_ms().saturating_add(delay),
+                );
+                self.schedule_timer_wake(delay);
+                return None;
+            }
             let port_cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.close_owned_ports_with_reason(&pid, prepared.reason())
             }));
@@ -842,6 +861,25 @@ impl Scheduler {
                     prepared,
                     next_attempt,
                     dreamvm_timer::now_ms().saturating_add(delay),
+                );
+                self.schedule_timer_wake(delay);
+                return None;
+            }
+            // Keep the exact original Home request in this prepared close on
+            // ingress refusal. Earlier accepted endpoints cannot be replayed.
+            let classic_ready = prepared.advance_classic_port_exit(
+                &self.io.port_table, &self.kernel, 64,
+            );
+            let classic_ready = match classic_ready {
+                Ok(ready) => ready,
+                Err(dreamvm_port::PortIdentityError::Storage) => false,
+                Err(failure) => panic!("prepared owner exit retains local Port identities: {failure:?}"),
+            };
+            if !classic_ready {
+                let next_attempt = prepared.retry_attempt().saturating_add(1);
+                let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt);
+                self.kernel.park_prepared_selected_owner_exit_retry(
+                    prepared, next_attempt, dreamvm_timer::now_ms().saturating_add(delay),
                 );
                 self.schedule_timer_wake(delay);
                 return None;
