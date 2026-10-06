@@ -140,6 +140,7 @@ async fn await_initialization(
     match ack {
         InitAck::Ready => Ok(receipt),
         InitAck::Failed { cleanup } => {
+            drop(receipt);
             let cleanup = cleanup.ok_or(SelectedNativeChildFailure::Interrupted)?;
             let reason = cleanup
                 .wait_reason()
@@ -148,6 +149,7 @@ async fn await_initialization(
             Err(SelectedNativeChildFailure::Reason(reason))
         }
         InitAck::FactoryPanicked { message, cleanup } => {
+            drop(receipt);
             if let Some(cleanup) = cleanup {
                 cleanup.wait().await;
             }

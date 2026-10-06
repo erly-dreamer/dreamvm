@@ -77,9 +77,17 @@ impl PendingResidentNativeSpawn {
                 match prepared {
                     Ok(Ok(prepared)) => {
                         let (request, reply) = SpawnChildRequest::new_async(prepared.plan);
-                        if source.spawner.send_linked(request).is_err() {
+                        if let Err(error) = source.spawner.send_linked(request) {
+                            let error = match error {
+                                crate::ChildRequestSendError::RequesterGone => {
+                                    crate::ChildAdmissionError::RequesterGone
+                                }
+                                crate::ChildRequestSendError::SchedulerGone => {
+                                    crate::ChildAdmissionError::VmStopped
+                                }
+                            };
                             Err(NativeSpawnFailure::Child(
-                                SelectedNativeChildFailure::Interrupted,
+                                SelectedNativeChildFailure::Admission(Box::new(error)),
                             ))
                         } else {
                             match reply.await {
@@ -209,8 +217,8 @@ pub(crate) fn prepare_native_spawn_output<'source>(
     dreamvm_nif::SelectedEncodeFailure<NativeSpawnOutput<'source>>,
 > {
     use crate::SelectedNativeChildFailure as ChildFailure;
-    let output = if ready_failure.is_some() {
-        NativeSpawnOutput::FailureAtom("init_interrupted")
+    let output = if let Some(error) = ready_failure {
+        native_ready_failure_output(error)
     } else {
         match outcome {
             Ok(claim) => NativeSpawnOutput::Success(claim.pid().clone()),
@@ -239,35 +247,67 @@ pub(crate) fn prepare_native_spawn_output<'source>(
                 NativeSpawnOutput::FailureReason(reason.clone())
             }
             Err(NativeSpawnFailure::Child(ChildFailure::Admission(error))) => {
-                if let Some(crate::ChildAdmissionError::Name {
-                    existing: Some(dreamvm_process::RegName::Pid(pid)),
-                    ..
-                }) = error.downcast_ref::<crate::ChildAdmissionError>()
-                {
-                    NativeSpawnOutput::AlreadyStarted(pid.clone())
-                } else {
-                    NativeSpawnOutput::FailureAtom("system_limit")
-                }
+                native_admission_failure_output(error)
             }
             Err(NativeSpawnFailure::Child(ChildFailure::Timeout(_))) => {
                 NativeSpawnOutput::FailureAtom("timeout")
             }
-            Err(NativeSpawnFailure::Child(ChildFailure::FactoryPanicked(_))) => {
-                NativeSpawnOutput::FailureAtom("factory_panicked")
+            Err(NativeSpawnFailure::Child(ChildFailure::FactoryPanicked(message))) => {
+                NativeSpawnOutput::PanicReason(message.clone())
             }
-            Err(NativeSpawnFailure::Child(ChildFailure::Interrupted | ChildFailure::Ready(_))) => {
-                NativeSpawnOutput::FailureAtom("init_interrupted")
+            Err(NativeSpawnFailure::Child(ChildFailure::Interrupted)) => {
+                NativeSpawnOutput::FailureAtom("shutdown")
+            }
+            Err(NativeSpawnFailure::Child(ChildFailure::Ready(error))) => {
+                native_ready_failure_output(error)
             }
         }
     };
     dreamvm_nif::SelectedEncodeRecipe::try_from_owned(output)
 }
 
+fn native_ready_failure_output(error: &crate::ChildReadyError) -> NativeSpawnOutput<'static> {
+    NativeSpawnOutput::FailureAtom(match error {
+        crate::ChildReadyError::LinkFailed => "noproc",
+        _ => "shutdown",
+    })
+}
+
+fn native_admission_failure_output(error: &crate::ChildSpawnError) -> NativeSpawnOutput<'static> {
+    use crate::ChildAdmissionError as Admission;
+    match error.downcast_ref::<Admission>() {
+        Some(Admission::ProcessLimit | Admission::AtomLimit) => {
+            NativeSpawnOutput::FailureAtom("system_limit")
+        }
+        Some(Admission::Name {
+            reason: dreamvm_process::NameRegError::NameAlreadyRegistered,
+            existing: Some(dreamvm_process::RegName::Pid(pid)),
+            ..
+        }) => NativeSpawnOutput::AlreadyStarted(pid.clone()),
+        Some(Admission::Name {
+            reason: dreamvm_process::NameRegError::NameAlreadyRegistered,
+            existing: Some(dreamvm_process::RegName::Port(port)),
+            ..
+        }) => NativeSpawnOutput::AlreadyStartedPort(port.clone()),
+        Some(Admission::RequesterGone | Admission::LinkFailed) => {
+            NativeSpawnOutput::FailureAtom("noproc")
+        }
+        Some(Admission::VmStopped | Admission::ActivationFailed) => {
+            NativeSpawnOutput::FailureAtom("shutdown")
+        }
+        Some(Admission::UnboundLink) => NativeSpawnOutput::FailureAtom("badarg"),
+        _ => NativeSpawnOutput::FailureText(error.to_string()),
+    }
+}
+
 pub(crate) enum NativeSpawnOutput<'source> {
     Success(dreamvm_term::Pid),
     FailureAtom(&'static str),
     FailureReason(OwnedTerm),
+    FailureText(String),
+    PanicReason(String),
     AlreadyStarted(dreamvm_term::Pid),
+    AlreadyStartedPort(dreamvm_term::Port),
     UnknownType {
         type_name: &'source erly_symbols::Atom,
         known: &'source [erly_symbols::Atom],
@@ -327,6 +367,17 @@ impl dreamvm_nif::Encode for NativeSpawnOutput<'_> {
             Self::Success(pid) => pid.encode_selected(context)?,
             Self::FailureAtom(reason) => context.atom(erly_symbols::Atom::known(reason))?,
             Self::FailureReason(reason) => reason.encode_selected(context)?,
+            Self::FailureText(message) => context.binary(message.as_bytes().to_vec())?,
+            Self::PanicReason(message) => {
+                let tag = context.atom(erly_symbols::Atom::known("rust_panic"))?;
+                let message = context.binary(message.as_bytes().to_vec())?;
+                context.tuple(&[tag, message])?
+            }
+            Self::AlreadyStartedPort(port) => {
+                let tag = context.atom(erly_symbols::Atom::known("already_started"))?;
+                let port = port.encode_selected(context)?;
+                context.tuple(&[tag, port])?
+            }
             Self::UnknownType { .. } => unreachable!("unknown exception encoded above"),
             Self::AlreadyStarted(pid) => {
                 let tag = context.atom(erly_symbols::Atom::known("already_started"))?;
