@@ -101,17 +101,15 @@ impl SelectedPortHomeCall {
                 }
                 retire!(grant);
                 retire!(wait);
-                if let Some(outcome) = outcome {
-                    if let Err(incident) = outcome.retire() {
-                        if first.is_none() {
-                            first = Some(incident);
-                        } else if let Err(replacement) =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                drop(incident)
-                            }))
-                        {
-                            std::mem::forget(replacement);
-                        }
+                if let Some(outcome) = outcome
+                    && let Err(incident) = outcome.retire()
+                {
+                    if first.is_none() {
+                        first = Some(incident);
+                    } else if let Err(replacement) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                    {
+                        std::mem::forget(replacement);
                     }
                 }
                 retire!(prepared);

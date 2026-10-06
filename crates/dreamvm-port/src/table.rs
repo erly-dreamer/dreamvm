@@ -783,6 +783,14 @@ impl PreparedPortConnect {
     /// # Errors
     /// Returns the original dormant token if the classic provider closed or
     /// its exact delivery registration disappeared before owner publication.
+    ///
+    /// # Panics
+    /// Panics if a prepared bang loses its original queue credit or commits
+    /// against another table. Profile observers may also panic during activation.
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the original prepared token without another allocation"
+    )]
     pub fn commit(self, table: &mut PortTable) -> Result<bool, Self> {
         if self.target_profiled.is_none()
             && let Some(ClassicPortSeat::Live { resource, .. }) =
