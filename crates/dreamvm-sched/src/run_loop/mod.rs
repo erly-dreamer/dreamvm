@@ -162,6 +162,7 @@ enum SelectedClassicPostlease {
     Primitive(dreamvm_term::Pid),
     Birth(dreamvm_term::Pid),
     Datagram(dreamvm_term::Pid),
+    PortHome(dreamvm_term::Pid),
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -183,6 +184,7 @@ enum PendingResidentMaterializationAttempt {
     },
     SpawnPostpublication(crate::process_kernel::PreparedRunningProcessBifContainment),
     ClassicBirthPostlease(crate::task::PendingResidentClassicBirth),
+    PortHomePostlease(crate::port_home_operation::PendingResidentPortHome),
     PrimitiveConnectPostlease(crate::primitive_port_connect::PendingResidentPrimitivePortConnect),
     ClassicDatagramPostlease(crate::classic_datagram::PendingResidentClassicDatagram),
     ClassicDatagramSendPostlease(crate::task::PendingResidentSend),
@@ -1386,6 +1388,10 @@ fn settle_running_non_send_materialization<'scope>(
                     )
                 }
             }
+        }
+        PendingResidentMaterialization::PortHome(pending) => {
+            // The source crosses Home ingress only after this exact lease ends.
+            PendingResidentMaterializationAttempt::PortHomePostlease(pending)
         }
         PendingResidentMaterialization::ClassicDatagram(pending) => {
             match active_kernel.settle_running_classic_datagram(task, heap_scope, pending) {
@@ -5730,6 +5736,13 @@ impl Scheduler {
                                     selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Primitive(erl_pid.clone())));
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
+                                PendingResidentMaterializationAttempt::PortHomePostlease(pending) => {
+                                    task.pending_resident_materialization.set(Some(
+                                        PendingResidentMaterialization::PortHome(pending)));
+                                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                    selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::PortHome(erl_pid.clone())));
+                                    finish_slot!(RunResult::Waiting(erl_pid));
+                                }
                                 PendingResidentMaterializationAttempt::ClassicBirthPostlease(pending) => {
                                     task.pending_resident_materialization.set(Some(
                                         PendingResidentMaterialization::ClassicBirth(pending)));
@@ -10037,6 +10050,10 @@ impl Scheduler {
 
             if let Some(callback) = selected_classic_birth_callback.borrow_mut().take() {
                 let (pid, progress) = match callback {
+                    SelectedClassicPostlease::PortHome(pid) => {
+                        let progress = self.kernel.advance_selected_port_home(&pid);
+                        (pid, progress)
+                    }
                     SelectedClassicPostlease::Primitive(pid) => {
                         let progress = self.kernel.advance_selected_primitive_port_connect(&pid);
                         (pid, progress)

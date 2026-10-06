@@ -70484,6 +70484,72 @@ impl ProcessKernel {
 
     /// Advance the original primitive caller only after its previous lease ends.
     #[cfg(feature = "beam")]
+    pub(crate) fn advance_selected_port_home(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Option<std::thread::Result<bool>> {
+        use crate::port_home_operation::PortHomePhase as Phase;
+        use crate::task::PendingResidentMaterialization as Purpose;
+        if self.resident_has_pending_owner_exit(pid) {
+            return Some(Ok(false));
+        }
+        let mut pending = self.with_beam_task_mut(pid, |task| {
+            let Some(Purpose::PortHome(pending)) = task.pending_resident_materialization.as_ref()
+            else {
+                return None;
+            };
+            if pending.request.is_some() && !pending.validates(&task.interp) {
+                return None;
+            }
+            match task.pending_resident_materialization.take() {
+                Some(Purpose::PortHome(pending)) => Some(pending),
+                _ => unreachable!("the original Home purpose was qualified"),
+            }
+        })??;
+        if pending.request.is_none() {
+            return Some(pending.retire_after_lease().map(|()| true));
+        }
+        let home = pending.home;
+        let phase = std::mem::replace(&mut pending.phase, Phase::Running);
+        let source = match phase {
+            Phase::Admission(source) => Some(source),
+            phase => {
+                pending.phase = phase;
+                None
+            }
+        };
+        self.with_beam_task_mut(pid, |task| {
+            task.pending_resident_materialization
+                .set(Some(Purpose::PortHome(pending)));
+        })
+        .expect("the original owner retains its purpose before ingress publication");
+        let Some(source) = source else {
+            return Some(Ok(false));
+        };
+        if let Err(source) = self.enqueue_selected_port_home(home, source) {
+            let mut source = Some(source);
+            self.with_beam_task_mut(pid, |task| {
+                let Some(Purpose::PortHome(pending)) =
+                    task.pending_resident_materialization.as_mut()
+                else {
+                    return;
+                };
+                if matches!(&pending.phase, Phase::Running) {
+                    pending.phase =
+                        Phase::Admission(source.take().expect("one refused Home input"));
+                }
+            });
+            if let Some(source) = source {
+                return Some(source.retire().map(|()| false));
+            }
+            return Some(Ok(true));
+        }
+        self.with_resident_mut(pid, |process| process.status = ProcessStatus::TrapWaiting)
+            .expect("accepted Home ingress retains the original parked owner");
+        Some(Ok(false))
+    }
+
+    #[cfg(feature = "beam")]
     pub(crate) fn advance_selected_primitive_port_connect(
         &mut self,
         pid: &DreamPid,

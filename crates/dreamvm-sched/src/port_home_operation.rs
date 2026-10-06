@@ -11,15 +11,15 @@ pub(crate) enum PortHomePhase {
     Running,
     /// The original lane's sole result, never a request for effect replay.
     Completed(SelectedPortHomeCompletion),
-    /// Terminal has consumed the original call, or cancellation withdrew it.
+    /// Terminal has consumed the original call, or its caller withdrew it.
     Withdrawn,
 }
 
 pub(crate) struct PendingResidentPortHome {
     pub(crate) port: dreamvm_term::Port,
+    pub(crate) home: usize,
     pub(crate) request: Option<dreamvm_interp::ResidentPortSettlementRequest>,
     pub(crate) phase: PortHomePhase,
-    pub(crate) cancellation: Option<dreamvm_resources::cancel::CancelOnDrop>,
 }
 
 impl PendingResidentPortHome {
@@ -46,8 +46,8 @@ impl PendingResidentPortHome {
     }
 
     /// Withdraw only outside every original resident, heap and table loan.
-    /// Cancellation prevents a not-yet-accepted target effect; an already
-    /// accepted callback owns its ordinary completion and is not undone.
+    /// Withdrawal retires an unqueued input or a returned result. The accepted
+    /// Home input has independent signal custody and is never undone.
     pub(crate) fn retire_after_lease(mut self) -> std::thread::Result<()> {
         let mut first = None;
         macro_rules! retire {
@@ -60,11 +60,6 @@ impl PendingResidentPortHome {
                     }
                 }
             };
-        }
-        if let Some(cancel) = self.cancellation.take() {
-            retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || drop(cancel)
-            )));
         }
         match std::mem::replace(&mut self.phase, PortHomePhase::Withdrawn) {
             PortHomePhase::Admission(source) => retire!(source.retire()),

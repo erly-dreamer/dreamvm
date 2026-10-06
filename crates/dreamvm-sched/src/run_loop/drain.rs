@@ -4147,6 +4147,142 @@ impl Scheduler {
         Ok((result, incident))
     }
 
+    #[allow(clippy::result_large_err, reason = "refusal retains the original Home FIFO head")]
+    fn settle_original_home_port_connect(
+        &mut self,
+        port: &DreamPort,
+        call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
+    ) -> Result<(dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
+        Option<Box<dyn std::any::Any + Send>>),
+        dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall> {
+        use dreamvm_node_substrate::selected_port_home::{SelectedPortHomeCall as Call,
+            SelectedPortHomeResult as ResultCall, SelectedPortHomeTerminal};
+        use dreamvm_resources::inet_control::{SelectedPrimitivePortConnectAck as Ack,
+            SelectedPrimitivePortConnectOutcome as Outcome};
+        use dreamvm_port::{ResidentPortCall, ResidentPortCallError, ResidentPortSettlementPlan};
+        use std::future::Future;
+        let terminal = || ResultCall::Call(Ok(SelectedPortHomeTerminal::try_new(
+            ResidentPortSettlementPlan::Bool(true)).unwrap_or_else(|_| unreachable!("executed connect has no deferred effect"))));
+        let call = match call {
+            Call::Call(ResidentPortCall::Connect { port: original, new_owner }) => {
+                let restore = || Call::Call(ResidentPortCall::Connect {port: original.clone(), new_owner: new_owner.clone()});
+                let mut prepared = match self.io.port_table.prepare_port_connect(&original, new_owner.clone()) {
+                    Ok(Some(prepared)) => prepared,
+                    Ok(None) => return Ok((ResultCall::Call(Err(ResidentPortCallError::Badarg)), None)),
+                    Err(dreamvm_port::PortIdentityError::Storage) => return Err(restore()),
+                    Err(_) => return Ok((ResultCall::Call(Err(ResidentPortCallError::Badarg)), None)),
+                };
+                if !prepared.requires_target_service() {
+                    match prepared.commit(&mut self.io.port_table) {
+                        Ok(_) => return Ok((terminal(), None)),
+                        Err(prepared) => {
+                            drop(prepared);
+                            return Err(restore());
+                        }
+                    }
+                }
+                let (ack, wait) = Ack::channel();
+                let grant = match prepared.prepare_target_grant(ack) {
+                    Ok(grant) => grant,
+                    Err(ack) => {
+                        drop(ack); drop(wait); drop(prepared);
+                        return Err(restore());
+                    }
+                };
+                Call::ConnectAwait { prepared, grant: Some(grant), wait, outcome: None, incident: None }
+            }
+            Call::BangConnect { connected, new_owner } => {
+                let restore = || Call::BangConnect { connected: connected.clone(), new_owner: new_owner.clone() };
+                let owner = match self.io.port_table.owner_snapshot(port) {
+                    Ok(Some(owner)) => owner,
+                    Ok(None) => return Ok((terminal(), None)),
+                    Err(_) => return Ok((terminal(), None)),
+                };
+                if owner != connected {
+                    let reason = OwnedTerm::portable_atom(Atom::known("badsig"));
+                    let delivery = match self.kernel.state().prepare_resident_port_exit(
+                        &owner, &connected, port,
+                        dreamvm_process::PreparedResidentPortExitReason::Abnormal(&reason)) {
+                        dreamvm_process::PreparedResidentPortExit::Ready(delivery) => Some(delivery),
+                        dreamvm_process::PreparedResidentPortExit::Missing => None,
+                        dreamvm_process::PreparedResidentPortExit::Retry => return Err(restore()),
+                    };
+                    let incident = delivery.and_then(|delivery|
+                        self.kernel.commit_selected_natural_port_exit(delivery).err());
+                    return Ok((terminal(), incident));
+                }
+                let mut prepared = match self.io.port_table.prepare_port_bang_connect(port, &connected, new_owner.clone()) {
+                    Ok(Some(prepared)) => prepared,
+                    Ok(None) => return Ok((terminal(), None)),
+                    Err(dreamvm_port::PortIdentityError::Storage) => return Err(restore()),
+                    Err(_) => return Ok((terminal(), None)),
+                };
+                let outcome = prepared.commit_bang_at_home(&mut self.io.port_table);
+                if outcome.accepted { prepared.finish_target_publication(&mut self.io.port_table); }
+                let mut incident = outcome.incident;
+                if let Err(later) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(prepared))) {
+                    if incident.is_none() { incident = Some(later); }
+                    else { crate::host_attachment::retire_panic_contained(later); }
+                }
+                return Ok((terminal(), incident));
+            }
+            call => call,
+        };
+        let Call::ConnectAwait { mut prepared, mut grant, mut wait, mut outcome, mut incident } = call else {
+            return Err(call);
+        };
+        if let Some(original_grant) = grant.take() {
+            match self.kernel.state().prepare_resident_delivery_route(prepared.target()) {
+                Err(_) => {
+                    return Err(Call::ConnectAwait { prepared, grant: Some(original_grant), wait, outcome, incident });
+                }
+                Ok(None) => {
+                    outcome = Some(Outcome::default());
+                    drop(original_grant);
+                }
+                Ok(Some(route)) => match route.prepare_primitive_port_connect_grant(original_grant) {
+                    Err((route, original_grant)) => {
+                        drop(route);
+                        return Err(Call::ConnectAwait { prepared, grant: Some(original_grant), wait, outcome, incident });
+                    }
+                    Ok(delivery) => {
+                        let publication = self.kernel.with_resident_owner(|owner|
+                            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery));
+                        if let Err(later) = publication {
+                            if incident.is_none() { incident = Some(later); }
+                            else { crate::host_attachment::retire_panic_contained(later); }
+                        }
+                    }
+                }
+            }
+        }
+        if outcome.is_none() {
+            struct HomeConnectWake(Arc<tokio::sync::Notify>);
+            impl std::task::Wake for HomeConnectWake {
+                fn wake(self: Arc<Self>) { self.0.notify_one(); }
+                fn wake_by_ref(self: &Arc<Self>) { self.0.notify_one(); }
+            }
+            let waker = std::task::Waker::from(Arc::new(HomeConnectWake(Arc::clone(&self.io.sched_inbox_notify))));
+            let mut context = std::task::Context::from_waker(&waker);
+            match std::pin::Pin::new(&mut wait).poll(&mut context) {
+                std::task::Poll::Pending => return Err(Call::ConnectAwait { prepared, grant, wait, outcome, incident }),
+                std::task::Poll::Ready(result) => outcome = Some(result),
+            }
+        }
+        let result = outcome.as_ref().expect("same wait produced an outcome");
+        let accepted = result.accepted;
+        if accepted {
+            prepared.finish_target_outcome(result);
+            prepared.finish_target_publication(&mut self.io.port_table);
+        }
+        let sources = Call::ConnectAwait { prepared, grant, wait, outcome, incident: None };
+        if let Err(later) = sources.retire() {
+            if incident.is_none() { incident = Some(later); }
+            else { crate::host_attachment::retire_panic_contained(later); }
+        }
+        Ok((if accepted { terminal() } else { ResultCall::Call(Err(ResidentPortCallError::Badarg)) }, incident))
+    }
+
     fn apply_original_home_port_request(
         &mut self,
         request: dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
@@ -4155,16 +4291,38 @@ impl Scheduler {
             SelectedPortHomeCall, SelectedPortHomeCompletion,
         };
         let dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
-            port, resume_ip, call, completion, cancellation,
+            port, resume_ip, call, completion,
         } = request;
         let call = match call {
+            call @ (SelectedPortHomeCall::Call(dreamvm_port::ResidentPortCall::Connect { .. })
+                | SelectedPortHomeCall::ConnectAwait { .. }
+                | SelectedPortHomeCall::BangConnect { .. }) => {
+                match self.settle_original_home_port_connect(&port, call) {
+                    Err(call) => {
+                        self.kernel.retain_pending_port_home(
+                            dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                                port, resume_ip, call, completion,
+                            });
+                        self.arm_selected_native_continuation_retry();
+                    }
+                    Ok((result, incident)) => {
+                        let result = SelectedPortHomeCompletion { port, resume_ip, result, incident };
+                        if let Err(rejected) = completion.send_recovering(
+                            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result)) {
+                            rejected.into_op().reject_process_gone();
+                        }
+                        drop(completion);
+                    }
+                }
+                return;
+            }
             SelectedPortHomeCall::Call(call @ (dreamvm_port::ResidentPortCall::Close { .. }
                 | dreamvm_port::ResidentPortCall::Exit { .. }
                 | dreamvm_port::ResidentPortCall::SetData { .. })) => call,
             call => {
                 self.kernel.retain_pending_port_home(
                     dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
-                        port, resume_ip, call, completion, cancellation,
+                        port, resume_ip, call, completion,
                     });
                 // Other operation branches remain inactive until their original
                 // source and executed terminal joins are installed.
@@ -4183,7 +4341,7 @@ impl Scheduler {
                 self.kernel.retain_pending_port_home(
                     dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
                         port, resume_ip, call: SelectedPortHomeCall::Call(call),
-                        completion, cancellation,
+                        completion,
                     });
                 self.arm_selected_native_continuation_retry();
                 return;
@@ -4198,7 +4356,6 @@ impl Scheduler {
         // These capabilities contain no table or callback source. The sole
         // executed result has transferred or retired outside owner loans.
         drop(completion);
-        drop(cancellation);
     }
 
     fn apply_host_op(&mut self, op: HostOp) {

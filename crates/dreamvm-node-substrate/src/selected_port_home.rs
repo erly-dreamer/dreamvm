@@ -10,7 +10,6 @@ use dreamvm_port::{
     ResidentPortCall, ResidentPortCallError, ResidentPortCommandPolicy, ResidentPortControlError,
     ResidentPortReturnRole, ResidentPortSettlementPlan,
 };
-use dreamvm_resources::cancel::CancelToken;
 use dreamvm_term::{OwnedTerm, Port};
 
 /// Existing selected call source, or the byte-valued control callback input.
@@ -18,6 +17,11 @@ use dreamvm_term::{OwnedTerm, Port};
 #[must_use = "an original home operation must execute or retire after leases"]
 pub enum SelectedPortHomeCall {
     Call(ResidentPortCall),
+    /// Original bang command scalars; the caller retains its message result.
+    BangConnect {
+        connected: dreamvm_term::Pid,
+        new_owner: dreamvm_term::Pid,
+    },
     /// The target checks its driver capability before traversing original iodata.
     CommandSource {
         data: OwnedTerm,
@@ -35,13 +39,14 @@ pub enum SelectedPortHomeCall {
         grant: Option<dreamvm_resources::inet_control::SelectedPrimitivePortConnectGrant>,
         wait: dreamvm_resources::inet_control::SelectedPrimitivePortConnectWait,
         outcome: Option<dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome>,
+        incident: Option<Box<dyn std::any::Any + Send>>,
     },
 }
 
 impl SelectedPortHomeCall {
     fn matches_port(&self, port: &Port) -> bool {
         match self {
-            Self::Control { .. } | Self::CommandSource { .. } => true,
+            Self::Control { .. } | Self::CommandSource { .. } | Self::BangConnect { .. } => true,
             Self::ConnectAwait { prepared, .. } => prepared.port() == port,
             Self::Call(call) => match call {
                 ResidentPortCall::Command { port: original, .. }
@@ -69,6 +74,7 @@ impl SelectedPortHomeCall {
     pub fn retire(self) -> std::thread::Result<()> {
         match self {
             Self::Call(call) => call.retire(),
+            Self::BangConnect { .. } => Ok(()),
             Self::CommandSource { data, .. } => {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data)))
             }
@@ -80,8 +86,9 @@ impl SelectedPortHomeCall {
                 grant,
                 wait,
                 outcome,
+                incident,
             } => {
-                let mut first = None;
+                let mut first = incident;
                 macro_rules! retire {
                     ($source:expr) => {
                         if let Err(incident) =
@@ -128,7 +135,6 @@ pub struct SelectedPortHomeRequest {
     pub resume_ip: usize,
     pub call: SelectedPortHomeCall,
     pub completion: ResidentHostEffects,
-    pub cancellation: CancelToken,
 }
 
 impl std::fmt::Debug for SelectedPortHomeRequest {
@@ -173,7 +179,6 @@ impl SelectedPortHomeRequest {
             port,
             call,
             completion,
-            cancellation,
             ..
         } = self;
         let mut first = call.retire().err();
@@ -193,7 +198,6 @@ impl SelectedPortHomeRequest {
             };
         }
         retire!(completion);
-        retire!(cancellation);
         retire!(port);
         first.map_or(Ok(()), Err)
     }
