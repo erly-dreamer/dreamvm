@@ -113,7 +113,9 @@ impl crate::classic_port::ClassicPortResource {
                 None
             }
         };
-        let deferred = if error.is_none() && how.is_some() && how != Some(std::net::Shutdown::Read)
+        let deferred = if let Some(direction) = how
+            && error.is_none()
+            && direction != std::net::Shutdown::Read
         {
             let socket = crate::tcp::lookup_socket(&resource).ok_or(())?;
             let notice = self
@@ -126,7 +128,7 @@ impl crate::classic_port::ClassicPortResource {
                 .map_err(|_| ())?;
             Some(crate::resource::PreparedDeferredShutdown::new(
                 socket.downgrade(),
-                how.expect("validated direction"),
+                direction,
                 notice,
             ))
         } else {

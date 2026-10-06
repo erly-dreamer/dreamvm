@@ -70586,7 +70586,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // their selected provider; canonical Ports use the sole table owner.
         if module_name == "gen_udp"
             && func_name == "send"
-            && matches!(arity, 2 | 3 | 4 | 5)
+            && matches!(arity, 2..=5)
             && self
                 .proc_ctx
                 .as_ref()

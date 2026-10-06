@@ -1380,8 +1380,8 @@ pub(crate) fn socket_driver_is_connected(inner: &SocketInner) -> bool {
         .io_terminal
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    !inner.closed.load(std::sync::atomic::Ordering::Acquire)
-        && !(terminal.read_closed && terminal.write_closed)
+    !(inner.closed.load(std::sync::atomic::Ordering::Acquire)
+        || terminal.read_closed && terminal.write_closed)
 }
 
 /// Recheck the actual driver queue under its existing scalar lock before effect.
