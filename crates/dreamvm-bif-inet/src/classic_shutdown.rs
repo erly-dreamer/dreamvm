@@ -24,6 +24,10 @@ pub struct PreparedClassicShutdownCallback {
 }
 impl PreparedClassicShutdownCallback {
     /// Execute only the admitted original effect and return its owned reply.
+    ///
+    /// # Panics
+    /// Panics if an internally prepared success callback lacks its qualified
+    /// connected source or validated shutdown direction.
     pub fn execute(mut self) -> Vec<u8> {
         let result = match self.error.take() {
             Some(error) => Err(error),
@@ -47,6 +51,7 @@ impl crate::classic_port::ClassicPortResource {
     /// # Errors
     /// Returns source-preserving storage or deferred-output refusal before effect.
     #[doc(hidden)]
+    #[allow(clippy::result_unit_err, reason = "internal admission refusal retains the original Home request")]
     pub fn prepare_control_shutdown(&self, operation: u32, data: &[u8])
         -> Result<Option<PreparedClassicShutdownControl>, ()>
     {

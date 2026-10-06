@@ -131,7 +131,7 @@ fn parse(id: u8, value: i32, cursor: &mut &[u8]) -> Result<Option<O>, ()> {
             _ => ParsedActiveOpt::Mode(ActiveMode::DriverWord(value)),
         })),
         23 => soft(S::Packet(match value {
-            0 | 1 | 2 => crate::resource::PacketMode::Size(value as u8),
+            0..=2 => crate::resource::PacketMode::Size(value as u8),
             3 => crate::resource::PacketMode::Size(4),
             4 => crate::resource::PacketMode::Named("asn1".into()),
             5 => crate::resource::PacketMode::Named("sunrm".into()),
@@ -227,6 +227,7 @@ impl crate::classic_port::ClassicPortResource {
     /// # Errors
     /// Returns storage refusal before any wire-prefix effect.
     #[doc(hidden)]
+    #[allow(clippy::result_unit_err, reason = "internal admission refusal retains the original Home request")]
     pub fn prepare_control_setopts(&self, operation: u32, data: &[u8])
         -> Result<Option<PreparedClassicSetoptsControl>, ()>
     {

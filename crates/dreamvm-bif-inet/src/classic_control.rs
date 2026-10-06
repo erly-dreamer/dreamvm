@@ -113,6 +113,7 @@ impl crate::classic_port::ClassicPortResource {
     /// # Errors
     /// Storage refusal leaves the original Home request and socket unchanged.
     #[doc(hidden)]
+    #[allow(clippy::result_unit_err, reason = "internal admission refusal retains the original Home request")]
     pub fn prepare_control_query(&self, operation: u32, data: &[u8])
         -> Result<Option<PreparedClassicControlQuery>, ()>
     {
