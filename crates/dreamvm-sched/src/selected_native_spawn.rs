@@ -159,6 +159,21 @@ impl PendingResidentNativeSpawn {
             NativeSpawnPhase::Published(Ok(claim)) if self.ready_failure.is_none() => {
                 claim.retire_selected_publication().err()
             }
+            NativeSpawnPhase::Complete(Err(NativeSpawnFailure::Unavailable(arguments)))
+            | NativeSpawnPhase::Published(Err(NativeSpawnFailure::Unavailable(arguments))) => {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(arguments))).err()
+            }
+            NativeSpawnPhase::Complete(Err(NativeSpawnFailure::AlreadyStarted {
+                arguments,
+                pid,
+            }))
+            | NativeSpawnPhase::Published(Err(NativeSpawnFailure::AlreadyStarted {
+                arguments,
+                pid,
+            })) => {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop((arguments, pid))))
+                    .err()
+            }
             phase => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(phase))).err(),
         };
         // Each original source retires independently after abort and outside loans.
@@ -184,13 +199,15 @@ impl PendingResidentNativeSpawn {
     }
 }
 
-pub(crate) fn prepare_native_spawn_output(
-    outcome: &Result<ChildReadyClaim, NativeSpawnFailure>,
+pub(crate) fn prepare_native_spawn_output<'source>(
+    outcome: &'source Result<ChildReadyClaim, NativeSpawnFailure>,
     ready_failure: Option<&crate::ChildReadyError>,
-    request: &dreamvm_process::SelectedNativeSpawnRequest,
+    request: &'source dreamvm_process::SelectedNativeSpawnRequest,
     arity: usize,
-) -> Result<dreamvm_nif::SelectedEncodeRecipe, dreamvm_nif::SelectedEncodeFailure<NativeSpawnOutput>>
-{
+) -> Result<
+    dreamvm_nif::SelectedEncodeRecipe,
+    dreamvm_nif::SelectedEncodeFailure<NativeSpawnOutput<'source>>,
+> {
     use crate::SelectedNativeChildFailure as ChildFailure;
     let output = if ready_failure.is_some() {
         NativeSpawnOutput::FailureAtom("init_interrupted")
@@ -204,10 +221,10 @@ pub(crate) fn prepare_native_spawn_output(
             Err(NativeSpawnFailure::Factory(failure)) => match &failure.kind {
                 crate::SelectedNativeChildFactoryRefusalKind::UnknownType { known } => {
                     NativeSpawnOutput::UnknownType {
-                        type_name: request.type_name.clone(),
-                        known: known.clone(),
-                        arguments: failure.arguments.clone(),
-                        name: request.name.clone(),
+                        type_name: &request.type_name,
+                        known: known.as_slice(),
+                        arguments: &failure.arguments,
+                        name: &request.name,
                         arity,
                     }
                 }
@@ -246,20 +263,20 @@ pub(crate) fn prepare_native_spawn_output(
     dreamvm_nif::SelectedEncodeRecipe::try_from_owned(output)
 }
 
-pub(crate) enum NativeSpawnOutput {
+pub(crate) enum NativeSpawnOutput<'source> {
     Success(dreamvm_term::Pid),
     FailureAtom(&'static str),
     FailureReason(OwnedTerm),
     AlreadyStarted(dreamvm_term::Pid),
     UnknownType {
-        type_name: erly_symbols::Atom,
-        known: Vec<erly_symbols::Atom>,
-        arguments: OwnedTerm,
-        name: erly_symbols::Atom,
+        type_name: &'source erly_symbols::Atom,
+        known: &'source [erly_symbols::Atom],
+        arguments: &'source OwnedTerm,
+        name: &'source erly_symbols::Atom,
         arity: usize,
     },
 }
-impl dreamvm_nif::Encode for NativeSpawnOutput {
+impl dreamvm_nif::Encode for NativeSpawnOutput<'_> {
     fn selected_owned_role_count(&self) -> usize {
         usize::from(matches!(
             self,
@@ -280,7 +297,7 @@ impl dreamvm_nif::Encode for NativeSpawnOutput {
         } = self
         {
             let tag = context.atom(erly_symbols::Atom::known("unknown_native_type"))?;
-            let ty = context.atom(type_name.clone())?;
+            let ty = context.atom((*type_name).clone())?;
             let mut types = context.nil()?;
             for name in known.iter().rev() {
                 let name = context.atom(name.clone())?;
@@ -290,7 +307,7 @@ impl dreamvm_nif::Encode for NativeSpawnOutput {
             let argument = arguments.encode_selected(context)?;
             let mut args = context.nil()?;
             if *arity == 3 {
-                let name = context.atom(name.clone())?;
+                let name = context.atom((*name).clone())?;
                 args = context.cons(name, args)?;
             }
             args = context.cons(argument, args)?;
