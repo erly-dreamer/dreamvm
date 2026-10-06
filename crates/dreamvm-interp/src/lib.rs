@@ -42722,7 +42722,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         scope
             .with_term_ref(word, |options| {
                 options.visit_list(usize::MAX, |item| {
-                    if let dreamvm_bif_traits::TermRefListItem::Element(option) = item {
+                    if let dreamvm_term::RegionSetListItem::Element(option) = item {
                         if ordinal == option_index {
                             selected = Some(option.with_tuple_element(1, |tag| {
                                 dreamvm_gc::ProcessTermScope::pin_term_ref(&tag)

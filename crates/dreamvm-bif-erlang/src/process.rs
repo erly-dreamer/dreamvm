@@ -1572,7 +1572,8 @@ fn selected_spawn_request_option(
                 };
                 Ok(())
             })
-            .map_err(selected_spawn_projection_failure)?;
+            .map_err(selected_spawn_projection_failure)?
+            .ok_or(SelectedSpawnParseFailure::Invariant)?;
     }
     selected_spawn_option(option, option_index, request)
 }
