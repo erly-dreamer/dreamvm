@@ -168,6 +168,9 @@ rustix = { workspace = true }
 nix = { version = "=0.31.3", default-features = false, features = ["resource"] }
 
 [dev-dependencies]
+# Isolated real-backlog lifetime observes the product allocator without raw pointers.
+tikv-jemallocator = { version = "0.6.1", features = ["stats"] }
+tikv-jemalloc-ctl = { version = "0.6.1", features = ["stats"] }
 inventory = { workspace = true }
 rustler = { path = "../dreamvm-rustler-shim" }
 dreamvm-boot-image = { path = "../dreamvm-boot-image" }
@@ -189,6 +192,10 @@ trybuild = { workspace = true }
 criterion = { workspace = true }
 
 # These real-BEAM tests use the selected owned-ingress/mailbox test hooks.
+[[test]]
+name = "inbox_signal_gc_rootset"
+required-features = ["test-observability"]
+
 [[test]]
 name = "mailbox_await"
 required-features = ["test-observability"]

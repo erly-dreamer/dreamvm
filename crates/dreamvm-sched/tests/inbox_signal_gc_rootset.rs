@@ -17,6 +17,76 @@ use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
+use dreamvm_term::collection_allocation_observation::{
+    CollectionAllocationPhase, CollectionAllocationSnapshot,
+};
+static PHASES: std::sync::Mutex<[Option<(CollectionAllocationSnapshot, AllocatorObservation)>; 5]> =
+    std::sync::Mutex::new([None; 5]);
+fn record_collection(snapshot: CollectionAllocationSnapshot) {
+    if snapshot.kind != dreamvm_term::RegionSetCollectionKind::Full {
+        return;
+    }
+    let index = match snapshot.phase {
+        CollectionAllocationPhase::Begin => 0,
+        CollectionAllocationPhase::Prepared => 1,
+        CollectionAllocationPhase::Committed => 2,
+        CollectionAllocationPhase::Retired => 3,
+        CollectionAllocationPhase::Settled => 4,
+    };
+    let mut phases = PHASES.lock().unwrap();
+    if phases[4].is_some() {
+        return;
+    }
+    // Retain one complete collection, never combine partial observations from
+    // different attempts or overwrite the pre-receive collection during drain.
+    assert_eq!(index, phases.iter().filter(|phase| phase.is_some()).count());
+    phases[index] = Some((snapshot, AllocatorObservation::capture()));
+}
+
+// Test-only observation for the isolated synchronous backlog lifetime.
+// Global statistics include all allocator users; thread totals are cumulative
+// usable-byte allocations/deallocations on the invoking scheduler thread.
+#[derive(Clone, Copy, Debug)]
+struct AllocatorObservation {
+    thread_allocated: u64,
+    thread_deallocated: u64,
+    global_allocated: usize,
+    global_active: usize,
+}
+
+impl AllocatorObservation {
+    fn capture() -> Self {
+        tikv_jemalloc_ctl::epoch::advance().expect("refresh allocator statistics");
+        Self {
+            thread_allocated: tikv_jemalloc_ctl::thread::allocatedp::read()
+                .expect("current-thread allocated counter")
+                .get(),
+            thread_deallocated: tikv_jemalloc_ctl::thread::deallocatedp::read()
+                .expect("current-thread deallocated counter")
+                .get(),
+            global_allocated: tikv_jemalloc_ctl::stats::allocated::read()
+                .expect("allocator-wide live usable bytes"),
+            global_active: tikv_jemalloc_ctl::stats::active::read()
+                .expect("allocator-wide active-page bytes"),
+        }
+    }
+
+    fn allocated_since(self, baseline: Self) -> u64 {
+        self.thread_allocated
+            .checked_sub(baseline.thread_allocated)
+            .expect("bounded thread allocation counter does not wrap")
+    }
+
+    fn deallocated_since(self, baseline: Self) -> u64 {
+        self.thread_deallocated
+            .checked_sub(baseline.thread_deallocated)
+            .expect("bounded thread deallocation counter does not wrap")
+    }
+}
+
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 const FIXTURE: &str = "selected_inbox_timer_authority";
 
 fn activate_fixture(scheduler: &mut Scheduler) -> Arc<ActivatedExecutionModule> {
@@ -101,7 +171,9 @@ fn assert_pinned_fixture_semantics() {
         "{{module,{FIXTURE}}}=code:load_abs(\"{}\"), \
          Self=self(), Self!{FIXTURE}:message(), \
          {{Pid,Ref}}=spawn_monitor(fun()->exit({FIXTURE}:reason()) end), \
-         {{{{msg_tag,[10,20,30]}},{{'DOWN',Ref,process,Pid,{{down_reason,[10,20,30]}}}}}}={FIXTURE}:inbox_gc(), \
+         B={FIXTURE}:shared_binary(), [Self!B || _ <- lists:seq(1,16)], \
+         {{{{msg_tag,[10,20,30]}},{{'DOWN',Ref,process,Pid,{{down_reason,[10,20,30]}}}},Bs}}={FIXTURE}:inbox_gc(), \
+         true=Bs=:=lists:duplicate(16,B), \
          T={FIXTURE}:arm(60000), true=is_reference(T), \
          R={FIXTURE}:read_timer(T), true=is_integer(R), true=R>0, \
          C={FIXTURE}:cancel_timer(T), true=is_integer(C), true=C>0, \
@@ -125,9 +197,7 @@ fn assert_pinned_fixture_semantics() {
     assert_eq!(output.stdout, b"ok\n");
 }
 
-#[test]
-fn heap_message_and_signal_coexist_in_inbox_across_self_gc() {
-    assert_pinned_fixture_semantics();
+fn run_inbox_backlog_lifetime() -> OwnedTerm {
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
     // OTP erlang.erl:garbage_collect/0 calls the selected
@@ -142,6 +212,7 @@ fn heap_message_and_signal_coexist_in_inbox_across_self_gc() {
     let module = activate_fixture(&mut scheduler);
     let message = run_payload(&mut scheduler, &module, "message");
     let reason = run_payload(&mut scheduler, &module, "reason");
+    let shared = run_payload(&mut scheduler, &module, "shared_binary");
     let expected_message = dreamvm_etf::owned_to_etf(message.clone()).expect("export message");
     let expected_reason = dreamvm_etf::owned_to_etf(reason.clone()).expect("export reason");
     let target = spawn_entry(&mut scheduler, &module, "target");
@@ -156,6 +227,12 @@ fn heap_message_and_signal_coexist_in_inbox_across_self_gc() {
             .expect("admit the exact monitor origin");
     });
     assert!(scheduler.test_deliver_owned_message(&receiver, message));
+    for _ in 0..16 {
+        // The same immutable binary source is retained by each backlog item.
+        // Allocator totals count its physical allocation once, unlike vheap
+        // manifest charges. Include its original production in this lifetime.
+        assert!(scheduler.test_deliver_owned_message(&receiver, shared.clone()));
+    }
     scheduler
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::MonitorDown {
@@ -165,6 +242,10 @@ fn heap_message_and_signal_coexist_in_inbox_across_self_gc() {
             reason,
         });
 
+    // All original shared sources and the signal are accepted before the
+    // receiver starts. The first Full therefore sees the queued backlog,
+    // whether allocation pressure runs it just before the explicit major GC.
+    *PHASES.lock().unwrap() = [None; 5];
     let mut result = None;
     let mut last_result = String::new();
     for _ in 0..200 {
@@ -221,11 +302,11 @@ fn heap_message_and_signal_coexist_in_inbox_across_self_gc() {
         .unwrap_or_else(|_| panic!("preserve exact monitor identities"));
     assert_eq!(identity.references, 1);
     assert_eq!(identity.pids, 1);
-    let result = dreamvm_etf::owned_to_etf(result).expect("export both surviving payloads");
-    let EtfTerm::Tuple(fields) = &result else {
+    let exported = dreamvm_etf::owned_to_etf(result.clone()).expect("export surviving graph");
+    let EtfTerm::Tuple(fields) = &exported else {
         panic!("receiver returns message and DOWN")
     };
-    assert_eq!(fields.len(), 2);
+    assert_eq!(fields.len(), 3);
     assert_eq!(fields[0], expected_message);
     let EtfTerm::Tuple(down) = &fields[1] else {
         panic!("monitor signal folds into DOWN")
@@ -234,4 +315,81 @@ fn heap_message_and_signal_coexist_in_inbox_across_self_gc() {
     assert_eq!(down[0], EtfTerm::Atom(Atom::known("DOWN")));
     assert_eq!(down[2], EtfTerm::Atom(Atom::known("process")));
     assert_eq!(down[4], expected_reason);
+    let EtfTerm::List {
+        elements: backlog,
+        tail,
+    } = &fields[2]
+    else {
+        panic!("drained binary backlog");
+    };
+    assert!(matches!(tail.as_ref(), EtfTerm::Nil));
+    assert_eq!(backlog.len(), 16);
+    for binary in backlog {
+        assert_eq!(binary, &EtfTerm::Binary(vec![42; 65536]));
+    }
+    // All process owners die here while this one detached complete graph lives.
+    drop(scheduler);
+    result
+}
+
+#[test]
+fn heap_message_and_signal_coexist_in_inbox_across_self_gc() {
+    assert_pinned_fixture_semantics();
+    let _ = AllocatorObservation::capture();
+    drop(run_inbox_backlog_lifetime());
+    let _observer =
+        dreamvm_term::collection_allocation_observation::observe_collection_allocations(
+            record_collection,
+        )
+        .unwrap_or_else(|_| panic!("isolated test owns its collection observer"));
+    let baseline = AllocatorObservation::capture();
+    let output = run_inbox_backlog_lifetime();
+    let held = AllocatorObservation::capture();
+    let phases = std::mem::take(&mut *PHASES.lock().unwrap());
+    let [
+        (begin, _),
+        (prepared, prepared_alloc),
+        (committed, _),
+        (retired, retired_alloc),
+        (settled, settled_alloc),
+    ] = phases.map(|phase| phase.expect("major GC phases"));
+    assert_eq!(begin.candidate_bytes, 0);
+    assert_eq!(prepared.source_bytes, begin.source_bytes);
+    assert_eq!(prepared.source_bytes, committed.source_bytes);
+    assert_eq!(prepared.candidate_bytes, committed.candidate_bytes);
+    assert_eq!(retired.source_bytes, 0);
+    assert_eq!(settled.source_bytes, 0);
+    assert_eq!(retired.candidate_bytes, prepared.candidate_bytes);
+    assert_eq!(settled.candidate_bytes, prepared.candidate_bytes);
+    // All sources and shared backing enter after baseline. Thread allocation
+    // totals count each physical allocation once. Twice gross usable requests
+    // conservatively covers old/new realloc overlap; B5 capacities below are
+    // requested bytes, not per-owner usable observations.
+    let upper = held.allocated_since(baseline).checked_mul(2).unwrap();
+    assert!(upper >= (prepared.source_bytes + prepared.candidate_bytes) as u64);
+    assert!(
+        held.allocated_since(baseline) > held.deallocated_since(baseline),
+        "detached backlog retains usable allocation after scheduler death"
+    );
+    drop(output);
+    let final_totals = AllocatorObservation::capture();
+    assert_eq!(
+        final_totals.allocated_since(baseline),
+        final_totals.deallocated_since(baseline),
+        "scope-born usable allocation retires after final detached output"
+    );
+    eprintln!(
+        "majorGC requested source={} candidate={}; usable gross overlap upper={upper}; shared payload allocated once",
+        prepared.source_bytes, prepared.candidate_bytes
+    );
+    for (label, sample) in [
+        ("prepared", prepared_alloc),
+        ("retired", retired_alloc),
+        ("settled", settled_alloc),
+    ] {
+        eprintln!(
+            "{label}: allocator-wide live usable={} active-page bytes={}",
+            sample.global_allocated, sample.global_active
+        );
+    }
 }

@@ -4809,3 +4809,12 @@ installation. The Home demonitor ACK follows accepted DOWNs on the same raw
 FIFO. Caller flush removes that exact delivered identity after terminal return
 admission; it does not inspect arbitrary message tuples or replay publication
 after a capacity refusal.
+
+The existing inbox-root real-BEAM proof queues repeated shared-binary sources,
+collects before receive, drains the complete graph and retains one detached
+output across scheduler death. Its isolated Jemalloc observation counts physical
+usable-byte allocations once, including source backing, and checks final
+retirement on the same thread. Collection source/candidate capacities remain
+requested-byte observations. Twice cumulative gross usable allocation is a
+conservative overlap bound, not a per-owner usable measurement; allocator-wide
+live and active-page statistics are reported separately without owner subtraction.
