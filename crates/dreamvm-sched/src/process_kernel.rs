@@ -71852,8 +71852,11 @@ impl ProcessKernel {
         })
         .expect("the original purpose returns before any queued host completion is drained");
         if running {
-            self.with_resident_mut(pid, |process| process.status = ProcessStatus::TrapWaiting)
+            let mut lease = self.residents.lease_pid(pid)
+                .expect("the admitted birth keeps coherent resident membership")
                 .expect("the admitted worker retains its exact resident");
+            lease.process_mut().status = ProcessStatus::TrapWaiting;
+            lease.finish_parked();
         }
         Some(Ok(nominate))
     }
