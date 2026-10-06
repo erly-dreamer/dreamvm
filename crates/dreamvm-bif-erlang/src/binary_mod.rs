@@ -2904,13 +2904,24 @@ mod selected_binary_join_tests {
         let (step, terminal) = resume(&mut continuation, &mut destination);
         assert_yielded(step, JOIN_REDUCTIONS_PER_SLICE as u32);
         assert_eq!(terminal, YieldingResumeTerminal::Active);
-        assert_eq!(destination.occupied, 2);
+        // The final cell consumes the slice's remaining work. Its head is
+        // retained until the next slice copies and releases that exact root.
+        let pending = continuation.part.as_ref().expect("next part stays rooted");
+        assert_eq!(pending.offset, 0);
+        assert_eq!(pending.len, 0);
+        let retained_root = pending.root;
+        assert_eq!(destination.binary(retained_root), Some([].as_slice()));
+        assert_eq!(destination.occupied, 3);
         assert_eq!(destination.max_occupied, 4);
         assert_eq!(destination.max_slots, 4);
         let (step, terminal) = resume(&mut continuation, &mut destination);
         assert_complete(step, 1);
         assert_eq!(terminal, YieldingResumeTerminal::Returned);
         assert_eq!(destination.occupied, 2);
+        assert!(destination.binary(retained_root).is_none());
+        assert!(continuation.part.is_none());
+        assert!(continuation.pending_part.is_none());
+        assert!(continuation.pending_head.is_none());
         assert_eq!(destination.max_slots, 4);
     }
 
