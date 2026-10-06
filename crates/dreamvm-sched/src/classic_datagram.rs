@@ -354,3 +354,69 @@ impl PendingResidentClassicDatagram {
         incident.map_or(Ok(()), Err)
     }
 }
+
+/// The original BEAM bang-send continuation retains its exact trace and result
+/// sources until the callback and sender terminal have both been admitted.
+pub(crate) struct PendingResidentClassicDatagramSend {
+    pub(crate) request: Option<dreamvm_interp::SelectedSendRequest>,
+    pub(crate) ordinary: Vec<crate::task::PendingResidentOrdinarySendTrace>,
+    pub(crate) seq_trace: Option<crate::task::PendingResidentSeqTraceSend>,
+    pub(crate) return_message: Option<dreamvm_term::OwnedTerm>,
+    pub(crate) port: dreamvm_term::Port,
+    pub(crate) preparation: Option<ClassicDatagramPreparation>,
+    pub(crate) deliveries: Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+    pub(crate) home: dreamvm_node_substrate::HostOpSender,
+    pub(crate) runtime: tokio::runtime::Handle,
+    pub(crate) prepared_callback: Option<PreparedClassicDatagramCallback>,
+    pub(crate) published: Option<PreparedClassicDatagramCallback>,
+}
+impl PendingResidentClassicDatagramSend {
+    pub(crate) fn retire_after_lease(mut self) -> std::thread::Result<()> {
+        let mut incident = None;
+        macro_rules! retire {
+            ($effect:expr) => {
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $effect))
+                {
+                    if incident.is_none() {
+                        incident = Some(payload);
+                    } else {
+                        crate::host_attachment::retire_panic_contained(payload);
+                    }
+                }
+            };
+        }
+        if let Some(callback) = self.prepared_callback.take() {
+            retire!(drop(callback));
+        }
+        // Accepted driver callbacks remain accepted when their caller exits.
+        if let Some(callback) = self.published.take() {
+            retire!(callback.commit());
+        }
+        for event in self.ordinary {
+            match event {
+                crate::task::PendingResidentOrdinarySendTrace::ModuleEvent(event)
+                | crate::task::PendingResidentOrdinarySendTrace::PreparedModuleEvent(event)
+                | crate::task::PendingResidentOrdinarySendTrace::CallbackReady(event) => {
+                    if let Err(payload) = event.retire() {
+                        if incident.is_none() {
+                            incident = Some(payload);
+                        } else {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                    }
+                }
+                other => retire!(drop(other)),
+            }
+        }
+        retire!(drop(self.seq_trace));
+        retire!(drop(self.return_message));
+        retire!(drop(self.preparation));
+        retire!(drop(self.request));
+        retire!(drop(self.deliveries));
+        retire!(drop(self.home));
+        retire!(drop(self.runtime));
+        retire!(drop(self.port));
+        incident.map_or(Ok(()), Err)
+    }
+}

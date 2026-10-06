@@ -4619,7 +4619,9 @@ Port in the existing socket notice queue. Native sendfile is not ordinary
 queued output.
 
 Canonical UDP command preparation retains the original direct-port request
-in the task's existing materialization seat. The selected ETF decoder walks
+or original BEAM bang-send continuation in the task's existing materialization
+seat. Bang preparation retains its ordinary and sequential trace sources until
+reply capacity and the sender result are admitted together. The selected ETF decoder walks
 only the driver's length-framed caller tag, preserves arbitrary term tags and
 accepts trailing bytes after the first term. Invalid external tags suppress
 reply publication after the callback; truncated framing selects driver failure.

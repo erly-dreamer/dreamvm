@@ -3224,6 +3224,9 @@ impl ResidentStore {
             Some(
                 crate::task::PendingResidentMaterialization::ClassicBirth(_)
                     | crate::task::PendingResidentMaterialization::ClassicDatagram(_)
+                    | crate::task::PendingResidentMaterialization::Send(
+                        crate::task::PendingResidentSend::ClassicDatagram(_)
+                    )
             )
         ) {
             return Ok(None);

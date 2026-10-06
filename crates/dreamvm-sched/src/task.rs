@@ -1675,6 +1675,7 @@ impl PendingResidentExceptionFromSequence {
 // retaining its refusal must not add a new allocation.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingResidentSend {
+    ClassicDatagram(crate::classic_datagram::PendingResidentClassicDatagramSend),
     BeamUnprepared {
         request: SelectedSendRequest,
     },
@@ -1856,7 +1857,8 @@ impl PendingResidentSend {
             Self::SourcesPrepared { preflight, .. } => {
                 preflight.completion.reject_rustler_nif();
             }
-            Self::RetiringNoProcess { .. }
+            Self::ClassicDatagram(_)
+            | Self::RetiringNoProcess { .. }
             | Self::Retired(_)
             | Self::BeamUnprepared { .. }
             | Self::BeamPreparing { .. }
@@ -2034,6 +2036,7 @@ impl PendingResidentSend {
             }
         };
         match self {
+            Self::ClassicDatagram(pending) => return pending.retire_after_lease().err(),
             Self::RetiringNoProcess {
                 completion,
                 admission,

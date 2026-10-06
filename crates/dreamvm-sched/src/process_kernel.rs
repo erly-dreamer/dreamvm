@@ -12346,6 +12346,9 @@ fn take_classic_port_retirement(
         Some(
             crate::task::PendingResidentMaterialization::ClassicBirth(_)
                 | crate::task::PendingResidentMaterialization::ClassicDatagram(_)
+                | crate::task::PendingResidentMaterialization::Send(
+                    crate::task::PendingResidentSend::ClassicDatagram(_)
+                )
         )
     ) {
         return None;
@@ -12368,6 +12371,9 @@ fn cancel_classic_birth_retirement(
         Some(crate::task::PendingResidentMaterialization::ClassicDatagram(pending)) => {
             pending.retire_after_lease(false)
         }
+        Some(crate::task::PendingResidentMaterialization::Send(
+            crate::task::PendingResidentSend::ClassicDatagram(pending),
+        )) => pending.retire_after_lease(),
         Some(_) => unreachable!("only original classic sources qualify"),
         None => Ok(()),
     }
@@ -20581,7 +20587,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             preparing @ PendingResidentSend::NativePreparing { .. } => Ok(preparing),
             prepared @ PendingResidentSend::SourcesPrepared { .. } => Ok(prepared),
             prepared @ PendingResidentSend::Prepared { .. } => Ok(prepared),
-            pending @ (PendingResidentSend::RetiringNoProcess { .. }
+            pending @ (PendingResidentSend::ClassicDatagram(_)
+            | PendingResidentSend::RetiringNoProcess { .. }
             | PendingResidentSend::Retired(_)) => Ok(pending),
         }
     }
@@ -21922,6 +21929,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         disposition: &mut crate::task::SelectedPortTracePending,
     ) -> RunningResidentSendSettlement {
         pending = match pending {
+            crate::task::PendingResidentSend::ClassicDatagram(pending) => {
+                return self
+                    .settle_running_classic_datagram_send(task, heap_scope, port_table, pending);
+            }
             crate::task::PendingResidentSend::Retired(outcome) => {
                 return RunningResidentSendSettlement::Installed(outcome);
             }
@@ -23238,6 +23249,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         containment: PreparedRunningProcessBifContainment,
     ) -> RunningResidentSendSettlement {
         task.interp.complete_selected_send(request, result);
+        self.finish_selected_beam_send_postpublication(task, heap_scope, containment)
+    }
+
+    fn finish_selected_beam_send_postpublication(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        containment: PreparedRunningProcessBifContainment,
+    ) -> RunningResidentSendSettlement {
         // A self-directed port exit must reach the ordinary signal fold before
         // another opcode, even when staging owns no pending action.
         let self_signal_drain = self.context.residents.take_self_signal_drain();
@@ -23610,6 +23630,83 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .unwrap_or(Failure::Publication);
                         return RunningResidentSendSettlement::Fatal(failure);
                     }
+                }
+                if let Ok(Some(deliveries)) = port_table.classic_datagram_delivery_route(&port) {
+                    let runtime = match tokio::runtime::Handle::try_current() {
+                        Ok(runtime) => runtime,
+                        Err(_) => {
+                            task.pending_resident_materialization.set(Some(
+                                crate::task::PendingResidentMaterialization::Send(
+                                    PendingResidentSend::Prepared {
+                                        admission: None,
+                                        completion: PendingResidentSendCompletion::Beam(request),
+                                        ordinary,
+                                        seq_trace,
+                                        payload: PendingResidentSendPayload::Port {
+                                            port,
+                                            operation,
+                                            policy,
+                                            command_data: None,
+                                            return_message,
+                                        },
+                                    },
+                                ),
+                            ));
+                            return RunningResidentSendSettlement::Fatal(Failure::Publication);
+                        }
+                    };
+                    let command = match port_table
+                        .prepare_classic_datagram_command_owned(&port, data)
+                    {
+                        Ok(command) => command,
+                        Err((_failure, original_data)) => {
+                            drop(original_data);
+                            task.pending_resident_materialization.set(Some(
+                                crate::task::PendingResidentMaterialization::Send(
+                                    PendingResidentSend::Prepared {
+                                        admission: None,
+                                        completion: PendingResidentSendCompletion::Beam(request),
+                                        ordinary,
+                                        seq_trace,
+                                        payload: PendingResidentSendPayload::Port {
+                                            port,
+                                            operation,
+                                            policy,
+                                            command_data: None,
+                                            return_message,
+                                        },
+                                    },
+                                ),
+                            ));
+                            return RunningResidentSendSettlement::Fatal(Failure::Publication);
+                        }
+                    };
+                    return RunningResidentSendSettlement::Retry(
+                        PendingResidentSend::ClassicDatagram(
+                            crate::classic_datagram::PendingResidentClassicDatagramSend {
+                                request: Some(request),
+                                ordinary,
+                                seq_trace,
+                                return_message,
+                                preparation: Some(
+                                    crate::classic_datagram::ClassicDatagramPreparation::new(
+                                        command,
+                                        port_table.identity_domain().clone(),
+                                    ),
+                                ),
+                                home: self
+                                    .classic_datagram_home
+                                    .as_ref()
+                                    .expect("original BEAM scope captures its Port home")
+                                    .clone(),
+                                runtime,
+                                deliveries,
+                                port,
+                                prepared_callback: None,
+                                published: None,
+                            },
+                        ),
+                    );
                 }
                 let preparation = port_table.prepare_port_command_owned(
                     &port,
@@ -24870,7 +24967,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             crate::task::PendingResidentSend::SourcesPrepared { preflight, .. } => {
                 &mut preflight.completion
             }
-            crate::task::PendingResidentSend::RetiringNoProcess { .. }
+            crate::task::PendingResidentSend::ClassicDatagram(_)
+            | crate::task::PendingResidentSend::RetiringNoProcess { .. }
             | crate::task::PendingResidentSend::Retired(_)
             | crate::task::PendingResidentSend::BeamUnprepared { .. }
             | crate::task::PendingResidentSend::BeamPreparing { .. }
@@ -44442,6 +44540,209 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         prepare_selected_port_link_cohort(self.context.state, prepared, caller)
     }
 
+    fn settle_running_classic_datagram_send(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        port_table: &mut dreamvm_port::PortTable,
+        mut pending: crate::classic_datagram::PendingResidentClassicDatagramSend,
+    ) -> RunningResidentSendSettlement {
+        if pending.published.is_some() {
+            return RunningResidentSendSettlement::Retry(
+                crate::task::PendingResidentSend::ClassicDatagram(pending),
+            );
+        }
+        use crate::classic_datagram::ClassicDatagramPreparationProgress as Progress;
+        use dreamvm_etf::{
+            SelectedEtfDecodeEffect as Effect, SelectedEtfDecodeEffectResolution as Resolution,
+        };
+        let prepared = pending
+            .preparation
+            .as_mut()
+            .expect("one original UDP preparation");
+        let progress = prepared.advance(task.interp.fcalls.max(0) as usize);
+        let work = match &progress {
+            Progress::Pending { work_charged }
+            | Progress::Effect { work_charged }
+            | Progress::Ready { work_charged }
+            | Progress::Retry { work_charged } => *work_charged,
+        };
+        task.interp
+            .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX));
+        match progress {
+            Progress::Effect { .. } => {
+                let resolution = match prepared.effect().expect("one original decode effect") {
+                    Effect::Atom { atom, .. } => {
+                        if self
+                            .context
+                            .state
+                            .atom_table()
+                            .intern(atom.as_str())
+                            .is_err()
+                        {
+                            return RunningResidentSendSettlement::Retry(
+                                crate::task::PendingResidentSend::ClassicDatagram(pending),
+                            );
+                        }
+                        Resolution::Accepted
+                    }
+                    Effect::Export {
+                        module,
+                        function,
+                        arity,
+                        ..
+                    } => {
+                        if let Some(exports) = self.context.state.export_lookup() {
+                            exports.stage_etf_export_entries(&[(
+                                module.clone(),
+                                function.clone(),
+                                *arity,
+                            )]);
+                        }
+                        Resolution::Accepted
+                    }
+                    // Driver external tags retain reference identity, without
+                    // creating a native NIF payload recovery publication.
+                    Effect::RecoverMagic { .. } => Resolution::Recovered(None),
+                };
+                prepared.resolve_effect(resolution);
+                return RunningResidentSendSettlement::Retry(
+                    crate::task::PendingResidentSend::ClassicDatagram(pending),
+                );
+            }
+            Progress::Pending { .. } | Progress::Retry { .. } => {
+                return RunningResidentSendSettlement::Retry(
+                    crate::task::PendingResidentSend::ClassicDatagram(pending),
+                );
+            }
+            Progress::Ready { .. } => {}
+        }
+        if prepared.prepare_payload().is_err() {
+            return RunningResidentSendSettlement::Retry(
+                crate::task::PendingResidentSend::ClassicDatagram(pending),
+            );
+        }
+        let activity = match prepared
+            .activity_source()
+            .expect("canonical UDP has its original profile source")
+            .reserve()
+        {
+            Ok(activity) => activity,
+            Err(()) => {
+                return RunningResidentSendSettlement::Retry(
+                    crate::task::PendingResidentSend::ClassicDatagram(pending),
+                );
+            }
+        };
+        let notice = if let Some(tag) = prepared.caller_tag() {
+            match pending.deliveries.prepare_inet_reply_notice(
+                self.process().pid.clone(),
+                pending.port.clone(),
+                std::sync::Arc::clone(tag),
+            ) {
+                Ok(notice) => Some(notice),
+                Err((_failure, _same_tag)) => {
+                    return RunningResidentSendSettlement::Retry(
+                        crate::task::PendingResidentSend::ClassicDatagram(pending),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        let request = pending
+            .request
+            .as_ref()
+            .expect("original bang send remains installed");
+        let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
+        let result = match task.interp.prepare_selected_send_completion(
+            request,
+            &terms,
+            self.context.state.atom_table(),
+        ) {
+            Ok(result) => result,
+            Err(failure) => {
+                task.pending_resident_materialization.set(Some(
+                    crate::task::PendingResidentMaterialization::Send(
+                        crate::task::PendingResidentSend::ClassicDatagram(pending),
+                    ),
+                ));
+                return RunningResidentSendSettlement::Fatal(failure);
+            }
+        };
+        let containment = match self.prepare_running_process_bif_postpublication_containment() {
+            Ok(containment) => containment,
+            Err(_) => {
+                return RunningResidentSendSettlement::Retry(
+                    crate::task::PendingResidentSend::ClassicDatagram(pending),
+                );
+            }
+        };
+        let preparation = pending
+            .preparation
+            .take()
+            .expect("one original bang callback source");
+        let callback = preparation.prepare_callback(
+            notice,
+            activity,
+            &pending.runtime,
+            pending.home.clone(),
+            pending.port.clone(),
+        );
+        let ordinary = std::mem::take(&mut pending.ordinary);
+        let seq_trace = pending.seq_trace.take();
+        pending.prepared_callback = Some(callback);
+        if let Err(incident) =
+            self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
+        {
+            // Prepared callback remains dormant until this exact accepted
+            // sender terminal. Trace failure must cancel its latch.
+            crate::host_attachment::retire_panic_contained(incident);
+            task.pending_resident_materialization.set(Some(
+                crate::task::PendingResidentMaterialization::Send(
+                    crate::task::PendingResidentSend::ClassicDatagram(pending),
+                ),
+            ));
+            return RunningResidentSendSettlement::Fatal(
+                dreamvm_interp::SelectedSendFailure::Publication,
+            );
+        }
+        let request = pending
+            .request
+            .take()
+            .expect("one original selected send completion");
+        task.interp.complete_selected_send(request, result);
+        pending.published = pending.prepared_callback.take();
+        task.pending_resident_materialization.set(Some(
+            crate::task::PendingResidentMaterialization::Send(
+                crate::task::PendingResidentSend::ClassicDatagram(pending),
+            ),
+        ));
+        let outcome = self.finish_selected_beam_send_postpublication(task, heap_scope, containment);
+        // Containment may have withdrawn the exact accepted callback into
+        // the terminal's existing offlease retirement seat. Preserve that
+        // outcome and never replace another purpose installed by staging.
+        if matches!(task.pending_resident_materialization.as_ref(), Some(crate::task::PendingResidentMaterialization::Send(crate::task::PendingResidentSend::ClassicDatagram(pending))) if pending.request.is_none() && pending.published.is_some())
+        {
+            let Some(crate::task::PendingResidentMaterialization::Send(pending)) =
+                task.pending_resident_materialization.take()
+            else {
+                unreachable!("qualified callback retains its original Send purpose");
+            };
+            match outcome {
+                RunningResidentSendSettlement::Installed(
+                    crate::task::PendingResidentSendOutcome::BeamContinue
+                    | crate::task::PendingResidentSendOutcome::BeamYield,
+                ) => RunningResidentSendSettlement::Retry(pending),
+                _ => unreachable!(
+                    "the shared BEAM postpublication join settles only its installed sender"
+                ),
+            }
+        } else {
+            outcome
+        }
+    }
+
     pub(crate) fn settle_running_classic_datagram(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -61554,6 +61855,9 @@ impl ProcessKernel {
             Some(crate::task::PendingResidentMaterialization::ClassicDatagram(pending)) => {
                 pending.retire_after_lease(false)
             }
+            Some(crate::task::PendingResidentMaterialization::Send(
+                crate::task::PendingResidentSend::ClassicDatagram(pending),
+            )) => pending.retire_after_lease(),
             Some(_) => unreachable!("only original classic sources qualify"),
             None => Ok(()),
         }
@@ -69712,22 +70016,31 @@ impl ProcessKernel {
         pid: &DreamPid,
     ) -> Option<std::thread::Result<bool>> {
         let pending = self.with_beam_task_mut(pid, |task| {
-            let Some(crate::task::PendingResidentMaterialization::ClassicDatagram(pending)) =
-                task.pending_resident_materialization.as_ref()
-            else {
-                return None;
-            };
-            if pending.request.is_some() || pending.published.is_none() {
-                return None;
-            }
-            match task.pending_resident_materialization.take() {
+            let published = match task.pending_resident_materialization.as_ref() {
                 Some(crate::task::PendingResidentMaterialization::ClassicDatagram(pending)) => {
-                    Some(pending)
+                    pending.request.is_none() && pending.published.is_some()
                 }
-                _ => unreachable!("qualified original datagram remains in the same task seat"),
-            }
+                Some(crate::task::PendingResidentMaterialization::Send(
+                    crate::task::PendingResidentSend::ClassicDatagram(pending),
+                )) => pending.request.is_none() && pending.published.is_some(),
+                _ => false,
+            };
+            published
+                .then(|| task.pending_resident_materialization.take())
+                .flatten()
         })??;
-        Some(pending.retire_after_lease(true).map(|()| true))
+        Some(
+            match pending {
+                crate::task::PendingResidentMaterialization::ClassicDatagram(pending) => {
+                    pending.retire_after_lease(true)
+                }
+                crate::task::PendingResidentMaterialization::Send(
+                    crate::task::PendingResidentSend::ClassicDatagram(pending),
+                ) => pending.retire_after_lease(),
+                _ => unreachable!("qualified original callback keeps its same task purpose"),
+            }
+            .map(|()| true),
+        )
     }
 
     /// Advance only the original classic birth purpose after its invoking lease.

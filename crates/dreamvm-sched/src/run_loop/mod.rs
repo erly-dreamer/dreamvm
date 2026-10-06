@@ -183,6 +183,7 @@ enum PendingResidentMaterializationAttempt {
     SpawnPostpublication(crate::process_kernel::PreparedRunningProcessBifContainment),
     ClassicBirthPostlease(crate::task::PendingResidentClassicBirth),
     ClassicDatagramPostlease(crate::classic_datagram::PendingResidentClassicDatagram),
+    ClassicDatagramSendPostlease(crate::task::PendingResidentSend),
     Retry(PendingResidentMaterialization),
     Fatal(InterpError),
 }
@@ -1092,6 +1093,10 @@ fn settle_running_pending_send<'scope>(
         crate::process_kernel::RunningResidentSendSettlement::Installed(
             crate::task::PendingResidentSendOutcome::MailboxAwaitStarted,
         ) => PendingResidentMaterializationAttempt::MailboxAwaitStarted,
+        crate::process_kernel::RunningResidentSendSettlement::Retry(pending @ crate::task::PendingResidentSend::ClassicDatagram(_))
+            if matches!(&pending, crate::task::PendingResidentSend::ClassicDatagram(command) if command.published.is_some()) => {
+                PendingResidentMaterializationAttempt::ClassicDatagramSendPostlease(pending)
+            }
         crate::process_kernel::RunningResidentSendSettlement::Retry(pending) => {
             PendingResidentMaterializationAttempt::Retry(PendingResidentMaterialization::Send(
                 pending,
@@ -5695,6 +5700,12 @@ impl Scheduler {
                                         std::mem::take(slot.deleted_modules_scratch),
                                         resume_start.map(|_| operand_materialization_elapsed),
                                     );
+                                }
+                                PendingResidentMaterializationAttempt::ClassicDatagramSendPostlease(pending) => {
+                                    task.pending_resident_materialization.set(Some(PendingResidentMaterialization::Send(pending)));
+                                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                    selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Datagram(erl_pid.clone())));
+                                    finish_slot!(RunResult::Waiting(erl_pid));
                                 }
                                 PendingResidentMaterializationAttempt::ClassicDatagramPostlease(pending) => {
                                     task.pending_resident_materialization.set(Some(PendingResidentMaterialization::ClassicDatagram(pending)));
