@@ -19117,7 +19117,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .get(index)
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                 let argument = if let Some(source) = &tails[index] {
-                    builder.binary_match_tail(source)?
+                    builder.binary_match_tail_from_root(root, source)?
                 } else {
                     builder.existing(root)?
                 };

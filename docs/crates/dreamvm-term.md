@@ -32,6 +32,21 @@ bit window, including unaligned windows, without repacking in the scheduler
 slot. Original argument roots remain admitted through publication and detach;
 this does not change ordinary binary extraction's copy policy.
 
+Selected binary matching can stage an immutable view from its admitted
+original binary or match-context root. The sealed view retains that root as
+an ordinary plan child. Installation qualifies the current binary window and
+its exact lease slot and generation, then publishes only the direct window.
+The carrier retains its existing young or old lineage and is charged once;
+ordinary build relocation preserves its slot, while collection rewrites the
+window edge through the canonical compacting map. A view may outlive the
+original public root because that edge keeps the carrier reachable.
+
+Small and unaligned byte-binary extraction keeps the existing copy policy.
+An active writable source uses its pinned immutable portable lease instead of
+aliasing the mutable writer. Portable host recipes without an admitted source
+root continue to publish fresh carrier authority. Context-tail normalization
+has a corresponding rooted view operation for large unaligned bit windows.
+
 ## Purpose
 
 `dreamvm-term` owns DREAM's BEAM value representation and VM identity

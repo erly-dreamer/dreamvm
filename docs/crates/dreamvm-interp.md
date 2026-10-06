@@ -494,6 +494,13 @@ position, never a user-visible term, so it is published as an ordinary
 bitstring of its unconsumed bits (the same term C BEAM copies out of one),
 leaving the context's own position untouched.
 
+Binary-match result plans admit the original argument as their source role.
+Immutable context sources and large matched views retain its qualified carrier
+through installation, collection and retirement. Cursor and range preparation
+cannot substitute for that root qualification. Writable sources keep the
+pinned immutable extraction path; small and unaligned byte-binary extraction
+keeps its copy policy.
+
 The first C3 service split is also in production: a separate
 `ProcessServicesCtx` supplies the exact VM identity and node-global
 registered-name registry. Production slots borrow the `ProcessServices` handle

@@ -446,3 +446,179 @@ fn repacked_owner_allocation_fault_preserves_source_and_retry_authority() {
     assert_eq!(retried.retained_byte_charge, Some(1_024));
     owner.close();
 }
+
+#[test]
+fn source_rooted_match_view_keeps_one_carrier_through_collection_and_final_drop() {
+    let domain = TestDomain::new();
+    let bytes = (0usize..1024).map(|i| (i % 256) as u8).collect::<Vec<_>>();
+    let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let allocation =
+        crate::NativeResourceAllocationLease::from_manifest(Arc::new(TestNativeAllocation {
+            bytes: bytes.clone().into_boxed_slice(),
+            reference: Ref::external(
+                erly_symbols::Ref::new(Atom::known("nonode@nohost"), 0, &[92, 0, 0]).unwrap(),
+            ),
+            drops: Arc::clone(&drops),
+        }));
+    let weak = allocation.downgrade();
+    let lease = NativeResourceBinaryLease::from_selector(allocation, |manifest| {
+        &manifest
+            .as_any()
+            .downcast_ref::<TestNativeAllocation>()
+            .unwrap()
+            .bytes
+    });
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let original = install_native_binary(&domain, &mut owner, lease);
+    let identity = binary_snapshot(&owner, original.exported_root).root_identity;
+    // An unaligned bitstring above the inline limit must retain its carrier.
+    let (source, value) = prepare_range(&owner, original.exported_root, 5, 513);
+    let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
+        let view = builder.binary_match_value_from_root(
+            roots
+                .get(0)
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            &source,
+            &value,
+        )?;
+        builder.select_result(view)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+    )
+    .unwrap();
+    let view = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([original.exported_root]),
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: original.replacement_young_binary_words,
+                old_binary_words: 0,
+            },
+            plan,
+        )
+        .unwrap();
+    let expected = binary_snapshot(&owner, view.exported_root);
+    assert_eq!(expected.root_identity, identity);
+    assert_eq!(expected.value_bytes, expected_bits(&bytes, 5, 513));
+    assert_eq!(
+        view.replacement_young_binary_words,
+        original.replacement_young_binary_words
+    );
+    // Remove the original public root. Only the view's traced edge keeps it alive.
+    let promoted = owner
+        .collect_stopped_for(
+            &domain.lease,
+            Box::new([view.exported_root]),
+            B5CollectionMode::Minor,
+            None,
+        )
+        .ok()
+        .expect("the view must trace its sole immutable carrier");
+    assert_eq!(promoted.report.binary_vheap.young_leases, 0);
+    assert_eq!(promoted.report.binary_vheap.old_leases, 1);
+    assert_eq!(promoted.report.binary_vheap.old_words, 128);
+    assert_eq!(
+        binary_snapshot(&promoted.owner, promoted.roots[0]),
+        expected
+    );
+    let collected = promoted
+        .owner
+        .collect_stopped_for(&domain.lease, promoted.roots, B5CollectionMode::Full, None)
+        .ok()
+        .expect("full collection must rewrite the view source edge");
+    assert_eq!(collected.report.binary_vheap.young_leases, 1);
+    assert_eq!(collected.report.binary_vheap.young_words, 128);
+    assert_eq!(collected.report.binary_vheap.old_leases, 0);
+    assert_eq!(
+        binary_snapshot(&collected.owner, collected.roots[0]),
+        expected
+    );
+    assert!(weak.upgrade().is_some());
+    assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0);
+    collected.owner.close();
+    assert!(weak.upgrade().is_none());
+    assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn source_rooted_match_view_rejects_a_different_same_sized_carrier() {
+    let domain = TestDomain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let first = install_prepared_binary(&domain, &mut owner, vec![0x55; 1024]);
+    let second_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let binary = builder.binary(OwnedBinaryBytes::from_vec(vec![0xaa; 1024]))?;
+        builder.select_result(binary)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let second = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([first.exported_root]),
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: first.replacement_young_binary_words,
+                old_binary_words: 0,
+            },
+            second_plan,
+        )
+        .unwrap();
+    let first_root = second
+        .rewritten_existing_roots
+        .as_ref()
+        .map_or(first.exported_root, |roots| roots[0]);
+    let first_before = binary_snapshot(&owner, first_root);
+    let second_before = binary_snapshot(&owner, second.exported_root);
+    assert_ne!(first_before.root_identity, second_before.root_identity);
+    let (source, value) = prepare_range(&owner, first_root, 5, 513);
+    // The prepared cursor belongs to the first carrier, but the build role
+    // deliberately selects the equally sized second carrier.
+    let wrong_plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
+        let view = builder.binary_match_value_from_root(
+            roots
+                .get(0)
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            &source,
+            &value,
+        )?;
+        builder.select_result(view)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(2, Box::new([1])).unwrap(),
+    )
+    .unwrap();
+    let before_young = LiveB5Source::open(&owner).unwrap().descriptor.young_len;
+    let before_cold = LiveB5Source::open(&owner).unwrap().descriptor.cold_len;
+    let rejected = owner.install_prepared_term_build(
+        &domain.lease,
+        Box::new([first_root, second.exported_root]),
+        RegionSetFragmentInstallVHeapBase {
+            young_binary_words: second.replacement_young_binary_words,
+            old_binary_words: 0,
+        },
+        wrong_plan,
+    );
+    assert!(matches!(
+        rejected,
+        Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
+    ));
+    assert_eq!(
+        LiveB5Source::open(&owner).unwrap().descriptor.young_len,
+        before_young
+    );
+    assert_eq!(
+        LiveB5Source::open(&owner).unwrap().descriptor.cold_len,
+        before_cold
+    );
+    assert_eq!(binary_snapshot(&owner, first_root), first_before);
+    assert_eq!(binary_snapshot(&owner, second.exported_root), second_before);
+    owner.close();
+}

@@ -1018,7 +1018,7 @@ impl BinaryOwnerLease {
         }
     }
 
-    #[cfg(test)]
+    /// Inert identity for comparing two retained roots; never a projection address.
     #[inline]
     pub(crate) fn root_identity(&self) -> usize {
         match &self.storage {

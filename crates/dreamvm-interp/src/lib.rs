@@ -16303,8 +16303,10 @@ impl ResidentBinaryMatchAnswer {
         if values.len() != expected {
             return Err(ResidentStatelessBifFailure::Dispatch);
         }
-        let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
-            if !roots.is_empty() {
+        // The original argument qualifies immutable match views after any
+        // moving build. Prepared cursor/range scalars do not grant alias rights.
+        let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
+            if roots.len() != 1 {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
             let mut fields = Vec::new();
@@ -16312,10 +16314,25 @@ impl ResidentBinaryMatchAnswer {
                 .try_reserve_exact(self.destinations.len())
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
             if include_context {
-                fields.push(builder.binary_match_context(&source)?);
+                fields.push(
+                    builder.binary_match_context_from_root(
+                        roots
+                            .get(0)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        &source,
+                    )?,
+                );
             }
             for value in &values {
-                fields.push(builder.binary_match_value(&source, value)?);
+                fields.push(
+                    builder.binary_match_value_from_root(
+                        roots
+                            .get(0)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        &source,
+                        value,
+                    )?,
+                );
             }
             let result = builder.tuple(&fields)?;
             builder.select_result(result)
@@ -42152,7 +42169,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         .as_ref()
                         .ok_or(ResidentStatelessBifFailure::Dispatch)?;
                     match answer.prepare_plan(&holder.arguments, scope)? {
-                        PreparedResidentBinaryMatchPlan::Matched(plan) => (Box::new([]), plan),
+                        PreparedResidentBinaryMatchPlan::Matched(plan) => {
+                            let mut arguments = Vec::new();
+                            arguments
+                                .try_reserve_exact(1)
+                                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                            if arguments.capacity() != 1 {
+                                return Err(ResidentStatelessBifFailure::HolderAllocation);
+                            }
+                            arguments.push(0);
+                            (arguments.into_boxed_slice(), plan)
+                        }
                         PreparedResidentBinaryMatchPlan::Mismatch => {
                             return Ok(ResidentStatelessBifInvocation::Synchronous {
                                 terminal: ResidentStatelessBifStagedTerminal::GuardFailed,

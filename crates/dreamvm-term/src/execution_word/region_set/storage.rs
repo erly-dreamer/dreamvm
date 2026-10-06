@@ -2432,6 +2432,8 @@ enum PreparedResidentBinaryMatchBacking {
 #[doc(hidden)]
 #[must_use = "a prepared binary match source must be built or retired"]
 pub struct PreparedResidentBinaryMatchSource {
+    root_alias_eligible: bool,
+    original_context_cursor: Option<(u64, u64)>,
     backing: PreparedResidentBinaryMatchBacking,
     bit_len: u64,
     bit_position: u64,
@@ -2600,6 +2602,8 @@ impl RetainedBinaryRange {
             return Self::from_source(
                 RetainedBinaryRangeOrigin::ConstructedOrCheckedRange,
                 PreparedResidentBinaryMatchSource {
+                    root_alias_eligible: false,
+                    original_context_cursor: None,
                     backing: PreparedResidentBinaryMatchBacking::Inline(
                         OwnedBinaryBytes::from_vec(copied),
                     ),
@@ -2677,6 +2681,8 @@ impl RetainedBinaryRange {
         Self::from_source(
             RetainedBinaryRangeOrigin::Source,
             PreparedResidentBinaryMatchSource {
+                root_alias_eligible: false,
+                original_context_cursor: None,
                 backing,
                 bit_len,
                 bit_position: 0,
@@ -2699,6 +2705,8 @@ impl RetainedBinaryRange {
         Self::from_source(
             origin,
             PreparedResidentBinaryMatchSource {
+                root_alias_eligible: false,
+                original_context_cursor: None,
                 backing: PreparedResidentBinaryMatchBacking::Leased {
                     descriptor,
                     bit_start: 0,
@@ -2849,6 +2857,8 @@ impl PreparedResidentBinaryMatchSource {
         let owner = BinaryOwnerLease::try_from_iovec_copied_bytes(bytes)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         Ok(Self {
+            root_alias_eligible: false,
+            original_context_cursor: None,
             backing: PreparedResidentBinaryMatchBacking::Leased {
                 descriptor: ResidentBinaryLeaseDescriptor::from_validated_owner(
                     BinaryLeaseGeneration::Young,
@@ -3306,6 +3316,27 @@ enum PreparedTermBuildValue {
     Node(usize),
 }
 
+/// Immutable pin and inert window facts for the prepared source. The pin
+/// prevents backing-identity reuse until qualification; it cannot name a
+/// resident locus or create a carrier slot.
+struct BinaryViewSourceExpectation {
+    owner: BinaryOwnerLease,
+    bit_start: u64,
+    bit_len: u64,
+    context_cursor: Option<(u64, u64)>,
+}
+
+impl BinaryViewSourceExpectation {
+    fn clone_exact(&self) -> Self {
+        Self {
+            owner: self.owner.clone_exact(),
+            bit_start: self.bit_start,
+            bit_len: self.bit_len,
+            context_cursor: self.context_cursor,
+        }
+    }
+}
+
 enum TermBuildNode {
     Ref {
         identity: Ref,
@@ -3377,6 +3408,13 @@ enum TermBuildNode {
         bit_start: u64,
         bit_len: u64,
         payload: Option<TermBuildBinaryPayload>,
+    },
+    BinaryView {
+        source: usize,
+        expected: BinaryViewSourceExpectation,
+        kind: ObjectKind,
+        bit_start: u64,
+        bit_len: u64,
     },
     MatchContext {
         source: usize,
@@ -12533,6 +12571,7 @@ impl RegionSetTermRef<'_> {
         if bit_end > window.bit_len || bit_position > bit_end {
             return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
         }
+        let mut root_alias_eligible = false;
         let backing = match (window.bit_start, window.lease) {
             (Some(bit_start), Some(lease)) => {
                 let one_based_slot = u32::try_from(lease.slot_index)
@@ -12561,6 +12600,8 @@ impl RegionSetTermRef<'_> {
                 {
                     return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
                 }
+                root_alias_eligible =
+                    !descriptor.writable_active && window.active_writable_epoch.is_none();
                 PreparedResidentBinaryMatchBacking::Leased {
                     descriptor: ResidentBinaryLeaseDescriptor::from_validated_owner(
                         BinaryLeaseGeneration::Young,
@@ -12600,6 +12641,8 @@ impl RegionSetTermRef<'_> {
             _ => return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
         };
         Ok(Some(PreparedResidentBinaryMatchSource {
+            root_alias_eligible,
+            original_context_cursor: cursor,
             backing,
             bit_len: window.bit_len,
             bit_position,
@@ -14660,7 +14703,7 @@ impl TermBuildSemanticSource<'_> {
                     },
                 )))
             }
-            Some(TermBuildNode::MatchContext { .. }) => {
+            Some(TermBuildNode::MatchContext { .. } | TermBuildNode::BinaryView { .. }) => {
                 Err(PersistentMapRejection::InvalidFragmentProjection)
             }
             Some(
@@ -15016,7 +15059,8 @@ fn canonical_map_semantic_source_work(
                             .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
                         charge(&mut work, bytes, maximum)?;
                     }
-                    TermBuildNode::MatchContext { source, .. } => push(*source, 0)?,
+                    TermBuildNode::MatchContext { source, .. }
+                    | TermBuildNode::BinaryView { source, .. } => push(*source, 0)?,
                 }
             }
         }
@@ -15066,7 +15110,7 @@ impl TermBuildNode {
                 .and_then(|count| count.checked_add(2)),
             Self::NativeRecordUpdate { updates, .. } => updates.len().checked_add(3),
             Self::FlatMap { children, .. } => Some(children.len()),
-            Self::MatchContext { .. } => Some(1),
+            Self::MatchContext { .. } | Self::BinaryView { .. } => Some(1),
             _ => Some(0),
         };
         count.ok_or(RegionSetTermBuildRejection::Capacity)
@@ -15122,7 +15166,9 @@ impl TermBuildNode {
                 _ => updates.get(index - 3).map(|(_, value)| *value),
             },
             Self::FlatMap { children, .. } => children.get(index).copied(),
-            Self::MatchContext { source, .. } if index == 0 => Some(*source),
+            Self::MatchContext { source, .. } | Self::BinaryView { source, .. } if index == 0 => {
+                Some(*source)
+            }
             _ => None,
         }
     }
@@ -15197,6 +15243,16 @@ impl TermBuildNode {
                     .ok_or(RegionSetTermBuildRejection::Capacity)?;
                 Ok(placement)
             }
+            Self::BinaryView { .. } => {
+                let placement = TermBuildNodePlacement::Direct {
+                    offset: *direct_words,
+                    kind: DirectKind::Boxed,
+                };
+                *direct_words = direct_words
+                    .checked_add(6)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                Ok(placement)
+            }
             Self::Binary { payload, .. } => {
                 let payload = payload
                     .as_ref()
@@ -15260,6 +15316,7 @@ impl TermBuildNode {
                 .checked_add(1)
                 .ok_or(RegionSetTermBuildRejection::Capacity)?,
             ))),
+            Self::BinaryView { .. } => Ok(Some((DirectStartShape::Boxed, 6))),
             Self::Binary { payload, .. } => {
                 let payload = payload
                     .as_ref()
@@ -16164,6 +16221,130 @@ impl<'build> TermBuilder<'build> {
             )),
         });
         self.push_value(TermBuildValue::Node(node))
+    }
+
+    /// Stage a match view over an admitted original binary or match context.
+    /// Immutable large aligned windows alias that root's qualified carrier.
+    /// Writable, small, and unaligned extraction uses the pinned copy path.
+    ///
+    /// # Errors
+    /// Returns a typed allocation, root, or checked extent rejection.
+    #[doc(hidden)]
+    pub fn binary_match_value_from_root(
+        &mut self,
+        source_root: TermBuildRoot<'build>,
+        source: &PreparedResidentBinaryMatchSource,
+        value: &PreparedResidentBinaryMatchValue,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let PreparedResidentBinaryMatchValue::Binary { bit_start, bit_len } = value else {
+            return self.binary_match_value(source, value);
+        };
+        let absolute_start = source
+            .backing_bit_start()
+            .checked_add(*bit_start)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if !source.root_alias_eligible
+            || *bit_len <= BINARY_INLINE_BITS_LIMIT
+            || (bit_len.is_multiple_of(8) && !absolute_start.is_multiple_of(8))
+        {
+            return self.stage_binary_match_range(source, *bit_start, *bit_len);
+        }
+        self.stage_binary_view(source_root, source, *bit_start, *bit_len)
+    }
+
+    fn stage_binary_view(
+        &mut self,
+        source_root: TermBuildRoot<'build>,
+        source: &PreparedResidentBinaryMatchSource,
+        bit_start: u64,
+        bit_len: u64,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        if bit_start
+            .checked_add(bit_len)
+            .is_none_or(|end| end > source.bit_len)
+        {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let original = self.existing(source_root)?;
+        let original = self.validate_value(original)?;
+        self.nodes
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let node = self.nodes.len();
+        let PreparedResidentBinaryMatchBacking::Leased {
+            descriptor,
+            bit_start: backing_start,
+        } = &source.backing
+        else {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        };
+        self.nodes.push(TermBuildNode::BinaryView {
+            expected: BinaryViewSourceExpectation {
+                owner: descriptor.owner.clone_exact(),
+                bit_start: *backing_start,
+                bit_len: source.bit_len,
+                context_cursor: source.original_context_cursor,
+            },
+            source: original,
+            kind: if bit_len.is_multiple_of(8) {
+                ObjectKind::Binary
+            } else {
+                ObjectKind::BitBinary
+            },
+            bit_start,
+            bit_len,
+        });
+        self.push_value(TermBuildValue::Node(node))
+    }
+
+    /// Stage a cursor with its immutable source carrier retained by the root.
+    ///
+    /// # Errors
+    /// Returns a typed allocation, root, or checked extent rejection.
+    #[doc(hidden)]
+    pub fn binary_match_context_from_root(
+        &mut self,
+        source_root: TermBuildRoot<'build>,
+        source: &PreparedResidentBinaryMatchSource,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        if !source.root_alias_eligible || source.bit_len <= BINARY_INLINE_BITS_LIMIT {
+            return self.binary_match_context(source);
+        }
+        let binary = self.stage_binary_view(source_root, source, 0, source.bit_len)?;
+        let binary = self.validate_value(binary)?;
+        self.nodes
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let node = self.nodes.len();
+        self.nodes.push(TermBuildNode::MatchContext {
+            source: binary,
+            bit_position: source.bit_position,
+            bit_end: source.bit_end,
+        });
+        self.push_value(TermBuildValue::Node(node))
+    }
+
+    /// Publish a context tail over its admitted immutable source carrier.
+    /// Large tails preserve their exact bit window, including unaligned tails.
+    ///
+    /// # Errors
+    /// Returns a typed allocation, root, or checked extent rejection.
+    #[doc(hidden)]
+    pub fn binary_match_tail_from_root(
+        &mut self,
+        source_root: TermBuildRoot<'build>,
+        source: &PreparedResidentBinaryMatchSource,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        if source.root_alias_eligible && source.bits_remaining() > BINARY_INLINE_BITS_LIMIT {
+            self.stage_binary_view(
+                source_root,
+                source,
+                source.bit_position,
+                source.bits_remaining(),
+            )
+        } else {
+            self.binary_match_tail(source)
+        }
     }
 
     /// Stage one value extracted from the same prepared match source.
@@ -17193,7 +17374,8 @@ impl<'build> TermBuilder<'build> {
                 | TermBuildNode::BigInt { .. }
                 | TermBuildNode::Float { .. }
                 | TermBuildNode::Binary { .. } => {}
-                TermBuildNode::MatchContext { source, .. } => visit(*source)?,
+                TermBuildNode::MatchContext { source, .. }
+                | TermBuildNode::BinaryView { source, .. } => visit(*source)?,
             }
         }
         if marks.contains(&0) {
@@ -17298,6 +17480,15 @@ impl<'build> TermBuilder<'build> {
                         .checked_add(1)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
                 }
+                TermBuildNode::BinaryView { .. } => {
+                    placements.push(TermBuildNodePlacement::Direct {
+                        offset: direct_words,
+                        kind: DirectKind::Boxed,
+                    });
+                    direct_words = direct_words
+                        .checked_add(6)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                }
                 TermBuildNode::MatchContext { .. } => {
                     placements.push(TermBuildNodePlacement::Cold {
                         ordinal: cold_descriptors,
@@ -17381,6 +17572,7 @@ impl<'build> TermBuilder<'build> {
                 TermBuildNode::NativeRecord { .. } | TermBuildNode::NativeRecordUpdate { .. } => {
                     continue;
                 }
+                TermBuildNode::BinaryView { .. } => (DirectStartShape::Boxed, 6),
                 TermBuildNode::MatchContext { .. } => continue,
                 TermBuildNode::Binary { payload, .. } => {
                     let payload = payload
@@ -19598,6 +19790,19 @@ impl PreparedTermBuildPlan {
                     bit_start: *bit_start,
                     bit_len: *bit_len,
                     payload: payload.as_ref().map(duplicate_payload).transpose()?,
+                }),
+                TermBuildNode::BinaryView {
+                    expected,
+                    source,
+                    kind,
+                    bit_start,
+                    bit_len,
+                } => Ok(TermBuildNode::BinaryView {
+                    expected: expected.clone_exact(),
+                    source: *source,
+                    kind: *kind,
+                    bit_start: *bit_start,
+                    bit_len: *bit_len,
                 }),
                 TermBuildNode::MatchContext {
                     source,
@@ -22059,11 +22264,7 @@ impl<'owner> LiveB5Source<'owner> {
                 return Err(B5RelocationRejection::BinaryLeaseEscaped { location });
             }
             DescriptorRecordKind::ResidentMatchContext => {
-                // SAFETY: the trusted slot kind and exact plan select this
-                // complete typed cursor record.
-                unsafe { &*record.cast::<ResidentMatchContextDescriptor>().as_ptr() }
-                    .validate_cursor()
-                    .map_err(DescriptorPayloadRejection::MatchContext)?;
+                self.project_match_context(index)?;
             }
             DescriptorRecordKind::ResidentNativeRecord => {
                 // SAFETY: the trusted slot kind and exact record plan select
@@ -22072,6 +22273,26 @@ impl<'owner> LiveB5Source<'owner> {
             }
         }
         Ok(consume(slot, plan, record))
+    }
+
+    fn project_match_context(
+        &self,
+        index: usize,
+    ) -> Result<&ResidentMatchContextDescriptor, B5RelocationRejection> {
+        let (_, plan, record) = self.record_pointer(index)?;
+        if plan.kind != DescriptorRecordKind::ResidentMatchContext {
+            return Err(B5RelocationRejection::PrivateDescriptorEscaped {
+                location: RelocationWordLocation::Root(0),
+            });
+        }
+        // SAFETY: record_pointer qualifies the initialized record extent and
+        // the checked kind selects this complete typed cursor record. The
+        // borrow cannot outlive this immutable source.
+        let context = unsafe { &*record.cast::<ResidentMatchContextDescriptor>().as_ptr() };
+        context
+            .validate_cursor()
+            .map_err(DescriptorPayloadRejection::MatchContext)?;
+        Ok(context)
     }
 
     fn validate_binary_window(
@@ -22312,6 +22533,8 @@ impl<'owner> LiveB5Source<'owner> {
                     bit_start: Some(bit_start),
                     active_writable_epoch,
                     lease: Some(ValidatedBinaryLease {
+                        root_identity: lease.owner.root_identity(),
+                        writable_active: lease.writable_active,
                         slot_index,
                         slot_generation: expected_generation,
                         retained_words: lease.retained_words(),
@@ -25764,6 +25987,7 @@ impl RegionSetOwner {
                     node,
                     TermBuildNode::Cons { .. }
                         | TermBuildNode::Binary { .. }
+                        | TermBuildNode::BinaryView { .. }
                         | TermBuildNode::MatchContext { .. }
                         | TermBuildNode::Tuple { .. }
                         | TermBuildNode::Fun { .. }
@@ -25834,6 +26058,7 @@ impl RegionSetOwner {
                 TermBuildNode::MagicRef { .. } => Some(DescriptorRecordKind::ResidentMagicRef),
                 TermBuildNode::Cons { .. }
                 | TermBuildNode::Tuple { .. }
+                | TermBuildNode::BinaryView { .. }
                 | TermBuildNode::Binary {
                     payload: Some(TermBuildBinaryPayload::Inline(_)),
                     ..
@@ -25906,6 +26131,25 @@ impl RegionSetOwner {
                 .get(node_index)
                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let record = match node {
+                TermBuildNode::BinaryView {
+                    expected,
+                    source: value,
+                    kind,
+                    bit_start,
+                    bit_len,
+                } => {
+                    let TermBuildNodePlacement::Direct { offset, .. } = *placement else {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    };
+                    if offset != words.len() {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    words.extend(term_build_binary_view_words(
+                        &source, plan, roots, *value, expected, *kind, *bit_start, *bit_len,
+                        &mut work,
+                    )?);
+                    None
+                }
                 TermBuildNode::Binary {
                     kind,
                     bit_start,
@@ -40229,7 +40473,8 @@ impl RegionSetOwner {
                 }
                 TermBuildNode::Cons { .. }
                 | TermBuildNode::Tuple { .. }
-                | TermBuildNode::TupleUpdate { .. } => {}
+                | TermBuildNode::TupleUpdate { .. }
+                | TermBuildNode::BinaryView { .. } => {}
             }
         }
         if record_kinds.len() != cold_len {
@@ -40431,7 +40676,8 @@ impl RegionSetOwner {
                 | TermBuildNode::Pid { .. }
                 | TermBuildNode::BigInt { .. }
                 | TermBuildNode::Float { .. }
-                | TermBuildNode::MatchContext { .. } => None,
+                | TermBuildNode::MatchContext { .. }
+                | TermBuildNode::BinaryView { .. } => None,
             });
         }
         let mut resource_descriptors = Vec::new();
@@ -40462,7 +40708,8 @@ impl RegionSetOwner {
                 | TermBuildNode::BigInt { .. }
                 | TermBuildNode::Float { .. }
                 | TermBuildNode::Binary { .. }
-                | TermBuildNode::MatchContext { .. } => None,
+                | TermBuildNode::MatchContext { .. }
+                | TermBuildNode::BinaryView { .. } => None,
             });
         }
         let mut magic_descriptors = Vec::new();
@@ -40493,7 +40740,8 @@ impl RegionSetOwner {
                 | TermBuildNode::BigInt { .. }
                 | TermBuildNode::Float { .. }
                 | TermBuildNode::Binary { .. }
-                | TermBuildNode::MatchContext { .. } => None,
+                | TermBuildNode::MatchContext { .. }
+                | TermBuildNode::BinaryView { .. } => None,
             });
         }
 
@@ -40974,6 +41222,43 @@ impl RegionSetOwner {
                         &faults,
                         &mut work,
                     )?;
+                }
+                TermBuildNode::BinaryView {
+                    expected,
+                    source: value,
+                    kind,
+                    bit_start,
+                    bit_len,
+                } => {
+                    let TermBuildNodePlacement::Direct { offset, .. } = placement else {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    };
+                    let index = source
+                        .descriptor
+                        .young_len
+                        .checked_add(offset)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let words = term_build_binary_view_words(
+                        &source,
+                        &plan,
+                        existing_roots,
+                        *value,
+                        expected,
+                        *kind,
+                        *bit_start,
+                        *bit_len,
+                        &mut work,
+                    )?;
+                    for (offset, word) in words.into_iter().enumerate() {
+                        write_relocated_direct_word(
+                            &mut draft,
+                            DirectSpace::Young,
+                            index + offset,
+                            word,
+                            &faults,
+                        )
+                        .map_err(map_term_build_relocation_rejection)?;
+                    }
                 }
                 TermBuildNode::Binary {
                     kind,
@@ -41907,7 +42192,8 @@ impl RegionSetOwner {
                         }
                         TermBuildNode::Cons { .. }
                         | TermBuildNode::Tuple { .. }
-                        | TermBuildNode::TupleUpdate { .. } => {}
+                        | TermBuildNode::TupleUpdate { .. }
+                        | TermBuildNode::BinaryView { .. } => {}
                     }
                 }
             }
@@ -43922,6 +44208,8 @@ struct DescriptorReference {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ValidatedBinaryLease {
+    root_identity: usize,
+    writable_active: bool,
     slot_index: usize,
     slot_generation: DescriptorSlotGeneration,
     retained_words: usize,
@@ -49643,7 +49931,8 @@ fn validate_term_build_identities(
             | TermBuildNode::BigInt { .. }
             | TermBuildNode::Float { .. }
             | TermBuildNode::Binary { .. }
-            | TermBuildNode::MatchContext { .. } => continue,
+            | TermBuildNode::MatchContext { .. }
+            | TermBuildNode::BinaryView { .. } => continue,
         };
         if domain.is_some_and(|vm| !source.marker().belongs_to_vm(vm)) {
             return Err(rejection);
@@ -49939,6 +50228,118 @@ fn initialize_term_build_native_record(
         faults,
     )
     .map_err(map_term_build_relocation_rejection)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a binary view qualifies the original root and exact relocation destination"
+)]
+fn term_build_binary_view_words(
+    source: &LiveB5Source<'_>,
+    plan: &PreparedTermBuild,
+    roots: &[ExecutionWord],
+    value: usize,
+    expected: &BinaryViewSourceExpectation,
+    kind: ObjectKind,
+    bit_start: u64,
+    bit_len: u64,
+    work: &mut B5RelocationWork,
+) -> Result<[ObjectStorageWord; 6], RegionSetTermBuildRejection> {
+    let Some(PreparedTermBuildValue::ExistingRoot(ordinal)) = plan.values.get(value) else {
+        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+    };
+    let mut word = roots
+        .get(*ordinal)
+        .copied()
+        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+    let location = RelocationWordLocation::Root(*ordinal);
+    let mut context_cursor = None;
+    if let DecodedExecutionWord::External(reference) = word
+        .decode()
+        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+    {
+        source
+            .validate_external(reference, location)
+            .map_err(map_term_build_relocation_rejection)?;
+        let index = usize::try_from(reference.owner_slot())
+            .ok()
+            .and_then(|slot| slot.checked_sub(1))
+            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        let context = source
+            .project_match_context(index)
+            .map_err(map_term_build_relocation_rejection)?;
+        source
+            .validate_match_context_source(context, location)
+            .map_err(map_term_build_relocation_rejection)?;
+        context_cursor = Some((context.bit_position, context.bit_end));
+        word = context.source;
+    }
+    let DecodedExecutionWord::Direct(reference) = word
+        .decode()
+        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+    else {
+        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+    };
+    let (space, index, direct_kind) = source
+        .direct_coordinate(reference, location)
+        .map_err(map_term_build_relocation_rejection)?;
+    if direct_kind != DirectKind::Boxed {
+        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+    }
+    let ObjectStorageControl::Header(header) = source
+        .word(space, index)
+        .map_err(map_term_build_relocation_rejection)?
+        .decode_control()
+        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+    else {
+        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+    };
+    let window = source
+        .validate_binary_window(space, index, header)
+        .map_err(map_term_build_relocation_rejection)?;
+    if context_cursor != expected.context_cursor
+        || window.bit_start != Some(expected.bit_start)
+        || window.bit_len != expected.bit_len
+        || window.active_writable_epoch.is_some()
+        || bit_start
+            .checked_add(bit_len)
+            .is_none_or(|end| end > window.bit_len)
+    {
+        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+    }
+    let lease = window
+        .lease
+        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+    if lease.root_identity != expected.owner.root_identity() || lease.writable_active {
+        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+    }
+    let absolute_start = window
+        .bit_start
+        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+        .checked_add(bit_start)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let slot = u32::try_from(lease.slot_index)
+        .ok()
+        .and_then(|slot| slot.checked_add(1))
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let lease_word = ExecutionWord::external(ExternalKind::Boxed, slot, 0)
+        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+    // Ordinary build relocation preserves every original cold slot and its
+    // generation. validate_binary_window has already qualified this private
+    // lease edge; validate_external deliberately rejects it as an escaped root.
+    // Collection separately rewrites these edges through its compacting map.
+    work.cold_references_validated = work
+        .cold_references_validated
+        .checked_add(1)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    Ok([
+        ObjectStorageWord::header(kind, 5).map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+        ObjectStorageWord::from_raw(BINARY_WINDOW_LEASED),
+        ObjectStorageWord::from_raw(bit_len),
+        ObjectStorageWord::from_raw(absolute_start),
+        ObjectStorageWord::execution(lease_word),
+        ObjectStorageWord::from_raw(lease.slot_generation.get()),
+    ])
 }
 
 #[allow(
@@ -50581,7 +50982,8 @@ fn initialize_term_build_nodes(
             | TermBuildNode::Pid { .. }
             | TermBuildNode::BigInt { .. }
             | TermBuildNode::Float { .. }
-            | TermBuildNode::MatchContext { .. } => None,
+            | TermBuildNode::MatchContext { .. }
+            | TermBuildNode::BinaryView { .. } => None,
         });
     }
     let mut resource_descriptors = Vec::new();
@@ -50612,7 +51014,8 @@ fn initialize_term_build_nodes(
             | TermBuildNode::BigInt { .. }
             | TermBuildNode::Float { .. }
             | TermBuildNode::Binary { .. }
-            | TermBuildNode::MatchContext { .. } => None,
+            | TermBuildNode::MatchContext { .. }
+            | TermBuildNode::BinaryView { .. } => None,
         });
     }
     let mut magic_descriptors = Vec::new();
@@ -50643,7 +51046,8 @@ fn initialize_term_build_nodes(
             | TermBuildNode::BigInt { .. }
             | TermBuildNode::Float { .. }
             | TermBuildNode::Binary { .. }
-            | TermBuildNode::MatchContext { .. } => None,
+            | TermBuildNode::MatchContext { .. }
+            | TermBuildNode::BinaryView { .. } => None,
         });
     }
 
@@ -51105,6 +51509,41 @@ fn initialize_term_build_nodes(
                     faults,
                     work,
                 )?;
+            }
+            TermBuildNode::BinaryView {
+                expected,
+                source: value,
+                kind,
+                bit_start,
+                bit_len,
+            } => {
+                let TermBuildNodePlacement::Direct { offset, .. } = placement else {
+                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                };
+                let index = first_direct_index
+                    .checked_add(offset)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                let words = term_build_binary_view_words(
+                    source,
+                    plan,
+                    existing_roots,
+                    *value,
+                    expected,
+                    *kind,
+                    *bit_start,
+                    *bit_len,
+                    work,
+                )?;
+                for (offset, word) in words.into_iter().enumerate() {
+                    write_relocated_direct_word(
+                        draft,
+                        DirectSpace::Young,
+                        index + offset,
+                        word,
+                        faults,
+                    )
+                    .map_err(map_term_build_relocation_rejection)?;
+                }
             }
             TermBuildNode::Binary {
                 kind,
@@ -57048,6 +57487,8 @@ mod tests {
         let captured = RetainedBinaryRange::from_source(
             RetainedBinaryRangeOrigin::Source,
             PreparedResidentBinaryMatchSource {
+                root_alias_eligible: false,
+                original_context_cursor: None,
                 backing: PreparedResidentBinaryMatchBacking::Leased {
                     descriptor,
                     bit_start: 16,
@@ -57221,6 +57662,8 @@ mod tests {
         let unaligned = RetainedBinaryRange::from_source(
             RetainedBinaryRangeOrigin::Source,
             PreparedResidentBinaryMatchSource {
+                root_alias_eligible: false,
+                original_context_cursor: None,
                 backing: PreparedResidentBinaryMatchBacking::Leased {
                     descriptor,
                     bit_start: 3,
@@ -86890,6 +87333,8 @@ mod tests {
             assert!(matches!(
                 mark_reachable_binary_lease(
                     ValidatedBinaryLease {
+                        root_identity: 0,
+                        writable_active: false,
                         slot_index: 0,
                         slot_generation: DescriptorSlotGeneration::INITIAL,
                         retained_words: usize::MAX,
