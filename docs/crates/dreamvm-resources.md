@@ -1015,3 +1015,10 @@ validation cadence.
 `IntrospectItems::ProcessDisplay` is a rootless purpose on the existing ordered
 introspection request and reply lane. It adds no message queue, callback, or
 resident word owner; the target scheduler owns its execution snapshot.
+
+The canonical port activity source also retains driver byte counters initialized
+before host effects. All source clones observe the same counters, independently
+of network wire statistics. Output counts accepted command envelopes once;
+input counts byte-output callbacks, not Erlang term-output callbacks. These
+scalar observations do not establish port membership or replace the table's
+original publication and close authority.

@@ -1645,3 +1645,13 @@ error propagation: `tos`, `ttl`, `recvtos` and `recvttl` return `einval`.
 Multicast TTL and loop writes remain accepted without a Unix IP state change,
 as the pinned driver suppresses their kernel failures. Multicast interface
 and membership retain their existing family validation.
+
+Selected TCP command accounting retains the original unframed payload length
+through host-trap admission. On first accepted execution it adds the pinned
+OTP local-reference command envelope before waiting for the writer, so later
+host errors and timeout cancellation do not replay or erase the accepted
+command. Network packet prefixes and successful wire-byte statistics are
+separate quantities. Active `deliver=port` readers count the emitted packet
+body before mailbox enqueue; term delivery adds no driver input bytes, matching
+OTP `io.c` and `inet_drv.c`. This TCP prefix does not supply complete UDP or
+passive port-delivery accounting and does not activate full classic port info.

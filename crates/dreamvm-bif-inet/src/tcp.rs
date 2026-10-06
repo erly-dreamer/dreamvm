@@ -72,13 +72,13 @@ use crate::http_parser::{HttpUri, HttpVersion};
 use crate::resource::{
     AcceptedStream, Endpoint, FrameMode, ListenerCell, ListenerKind, ListenerState, PacketMode,
     SocketInner, SocketState, listener_accept, listener_close, socket_close, socket_local_addr,
-    socket_peer_addr, socket_recv, socket_recv_framed, socket_recv_http, socket_send,
-    socket_set_broadcast, socket_set_dontroute, socket_set_ipv6_v6only, socket_set_keepalive,
-    socket_set_keepcnt, socket_set_keepidle, socket_set_keepintvl, socket_set_linger,
-    socket_set_nodelay, socket_set_nopush, socket_set_priority, socket_set_recbuf,
-    socket_set_recvtclass, socket_set_recvtos, socket_set_recvttl, socket_set_reuseaddr,
-    socket_set_sndbuf, socket_set_tclass, socket_set_tos, socket_set_ttl, socket_set_user_timeout,
-    socket_shutdown, spawn_socket_reader,
+    socket_peer_addr, socket_recv, socket_recv_framed, socket_recv_http, socket_set_broadcast,
+    socket_set_dontroute, socket_set_ipv6_v6only, socket_set_keepalive, socket_set_keepcnt,
+    socket_set_keepidle, socket_set_keepintvl, socket_set_linger, socket_set_nodelay,
+    socket_set_nopush, socket_set_priority, socket_set_recbuf, socket_set_recvtclass,
+    socket_set_recvtos, socket_set_recvttl, socket_set_reuseaddr, socket_set_sndbuf,
+    socket_set_tclass, socket_set_tos, socket_set_ttl, socket_set_user_timeout, socket_shutdown,
+    spawn_socket_reader,
 };
 
 use crate::trap::{InetTrapAdmission, InetTrapAdmissionError, trap_io_build};
@@ -2903,6 +2903,12 @@ pub fn bif_send_2_selected<'call>(
         Ok(parts) => parts,
         Err(_) => return selected_tcp_raise(call, ExceptionSpec::Badarg),
     };
+    // prim_inet:send prepends a 2-byte length and the pinned OTP ordinary
+    // local reference encoding (26 bytes). Packet framing belongs to the
+    // driver and is not part of port_command's accepted byte vector.
+    let Some(command_bytes) = data.len().checked_add(28) else {
+        return selected_tcp_raise(call, ExceptionSpec::SystemLimit);
+    };
     let data = if let Some(FrameMode::LenPrefix(n)) = FrameMode::from_packet_mode(&packet) {
         let len_be = (data.len() as u32).to_be_bytes();
         let header = &len_be[len_be.len() - n as usize..];
@@ -2919,7 +2925,7 @@ pub fn bif_send_2_selected<'call>(
     } else {
         data
     };
-    let sending = socket_send(&inner, data);
+    let sending = crate::resource::socket_send_port_command(&inner, data, command_bytes);
     match trap_io_build(
         async move {
             let result = match send_timeout_ms {

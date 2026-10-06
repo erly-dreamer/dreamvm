@@ -7,7 +7,7 @@
 //! source only after the scheduler admits delivery.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use dreamvm_term::Port;
@@ -37,6 +37,22 @@ struct JournalState {
     closed: bool,
 }
 
+/// Driver callback byte totals for the original canonical port source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct PortIoSnapshot {
+    /// Bytes accepted from driver output callbacks, excluding term messages.
+    pub input: u64,
+    /// Bytes accepted by driver command callbacks, including protocol envelopes.
+    pub output: u64,
+}
+
+#[derive(Default)]
+struct PortIoCounters {
+    input: AtomicU64,
+    output: AtomicU64,
+}
+
 /// The same exact port's operation admission shared with its native backing.
 /// The table owns the journal drain; this source owns no membership or socket.
 #[derive(Clone)]
@@ -45,6 +61,7 @@ pub struct PortActivitySource {
     port: Port,
     journal: Arc<PortProfileJournal>,
     active_workers: Arc<AtomicUsize>,
+    io: Arc<PortIoCounters>,
 }
 
 impl PortActivitySource {
@@ -55,6 +72,7 @@ impl PortActivitySource {
             port,
             journal,
             active_workers: Arc::new(AtomicUsize::new(0)),
+            io: Arc::new(PortIoCounters::default()),
         }
     }
 
@@ -64,12 +82,32 @@ impl PortActivitySource {
         self.port == other.port
             && Arc::ptr_eq(&self.journal, &other.journal)
             && Arc::ptr_eq(&self.active_workers, &other.active_workers)
+            && Arc::ptr_eq(&self.io, &other.io)
     }
 
     /// Borrow the actual operation count used by both callback and reader tokens.
     #[must_use]
     pub fn active_workers(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.active_workers)
+    }
+
+    /// Observe this same source's accepted driver callback byte totals.
+    #[must_use]
+    pub fn io_snapshot(&self) -> PortIoSnapshot {
+        PortIoSnapshot {
+            input: self.io.input.load(Ordering::Relaxed),
+            output: self.io.output.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Record one accepted byte-output callback before mailbox publication.
+    pub fn record_driver_input(&self, bytes: usize) {
+        self.io.input.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// Record one accepted command, independently of its later host result.
+    pub fn record_driver_output(&self, bytes: usize) {
+        self.io.output.fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
     /// Reserve the original enqueue and completion obligation before effects.

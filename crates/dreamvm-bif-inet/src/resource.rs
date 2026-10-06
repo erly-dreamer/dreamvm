@@ -2667,7 +2667,7 @@ fn drain_active_frames(
                 port_data_message(new_bytes.to_vec(), binary_mode, header)
             };
             return DrainOutcome {
-                alive: tx.send(message).is_ok(),
+                alive: send_active_message(inner, tx, message).is_ok(),
                 delivered: true,
                 packet_error: false,
             };
@@ -2718,7 +2718,7 @@ fn drain_active_frames(
             // `message_term` renders it as `{tcp, S, Charlist}`.
             SocketMessage::FramedList(data)
         };
-        alive = tx.send(msg).is_ok();
+        alive = send_active_message(inner, tx, msg).is_ok();
         if !unlimited {
             inner.active_budget.store(budget - 1, Ordering::SeqCst);
         }
@@ -2756,8 +2756,7 @@ fn drain_active_frames(
                     }
                 };
                 if !deliver_term {
-                    if tx
-                        .send(port_data_message(line, binary_mode, header))
+                    if send_active_message(inner, tx, port_data_message(line, binary_mode, header))
                         .is_err()
                     {
                         alive = false;
@@ -2829,7 +2828,7 @@ fn drain_active_frames(
                 } else {
                     SocketMessage::FramedList(frame)
                 };
-                if tx.send(msg).is_err() {
+                if send_active_message(inner, tx, msg).is_err() {
                     alive = false;
                     break;
                 }
@@ -2851,6 +2850,24 @@ fn drain_active_frames(
         delivered,
         packet_error: false,
     }
+}
+
+// OTP io.c counts driver_output{,2,_binary} bytes before mailbox enqueue.
+// erl_drv_output_term does not contribute. The admitted reader retains the
+// original port source; explicit close suppresses a closing driver's callback.
+fn send_active_message(
+    inner: &SocketInner,
+    tx: &std::sync::mpsc::Sender<dreamvm_resources::socket_delivery::SocketMessage>,
+    message: dreamvm_resources::socket_delivery::SocketMessage,
+) -> Result<(), std::sync::mpsc::SendError<dreamvm_resources::socket_delivery::SocketMessage>> {
+    if let dreamvm_resources::socket_delivery::SocketMessage::PortData { data, .. } = &message {
+        if !inner.closed.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(source) = inner.port_activity.as_ref() {
+                source.record_driver_input(data.len());
+            }
+        }
+    }
+    tx.send(message)
 }
 
 /// Build one classic inet port-protocol data event without allocating BEAM
@@ -2989,9 +3006,28 @@ impl Drop for PendingSocketSend {
 /// On its first poll after host-trap admission, output accounting and scalar
 /// backlog are admitted before the writer lock wait. Cancellation retires only
 /// the remaining bytes; each successful host write drains them once.
+#[cfg(test)]
 pub fn socket_send(
     inner: &SocketInner,
     data: Vec<u8>,
+) -> impl std::future::Future<Output = Result<(), std::io::Error>> + Send + 'static + use<> {
+    socket_send_command(inner, data, None)
+}
+
+/// Send one selected TCP command with its original, unframed byte envelope.
+/// Accounting commits on first admitted poll, before any host write result.
+pub(crate) fn socket_send_port_command(
+    inner: &SocketInner,
+    data: Vec<u8>,
+    command_bytes: usize,
+) -> impl std::future::Future<Output = Result<(), std::io::Error>> + Send + 'static + use<> {
+    socket_send_command(inner, data, Some(command_bytes))
+}
+
+fn socket_send_command(
+    inner: &SocketInner,
+    data: Vec<u8>,
+    command_bytes: Option<usize>,
 ) -> impl std::future::Future<Output = Result<(), std::io::Error>> + Send + 'static + use<> {
     let inner = inner.clone();
     async move {
@@ -3000,6 +3036,9 @@ pub fn socket_send(
         // Admit output once, before waiting for the existing writer lock.
         inner.preflight_io(IoDirection::Write)?;
         let mut pending = PendingSocketSend::admit(Arc::clone(&inner.stats), data.len())?;
+        if let (Some(source), Some(bytes)) = (inner.port_activity.as_ref(), command_bytes) {
+            source.record_driver_output(bytes);
+        }
         let mut wh = inner.write_half.lock().await;
         inner.preflight_io(IoDirection::Write)?;
         match &mut *wh {
@@ -5611,36 +5650,75 @@ mod tests {
         let (server, _) = listener.accept().await.expect("accept");
         let client = connect.await.expect("join connect").expect("connect");
 
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let journal = dreamvm_resources::port_profile::PortProfileJournal::new(Arc::new(
+            tokio::sync::Notify::new(),
+        ));
+        let client_source = dreamvm_resources::port_profile::PortActivitySource::new(
+            domain.mint_port(1).expect("client port"),
+            Arc::clone(&journal),
+        );
+        let server_source = dreamvm_resources::port_profile::PortActivitySource::new(
+            domain.mint_port(2).expect("server port"),
+            journal,
+        );
         let client = SocketState::new(AcceptedStream::Tcp(client), None, Arc::clone(&accounting))
+            .with_classic_activity(client_source.clone())
             .clone_inner();
         let server = SocketState::new(AcceptedStream::Tcp(server), None, Arc::clone(&accounting))
+            .with_classic_activity(server_source.clone())
             .clone_inner();
         let payload = vec![0x5a; 2048];
-        let expected = payload.len() as u64;
+        let command_bytes = payload.len() + 28;
+        let mut framed = (payload.len() as u32).to_be_bytes().to_vec();
+        framed.extend_from_slice(&payload);
+        let expected = framed.len() as u64;
 
         // A refused host trap drops this future without polling it. Neither
         // construction nor that cancellation may publish driver accounting.
-        let refused = socket_send(&client, payload.clone());
+        let refused = socket_send_port_command(&client, framed.clone(), command_bytes);
         assert_eq!(client.stats.snapshot(), [0; 10]);
         assert_eq!(accounting.totals(), (0, 0));
         drop(refused);
         assert_eq!(client.stats.snapshot(), [0; 10]);
         assert_eq!(accounting.totals(), (0, 0));
 
+        assert_eq!(client_source.io_snapshot().output, 0);
         tokio::spawn(async move {
-            socket_send(&client, payload.clone())
+            socket_send_port_command(&client, framed.clone(), command_bytes)
                 .await
                 .expect("send succeeds");
             assert_eq!(
-                socket_recv(&server, payload.len())
+                socket_recv(&server, framed.len())
                     .await
                     .expect("recv succeeds"),
-                payload
+                framed
             );
+            // Exercise the production active framing callback on the same
+            // real descriptor. Term messages do not use driver_output;
+            // byte-output messages count their body, not a packet prefix.
+            let (tx, rx) = std::sync::mpsc::channel();
+            server.arm_budget(dreamvm_resources::socket_delivery::ActiveMode::True);
+            assert!(drain_active_frames(&server, b"term", &tx).alive);
+            assert!(matches!(
+                rx.recv().expect("term event"),
+                dreamvm_resources::socket_delivery::SocketMessage::FramedList(_)
+            ));
+            assert_eq!(server_source.io_snapshot().input, 0);
+            server
+                .deliver_term
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            assert!(drain_active_frames(&server, b"port", &tx).alive);
+            assert!(matches!(
+                rx.recv().expect("port event"),
+                dreamvm_resources::socket_delivery::SocketMessage::PortData { .. }
+            ));
+            assert_eq!(server_source.io_snapshot().input, 4);
         })
         .await
         .expect("worker task succeeds");
 
+        assert_eq!(client_source.io_snapshot().output, command_bytes as u64);
         assert_eq!(accounting.totals(), (expected, expected));
         assert_eq!(unrelated.totals(), (0, 0));
     }

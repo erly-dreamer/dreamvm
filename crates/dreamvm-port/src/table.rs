@@ -246,6 +246,7 @@ enum ClassicPortSeat {
 #[must_use = "classic admission must commit or roll back at its exact table"]
 pub struct PreparedClassicPortAdmission {
     table_identity: Arc<Notify>,
+    key: u64,
     port: DreamPort,
     owner: DreamPid,
     live_reservation: Option<SelectedPortLiveReservation>,
@@ -271,6 +272,7 @@ impl PreparedClassicPortAdmission {
         );
         let Self {
             table_identity,
+            key: _,
             port,
             owner,
             live_reservation,
@@ -2560,6 +2562,7 @@ impl PortTable {
             activity_source,
             birth_activity,
             table_identity: Arc::clone(&self.data_notify),
+            key,
             port,
             owner,
             live_reservation: Some(live_reservation),
@@ -2576,7 +2579,20 @@ impl PortTable {
         if !Arc::ptr_eq(&self.data_notify, &admission.table_identity) {
             return Err(PortIdentityError::NonLocalPort);
         }
-        let key = self.require_local_port(&admission.port)?;
+        self.require_local_port(&admission.port)?;
+        self.original_classic_admission_key(admission)
+    }
+
+    // Original cancellation remains valid after runtime identity sealing.
+    // This private key is qualified by the issuing table and exact pending row.
+    fn original_classic_admission_key(
+        &self,
+        admission: &PreparedClassicPortAdmission,
+    ) -> Result<u64, PortIdentityError> {
+        if !Arc::ptr_eq(&self.data_notify, &admission.table_identity) {
+            return Err(PortIdentityError::NonLocalPort);
+        }
+        let key = admission.key;
         match self.classic_ports.get(&key) {
             Some(ClassicPortSeat::Pending { port, owner })
                 if port == &admission.port && owner == &admission.owner =>
@@ -2701,7 +2717,7 @@ impl PortTable {
         &mut self,
         admission: &mut PreparedClassicPortAdmission,
     ) -> Result<(), PortIdentityError> {
-        let key = self.classic_admission_key(admission)?;
+        let key = self.original_classic_admission_key(admission)?;
         self.classic_ports.remove(&key);
         drop(admission.live_reservation.take());
         Ok(())
@@ -5760,6 +5776,49 @@ mod tests {
             .identity_domain()
             .mint_pid(n, 0)
             .expect("valid test pid")
+    }
+
+    #[test]
+    fn classic_pending_rollback_retains_original_authority_after_vm_sealing() {
+        let domain = VmIdentityDomain::new();
+        let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+        let mut table = PortTable::new(domain.clone());
+        let monitors = Arc::new(dreamvm_bif_inet::InetMonitorRegistry::new_in_domain(
+            domain.clone(),
+        ));
+        let deliveries = Arc::new(
+            dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(domain.clone()),
+        );
+        let mut admission = table
+            .prepare_classic_port_admission(make_pid(&table, 1), monitors, deliveries)
+            .expect("original pending seat");
+        assert_eq!(table.classic_ports.len(), 1);
+        assert!(
+            table
+                .classic_port_locator(admission.port())
+                .unwrap()
+                .is_none()
+        );
+        drop(runtime);
+        assert!(table.classic_admission_key(&admission).is_err());
+        let mut foreign = PortTable::new(domain);
+        assert!(
+            foreign
+                .rollback_classic_port_admission(&mut admission)
+                .is_err()
+        );
+        assert_eq!(table.classic_ports.len(), 1);
+        table
+            .rollback_classic_port_admission(&mut admission)
+            .unwrap();
+        assert!(table.classic_ports.is_empty());
+        assert!(admission.live_reservation.is_none());
+        assert!(
+            table
+                .rollback_classic_port_admission(&mut admission)
+                .is_err()
+        );
+        admission.retire().unwrap();
     }
 
     fn echo_config() -> PortConfig {
