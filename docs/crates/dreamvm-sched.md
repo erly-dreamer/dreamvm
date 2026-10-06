@@ -4123,6 +4123,13 @@ using the original nominated service boundary. Pending work, capacity service
 and allocation refusal keep their existing retry boundary. This renewal does
 not add reductions or change the semantic work budget.
 
+A successful zero-work yielding map snapshot root admission can also renew
+locally after its exact role commits and its read loan ends. The destination
+charges the existing minimum pending debit before renewal, so the continuation
+cannot charge it again after a later refusal. Each snapshot-step invocation
+permits at most 128 such admissions while reductions remain. Positive semantic
+work, capacity service and allocation refusal retain their pending boundary.
+
 ### Nested scheduler installations
 
 The bounded boot drive retains one VM registry installation for its whole

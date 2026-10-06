@@ -46967,7 +46967,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         snapshot: dreamvm_error::YieldingMapSnapshotId,
         accumulator: dreamvm_error::YieldingRootId,
     ) -> Result<dreamvm_error::YieldingMapSnapshotStep, dreamvm_error::YieldingResumeFailure> {
-        if !self
+        let mut renewed_zero_work_admissions = 0_usize;
+        while !self
             .task
             .interp
             .resident_yielding_map_snapshot_is_ready(snapshot)?
@@ -47067,10 +47068,22 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                             )
                     });
                     match fulfilled {
-                        Ok(Ok(())) => self
-                            .task
-                            .interp
-                            .finish_resident_yielding_map_snapshot_semantic_root(admission)?,
+                        Ok(Ok(())) => {
+                            self.task
+                                .interp
+                                .finish_resident_yielding_map_snapshot_semantic_root(admission)?;
+                            // The scoped read has ended and its exact root role
+                            // has committed. Preserve the original minimum debit
+                            // before renewing, including a later build refusal.
+                            if work_charged == 0
+                                && renewed_zero_work_admissions < 128
+                                && self.task.interp.fcalls > 1
+                            {
+                                renewed_zero_work_admissions += 1;
+                                self.task.interp.charge_resident_yielding_reductions(1);
+                                continue;
+                            }
+                        }
                         Ok(Err(
                             dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Resolve(
                                 dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
@@ -47110,6 +47123,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                     self.task.interp.charge_resident_yielding_reductions(
                         u32::try_from(work_charged.max(1)).unwrap_or(u32::MAX),
                     );
+                    break;
                 }
                 Progress::End { work_charged: _ } => {
                     self.task
