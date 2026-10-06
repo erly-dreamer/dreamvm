@@ -1,5 +1,9 @@
 //! Retained native terms cross the off-VM ingress boundary without re-encoding.
 
+// Host bodies prove Send and Sync through the canonical Fragment and resident
+// effect graph, matching the owning runtime crate's compiler recursion budget.
+#![recursion_limit = "256"]
+
 mod common;
 
 use std::sync::Arc;

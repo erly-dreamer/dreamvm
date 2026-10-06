@@ -7,6 +7,10 @@
 //! and gets the typed result back. The test does not need an Erlang installation
 //! at runtime.
 
+// Host bodies prove Send and Sync through the canonical Fragment and resident
+// effect graph, matching the owning runtime crate's compiler recursion budget.
+#![recursion_limit = "256"]
+
 #![cfg(feature = "beam")]
 
 use std::sync::Arc;

@@ -4,6 +4,10 @@
 //! spawning, registered-name routing, calls and replies, initialization,
 //! timeouts, links, exit propagation, and process-local replies.
 
+// Host bodies prove Send and Sync through the canonical Fragment and resident
+// effect graph, matching the owning runtime crate's compiler recursion budget.
+#![recursion_limit = "256"]
+
 mod common;
 
 use std::sync::mpsc::channel;
