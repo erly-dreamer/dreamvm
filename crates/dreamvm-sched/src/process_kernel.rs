@@ -14631,8 +14631,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         self.terminal.is_some()
     }
 
-    /// Resume one selected CPU continuation while its process remains
-    /// withdrawn under this exact active resident lease.
     /// Capture the exact recipient Home while the current resident is leased.
     /// The captured sender remains usable by the original offlease terminal.
     fn ets_transfer_sender(
@@ -14651,6 +14649,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    /// Resume one selected CPU continuation while its process remains
+    /// withdrawn under this exact active resident lease.
     pub(crate) fn resume_running_yielding_bif(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
