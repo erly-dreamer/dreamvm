@@ -49,6 +49,14 @@ use dreamvm_fiber::FiberFuture;
 
 const RESCHEDULE_LOW: u8 = 8;
 
+// Transient parts of the original closing transaction, never another holder.
+#[cfg(feature = "beam")]
+type ShutdownPreparedTerminalParts = (
+    crate::process_kernel::PreparedSelectedResidentTerminal,
+    Option<crate::process_kernel::DeferredOwnerExitOverride>,
+    Option<crate::task::OnLoadCoordinatorTerminalEffect>,
+);
+
 /// Why an inbound selected spawn could not cross its private publication.
 #[cfg(feature = "beam")]
 pub(crate) enum SelectedDistSpawnAdmissionFailure {
@@ -3126,14 +3134,7 @@ impl ResidentStore {
     pub(crate) fn take_shutdown_prepared_terminal(
         &mut self,
         pid: &Pid,
-    ) -> Result<
-        Option<(
-            crate::process_kernel::PreparedSelectedResidentTerminal,
-            Option<crate::process_kernel::DeferredOwnerExitOverride>,
-            Option<crate::task::OnLoadCoordinatorTerminalEffect>,
-        )>,
-        ResidentSeatError,
-    > {
+    ) -> Result<Option<ShutdownPreparedTerminalParts>, ResidentSeatError> {
         self.require_home()?;
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
