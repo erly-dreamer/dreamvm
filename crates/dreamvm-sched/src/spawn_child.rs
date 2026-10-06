@@ -900,6 +900,7 @@ pub(crate) fn resolve_child_request_link(
 /// Its requester route binds the original parent generation, not a wire PID.
 #[cfg(feature = "beam")]
 pub(crate) struct SelectedBeamBirthSource {
+    pub(crate) lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
     pub(crate) requester: dreamvm_process::ResolvedPidRoute,
     pub(crate) requester_directory: Arc<dreamvm_process::PidDirectory>,
     pub(crate) target_wake: Arc<tokio::sync::Notify>,
@@ -994,7 +995,14 @@ impl SelectedBeamBirthReceipt {
     ) {
         assert!(matches!(self.phase, BeamBirthReceiptPhase::BeforeReply));
         assert!(self.acknowledgement.is_none());
+        let lifecycle = self
+            .source
+            .as_mut()
+            .expect("the accepted birth retains its original source")
+            .lifecycle
+            .take();
         self.acknowledgement = Some(SelectedBeamBirthAcknowledgement {
+            lifecycle,
             seq_trace,
             trace_flags,
         });
@@ -1028,6 +1036,10 @@ impl SelectedBeamBirthReceipt {
             else {
                 unreachable!("the existing lane returns the original birth acknowledgement")
             };
+            let mut acknowledgement = acknowledgement;
+            if let Some(permit) = acknowledgement.lifecycle.take() {
+                cleanup.ticket.retain_lifecycle(permit);
+            }
             self.acknowledgement = Some(acknowledgement);
             // This lane is unbounded. Its only refusal proves sealed ingress
             // or a disconnected receiver, so target teardown owns the seat.
@@ -1059,6 +1071,18 @@ impl Drop for SelectedBeamBirthReceipt {
             return;
         }
         if let Some(cleanup) = self.cleanup.take() {
+            let permit = self
+                .acknowledgement
+                .as_mut()
+                .and_then(|ack| ack.lifecycle.take())
+                .or_else(|| {
+                    self.source
+                        .as_mut()
+                        .and_then(|source| source.lifecycle.take())
+                });
+            if let Some(permit) = permit {
+                cleanup.ticket.retain_lifecycle(permit);
+            }
             cleanup.close();
         }
     }
@@ -2571,6 +2595,7 @@ struct SelectedChildClose {
 }
 
 pub(crate) struct StartupCloseTicket {
+    lifecycle: std::sync::Mutex<Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>>,
     claimed: std::sync::atomic::AtomicBool,
     completed: std::sync::Mutex<bool>,
 
@@ -2667,6 +2692,7 @@ enum SelectedStartupBindingOutcome {
 impl StartupCloseTicket {
     fn new() -> Self {
         Self {
+            lifecycle: std::sync::Mutex::new(None),
             claimed: std::sync::atomic::AtomicBool::new(false),
             completed: std::sync::Mutex::new(false),
 
@@ -2680,6 +2706,43 @@ impl StartupCloseTicket {
                 terminal: SelectedStartupBindingTerminal::Armed,
             }),
         }
+    }
+
+    /// Move the original admitted birth into its existing startup compensation.
+    /// This is not new admission. The exact close consumer must withdraw this
+    /// permit before preparation and restore it on any source-preserving retry.
+    pub(crate) fn retain_lifecycle(
+        &self,
+        permit: dreamvm_resources::trace_lifecycle::TraceLifecyclePermit,
+    ) {
+        let completed = self
+            .completed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *completed {
+            drop(completed);
+            drop(permit);
+            return;
+        }
+        let mut slot = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            slot.replace(permit).is_none(),
+            "one original startup permit"
+        );
+        drop(slot);
+        drop(completed);
+    }
+
+    pub(crate) fn take_lifecycle(
+        &self,
+    ) -> Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit> {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     pub(crate) fn claim(&self) -> bool {
@@ -2718,6 +2781,10 @@ impl StartupCloseTicket {
         if let Some(slot) = runtime_slot {
             slot.complete_cleanup_ticket(self);
         }
+        // Physical startup cleanup has completed. A close consumer normally
+        // moved this permit into its own exact claim; sealed-lane teardown may
+        // instead leave it on this same baton until here.
+        drop(self.take_lifecycle());
         self.changed.notify_one();
         self.blocked.notify_all();
     }
@@ -4713,6 +4780,7 @@ impl std::fmt::Debug for ActiveChildReceipt {
 /// Final child sequence source prepared by the original parent completion.
 #[cfg(feature = "beam")]
 pub(crate) struct SelectedBeamBirthAcknowledgement {
+    pub(crate) lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
     pub(crate) seq_trace: Option<crate::resident_store::PendingBeamSeqTrace>,
     pub(crate) trace_flags: Option<u32>,
 }

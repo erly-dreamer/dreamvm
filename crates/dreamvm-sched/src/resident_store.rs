@@ -2120,7 +2120,7 @@ impl ResidentStore {
     pub(crate) fn admit_selected_beam_birth(
         &mut self,
         state: &mut ProcessState,
-        source: crate::spawn_child::SelectedBeamBirthSource,
+        mut source: crate::spawn_child::SelectedBeamBirthSource,
         sender: crate::spawn_child::ChildRequestSender,
     ) -> crate::spawn_child::SelectedBeamBirthReply {
         use crate::spawn_child::{SelectedBeamBirthReceipt, SelectedBeamBirthReply};
@@ -2149,13 +2149,26 @@ impl ResidentStore {
         let Ok(pending) = PreparedPendingPlanStorage::try_new() else {
             return SelectedBeamBirthReply::Refused(source);
         };
-        let Ok(reserved) = state.reserve_child_process(source.request.opts.clone(), self.home())
-        else {
-            return SelectedBeamBirthReply::Refused(source);
+        let reserved = match source.lifecycle.take() {
+            Some(permit) => match state.reserve_child_process_with_lifecycle(
+                source.request.opts.clone(),
+                self.home(),
+                permit,
+            ) {
+                Ok(reserved) => reserved,
+                Err(refusal) => {
+                    source.lifecycle = Some(refusal.permit);
+                    return SelectedBeamBirthReply::Refused(source);
+                }
+            },
+            None => match state.reserve_child_process(source.request.opts.clone(), self.home()) {
+                Ok(reserved) => reserved,
+                Err(_) => return SelectedBeamBirthReply::Refused(source),
+            },
         };
-        let Ok((mut candidate, mut publication)) = reserved.into_runtime_admission() else {
-            return SelectedBeamBirthReply::Refused(source);
-        };
+        let (mut candidate, mut publication) = reserved
+            .into_runtime_admission()
+            .expect("a fresh selected birth has no standalone table binding");
         let parent = source.requester.key().pid().clone();
         let monitor_ref = source.request.monitor.and(source.request_ref.clone());
         if candidate
@@ -2170,6 +2183,8 @@ impl ResidentStore {
             )
             .is_err()
         {
+            drop(candidate);
+            source.lifecycle = publication.rollback_with_lifecycle();
             return SelectedBeamBirthReply::Refused(source);
         }
         let pid = candidate.pid().clone();
@@ -2185,6 +2200,7 @@ impl ResidentStore {
             ResidentExecution::PendingSpawn(pending.install(PendingPlan::Beam(intent, trace))),
             InitialMembership::Parked,
         ) else {
+            source.lifecycle = publication.rollback_with_lifecycle();
             return SelectedBeamBirthReply::Refused(source);
         };
         let (mut receipt, cleanup) =
@@ -2196,8 +2212,15 @@ impl ResidentStore {
             // rollback owns removal, then return the exact original sources.
             receipt.disarm_private_rollback();
             drop(resident);
-            return SelectedBeamBirthReply::Refused(receipt.into_source());
+            let mut source = receipt.into_source();
+            source.lifecycle = publication.rollback_with_lifecycle();
+            return SelectedBeamBirthReply::Refused(source);
         }
+        receipt
+            .source
+            .as_mut()
+            .expect("published birth retains its source")
+            .lifecycle = publication.take_published_lifecycle_permit();
         let _ = resident.commit();
         SelectedBeamBirthReply::Accepted(receipt)
     }
@@ -2240,25 +2263,46 @@ impl ResidentStore {
         } else {
             Some(self.prepare_pending_pid(pid, PendingResidentKind::Spawn)?)
         };
-        let body = self.resident_body_mut(address);
-        let ResidentExecution::PendingSpawn(plan) = &mut body.execution else {
-            unreachable!("the exact private birth retains its pending plan")
-        };
-        let PendingPlan::Beam(_, token) = plan.plan_mut() else {
-            unreachable!("the checked pending plan retains its BEAM purpose")
-        };
-        assert!(token.is_none(), "one birth installs its final token once");
-        let accepted = acknowledgement
+        let mut accepted = acknowledgement
             .take()
             .expect("one complete birth acknowledgement");
-        *token = accepted.seq_trace;
-        if let Some(flags) = accepted.trace_flags {
-            body.process.flags.trace_flags = flags;
+        let crate::spawn_child::SelectedBeamBirthAcknowledgement {
+            lifecycle,
+            seq_trace,
+            trace_flags,
+        } = &mut accepted;
+        let mut publish = || {
+            let body = self.resident_body_mut(address);
+            let ResidentExecution::PendingSpawn(plan) = &mut body.execution else {
+                unreachable!("the exact private birth retains its pending plan")
+            };
+            let PendingPlan::Beam(_, token) = plan.plan_mut() else {
+                unreachable!("the checked pending plan retains its BEAM purpose")
+            };
+            assert!(token.is_none(), "one birth installs its final token once");
+            *token = seq_trace.take();
+            if let Some(flags) = trace_flags.take() {
+                body.process.flags.trace_flags = flags;
+            }
+            gate.release();
+            if let Some(pending) = pending {
+                self.commit_prepared_pending(pending);
+            }
+        };
+        let committed = match lifecycle.as_ref() {
+            Some(permit) => permit.with_publication(publish).is_some(),
+            None => {
+                publish();
+                true
+            }
+        };
+        if !committed {
+            // Immediate takeover leaves the complete acknowledgement untouched
+            // for the existing sealed-owner compensation/retirement path.
+            *acknowledgement = Some(accepted);
+            return Ok(false);
         }
-        gate.release();
-        if let Some(pending) = pending {
-            self.commit_prepared_pending(pending);
-        }
+        drop(accepted.lifecycle);
         Ok(true)
     }
 

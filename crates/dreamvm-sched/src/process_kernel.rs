@@ -34913,6 +34913,43 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         home: usize,
     ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
     {
+        let lifecycle = match self
+            .context
+            .state
+            .pid_directory_handle()
+            .try_admit_lifecycle()
+        {
+            Ok(permit) => permit,
+            Err(_) => {
+                // No Ref, source owner, or inherited trace has been withdrawn.
+                // Gathering retries this same admitted call at its producer IP;
+                // terminal shutdown retires it through the existing task seat.
+                return Ok(RunningSelectedProcessBifSettlement::LocalSpawn(
+                    crate::task::PendingResidentLocalSpawn {
+                        call: Some(call),
+                        request,
+                        phase: crate::task::PendingResidentLocalSpawnPhase::LifecycleAdmission {
+                            home,
+                        },
+                    },
+                ));
+            }
+        };
+        self.start_running_selected_remote_spawn_admitted(
+            task, heap_scope, call, request, home, lifecycle,
+        )
+    }
+
+    fn start_running_selected_remote_spawn_admitted(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        request: dreamvm_process::SelectedLocalSpawnRequest,
+        home: usize,
+        lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         let route = self
             .beam_birth_routes
@@ -35016,6 +35053,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 None
             };
         let source = crate::spawn_child::SelectedBeamBirthSource {
+            lifecycle,
             requester,
             requester_directory: self.context.state.pid_directory_handle(),
             target_wake: route.wake.clone(),
@@ -35061,6 +35099,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         let phase = std::mem::replace(&mut pending.phase, Phase::Ready);
         match phase {
+            Phase::LifecycleAdmission { home } => {
+                let call = pending
+                    .call
+                    .take()
+                    .expect("lifecycle retry retains the original call");
+                return self.start_running_selected_remote_spawn(
+                    task,
+                    heap_scope,
+                    call,
+                    pending.request,
+                    home,
+                );
+            }
+
             Phase::Enqueue { source, route } => {
                 let (request, receiver) = SpawnChildRequest::selected_beam_birth(source);
                 match route.sender.send(request) {

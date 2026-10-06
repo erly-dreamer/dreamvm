@@ -165,7 +165,13 @@ impl PidDirectory {
         }
     }
 
-    fn try_admit_lifecycle(&self) -> Result<Option<TraceLifecyclePermit>, PidReserveError> {
+    /// Admit before the selected lifecycle producer withdraws any source.
+    /// An unbound standalone process directory has no VM control consumer.
+    ///
+    /// # Errors
+    /// Returns typed Busy/Terminal/Exhausted refusal without changing a source.
+    #[doc(hidden)]
+    pub fn try_admit_lifecycle(&self) -> Result<Option<TraceLifecyclePermit>, PidReserveError> {
         self.trace_lifecycle
             .get()
             .map(|control| control.try_admit())
@@ -1706,6 +1712,20 @@ impl FreshPidReservation {
             return None;
         }
         self.lifecycle.take()
+    }
+
+    /// Roll back this private birth before returning its original admission.
+    /// The private directory/+P owners are restored before the permit can be
+    /// released or handed back to the existing source-bearing retry carrier.
+    #[doc(hidden)]
+    pub fn rollback_with_lifecycle(mut self) -> Option<TraceLifecyclePermit> {
+        assert!(
+            self.admission.is_some(),
+            "only a private birth may roll back"
+        );
+        let permit = self.lifecycle.take();
+        drop(self);
+        permit
     }
 
     /// Publish the prepared directory generation and transfer `+P` ownership

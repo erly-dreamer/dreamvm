@@ -8741,21 +8741,72 @@ impl ProcessState {
             ),
             None => self.configure_resident_home(resident_home),
         }
-        let mut reservation = self
+        let reservation = self
             .pid_directory
             .reserve_fresh()
             .map_err(|_| SpawnLimitError)?;
+        self.reserve_private_process_from_reservation(
+            opts,
+            publication_phase,
+            resident_home,
+            reservation,
+        )
+        .map_err(|(_, reservation)| {
+            drop(reservation);
+            SpawnLimitError
+        })
+    }
+
+    /// Continue one already admitted cross-home birth without reacquiring
+    /// lifecycle admission while the canonical coordinator is Gathering.
+    /// Every refusal returns the original permit after private rollback.
+    #[doc(hidden)]
+    pub fn reserve_child_process_with_lifecycle(
+        &mut self,
+        opts: SpawnOpts,
+        resident_home: usize,
+        permit: dreamvm_resources::trace_lifecycle::TraceLifecyclePermit,
+    ) -> Result<ReservedProcess, crate::PidLifecycleReserveFailure> {
+        match self.resident_home {
+            Some(configured) => assert_eq!(configured, resident_home),
+            None => self.configure_resident_home(resident_home),
+        }
+        let reservation = self.pid_directory.reserve_fresh_with_lifecycle(permit)?;
+        self.reserve_private_process_from_reservation(
+            opts,
+            PublicationPhase::PendingSpawn,
+            resident_home,
+            reservation,
+        )
+        .map_err(|(_, reservation)| crate::PidLifecycleReserveFailure {
+            error: crate::PidReserveError::Publication,
+            permit: reservation
+                .rollback_with_lifecycle()
+                .expect("an admitted private birth retains the original permit"),
+        })
+    }
+
+    fn reserve_private_process_from_reservation(
+        &mut self,
+        opts: SpawnOpts,
+        publication_phase: PublicationPhase,
+        resident_home: usize,
+        mut reservation: FreshPidReservation,
+    ) -> Result<ReservedProcess, (SpawnLimitError, FreshPidReservation)> {
         let pid = reservation.pid().clone();
         let defaults = self.spawn_defaults.get();
 
-        let mut process = Process::new_with_defaults_in_term_domain(
+        let process = Process::new_with_defaults_in_term_domain(
             self.identity_domain.clone(),
             pid,
             opts,
             &defaults,
             &self.term_domain_lease,
-        )
-        .map_err(|_| SpawnLimitError)?;
+        );
+        let mut process = match process {
+            Ok(process) => process,
+            Err(_) => return Err((SpawnLimitError, reservation)),
+        };
         stored_process_mut(&mut process)
             .inbox
             .bind_seq_trace_generation(self.seq_trace_generation());
@@ -8767,9 +8818,10 @@ impl ProcessState {
         let routed_home = route;
 
         let route_epoch = route.as_ref().map(|_| RouteEpoch::INITIAL);
-        let generation = reservation
-            .prepare_publication(route, publication_phase)
-            .map_err(|_| SpawnLimitError)?;
+        let generation = match reservation.prepare_publication(route, publication_phase) {
+            Ok(generation) => generation,
+            Err(_) => return Err((SpawnLimitError, reservation)),
+        };
         let directory = reservation.directory_handle();
 
         Ok(ReservedProcess {
@@ -11470,6 +11522,14 @@ impl RuntimePidPublication {
         &mut self,
     ) -> Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit> {
         self.reservation.take_published_lifecycle_permit()
+    }
+
+    /// Restore a private PID reservation before returning its original permit.
+    #[doc(hidden)]
+    pub fn rollback_with_lifecycle(
+        self,
+    ) -> Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit> {
+        self.reservation.rollback_with_lifecycle()
     }
 
     #[cfg(feature = "test-observability")]

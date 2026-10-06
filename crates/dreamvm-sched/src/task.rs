@@ -4195,6 +4195,7 @@ pub(crate) struct PendingResidentLocalSpawn {
 }
 
 pub(crate) enum PendingResidentLocalSpawnPhase {
+    LifecycleAdmission { home: usize },
     Enqueue {
         source: crate::spawn_child::SelectedBeamBirthSource,
         route: crate::spawn_child::SelectedBeamBirthRoute,
