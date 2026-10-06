@@ -363,7 +363,7 @@ pub(crate) struct PendingResidentClassicDatagramSend {
     pub(crate) seq_trace: Option<crate::task::PendingResidentSeqTraceSend>,
     pub(crate) return_message: Option<dreamvm_term::OwnedTerm>,
     pub(crate) port: dreamvm_term::Port,
-    pub(crate) preparation: Option<ClassicDatagramPreparation>,
+    pub(crate) preparation: Option<Result<ClassicDatagramPreparation, Vec<u8>>>,
     pub(crate) deliveries: Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
     pub(crate) home: dreamvm_node_substrate::HostOpSender,
     pub(crate) runtime: tokio::runtime::Handle,

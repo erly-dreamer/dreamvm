@@ -41608,6 +41608,50 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    /// Qualify an original local Port command error without rewriting its target.
+    #[doc(hidden)]
+    pub fn selected_port_send_badarg_matches(
+        &self,
+        request: &SelectedSendRequest,
+        port: &dreamvm_term::Port,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) -> Result<bool, SelectedSendFailure> {
+        let holder = self.validate_selected_send_request(request)?;
+        Ok(port.local_parts(domain).is_some()
+            && matches!(
+                &holder.target,
+                SelectedSendTarget::Port { port: original, operation: dreamvm_port::ResidentPortBang::Command { .. }, .. }
+                    if original.local_parts(domain).is_some() && original == port
+            ))
+    }
+
+    /// Install the existing send error on its exact original Port command seat.
+    #[doc(hidden)]
+    pub fn install_selected_port_send_badarg(
+        &mut self,
+        request: &SelectedSendRequest,
+        port: &dreamvm_term::Port,
+        domain: &dreamvm_term::VmIdentityDomain,
+        exception: ResidentException,
+    ) -> Result<(), SelectedSendFailure> {
+        if !self.selected_port_send_badarg_matches(request, port, domain)?
+            || self
+                .validate_selected_send_request(request)?
+                .badarg_prepared
+            || self.exception.is_some()
+        {
+            return Err(SelectedSendFailure::StaleRequest);
+        }
+        let holder = self
+            .selected_send
+            .as_mut()
+            .and_then(SelectedSendState::ready_mut)
+            .ok_or(SelectedSendFailure::StaleRequest)?;
+        self.exception = Some(exception);
+        holder.badarg_prepared = true;
+        Ok(())
+    }
+
     /// Whether the exact send holder already owns its bounded detach session.
     #[doc(hidden)]
     pub fn selected_send_detach_installed(

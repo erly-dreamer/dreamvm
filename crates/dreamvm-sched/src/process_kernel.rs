@@ -20390,15 +20390,33 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: &dreamvm_interp::SelectedSendRequest,
     ) -> Result<bool, dreamvm_interp::SelectedSendFailure> {
+        self.prepare_running_selected_send_badarg_qualified(task, heap_scope, request, None)
+    }
+
+    fn prepare_running_selected_send_badarg_qualified(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: &dreamvm_interp::SelectedSendRequest,
+        port: Option<&dreamvm_term::Port>,
+    ) -> Result<bool, dreamvm_interp::SelectedSendFailure> {
         use dreamvm_error::{RESIDENT_EXCEPTION_TERM_CAPACITY, ResidentExceptionInstallMetadata};
         use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
         use dreamvm_term::{PreparedTermBuildPlan, RegionSetTermBuildRejection};
 
+        let qualified = match port {
+            Some(port) => task.interp.selected_port_send_badarg_matches(
+                request,
+                port,
+                self.identity_domain(),
+            )?,
+            None => task.interp.selected_send_requires_badarg(request)?,
+        };
+        if !qualified {
+            return Err(dreamvm_interp::SelectedSendFailure::StaleRequest);
+        }
         if task.interp.selected_send_badarg_prepared(request)? {
             return Ok(true);
-        }
-        if !task.interp.selected_send_requires_badarg(request)? {
-            return Err(dreamvm_interp::SelectedSendFailure::StaleRequest);
         }
         let (function, arity) = task.interp.selected_send_badarg_signature(request)?;
         let plan = match PreparedTermBuildPlan::build(arity, |builder, roots| {
@@ -20501,8 +20519,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .map_err(|_| dreamvm_interp::SelectedSendFailure::Detach)?;
         let exception = ResidentExceptionInstallMetadata::bif_error_with_synthetic_frame(3)
             .finish_installed(installed, owner_nil);
-        task.interp
-            .install_selected_send_badarg(request, exception)?;
+        match port {
+            Some(port) => task.interp.install_selected_port_send_badarg(
+                request,
+                port,
+                self.identity_domain(),
+                exception,
+            )?,
+            None => task
+                .interp
+                .install_selected_send_badarg(request, exception)?,
+        }
         Ok(true)
     }
 
@@ -23655,32 +23682,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return RunningResidentSendSettlement::Fatal(Failure::Publication);
                         }
                     };
-                    let command = match port_table
-                        .prepare_classic_datagram_command_owned(&port, data)
-                    {
-                        Ok(command) => command,
-                        Err((_failure, original_data)) => {
-                            drop(original_data);
-                            task.pending_resident_materialization.set(Some(
-                                crate::task::PendingResidentMaterialization::Send(
-                                    PendingResidentSend::Prepared {
-                                        admission: None,
-                                        completion: PendingResidentSendCompletion::Beam(request),
-                                        ordinary,
-                                        seq_trace,
-                                        payload: PendingResidentSendPayload::Port {
-                                            port,
-                                            operation,
-                                            policy,
-                                            command_data: None,
-                                            return_message,
-                                        },
-                                    },
-                                ),
-                            ));
-                            return RunningResidentSendSettlement::Fatal(Failure::Publication);
-                        }
-                    };
+                    let preparation =
+                        match port_table.prepare_classic_datagram_command_owned(&port, data) {
+                            Ok(command) => {
+                                Ok(crate::classic_datagram::ClassicDatagramPreparation::new(
+                                    command,
+                                    port_table.identity_domain().clone(),
+                                ))
+                            }
+                            Err((_failure, original_data)) => Err(original_data),
+                        };
                     return RunningResidentSendSettlement::Retry(
                         PendingResidentSend::ClassicDatagram(
                             crate::classic_datagram::PendingResidentClassicDatagramSend {
@@ -23688,12 +23699,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 ordinary,
                                 seq_trace,
                                 return_message,
-                                preparation: Some(
-                                    crate::classic_datagram::ClassicDatagramPreparation::new(
-                                        command,
-                                        port_table.identity_domain().clone(),
-                                    ),
-                                ),
+                                preparation: Some(preparation),
                                 home: self
                                     .classic_datagram_home
                                     .as_ref()
@@ -44540,6 +44546,93 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         prepare_selected_port_link_cohort(self.context.state, prepared, caller)
     }
 
+    fn settle_running_classic_datagram_send_badarg(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        port_table: &mut dreamvm_port::PortTable,
+        mut pending: crate::classic_datagram::PendingResidentClassicDatagramSend,
+    ) -> RunningResidentSendSettlement {
+        let request = pending
+            .request
+            .as_ref()
+            .expect("original failed Port command retains its request");
+        match self.prepare_running_selected_send_badarg_qualified(
+            task,
+            heap_scope,
+            request,
+            Some(&pending.port),
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                return RunningResidentSendSettlement::Retry(
+                    crate::task::PendingResidentSend::ClassicDatagram(pending),
+                );
+            }
+            Err(failure) => {
+                task.pending_resident_materialization.set(Some(
+                    crate::task::PendingResidentMaterialization::Send(
+                        crate::task::PendingResidentSend::ClassicDatagram(pending),
+                    ),
+                ));
+                return RunningResidentSendSettlement::Fatal(failure);
+            }
+        }
+        let containment = match self.prepare_running_process_bif_postpublication_containment() {
+            Ok(containment) => containment,
+            Err(_) => {
+                return RunningResidentSendSettlement::Retry(
+                    crate::task::PendingResidentSend::ClassicDatagram(pending),
+                );
+            }
+        };
+        let ordinary = std::mem::take(&mut pending.ordinary);
+        let seq_trace = pending.seq_trace.take();
+        if let Err(incident) =
+            self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+            task.pending_resident_materialization.set(Some(
+                crate::task::PendingResidentMaterialization::Send(
+                    crate::task::PendingResidentSend::ClassicDatagram(pending),
+                ),
+            ));
+            return RunningResidentSendSettlement::Fatal(
+                dreamvm_interp::SelectedSendFailure::Publication,
+            );
+        }
+        let request = pending
+            .request
+            .take()
+            .expect("one original failed send terminal");
+        task.interp.complete_selected_send_badarg(request);
+        task.pending_resident_materialization.set(Some(
+            crate::task::PendingResidentMaterialization::Send(
+                crate::task::PendingResidentSend::ClassicDatagram(pending),
+            ),
+        ));
+        let outcome = self.finish_selected_beam_send_postpublication(task, heap_scope, containment);
+        if matches!(task.pending_resident_materialization.as_ref(), Some(crate::task::PendingResidentMaterialization::Send(crate::task::PendingResidentSend::ClassicDatagram(pending))) if pending.request.is_none())
+        {
+            let Some(crate::task::PendingResidentMaterialization::Send(pending)) =
+                task.pending_resident_materialization.take()
+            else {
+                unreachable!("qualified error retains its original source seat");
+            };
+            match outcome {
+                RunningResidentSendSettlement::Installed(
+                    crate::task::PendingResidentSendOutcome::BeamContinue
+                    | crate::task::PendingResidentSendOutcome::BeamYield,
+                ) => RunningResidentSendSettlement::Retry(pending),
+                _ => {
+                    unreachable!("original BEAM postpublication join settles its installed sender")
+                }
+            }
+        } else {
+            outcome
+        }
+    }
+
     fn settle_running_classic_datagram_send(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -44556,10 +44649,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_etf::{
             SelectedEtfDecodeEffect as Effect, SelectedEtfDecodeEffectResolution as Resolution,
         };
+        if pending.preparation.as_ref().is_some_and(Result::is_err) {
+            return self.settle_running_classic_datagram_send_badarg(
+                task, heap_scope, port_table, pending,
+            );
+        }
         let prepared = pending
             .preparation
             .as_mut()
-            .expect("one original UDP preparation");
+            .expect("one original UDP preparation")
+            .as_mut()
+            .expect("qualified successful callback preparation");
         let progress = prepared.advance(task.interp.fcalls.max(0) as usize);
         let work = match &progress {
             Progress::Pending { work_charged }
@@ -44681,7 +44781,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let preparation = pending
             .preparation
             .take()
-            .expect("one original bang callback source");
+            .expect("one original bang callback source")
+            .expect("qualified successful callback source");
         let callback = preparation.prepare_callback(
             notice,
             activity,
@@ -70022,7 +70123,7 @@ impl ProcessKernel {
                 }
                 Some(crate::task::PendingResidentMaterialization::Send(
                     crate::task::PendingResidentSend::ClassicDatagram(pending),
-                )) => pending.request.is_none() && pending.published.is_some(),
+                )) => pending.request.is_none(),
                 _ => false,
             };
             published

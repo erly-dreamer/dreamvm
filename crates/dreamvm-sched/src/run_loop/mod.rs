@@ -1094,7 +1094,7 @@ fn settle_running_pending_send<'scope>(
             crate::task::PendingResidentSendOutcome::MailboxAwaitStarted,
         ) => PendingResidentMaterializationAttempt::MailboxAwaitStarted,
         crate::process_kernel::RunningResidentSendSettlement::Retry(pending @ crate::task::PendingResidentSend::ClassicDatagram(_))
-            if matches!(&pending, crate::task::PendingResidentSend::ClassicDatagram(command) if command.published.is_some()) => {
+            if matches!(&pending, crate::task::PendingResidentSend::ClassicDatagram(command) if command.request.is_none()) => {
                 PendingResidentMaterializationAttempt::ClassicDatagramSendPostlease(pending)
             }
         crate::process_kernel::RunningResidentSendSettlement::Retry(pending) => {
