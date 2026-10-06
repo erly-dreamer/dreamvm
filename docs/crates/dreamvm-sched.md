@@ -4451,7 +4451,11 @@ Final embedded shutdown withdraws on-load coordinator completions before physica
 close. A retained prepared close qualifies the installed task through its exact
 owner-exit claim, rather than ordinary live-directory admission. This narrow
 source-free withdrawal keeps execution words inventoried and preserves the sole
-completion destination for the existing shutdown journal. The shutdown seat
+completion destination for the existing shutdown journal. Before withdrawing
+an installed Closing transaction, shutdown reserves its seat-bound journal
+capacity. It then passes the original prepared claim to scheduler terminal
+cleanup and physical removal before consuming the kernel authority. Displaced
+override sources retire independently after that cleanup loan ends. The shutdown seat
 walk retains an exactly validated closing PID for classic-source cancellation
 and shared ETS cleanup; a prepared close alone does not prove those effects
 have run. Live trace visits exclude the same qualified closing seat. Both

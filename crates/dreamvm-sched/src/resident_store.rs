@@ -3120,6 +3120,95 @@ impl ResidentStore {
         Ok(Some(value))
     }
 
+    /// Withdraw the original installed Closing transaction for final shutdown.
+    /// This validates its exact owner-exit authority without a live-directory loan.
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_shutdown_prepared_terminal(
+        &mut self,
+        pid: &Pid,
+    ) -> Result<
+        Option<(
+            crate::process_kernel::PreparedSelectedResidentTerminal,
+            Option<crate::process_kernel::DeferredOwnerExitOverride>,
+            Option<crate::task::OnLoadCoordinatorTerminalEffect>,
+        )>,
+        ResidentSeatError,
+    > {
+        self.require_home()?;
+        if self.recovery.is_some() {
+            return Err(ResidentSeatError::RecoveryPending);
+        }
+        let key = ResidentKey::from_pid(&self.identity_domain, pid)
+            .ok_or(ResidentSeatError::ForeignPid)?;
+        let Some(slot_id) = self.index.get(&key).copied() else {
+            return Ok(None);
+        };
+        let slot = self
+            .arena
+            .get(slot_id.index())
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if slot.key != key {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        let body = slot
+            .body
+            .as_ref()
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        let prepared = body
+            .pending_owner_exit
+            .as_ref()
+            .and_then(crate::process_kernel::PendingSelectedResidentTerminal::prepared_closing)
+            .or(body.deferred_owner_exit.as_ref());
+        let Some(prepared) = prepared else {
+            return Ok(None);
+        };
+        let closing = prepared.closing_resident();
+        if closing.address.slot != slot_id || closing.address.key != key {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        self.prevalidate_closing_installed(
+            closing.address,
+            closing,
+            prepared.closing_owner_exit(),
+        )?;
+        let body = self.arena[slot_id.index()]
+            .body
+            .as_mut()
+            .expect("the exact qualified closing body remains installed");
+        let on_load = match &mut body.execution {
+            ResidentExecution::Active(ActiveExecution::Beam(task)) => task
+                .take_on_load_terminal_effect(
+                    crate::task::OnLoadCoordinatorTerminalOutcome::Terminated,
+                ),
+            _ => None,
+        };
+        let (prepared, displaced) =
+            if body
+                .pending_owner_exit
+                .as_ref()
+                .and_then(crate::process_kernel::PendingSelectedResidentTerminal::prepared_closing)
+                .is_some()
+            {
+                match body.pending_owner_exit.take().expect("qualified pending close") {
+                crate::process_kernel::PendingSelectedResidentTerminal::DeferredOverride {
+                    prepared, payload, ..
+                } => (prepared, Some(payload)),
+                crate::process_kernel::PendingSelectedResidentTerminal::PreparedContainment {
+                    prepared, ..
+                } => (prepared, None),
+                _ => unreachable!("the qualified pending transaction owns its closing claim"),
+            }
+            } else {
+                (
+                    body.deferred_owner_exit
+                        .take()
+                        .expect("qualified deferred close"),
+                    None,
+                )
+            };
+        Ok(Some((prepared, displaced, on_load)))
+    }
+
     /// Withdraw only the source-free on-load completion during final shutdown.
     ///
     /// A retained prepared close qualifies its installed body through the exact

@@ -1562,6 +1562,39 @@ impl Drop for Scheduler {
             }
         }
 
+        // Live halt selection cannot borrow a Closing directory row. Finish its
+        // already admitted terminal claim before consuming the kernel authority.
+        let closing_extent = self.kernel.shutdown_resident_seat_count();
+        effects.reserve(closing_extent);
+        for seat in 0..closing_extent {
+            let Some(pid) = self
+                .kernel
+                .shutdown_resident_pid_at_seat(seat)
+                .expect("shutdown seats preserve exact installed ownership")
+            else {
+                continue;
+            };
+            let Some((prepared, displaced, on_load)) = self
+                .kernel
+                .residents
+                .take_shutdown_prepared_terminal(&pid)
+                .expect("shutdown withdraws only an exact installed closing claim")
+            else {
+                continue;
+            };
+            if let Some(effect) = on_load {
+                effects.push_back(effect);
+            }
+            retain_first_panic(
+                self.finish_system_slot_close_for_shutdown(prepared),
+                &mut first_panic,
+            );
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(displaced))),
+                &mut first_panic,
+            );
+        }
+
         self.retire_arrival_notices_for_shutdown();
 
         {
