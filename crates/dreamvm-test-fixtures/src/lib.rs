@@ -1228,6 +1228,10 @@ static DREAM_SOCKET_SOCKADDR_CTYPE_PROBE_BEAM: &[u8] =
 static DREAM_SOCKET_OPTION_TABLE_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/dream_socket_option_table_probe.beam");
 
+/// Classic socket-option live reads, raw encoding, and error-prefix oracle.
+static DREAM_INET_SOCKET_OPTS_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/dream_inet_socket_opts_probe.beam");
+
 /// Structured IP socket-option codecs and kernel-result oracle.
 static DREAM_SOCKET_IP_STRUCTURED_OPTS_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/dream_socket_ip_structured_opts_probe.beam");
@@ -2468,6 +2472,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "selected_port_build_retirement" => SELECTED_PORT_BUILD_RETIREMENT_BEAM,
         "dream_socket_sockaddr_ctype_probe" => DREAM_SOCKET_SOCKADDR_CTYPE_PROBE_BEAM,
         "dream_socket_option_table_probe" => DREAM_SOCKET_OPTION_TABLE_PROBE_BEAM,
+        "dream_inet_socket_opts_probe" => DREAM_INET_SOCKET_OPTS_PROBE_BEAM,
         "dream_socket_ip_structured_opts_probe" => DREAM_SOCKET_IP_STRUCTURED_OPTS_PROBE_BEAM,
         "selected_counters_magic_ref" => SELECTED_COUNTERS_MAGIC_REF_BEAM,
         "purge_live_frame" => PURGE_LIVE_FRAME_BEAM,
@@ -3210,6 +3215,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "selected_port_build_retirement",
         "dream_socket_sockaddr_ctype_probe",
         "dream_socket_option_table_probe",
+        "dream_inet_socket_opts_probe",
         "dream_socket_ip_structured_opts_probe",
         "selected_process_dictionary",
         "selected_inbox_timer_authority",
