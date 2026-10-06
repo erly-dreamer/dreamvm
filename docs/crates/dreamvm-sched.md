@@ -4710,3 +4710,13 @@ Immediate whole-VM halt physically sweeps each original local classic table
 at its restored dispatch boundary, including homes with no local residents.
 Ordinary owner-exit ingress is not used after halt; pending birth reservations
 keep their original cancellation and rollback authority.
+
+### Driver close notice ordering
+
+A TCP driver terminal retains its original closed-notice receipt at the
+Home FIFO head. The existing socket notice queue orders inet_reply before
+tcp_closed, and survives reader deregistration. The recipient acknowledges
+the same receipt only after ordered mailbox source admission or exact
+recipient absence. Canonical close and its monitor DOWN publication wait
+for that acknowledgement. Capacity refusal retains the original queue
+credit and receipt; later retries cannot emit another closed notice.

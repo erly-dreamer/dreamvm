@@ -69189,10 +69189,10 @@ impl ProcessKernel {
 
     /// Retain the original driver failure at the existing HostOp FIFO head.
     #[cfg(feature = "beam")]
-    pub(crate) fn retain_pending_classic_driver_failure(&mut self, port: dreamvm_term::Port, reason: Option<erly_symbols::Atom>, emit_closed: bool) {
+    pub(crate) fn retain_pending_classic_driver_failure(&mut self, port: dreamvm_term::Port, reason: Option<erly_symbols::Atom>, emit_closed: bool, closed_receipt: Option<dreamvm_resources::socket_delivery::ClosedSocketNoticeReceipt>) {
         assert!(self.pending_selected_host_relationship.is_none());
         self.pending_selected_host_relationship = Some(PendingSelectedHostRelationship(Some(
-            HostOp::ClassicDriverFailed { port, reason, emit_closed },
+            HostOp::ClassicDriverFailed { port, reason, emit_closed, closed_receipt },
         )));
     }
 

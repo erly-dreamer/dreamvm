@@ -74,7 +74,7 @@ pub(crate) fn prepare_classic_datagram_callback(
                     }
                     if close.is_some() || emit_closed {
                         contained!(home.send(dreamvm_node_substrate::HostOp::ClassicDriverFailed {
-                            port, reason: close, emit_closed,
+                            port, reason: close, emit_closed, closed_receipt: None,
                         }));
                     }
                 }
@@ -82,7 +82,7 @@ pub(crate) fn prepare_classic_datagram_callback(
                     // The table-home lane remains independent of a caller
                     // or later controlling-owner replacement.
                     contained!(
-                        home.send(dreamvm_node_substrate::HostOp::ClassicDriverFailed { port, reason: Some(erly_symbols::Atom::known("einval")), emit_closed: false })
+                        home.send(dreamvm_node_substrate::HostOp::ClassicDriverFailed { port, reason: Some(erly_symbols::Atom::known("einval")), emit_closed: false, closed_receipt: None, })
                     );
                 }
                 Err(payload) => {

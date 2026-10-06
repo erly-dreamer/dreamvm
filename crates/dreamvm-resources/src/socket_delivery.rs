@@ -57,7 +57,7 @@
 #[cfg(not(loom))]
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 
 // Under `cfg(loom)` the Arc + Mutex are replaced by loom's model-checked
@@ -218,6 +218,9 @@ pub enum SocketMessage {
     },
     /// The peer closed the connection (read returned EOF).
     Closed,
+    /// Original queued closed notice with its ordered publication receipt.
+    #[doc(hidden)]
+    ClosedNotice(ClosedSocketNoticeReceipt),
     /// A read error occurred; the string is the POSIX-style reason atom name.
     Error(String),
     /// A classic TCP framing error that emits `{tcp_error, Socket, Reason}`
@@ -832,11 +835,44 @@ struct PendingPassive {
 #[derive(Clone)]
 enum PreparedSocketNoticeKind {
     Passive,
+    Closed { receipt: ClosedSocketNoticeReceipt },
     EmptyOut,
     InetReply {
         tag: Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>,
         result: Option<Result<(), erly_symbols::Atom>>,
     },
+}
+
+struct ClosedSocketNoticeState {
+    owner: Pid,
+    published: AtomicBool,
+    waker: SocketDeliveryWaker,
+}
+
+/// Scalar receipt for one original closed notice's ordered mailbox admission.
+/// It contains no term, resource, table seat, or semantic result.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ClosedSocketNoticeReceipt(Arc<ClosedSocketNoticeState>);
+impl std::fmt::Debug for ClosedSocketNoticeReceipt {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("ClosedSocketNoticeReceipt").finish_non_exhaustive()
+    }
+}
+impl ClosedSocketNoticeReceipt {
+    /// Original connected recipient captured before notice publication.
+    #[must_use]
+    pub fn owner(&self) -> &Pid { &self.0.owner }
+    /// Whether the same notice was admitted to the mailbox or its recipient vanished.
+    #[must_use]
+    pub fn is_published(&self) -> bool { self.0.published.load(Ordering::Acquire) }
+    /// Complete only after ordered mailbox admission or exact recipient absence.
+    ///
+    /// # Panics
+    /// The existing scheduler wake callback may panic after completion is stored.
+    pub fn complete(&self) {
+        if !self.0.published.swap(true, Ordering::AcqRel) { self.0.waker.wake(); }
+    }
 }
 
 /// Original destination and reserved existing notice-queue seat.
@@ -1060,6 +1096,50 @@ impl SocketDeliveryRegistry {
             }
             None => false,
         }
+    }
+
+    /// Reserve a TCP closed notice in the original control-notice FIFO.
+    /// The caller supplies the current canonical connected owner. The notice
+    /// survives socket deregistration and follows already accepted inet replies.
+    ///
+    /// # Errors
+    /// Returns storage refusal without publishing a notice.
+    ///
+    /// # Panics
+    /// Panics if owner or Port does not belong to this registry's VM.
+    #[doc(hidden)]
+    pub fn prepare_tcp_closed_notice(
+        self: &Arc<Self>,
+        owner: Pid,
+        port: dreamvm_term::Port,
+    ) -> Result<(PreparedSocketNotice, ClosedSocketNoticeReceipt), std::collections::TryReserveError> {
+        let receipt = ClosedSocketNoticeReceipt(Arc::new(ClosedSocketNoticeState {
+            owner: owner.clone(), published: AtomicBool::new(false), waker: self.waker(),
+        }));
+        let mut notice = self.prepare_empty_out_notice(owner, port)?;
+        notice.pending.as_mut().expect("one original closed credit").notice =
+            PreparedSocketNoticeKind::Closed { receipt: receipt.clone() };
+        Ok((notice, receipt))
+    }
+
+    /// Withdraw only the same closed notice after exact recipient absence.
+    /// Its scalar acknowledgement completes outside the registry loan.
+    ///
+    /// # Panics
+    /// The existing scheduler wake callback may panic after completion is stored.
+    #[doc(hidden)]
+    pub fn complete_missing_tcp_closed_notice(&self, receipt: &ClosedSocketNoticeReceipt) {
+        let removed = {
+            let mut registry = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let index = registry.pending_passive.iter().position(|pending|
+                matches!(&pending.notice, PreparedSocketNoticeKind::Closed { receipt: original }
+                    if Arc::ptr_eq(&original.0, &receipt.0)));
+            let removed = index.and_then(|index| registry.pending_passive.remove(index));
+            self.pending_passive_count.store(registry.pending_passive.len(), Ordering::Relaxed);
+            removed
+        };
+        drop(removed);
+        receipt.complete();
     }
 
     /// Reserve the original raw command caller, Port and decoded ETF tag before IO.
@@ -1438,6 +1518,7 @@ impl SocketDeliveryRegistry {
                     kind: pending.kind,
                     message: match pending.notice {
                         PreparedSocketNoticeKind::Passive => SocketMessage::Passive,
+                        PreparedSocketNoticeKind::Closed { receipt } => SocketMessage::ClosedNotice(receipt),
                         PreparedSocketNoticeKind::EmptyOut => SocketMessage::EmptyOutQueue,
                         PreparedSocketNoticeKind::InetReply { tag, result } => {
                             SocketMessage::InetReply {
@@ -1569,7 +1650,7 @@ impl SocketDeliveryRegistry {
                         s.finished = true;
                         break;
                     }
-                    close_or_err @ (SocketMessage::Closed | SocketMessage::Error(_)) => {
+                    close_or_err @ (SocketMessage::Closed | SocketMessage::ClosedNotice(_) | SocketMessage::Error(_)) => {
                         // A close/error is terminal: deliver once, mark
                         // finished, and stop pulling. OTP delivers
                         // `{tcp_closed, S}` then the socket produces no further
@@ -1798,7 +1879,7 @@ pub fn prepare_selected_socket_terminal_plan(
     kind: SocketKind,
 ) -> Result<Option<PreparedTermBuildPlan>, RegionSetTermBuildRejection> {
     let (tag, reason) = match message {
-        SocketMessage::Closed => (
+        SocketMessage::Closed | SocketMessage::ClosedNotice(_) => (
             match kind {
                 SocketKind::Tcp => "tcp_closed",
                 SocketKind::Ssl => "ssl_closed",
@@ -1988,7 +2069,7 @@ impl SelectedDeferredSocketPassiveBuilder {
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
         if !matches!(
             delivery.message,
-            SocketMessage::Passive | SocketMessage::EmptyOutQueue | SocketMessage::InetReply { .. }
+            SocketMessage::Passive | SocketMessage::ClosedNotice(_) | SocketMessage::EmptyOutQueue | SocketMessage::InetReply { .. }
         ) {
             return Err(());
         }
@@ -1997,6 +2078,7 @@ impl SelectedDeferredSocketPassiveBuilder {
             kind: delivery.kind,
             notice: match &delivery.message {
                 SocketMessage::Passive => PreparedSocketNoticeKind::Passive,
+                SocketMessage::ClosedNotice(receipt) => PreparedSocketNoticeKind::Closed { receipt: receipt.clone() },
                 SocketMessage::EmptyOutQueue => PreparedSocketNoticeKind::EmptyOut,
                 SocketMessage::InetReply { tag, result } => PreparedSocketNoticeKind::InetReply {
                     tag: Arc::clone(tag),
@@ -2034,7 +2116,9 @@ impl SelectedDeferredSocketPassiveBuilder {
                 return builder.select_result(messages);
             }
             let passive_tag = erly_symbols::Atom::from_utf8(
-                if matches!(notice, PreparedSocketNoticeKind::EmptyOut) {
+                if matches!(notice, PreparedSocketNoticeKind::Closed { .. }) {
+                    "tcp_closed"
+                } else if matches!(notice, PreparedSocketNoticeKind::EmptyOut) {
                     "empty_out_q"
                 } else {
                     match kind {
@@ -3968,7 +4052,8 @@ mod tests {
         let reply = reg
             .prepare_inet_reply_notice(owner.clone(), port.clone(), caller_tag)
             .unwrap();
-        let cancelled = reg.prepare_empty_out_notice(owner.clone(), port).unwrap();
+        let (closed, receipt) = reg.prepare_tcp_closed_notice(owner.clone(), port.clone()).unwrap();
+        let cancelled = reg.prepare_tcp_closed_notice(owner.clone(), port).unwrap();
         drop(cancelled);
         // Drains and ordinary passive publication keep outstanding credits.
         assert!(reg.notify_passive(owner.clone(), dummy_socket_term(), SocketKind::Udp));
@@ -3976,13 +4061,18 @@ mod tests {
         assert!(reg.drain().is_empty());
         empty.commit();
         reply.commit_inet_reply(Err(erly_symbols::Atom::known("einval")));
+        closed.commit();
         let notices = reg.drain_where(|pid| pid == &owner);
-        assert_eq!(notices.len(), 2);
+        assert_eq!(notices.len(), 3);
         assert!(matches!(notices[0].message, SocketMessage::EmptyOutQueue));
         assert!(
             matches!(&notices[1].message, SocketMessage::InetReply { tag: _, result: Err(reason) }
             if reason.as_str() == "einval")
         );
+        assert!(matches!(notices[2].message, SocketMessage::ClosedNotice(_)));
+        assert!(!receipt.is_published());
+        receipt.complete();
+        assert!(receipt.is_published());
         assert_eq!(reg.inner.lock().unwrap().reserved_notices, 0);
         assert!(reg.drain().is_empty());
     }

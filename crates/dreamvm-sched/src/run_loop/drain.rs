@@ -4045,17 +4045,49 @@ impl Scheduler {
 
     /// Settle the original classic driver independently of its command caller.
     /// Reserve the complete link cohort before withdrawing the live driver.
-    fn apply_classic_driver_failure(&mut self, port: DreamPort, reason: Option<Atom>, emit_closed: bool) {
+    fn apply_classic_driver_failure(&mut self, port: DreamPort, reason: Option<Atom>, emit_closed: bool, closed_receipt: Option<socket_delivery::ClosedSocketNoticeReceipt>) {
         if !matches!(self.io.port_table.classic_driver_delivery_route(&port), Ok(Some(_))) {
             return;
         }
         if emit_closed {
-            self.kernel.retain_pending_classic_driver_failure(port, reason, emit_closed);
-            self.arm_selected_native_continuation_retry();
-            return;
+            if closed_receipt.is_none() {
+                let owner = match self.io.port_table.owner_snapshot(&port) {
+                    Ok(Some(owner)) => owner,
+                    _ => return,
+                };
+                let deliveries = self.io.port_table.classic_driver_delivery_route(&port)
+                    .ok().flatten().expect("the same qualified driver route");
+                let (notice, receipt) = match deliveries.prepare_tcp_closed_notice(owner, port.clone()) {
+                    Ok(admitted) => admitted,
+                    Err(_) => {
+                        self.kernel.retain_pending_classic_driver_failure(port, reason, emit_closed, None);
+                        self.arm_selected_native_continuation_retry();
+                        return;
+                    }
+                };
+                // Stage exact progress before the original queue commit can wake.
+                self.kernel.retain_pending_classic_driver_failure(port, reason, emit_closed, Some(receipt));
+                if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notice.commit())) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                self.arm_selected_native_continuation_retry();
+                return;
+            }
+            let receipt = closed_receipt.as_ref().expect("same queued closed notice");
+            if !receipt.is_published() {
+                if matches!(self.kernel.state().prepare_resident_delivery_route(receipt.owner()), Ok(None))
+                    && let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.env.socket_delivery_registry.complete_missing_tcp_closed_notice(receipt))) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                if !receipt.is_published() {
+                    self.kernel.retain_pending_classic_driver_failure(port, reason, emit_closed, closed_receipt);
+                    self.arm_selected_native_continuation_retry();
+                    return;
+                }
+            }
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            self.kernel.retain_pending_classic_driver_failure(port, reason, emit_closed);
+            self.kernel.retain_pending_classic_driver_failure(port, reason, emit_closed, closed_receipt);
             self.arm_selected_native_continuation_retry();
             return;
         };
@@ -4076,7 +4108,7 @@ impl Scheduler {
                 if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))) {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
-                self.kernel.retain_pending_classic_driver_failure(port, reason, emit_closed);
+                self.kernel.retain_pending_classic_driver_failure(port, reason, emit_closed, closed_receipt);
                 self.arm_selected_native_continuation_retry();
                 return;
             }
@@ -4089,7 +4121,7 @@ impl Scheduler {
                 if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(prepared))) {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
-                self.kernel.retain_pending_classic_driver_failure(port, reason, emit_closed);
+                self.kernel.retain_pending_classic_driver_failure(port, reason, emit_closed, closed_receipt);
                 self.arm_selected_native_continuation_retry();
                 return;
             }
@@ -4974,7 +5006,7 @@ impl Scheduler {
         };
         match op {
             HostOp::SelectedPortHome(request) => self.apply_original_home_port_request(request),
-            HostOp::ClassicDriverFailed { port, reason, emit_closed } => self.apply_classic_driver_failure(port, reason, emit_closed),
+            HostOp::ClassicDriverFailed { port, reason, emit_closed, closed_receipt } => self.apply_classic_driver_failure(port, reason, emit_closed, closed_receipt),
             // Fire-and-forget send (OTP `!`). Local targets land in a mailbox +
             // wakeup; remote targets route onto the existing `pending_dist_sends`
             // queue the daemon already flushes.
@@ -10849,10 +10881,14 @@ impl Scheduler {
             // OTP reference: `inet_drv.c` -- the driver's output callback
             // checks that the port's connected process is alive before sending.
             if self.kernel.with_resident(&owner, |_| ()).is_none() {
+                if let socket_delivery::SocketMessage::ClosedNotice(receipt) = &delivery.message
+                    && let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| receipt.complete())) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
                 continue;
             }
 
-            if matches!(&delivery.message, socket_delivery::SocketMessage::Passive | socket_delivery::SocketMessage::EmptyOutQueue | socket_delivery::SocketMessage::InetReply { .. }) {
+            if matches!(&delivery.message, socket_delivery::SocketMessage::ClosedNotice(_) | socket_delivery::SocketMessage::Passive | socket_delivery::SocketMessage::EmptyOutQueue | socket_delivery::SocketMessage::InetReply { .. }) {
                 let should_wake = self
                     .kernel
                     .with_resident(&owner, dreamvm_process::Process::wake_eligible)
@@ -10873,6 +10909,10 @@ impl Scheduler {
                     .install_selected_socket_passive_delivery(&owner, builder)
                 {
                     crate::process_kernel::SelectedSocketDataAdmission::Installed => {
+                        if let socket_delivery::SocketMessage::ClosedNotice(receipt) = &delivery.message
+                            && let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| receipt.complete())) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
                         if should_wake && let Some(owner) = self.kernel.resident_pid(&owner) {
                             let _ = self.kernel.nominate_pending_resident_service(
                                 &owner,
@@ -10881,7 +10921,12 @@ impl Scheduler {
                             );
                         }
                     }
-                    crate::process_kernel::SelectedSocketDataAdmission::Absent => {}
+                    crate::process_kernel::SelectedSocketDataAdmission::Absent => {
+                        if let socket_delivery::SocketMessage::ClosedNotice(receipt) = &delivery.message
+                            && let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| receipt.complete())) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                    }
                     crate::process_kernel::SelectedSocketDataAdmission::Retry => {
                         socket_deliveries.restore_front(delivery);
                         self.io.pending_selected_socket_deliveries = Some(socket_deliveries);

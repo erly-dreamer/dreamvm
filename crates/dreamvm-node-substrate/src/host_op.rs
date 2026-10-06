@@ -2150,6 +2150,7 @@ pub enum HostOp {
         port: dreamvm_term::Port,
         reason: Option<erly_symbols::Atom>,
         emit_closed: bool,
+        closed_receipt: Option<dreamvm_resources::socket_delivery::ClosedSocketNoticeReceipt>,
     },
 
     /// One generation-bound resident effect awaiting owner-side validation.
