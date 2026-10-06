@@ -35,7 +35,9 @@ use erly_symbols::Atom;
 ///
 /// Focused hosts populate it through `register_module_exports` and expose it
 /// through the `ExportLookup` trait to `bif_function_exported`. Production
-/// schedulers use their joined `ModuleRegistry` instead.
+/// schedulers use their joined `ModuleRegistry` instead. Registration updates
+/// only this instance's function sets; it does not mutate an installed VM's
+/// trace state or require a current VM context.
 ///
 /// The interior `RwLock` is shared writer / reader: registration writes;
 /// `is_exported` reads. Hosts choose the sharing boundary for each instance.
@@ -127,7 +129,6 @@ impl ExportRegistry {
         let Ok(module_atom) = Atom::from_utf8(module.as_bytes()) else {
             return;
         };
-        crate::trace::forget_module_breakpoints(module);
         let mut guard = self
             .all_functions
             .write()
@@ -220,7 +221,6 @@ impl ExportLookup for ExportRegistry {
     }
 
     fn register_module_functions(&self, module: &Atom, functions: &[(Atom, u32)]) {
-        crate::trace::forget_module_breakpoints(module.as_str());
         let mut guard = self
             .all_functions
             .write()
