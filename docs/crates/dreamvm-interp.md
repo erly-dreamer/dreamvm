@@ -1,4 +1,8 @@
 # dreamvm-interp
+
+Local asynchronous spawn reply tags are pinned through the exact retained
+process-BIF call and rooted options role. The tag projection exposes no
+execution word outside the current process term scope.
 Selected `ets:info/1` shares the locator, access and result publication path
 with `info/2`. A missing valid table returns `undefined`; a live table retains
 its frozen ordinary metadata cohort until the caller's complete result plan

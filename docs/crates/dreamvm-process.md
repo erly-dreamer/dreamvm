@@ -1,4 +1,8 @@
 # dreamvm-process
+
+Local asynchronous spawn carries only reply policy and an option-list tag
+ordinal in the existing selected spawn request. Its canonical Ref is both
+request identity and, when requested, monitor identity.
 Selected system-information requests carry only typed capability keys to the
 scheduler owner, including thread, kernel polling, port execution and current
 multi-scheduling mode. No alternate settings registry is retained.

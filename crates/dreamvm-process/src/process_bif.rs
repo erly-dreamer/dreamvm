@@ -978,6 +978,21 @@ pub struct SelectedLocalSpawnRequest {
     pub link: Option<SelectedLocalSpawnLink>,
     /// Optional monitor admitted with the child.
     pub monitor: Option<SelectedLocalSpawnMonitor>,
+    /// Asynchronous reply policy; its tag remains in the rooted options list.
+    pub asynchronous: Option<SelectedLocalSpawnReply>,
+}
+
+/// Reply policy for a local asynchronous spawn transaction.
+///
+/// A proper invalid option list still returns a request reference. Its error
+/// reply uses the last accepted tag and reply mode, without admitting a child.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub struct SelectedLocalSpawnReply {
+    pub success: bool,
+    pub error: bool,
+    pub tag_option_index: Option<usize>,
+    pub bad_options: bool,
 }
 
 /// Scalar monitor options; the custom tag stays in the caller's rooted argument.

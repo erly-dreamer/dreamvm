@@ -1,4 +1,13 @@
 # dreamvm-sched
+
+Local asynchronous spawn builds return Ref and optional reply in one heap
+transaction before publication. The existing caller inbox reservation
+precedes child admission; same-home execution cannot emit DOWN first.
+Success replies carry the child's sequence sender and the retained label
+through the same result cohort. Their normal receive installs counters and
+emits receive tracing once; suppressed replies do neither. Error replies
+preserve the parent's token, while untraced success replies clear it.
+Alternate-home child admission is not joined at this checkpoint.
 Selected system information reports the current unblocked normal scheduler
 mode, serialized port execution, OS thread support, and the kernel polling
 reactor. The existing multi-scheduling block and unblock flags do not yet

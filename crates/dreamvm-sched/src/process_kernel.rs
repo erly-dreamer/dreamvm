@@ -2592,6 +2592,9 @@ fn prepare_selected_spawn_seq_trace(
     label: &OwnedTerm,
     metadata: dreamvm_process::inbox::ResidentSeqTraceMetadata,
     group_leader: DreamPid,
+    reply_tag: Option<&OwnedTerm>,
+    emit_reply: bool,
+    asynchronous_reply: bool,
 ) -> Result<PreparedSelectedSpawnSeqTrace, dreamvm_interp::ResidentStatelessBifFailure> {
     use dreamvm_interp::ResidentStatelessBifFailure as Failure;
     let mut request_header =
@@ -2606,7 +2609,9 @@ fn prepare_selected_spawn_seq_trace(
     reply_events
         .try_reserve_exact(2)
         .map_err(|_| Failure::TerminalInstall)?;
-    let root_count = 1 + usize::from(options.is_some());
+    let options_present = options.is_some();
+    let root_count = 1 + usize::from(options_present) + usize::from(reply_tag.is_some());
+    let tag_index = reply_tag.map(|_| root_count - 1);
     let request_parent = parent.clone();
     let request_reference = reference.clone();
     let request_plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
@@ -2618,7 +2623,7 @@ fn prepare_selected_spawn_seq_trace(
         let function = builder.atom(function)?;
         let arity = builder.unsigned_integer(arity as u64)?;
         let mfa = builder.tuple(&[module, function, arity])?;
-        let opts = if root_count == 2 {
+        let opts = if options_present {
             builder.existing(
                 roots
                     .get(1)
@@ -2633,7 +2638,15 @@ fn prepare_selected_spawn_seq_trace(
                 nil
             }
         };
-        let tag = builder.atom(erly_symbols::Atom::known("spawn_reply"))?;
+        let tag = if let Some(index) = tag_index {
+            builder.existing(
+                roots
+                    .get(index)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?
+        } else {
+            builder.atom(erly_symbols::Atom::known("spawn_reply"))?
+        };
         let arguments = builder.existing(
             roots
                 .first()
@@ -2658,6 +2671,7 @@ fn prepare_selected_spawn_seq_trace(
         .map_err(|_| Failure::TerminalInstall)?;
     owned.push(arguments);
     owned.extend(options);
+    owned.extend(reply_tag.cloned());
     let atoms = state.arc_atom_table();
     let request = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
         state.term_domain_lease(),
@@ -2685,50 +2699,76 @@ fn prepare_selected_spawn_seq_trace(
             return Err(Failure::TerminalInstall);
         }
     };
-    let reply_child = child.clone();
-    let reply_plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
-        if !roots.is_empty() {
-            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-        }
-        let tag = builder.atom(erly_symbols::Atom::known("spawn_reply"))?;
-        let reference = builder.reference(reference)?;
-        let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
-        let child = builder.pid(reply_child)?;
-        let reply = builder.tuple(&[tag, reference, ok, child])?;
-        builder.select_result(reply)
-    })
-    .map_err(|_| Failure::TerminalInstall)?;
-    let reply = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
-        state.term_domain_lease(),
-        Vec::new(),
-        reply_plan,
-        |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
-    ) {
-        Ok((built, incident)) => {
-            report_running_resident_stateless_build_retirement(incident, "spawn sequence reply");
-            built
-        }
-        Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
-            if let Some(incident) = retire_selected_send_values((owned, plan)) {
-                crate::host_attachment::retire_panic_contained(incident);
+    let reply = if emit_reply {
+        let reply_child = child.clone();
+        let reply_tag_present = reply_tag.is_some();
+        let reply_plan =
+            PreparedTermBuildPlan::build(usize::from(reply_tag_present), move |builder, roots| {
+                let tag = if reply_tag_present {
+                    builder.existing(
+                        roots
+                            .get(0)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?
+                } else {
+                    builder.atom(erly_symbols::Atom::known("spawn_reply"))?
+                };
+                let reference = builder.reference(reference)?;
+                let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                let child = builder.pid(reply_child)?;
+                let reply = builder.tuple(&[tag, reference, ok, child])?;
+                builder.select_result(reply)
+            })
+            .map_err(|_| Failure::TerminalInstall)?;
+        let mut reply_owned = Vec::new();
+        reply_owned
+            .try_reserve_exact(usize::from(reply_tag_present))
+            .map_err(|_| Failure::HolderAllocation)?;
+        reply_owned.extend(reply_tag.cloned());
+        let reply = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+            state.term_domain_lease(),
+            reply_owned,
+            reply_plan,
+            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+        ) {
+            Ok((built, incident)) => {
+                report_running_resident_stateless_build_retirement(
+                    incident,
+                    "spawn sequence reply",
+                );
+                built
             }
-            return Err(Failure::TerminalInstall);
-        }
-        Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
-            retirement_incident,
-        }) => {
-            report_running_resident_stateless_build_retirement(
+            Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                if let Some(incident) = retire_selected_send_values((owned, plan)) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return Err(Failure::TerminalInstall);
+            }
+            Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
                 retirement_incident,
-                "spawn sequence reply refusal",
-            );
-            return Err(Failure::TerminalInstall);
-        }
+            }) => {
+                report_running_resident_stateless_build_retirement(
+                    retirement_incident,
+                    "spawn sequence reply refusal",
+                );
+                return Err(Failure::TerminalInstall);
+            }
+        };
+        Some(reply)
+    } else {
+        None
     };
     let reply_metadata = metadata.selected_spawn_reply(child.clone());
-    for (events, message, token_metadata, receiver) in [
-        (&mut request_events, request, metadata, child),
+    for (ordinal, (events, message, token_metadata, receiver)) in [
+        (&mut request_events, Some(request), metadata, child),
         (&mut reply_events, reply, reply_metadata.clone(), parent),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let Some(message) = message else {
+            continue;
+        };
         if let Some((tracer, recipe)) = dreamvm_bif_erlang::seq_trace::prepare_selected_send_event(
             vm,
             dreamvm_process::ResidentSeqTraceSendReceiver::Pid(receiver.clone()),
@@ -2749,13 +2789,14 @@ fn prepare_selected_spawn_seq_trace(
                 .map_err(|_| Failure::TerminalInstall)?;
             events.push(PreparedSelectedRelationshipTraceEvent::Process(delivery));
         }
-        if let Some((tracer, recipe)) =
-            dreamvm_bif_erlang::seq_trace::prepare_selected_receive_event(
-                vm,
-                receiver,
-                message,
-                token_metadata.with_owned_label(label.clone()),
-            )
+        if !(ordinal == 1 && asynchronous_reply)
+            && let Some((tracer, recipe)) =
+                dreamvm_bif_erlang::seq_trace::prepare_selected_receive_event(
+                    vm,
+                    receiver,
+                    message,
+                    token_metadata.with_owned_label(label.clone()),
+                )
             && let Some(route) = state
                 .prepare_resident_delivery_route(&tracer)
                 .map_err(|_| Failure::TerminalInstall)?
@@ -34409,6 +34450,206 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(RunningSelectedProcessBifSettlement::Continue)
     }
 
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn build_selected_local_spawn_results(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: &dreamvm_interp::ResidentProcessBifCall,
+        child: Option<dreamvm_term::Pid>,
+        reference: Option<dreamvm_term::Ref>,
+        monitored: bool,
+        options_argument: Option<usize>,
+        asynchronous: Option<dreamvm_process::SelectedLocalSpawnReply>,
+        status: &'static str,
+    ) -> Result<
+        (
+            dreamvm_gc::ProcessBuiltTerm,
+            Option<dreamvm_gc::ProcessBuiltTerm>,
+            Option<dreamvm_gc::ProcessBuiltTerm>,
+            bool,
+        ),
+        dreamvm_interp::ResidentStatelessBifFailure,
+    > {
+        use dreamvm_interp::ResidentStatelessBifFailure;
+        let emit = asynchronous.is_some_and(|reply| {
+            if status == "ok" {
+                reply.success
+            } else {
+                reply.error
+            }
+        });
+        let mut pins = Vec::new();
+        if let Some(index) = asynchronous
+            .filter(|_| emit)
+            .and_then(|reply| reply.tag_option_index)
+        {
+            pins.try_reserve_exact(1)
+                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+            pins.push(task.interp.pin_direct_process_bif_spawn_reply_tag(
+                call,
+                heap_scope,
+                options_argument.expect("asynchronous options"),
+                index,
+            )?);
+        }
+        let tag_pin = (!pins.is_empty()).then_some(0);
+        let label_pin = if emit && status == "ok" {
+            let (label_pins, _, snapshot) = self
+                .process_mut()
+                .selected_process_info_pins(heap_scope, pins.len(), false, true)
+                .map_err(|_| ResidentStatelessBifFailure::RootInventory)?;
+            pins.try_reserve_exact(label_pins.len())
+                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+            pins.extend(label_pins);
+            snapshot.map(|snapshot| snapshot.label_pin)
+        } else {
+            None
+        };
+        let count = pins.len();
+        let plan =
+            dreamvm_term::PreparedTermBuildCohortPlan::build(count, move |builder, roots| {
+                let pid = if let Some(child) = child {
+                    builder.pid(child)?
+                } else {
+                    builder.atom(erly_symbols::Atom::known("undefined"))?
+                };
+                let reference = reference
+                    .map(|reference| builder.reference(reference))
+                    .transpose()?;
+                let result = if asynchronous.is_some() {
+                    reference.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                } else if monitored {
+                    builder.tuple(&[
+                        pid,
+                        reference.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    ])?
+                } else {
+                    pid
+                };
+                if emit {
+                    let tag = if let Some(index) = tag_pin {
+                        builder.existing(
+                            roots
+                                .get(index)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?
+                    } else {
+                        builder.atom(erly_symbols::Atom::known("spawn_reply"))?
+                    };
+                    let (kind, value) = if status == "ok" {
+                        (builder.atom(erly_symbols::Atom::known("ok"))?, pid)
+                    } else {
+                        (
+                            builder.atom(erly_symbols::Atom::known("error"))?,
+                            builder.atom(erly_symbols::Atom::known(status))?,
+                        )
+                    };
+                    let message = builder.tuple(&[
+                        tag,
+                        reference.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        kind,
+                        value,
+                    ])?;
+                    if let Some(index) = label_pin {
+                        let label = builder.existing(
+                            roots
+                                .get(index)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?;
+                        builder.select_cohort_results(&[result, message, label])
+                    } else {
+                        builder.select_cohort_results(&[result, message])
+                    }
+                } else {
+                    builder.select_cohort_results(&[result])
+                }
+            })
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+            .into_transaction_plan();
+        let RunningResidentStatelessBuild {
+            built,
+            retirement_incident,
+        } = self.build_running_resident_stateless_term(task, heap_scope, plan, pins)?;
+        let mut values = built
+            .into_cohort()
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+            .into_values();
+        let result = values
+            .next()
+            .expect("spawn result cohort retains its return");
+        let message = values.next();
+        let label = values.next();
+        assert!(
+            values.next().is_none(),
+            "spawn result cohort has only return, reply and label"
+        );
+        Ok((result, message, label, retirement_incident))
+    }
+
+    fn settle_running_selected_spawn_request_error(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        options_argument: usize,
+        reply: dreamvm_process::SelectedLocalSpawnReply,
+        status: &'static str,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use dreamvm_interp::ResidentStatelessBifFailure;
+        let reference = self
+            .context
+            .state
+            .identity_domain()
+            .mint_ref(dreamvm_term::ref_counter_words(
+                dreamvm_term::next_ref_counter(),
+            ))
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        let (built, message, label, incident) = self.build_selected_local_spawn_results(
+            task,
+            heap_scope,
+            &call,
+            None,
+            Some(reference),
+            false,
+            Some(options_argument),
+            Some(reply),
+            status,
+        )?;
+        assert!(
+            label.is_none(),
+            "error spawn reply preserves its undefined token"
+        );
+        if let Some(message) = message {
+            let mut output = Vec::new();
+            output
+                .try_reserve_exact(1)
+                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+            output.push(heap_scope.non_value());
+            let output = output.into_boxed_slice();
+            let reservation = self
+                .process_mut()
+                .inbox
+                .reserve_message_insertion(
+                    dreamvm_process::InboxMessageTokenPurpose::Preserve,
+                    false,
+                    1,
+                )
+                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+            let mut output = output;
+            message.publish_into(&mut output[0]);
+            self.process_mut()
+                .inbox
+                .publish_reserved_messages(reservation, output, None);
+        }
+        task.interp
+            .finish_direct_process_bif_return_build(call, built)
+            .expect("spawn error result retains its exact destination");
+        report_running_resident_stateless_build_retirement(incident, "spawn-request-error");
+        Ok(RunningSelectedProcessBifSettlement::Continue)
+    }
+
     /// Replace the lexical local-spawn placeholder with one exact private
     /// child, caller result, and parent relationship transaction.
     fn settle_running_selected_local_spawn(
@@ -34433,27 +34674,65 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             scheduler,
             link,
             monitor,
+            asynchronous,
         } = request;
+        if asynchronous.is_some_and(|reply| reply.bad_options) {
+            return self.settle_running_selected_spawn_request_error(
+                task,
+                heap_scope,
+                call,
+                options_argument.expect("async options"),
+                asynchronous.expect("async policy"),
+                "badopt",
+            );
+        }
         let home = self
             .context
             .state
             .resident_home()
             .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+        let scheduler_count = self.vm_registries.map_or(1, |vm| {
+            vm.total_schedulers
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
+        if scheduler.is_some_and(|requested| requested > scheduler_count)
+            && let Some(reply) = asynchronous
+        {
+            return self.settle_running_selected_spawn_request_error(
+                task,
+                heap_scope,
+                call,
+                options_argument.expect("async options"),
+                reply,
+                "badopt",
+            );
+        }
         if scheduler.is_some_and(|requested| requested != 0 && requested != home + 1) {
             return Err(ResidentStatelessBifFailure::Dispatch);
         }
         let pending_storage = crate::resident_store::PreparedPendingPlanStorage::try_new()
             .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-        let reserved = self
-            .context
-            .state
-            .reserve_child_process(opts, home)
-            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        let reserved = match self.context.state.reserve_child_process(opts, home) {
+            Ok(reserved) => reserved,
+            Err(_) => {
+                if let Some(reply) = asynchronous {
+                    return self.settle_running_selected_spawn_request_error(
+                        task,
+                        heap_scope,
+                        call,
+                        options_argument.expect("async options"),
+                        reply,
+                        "system_limit",
+                    );
+                }
+                return Err(ResidentStatelessBifFailure::TerminalInstall);
+            }
+        };
         let child = reserved.pid().clone();
-        let monitor_ref = if let Some(monitor) = monitor {
+        let request_ref = if monitor.is_some() || asynchronous.is_some() {
             let domain = self.context.state.identity_domain();
             let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
-            let reference = if monitor.alias.is_some() {
+            let reference = if monitor.is_some_and(|monitor| monitor.alias.is_some()) {
                 let (number, serial) = self
                     .process()
                     .pid
@@ -34476,6 +34755,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             None
         };
+        let monitor_ref = monitor.and(request_ref.clone());
         let observer = self.process().pid.clone();
         let mut trace_sessions = self.vm_registries.map(|vm| {
             vm.trace
@@ -34573,6 +34853,51 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             None
         };
+        let reply_tag = if seq_active
+            && let Some(index) = asynchronous.and_then(|reply| reply.tag_option_index)
+        {
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+            let root_plan =
+                RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+            let options = self
+                .with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |lease, inventory| {
+                        inventory.detach_direct_process_bif_argument(
+                            heap_scope,
+                            lease,
+                            &call,
+                            options_argument.expect("async options"),
+                        )
+                    },
+                )
+                .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
+            let mut path = dreamvm_term::OwnedTermRolePath::root();
+            for _ in 0..index {
+                path = path
+                    .cons_tail()
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            }
+            let path = path
+                .cons_head()
+                .and_then(|path| path.tuple_field(1))
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            let mut paths = Vec::new();
+            paths
+                .try_reserve_exact(1)
+                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+            paths.push(path);
+            let mut selected = options
+                .select_same_backing_roles(paths.into_boxed_slice())
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                .into_roles();
+            Some(selected.pop().expect("one exact spawn reply tag role"))
+        } else {
+            None
+        };
         let arguments = selected_local_spawn_arguments(source, arity)?;
         let monitor_tag = if let Some(path) = monitor.and_then(|monitor| monitor.tag_path) {
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
@@ -34607,26 +34932,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .intern(function.as_str())
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
         let intent = dreamvm_process::SpawnIntent::resident_mfa(module, function, arguments);
-        let result_pid = child.clone();
-        let result_ref = monitor_ref.clone();
-        let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
-            if !roots.is_empty() {
-                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-            }
-            let pid = builder.pid(result_pid.clone())?;
-            let result = if let Some(reference) = result_ref.as_ref() {
-                let reference = builder.reference(reference.clone())?;
-                builder.tuple(&[pid, reference])?
-            } else {
-                pid
-            };
-            builder.select_result(result)
-        })
-        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-        let RunningResidentStatelessBuild {
-            built,
-            retirement_incident,
-        } = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+        let (built, mut spawn_reply, mut spawn_label, retirement_incident) = self
+            .build_selected_local_spawn_results(
+                task,
+                heap_scope,
+                &call,
+                Some(child.clone()),
+                request_ref.clone(),
+                monitor.is_some(),
+                options_argument,
+                asynchronous,
+                "ok",
+            )?;
         // Snapshot only after the caller's result build, which may relocate
         // its heap. The prepared parent token remains exact until publication.
         let parent_token = self.process().prepare_selected_seq_trace_spawn();
@@ -34644,7 +34961,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             None
         };
         let seq_trace = if let Some(token) = inherited.as_mut() {
-            let reference = if let Some(reference) = monitor_ref.as_ref() {
+            let reference = if let Some(reference) = request_ref.as_ref() {
                 reference.clone()
             } else {
                 self.context
@@ -34679,6 +34996,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &token.label,
                 token.metadata.clone(),
                 group_leader,
+                reply_tag.as_ref(),
+                asynchronous.is_none_or(|reply| reply.success),
+                asynchronous.is_some(),
             )?;
             token.metadata = events.reply_metadata.clone();
             Some(events)
@@ -34746,21 +35066,87 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let ResidentAccess::Current(parent) = &mut self.context.residents else {
             return Err(ResidentStatelessBifFailure::Dispatch);
         };
-        let published = parent
-            .admit_selected_local_beam_child(
-                self.context.state,
-                reserved,
-                intent,
-                pending_storage,
-                inherited,
-                child_flags,
-                system_process,
-                link,
-                monitor,
-                monitor_ref,
-                monitor_tag,
+        // No heap-moving work remains. Reserve the existing current mailbox
+        // before admitting the child, and cancel that reservation on refusal.
+        let mut reply_output = Vec::new();
+        let reply_reservation = if spawn_reply.is_some() {
+            let count = 1 + usize::from(spawn_label.is_some());
+            reply_output
+                .try_reserve_exact(count)
+                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+            reply_output.resize(count, heap_scope.non_value());
+            let purpose = if spawn_label.is_some() {
+                let metadata = &seq_trace
+                    .as_ref()
+                    .expect("installed label retains spawn trace")
+                    .reply_metadata;
+                let (previous, current) = metadata.selected_serial_pair();
+                use dreamvm_process::SeqTraceFlag as Flag;
+                dreamvm_process::InboxMessageTokenPurpose::Install(
+                    dreamvm_process::InboxSeqTraceTokenMetadata::new(
+                        previous,
+                        current,
+                        metadata.selected_flag(Flag::Send),
+                        metadata.selected_flag(Flag::Receive),
+                        metadata.selected_flag(Flag::Print),
+                        metadata.selected_flag(Flag::Timestamp),
+                        metadata.selected_flag(Flag::MonotonicTimestamp),
+                        metadata.selected_flag(Flag::StrictMonotonicTimestamp),
+                        Some(child.clone()),
+                    ),
+                )
+            } else {
+                dreamvm_process::InboxMessageTokenPurpose::Reset
+            };
+            Some(
+                parent
+                    .process_mut()
+                    .inbox
+                    .reserve_message_insertion(purpose, false, count)
+                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?,
             )
-            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        } else {
+            None
+        };
+        let mut reply_output = reply_output.into_boxed_slice();
+        let published = match parent.admit_selected_local_beam_child(
+            self.context.state,
+            reserved,
+            intent,
+            pending_storage,
+            inherited,
+            child_flags,
+            system_process,
+            link,
+            monitor,
+            monitor_ref,
+            monitor_tag,
+        ) {
+            Ok(published) => published,
+            Err(_) => {
+                if let Some(reservation) = reply_reservation {
+                    parent
+                        .process_mut()
+                        .inbox
+                        .cancel_message_insertion(reservation)
+                        .expect("unpublished spawn reply retains its reservation");
+                }
+                return Err(ResidentStatelessBifFailure::TerminalInstall);
+            }
+        };
+        if let Some(reservation) = reply_reservation {
+            spawn_reply
+                .take()
+                .expect("reserved spawn reply")
+                .publish_into(&mut reply_output[0]);
+            if let Some(label) = spawn_label.take() {
+                label.publish_into(&mut reply_output[1]);
+            }
+            parent
+                .process_mut()
+                .inbox
+                .publish_reserved_messages(reservation, reply_output, None);
+        }
         assert_eq!(
             published, child,
             "one reserved local child publishes its exact PID"
@@ -34782,7 +35168,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         drop(trace_sessions);
         if let Some(prepared) = parent_token {
             self.process_mut().commit_selected_seq_trace_spawn(prepared);
-            if let Some(events) = seq_trace.as_ref() {
+            if asynchronous.is_none()
+                && let Some(events) = seq_trace.as_ref()
+            {
                 self.process_mut()
                     .commit_selected_spawn_reply_counters(&events.reply_metadata);
             }
@@ -34839,6 +35227,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop((
                     trace_arguments,
+                    reply_tag,
                     routes,
                     ordinary_routes,
                     inheritance,
@@ -42502,9 +42891,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PreparedSelectedProcessMonitor::SelfTarget => Ok(()),
             PreparedSelectedProcessMonitor::Immediate { origin, down } => {
                 self.commit_running_selected_process_monitor_origin(reference, origin);
-                let delivered =
-                    dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, down)
-                        .map_err(|_| ())?;
+                let delivered = dreamvm_process::commit_prepared_resident_signal_delivery(
+                    &mut self.context,
+                    down,
+                )
+                .map_err(|_| ())?;
                 if delivered {
                     // The immediate monitor result must be visible to a following
                     // receive after 0, including an unnamed-node noconnection DOWN.

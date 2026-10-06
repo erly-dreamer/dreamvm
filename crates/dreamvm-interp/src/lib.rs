@@ -42707,6 +42707,44 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
     }
 
+    /// Pin the exact custom spawn reply tag retained in the original options.
+    #[doc(hidden)]
+    pub fn pin_direct_process_bif_spawn_reply_tag(
+        &self,
+        call: &ResidentProcessBifCall,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        options_argument: usize,
+        option_index: usize,
+    ) -> Result<dreamvm_term::RegionSetPinnedTerm, ResidentStatelessBifFailure> {
+        let word = self.direct_process_bif_argument_word(call, options_argument)?;
+        let mut selected = None;
+        let mut ordinal = 0usize;
+        scope
+            .with_term_ref(word, |options| {
+                options.visit_list(usize::MAX, |item| {
+                    if let dreamvm_bif_traits::TermRefListItem::Element(option) = item {
+                        if ordinal == option_index {
+                            selected = Some(option.with_tuple_element(1, |tag| {
+                                dreamvm_gc::ProcessTermScope::pin_term_ref(&tag)
+                            }));
+                            return false;
+                        }
+                        ordinal += 1;
+                        true
+                    } else {
+                        false
+                    }
+                })
+            })
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        selected
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
+    }
+
     /// Compare an arbitrary retained label with one rooted direct-call argument.
     #[doc(hidden)]
     pub fn exact_equal_direct_process_bif_pinned_argument(

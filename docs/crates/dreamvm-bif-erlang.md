@@ -1,4 +1,9 @@
 # dreamvm-bif-erlang
+
+The selected local spawn-request parser retains the original argument and
+option roles. It returns bare badarg for invalid MFA inputs and bare badopt
+for improper options. Proper invalid options retain the last reply mode and
+tag for the scheduler error reply, as in OTP bif.c and erl_process.c.
 The selected `system_info/1` producer forwards port parallelism, thread and
 kernel polling capabilities and multi-scheduling mode to the canonical
 scheduler owner. `system_info(creation)` reads the calling VM's canonical
