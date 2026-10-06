@@ -1,3 +1,7 @@
+// The selected Fragment and resident effect graph needs deeper auto-trait
+// resolution at supervisor callback boundaries than rustc's default budget.
+#![recursion_limit = "256"]
+
 //! Compose DREAM's scheduler, process homes, and host services into an
 //! embeddable runtime.
 //!
